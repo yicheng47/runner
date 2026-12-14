@@ -40,14 +40,21 @@ pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration>
         | Request::remote_enroll_confirm { .. }
         | Request::remote_enroll_cancel { .. }
         | Request::remote_set_paused { .. }
+        | Request::remote_set_lan { .. }
+        | Request::remote_set_route_priority { .. }
+        | Request::remote_set_computer_routes { .. }
+        | Request::remote_set_computer_endpoint { .. }
         | Request::remote_retry { .. }
         | Request::remote_logout { .. }
         | Request::remote_set_pin { .. }
         | Request::remote_unlock_pin { .. }
+        | Request::remote_pair_open { .. }
+        | Request::remote_pair_close { .. }
         | Request::remote_revoke_device { .. }
         | Request::remote_reset_identity { .. }
         | Request::remote_computers { .. }
         | Request::remote_pair { .. }
+        | Request::remote_pair_link { .. }
         | Request::remote_forget { .. }
         | Request::remote_overview { .. }
         | Request::remote_follow { .. }
@@ -2165,12 +2172,43 @@ mod remote_deadline_tests {
             Request::remote_enroll_confirm { allow: true },
             Request::remote_enroll_cancel {},
             Request::remote_set_paused { paused: false },
+            Request::remote_set_lan {
+                enabled: true,
+                port: None,
+            },
+            Request::remote_set_route_priority {
+                order: vec![
+                    crate::remote::RouteKind::Lan,
+                    crate::remote::RouteKind::Relay,
+                ],
+            },
+            Request::remote_set_computer_routes {
+                computer: "computer".into(),
+                policy: crate::remote::ComputerRoutePolicy::default(),
+            },
+            Request::remote_set_computer_endpoint {
+                computer: "computer".into(),
+                route: crate::remote::RouteKind::Lan,
+                address: Some("192.168.1.20".into()),
+                port: Some(41920),
+            },
             Request::remote_retry {},
             Request::remote_logout {},
             Request::remote_set_pin {
                 pin: crate::remote::Secret("001234".into()),
             },
             Request::remote_unlock_pin {},
+            Request::remote_pair_open {},
+            Request::remote_pair_close {},
+            Request::remote_pair {
+                computer: "300c 9c96 03b9 2a4b 39ed".into(),
+                pin: crate::remote::Secret("001234".into()),
+            },
+            Request::remote_pair_link {
+                link: crate::remote::Secret(
+                    "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=secret&r=1".into(),
+                ),
+            },
             Request::remote_revoke_device {
                 fingerprint: "device".into(),
             },

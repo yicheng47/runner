@@ -233,7 +233,7 @@ impl NativeRoot {
         let settings =
             (self.route == AppRoute::Settings).then(|| self.render_settings_takeover(window, cx));
         let settings_confirm = self
-            .settings_confirm_overlay(cx)
+            .settings_confirm_overlay(window, cx)
             .map(|overlay| deferred(overlay).with_priority(100));
         let computer_pair = self
             .remote_client
@@ -245,7 +245,9 @@ impl NativeRoot {
             .map(|picker| deferred(picker).with_priority(80));
         let command_palette = (self.route != AppRoute::Settings)
             .then(|| deferred(self.command_palette.clone()).with_priority(50));
-        let toast_priority = if self.route == AppRoute::Settings && self.remote_pin_dialog_open() {
+        let toast_priority = if self.route == AppRoute::Settings
+            && (self.remote_pair_device_open() || self.remote_pin_dialog_open())
+        {
             101
         } else {
             3

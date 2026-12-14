@@ -12,6 +12,7 @@ impl NativeRoot {
         if revisions.remote_enrollment != previous.remote_enrollment {
             self.remote_finish_sign_in(cx);
         }
+        self.sync_pair_device_with_store(cx);
         if revisions.remote_notice != previous.remote_notice {
             let status = self.app_store.read(cx).remote_warning.clone();
             if let Some(status) = status {

@@ -1121,6 +1121,33 @@ impl AppSettings {
             .collect();
     }
 
+    pub(crate) fn migrate_remote_computers(
+        &mut self,
+        computers: &[runner_core::remote::Computer],
+    ) -> bool {
+        fn migrate<T>(
+            entries: &mut BTreeMap<String, T>,
+            computers: &[runner_core::remote::Computer],
+        ) -> bool {
+            let pending: Vec<_> = entries
+                .extract_if(.., |key, _| key.parse::<u64>().is_ok())
+                .collect();
+            if pending.is_empty() {
+                return false;
+            }
+            for (host_id, value) in pending {
+                if let Some(host) = computers.iter().find(|c| c.matches_relay_id(&host_id)) {
+                    entries.entry(host.id.clone()).or_insert(value);
+                }
+            }
+            true
+        }
+
+        let sidebars = migrate(&mut self.remote_sidebars, computers);
+        let places = migrate(&mut self.palette_recent_remote_places, computers);
+        sidebars || places
+    }
+
     pub fn palette_recent_places_for(&self, remote_computer: Option<&str>) -> &[String] {
         match remote_computer {
             Some(computer) => self

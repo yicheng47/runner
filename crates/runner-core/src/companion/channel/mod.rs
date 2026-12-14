@@ -3,7 +3,9 @@ mod handshake;
 mod records;
 
 pub use cpace::Cpace;
-pub use handshake::{connect, BrowserConnect, BrowserPair, HostPair, Identity, NoiseKeys};
+pub use handshake::{
+    connect, BrowserConnect, BrowserPair, HostPair, Identity, NoiseKeys, PairMode,
+};
 pub use records::Records;
 pub use snow::TransportState as Transport;
 
@@ -15,6 +17,7 @@ pub const MAX_IN_FLIGHT: usize = 768 * 1024;
 pub const PACING_WINDOW: usize = 128 * 1024;
 pub const PACING_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 pub const PAIR_PROLOGUE: &[u8] = b"runner-pair-v1";
+pub const PAIR_LINK_PROLOGUE: &[u8] = b"runner-pair-link-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -25,6 +28,7 @@ pub enum Kind {
     PairFinish,
     Data,
     Reject,
+    PairLink,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

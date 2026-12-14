@@ -9,6 +9,7 @@ pub struct Fake {
     pub input: Mutex<Vec<(String, Vec<u8>, InputEvent)>>,
     pub history: Mutex<Vec<usize>>,
     pub released: Mutex<Vec<u64>>,
+    pub released_notify: Arc<tokio::sync::Notify>,
     pub detached: Mutex<Vec<(String, u64, u64, bool)>>,
     pub snapshots: AtomicU64,
     overview_calls: AtomicU64,
@@ -50,6 +51,7 @@ impl Default for Fake {
             input: Default::default(),
             history: Default::default(),
             released: Default::default(),
+            released_notify: Default::default(),
             detached: Default::default(),
             snapshots: AtomicU64::new(0),
             overview_calls: AtomicU64::new(0),
@@ -302,6 +304,7 @@ impl Core for Fake {
     }
     fn release_channel(&self, channel: u64) {
         self.released.lock().unwrap().push(channel);
+        self.released_notify.notify_waiters();
     }
 }
 fn request(value: serde_json::Value) -> ClientMessage {

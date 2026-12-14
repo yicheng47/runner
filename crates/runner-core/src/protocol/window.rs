@@ -12,7 +12,11 @@ use serde::{Deserialize, Serialize};
 pub enum Subject {
     Mission(String),
     DirectChat(String),
-    RemoteChat { computer: String, session: String },
+    /// The in-memory registry scopes a remote session to its host fingerprint.
+    RemoteChat {
+        computer: String,
+        session: String,
+    },
 }
 
 /// One window's row in the registry. `focused_at` is the tiebreak that

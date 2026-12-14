@@ -65,7 +65,7 @@ pub(crate) struct Fake {
     status: Mutex<RemoteStatus>,
     directory_calls: AtomicUsize,
     enrolls: AtomicUsize,
-    computers: Mutex<Vec<Computer>>,
+    pub(crate) computers: Mutex<Vec<Computer>>,
     overview: Mutex<Overview>,
     local_usage: Mutex<runner_core::protocol::usage::UsageSnapshot>,
     overview_calls: AtomicUsize,
@@ -73,7 +73,7 @@ pub(crate) struct Fake {
     events: Mutex<Vec<futures::channel::mpsc::UnboundedSender<ClientEvent>>>,
     follows: Mutex<Vec<(String, bool)>>,
     pairs: AtomicUsize,
-    pair_pins: Mutex<Vec<runner_core::remote::Secret>>,
+    pair_links: Mutex<Vec<runner_core::remote::Secret>>,
     pair_ops: Mutex<Vec<&'static str>>,
     refusal: Mutex<Option<String>>,
     attaches: Mutex<Vec<RemoteTerminal>>,
@@ -369,9 +369,8 @@ impl Transport for Fake {
                 }))
             }
             Request::remote_pair { computer, pin } => {
-                self.pair_ops.lock().unwrap().push("pair");
-                assert!(pin.0.len() == 6);
-                self.pair_pins.lock().unwrap().push(pin);
+                self.pair_ops.lock().unwrap().push("pair_pin");
+                assert_eq!(pin.0.len(), 6);
                 self.pairs.fetch_add(1, Ordering::SeqCst);
                 let result = self
                     .refusal
@@ -379,27 +378,68 @@ impl Transport for Fake {
                     .unwrap()
                     .as_ref()
                     .map(|reason| Err(ClientError::msg(format!("Remote channel: {reason}."))))
-                    .unwrap_or(Ok(()));
-                if result.is_ok() {
-                    self.computers
-                        .lock()
-                        .unwrap()
-                        .iter_mut()
-                        .find(|row| row.id == computer)
-                        .unwrap()
-                        .paired = true;
-                }
+                    .unwrap_or_else(|| {
+                        if let Some(row) = self
+                            .computers
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|row| row.id == computer)
+                        {
+                            row.paired = true;
+                        }
+                        Ok(())
+                    });
                 Response::remote_pair(result)
+            }
+            Request::remote_pair_link { link } => {
+                self.pair_ops.lock().unwrap().push("pair");
+                let parsed = runner_core::remote::PairingLink::parse(&link.0)
+                    .expect("client must submit valid pairing links");
+                self.pair_links.lock().unwrap().push(link);
+                self.pairs.fetch_add(1, Ordering::SeqCst);
+                let result = self
+                    .refusal
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|reason| Err(ClientError::msg(format!("Remote channel: {reason}."))))
+                    .unwrap_or_else(|| {
+                        let mut computers = self.computers.lock().unwrap();
+                        if let Some(row) = computers
+                            .iter_mut()
+                            .find(|row| row.fingerprint == parsed.fingerprint)
+                        {
+                            row.paired = true;
+                            Ok(row.clone())
+                        } else {
+                            let computer = Computer {
+                                id: parsed.fingerprint.clone(),
+                                fingerprint: parsed.fingerprint,
+                                relay_host_id: parsed.relay_host_id,
+                                name: parsed.name.unwrap_or_else(|| "Studio".into()),
+                                online: true,
+                                paired: true,
+                                ..Default::default()
+                            };
+                            computers.push(computer.clone());
+                            Ok(computer)
+                        }
+                    });
+                Response::remote_pair_link(result)
             }
             Request::remote_forget { computer } => {
                 self.pair_ops.lock().unwrap().push("forget");
-                self.computers
-                    .lock()
-                    .unwrap()
-                    .iter_mut()
+                let mut computers = self.computers.lock().unwrap();
+                let remove_local_only = computers
+                    .iter()
                     .find(|row| row.id == computer)
-                    .unwrap()
-                    .paired = false;
+                    .is_some_and(|row| row.relay_host_id.is_none() && row.lan_endpoint.is_some());
+                if remove_local_only {
+                    computers.retain(|row| row.id != computer);
+                } else if let Some(row) = computers.iter_mut().find(|row| row.id == computer) {
+                    row.paired = false;
+                }
                 Response::remote_forget(Ok(()))
             }
             Request::remote_take_control {
@@ -579,6 +619,11 @@ pub(crate) fn choose_unpaired_host(
     });
     root.choose_computer(computer, false, window, cx);
 }
+const SAMPLE_PAIR_LINK: &str =
+    "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=Studio&r=42";
+const SAMPLE_LAN_ONLY_LINK: &str =
+    "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=Studio&lan=192.168.1.42";
+
 pub(crate) fn computers() -> Vec<Computer> {
     vec![
         Computer {
@@ -594,7 +639,8 @@ pub(crate) fn computers() -> Vec<Computer> {
             name: "Studio".into(),
             online: true,
             paired: true,
-            fingerprint: "host-key".into(),
+            fingerprint: "630d cd29 66c4 3366 9112".into(),
+            relay_host_id: Some("42".into()),
             ..Default::default()
         },
     ]
@@ -608,12 +654,15 @@ fn synthesized_computer_preserves_identity_and_only_shows_the_host_name_when_req
     for locale in [Locale::English, Locale::SimplifiedChinese] {
         with_locale(locale, || {
             let status = RemoteStatus {
-                host_id: Some("local-host".into()),
+                host_id: Some("1".into()),
+                fingerprint: Some("300c 9c96 03b9 2a4b 39ed".into()),
                 host_name: Some("Local host".into()),
                 ..Default::default()
             };
             let named = model::this_computer(&status, true);
-            assert_eq!(named.id, "local-host");
+            assert_eq!(named.id, "300c 9c96 03b9 2a4b 39ed");
+            assert_eq!(named.id, named.fingerprint);
+            assert_eq!(named.relay_host_id, status.host_id);
             assert_eq!(named.name, "Local host");
             assert!(named.is_self);
             let generic = model::this_computer(&status, false);
@@ -680,7 +729,7 @@ pub(crate) fn fixture(
         events: Mutex::default(),
         follows: Mutex::default(),
         pairs: AtomicUsize::new(0),
-        pair_pins: Mutex::default(),
+        pair_links: Mutex::default(),
         pair_ops: Mutex::default(),
         refusal: Mutex::default(),
         attaches: Mutex::default(),
@@ -718,7 +767,7 @@ pub(crate) fn fixture(
         on_mark_viewed: Mutex::new(None),
         model_session_removal: AtomicBool::new(false),
     });
-    let clients = cx.new(|cx| model::ClientState::new(fake.client(), cx));
+    let clients = cx.new(|cx| model::ClientState::new(fake.client(), store.downgrade(), cx));
     store.update(cx, |store, _| {
         store.client = fake.client();
         store.remote_clients = clients.clone();
@@ -797,6 +846,7 @@ fn device(name: &str, fingerprint: &str) -> PairedDevice {
         last_seen_at: chrono::Utc::now(),
         connected: true,
         kind: Default::default(),
+        connected_route: None,
     }
 }
 
@@ -929,7 +979,6 @@ fn cached_row_menus_follow_a_language_change() {
             ..Default::default()
         });
         store.remote_trust = Some(RemoteTrust {
-            pin_set: true,
             devices: vec![PairedDevice {
                 kind: DeviceKind::Phone,
                 ..device("Jason's iPhone", "9134 2aa5 19ea 589a 15fc")
@@ -965,9 +1014,26 @@ fn cached_row_menus_follow_a_language_change() {
         })
     };
     let (english_menus, english) = render(&mut cx, Locale::English);
-    assert_eq!(english, [vec!["Fingerprint", "Revoke"], vec!["Forget"]]);
+    assert_eq!(
+        english,
+        [
+            vec!["Fingerprint", "Revoke incoming access"],
+            vec![
+                "Fingerprint",
+                "Routes",
+                "Edit direct address…",
+                "Forget computer"
+            ],
+        ]
+    );
     let (chinese_menus, chinese) = render(&mut cx, Locale::SimplifiedChinese);
-    assert_eq!(chinese, [vec!["忘记"], vec!["指纹", "撤销"]]);
+    assert_eq!(
+        chinese,
+        [
+            vec!["指纹", "撤销访问权限"],
+            vec!["指纹", "线路", "编辑直连地址…", "忘记电脑"],
+        ]
+    );
     let mut kept: Vec<_> = english_menus.iter().map(|menu| menu.entity_id()).collect();
     let mut again: Vec<_> = chinese_menus.iter().map(|menu| menu.entity_id()).collect();
     kept.sort();
@@ -1103,25 +1169,96 @@ fn follow_leases_share_subscription_and_pushes_stay_in_the_remote_model() {
 }
 
 #[test]
-fn one_pin_request_per_submit_and_every_refusal_is_rendered_without_exposing_pin() {
+fn one_link_request_per_submit_and_every_refusal_is_rendered_without_exposing_secret() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for locale in [Locale::English, Locale::SimplifiedChinese] {
         with_locale(locale, || {
             let temp = tempfile::tempdir().unwrap();
             let mut cx = TestAppContext::single();
             let (store, fake, _) = fixture(&mut cx, temp.path());
-            let window = add_window(&mut cx, &store, temp.path(), "pin");
+            let window = add_window(&mut cx, &store, temp.path(), "pair-link");
+
+            // Standalone Add computer modal previews parsed link and blocks invalid/LAN-only links.
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client
+                        .open_add_computer(pairing::Purpose::PairOnly, window, cx);
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |field, cx| field.set_text("not-a-link", cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            assert!(visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_none());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_ERROR").is_some());
+
+            window
+                .update(&mut cx, |root, _, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |field, cx| field.set_text(SAMPLE_LAN_ONLY_LINK, cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_ROUTE_LAN").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_ERROR").is_none());
+
+            window
+                .update(&mut cx, |root, _, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_ROUTE_RELAY").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_ERROR").is_none());
+
             for (reason, expected) in [
-                ("wrongPin", pairing::PairState::WrongPin),
-                ("pinLocked", pairing::PairState::Locked),
-                ("noPin", pairing::PairState::NoPin),
+                ("wrongPin", pairing::PairState::Expired),
+                ("pinLocked", pairing::PairState::NotOpen),
+                ("noPin", pairing::PairState::NotOpen),
+                (
+                    "Pairing isn't open on Studio. Choose Pair a device there.",
+                    pairing::PairState::NotOpen,
+                ),
+                (
+                    "This pairing link has expired or was replaced.",
+                    pairing::PairState::Expired,
+                ),
                 ("busy", pairing::PairState::Failed),
                 (
                     "Remote route closed: offline (4409).",
-                    pairing::PairState::Offline,
+                    pairing::PairState::HostOffline,
                 ),
                 (
-                    "Pairing timed out; enter the PIN again to retry.",
+                    "Pairing timed out. Try again.",
                     pairing::PairState::TimedOut,
                 ),
                 (
@@ -1146,18 +1283,24 @@ fn one_pin_request_per_submit_and_every_refusal_is_rendered_without_exposing_pin
                 let before = fake.pairs.load(Ordering::SeqCst);
                 window
                     .update(&mut cx, |root, window, cx| {
-                        root.remote_client.open_computer_pair(
+                        root.remote_client.open_computer_link_pair(
                             computers()[1].clone(),
                             pairing::Purpose::PairOnly,
                             window,
                             cx,
                         );
-                        let field = root.remote_client.ui.pair.as_ref().unwrap().field.clone();
-                        field.update(cx, |field, cx| {
-                            field.replace_text_in_range(None, "001234", window, cx)
-                        });
-                        root.remote_client.submit_computer_pin(window, cx);
-                        root.remote_client.submit_computer_pin(window, cx);
+                        let field = root
+                            .remote_client
+                            .ui
+                            .pair
+                            .as_ref()
+                            .unwrap()
+                            .link_field()
+                            .unwrap()
+                            .clone();
+                        field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+                        root.remote_client.submit_computer_link(window, cx);
+                        root.remote_client.submit_computer_link(window, cx);
                         assert!(
                             root.remote_client.ui.pair.as_ref().unwrap().state
                                 == pairing::PairState::Checking
@@ -1170,68 +1313,40 @@ fn one_pin_request_per_submit_and_every_refusal_is_rendered_without_exposing_pin
                     .read_with(&cx, |root, cx| {
                         let dialog = root.remote_client.ui.pair.as_ref().unwrap();
                         assert!(dialog.state == expected);
-                        let field = dialog.field.read(cx);
-                        assert!(!field.disabled);
-                        assert_eq!(field.invalid, expected == pairing::PairState::WrongPin);
-                        assert!(
-                            field.value().0
-                                == if expected == pairing::PairState::WrongPin {
-                                    ""
-                                } else {
-                                    "001234"
-                                }
-                        );
-                        dialog.field.clone()
+                        let field = dialog.link_field().unwrap().read(cx);
+                        assert!(!field.is_disabled());
+                        assert_eq!(field.text(), SAMPLE_PAIR_LINK);
+                        dialog.link_field().unwrap().clone()
                     })
                     .unwrap();
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
                 assert!(visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_some());
-                if matches!(
-                    expected,
-                    pairing::PairState::Offline
-                        | pairing::PairState::TimedOut
-                        | pairing::PairState::Unreachable
-                        | pairing::PairState::Failed
-                ) {
-                    assert_eq!(
-                        visual.debug_bounds("COMPUTER_PAIR_PIN").is_none(),
-                        expected == pairing::PairState::Offline
-                    );
-                    for action in ["enter", "mouse"] {
-                        let before = fake.pairs.load(Ordering::SeqCst);
-                        if action == "enter" {
-                            cx.simulate_keystrokes(window.into(), "enter");
-                        } else {
-                            let button = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
-                            visual.simulate_click(button.center(), Default::default());
-                        }
-                        cx.run_until_parked();
-                        assert_eq!(fake.pairs.load(Ordering::SeqCst), before + 1);
-                        assert!(fake.pair_pins.lock().unwrap().last().unwrap().0 == "001234");
-                        window
-                            .read_with(&cx, |root, cx| {
-                                let dialog = root.remote_client.ui.pair.as_ref().unwrap();
-                                assert_eq!(dialog.field, retained);
-                                assert!(dialog.field.read(cx).value().0 == "001234");
-                                assert!(dialog.state == expected);
-                            })
-                            .unwrap();
-                    }
-                    if expected != pairing::PairState::Offline {
-                        window
-                            .update(&mut cx, |_, window, cx| {
-                                retained.update(cx, |field, cx| {
-                                    field.replace_text_in_range(Some(0..6), "00123", window, cx);
-                                })
-                            })
-                            .unwrap();
-                        let before = fake.pairs.load(Ordering::SeqCst);
+                assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+                for action in ["enter", "mouse"] {
+                    let before = fake.pairs.load(Ordering::SeqCst);
+                    if action == "enter" {
                         cx.simulate_keystrokes(window.into(), "enter");
+                    } else {
                         let button = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
                         visual.simulate_click(button.center(), Default::default());
-                        cx.run_until_parked();
-                        assert_eq!(fake.pairs.load(Ordering::SeqCst), before);
                     }
+                    cx.run_until_parked();
+                    assert_eq!(fake.pairs.load(Ordering::SeqCst), before + 1);
+                    assert_eq!(
+                        fake.pair_links.lock().unwrap().last().unwrap().0,
+                        SAMPLE_PAIR_LINK
+                    );
+                    window
+                        .read_with(&cx, |root, cx| {
+                            let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+                            assert_eq!(dialog.link_field().unwrap(), &retained);
+                            assert_eq!(
+                                dialog.link_field().unwrap().read(cx).text(),
+                                SAMPLE_PAIR_LINK
+                            );
+                            assert!(dialog.state == expected);
+                        })
+                        .unwrap();
                 }
             }
             *fake.refusal.lock().unwrap() = None;
@@ -1241,18 +1356,24 @@ fn one_pin_request_per_submit_and_every_refusal_is_rendered_without_exposing_pin
                     state(&root.app_store, cx).update(cx, |clients, _| {
                         clients.changed_identities.insert("host".into());
                     });
-                    root.remote_client.open_computer_pair(
+                    root.remote_client.open_computer_link_pair(
                         computers()[1].clone(),
                         pairing::Purpose::Open { new_window: false },
                         window,
                         cx,
                     );
-                    let field = root.remote_client.ui.pair.as_ref().unwrap().field.clone();
-                    field.update(cx, |field, cx| {
-                        field.replace_text_in_range(None, "001234", window, cx)
-                    });
-                    root.remote_client.submit_computer_pin(window, cx);
-                    root.remote_client.ui.pair = None;
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+                    root.remote_client.submit_computer_link(window, cx);
+                    root.remote_client.close_computer_pair(None, cx);
                 })
                 .unwrap();
             cx.run_until_parked();
@@ -1328,12 +1449,18 @@ fn offline_pairing_gates_every_entry_point_and_refreshes_without_submitting() {
                 window
                     .update(&mut cx, |root, window, cx| {
                         let dialog = root.remote_client.ui.pair.as_ref().unwrap();
-                        assert!(dialog.state == pairing::PairState::Offline, "{entry}");
-                        assert!(!dialog.field.read(cx).focus.is_focused(window));
+                        assert!(dialog.state == pairing::PairState::TargetOffline, "{entry}");
+                        assert!(!dialog
+                            .pin_field()
+                            .unwrap()
+                            .read(cx)
+                            .focus
+                            .is_focused(window));
                     })
                     .unwrap();
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
-                assert!(visual.debug_bounds("COMPUTER_PAIR_PIN").is_none());
+                assert!(visual.debug_bounds("COMPUTER_PAIR_PIN_INPUT").is_none());
+                assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_none());
                 let before = fake.directory_calls.load(Ordering::SeqCst);
                 cx.simulate_keystrokes(window.into(), "enter");
                 cx.run_until_parked();
@@ -1346,10 +1473,15 @@ fn offline_pairing_gates_every_entry_point_and_refreshes_without_submitting() {
                     .update(&mut cx, |root, window, cx| {
                         let dialog = root.remote_client.ui.pair.as_ref().unwrap();
                         assert!(dialog.state == pairing::PairState::Entry);
-                        assert!(dialog.field.read(cx).focus.is_focused(window));
+                        assert!(dialog
+                            .pin_field()
+                            .unwrap()
+                            .read(cx)
+                            .focus
+                            .is_focused(window));
                     })
                     .unwrap();
-                assert!(visual.debug_bounds("COMPUTER_PAIR_PIN").is_some());
+                assert!(visual.debug_bounds("COMPUTER_PAIR_PIN_INPUT").is_some());
                 assert_eq!(fake.pairs.load(Ordering::SeqCst), 0);
             }
         });
@@ -1357,16 +1489,16 @@ fn offline_pairing_gates_every_entry_point_and_refreshes_without_submitting() {
 }
 
 #[test]
-fn online_listing_refresh_preserves_submit_time_offline_pin_and_never_retries_it() {
+fn online_listing_refresh_preserves_submit_time_offline_link_and_never_retries_it() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
     let (store, fake, clients) = fixture(&mut cx, temp.path());
-    let window = add_window(&mut cx, &store, temp.path(), "kept-offline-pin");
+    let window = add_window(&mut cx, &store, temp.path(), "kept-offline-link");
     *fake.refusal.lock().unwrap() = Some("Remote route closed: offline (4409).".into());
     window
         .update(&mut cx, |root, window, cx| {
-            root.remote_client.open_computer_pair(
+            root.remote_client.open_computer_link_pair(
                 computers()[1].clone(),
                 pairing::Purpose::PairOnly,
                 window,
@@ -1377,11 +1509,10 @@ fn online_listing_refresh_preserves_submit_time_offline_pin_and_never_retries_it
                 .pair
                 .as_ref()
                 .unwrap()
-                .field
-                .update(cx, |field, cx| {
-                    field.replace_text_in_range(None, "001234", window, cx)
-                });
-            root.remote_client.submit_computer_pin(window, cx);
+                .link_field()
+                .unwrap()
+                .update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+            root.remote_client.submit_computer_link(window, cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -1390,8 +1521,11 @@ fn online_listing_refresh_preserves_submit_time_offline_pin_and_never_retries_it
     window
         .read_with(&cx, |root, cx| {
             let dialog = root.remote_client.ui.pair.as_ref().unwrap();
-            assert!(dialog.state == pairing::PairState::Offline);
-            assert!(dialog.field.read(cx).value().0 == "001234");
+            assert!(dialog.state == pairing::PairState::HostOffline);
+            assert_eq!(
+                dialog.link_field().unwrap().read(cx).text(),
+                SAMPLE_PAIR_LINK
+            );
         })
         .unwrap();
     assert_eq!(fake.pairs.load(Ordering::SeqCst), 1);
@@ -3085,8 +3219,14 @@ fn popup_bars_and_colours_change_at_each_latency_boundary() {
         (500, 1, LinkQuality::Poor, theme::danger(), theme::danger()),
     ] {
         assert_eq!(LinkQuality::Good.after(ms), quality);
-        let status =
-            picker::connection_status(Connection::Connected, Some(ms), false, quality, "Studio");
+        let status = picker::connection_status(
+            Connection::Connected,
+            Some(ms),
+            None,
+            false,
+            quality,
+            "Studio",
+        );
         assert_eq!(status.mark, picker::LinkMark::Bars(bars));
         assert_eq!(status.mark_color, tone);
         assert_eq!(status.text_color, text_color);
@@ -3167,14 +3307,20 @@ fn popup_marks_cover_each_connection_state() {
             theme::muted(),
         ),
     ] {
-        let status =
-            picker::connection_status(connection, None, lacks_ping, LinkQuality::Good, "Studio");
+        let status = picker::connection_status(
+            connection,
+            None,
+            None,
+            lacks_ping,
+            LinkQuality::Good,
+            "Studio",
+        );
         assert_eq!(status.mark, mark);
         assert_eq!(status.mark_color, mark_color);
         assert_eq!(status.text_color, text_color);
         assert_eq!(
             status.text,
-            picker::connection_subtitle(connection, None, LinkQuality::Good, "Studio").0
+            picker::connection_subtitle(connection, None, None, LinkQuality::Good, "Studio").0
         );
     }
 }
@@ -3217,6 +3363,7 @@ fn latency_margins_are_shared_by_the_host_button_and_popup_and_reset_on_disconne
             let status = picker::connection_status(
                 Connection::Connected,
                 clients.latency("host"),
+                None,
                 false,
                 clients.link_quality("host"),
                 "Studio",
@@ -3273,6 +3420,7 @@ fn the_connected_row_shows_latency_once_a_sample_has_arrived() {
                 picker::connection_subtitle(
                     Connection::Connected,
                     latency,
+                    None,
                     LinkQuality::Good,
                     "Studio",
                 )
@@ -3415,7 +3563,7 @@ fn signing_out_closes_a_popup_opened_while_signed_in() {
     assert!(visual.debug_bounds("COMPUTER_PICKER_PANEL").is_none());
     visual.simulate_click(button.center(), Default::default());
     visual.run_until_parked();
-    assert!(visual.debug_bounds("COMPUTER_PICKER_SIGN_IN").is_some());
+    assert!(visual.debug_bounds("COMPUTER_PICKER_SETTINGS").is_some());
     assert!(visual.debug_bounds("COMPUTER_PICKER_REMOTE_ROW").is_none());
 }
 
@@ -3434,7 +3582,7 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
     ] {
         assert_eq!(picker::host_tone(connection, LinkQuality::Good), tone);
         assert_eq!(
-            picker::connection_subtitle(connection, None, LinkQuality::Good, "Studio").1,
+            picker::connection_subtitle(connection, None, None, LinkQuality::Good, "Studio").1,
             color
         );
     }
@@ -3478,7 +3626,7 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
                 Connection::Forgotten,
             ]
             .map(|connection| {
-                picker::connection_subtitle(connection, None, LinkQuality::Good, "Studio").0
+                picker::connection_subtitle(connection, None, None, LinkQuality::Good, "Studio").0
             });
             assert_eq!(labels, expected);
         });
@@ -3760,10 +3908,12 @@ fn signed_out_host_popup_lists_only_this_computer_and_opens_account() {
                 let panel = visual.debug_bounds("COMPUTER_PICKER_PANEL").unwrap();
                 assert!(panel.bottom() < button.top());
                 let this_row = visual.debug_bounds("COMPUTER_PICKER_ROW").unwrap();
-                let divider = visual.debug_bounds("COMPUTER_PICKER_DIVIDER").unwrap();
-                let sign_in = visual.debug_bounds("COMPUTER_PICKER_SIGN_IN").unwrap();
+                let divider = visual
+                    .debug_bounds("COMPUTER_PICKER_SETTINGS_DIVIDER")
+                    .unwrap();
+                let settings_row = visual.debug_bounds("COMPUTER_PICKER_SETTINGS").unwrap();
                 assert!(this_row.bottom() <= divider.top());
-                assert!(divider.bottom() <= sign_in.top());
+                assert!(divider.bottom() <= settings_row.top());
                 assert!(this_row.contains(
                     &visual
                         .debug_bounds("COMPUTER_PICKER_CHECK")
@@ -3778,17 +3928,14 @@ fn signed_out_host_popup_lists_only_this_computer_and_opens_account() {
                 for absent in [
                     "COMPUTER_PICKER_REMOTE_ROW",
                     "COMPUTER_ROW_ATTENTION",
-                    "COMPUTER_PICKER_ERROR",
-                    "COMPUTER_PICKER_ACTION_ERROR",
-                    "COMPUTER_PICKER_SETTINGS",
-                    "COMPUTER_PICKER_SETTINGS_DIVIDER",
+                    "COMPUTER_PICKER_DIVIDER",
                 ] {
                     assert!(visual.debug_bounds(absent).is_none(), "{absent}");
                 }
                 let detail = visual.debug_bounds("COMPUTER_PICKER_DETAIL").unwrap();
                 let name = visual.debug_bounds("COMPUTER_PICKER_NAME").unwrap();
                 assert!(this_row.contains(&detail.center()) && name.bottom() <= detail.top());
-                assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls);
+                assert!(fake.directory_calls.load(Ordering::SeqCst) >= calls);
                 store.update(&mut visual, |store, cx| {
                     store.revisions.shell_settings += 1;
                     cx.notify();
@@ -3807,21 +3954,19 @@ fn signed_out_host_popup_lists_only_this_computer_and_opens_account() {
                             .contains_focused(window, cx));
                     })
                     .unwrap();
-                assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls);
-                visual.simulate_click(sign_in.center(), Default::default());
+                visual.simulate_click(settings_row.center(), Default::default());
                 visual.run_until_parked();
                 assert!(visual.debug_bounds("COMPUTER_PICKER_PANEL").is_none());
-                assert!(visual.debug_bounds("ACCOUNT_STATUS_CARD").is_some());
+                assert!(visual.debug_bounds("REMOTE_STATUS_CARD").is_some());
                 window
                     .read_with(&visual, |root, _| {
                         assert_eq!(root.route, AppRoute::Settings);
                         assert_eq!(
                             root.settings_page.pane,
-                            crate::surfaces::settings::page::SettingsPane::Account
+                            crate::surfaces::settings::page::SettingsPane::Remote
                         );
                     })
                     .unwrap();
-                assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls);
                 assert_eq!(fake.enrolls.load(Ordering::SeqCst), 0);
             }
         });
@@ -3912,6 +4057,105 @@ fn settings_computers_refresh_retries_failures_and_disables_while_loading() {
 }
 
 #[test]
+fn legacy_remote_settings_wait_for_a_successful_directory_and_persist_fingerprints() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    let path = temp.path().join("settings.json");
+    std::fs::write(
+        &path,
+        r#"{
+        "remoteSidebars": {
+            "2": {"current":{"view":"active"},"lastView":"active","collapsedActiveGroups":["p"]},
+            "99": {"projectsOpen":false}
+        },
+        "paletteRecentRemotePlaces": {
+            "42":["chat:s","mission:m"],
+            "99":["chat:missing"],
+            "1111 2222 3333 4444 5555":["chat:other"]
+        }
+    }"#,
+    )
+    .unwrap();
+    let pending = crate::app_settings::AppSettings::load(&path).unwrap();
+    store.update(&mut cx, |store, _| store.settings = pending.clone());
+    for state in [RemoteState::Off, RemoteState::Paused] {
+        fake.status.lock().unwrap().state = state;
+        fake.fail_directory.store(true, Ordering::SeqCst);
+        clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+        cx.run_until_parked();
+        store.read_with(&cx, |store, _| {
+            assert_eq!(store.settings.remote_sidebars, pending.remote_sidebars);
+            assert_eq!(
+                store.settings.palette_recent_remote_places,
+                pending.palette_recent_remote_places
+            );
+            store.save_settings();
+        });
+        let reloaded = crate::app_settings::AppSettings::load(&path).unwrap();
+        assert_eq!(reloaded.remote_sidebars, pending.remote_sidebars);
+        assert_eq!(
+            reloaded.palette_recent_remote_places,
+            pending.palette_recent_remote_places
+        );
+    }
+    let fingerprint = "300c 9c96 03b9 2a4b 39ed";
+    let host = Computer {
+        id: fingerprint.into(),
+        fingerprint: fingerprint.into(),
+        relay_host_id: Some("42".into()),
+        relay_host_aliases: vec!["2".into()],
+        ..computers()[1].clone()
+    };
+    *fake.computers.lock().unwrap() = vec![host.clone()];
+    fake.fail_directory.store(false, Ordering::SeqCst);
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
+    let migrated = crate::app_settings::AppSettings::load(&path).unwrap();
+    assert_eq!(migrated.remote_sidebars.len(), 1);
+    assert_eq!(
+        migrated.remote_sidebars[fingerprint],
+        pending.remote_sidebars["2"]
+    );
+    assert_eq!(migrated.palette_recent_remote_places.len(), 2);
+    assert_eq!(
+        migrated.palette_recent_places_for(Some(fingerprint)),
+        ["chat:s", "mission:m"]
+    );
+    assert_eq!(
+        migrated.palette_recent_places_for(Some("1111 2222 3333 4444 5555")),
+        ["chat:other"]
+    );
+    enable_front_page(&fake);
+    let window = add_window(&mut cx, &store, temp.path(), "migrated-remote-sidebar");
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.choose_computer(host, false, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, cx| {
+            let sidebar = root.remote_client.workspace().unwrap().sidebar.read(cx);
+            assert_eq!(
+                crate::app_settings::RemoteSidebarSettings::from_settings(
+                    sidebar.remote_settings.as_ref().unwrap()
+                ),
+                migrated.remote_sidebars[fingerprint]
+            );
+            assert_eq!(
+                root.current_subjects(),
+                vec![runner_core::protocol::window::Subject::RemoteChat {
+                    computer: fingerprint.into(),
+                    session: "s".into(),
+                }]
+            );
+        })
+        .unwrap();
+}
+
+#[test]
 fn account_sign_in_resumes_directory_refresh_and_signed_in_failures_remain_errors() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
@@ -3936,9 +4180,18 @@ fn account_sign_in_resumes_directory_refresh_and_signed_in_failures_remain_error
         clients.update(&mut cx, |clients, cx| clients.refresh(cx));
         fake.emit("daemon/reconnected", serde_json::json!({}));
         cx.run_until_parked();
-        assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls);
-        clients.read_with(&cx, |clients, _| assert!(clients.computers.is_empty()));
+        assert!(fake.directory_calls.load(Ordering::SeqCst) > calls);
+        clients.read_with(&cx, |clients, _| {
+            assert_eq!(clients.computers.len(), 1);
+            let saved = &clients.computers[0];
+            assert_eq!(saved.id, "host");
+            assert!(saved.paired);
+            assert!(!saved.online);
+            assert!(saved.relay_host_id.is_none());
+            assert!(saved.lan_endpoint.is_none() && saved.tailscale_endpoint.is_none());
+        });
 
+        let calls_before_sign_in = fake.directory_calls.load(Ordering::SeqCst);
         let status = RemoteStatus {
             state: remote_state,
             ..Default::default()
@@ -3947,7 +4200,10 @@ fn account_sign_in_resumes_directory_refresh_and_signed_in_failures_remain_error
         fake.fail_directory.store(false, Ordering::SeqCst);
         fake.emit("remote/status", serde_json::to_value(status).unwrap());
         cx.run_until_parked();
-        assert_eq!(fake.directory_calls.load(Ordering::SeqCst), calls + 1);
+        assert_eq!(
+            fake.directory_calls.load(Ordering::SeqCst),
+            calls_before_sign_in + 1
+        );
         clients.read_with(&cx, |clients, _| {
             assert_eq!(clients.computers.len(), 2);
             assert!(!clients.directory_error);
@@ -4391,21 +4647,41 @@ fn daemon_recovery_replaces_closed_remote_stream_without_taking_control_and_retr
 }
 
 #[test]
-fn pair_again_uses_current_directory_identity_and_replaces_pin_entry_when_it_changes() {
+fn pair_again_uses_current_directory_identity_and_replaces_link_entry_when_it_changes() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
     let (store, fake, clients) = fixture(&mut cx, temp.path());
+    let fp_a = "1111 1111 1111 1111 1111";
+    let fp_b = "2222 2222 2222 2222 2222";
+    let fp_c = "3333 3333 3333 3333 3333";
+    let fp_d = "4444 4444 4444 4444 4444";
+    let link_b =
+        "runner://pair?v=1&fp=22222222222222222222&k=secret-canary-0123456789&n=Studio&r=2";
+    let link_c =
+        "runner://pair?v=1&fp=33333333333333333333&k=secret-canary-0123456789&n=Studio&r=2";
+    let link_d =
+        "runner://pair?v=1&fp=44444444444444444444&k=secret-canary-0123456789&n=Studio&r=2";
+    let original = Computer {
+        id: fp_a.into(),
+        fingerprint: fp_a.into(),
+        relay_host_id: Some("2".into()),
+        ..computers()[1].clone()
+    };
+    fake.computers.lock().unwrap()[1] = original.clone();
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
     let window = add_window(&mut cx, &store, temp.path(), "identity-change");
     window
         .update(&mut cx, |root, window, cx| {
-            root.choose_computer(computers()[1].clone(), false, window, cx)
+            root.choose_computer(original.clone(), false, window, cx)
         })
         .unwrap();
     cx.run_until_parked();
     {
         let mut rows = fake.computers.lock().unwrap();
-        rows[1].fingerprint = "identity-B".into();
+        rows[1].id = fp_b.into();
+        rows[1].fingerprint = fp_b.into();
         rows[1].paired = false;
     }
     clients.update(&mut cx, |clients, cx| clients.refresh(cx));
@@ -4414,47 +4690,420 @@ fn pair_again_uses_current_directory_identity_and_replaces_pin_entry_when_it_cha
         .update(&mut cx, |root, window, cx| {
             assert_eq!(
                 root.remote_client.workspace().unwrap().computer.fingerprint,
-                "identity-B"
+                fp_a
             );
-            root.remote_client.open_computer_pair(
-                computers()[1].clone(),
+            let (_, entries) = root.remote_client.switch_computer_entries(cx);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[1].computer.id, fp_b);
+            assert!(entries[1].unpaired);
+            root.remote_client.open_computer_link_pair(
+                original,
                 pairing::Purpose::Open { new_window: false },
                 window,
                 cx,
             );
             let dialog = root.remote_client.ui.pair.as_ref().unwrap();
-            assert_eq!(dialog.computer.fingerprint, "identity-B");
-            let field = dialog.field.clone();
-            field.update(cx, |field, cx| {
-                field.replace_text_in_range(None, "001234", window, cx)
-            });
+            assert_eq!(dialog.computer.as_ref().unwrap().fingerprint, fp_b);
+            assert!(dialog.again);
+            let field = dialog.link_field().unwrap().clone();
+            field.update(cx, |field, cx| field.set_text(link_b, cx));
         })
         .unwrap();
-    fake.computers.lock().unwrap()[1].fingerprint = "identity-C".into();
+    {
+        let mut rows = fake.computers.lock().unwrap();
+        rows[1].id = fp_c.into();
+        rows[1].fingerprint = fp_c.into();
+    }
     clients.update(&mut cx, |clients, cx| clients.refresh(cx));
     cx.run_until_parked();
+    // Rotate C -> D on the host BEFORE submitting the link for C: submit must abort before
+    // forgetting or pairing, and refresh the dialog to D with an empty link field.
+    {
+        let mut rows = fake.computers.lock().unwrap();
+        rows[1].id = fp_d.into();
+        rows[1].fingerprint = fp_d.into();
+    }
     window
         .update(&mut cx, |root, window, cx| {
             let dialog = root.remote_client.ui.pair.as_ref().unwrap();
-            assert_eq!(dialog.computer.fingerprint, "identity-C");
-            assert!(dialog.field.read(cx).value().0.is_empty());
+            assert_eq!(dialog.computer.as_ref().unwrap().fingerprint, fp_c);
+            assert!(dialog.link_field().unwrap().read(cx).text().is_empty());
             assert!(dialog.state == pairing::PairState::Entry);
-            let field = dialog.field.clone();
-            field.update(cx, |field, cx| {
-                field.replace_text_in_range(None, "001234", window, cx)
-            });
-            root.remote_client.submit_computer_pin(window, cx);
+            let field = dialog.link_field().unwrap().clone();
+            field.update(cx, |field, cx| field.set_text(link_c, cx));
+            root.remote_client.submit_computer_link(window, cx);
         })
         .unwrap();
-    fake.computers.lock().unwrap()[1].fingerprint = "identity-D".into();
     cx.run_until_parked();
-    assert_eq!(fake.pairs.load(Ordering::SeqCst), 0);
+    assert!(
+        fake.pair_ops.lock().unwrap().is_empty(),
+        "stale link after host rotation must neither forget nor pair"
+    );
     window
-        .read_with(&cx, |root, cx| {
+        .update(&mut cx, |root, window, cx| {
             let dialog = root.remote_client.ui.pair.as_ref().unwrap();
-            assert_eq!(dialog.computer.fingerprint, "identity-D");
-            assert!(dialog.field.read(cx).value().0.is_empty());
+            assert_eq!(dialog.computer.as_ref().unwrap().fingerprint, fp_d);
+            assert!(dialog.link_field().unwrap().read(cx).text().is_empty());
+            assert!(dialog.state == pairing::PairState::Entry);
+            let field = dialog.link_field().unwrap().clone();
+            field.update(cx, |field, cx| field.set_text(link_d, cx));
+            root.remote_client.submit_computer_link(window, cx);
         })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*fake.pair_ops.lock().unwrap(), ["forget", "pair"]);
+    assert_eq!(fake.pairs.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.pair_links.lock().unwrap().last().unwrap().0, link_d);
+}
+
+#[test]
+fn pair_again_rejects_mismatched_self_and_wrong_origin_links_without_forgetting() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, clients) = fixture(&mut cx, temp.path());
+            let local_status = RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                host_id: Some("1".into()),
+                fingerprint: Some("aaaa aaaa aaaa aaaa aaaa".into()),
+                origin: runner_core::remote::DEFAULT_ORIGIN.into(),
+                ..Default::default()
+            };
+            *fake.status.lock().unwrap() = local_status.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_status = Some(local_status);
+                cx.notify();
+            });
+            clients.update(&mut cx, |clients, cx| {
+                clients.changed_identities.insert("host".into());
+                clients.refresh(cx);
+            });
+            cx.run_until_parked();
+            let target = fake.computers.lock().unwrap()[1].clone();
+            let window = add_window(&mut cx, &store, temp.path(), "pair-mismatch");
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.open_computer_link_pair(
+                        target.clone(),
+                        pairing::Purpose::PairOnly,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            let other_computer_link =
+                "runner://pair?v=1&fp=bbbbbbbbbbbbbbbbbbbb&k=secret-canary-0123456789&n=Work+Mac&r=99";
+            let wrong_relay_link =
+                "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=Studio&r=99";
+            let self_link =
+                "runner://pair?v=1&fp=aaaaaaaaaaaaaaaaaaaa&k=secret-canary-0123456789&n=Laptop&r=1";
+            let wrong_origin_link = "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=Studio&r=42&o=https://other.example";
+
+            for (bad_link, expected_state, expected_substrings) in [
+                (
+                    other_computer_link,
+                    pairing::PairState::TargetMismatch,
+                    &["Work Mac", "Studio"][..],
+                ),
+                (
+                    wrong_relay_link,
+                    pairing::PairState::TargetMismatch,
+                    &["Studio"][..],
+                ),
+                (
+                    wrong_origin_link,
+                    pairing::PairState::WrongOrigin,
+                    &["https://other.example"][..],
+                ),
+            ] {
+                window
+                    .update(&mut cx, |root, window, cx| {
+                        let field = root
+                            .remote_client
+                            .ui
+                            .pair
+                            .as_ref()
+                            .unwrap()
+                            .link_field()
+                            .unwrap()
+                            .clone();
+                        field.update(cx, |field, cx| field.set_text(bad_link, cx));
+                        root.remote_client.submit_computer_link(window, cx);
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                assert!(
+                    fake.pair_ops.lock().unwrap().is_empty(),
+                    "rejected link {bad_link} must never forget or pair"
+                );
+                window
+                    .read_with(&cx, |root, cx| {
+                        let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+                        assert_eq!(dialog.computer.as_ref().unwrap().name, "Studio");
+                        assert_eq!(dialog.state, expected_state);
+                        let msg = root
+                            .remote_client
+                            .pair_status_message(cx)
+                            .expect("status message must be rendered");
+                        assert!(
+                            !msg.contains("{other}")
+                                && !msg.contains("{computer}")
+                                && !msg.contains("{origin}"),
+                            "uninterpolated placeholder in {locale:?}: {msg}"
+                        );
+                        for expected in expected_substrings {
+                            assert!(
+                                msg.contains(expected),
+                                "expected {expected:?} in {locale:?} message: {msg}"
+                            );
+                        }
+                    })
+                    .unwrap();
+                let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                assert!(visual.debug_bounds("COMPUTER_PAIR_ERROR").is_some());
+            }
+
+            // Local-only stale target (relay_host_id = None, as returned by LocalDirectory::merge
+            // after the host leaves the account list): must abort before forgetting or pairing,
+            // both before and after clients.refresh().
+            fake.computers.lock().unwrap()[1].relay_host_id = None;
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+                    root.remote_client.submit_computer_link(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(
+                fake.pair_ops.lock().unwrap().is_empty(),
+                "local-only row (relay_host_id=None) must never forget or pair"
+            );
+            window
+                .read_with(&cx, |root, _| {
+                    let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+                    assert_eq!(dialog.computer.as_ref().unwrap().name, "Studio");
+                    assert!(dialog.again);
+                    assert_eq!(dialog.state, pairing::PairState::TargetMismatch);
+                })
+                .unwrap();
+
+            // Target removed completely from the account list: sync_computer_pair must keep the
+            // dialog bound to the target (never morph into standalone Add computer), and submit
+            // must abort before forgetting or pairing.
+            fake.computers.lock().unwrap().retain(|c| c.is_self);
+            clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+                    assert_eq!(dialog.computer.as_ref().unwrap().name, "Studio");
+                    assert!(dialog.again);
+                    assert!(dialog.target_missing);
+                    let field = dialog.link_field().unwrap().clone();
+                    field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+                    root.remote_client.submit_computer_link(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(
+                fake.pair_ops.lock().unwrap().is_empty(),
+                "disappeared target must never forget or pair"
+            );
+
+            // Disappearance on the daemon between opening and submitting (before clients.refresh):
+            // background check must abort on current=None without forgetting or pairing.
+            fake.computers.lock().unwrap().push(target.clone());
+            clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.open_computer_link_pair(
+                        target.clone(),
+                        pairing::Purpose::PairOnly,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            fake.computers.lock().unwrap().retain(|c| c.is_self);
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+                    root.remote_client.submit_computer_link(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(
+                fake.pair_ops.lock().unwrap().is_empty(),
+                "mid-flight disappearance before forget must never forget or pair"
+            );
+
+            // Restore target row and verify standalone Add computer still rejects self links.
+            fake.computers.lock().unwrap().push(target.clone());
+            clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client
+                        .open_add_computer(pairing::Purpose::PairOnly, window, cx);
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |field, cx| field.set_text(self_link, cx));
+                    root.remote_client.submit_computer_link(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(fake.pair_ops.lock().unwrap().is_empty());
+            window
+                .read_with(&cx, |root, _| {
+                    assert_eq!(
+                        root.remote_client.ui.pair.as_ref().unwrap().state,
+                        pairing::PairState::SelfPair
+                    );
+                })
+                .unwrap();
+
+            // Matching link on targeted Pair again succeeds with forget -> pair.
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.open_computer_link_pair(
+                        target.clone(),
+                        pairing::Purpose::PairOnly,
+                        window,
+                        cx,
+                    );
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+                    root.remote_client.submit_computer_link(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(*fake.pair_ops.lock().unwrap(), ["forget", "pair"]);
+            assert_eq!(fake.pairs.load(Ordering::SeqCst), 1);
+        });
+    }
+}
+
+#[test]
+fn standalone_add_computer_keeps_input_and_resets_after_offline_4409() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    let window = add_window(&mut cx, &store, temp.path(), "standalone-offline-reset");
+    *fake.refusal.lock().unwrap() = Some("Remote route closed: offline (4409).".into());
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client
+                .open_add_computer(pairing::Purpose::PairOnly, window, cx);
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+            assert!(dialog.computer.is_none());
+            assert!(dialog.state == pairing::PairState::HostOffline);
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+
+    // Clearing the link must reset to Entry and keep the input visible (never collapse to TargetOffline).
+    window
+        .update(&mut cx, |root, _, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |field, cx| field.set_text("", cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+            assert!(dialog.state == pairing::PairState::Entry);
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+
+    // Pasting a replacement link now pairs normally.
+    *fake.refusal.lock().unwrap() = None;
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fake.pairs.load(Ordering::SeqCst), 2);
+    window
+        .read_with(&cx, |root, _| assert!(root.remote_client.ui.pair.is_none()))
         .unwrap();
 }
 
@@ -4988,17 +5637,23 @@ fn pair_then_open_connects_when_follow_pushes_without_a_new_connection_event() {
     window
         .update(&mut cx, |root, window, cx| {
             let computer = fake.computers.lock().unwrap()[1].clone();
-            root.remote_client.open_computer_pair(
+            root.remote_client.open_computer_link_pair(
                 computer,
                 pairing::Purpose::Open { new_window: false },
                 window,
                 cx,
             );
-            let field = root.remote_client.ui.pair.as_ref().unwrap().field.clone();
-            field.update(cx, |field, cx| {
-                field.replace_text_in_range(None, "001234", window, cx)
-            });
-            root.remote_client.submit_computer_pin(window, cx);
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+            root.remote_client.submit_computer_link(window, cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -5088,12 +5743,12 @@ fn duplicate_incoming_keys_keep_separate_device_rows_and_revoke_menus() {
                 assert_eq!(row.devices[0].fingerprint, key);
                 assert!(root
                     .remote_client
-                    .computer_menu(row.computer, &row.devices, cx)
+                    .computer_menu(row.computer, &row.devices, true, cx)
                     .is_some());
             }
             let menus = root.remote_client.ui.menus.borrow();
-            assert!(menus.contains_key("first-key-first-key-false"));
-            assert!(menus.contains_key("second-key-second-key-false"));
+            assert!(menus.keys().any(|k| k.contains("first-key")));
+            assert!(menus.keys().any(|k| k.contains("second-key")));
         })
         .unwrap();
 }
@@ -5955,6 +6610,7 @@ fn switching_computers_restores_each_hosts_saved_sidebar_view() {
     let other = Computer {
         id: "other".into(),
         name: "Mini".into(),
+        relay_host_id: Some("43".into()),
         ..computers()[1].clone()
     };
     fake.computers.lock().unwrap().push(other.clone());
@@ -6642,17 +7298,23 @@ fn pairing_again_restores_existing_windows_follow_and_replaces_its_terminal() {
         *fake.snapshot.lock().unwrap() = b"newly paired snapshot".to_vec();
         window
             .update(&mut cx, |root, window, cx| {
-                root.remote_client.open_computer_pair(
+                root.remote_client.open_computer_link_pair(
                     computers()[1].clone(),
                     pairing::Purpose::Open { new_window: false },
                     window,
                     cx,
                 );
-                let field = root.remote_client.ui.pair.as_ref().unwrap().field.clone();
-                field.update(cx, |field, cx| {
-                    field.replace_text_in_range(None, "001234", window, cx)
-                });
-                root.remote_client.submit_computer_pin(window, cx);
+                let field = root
+                    .remote_client
+                    .ui
+                    .pair
+                    .as_ref()
+                    .unwrap()
+                    .link_field()
+                    .unwrap()
+                    .clone();
+                field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
+                root.remote_client.submit_computer_link(window, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -8314,6 +8976,7 @@ fn remote_library_catalog_replies_are_scoped_to_host_and_connection_generation()
             other.id = "other-host".into();
             other.name = "Other host".into();
             other.fingerprint = "other-host-key".into();
+            other.relay_host_id = Some("43".into());
             fake.computers.lock().unwrap().push(other.clone());
             window
                 .update(&mut cx, |root, window, cx| {
@@ -12412,6 +13075,15 @@ fn settings_teardown_on_sign_out_reset_and_forget_lands_local() {
         );
 
         let action_selector = if reset {
+            window
+                .update(&mut visual, |root, _, cx| {
+                    root.settings_page
+                        .content_scroll
+                        .set_offset(point(px(0.), px(-400.)));
+                    cx.notify();
+                })
+                .unwrap();
+            visual.run_until_parked();
             "REMOTE_RESET_IDENTITY"
         } else {
             "ACCOUNT_SIGN_OUT"
@@ -12495,6 +13167,7 @@ fn settings_teardown_on_sign_out_reset_and_forget_lands_local() {
         other.id = "other".into();
         other.name = "Mini".into();
         other.fingerprint = "other-key".into();
+        other.relay_host_id = Some("43".into());
         list.push(other);
     }
     clients.update(&mut cx, |clients, cx| clients.refresh(cx));
@@ -12921,6 +13594,15 @@ fn settings_escape_lets_dialogs_editors_and_recordings_consume_first() {
             .read_with(visual, |root, _| !root.remote_settings_busy())
             .unwrap()
     });
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.settings_page
+                .content_scroll
+                .set_offset(point(px(0.), px(-400.)));
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
     let reset_btn = visual.debug_bounds("REMOTE_RESET_IDENTITY").unwrap();
     visual.simulate_click(reset_btn.center(), Default::default());
     visual.run_until_parked();
@@ -17500,4 +18182,755 @@ fn offline_directory_reconnect_and_daemon_blip_preserve_confirmed_host_states() 
         clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Connected
             && v.debug_bounds("REMOTE_RECONNECTING_PILL").is_none()
     });
+}
+
+#[test]
+fn direct_failures_stay_neutral_and_route_switches_or_disconnects_clear_stale_snapshots() {
+    use runner_core::remote::{DirectEndpoint, RouteKind};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    let path = temp.path().join("settings.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "remoteSidebars": { "2": {"current":{"view":"active"}} },
+            "paletteRecentRemotePlaces": { "42": ["chat:s"] }
+        }"#,
+    )
+    .unwrap();
+    let pending = crate::app_settings::AppSettings::load(&path).unwrap();
+    store.update(&mut cx, |store, _| store.settings = pending.clone());
+
+    let fp = "300c 9c96 03b9 2a4b 39ed".to_string();
+    let local_fallback = Computer {
+        id: fp.clone(),
+        fingerprint: fp.clone(),
+        relay_host_id: None,
+        name: "Studio".into(),
+        online: true,
+        paired: true,
+        is_self: false,
+        lan_endpoint: Some(DirectEndpoint {
+            address: "192.168.1.42".into(),
+            port: 41920,
+        }),
+        available_routes: vec![RouteKind::Lan],
+        active_route: Some(RouteKind::Relay),
+        active_rtt_ms: Some(42),
+        ..Default::default()
+    };
+    *fake.computers.lock().unwrap() = vec![local_fallback];
+    fake.status.lock().unwrap().state = RemoteState::Connected {
+        since: chrono::Utc::now(),
+    };
+
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
+
+    // 1. Offline local-only fallback while signed in (no is_self / relay_host_id) must preserve pending legacy IDs.
+    store.read_with(&cx, |store, _| {
+        assert_eq!(store.settings.remote_sidebars, pending.remote_sidebars);
+        assert_eq!(
+            store.settings.palette_recent_remote_places,
+            pending.palette_recent_remote_places
+        );
+    });
+
+    // 2. Switching route clears stale latency & link quality from previous route.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": fp, "state": "connected", "route": "relay"}),
+    );
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": fp, "ms": 420, "route": "relay"}),
+    );
+    cx.run_until_parked();
+    clients.read_with(&cx, |clients, _| {
+        assert_eq!(clients.active_route(&fp), Some(RouteKind::Relay));
+        assert_eq!(clients.latency(&fp), Some(420));
+        assert_eq!(clients.link_quality(&fp), LinkQuality::Slow);
+    });
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": fp, "state": "connected", "route": "lan"}),
+    );
+    cx.run_until_parked();
+    clients.read_with(&cx, |clients, _| {
+        assert_eq!(clients.active_route(&fp), Some(RouteKind::Lan));
+        assert_eq!(clients.latency(&fp), None);
+        assert_eq!(clients.link_quality(&fp), LinkQuality::Good);
+        let row = clients.computers.iter().find(|r| r.id == fp).unwrap();
+        assert_eq!(row.active_route, Some(RouteKind::Lan));
+        assert_eq!(row.active_rtt_ms, None);
+    });
+
+    // 3. Disconnect with a neutral direct failure clears active_route/RTT (no resurrection) and NEVER classifies Revoked.
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": fp, "ms": 3, "route": "lan"}),
+    );
+    cx.run_until_parked();
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({
+            "computer": fp,
+            "state": "offline",
+            "error": "Local network route unavailable."
+        }),
+    );
+    cx.run_until_parked();
+    clients.read_with(&cx, |clients, _| {
+        assert_eq!(clients.connection(&fp), Connection::Offline);
+        assert_ne!(clients.connection(&fp), Connection::Revoked);
+        assert_eq!(clients.active_route(&fp), None);
+        assert_eq!(clients.latency(&fp), None);
+        let row = clients.computers.iter().find(|r| r.id == fp).unwrap();
+        assert!(
+            row.paired,
+            "neutral direct failure must never mark row unpaired"
+        );
+        assert_eq!(row.active_route, None);
+        assert_eq!(row.active_rtt_ms, None);
+    });
+}
+
+#[test]
+fn relay_pin_pairing_dialog_covers_entry_wrong_pin_locked_no_pin_and_use_pairing_link() {
+    use gpui::EntityInputHandler as _;
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, clients) = fixture(&mut cx, temp.path());
+            fake.computers.lock().unwrap()[1].paired = false;
+            fake.computers.lock().unwrap()[1].lan_endpoint =
+                Some(runner_core::remote::DirectEndpoint {
+                    address: "192.168.1.42".into(),
+                    port: 41920,
+                });
+            clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+            cx.run_until_parked();
+            let window = add_window(&mut cx, &store, temp.path(), "pin-pair");
+            window
+                .update(&mut cx, |root, _, cx| {
+                    root.route = crate::AppRoute::Settings;
+                    root.settings_page.pane = crate::surfaces::settings::page::SettingsPane::Remote;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            // 1. Clicking Pair with PIN in Computers table opens PIN modal with fingerprint & Use pairing link.
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            let pair_action = visual.debug_bounds("COMPUTER_PAIR_ACTION").unwrap();
+            visual.simulate_click(pair_action.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PIN_INPUT").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_FINGERPRINT").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_USE_LINK").is_some());
+
+            // 2. Wrong PIN clears boxes, marks invalid, shows error, and sends only one attempt.
+            *fake.refusal.lock().unwrap() = Some("wrongPin".into());
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .pin_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| {
+                        f.replace_text_in_range(None, "000000", window, cx)
+                    });
+                    root.remote_client.submit_computer_pin(window, cx);
+                    root.remote_client.submit_computer_pin(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(fake.pairs.load(Ordering::SeqCst), 1);
+            window
+                .read_with(&cx, |root, cx| {
+                    let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+                    assert_eq!(dialog.state, pairing::PairState::WrongPin);
+                    let field = dialog.pin_field().unwrap().read(cx);
+                    assert!(field.value().0.is_empty());
+                    assert!(field.invalid);
+                })
+                .unwrap();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_ERROR").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PIN_INPUT").is_some());
+
+            // 3. Locked state hides PIN boxes and leaves Use pairing link active.
+            *fake.refusal.lock().unwrap() = Some("pinLocked".into());
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .pin_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| {
+                        f.replace_text_in_range(None, "111111", window, cx)
+                    });
+                    root.remote_client.submit_computer_pin(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(fake.pairs.load(Ordering::SeqCst), 2);
+            window
+                .read_with(&cx, |root, _| {
+                    assert_eq!(
+                        root.remote_client.ui.pair.as_ref().unwrap().state,
+                        pairing::PairState::Locked
+                    );
+                })
+                .unwrap();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PIN_INPUT").is_none());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_ERROR").is_some());
+            let use_link = visual.debug_bounds("COMPUTER_PAIR_USE_LINK").unwrap();
+            visual.simulate_click(use_link.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PIN_INPUT").is_none());
+
+            // 4. Re-open PIN dialog -> NoPin state hides PIN boxes and leaves Use pairing link active.
+            *fake.refusal.lock().unwrap() = Some("noPin".into());
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let computer = fake.computers.lock().unwrap()[1].clone();
+                    root.remote_client.open_computer_pin_pair(
+                        computer,
+                        pairing::Purpose::PairOnly,
+                        window,
+                        cx,
+                    );
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .pin_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| {
+                        f.replace_text_in_range(None, "482913", window, cx)
+                    });
+                    root.remote_client.submit_computer_pin(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    assert_eq!(
+                        root.remote_client.ui.pair.as_ref().unwrap().state,
+                        pairing::PairState::NoPin
+                    );
+                })
+                .unwrap();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PIN_INPUT").is_none());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_USE_LINK").is_some());
+
+            // 5. Signing out while PIN dialog is open closes it even when a LAN endpoint is known.
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let computer = fake.computers.lock().unwrap()[1].clone();
+                    root.remote_client.open_computer_pin_pair(
+                        computer,
+                        pairing::Purpose::PairOnly,
+                        window,
+                        cx,
+                    );
+                    assert!(root.remote_client.ui.pair.as_ref().unwrap().is_pin());
+                    root.app_store.update(cx, |store, cx| {
+                        store.apply_remote_status(RemoteStatus::default(), true);
+                        cx.notify();
+                    });
+                    root.leave_other_computers_when_signed_out(window, cx);
+                    assert!(root.remote_client.ui.pair.is_none());
+                })
+                .unwrap();
+
+            // 6. Signed back in, submitting a valid PIN pairs cleanly via remote_pair.
+            *fake.refusal.lock().unwrap() = None;
+            store.update(&mut cx, |store, cx| {
+                store.apply_remote_status(
+                    RemoteStatus {
+                        state: RemoteState::Connected {
+                            since: chrono::Utc::now(),
+                        },
+                        host_id: Some("1".into()),
+                        ..Default::default()
+                    },
+                    false,
+                );
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let computer = fake.computers.lock().unwrap()[1].clone();
+                    root.remote_client.open_computer_pin_pair(
+                        computer,
+                        pairing::Purpose::PairOnly,
+                        window,
+                        cx,
+                    );
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .pin_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| {
+                        f.replace_text_in_range(None, "482913", window, cx)
+                    });
+                    root.remote_client.submit_computer_pin(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    assert!(root.remote_client.ui.pair.is_none());
+                })
+                .unwrap();
+            assert!(fake.computers.lock().unwrap()[1].paired);
+            assert_eq!(fake.pair_ops.lock().unwrap().last(), Some(&"pair_pin"));
+        });
+    }
+}
+
+#[test]
+fn offline_computer_use_pairing_link_opens_targeted_lan_link_entry_with_fingerprint_validation() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, clients) = fixture(&mut cx, temp.path());
+            {
+                let mut rows = fake.computers.lock().unwrap();
+                rows[1].online = false;
+                rows[1].paired = false;
+            }
+            clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+            cx.run_until_parked();
+
+            let window = add_window(&mut cx, &store, temp.path(), "offline-use-link");
+            // 1. Opening pairing for a relay-offline computer gates PIN submission in TargetOffline.
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let target = fake.computers.lock().unwrap()[1].clone();
+                    root.remote_client.open_computer_pair(
+                        target,
+                        pairing::Purpose::PairOnly,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            window
+                .read_with(&cx, |root, _| {
+                    let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+                    assert!(dialog.is_pin());
+                    assert_eq!(dialog.state, pairing::PairState::TargetOffline);
+                })
+                .unwrap();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PIN_INPUT").is_none());
+            let use_link = visual
+                .debug_bounds("COMPUTER_PAIR_USE_LINK")
+                .expect("offline PIN modal must offer Use pairing link");
+
+            // 2. Clicking Use pairing link switches to targeted link entry (not TargetOffline).
+            visual.simulate_click(use_link.center(), Default::default());
+            cx.run_until_parked();
+            assert!(
+                visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some(),
+                "Use pairing link on a relay-offline host must show the link input"
+            );
+            window
+                .read_with(&cx, |root, cx| {
+                    let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+                    assert!(!dialog.is_pin());
+                    assert_eq!(dialog.state, pairing::PairState::Entry);
+                    assert_eq!(
+                        dialog.computer.as_ref().unwrap().fingerprint,
+                        "630d cd29 66c4 3366 9112"
+                    );
+                    assert!(dialog.link_field().unwrap().read(cx).text().is_empty());
+                })
+                .unwrap();
+
+            // 3. Mismatched LAN link is rejected by target fingerprint validation without pairing.
+            let wrong_host_lan_link = "runner://pair?v=1&fp=bbbbbbbbbbbbbbbbbbbb&k=secret-canary-0123456789&n=Other&lan=192.168.1.99";
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| f.set_text(wrong_host_lan_link, cx));
+                    root.remote_client.submit_computer_link(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(fake.pairs.load(Ordering::SeqCst), 0);
+            window
+                .read_with(&cx, |root, _| {
+                    assert_eq!(
+                        root.remote_client.ui.pair.as_ref().unwrap().state,
+                        pairing::PairState::TargetMismatch
+                    );
+                })
+                .unwrap();
+
+            // 4. Matching LAN-only link pairs even while the relay listing says offline.
+            let matching_lan_link = "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=Studio&lan=192.168.1.50";
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| f.set_text(matching_lan_link, cx));
+                    root.remote_client.submit_computer_link(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(fake.pairs.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                fake.pair_links.lock().unwrap().last().unwrap().0,
+                matching_lan_link
+            );
+            window
+                .read_with(&cx, |root, _| {
+                    assert!(root.remote_client.ui.pair.is_none());
+                })
+                .unwrap();
+
+            // 5. Direct row-menu path (`open_computer_explicit_link_pair`) on an offline host also opens Entry.
+            fake.computers.lock().unwrap()[1].paired = false;
+            clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let target = fake.computers.lock().unwrap()[1].clone();
+                    root.remote_client.open_computer_explicit_link_pair(
+                        target,
+                        pairing::Purpose::PairOnly,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+                    assert!(!dialog.is_pin());
+                    assert_eq!(dialog.state, pairing::PairState::Entry);
+                })
+                .unwrap();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+        });
+    }
+}
+
+#[test]
+fn forgotten_lan_only_peer_re_pairs_from_remaining_window_and_retry_survives_forgetting_last_row() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    let lan_fp = "630d cd29 66c4 3366 9112".to_owned();
+    let lan_peer = Computer {
+        id: lan_fp.clone(),
+        fingerprint: lan_fp.clone(),
+        name: "LAN Studio".into(),
+        online: true,
+        paired: true,
+        relay_host_id: None,
+        lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+            address: "192.168.1.50".into(),
+            port: 41920,
+        }),
+        available_routes: vec![RouteKind::Lan],
+        ..Default::default()
+    };
+    let self_row = fake.computers.lock().unwrap()[0].clone();
+    *fake.computers.lock().unwrap() = vec![self_row, lan_peer.clone()];
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
+
+    let window = add_window(&mut cx, &store, temp.path(), "forgotten-lan-window");
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.choose_computer(lan_peer.clone(), false, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // 1. Should-fix 6: Another window forgets the LAN-only peer, removing its only local row.
+    clients.update(&mut cx, |clients, _| {
+        clients.send(Command::Forget(lan_fp.clone()));
+    });
+    cx.run_until_parked();
+    assert!(
+        !fake
+            .computers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.id == lan_fp),
+        "forgetting a LAN-only peer removes its sole local row"
+    );
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_computer_pair(
+                lan_peer.clone(),
+                pairing::Purpose::Open { new_window: false },
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .expect("Pair on forgotten LAN-only peer must open link entry");
+            assert!(!dialog.is_pin());
+            assert_eq!(dialog.state, pairing::PairState::Entry);
+            assert!(dialog.allow_missing_target);
+            assert!(!dialog.target_missing);
+        })
+        .unwrap();
+
+    // Wrong-host fingerprint is still rejected even when the local row is gone.
+    let wrong_link =
+        "runner://pair?v=1&fp=bbbbbbbbbbbbbbbbbbbb&k=secret-canary-0123456789&n=Other&lan=192.168.1.99";
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(wrong_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            assert_eq!(
+                root.remote_client.ui.pair.as_ref().unwrap().state,
+                pairing::PairState::TargetMismatch
+            );
+        })
+        .unwrap();
+    assert_eq!(fake.pairs.load(Ordering::SeqCst), 0);
+
+    // Expired link fails with Expired while keeping the dialog open and bound.
+    let matching_link =
+        "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=LAN+Studio&lan=192.168.1.50";
+    *fake.refusal.lock().unwrap() = Some("wrongPin".into());
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(matching_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+            assert_eq!(dialog.state, pairing::PairState::Expired);
+            assert!(!dialog.target_missing);
+        })
+        .unwrap();
+
+    // Fresh matching link pairs cleanly.
+    *fake.refusal.lock().unwrap() = None;
+    let fresh_link =
+        "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-9876543210&n=LAN+Studio&lan=192.168.1.50";
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(fresh_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.ui.pair.is_none());
+        })
+        .unwrap();
+
+    // 2. Plausible 6b: Targeted `again=true` submission forgets the peer's last local row and
+    //    fails on the first link; retrying with a fresh link must succeed without re-forgetting
+    //    or failing on the missing local row.
+    fake.pair_ops.lock().unwrap().clear();
+    {
+        let mut rows = fake.computers.lock().unwrap();
+        let row = rows.iter_mut().find(|r| r.id == lan_fp).unwrap();
+        row.relay_host_id = None;
+        row.lan_endpoint = Some(runner_core::remote::DirectEndpoint {
+            address: "192.168.1.50".into(),
+            port: 41920,
+        });
+        row.paired = true;
+        row.online = true;
+    }
+    clients.update(&mut cx, |clients, cx| {
+        clients
+            .connections
+            .insert(lan_fp.clone(), Connection::Revoked);
+        clients.refresh(cx);
+    });
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_computer_link_pair(
+                lan_peer.clone(),
+                pairing::Purpose::PairOnly,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+            assert!(dialog.again);
+            assert!(!dialog.allow_missing_target);
+        })
+        .unwrap();
+
+    *fake.refusal.lock().unwrap() = Some("wrongPin".into());
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(matching_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*fake.pair_ops.lock().unwrap(), ["forget", "pair"]);
+    assert!(
+        !fake
+            .computers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.id == lan_fp),
+        "first targeted submit forgot and removed the last local row"
+    );
+    window
+        .read_with(&cx, |root, _| {
+            let dialog = root.remote_client.ui.pair.as_ref().unwrap();
+            assert_eq!(dialog.state, pairing::PairState::Expired);
+            assert!(
+                !dialog.again,
+                "retry must not re-forget an already-forgotten row"
+            );
+            assert!(
+                dialog.allow_missing_target,
+                "retry must allow the missing local row while keeping fingerprint validation"
+            );
+            assert!(!dialog.target_missing);
+        })
+        .unwrap();
+
+    // Retry with a fresh matching link succeeds without calling forget again.
+    *fake.refusal.lock().unwrap() = None;
+    window
+        .update(&mut cx, |root, window, cx| {
+            let field = root
+                .remote_client
+                .ui
+                .pair
+                .as_ref()
+                .unwrap()
+                .link_field()
+                .unwrap()
+                .clone();
+            field.update(cx, |f, cx| f.set_text(fresh_link, cx));
+            root.remote_client.submit_computer_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*fake.pair_ops.lock().unwrap(), ["forget", "pair", "pair"]);
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.ui.pair.is_none());
+        })
+        .unwrap();
+
+    // 3. Rejected #7 nit: "no reachable route" maps to NoRelayRoute and sets the right validation message.
+    assert_eq!(
+        pairing::PairState::refusal("This pairing link has no reachable route.", false),
+        pairing::PairState::NoRelayRoute
+    );
 }

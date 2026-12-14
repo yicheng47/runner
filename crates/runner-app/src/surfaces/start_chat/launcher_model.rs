@@ -29,10 +29,67 @@ pub(crate) struct RecentStore {
 
 const FILE: &str = "launcher-recent.json";
 
+fn merge_recent_entries(existing: &mut Vec<RecentEntry>, incoming: Vec<RecentEntry>) {
+    for item in incoming {
+        if let Some(current) = existing.iter_mut().find(|entry| entry.key == item.key) {
+            current.used_at = match (current.used_at, item.used_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+        } else {
+            existing.push(item);
+        }
+    }
+    existing.sort_by_key(|a| std::cmp::Reverse(a.used_at));
+}
+
+fn merge_recent_crews(existing: &mut Vec<RecentCrew>, incoming: Vec<RecentCrew>) {
+    for item in incoming {
+        if let Some(current) = existing.iter_mut().find(|crew| crew.id == item.id) {
+            current.used_at = current.used_at.max(item.used_at);
+        } else {
+            existing.push(item);
+        }
+    }
+    existing.sort_by_key(|a| std::cmp::Reverse(a.used_at));
+}
+
+fn migrate_remote_keys<T>(
+    entries: &mut BTreeMap<String, Vec<T>>,
+    merge: impl Fn(&mut Vec<T>, Vec<T>),
+) -> bool {
+    let legacy: Vec<_> = entries
+        .extract_if(.., |key, _| {
+            key.strip_prefix("remote:")
+                .and_then(|key| key.split_once(':'))
+                .is_some_and(|(id, fp)| {
+                    id.parse::<u64>().is_ok() && runner_core::remote::valid_fingerprint(fp)
+                })
+        })
+        .collect();
+    if legacy.is_empty() {
+        return false;
+    }
+    for (key, value) in legacy {
+        let (_, fingerprint) = key.rsplit_once(':').unwrap();
+        let target = entries.entry(format!("remote:{fingerprint}")).or_default();
+        merge(target, value);
+    }
+    true
+}
+
 impl RecentStore {
     pub(crate) fn load(directory: &Path) -> Self {
         if let Ok(text) = fs::read_to_string(directory.join(FILE)) {
-            return serde_json::from_str(&text).unwrap_or_default();
+            let mut store: Self = serde_json::from_str(&text).unwrap_or_default();
+            let computers = migrate_remote_keys(&mut store.computers, merge_recent_entries);
+            let crews = migrate_remote_keys(&mut store.crews, merge_recent_crews);
+            if computers || crews {
+                let _ = store.save(directory);
+            }
+            return store;
         }
         let mut store = Self::default();
         if let Ok(text) = fs::read_to_string(directory.join("start-chat-recent-runtimes")) {
@@ -377,6 +434,99 @@ mod tests {
             ["Coder", "Codex", "Team codex", "Decode"]
         );
     }
+    #[test]
+    fn v021_remote_launcher_history_uses_the_embedded_fingerprint_without_a_relay_list() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE);
+        fs::write(
+            &path,
+            r#"{
+            "computers": {
+                "local":[{"key":{"Agent":"codex"},"used_at":1}],
+                "remote:2:300c 9c96 03b9 2a4b 39ed":[{"key":{"Role":"reviewer"},"used_at":2},{"key":{"Agent":"codex"},"used_at":6}],
+                "remote:9:300c 9c96 03b9 2a4b 39ed":[{"key":{"Role":"coder"},"used_at":8},{"key":{"Role":"reviewer"},"used_at":4}],
+                "remote:4:1111 2222 3333 4444 5555":[{"key":{"Role":"legacy"},"used_at":3}],
+                "remote:1111 2222 3333 4444 5555":[{"key":{"Role":"current"},"used_at":7}]
+            },
+            "crews": {
+                "remote:2:300c 9c96 03b9 2a4b 39ed":[{"id":"duo","used_at":3}],
+                "remote:9:300c 9c96 03b9 2a4b 39ed":[{"id":"trio","used_at":9},{"id":"duo","used_at":6}],
+                "remote:4:1111 2222 3333 4444 5555":[{"id":"old","used_at":4}],
+                "remote:1111 2222 3333 4444 5555":[{"id":"new","used_at":5}]
+            }
+        }"#,
+        )
+        .unwrap();
+        let store = RecentStore::load(directory.path());
+        let host = "remote:300c 9c96 03b9 2a4b 39ed";
+        let merged = "remote:1111 2222 3333 4444 5555";
+        assert_eq!(
+            store
+                .entries(host)
+                .iter()
+                .map(|e| (&e.key, e.used_at))
+                .collect::<Vec<_>>(),
+            vec![
+                (&EntryKey::Role("coder".into()), Some(8)),
+                (&EntryKey::Agent("codex".into()), Some(6)),
+                (&EntryKey::Role("reviewer".into()), Some(4)),
+            ]
+        );
+        assert_eq!(
+            store
+                .crews(host)
+                .iter()
+                .map(|c| (c.id.as_str(), c.used_at))
+                .collect::<Vec<_>>(),
+            vec![("trio", 9), ("duo", 6)]
+        );
+        assert_eq!(
+            store
+                .entries(merged)
+                .iter()
+                .map(|e| (&e.key, e.used_at))
+                .collect::<Vec<_>>(),
+            vec![
+                (&EntryKey::Role("current".into()), Some(7)),
+                (&EntryKey::Role("legacy".into()), Some(3)),
+            ]
+        );
+        assert_eq!(
+            store
+                .crews(merged)
+                .iter()
+                .map(|c| (c.id.as_str(), c.used_at))
+                .collect::<Vec<_>>(),
+            vec![("new", 5), ("old", 4)]
+        );
+        assert_eq!(store.entries("local")[0].used_at, Some(1));
+        let reloaded = RecentStore::load(directory.path());
+        assert_eq!(reloaded.computers.len(), 3);
+        assert_eq!(reloaded.crews.len(), 2);
+        assert_eq!(
+            reloaded
+                .entries(merged)
+                .iter()
+                .map(|e| (&e.key, e.used_at))
+                .collect::<Vec<_>>(),
+            vec![
+                (&EntryKey::Role("current".into()), Some(7)),
+                (&EntryKey::Role("legacy".into()), Some(3)),
+            ]
+        );
+        assert_eq!(
+            reloaded
+                .crews(merged)
+                .iter()
+                .map(|c| (c.id.as_str(), c.used_at))
+                .collect::<Vec<_>>(),
+            vec![("new", 5), ("old", 4)]
+        );
+        let saved: RecentStore = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.crews(host)[0].used_at, 9);
+        assert_eq!(saved.crews(host)[1].used_at, 6);
+    }
+
     #[test]
     fn migration_preserves_order_and_computers_are_isolated() {
         let directory = tempfile::tempdir().unwrap();

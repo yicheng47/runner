@@ -7,11 +7,11 @@ Signed-off designs (`YeelinksCo/yeelinks_design` `main` @ `d452bc3`):
 - Desktop: `runner/desktop/specs/954-tailscale-remote-access.pen` (`Board 1` `N5m6c`, `Board 2` `fUwcy`, `Board 3` `HFFNi`).
 - iOS companion contract: `runner/ios/specs/111-tailscale-remote-access.pen` (`Board 1` `lbAv5`, `Board 2` `nyFun`, `Board 3` `rbntm`).
 
-The pairing link drawn in the `Pair a device` (`NeCv9`) and `Add computer` (`PmRdY`) modals (`runner://pair?host=…&fp=2f4b9d01&code=7K9M-2Q4P`) predates the spec; the link format in [Unified zero-PIN pairing](../../features/954-tailscale-remote-access.md#3-unified-zero-pin-pairing-runnerpair--runner-remote-pair-phase-2a) wins.
+The pairing link drawn in the `Pair a device` (`NeCv9`) and `Add computer` (`PmRdY`) modals (`runner://pair?host=…&fp=2f4b9d01&code=7K9M-2Q4P`) predates the spec; the link format in [Pairing: One-Time Links & QR plus Relay PIN](../../features/954-tailscale-remote-access.md#3-pairing-one-time-links--qr-runnerpair-plus-relay-pin-1691-phase-2a) wins.
 
 ## Pull requests
 
-Phase 2a lands as three pull requests, B–D, alongside A, a fix of #1041 that ships on its own (Jason, 2026-12-11). A merged into `main` as [#1676](https://github.com/yicheng47/runner/pull/1676); D extends the close reason it added. B–D target the [umbrella branch](#umbrella-branch), not `main`. Each is a mission of its own: every one has checks to run in the app, so each runs in the neon trio unless Jason picks another crew when he approves it. Each mission's brief points at its section below.
+Phase 2a lands as four pull requests, B–E, alongside A, a fix of #1041 that ships on its own (Jason, 2026-12-11; E added for #1691 on 2026-12-13). A merged into `main` as [#1676](https://github.com/yicheng47/runner/pull/1676); D extends the close reason it added. B–E target the [umbrella branch](#umbrella-branch), not `main`. Each is a mission of its own: every one has checks to run in the app, so each runs in the neon trio unless Jason picks another crew when he approves it. Each mission's brief points at its section below.
 
 | PR | Branch | Issue links | Labels | Depends on |
 | --- | --- | --- | --- | --- |
@@ -19,10 +19,11 @@ Phase 2a lands as three pull requests, B–D, alongside A, a fix of #1041 that s
 | [B. Fingerprint keying and local computer list](#pr-b--fingerprint-keying-and-local-computer-list) | `feat/1640-fingerprint-keying` | `Refs #1640`, `Refs #954` | `risk-medium`, `core-review` | — |
 | [C. Pairing without a PIN](#pr-c--pairing-without-a-pin) | `feat/1640-pairing-links` | `Refs #1640` | `risk-high`, `core-review` | B |
 | [D. Local network route](#pr-d--local-network-route) | `feat/1640-lan-route` | `Refs #1640`, `Refs #954` | `risk-high`, `core-review` | C |
+| [E. Relay PIN pairing](#pr-e--relay-pin-pairing-1691) | `feat/1691-relay-pin` | `Refs #1691`, `Refs #954` | `risk-high`, `core-review` | D |
 
 B is `risk-medium` (Jason, 2026-12-11): it re-keys every remote path, but changes nothing between machines, touches no pairing keys and no database, and its only migration is of settings that rebuild themselves.
 
-Order: B, C and D run in that order, each branched from the umbrella once the one before it has merged into it. D needs C, because its account-free check pairs by link. Phase 2b (Tailscale, #954) follows on the same umbrella.
+Order: B, C, D and E run in that order, each branched from the umbrella once the one before it has merged into it. D needs C, because its account-free check pairs by link, and E builds on D's Routes card and multi-route client to restore relay-only PIN pairing. Phase 2b (Tailscale, #954) follows on the same umbrella.
 
 Release: the umbrella reaches users when it lands on `main`, so the desktop release that includes it ships together with the runner-ios builds that pair by link and use the LAN route ([runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111)). The iPhone app is in private beta and its releases ship with the desktop's, so older iPhone builds need not keep pairing (Jason, 2026-12-11). The `remote_routes_*` heartbeat fields from D need their allowlist in `yicheng47/runner-web` (`validateMeta()` in `worker/heartbeat.ts`, no D1 migration) before that release.
 
@@ -231,20 +232,69 @@ Two computers on the same Wi-Fi connect directly, with or without a Runner accou
 - **Leaving and returning to the Wi-Fi:** moving one Mac from the Wi-Fi to a phone hotspot moves it to the relay, and moving it back returns it to LAN.
 - **Windows:** turning **Local network** on shows the Windows Defender Firewall prompt, and a refused prompt shows as an error instead of a silent failure.
 
+## PR E — Relay PIN pairing (#1691)
+
+A computer signed in to the same Runner account can still pair over Runner relay with the host's 6-digit PIN when away from the host, while QR/one-time links remain the only pairing mechanism on direct routes (LAN, and later Tailscale).
+
+**Wire encoding (binding for `runner-ios#111`):**
+
+- `Kind::Pair` (`0x03`), Noise/CPace prologue `runner-pair-v1`: kept byte-for-byte from `0.21.x` as **relay PIN pairing** (96-byte body `sid[16] || Ya[32] || Noise_XXpsk3_msg1[48]`). Accepted only on the authenticated Runner relay; direct listeners refuse `0x03` with `Reject::BadHandshake` before touching identity, trust, Noise or CPace.
+- `Kind::PairLink` (`0x08`), Noise/CPace prologue `runner-pair-link-v1`: additive opener for **one-time QR/link pairing** on every route (LAN, Tailscale, Relay), with the same 96-byte opener layout and unchanged `Kind::PairReply` (`0x04`) and `Kind::PairFinish` (`0x05`). Because `Noise_XXpsk3` mixes the ephemeral key into the cipher state on message 1, rewriting byte 0 from `0x03` to `0x08` (or vice versa) is rejected immediately with `BadHandshake` on the host side even if both peers knew the same secret.
+
+**Host and relay (`crates/runner-core`, `crates/runner-daemon`):**
+
+- Restore `PinError`, `validate_pin_format`, `is_weak_pin`, `RemoteTrust::{pin_set, pin_locked}`, and `remote_set_pin`, `remote_unlock_pin`, `remote_pair` in `crates/runner-core`.
+- Restore `Trust::{validate_pin, record_failed_pin, unlock, record_paired_pin}` in `trust.rs` while keeping `Trust::record_paired` (for link pairing) independent of `pin_locked` and `failed_pins` so link pairing works while PIN entry is locked and never unlocks PIN entry.
+- Track independent `pin_generation` (bumped by `SetPin`) and `link_generation` (bumped by `OpenPairingWindow` / `ClosePairingWindow`) alongside global `pairing_generation` (`Pause`, `Logout`, `ResetIdentity`, `Shutdown`) so PIN changes and pairing-window operations never abort each other's in-flight handshakes or trust writes.
+- `channels.rs` dispatches `0x03` exclusively to the host's stored PIN (relay only, refused pre-CPace on direct routes) and `0x08` exclusively to the open `PairingWindow` secret (all routes). The host never tries both secrets; wrong PINs increment only `failed_pins` (locking at 5); wrong link secrets count only toward the window's 5-failure burn; changing the PIN neither unlocks nor disconnects.
+
+**Client (`crates/runner-daemon/src/remote/client/`):**
+
+- `Client::pair(computer, pin)` always dials **only** `DialTarget::Relay` under `PairMode::Pin` (`0x03`), overriding global and per-computer route priority even when a `lan_endpoint` is known.
+- On success it saves the same per-device `ClientKey` and `remote-computers.json` entry (including any `Welcome.lan` / `tailscale` endpoint learned from the host), so saved keys reconnect over any enabled route and revocation ends access across every route.
+
+**CLI (`crates/runner-cli`):**
+
+- Restore `runner remote pin` with hidden double-entry confirmation, weak-PIN warning, `login_allowed` TTY/`RUNNER_HANDLE` guards, `PIN` status line in `runner remote status`, and post-login PIN hint; regenerate the CLI reference with `make guide-cli`.
+
+**Desktop (`crates/runner-app`, design `c448fa8` `ga5Zo`, `Agrxk`, `nHbpk`, `bdjvu`, `mnaOC`):**
+
+- Restore `surfaces/settings/remote/pin.rs` (`PinField`), `RemoteWarning::PinLocked`, persistent lock warning toast, and post-sign-in auto-open of **Set PIN** (**Cancel** leaves **Finish setup: set a PIN** in place).
+- Add the PIN sub-section to the **Runner relay** block inside the **Routes** card (**Set PIN**, **Change PIN**, and amber **PIN entry is locked** with **Unlock** and **Change PIN** without unlocking; no Remove PIN action).
+- Unpaired discovered same-account relay computers show `Online · Not paired` and clickable **Pair with PIN** in the **Access** column (with `⋯ → Use pairing link…`), opening the **Pair with PIN** modal with 6 digit boxes, host fingerprint, incorrect-PIN / locked / no-PIN states, and **Use pairing link** to switch into link pairing.
+
+**Automated checks:** 0.21 identity (`pin`) and trust (`failed_pins` / `pin_locked`) fixtures load untouched; `0x03` pairs with PIN and `0x08` pairs with window; forged byte-0 swaps fail immediately; host never tries both secrets; counters are independent and link pairing while locked never unlocks PIN; direct `0x03` is refused pre-CPace without touching counters; `Client::pair` forces relay when LAN is known and reconnects over LAN afterwards; changing PIN while locked stays locked; `runner remote pin` enforces `login_allowed` and never echoes PINs; slow-dispatch logs redact secrets.
+
+**Live checks (qa, `docs/tests/runs/1691-relay-pin-mac.md`):**
+
+1. **Upgrade and setup:** a `main` host with a PIN and one without; the sign-in prompt, cancelling, and finishing later; old (`0.21`) and new clients against a host with a PIN; saved pairings reconnect without prompts.
+2. **Remote PIN pairing:** from a fresh same-account client, with the window closed and then open; a wrong PIN, the lock, changing the PIN while locked, and unlocking on the host. A locked PIN still allows link pairing.
+3. **Routes:** a direct PIN attempt fails; link pairing works on relay and LAN; switching routes keeps the pairing; revoking ends access on every route.
+
 ## Edge cases
 
 | Scenario | Required behavior | PR |
 | --- | --- | --- |
-| A `0.21.x` user with paired desktops and iPhones upgrades | Identity, `remote-trust.json` and `ClientKeys` load untouched; paired devices connect with no pairing prompt and learn the host's LAN address from `Welcome`. | B, C, D |
+| A `0.21.x` user with paired desktops and iPhones upgrades | Identity (including any configured `pin`), `remote-trust.json` (`failed_pins` / `pin_locked`) and `ClientKeys` load untouched; paired devices connect with no pairing prompt and learn the host's LAN address from `Welcome`. | B, C, D, E |
 | `remote_sidebars` or `palette_recent_remote_places` still names a numeric `host_id` | Resolved through the relay list; kept pending while the list is unavailable; dropped only when a successful list lacks it. | B |
-| A `0.21.x` client tries to pair with a host on C or later | The host has no PIN window, so the client gets `noPin` and shows its existing message. Already-paired `0.21.x` clients keep connecting. | C |
+| A `0.21.x` client pairs with a host on E over Runner relay | `0x03` (`runner-pair-v1`) pairs with the host's PIN byte-for-byte; already-paired `0.21.x` clients keep connecting over `IK`. | E |
+| A peer sends `0x03` (PIN) to a direct LAN listener | Refused pre-CPace with `badHandshake`; `failed_pins` and any open pairing window stay untouched. | E |
 | A browser or port scanner reaches `ws://<lan-ip>:41920/`, or sends `Origin` | Closed before Noise or CPace, with no banner or body. | D |
-| An unpaired device sends `pair` while no window is open | `noPin` before CPace; paired devices still connect over `IK`. | C, D |
+| An unpaired device sends `pairLink` (`0x08`) while no window is open | `noPin` before CPace; paired devices still connect over `IK` and relay PIN (`0x03`) remains unaffected. | C, D, E |
 | A learned LAN address answers with a different host or `unknownDevice` after a Wi-Fi change | LAN is marked unreachable for that attempt and the client moves to the relay; no "not recognized", and saved keys are kept. | D |
 | The host turns LAN off while the relay stays on | `routeDisabled`: the client moves to the relay, never shows the turned-off message, and resumes its terminals. | D |
-| An agent in a Runner session runs `runner remote pair` | Refused by `login_allowed` (`RUNNER_HANDLE` set), exit code 1. | C |
+| An agent in a Runner session runs `runner remote pair` or `runner remote pin` | Refused by `login_allowed` (`RUNNER_HANDLE` set), exit code 1. | C, E |
 | The firewall or the Local Network prompt blocks LAN | The guide explains both prompts; a bind failure shows as `PortConflict` or `Error` without stopping `runnerd`. | D |
 
 ## Validation
 
 Each pull request runs the crate tests its section names (`cargo test -p runner-core`, `-p runner-daemon`, `-p runner-cli`, `-p runner-app`), then `make verify` and `python3 script/check-guide-translations.py` when guides change. New tests that wait on real background work, such as the listener, rebinding, route probing or the pairing-window timer, run in a 20-run loop: `cargo nextest run -p <crate> --stress-count 20 -E '<filter>'`.
+
+## Umbrella review fixes
+
+Before landing `feat/1611-remote-control` on `main`, a whole-umbrella review ([findings](../briefs/1611-umbrella-review-findings.md)) audited PRs B–E together with `runner-ios#128` and produced a targeted hardening pass (`fix/1611-umbrella-review`):
+
+- **Pairing-window and trust lifecycle:** losing the last active route (`NoNetwork`, `PortConflict`, `SetLan(false)`, `Pause`/`Logout` with no direct route) closes the daemon pairing window and invalidates pending link trust before acknowledging disable; `PairDeviceDialog` keeps daemon-window ownership until daemon closure and refreshes its displayed QR/link/routes in place when surviving endpoints or ports change.
+- **Direct-channel liveness and listener startup:** host direct WebSockets run a 10 s idle Ping / 5 s Pong heartbeat so half-open peers release per-IP permits, `connected` status, and terminal control/linger claims within 15 s; the LAN listener stays inactive until identity/trust restore succeeds (and during worker restarts), retires in-flight upgrades when a binding stops or rebinds, bounds handoff queueing by the 10 s handshake deadline, excludes Docker `br-<hex>` bridges, and moves best-effort route-usage SQLite writes off the async route worker.
+- **Multi-route client and feed continuity:** seamless route switches (`Switched`, `RouteDisabled`) advance connection generation so open `MissionFeed` views re-follow and catch up missed history once per replacement channel; verified `wrongPin` stops link-pair fallback to relay instead of burning a second attempt; numeric relay IDs and retained LAN handle aliases are scoped by origin; relay `Retry-After` deadlines are tracked across dials and probes while letting LAN recover independently; higher-route probes verify the exact dialed target is still preferred before switching; and `last_seen_at` persists without spurious route-change signals.
+- **Desktop UX, CLI and regression tests:** signed-out Switch computer dials cold paired LAN peers via `choose_computer` and filters out relay-only peers while keeping saved peers manageable in Settings; forgetting a LAN-only peer from another window opens targeted link entry with fingerprint validation (including retries after a targeted forget); launcher recents merge vectors by entry key/crew ID retaining newest usage; `runner remote pair <link>` parses via the shared `PairingLink::parse` and prints `computer.available_routes`; the host status card reflects relay connecting/reconnecting accurately and avoids attributing outgoing priority to incoming peers; deleted 0.21 PIN test assertions are restored against the new surfaces; and guide/spec/tech docs and locales are updated to match.

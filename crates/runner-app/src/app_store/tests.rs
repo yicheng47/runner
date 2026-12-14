@@ -32,7 +32,7 @@ fn remote_status_shows_signed_in_surfaces_and_wakes_every_window() {
                 ..Default::default()
             };
             let signed_in = crate::surfaces::settings::remote::account::signed_in(&status);
-            store.apply_remote_update(super::RemoteUpdate::Status(status), false);
+            store.apply_remote_update(super::RemoteUpdate::Status(Box::new(status)), false);
             assert_eq!(store.remote_signed_in(), signed_in);
             assert_eq!(
                 store.revisions.shell_settings,

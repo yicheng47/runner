@@ -276,7 +276,7 @@ async fn buffered_input_at_the_cap_is_discarded_on_reconnect_with_scoped_errors(
         if event.name == "session/input-error" {
             assert_eq!(
                 event.payload["session_id"],
-                remote::terminal_address("2", "session")
+                remote::terminal_address(&fixture.fingerprint(), "session")
             );
             break;
         }
@@ -342,7 +342,7 @@ async fn forget_ignores_a_cancelled_old_identity_beside_the_live_route() {
     key.public = old_key.public;
     fixture
         .client
-        .update_key(old_fingerprint.clone(), Some(key))
+        .update_key(old_fingerprint.clone(), Some(key), &[])
         .await
         .unwrap();
     let mut stale = live.clone();
@@ -660,7 +660,35 @@ async fn next_connection_state(
             tokio::task::yield_now().await;
         }
     }
-    panic!("timed out waiting for remote/connection event");
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (timeout_tx, mut timeout_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            let _ = timeout_tx.send(());
+        }
+    });
+    let state = loop {
+        tokio::select! {
+            biased;
+            received = events.recv() => match received {
+                Ok(event) if event.name == "remote/connection" => {
+                    break event.payload["state"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("remote/connection channel closed");
+                }
+            },
+            _ = &mut timeout_rx => {
+                panic!("timed out waiting for remote/connection event");
+            }
+        }
+    };
+    let _ = done_tx.send(());
+    state
 }
 
 #[tokio::test(start_paused = true)]
@@ -722,7 +750,7 @@ async fn unknown_closing_reason_does_not_claim_paused() {
     let mut events = fixture.client.0.events.subscribe();
 
     fixture
-        .push_closing(c::ClosingReason::Unrecognized("routeDisabled".into()))
+        .push_closing(c::ClosingReason::Unrecognized("hostRestarting".into()))
         .await;
     assert_eq!(next_connection_state(&mut events).await, "reconnecting");
 

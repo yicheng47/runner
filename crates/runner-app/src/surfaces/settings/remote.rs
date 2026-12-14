@@ -4,19 +4,25 @@ use futures::FutureExt;
 use gpui::prelude::*;
 use gpui::{div, rems, svg, AnyElement, Context, FontWeight, SharedString};
 use runner_app::ui::{
-    Button, ButtonSize, ButtonVariant, ConfirmDialog, PaneHeader, SettingsCard, SettingsRow, Toggle,
+    Button, ButtonSize, ButtonVariant, ConfirmDialog, CopyValueButton, PaneHeader, SettingsCard,
+    SettingsRow,
 };
 use runner_core::{
     protocol::DaemonClient,
-    remote::{RemoteState, RemoteStatus, RemoteTrust, Secret, StopReason},
+    remote::{
+        LanListenerStatus, RemoteState, RemoteStatus, RemoteTrust, RouteKind, Secret, StopReason,
+    },
 };
 use std::rc::Rc;
 
-use super::about::{DISCORD_URL, WECHAT_README_URL};
-
 pub(crate) mod account;
+pub(crate) mod pair_device;
 pub(crate) mod pin;
+mod routes;
+use pair_device::PairDeviceDialog;
+pub(crate) use pair_device::PairWindowRequests;
 use pin::PinField;
+use routes::DirectPortDialog;
 
 pub(crate) struct RemotePaneState {
     busy: bool,
@@ -28,8 +34,23 @@ pub(crate) struct RemotePaneState {
     pub(crate) confirm: bool,
     reset_identity: bool,
     pin: Option<PinDialog>,
+    pair_device: Option<PairDeviceDialog>,
+    pair_device_generation: u64,
+    port_dialog: Option<DirectPortDialog>,
+    port_dialog_generation: u64,
+    route_drag: Option<RouteKind>,
+    route_drop_target: Option<RouteKind>,
+    fingerprint_copy: gpui::Entity<CopyValueButton>,
     pub(crate) focus: gpui::FocusHandle,
     generation: u64,
+}
+struct PinDialog {
+    fields: [gpui::Entity<PinField>; 2],
+    step: usize,
+    warning: bool,
+    secondary_focus: gpui::FocusHandle,
+    primary_focus: gpui::FocusHandle,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 type EnrollmentTask =
     futures::future::Shared<gpui::Task<Result<RemoteStatus, runner_core::protocol::ClientError>>>;
@@ -61,16 +82,16 @@ impl EnrollmentRequests {
         request.await
     }
 }
-struct PinDialog {
-    fields: [gpui::Entity<PinField>; 2],
-    step: usize,
-    warning: bool,
-    secondary_focus: gpui::FocusHandle,
-    primary_focus: gpui::FocusHandle,
-    _subscriptions: Vec<gpui::Subscription>,
-}
 impl RemotePaneState {
     pub(crate) fn new(cx: &mut Context<NativeRoot>) -> Self {
+        let fingerprint_copy = cx.new(|copy_cx| {
+            CopyValueButton::new(
+                copy_cx.focus_handle(),
+                None,
+                crate::i18n::message("remote.copy_fingerprint"),
+            )
+            .debug_selector("REMOTE_FINGERPRINT_COPY")
+        });
         Self {
             busy: false,
             opening: false,
@@ -81,9 +102,23 @@ impl RemotePaneState {
             confirm: false,
             reset_identity: false,
             pin: None,
+            pair_device: None,
+            pair_device_generation: 0,
+            port_dialog: None,
+            port_dialog_generation: 0,
+            route_drag: None,
+            route_drop_target: None,
+            fingerprint_copy,
             focus: cx.focus_handle(),
             generation: 0,
         }
+    }
+
+    pub(crate) fn clear_route_drag(&mut self) -> bool {
+        let had = self.route_drag.is_some() || self.route_drop_target.is_some();
+        self.route_drag = None;
+        self.route_drop_target = None;
+        had
     }
 }
 pub(crate) fn warn_pin_lock(previous: Option<&RemoteTrust>, next: &RemoteTrust) -> bool {
@@ -163,10 +198,18 @@ impl NativeRoot {
             self.remote_client.ui.picker_open = false;
             self.remote_client.ui.picker_signed_in = false;
         }
-        if self.remote_client.ui.pair.take().is_some() {
+        let close_pair = self.remote_client.ui.pair.as_ref().is_some_and(|dialog| {
+            dialog.is_pin()
+                || dialog
+                    .computer
+                    .as_ref()
+                    .is_some_and(|c| c.lan_endpoint.is_none() && c.tailscale_endpoint.is_none())
+        });
+        if close_pair && self.remote_client.ui.pair.take().is_some() {
             self.remote_client.ui.pair_generation += 1;
         }
-        if self.remote_client.is_active() {
+        let leave_workspace = self.remote_client.workspace_has_only_relay_route();
+        if leave_workspace {
             self.return_to_this_computer(window, cx);
         }
     }
@@ -191,6 +234,7 @@ impl NativeRoot {
                     {
                         return false;
                     }
+                    root.sync_pair_device_with_store(cx);
                     cx.notify();
                     true
                 })
@@ -259,11 +303,60 @@ impl NativeRoot {
                                 cx.open_url(verification_uri_complete);
                             }
                         }
+                        root.app_store.update(cx, |store, cx| {
+                            store.apply_remote_status(status, true);
+                            cx.notify();
+                        });
                     }
                     Err(error) => {
                         if open_browser {
                             root.settings_page.remote.prompt_pin_after_sign_in = None;
                         }
+                        root.settings_page.remote.error = Some(error.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn remote_trust_request(
+        &mut self,
+        request: impl FnOnce(
+                DaemonClient,
+            )
+                -> Result<(RemoteTrust, RemoteStatus), runner_core::protocol::ClientError>
+            + Send
+            + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_page.remote.busy {
+            return;
+        }
+        self.settings_page.remote.busy = true;
+        self.settings_page.remote.opening = false;
+        self.settings_page.remote.request_generation += 1;
+        let generation = self.settings_page.remote.request_generation;
+        self.settings_page.remote.error = None;
+        let client = self.core(cx).clone();
+        let task = cx.background_spawn(async move { request(client) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |root, cx| {
+                if root.settings_page.remote.request_generation != generation {
+                    return;
+                }
+                root.settings_page.remote.busy = false;
+                match result {
+                    Ok((trust, status)) => {
+                        root.app_store.update(cx, |store, cx| {
+                            store.apply_remote_trust(trust, false);
+                            store.apply_remote_status(status, false);
+                            cx.notify();
+                        });
+                    }
+                    Err(error) => {
                         root.settings_page.remote.error = Some(error.message);
                     }
                 }
@@ -316,6 +409,10 @@ impl NativeRoot {
                 return;
             };
             let _ = weak.update_in(cx, |root, window, cx| {
+                root.app_store.update(cx, |store, cx| {
+                    store.apply_remote_trust(trust.clone(), false);
+                    cx.notify();
+                });
                 if !trust.pin_set
                     && !attempt.load(std::sync::atomic::Ordering::SeqCst)
                     && root.route == crate::AppRoute::Settings
@@ -356,12 +453,6 @@ impl NativeRoot {
                     action(r, cx);
                     if r.settings_page.remote.confirm {
                         r.settings_page.remote.focus.focus(window, cx);
-                    } else if let Some(dialog) = &r.settings_page.remote.pin {
-                        dialog.fields[dialog.step]
-                            .read(cx)
-                            .focus
-                            .clone()
-                            .focus(window, cx);
                     }
                 })
             })
@@ -370,208 +461,54 @@ impl NativeRoot {
         let store = self.app_store.read(cx);
         let status = store.remote_status.clone().unwrap_or_default();
         let trust = store.remote_trust.clone().unwrap_or_default();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .child(PaneHeader::new(crate::i18n::text("ui.remote_access"), ""));
-        if account::signed_in(&status) {
-            body = body
-                .child(self.relay_card(&status, &trust, cx))
-                .child(self.remote_client.render_computers(&trust, &status, cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(settings_section_heading(crate::i18n::text("remote.route")))
-                        .child(SettingsCard::new(vec![
-                            SettingsRow::new(crate::i18n::text("remote.relay"), div())
-                                .label_icon("cloud.svg", theme::muted())
-                                .subtitle(crate::i18n::text("remote.route_detail"))
-                                .into_any_element(),
-                            SettingsRow::new(
-                                tr(
-                                    "account.signed_in",
-                                    &[("account", account::username(&status))],
-                                ),
-                                self.settings_link(
-                                    SettingsPane::Account,
-                                    "remote-account",
-                                    "account.title",
-                                    cx,
-                                ),
-                            )
-                            .label_icon("user-round.svg", theme::muted())
-                            .subtitle(crate::i18n::text("remote.route_account_detail"))
-                            .into_any_element(),
-                        ])),
-                );
-        } else if matches!(
+        let enrolling = matches!(
             status.state,
             RemoteState::Enrolling { .. } | RemoteState::Confirming { .. }
-        ) {
+        );
+        let mut body = div().flex().flex_col().gap_4().child(PaneHeader::new(
+            crate::i18n::text("ui.remote_access"),
+            crate::i18n::text("remote.page_subtitle"),
+        ));
+        if enrolling {
             body = body.child(self.account_status_card(&status, &trust, cx));
             if matches!(status.state, RemoteState::Enrolling { .. }) {
                 body = body.child(account::approval_reminder());
             }
-        } else {
-            body = body.child(self.remote_signed_out(&status, cx));
         }
-        body.child(account::footer("remote.footer"))
-            .into_any_element()
+        body = body
+            .child(self.status_card(&status, &trust, cx))
+            .child(self.render_routes_section(&status, &trust, cx))
+            .child(self.remote_client.render_computers(&trust, &status, cx))
+            .child(SettingsCard::new(vec![self.remote_reset_row(cx)]))
+            .child(account::footer("remote.footer"));
+        body.into_any_element()
     }
 
-    fn remote_signed_out(&self, status: &RemoteStatus, cx: &mut Context<Self>) -> AnyElement {
-        let mut content = div()
-            .debug_selector(|| "REMOTE_RELAY_SIGNED_OUT".into())
-            .flex()
-            .flex_col()
-            .gap_5()
-            .child(
-                account::card()
-                    .p_5()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                svg()
-                                    .path("cloud.svg")
-                                    .size(rems(18. / 16.))
-                                    .text_color(theme::muted()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(crate::i18n::text("remote.through_relay")),
-                            )
-                            .child(account::badge("remote.private_beta", true)),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::muted())
-                            .child(crate::i18n::text("remote.relay_choice_detail")),
-                    )
-                    .child(
-                        div()
-                            .self_start()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                self.remote_button(
-                                    "remote-connect",
-                                    "remote.sign_in",
-                                    Self::remote_connect,
-                                    cx,
-                                )
-                                .debug_selector("REMOTE_SIGN_IN")
-                                .variant(ButtonVariant::Primary),
-                            )
-                            .child(
-                                Button::new("remote-invite-discord", "Discord")
-                                    .debug_selector("REMOTE_INVITE_DISCORD")
-                                    .icon("discord.svg")
-                                    .size(ButtonSize::Sm)
-                                    .variant(ButtonVariant::Ghost)
-                                    .on_press(|_, cx| cx.open_url(DISCORD_URL)),
-                            )
-                            .child(
-                                Button::new(
-                                    "remote-invite-wechat-readme",
-                                    crate::i18n::text("community.wechat_readme"),
-                                )
-                                .debug_selector("REMOTE_INVITE_WECHAT_README")
-                                .icon("wechat.svg")
-                                .size(ButtonSize::Sm)
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(|_, cx| cx.open_url(WECHAT_README_URL)),
-                            ),
-                    ),
-            );
-        if let Some(error) = self
-            .settings_page
-            .remote
-            .error
-            .as_ref()
-            .or(status.last_error.as_ref())
-        {
-            content = content.child(div().text_color(theme::danger()).child(error.clone()));
-        }
-        if self.settings_page.remote.busy && self.settings_page.remote.opening {
-            content = content.child(self.cancel_enrollment_start(cx));
-        }
-        content.into_any_element()
-    }
-
-    fn relay_card(
+    fn status_card(
         &self,
         status: &RemoteStatus,
         trust: &RemoteTrust,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut header = div().p_5().flex().items_center().gap_4();
-        let (title, subtitle, color) = match status.state {
-            RemoteState::Connected { since } => (
-                "remote.relay_on",
-                tr(
-                    "remote.online_since",
-                    &[
-                        (
-                            "time",
-                            &since
-                                .with_timezone(&chrono::Local)
-                                .format("%H:%M")
-                                .to_string(),
-                        ),
-                        (
-                            "minutes",
-                            &chrono::Utc::now()
-                                .signed_duration_since(since)
-                                .num_minutes()
-                                .to_string(),
-                        ),
-                    ],
-                ),
-                theme::accent(),
-            ),
-            RemoteState::Reconnecting { next_retry_at, .. } => (
-                "remote.reconnecting",
-                tr(
-                    "remote.retry_in",
-                    &[(
-                        "seconds",
-                        &next_retry_at
-                            .signed_duration_since(chrono::Utc::now())
-                            .num_seconds()
-                            .max(0)
-                            .to_string(),
-                    )],
-                ),
-                theme::warning(),
-            ),
-            RemoteState::Paused => (
-                "remote.paused",
-                crate::i18n::text("remote.paused_detail").into(),
-                theme::muted(),
-            ),
-            _ => ("remote.connecting", String::new(), theme::muted()),
-        };
+        let lan_ready = matches!(status.lan, LanListenerStatus::Listening { .. });
+        let relay_on = account::signed_in(status) && !matches!(status.state, RemoteState::Paused);
+        let (title, subtitle, color, spinning) = status_card_copy(status);
+
+        let mut header = div().p_4().flex().items_center().gap_4();
         header = header
-            .child(if matches!(status.state, RemoteState::Connecting { .. }) {
+            .child(if spinning {
                 runner_app::ui::button::spinner("remote-connecting-spinner", 16., theme::muted())
                     .into_any_element()
             } else {
                 div()
-                    .size(rems(8. / 16.))
+                    .size(rems(20. / 16.))
                     .flex_none()
                     .rounded_full()
-                    .bg(color)
+                    .bg(theme::with_alpha(color, 0.16))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(rems(8. / 16.)).rounded_full().bg(color))
                     .into_any_element()
             })
             .child(
@@ -585,7 +522,7 @@ impl NativeRoot {
                         div()
                             .text_size(theme::text_lead())
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::i18n::text(title)),
+                            .child(title),
                     )
                     .child(
                         div()
@@ -594,8 +531,11 @@ impl NativeRoot {
                             .child(subtitle),
                     ),
             );
+        let pair_root = cx.entity();
+        let can_pair = (lan_ready || relay_on) && !self.settings_page.remote.busy;
+        let mut header_actions = div().flex_none().flex().items_center().gap_2();
         if matches!(status.state, RemoteState::Reconnecting { .. }) {
-            header = header.child(
+            header_actions = header_actions.child(
                 self.remote_button(
                     "remote-retry-now",
                     "remote.retry_now",
@@ -605,77 +545,91 @@ impl NativeRoot {
                 .icon("refresh-cw.svg"),
             );
         }
-        let root = cx.entity();
-        let toggle = Toggle::new("remote-allow", !matches!(status.state, RemoteState::Paused))
-            .on_change(move |enabled, _, cx| {
-                root.update(cx, |r, cx| {
-                    r.remote_request(false, move |c| c.remote_set_paused(!enabled), cx)
-                })
+        header_actions = header_actions.child(
+            Button::new(
+                "remote-pair-device",
+                crate::i18n::text("remote.pair_device"),
+            )
+            .debug_selector("REMOTE_PAIR_DEVICE")
+            .icon("qr-code.svg")
+            .variant(ButtonVariant::Primary)
+            .size(ButtonSize::Md)
+            .radius(8.)
+            .disabled(!can_pair)
+            .on_press(move |window, cx| {
+                pair_root.update(cx, |r, cx| r.remote_open_pair_device(window, cx));
+            }),
+        );
+        header = header.child(header_actions);
+        let fingerprint = account::fingerprint(status, trust);
+        self.settings_page
+            .remote
+            .fingerprint_copy
+            .update(cx, |button, copy_cx| {
+                button.set_value(
+                    (!fingerprint.is_empty()).then(|| fingerprint.clone()),
+                    copy_cx,
+                )
             });
+        let host_name = status
+            .host_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                let host = runner_core::remote::HostInfo::current();
+                if host.hostname == "unknown" {
+                    crate::i18n::text("client.this_computer").to_owned()
+                } else {
+                    host.hostname
+                }
+            });
+        let fingerprint_display = if fingerprint.is_empty() {
+            crate::i18n::text("client.access_self").to_owned()
+        } else {
+            fingerprint
+        };
         let mut card = account::card()
             .debug_selector(|| "REMOTE_STATUS_CARD".into())
             .child(header)
-            .when(!trust.pin_set && !trust.pin_locked, |card| {
-                card.child(
-                    account::divider()
-                        .debug_selector(|| "REMOTE_PIN_SETUP".into())
-                        .bg(theme::with_alpha(theme::warning(), 0.06))
-                        .child(
-                            SettingsRow::new(
-                                crate::i18n::text("remote.pin_setup"),
-                                self.remote_button(
-                                    "remote-setup-pin",
-                                    "remote.set_pin",
-                                    Self::remote_open_pin,
-                                    cx,
-                                )
-                                .variant(ButtonVariant::Primary),
-                            )
-                            .subtitle(crate::i18n::text("remote.pin_setup_detail"))
-                            .label_icon("key-round.svg", theme::warning()),
-                        ),
-                )
-            })
             .child(
                 account::divider()
-                    .p_5()
+                    .debug_selector(|| "REMOTE_THIS_COMPUTER_ROW".into())
+                    .p_4()
                     .flex()
-                    .flex_col()
-                    .gap_4()
+                    .gap_5()
+                    .child(detail("account.this_computer", host_name, false))
                     .child(
                         div()
                             .flex()
-                            .gap_5()
-                            .child(detail(
-                                "remote.account",
-                                account::account_name(status),
-                                false,
-                            ))
-                            .child(detail(
-                                "remote.computer",
-                                status.host_name.clone().unwrap_or_default(),
-                                false,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_5()
-                            .child(detail(
-                                "remote.fingerprint",
-                                account::fingerprint(status, trust),
-                                true,
-                            ))
-                            .child(detail("remote.service", status.origin.clone(), false)),
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(theme::text_meta())
+                                    .text_color(theme::faint())
+                                    .child(crate::i18n::text("remote.fingerprint")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                            .text_size(theme::text_body())
+                                            .truncate()
+                                            .child(SharedString::from(fingerprint_display)),
+                                    )
+                                    .child(self.settings_page.remote.fingerprint_copy.clone()),
+                            ),
                     ),
-            )
-            .child(
-                account::divider().child(
-                    SettingsRow::new(crate::i18n::text("remote.allow"), toggle)
-                        .subtitle(crate::i18n::text("remote.allow_detail")),
-                ),
-            )
-            .child(account::divider().child(self.remote_pairing(trust, cx)));
+            );
+        if self.settings_page.remote.busy && self.settings_page.remote.opening {
+            card = card.child(self.cancel_enrollment_start(cx));
+        }
         if let Some(error) = self
             .settings_page
             .remote
@@ -693,20 +647,28 @@ impl NativeRoot {
         }
         card.into_any_element()
     }
-    pub(crate) fn dismiss_remote_dialog(&mut self) {
+    pub(crate) fn dismiss_remote_dialog(&mut self, cx: &mut Context<Self>) {
+        self.remote_close_pair_device(None, cx);
+        self.close_direct_port_dialog(None, cx);
+        self.remote_client.close_computer_routes_popover(None, cx);
+        self.remote_client.close_edit_direct_address(None, cx);
         self.settings_page.remote.pin = None;
         self.settings_page.remote.confirm = false;
         self.settings_page.remote.reset_identity = false;
     }
     pub(crate) fn remote_overlay_open(&self) -> bool {
-        self.settings_page.remote.confirm || self.settings_page.remote.pin.is_some()
+        self.settings_page.remote.confirm
+            || self.settings_page.remote.pin.is_some()
+            || self.settings_page.remote.pair_device.is_some()
+            || self.settings_page.remote.port_dialog.is_some()
+            || self.remote_client.ui.routes_popover.is_some()
+            || self.remote_client.ui.edit_address.is_some()
+    }
+    pub(crate) fn remote_pair_device_open(&self) -> bool {
+        self.settings_page.remote.pair_device.is_some()
     }
     pub(crate) fn remote_pin_dialog_open(&self) -> bool {
         self.settings_page.remote.pin.is_some()
-    }
-    #[cfg(test)]
-    pub(crate) fn remote_settings_busy(&self) -> bool {
-        self.settings_page.remote.busy
     }
     pub(crate) fn remote_open_pin(&mut self, cx: &mut Context<Self>) {
         let fields = [cx.new(PinField::new), cx.new(PinField::new)];
@@ -723,6 +685,16 @@ impl NativeRoot {
             _subscriptions: subscriptions,
         });
         cx.notify();
+    }
+    pub(super) fn remote_open_pin_focused(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_open_pin(cx);
+        if let Some(dialog) = &self.settings_page.remote.pin {
+            dialog.fields[0].read(cx).focus.clone().focus(window, cx);
+        }
     }
     fn remote_advance_pin(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(dialog) = &mut self.settings_page.remote.pin else {
@@ -761,7 +733,6 @@ impl NativeRoot {
         }
         cx.notify();
     }
-
     fn remote_accept_pin_warning(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self
             .settings_page
@@ -775,110 +746,26 @@ impl NativeRoot {
         let pin = dialog.fields[0].read(cx).value().clone();
         self.remote_submit_pin(pin, cx);
     }
-
     fn remote_submit_pin(&mut self, pin: Secret, cx: &mut Context<Self>) {
         self.settings_page.remote.pin = None;
-        self.remote_request(
-            false,
+        self.remote_trust_request(
             move |c| {
-                c.remote_set_pin(pin)?;
-                c.remote_status()
+                let trust = c.remote_set_pin(pin)?;
+                let status = c.remote_status()?;
+                Ok((trust, status))
             },
             cx,
         );
     }
-    fn remote_pairing(&self, trust: &RemoteTrust, cx: &mut Context<Self>) -> AnyElement {
-        let mut rows = Vec::new();
-        if trust.pin_locked {
-            rows.push(
-                div()
-                    .bg(theme::with_alpha(theme::warning(), 0.06))
-                    .child(
-                        SettingsRow::new(
-                            crate::i18n::text("remote.pin_locked"),
-                            self.remote_button(
-                                "remote-unlock",
-                                "remote.unlock",
-                                |r, cx| {
-                                    r.remote_request(
-                                        false,
-                                        |c| {
-                                            c.remote_unlock_pin()?;
-                                            c.remote_status()
-                                        },
-                                        cx,
-                                    )
-                                },
-                                cx,
-                            ),
-                        )
-                        .subtitle(crate::i18n::text("remote.pin_locked_detail"))
-                        .label_icon("lock.svg", theme::warning()),
-                    )
-                    .into_any_element(),
-            );
-        }
-        if trust.pin_set || trust.pin_locked {
-            rows.push(
-                div()
-                    .debug_selector(|| "REMOTE_PIN_ROW".into())
-                    .child(
-                        SettingsRow::new(
-                            crate::i18n::text("remote.pin"),
-                            self.remote_button(
-                                "remote-pin",
-                                if trust.pin_set {
-                                    "remote.change_pin"
-                                } else {
-                                    "remote.set_pin"
-                                },
-                                Self::remote_open_pin,
-                                cx,
-                            )
-                            .variant(if trust.pin_set {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Primary
-                            }),
-                        )
-                        .subtitle(crate::i18n::text(if trust.pin_set {
-                            "remote.pin_set_detail"
-                        } else {
-                            "remote.pin_unset_detail"
-                        })),
-                    )
-                    .into_any_element(),
-            );
-        }
-        rows.push(
-            SettingsRow::new(
-                crate::i18n::text("remote.reset_identity"),
-                self.remote_button(
-                    "remote-reset-identity",
-                    "remote.reset",
-                    |r, cx| {
-                        r.settings_page.remote.reset_identity = true;
-                        r.settings_page.remote.confirm = true;
-                        cx.notify();
-                    },
-                    cx,
-                )
-                .debug_selector("REMOTE_RESET_IDENTITY")
-                .variant(ButtonVariant::Danger),
-            )
-            .subtitle(crate::i18n::text("remote.reset_identity_detail"))
-            .into_any_element(),
+    pub(super) fn remote_unlock_pin(&mut self, cx: &mut Context<Self>) {
+        self.remote_trust_request(
+            |c| {
+                let trust = c.remote_unlock_pin()?;
+                let status = c.remote_status()?;
+                Ok((trust, status))
+            },
+            cx,
         );
-        div()
-            .debug_selector(|| "REMOTE_PAIRING".into())
-            .flex()
-            .flex_col()
-            .children(rows.into_iter().enumerate().map(|(index, row)| {
-                account::divider()
-                    .when(index == 0, |row| row.border_t_0())
-                    .child(row)
-            }))
-            .into_any_element()
     }
     fn remote_pin_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let dialog = self.settings_page.remote.pin.as_ref().unwrap();
@@ -997,8 +884,10 @@ impl NativeRoot {
                             )
                             .child(crate::i18n::text(if warning {
                                 "remote.pin_weak_title"
+                            } else if confirming {
+                                "remote.confirm_pin_title"
                             } else if changing {
-                                "remote.change_pin"
+                                "remote.change_pin_title"
                             } else {
                                 "remote.set_pin_title"
                             })),
@@ -1017,6 +906,8 @@ impl NativeRoot {
                             .text_color(theme::muted())
                             .child(crate::i18n::text(if warning {
                                 "remote.pin_weak"
+                            } else if confirming {
+                                "remote.pin_confirm_explanation"
                             } else {
                                 "remote.pin_explanation"
                             })),
@@ -1082,19 +973,10 @@ impl NativeRoot {
                                             move |window, cx| {
                                                 root.update(cx, |r, cx| {
                                                     if warning || confirming {
-                                                        r.remote_open_pin(cx);
-                                                        r.settings_page
-                                                            .remote
-                                                            .pin
-                                                            .as_ref()
-                                                            .unwrap()
-                                                            .fields[0]
-                                                            .read(cx)
-                                                            .focus
-                                                            .clone()
-                                                            .focus(window, cx);
+                                                        r.remote_open_pin_focused(window, cx);
                                                     } else {
                                                         r.settings_page.remote.pin = None;
+                                                        r.focus_settings_page(window, cx);
                                                     }
                                                     cx.notify();
                                                 })
@@ -1116,16 +998,20 @@ impl NativeRoot {
                                     )
                                     .size(ButtonSize::Compact)
                                     .radius(8.)
-                                    .variant(ButtonVariant::Primary)
+                                    .variant(if warning {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Primary
+                                    })
+                                    .disabled(!warning && !complete)
                                     .focus_handle(dialog.primary_focus.clone())
-                                    .disabled(!complete)
                                     .on_press(
                                         move |window, cx| {
                                             save.update(cx, |r, cx| {
                                                 if warning {
-                                                    r.remote_accept_pin_warning(cx)
+                                                    r.remote_accept_pin_warning(cx);
                                                 } else {
-                                                    r.remote_advance_pin(window, cx)
+                                                    r.remote_advance_pin(window, cx);
                                                 }
                                             })
                                         },
@@ -1135,6 +1021,33 @@ impl NativeRoot {
                     ),
             )
             .map(crate::platform_ui::window_scrim)
+            .into_any_element()
+    }
+    #[cfg(test)]
+    pub(crate) fn remote_settings_busy(&self) -> bool {
+        self.settings_page.remote.busy
+    }
+    fn remote_reset_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .debug_selector(|| "REMOTE_PAIRING".into())
+            .child(
+                SettingsRow::new(
+                    crate::i18n::text("remote.reset_identity"),
+                    self.remote_button(
+                        "remote-reset-identity",
+                        "remote.reset",
+                        |r, cx| {
+                            r.settings_page.remote.reset_identity = true;
+                            r.settings_page.remote.confirm = true;
+                            cx.notify();
+                        },
+                        cx,
+                    )
+                    .debug_selector("REMOTE_RESET_IDENTITY")
+                    .variant(ButtonVariant::Danger),
+                )
+                .subtitle(crate::i18n::text("remote.reset_identity_detail")),
+            )
             .into_any_element()
     }
     fn confirm_remote_action(&mut self, cx: &mut Context<Self>) {
@@ -1158,9 +1071,28 @@ impl NativeRoot {
         );
     }
 
-    pub(crate) fn remote_confirm_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn remote_confirm_overlay(
+        &self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.settings_page.remote.pin.is_some() {
             return self.remote_pin_overlay(cx);
+        }
+        if self.settings_page.remote.pair_device.is_some() {
+            return self.remote_pair_device_overlay(cx);
+        }
+        if self.settings_page.remote.port_dialog.is_some() {
+            return self.render_direct_port_overlay(cx);
+        }
+        if let Some(popover) = self
+            .remote_client
+            .render_computer_routes_popover(window, cx)
+        {
+            return popover;
+        }
+        if let Some(edit_address) = self.remote_client.render_edit_direct_address(cx) {
+            return edit_address;
         }
         let reset = self.settings_page.remote.reset_identity;
         let root = cx.entity();
@@ -1236,6 +1168,121 @@ fn tr(key: &str, args: &[(&str, &str)]) -> String {
             .map(|(k, v)| (*k, (*v).to_owned()))
             .collect::<Vec<_>>(),
     )
+}
+
+fn status_card_copy(status: &RemoteStatus) -> (SharedString, String, gpui::Hsla, bool) {
+    let lan_ready = matches!(status.lan, LanListenerStatus::Listening { .. });
+    let signed_in = account::signed_in(status);
+    let relay_connected = matches!(status.state, RemoteState::Connected { .. });
+    let relay_on = signed_in && !matches!(status.state, RemoteState::Paused);
+
+    if lan_ready && relay_connected {
+        (
+            crate::i18n::text("remote.reachable_lan_and_relay").into(),
+            crate::i18n::text("remote.reachable_lan_and_relay_detail").into(),
+            theme::accent(),
+            false,
+        )
+    } else if lan_ready {
+        let detail = match status.state {
+            RemoteState::Reconnecting { .. } => {
+                crate::i18n::text("remote.reachable_lan_relay_reconnecting_detail")
+            }
+            RemoteState::Connecting { .. } => {
+                crate::i18n::text("remote.reachable_lan_relay_connecting_detail")
+            }
+            _ => crate::i18n::text("remote.reachable_lan_only_detail"),
+        };
+        (
+            crate::i18n::text("remote.reachable_lan_only").into(),
+            detail.into(),
+            theme::accent(),
+            false,
+        )
+    } else if relay_on {
+        match status.state {
+            RemoteState::Connected { since } => (
+                crate::i18n::text("remote.reachable_relay_only").into(),
+                tr(
+                    "remote.online_since",
+                    &[
+                        (
+                            "time",
+                            &since
+                                .with_timezone(&chrono::Local)
+                                .format("%H:%M")
+                                .to_string(),
+                        ),
+                        (
+                            "minutes",
+                            &chrono::Utc::now()
+                                .signed_duration_since(since)
+                                .num_minutes()
+                                .to_string(),
+                        ),
+                    ],
+                ),
+                theme::accent(),
+                false,
+            ),
+            RemoteState::Reconnecting { next_retry_at, .. } => (
+                crate::i18n::text("remote.reconnecting").into(),
+                tr(
+                    "remote.retry_in",
+                    &[(
+                        "seconds",
+                        &next_retry_at
+                            .signed_duration_since(chrono::Utc::now())
+                            .num_seconds()
+                            .max(0)
+                            .to_string(),
+                    )],
+                ),
+                theme::warning(),
+                false,
+            ),
+            _ => (
+                crate::i18n::text("remote.connecting").into(),
+                String::new(),
+                theme::muted(),
+                true,
+            ),
+        }
+    } else {
+        match &status.lan {
+            LanListenerStatus::NoNetwork => (
+                crate::i18n::text("remote.lan_no_network_badge").into(),
+                crate::i18n::text("remote.lan_no_network_detail").into(),
+                theme::warning(),
+                false,
+            ),
+            LanListenerStatus::PortConflict { port, .. } => (
+                tr(
+                    "remote.lan_port_conflict_badge",
+                    &[("port", &port.to_string())],
+                )
+                .into(),
+                tr(
+                    "remote.lan_port_conflict_detail",
+                    &[("port", &port.to_string())],
+                ),
+                theme::danger(),
+                false,
+            ),
+            LanListenerStatus::Error { message } => (
+                crate::i18n::text("remote.lan_error_badge").into(),
+                message.clone(),
+                theme::danger(),
+                false,
+            ),
+            _ => (
+                crate::i18n::text("remote.reachable_off").into(),
+                crate::i18n::text("remote.reachable_off_detail").into(),
+                theme::muted(),
+                false,
+            ),
+        }
+    }
 }
 
 #[cfg(test)]

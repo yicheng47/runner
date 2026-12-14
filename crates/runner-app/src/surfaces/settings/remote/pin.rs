@@ -49,6 +49,9 @@ impl PinField {
             return false;
         }
         self.value.0.replace_range(range, text);
+        if !text.is_empty() {
+            self.invalid = false;
+        }
         true
     }
 

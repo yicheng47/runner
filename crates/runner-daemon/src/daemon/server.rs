@@ -272,6 +272,8 @@ async fn serve_with_listener_and_resume(
         .set_companion_core(Arc::new(crate::companion::core::DaemonCore(
             Arc::downgrade(&companion_core),
         )));
+    core.remote
+        .set_route_usage_recorder(crate::telemetry::route_usage_recorder(core.db.clone()));
     core.sessions.set_hook_endpoint(config.endpoint.clone());
     #[cfg(unix)]
     let daemon_file = Identity::new(config.endpoint.clone())?;

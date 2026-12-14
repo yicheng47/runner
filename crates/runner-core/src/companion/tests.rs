@@ -599,7 +599,7 @@ fn unknown_push_and_each_enum_use_the_documented_fallback() {
     };
     assert_eq!(
         closing.reason,
-        ClosingReason::Unrecognized("routeDisabled".into())
+        ClosingReason::Unrecognized("hostRestarting".into())
     );
     assert_eq!(closing.reason.effective(), ClosingReason::Unknown);
     let HostMessage::Error(error) = decode("unknown_error_code") else {
@@ -1931,4 +1931,54 @@ fn closing_message_keeps_version_one_and_older_clients_decode_it_as_unknown_push
     let older: UnknownPush = decode("closing_paused");
     assert_eq!(older.push_type, "closing");
     assert_eq!(older.extensions.get("reason"), Some(&json!("paused")));
+
+    let route_disabled: HostMessage =
+        serde_json::from_str(r#"{"type":"closing","reason":"routeDisabled"}"#).unwrap();
+    let HostMessage::Closing(route_disabled) = route_disabled else {
+        panic!("closing expected");
+    };
+    assert_eq!(route_disabled.reason, ClosingReason::RouteDisabled);
+    assert_eq!(
+        route_disabled.reason.effective(),
+        ClosingReason::RouteDisabled
+    );
+    assert_eq!(
+        serde_json::to_value(HostMessage::Closing(route_disabled)).unwrap(),
+        json!({"type": "closing", "reason": "routeDisabled"})
+    );
+}
+
+#[test]
+fn welcome_advertises_optional_direct_endpoints_without_breaking_v1() {
+    let base: HostMessage = decode("welcome");
+    let HostMessage::Welcome(welcome) = base else {
+        panic!("welcome expected");
+    };
+    assert_eq!(welcome.version, VERSION);
+    assert_eq!(welcome.lan, None);
+    assert_eq!(welcome.tailscale, None);
+    let encoded_base = serde_json::to_value(HostMessage::Welcome(welcome.clone())).unwrap();
+    assert!(encoded_base.get("lan").is_none());
+    assert!(encoded_base.get("tailscale").is_none());
+
+    let mut with_endpoints = welcome;
+    with_endpoints.lan = Some(crate::remote::DirectEndpoint {
+        address: "192.168.1.42".into(),
+        port: 41920,
+    });
+    with_endpoints.tailscale = Some(crate::remote::DirectEndpoint {
+        address: "mac.tail1a2b.ts.net".into(),
+        port: 41920,
+    });
+    let encoded = serde_json::to_value(HostMessage::Welcome(with_endpoints.clone())).unwrap();
+    assert_eq!(
+        encoded.get("lan"),
+        Some(&json!({"address": "192.168.1.42", "port": 41920}))
+    );
+    assert_eq!(
+        encoded.get("tailscale"),
+        Some(&json!({"address": "mac.tail1a2b.ts.net", "port": 41920}))
+    );
+    let decoded: HostMessage = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, HostMessage::Welcome(with_endpoints));
 }

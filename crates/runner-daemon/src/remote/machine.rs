@@ -36,13 +36,19 @@ pub enum Command {
     Confirm(bool),
     Cancel,
     Pause(bool),
+    SetLan {
+        enabled: bool,
+        port: Option<u16>,
+    },
+    SetRoutePriority(Vec<RouteKind>),
     Retry,
     Logout,
     ResetIdentity(Identity),
     SetPin(Secret),
     UnlockPin,
+    OpenPairingWindow,
+    ClosePairingWindow,
     RevokeDevice(String),
-    RecordFailedPin,
     RecordPaired {
         public_key: Vec<u8>,
         name: String,
@@ -104,6 +110,8 @@ pub struct Machine {
     pub trust: super::trust::Trust,
     fingerprint: std::sync::OnceLock<Option<String>>,
     pub(super) pairing_generation: u64,
+    pub(super) pin_generation: u64,
+    pub(super) link_generation: u64,
     pub status: RemoteStatus,
     pub saved: Option<Saved>,
     pub secrets: Option<Secrets>,
@@ -188,6 +196,8 @@ impl Machine {
             saved,
             secrets,
             pairing_generation: next_pairing_generation(),
+            pin_generation: next_pairing_generation(),
+            link_generation: next_pairing_generation(),
             sleeping,
             ..Self::default()
         };
@@ -219,6 +229,10 @@ impl Machine {
         }
         (m, effects)
     }
+    pub(super) fn invalidate_link_pairing(&mut self) {
+        self.link_generation = next_pairing_generation();
+    }
+
     pub fn step(
         &mut self,
         input: Input,
@@ -262,8 +276,8 @@ impl Machine {
                         | Command::ResetIdentity(_)
                         | Command::SetPin(_)
                         | Command::UnlockPin
+                        | Command::ClosePairingWindow
                         | Command::RevokeDevice(_)
-                        | Command::RecordFailedPin
                         | Command::RecordPaired { .. }
                         | Command::Shutdown
                 )
@@ -273,210 +287,259 @@ impl Machine {
             return Ok((effects, self.deadline));
         }
         match input {
-            Input::Command(command) => {
-                match command {
-                    #[cfg(test)]
-                    Command::TestSocket(_) => {
-                        return Err("Test socket belongs to the socket loop".into())
-                    }
-                    #[cfg(test)]
-                    Command::TestDeadline => return self.step(Input::Deadline, now, rng),
-                    #[cfg(test)]
-                    Command::TestClaimDeadline => {
-                        return self.step(
-                            Input::Deadline,
-                            self.saved
-                                .as_ref()
-                                .map(|s| s.claim_expires_at)
-                                .unwrap_or(now),
-                            rng,
-                        )
-                    }
-                    #[cfg(test)]
-                    Command::TestTextAtClaimDeadline(text) => {
-                        return self.step(
-                            Input::Text(text),
-                            self.saved
-                                .as_ref()
-                                .map(|s| s.claim_expires_at)
-                                .unwrap_or(now),
-                            rng,
-                        )
-                    }
-                    Command::Start {
-                        origin,
-                        confirm_account,
-                        owner,
-                    } => {
-                        if self.sleeping {
-                            return Err(super::SLEEPING_ERROR.into());
-                        }
-                        if !matches!(
-                            self.status.state,
-                            RemoteState::Off
-                                | RemoteState::Stopped { .. }
-                                | RemoteState::Enrolling { .. }
-                        ) {
-                            return Err("This computer is already connected. Run `runner remote logout` first.".into());
-                        }
-                        let key = self
-                            .identity
+            Input::Command(command) => match command {
+                #[cfg(test)]
+                Command::TestSocket(_) => {
+                    return Err("Test socket belongs to the socket loop".into())
+                }
+                #[cfg(test)]
+                Command::TestDeadline => return self.step(Input::Deadline, now, rng),
+                #[cfg(test)]
+                Command::TestClaimDeadline => {
+                    return self.step(
+                        Input::Deadline,
+                        self.saved
                             .as_ref()
-                            .ok_or("Host identity is unavailable")?
-                            .host_key()?;
-                        let origin =
-                            canonical_origin(origin.as_deref().unwrap_or(&self.status.origin))
-                                .map_err(str::to_owned)?;
+                            .map(|s| s.claim_expires_at)
+                            .unwrap_or(now),
+                        rng,
+                    )
+                }
+                #[cfg(test)]
+                Command::TestTextAtClaimDeadline(text) => {
+                    return self.step(
+                        Input::Text(text),
+                        self.saved
+                            .as_ref()
+                            .map(|s| s.claim_expires_at)
+                            .unwrap_or(now),
+                        rng,
+                    )
+                }
+                Command::Start {
+                    origin,
+                    confirm_account,
+                    owner,
+                } => {
+                    if self.sleeping {
+                        return Err(super::SLEEPING_ERROR.into());
+                    }
+                    if !matches!(
+                        self.status.state,
+                        RemoteState::Off
+                            | RemoteState::Stopped { .. }
+                            | RemoteState::Enrolling { .. }
+                    ) {
+                        return Err(
+                            "This computer is already connected. Run `runner remote logout` first."
+                                .into(),
+                        );
+                    }
+                    let key = self
+                        .identity
+                        .as_ref()
+                        .ok_or("Host identity is unavailable")?
+                        .host_key()?;
+                    let origin = canonical_origin(origin.as_deref().unwrap_or(&self.status.origin))
+                        .map_err(str::to_owned)?;
+                    if self.secrets.is_some() {
+                        self.logout(&mut effects);
+                    }
+                    let lan = self.status.lan.clone();
+                    let tailscale = self.status.tailscale.clone();
+                    let direct_port = self.status.direct_port;
+                    let route_priority = self.status.route_priority.clone();
+                    let pairing_window = self.status.pairing_window.clone();
+                    self.status = RemoteStatus {
+                        origin,
+                        fingerprint: Some(fingerprint(&key.public)),
+                        lan,
+                        tailscale,
+                        direct_port,
+                        route_priority,
+                        pairing_window,
+                        ..RemoteStatus::default()
+                    };
+                    effects.push(Effect::Start(StartRequest {
+                        host: self.host.clone(),
+                        host_key: encode_key(&key.public),
+                    }));
+                    self.enrollment = Some(Enrollment {
+                        key,
+                        device: Secret::default(),
+                        confirm: confirm_account,
+                        owner,
+                        interval: 5,
+                        recovery_end: now,
+                        start_deadline: now + Duration::seconds(30),
+                    });
+                    self.deadline = None;
+                    self.poll_attempt = 0;
+                }
+                Command::Confirm(allow) => {
+                    if !matches!(self.status.state, RemoteState::Confirming { .. }) {
+                        return Err("No account is waiting for confirmation.".into());
+                    }
+                    if allow {
+                        self.enrollment = None;
+                        effects.push(Effect::Store);
+                        self.connect(now, &mut effects);
+                    } else {
+                        self.logout(&mut effects);
+                    }
+                }
+                Command::Cancel => {
+                    if !matches!(self.status.state, RemoteState::Enrolling { .. }) {
+                        return Err("No enrollment is waiting for approval.".into());
+                    }
+                    self.off();
+                }
+                Command::OwnerGone(owner) => {
+                    if self
+                        .enrollment
+                        .as_ref()
+                        .is_some_and(|e| e.confirm && e.owner == Some(owner))
+                    {
                         if self.secrets.is_some() {
                             self.logout(&mut effects);
-                        }
-                        self.status = RemoteStatus {
-                            origin,
-                            fingerprint: Some(fingerprint(&key.public)),
-                            ..RemoteStatus::default()
-                        };
-                        effects.push(Effect::Start(StartRequest {
-                            host: self.host.clone(),
-                            host_key: encode_key(&key.public),
-                        }));
-                        self.enrollment = Some(Enrollment {
-                            key,
-                            device: Secret::default(),
-                            confirm: confirm_account,
-                            owner,
-                            interval: 5,
-                            recovery_end: now,
-                            start_deadline: now + Duration::seconds(30),
-                        });
-                        self.deadline = None;
-                        self.poll_attempt = 0;
-                    }
-                    Command::Confirm(allow) => {
-                        if !matches!(self.status.state, RemoteState::Confirming { .. }) {
-                            return Err("No account is waiting for confirmation.".into());
-                        }
-                        if allow {
-                            self.enrollment = None;
-                            effects.push(Effect::Store);
-                            self.connect(now, &mut effects);
                         } else {
-                            self.logout(&mut effects);
+                            self.off();
                         }
                     }
-                    Command::Cancel => {
-                        if !matches!(self.status.state, RemoteState::Enrolling { .. }) {
-                            return Err("No enrollment is waiting for approval.".into());
-                        }
-                        self.off();
+                }
+                Command::Pause(paused) => {
+                    let s = self
+                        .saved
+                        .as_mut()
+                        .ok_or("This computer is not connected.")?;
+                    if matches!(
+                        self.status.state,
+                        RemoteState::Confirming { .. } | RemoteState::Stopped { .. }
+                    ) {
+                        return Err("Remote access cannot be paused in this state.".into());
                     }
-                    Command::OwnerGone(owner) => {
-                        if self
-                            .enrollment
-                            .as_ref()
-                            .is_some_and(|e| e.confirm && e.owner == Some(owner))
-                        {
-                            if self.secrets.is_some() {
-                                self.logout(&mut effects);
-                            } else {
-                                self.off();
+                    s.paused = paused;
+                    effects.push(Effect::Save);
+                    if paused {
+                        self.pairing_generation = next_pairing_generation();
+                        self.resume_on_wake = false;
+                        self.status.state = RemoteState::Paused;
+                        self.awaiting_pong = false;
+                        self.deadline = (!s.activated).then_some(s.claim_expires_at);
+                        effects.push(Effect::Close);
+                    } else {
+                        self.connect(now, &mut effects);
+                    }
+                }
+                Command::Retry => {
+                    if self.sleeping {
+                        return Err(super::SLEEPING_ERROR.into());
+                    }
+                    if !matches!(
+                        self.status.state,
+                        RemoteState::Reconnecting { .. }
+                            | RemoteState::Stopped {
+                                reason: StopReason::Removed | StopReason::InUseElsewhere
+                            }
+                    ) || self.secrets.is_none()
+                    {
+                        return Err("Remote access cannot be retried in this state.".into());
+                    }
+                    self.retry_after_until = None;
+                    if let Some(s) = &mut self.saved {
+                        s.stopped = None;
+                        effects.push(Effect::Save);
+                    }
+                    self.connect(now, &mut effects);
+                }
+                Command::Logout => {
+                    self.logout(&mut effects);
+                }
+                Command::ResetIdentity(identity) => {
+                    self.logout(&mut effects);
+                    let next_fingerprint = identity.host_key().ok().map(|k| fingerprint(&k.public));
+                    self.set_identity(Some(identity));
+                    if !matches!(self.status.lan, LanListenerStatus::Off)
+                        || !matches!(self.status.tailscale, TailscaleListenerStatus::Off)
+                    {
+                        self.status.fingerprint = next_fingerprint;
+                    }
+                    self.trust = super::trust::Trust::default();
+                    effects.extend([Effect::SaveIdentity, Effect::SaveTrust]);
+                }
+                Command::SetPin(pin) => {
+                    super::trust::validate_pin(&pin.0)?;
+                    self.identity
+                        .as_mut()
+                        .ok_or("Host identity is unavailable")?
+                        .pin = Some(pin);
+                    self.pin_generation = next_pairing_generation();
+                    effects.push(Effect::SaveIdentity);
+                }
+                Command::UnlockPin => {
+                    self.trust.unlock();
+                    effects.push(Effect::SaveTrust);
+                }
+                Command::SetLan { .. } | Command::SetRoutePriority(_) => {}
+                Command::OpenPairingWindow => {
+                    if self.sleeping {
+                        return Err(super::SLEEPING_ERROR.into());
+                    }
+                    let lan_ready =
+                        matches!(self.status.lan, remote::LanListenerStatus::Listening { .. });
+                    let relay_ready = matches!(
+                        self.status.state,
+                        RemoteState::Connected { .. }
+                            | RemoteState::Connecting { .. }
+                            | RemoteState::Reconnecting { .. }
+                    ) && self.status.host_id.is_some();
+                    if !lan_ready && !relay_ready {
+                        match self.status.state {
+                            RemoteState::Paused => {
+                                return Err(
+                                    "Turn on a remote route before pairing a device.".into()
+                                );
+                            }
+                            RemoteState::Connected { .. }
+                            | RemoteState::Connecting { .. }
+                            | RemoteState::Reconnecting { .. } => {
+                                return Err("This computer is not connected.".into());
+                            }
+                            _ => {
+                                return Err(
+                                    "Turn on Local network or sign in to Runner relay before pairing a device."
+                                        .into(),
+                                );
                             }
                         }
                     }
-                    Command::Pause(paused) => {
-                        let s = self
-                            .saved
-                            .as_mut()
-                            .ok_or("This computer is not connected.")?;
-                        if matches!(
-                            self.status.state,
-                            RemoteState::Confirming { .. } | RemoteState::Stopped { .. }
-                        ) {
-                            return Err("Remote access cannot be paused in this state.".into());
-                        }
-                        s.paused = paused;
-                        effects.push(Effect::Save);
-                        if paused {
-                            self.pairing_generation = next_pairing_generation();
-                            self.resume_on_wake = false;
-                            self.status.state = RemoteState::Paused;
-                            self.awaiting_pong = false;
-                            self.deadline = (!s.activated).then_some(s.claim_expires_at);
-                            effects.push(Effect::Close);
-                        } else {
-                            self.connect(now, &mut effects);
-                        }
-                    }
-                    Command::Retry => {
-                        if self.sleeping {
-                            return Err(super::SLEEPING_ERROR.into());
-                        }
-                        if !matches!(
-                            self.status.state,
-                            RemoteState::Reconnecting { .. }
-                                | RemoteState::Stopped {
-                                    reason: StopReason::Removed | StopReason::InUseElsewhere
-                                }
-                        ) || self.secrets.is_none()
-                        {
-                            return Err("Remote access cannot be retried in this state.".into());
-                        }
-                        self.retry_after_until = None;
-                        if let Some(s) = &mut self.saved {
-                            s.stopped = None;
-                            effects.push(Effect::Save);
-                        }
-                        self.connect(now, &mut effects);
-                    }
-                    Command::Logout => {
-                        self.logout(&mut effects);
-                    }
-                    Command::ResetIdentity(identity) => {
-                        self.logout(&mut effects);
-                        self.set_identity(Some(identity));
-                        self.trust = super::trust::Trust::default();
-                        effects.extend([Effect::SaveIdentity, Effect::SaveTrust]);
-                    }
-                    Command::SetPin(pin) => {
-                        super::trust::validate_pin(&pin.0)?;
-                        self.identity
-                            .as_mut()
-                            .ok_or("Host identity is unavailable")?
-                            .pin = Some(pin);
-                        self.pairing_generation = next_pairing_generation();
-                        effects.push(Effect::SaveIdentity);
-                    }
-                    Command::UnlockPin => {
-                        self.trust.unlock();
-                        effects.push(Effect::SaveTrust);
-                    }
-                    Command::RevokeDevice(fingerprint) => {
-                        if !self.trust.revoke(&fingerprint) {
-                            return Err(format!("No paired device has fingerprint {fingerprint}."));
-                        }
-                        effects.push(Effect::SaveTrust);
-                    }
-                    Command::RecordFailedPin => {
-                        if !self.trust().pin_set {
-                            return Err("Set a PIN before pairing a device.".into());
-                        }
-                        self.trust.record_failed_pin();
-                        effects.push(Effect::SaveTrust);
-                    }
-                    Command::RecordPaired { public_key, name } => {
-                        if !self.trust().pin_set {
-                            return Err("Set a PIN before pairing a device.".into());
-                        }
-                        self.trust.record_paired(&public_key, name, now)?;
-                        effects.push(Effect::SaveTrust);
-                    }
-                    Command::Shutdown => {
-                        effects.push(Effect::Close);
-                        self.shutting_down = true;
-                        self.resume_on_wake = false;
-                        self.deadline = None;
-                    }
+                    self.identity
+                        .as_ref()
+                        .ok_or("Host identity is unavailable")?
+                        .host_key()?;
+                    self.link_generation = next_pairing_generation();
                 }
-            }
+                Command::ClosePairingWindow => {
+                    self.invalidate_link_pairing();
+                }
+                Command::RevokeDevice(fingerprint) => {
+                    if !self.trust.revoke(&fingerprint) {
+                        return Err(format!("No paired device has fingerprint {fingerprint}."));
+                    }
+                    effects.push(Effect::SaveTrust);
+                }
+                Command::RecordPaired { public_key, name } => {
+                    self.trust.record_paired(&public_key, name, now)?;
+                    effects.push(Effect::SaveTrust);
+                }
+                Command::Shutdown => {
+                    self.pairing_generation = next_pairing_generation();
+                    effects.push(Effect::Close);
+                    self.shutting_down = true;
+                    self.resume_on_wake = false;
+                    self.deadline = None;
+                }
+            },
             Input::Started(result) => match result {
                 Ok(response) => {
                     if !same_origin(&self.status.origin, &response.verification_uri)
@@ -966,6 +1029,7 @@ impl Machine {
         }
     }
     fn stop(&mut self, reason: StopReason, effects: &mut Vec<Effect>) {
+        self.pairing_generation = next_pairing_generation();
         self.status.state = RemoteState::Stopped { reason };
         self.deadline = None;
         self.awaiting_pong = false;
@@ -987,8 +1051,28 @@ impl Machine {
     }
     fn off(&mut self) {
         let origin = self.status.origin.clone();
+        let lan = self.status.lan.clone();
+        let tailscale = self.status.tailscale.clone();
+        let direct_port = self.status.direct_port;
+        let route_priority = self.status.route_priority.clone();
+        let keep_fingerprint = !matches!(lan, LanListenerStatus::Off)
+            || !matches!(tailscale, TailscaleListenerStatus::Off);
+        let fingerprint = keep_fingerprint
+            .then(|| {
+                self.identity
+                    .as_ref()
+                    .and_then(|id| id.host_key().ok())
+                    .map(|k| fingerprint(&k.public))
+                    .or_else(|| self.status.fingerprint.clone())
+            })
+            .flatten();
         self.status = RemoteStatus {
             origin,
+            fingerprint,
+            lan,
+            tailscale,
+            direct_port,
+            route_priority,
             ..RemoteStatus::default()
         };
         self.enrollment = None;
@@ -1981,5 +2065,68 @@ mod review_tests {
         assert!(shut_m.secrets.is_some());
         assert!(shut_m.identity.is_some());
         assert_eq!(shut_m.deadline, None);
+    }
+
+    #[test]
+    fn lan_state_persists_across_start_cancel_and_reset_identity_refreshes_fingerprint() {
+        let mut m = Machine::default();
+        let old_id = Identity::generate().unwrap();
+        let old_fp = fingerprint(&old_id.host_key().unwrap().public);
+        m.set_identity(Some(old_id));
+        let listening = LanListenerStatus::Listening {
+            interface: "en0".into(),
+            ipv4: "192.168.1.42".into(),
+            port: 41921,
+        };
+        let custom_order = vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale];
+        m.status.lan = listening.clone();
+        m.status.direct_port = 41921;
+        m.status.route_priority = custom_order.clone();
+        m.status.fingerprint = Some(old_fp.clone());
+
+        // Start enrollment while signed out with LAN active: direct state must survive.
+        let t0 = super::tests::now();
+        let _ = super::tests::command(
+            &mut m,
+            Command::Start {
+                origin: Some("https://runner.example".into()),
+                confirm_account: false,
+                owner: Some(1),
+            },
+            t0,
+        );
+        assert_eq!(m.status.lan, listening);
+        assert_eq!(m.status.direct_port, 41921);
+        assert_eq!(m.status.route_priority, custom_order);
+        assert_eq!(m.status.fingerprint.as_deref(), Some(old_fp.as_str()));
+
+        // Enter Enrolling and then cancel: direct state and fingerprint must stay intact.
+        let response = serde_json::from_str(include_str!(
+            "../../../runner-core/src/remote/fixtures/start_response.json"
+        ))
+        .unwrap();
+        m.step(Input::Started(Ok(response)), t0, &mut || 0).unwrap();
+        assert_eq!(m.status.lan, listening);
+        let _ = super::tests::command(&mut m, Command::Cancel, t0);
+        assert_eq!(m.status.lan, listening);
+        assert_eq!(m.status.direct_port, 41921);
+        assert_eq!(m.status.route_priority, custom_order);
+        assert_eq!(m.status.fingerprint.as_deref(), Some(old_fp.as_str()));
+
+        // ResetIdentity while LAN is on: status.fingerprint must refresh to the new identity.
+        let new_id = Identity::generate().unwrap();
+        let new_fp = fingerprint(&new_id.host_key().unwrap().public);
+        assert_ne!(new_fp, old_fp);
+        let _ = super::tests::command(&mut m, Command::ResetIdentity(new_id), t0);
+        assert_eq!(m.status.lan, listening);
+        assert_eq!(m.status.direct_port, 41921);
+        assert_eq!(m.status.route_priority, custom_order);
+        assert_eq!(m.status.fingerprint.as_deref(), Some(new_fp.as_str()));
+
+        // ResetIdentity while LAN is off: fingerprint clears to None.
+        m.status.lan = LanListenerStatus::Off;
+        let third_id = Identity::generate().unwrap();
+        let _ = super::tests::command(&mut m, Command::ResetIdentity(third_id), t0);
+        assert_eq!(m.status.fingerprint, None);
     }
 }

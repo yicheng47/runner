@@ -281,15 +281,15 @@ Connect this computer to your remote access account
 Usage: runner remote [OPTIONS] <COMMAND>
 
 Commands:
-  computers       List this account's computers and their pairing status
-  pair            Pair with a computer by its id (interactive terminal required)
+  computers       List paired and account computers, their pairing status, and routes
+  pair            Open a 5-minute pairing window on this computer, or pair with a `runner://pair` link (interactive terminal required)
   forget          Forget this computer's saved key for another computer
   overview        Show another computer's projects, tabs, missions and sessions
   login           Connect this computer to your account (interactive terminal required)
   logout          Disconnect this computer and delete its enrollment credential
-  status          Show remote access status
-  pin             Set or change the 6-digit pairing PIN (interactive terminal required)
-  devices         List devices paired with this computer
+  status          Show remote access status, local network listener, and route priority
+  pin             Set or change the 6-digit relay pairing PIN (interactive terminal required)
+  devices         List devices paired with this computer and their active route
   revoke          Revoke a paired device by its fingerprint
   reset-identity  Disconnect, unpair every device and create a new identity (interactive terminal required)
 
@@ -302,7 +302,7 @@ Options:
 ## runner remote computers
 
 ```text
-List this account's computers and their pairing status
+List paired and account computers, their pairing status, and routes
 
 Usage: runner remote computers [OPTIONS]
 
@@ -315,12 +315,12 @@ Options:
 ## runner remote pair
 
 ```text
-Pair with a computer by its id (interactive terminal required)
+Open a 5-minute pairing window on this computer, or pair with a `runner://pair` link (interactive terminal required)
 
-Usage: runner remote pair [OPTIONS] <COMPUTER>
+Usage: runner remote pair [OPTIONS] [LINK]
 
 Arguments:
-  <COMPUTER>
+  [LINK]  Pairing link from another computer (`runner://pair?...`). Omit to open a pairing window on this computer
 
 Options:
       --json  Print the tool result as exact JSON
@@ -390,7 +390,7 @@ Options:
 ## runner remote status
 
 ```text
-Show remote access status
+Show remote access status, local network listener, and route priority
 
 Usage: runner remote status [OPTIONS]
 
@@ -403,7 +403,7 @@ Options:
 ## runner remote pin
 
 ```text
-Set or change the 6-digit pairing PIN (interactive terminal required)
+Set or change the 6-digit relay pairing PIN (interactive terminal required)
 
 Usage: runner remote pin [OPTIONS]
 
@@ -416,7 +416,7 @@ Options:
 ## runner remote devices
 
 ```text
-List devices paired with this computer
+List devices paired with this computer and their active route
 
 Usage: runner remote devices [OPTIONS]
 

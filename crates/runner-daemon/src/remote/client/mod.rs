@@ -1,3 +1,4 @@
+mod directory;
 mod route;
 mod terminal;
 
@@ -13,13 +14,16 @@ use futures_util::future::BoxFuture;
 use runner_core::{
     companion as c,
     protocol::terminal::TerminalAttachment,
-    remote::{self, Computer, RemoteState, RemoteStatus, RemoteTerminal, Secret},
+    remote::{
+        self, Computer, ComputerRoutePolicy, DirectEndpoint, RemoteState, RemoteStatus,
+        RemoteTerminal, RemoteTrust, RouteKind, Secret,
+    },
 };
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex as StdMutex,
     },
 };
@@ -33,19 +37,75 @@ use tokio_util::sync::CancellationToken;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone)]
-struct Context {
-    origin: String,
-    host_id: String,
-    name: String,
-    credential: Secret,
+pub(super) struct Context {
+    pub origin: String,
+    pub host_id: String,
+    pub name: String,
+    pub credential: Secret,
 }
-trait Service: Send + Sync {
+
+#[derive(Clone)]
+pub(super) enum DialTarget {
+    Lan(DirectEndpoint),
+    Relay { context: Context, host_id: String },
+}
+
+impl DialTarget {
+    pub(super) fn kind(&self) -> RouteKind {
+        match self {
+            Self::Lan(_) => RouteKind::Lan,
+            Self::Relay { .. } => RouteKind::Relay,
+        }
+    }
+
+    pub(super) fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Lan(a), Self::Lan(b)) => a == b,
+            (
+                Self::Relay {
+                    context: ca,
+                    host_id: ha,
+                },
+                Self::Relay {
+                    context: cb,
+                    host_id: hb,
+                },
+            ) => ca.origin == cb.origin && ca.host_id == cb.host_id && ha == hb,
+            _ => false,
+        }
+    }
+}
+
+struct PairRequest {
+    fingerprint: String,
+    secret: Secret,
+    mode: runner_core::companion::channel::PairMode,
+    targets: Vec<DialTarget>,
+    context_opt: Option<Context>,
+    expected_name: Option<String>,
+    relay_host_id: Option<String>,
+    relay_origin: String,
+    fallback_lan: Option<DirectEndpoint>,
+    fallback_tailscale: Option<DirectEndpoint>,
+    fallback_info: Option<remote::HostInfo>,
+}
+
+pub(super) trait Service: Send + Sync {
     fn list<'a>(&'a self, context: &'a Context) -> BoxFuture<'a, Result<Vec<Computer>>>;
     fn open<'a>(
         &'a self,
         context: &'a Context,
-        computer: &'a str,
+        host_id: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>;
+    fn open_direct<'a>(
+        &'a self,
+        endpoint: &'a DirectEndpoint,
+        timeout: Duration,
+    ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>> {
+        Box::pin(async move {
+            transport::connect_direct(&endpoint.address, endpoint.port, timeout).await
+        })
+    }
 }
 struct HttpService(transport::HttpClient);
 impl Service for HttpService {
@@ -67,12 +127,12 @@ impl Service for HttpService {
     fn open<'a>(
         &'a self,
         context: &'a Context,
-        computer: &'a str,
+        host_id: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(transport::Socket, Option<u64>), transport::Failure>>
     {
         Box::pin(async move {
             let (socket, generation) =
-                transport::connect_client(&self.0, &context.origin, computer, &context.credential)
+                transport::connect_client(&self.0, &context.origin, host_id, &context.credential)
                     .await?;
             Ok((socket, Some(generation)))
         })
@@ -90,6 +150,7 @@ struct Cached {
     identity: (String, Option<String>, bool),
     context: Option<Context>,
     keys: Option<ClientKeys>,
+    local: directory::LocalDirectory,
 }
 impl Cached {
     fn synchronize(&mut self, status: &RemoteStatus) -> bool {
@@ -101,10 +162,9 @@ impl Cached {
         if self.identity == identity {
             return false;
         }
-        *self = Self {
-            identity,
-            ..Default::default()
-        };
+        self.identity = identity;
+        self.context = None;
+        self.keys = None;
         true
     }
 }
@@ -160,6 +220,35 @@ pub(super) struct ClientTestHooks {
     pub before_route_run_gate: StdMutex<Option<Arc<TestGate>>>,
     pub pair_before_raw_close_gate: StdMutex<Option<Arc<TestGate>>>,
     pub wait_parked_after_wait_for_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub fail_directory_save: std::sync::atomic::AtomicBool,
+    pub probe_recheck_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub probe_recheck_rejected: StdMutex<Option<Arc<tokio::sync::Notify>>>,
+    pub probe_after_429_gate: StdMutex<Option<Arc<TestGate>>>,
+}
+
+fn reconcile_routes_after_account_change(
+    routes: &mut HashMap<String, route::Handle>,
+    local: &directory::LocalDirectory,
+) {
+    let to_cancel: Vec<String> = routes
+        .keys()
+        .filter(|fp| {
+            local
+                .get(fp)
+                .is_none_or(|l| l.lan.is_none() && l.tailscale.is_none())
+        })
+        .cloned()
+        .collect();
+    for fp in to_cancel {
+        if let Some(route) = routes.remove(&fp) {
+            route.cancel.cancel();
+        }
+    }
+    for route in routes.values_mut() {
+        route.relay_host_id = None;
+        route.relay_host_aliases.clear();
+        route.relay_origin = None;
+    }
 }
 
 pub(super) async fn wait_for_power_change(power_rx: &mut watch::Receiver<liveness::PowerSnapshot>) {
@@ -190,6 +279,12 @@ struct Inner {
     store: Arc<dyn SecretStore>,
     writes: Arc<std::sync::Mutex<()>>,
     status: watch::Receiver<RemoteStatus>,
+    trust: watch::Receiver<RemoteTrust>,
+    route_priority: watch::Receiver<Vec<RouteKind>>,
+    network_signal: watch::Receiver<u64>,
+    policy_epoch_tx: watch::Sender<u64>,
+    route_usage_recorder: Arc<std::sync::OnceLock<super::channels::RouteUsageRecorder>>,
+    has_paired: AtomicBool,
     http: transport::HttpClient,
     power_rx: watch::Receiver<liveness::PowerSnapshot>,
     wake_released_rx: watch::Receiver<u64>,
@@ -209,6 +304,7 @@ struct Inner {
 #[derive(Clone)]
 pub(super) struct Client(Arc<Inner>);
 impl Client {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         root: PathBuf,
@@ -221,10 +317,55 @@ impl Client {
         wake_released_rx: watch::Receiver<u64>,
         clock: Clock,
     ) -> Self {
+        let (_, trust) = watch::channel(RemoteTrust::default());
+        let (_, route_priority) = watch::channel(RouteKind::default_priority());
+        let (_, network_signal) = watch::channel(0u64);
+        Self::new_with_routes(
+            root,
+            store,
+            status,
+            trust,
+            route_priority,
+            network_signal,
+            Arc::new(std::sync::OnceLock::new()),
+            events,
+            cancel,
+            http,
+            power_rx,
+            wake_released_rx,
+            clock,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_routes(
+        root: PathBuf,
+        store: Arc<dyn SecretStore>,
+        status: watch::Receiver<RemoteStatus>,
+        trust: watch::Receiver<RemoteTrust>,
+        route_priority: watch::Receiver<Vec<RouteKind>>,
+        network_signal: watch::Receiver<u64>,
+        route_usage_recorder: Arc<std::sync::OnceLock<super::channels::RouteUsageRecorder>>,
+        events: crate::events::EventChannel,
+        cancel: CancellationToken,
+        http: transport::HttpClient,
+        power_rx: watch::Receiver<liveness::PowerSnapshot>,
+        wake_released_rx: watch::Receiver<u64>,
+        clock: Clock,
+    ) -> Self {
+        let initial_local = directory::LocalDirectory::load(&root).unwrap_or_default();
+        let initial_has_paired = !initial_local.is_empty();
+        let (policy_epoch_tx, _) = watch::channel(0u64);
         let client = Self(Arc::new(Inner {
             root,
             store,
             status,
+            trust,
+            route_priority,
+            network_signal,
+            policy_epoch_tx,
+            route_usage_recorder,
+            has_paired: AtomicBool::new(initial_has_paired),
             http,
             power_rx,
             wake_released_rx,
@@ -234,7 +375,10 @@ impl Client {
             writes: Default::default(),
             service: Default::default(),
             directory: Mutex::new(None),
-            cached: Default::default(),
+            cached: Mutex::new(Cached {
+                local: initial_local,
+                ..Default::default()
+            }),
             routes: StdMutex::new(HashMap::new()),
             active_pairs: StdMutex::new(ActivePairs::default()),
             next_pair_id: AtomicU64::new(0),
@@ -255,22 +399,167 @@ impl Client {
                     break;
                 };
                 let current = status.borrow_and_update().clone();
-                let changed = inner.cached.lock().await.synchronize(&current);
+                let mut cached = inner.cached.lock().await;
+                let changed = cached.synchronize(&current);
                 if changed {
-                    let drained: Vec<_> = inner
-                        .routes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .drain()
-                        .collect();
-                    for (_, route) in drained {
-                        route.cancel.cancel();
+                    {
+                        let mut routes = inner.routes.lock().unwrap_or_else(|e| e.into_inner());
+                        reconcile_routes_after_account_change(&mut routes, &cached.local);
                     }
+                    drop(cached);
                     *inner.directory.lock().await = None;
+                    inner
+                        .policy_epoch_tx
+                        .send_modify(|n| *n = n.wrapping_add(1));
                 }
             }
         });
         client
+    }
+
+    pub fn has_paired_computers(&self) -> bool {
+        self.0.has_paired.load(Ordering::Acquire)
+    }
+
+    pub(super) fn record_route_usage(&self, route: RouteKind) {
+        if let Some(recorder) = self.0.route_usage_recorder.get() {
+            (recorder)(route);
+        }
+    }
+
+    pub(super) fn subscribe_route_priority(&self) -> watch::Receiver<Vec<RouteKind>> {
+        self.0.route_priority.clone()
+    }
+
+    pub(super) fn subscribe_network_signal(&self) -> watch::Receiver<u64> {
+        self.0.network_signal.clone()
+    }
+
+    pub(super) fn subscribe_policy_epoch(&self) -> watch::Receiver<u64> {
+        self.0.policy_epoch_tx.subscribe()
+    }
+
+    pub(super) async fn learn_welcome_endpoints(&self, fingerprint: &str, welcome: &c::Welcome) {
+        let mut cached = self.cached().await;
+        if cached.keys.is_none() && self.load_keys(&mut cached).await.is_err() {
+            return;
+        }
+        let now = Some(self.0.clock.now().to_rfc3339());
+        let outcome = cached.local.learn_endpoints(
+            fingerprint,
+            welcome.lan.clone(),
+            welcome.tailscale.clone(),
+            now,
+        );
+        if outcome.dirty {
+            let _ = self.save_directory(&mut cached).await;
+        }
+        if outcome.endpoints_changed {
+            self.0
+                .policy_epoch_tx
+                .send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    async fn dial_plan_and_auto_learned(
+        &self,
+        fingerprint: &str,
+        fallback_relay: Option<(&str, &str)>,
+    ) -> (Vec<DialTarget>, bool) {
+        // Resolve async context and directory cache before snapshotting status and priority so
+        // the dial plan and auto-learned flag come from one consistent post-await state.
+        let context = if signed_in(&self.0.status.borrow()) {
+            self.context_opt().await.ok().flatten()
+        } else {
+            None
+        };
+        let cached = self.cached().await;
+        let status = self.0.status.borrow().clone();
+        let context = if signed_in(&status) { context } else { None };
+        let global_priority = self.0.route_priority.borrow().clone();
+        let local = cached.local.get(fingerprint).cloned();
+        let lan_is_auto_learned = local
+            .as_ref()
+            .and_then(|l| l.lan.as_ref())
+            .is_some_and(|e| e.auto_learned);
+        drop(cached);
+        let relay_host_id = if let Some(ctx) = &context {
+            local
+                .as_ref()
+                .and_then(|l| l.relay.as_ref())
+                .filter(|r| r.origin == ctx.origin)
+                .map(|r| r.host_id.clone())
+                .or_else(|| {
+                    fallback_relay
+                        .filter(|(origin, _)| *origin == ctx.origin)
+                        .map(|(_, host_id)| host_id.to_owned())
+                })
+        } else {
+            None
+        };
+        let order = directory::effective_routes(
+            local.as_ref(),
+            relay_host_id.as_deref(),
+            &global_priority,
+            context.is_some(),
+        );
+        let mut plan = Vec::with_capacity(order.len());
+        for kind in order {
+            match kind {
+                RouteKind::Lan => {
+                    if let Some(ep) = local.as_ref().and_then(|l| l.lan.as_ref()) {
+                        plan.push(DialTarget::Lan(ep.endpoint.clone()));
+                    }
+                }
+                RouteKind::Tailscale => {}
+                RouteKind::Relay => {
+                    if let (Some(ctx), Some(host_id)) = (&context, &relay_host_id) {
+                        plan.push(DialTarget::Relay {
+                            context: ctx.clone(),
+                            host_id: host_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        (plan, lan_is_auto_learned)
+    }
+
+    pub(super) async fn effective_dial_plan(
+        &self,
+        fingerprint: &str,
+        fallback_relay: Option<(&str, &str)>,
+    ) -> Vec<DialTarget> {
+        self.dial_plan_and_auto_learned(fingerprint, fallback_relay)
+            .await
+            .0
+    }
+
+    pub(super) async fn higher_route_targets(
+        &self,
+        fingerprint: &str,
+        fallback_relay: Option<(&str, &str)>,
+        active: &DialTarget,
+    ) -> (bool, Vec<DialTarget>) {
+        let (plan, lan_is_auto_learned) = self
+            .dial_plan_and_auto_learned(fingerprint, fallback_relay)
+            .await;
+        let matches_active = |target: &DialTarget| -> bool {
+            if target.same_target(active) {
+                return true;
+            }
+            // A multi-homed host can advertise a different primary LAN IP in Welcome while
+            // the endpoint remains auto-learned; keep the live LAN channel instead of flapping.
+            // Manual endpoint edits set auto_learned=false, so they still trigger an exact mismatch.
+            matches!((target, active), (DialTarget::Lan(_), DialTarget::Lan(_)))
+                && lan_is_auto_learned
+        };
+        let active_allowed = plan.iter().any(matches_active);
+        let higher = plan
+            .into_iter()
+            .take_while(|t| !matches_active(t))
+            .collect();
+        (active_allowed, higher)
     }
 
     pub(super) fn is_sleeping(&self) -> bool {
@@ -579,16 +868,13 @@ impl Client {
         let mut cached = self.0.cached.lock().await;
         let current = self.0.status.borrow().clone();
         if cached.synchronize(&current) {
-            let drained: Vec<_> = self
-                .0
-                .routes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-                .collect();
-            for (_, route) in drained {
-                route.cancel.cancel();
+            {
+                let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+                reconcile_routes_after_account_change(&mut routes, &cached.local);
             }
+            self.0
+                .policy_epoch_tx
+                .send_modify(|n| *n = n.wrapping_add(1));
         }
         cached
     }
@@ -600,6 +886,13 @@ impl Client {
             })
             .await
             .cloned()
+    }
+    async fn context_opt(&self) -> Result<Option<Context>> {
+        let status = self.0.status.borrow().clone();
+        if !signed_in(&status) {
+            return Ok(None);
+        }
+        self.context().await.map(Some)
     }
     async fn context(&self) -> Result<Context> {
         let status = self.0.status.borrow().clone();
@@ -642,22 +935,64 @@ impl Client {
     }
     async fn keys(&self) -> Result<ClientKeys> {
         let mut cached = self.cached().await;
+        self.load_keys(&mut cached).await
+    }
+    async fn load_keys(&self, cached: &mut Cached) -> Result<ClientKeys> {
         if let Some(keys) = &cached.keys {
             return Ok(keys.clone());
         }
         let store = self.0.store.clone();
         let writes = self.0.writes.clone();
-        let keys = tokio::task::spawn_blocking(move || {
+        let root = self.0.root.clone();
+        let (keys, local) = tokio::task::spawn_blocking(move || {
             let _guard = writes.lock().map_err(|_| "Client keys lock failed")?;
-            ClientKeys::load(store.as_ref())
+            Ok::<_, &'static str>((
+                ClientKeys::load(store.as_ref())?,
+                directory::LocalDirectory::load(&root)?,
+            ))
         })
         .await
         .map_err(|_| "Client keys worker failed")?
         .map_err(String::from)?;
+        cached.local = local;
+        self.0
+            .has_paired
+            .store(!keys.0.is_empty(), Ordering::Release);
         cached.keys = Some(keys.clone());
         Ok(keys)
     }
-    async fn update_key(&self, fingerprint: String, key: Option<ClientKey>) -> Result<()> {
+    async fn sync_directory(&self, cached: &mut Cached, hosts: &[Computer]) {
+        if let Some(keys) = &cached.keys {
+            if cached.local.update(&cached.identity.0, hosts, keys) {
+                let _ = self.save_directory(cached).await;
+            }
+        }
+    }
+    async fn save_directory(&self, cached: &mut Cached) -> Result<()> {
+        let root = self.0.root.clone();
+        let writes = self.0.writes.clone();
+        let directory = cached.local.clone();
+        #[cfg(test)]
+        let fail_directory_save = self.0.hooks.fail_directory_save.load(Ordering::Acquire);
+        let result = tokio::task::spawn_blocking(move || {
+            let _guard = writes.lock().map_err(|_| "Client keys lock failed")?;
+            #[cfg(test)]
+            if fail_directory_save {
+                return Err("Could not replace remote-computers.json");
+            }
+            directory.save(&root)
+        })
+        .await
+        .unwrap_or(Err("Remote directory worker failed"));
+        if let Err(error) = result {
+            log::warn!("remote: {error}");
+            // Reload both on the next list so a failed metadata write can be retried.
+            cached.keys = None;
+            return Err(error.to_owned());
+        }
+        Ok(())
+    }
+    async fn save_paired(&self, computer: &Computer, origin: &str, key: ClientKey) -> Result<()> {
         #[cfg(test)]
         {
             let gate = self
@@ -674,21 +1009,110 @@ impl Client {
         let mut cached = self.cached().await;
         let store = self.0.store.clone();
         let writes = self.0.writes.clone();
-        let keys = tokio::task::spawn_blocking(move || {
+        let root = self.0.root.clone();
+        let fingerprint = computer.fingerprint.clone();
+        let computer_copy = computer.clone();
+        let origin = origin.to_owned();
+        #[cfg(test)]
+        let fail_directory_save = self.0.hooks.fail_directory_save.load(Ordering::Acquire);
+        let saved = tokio::task::spawn_blocking(move || {
             let _guard = writes.lock().map_err(|_| "Client keys lock failed")?;
             let mut keys = ClientKeys::load(store.as_ref())?;
+            let previous_keys = keys.clone();
+            let mut local = directory::LocalDirectory::load(&root)?;
+            keys.0.insert(fingerprint.clone(), key);
+            local.update(&origin, std::slice::from_ref(&computer_copy), &keys);
+            local.learn_endpoints(
+                &fingerprint,
+                computer_copy.lan_endpoint.clone(),
+                computer_copy.tailscale_endpoint.clone(),
+                computer_copy.last_seen_at.clone(),
+            );
+            keys.save(store.as_ref())?;
+            #[cfg(test)]
+            let save_result = if fail_directory_save {
+                Err("Could not replace remote-computers.json")
+            } else {
+                local.save(&root)
+            };
+            #[cfg(not(test))]
+            let save_result = local.save(&root);
+            if let Err(error) = save_result {
+                if let Err(rollback) = previous_keys.save(store.as_ref()) {
+                    log::warn!(
+                        "remote: failed to roll back client keys after directory save failure: {rollback}"
+                    );
+                }
+                return Err(error);
+            }
+            Ok::<_, &'static str>((keys, local))
+        })
+        .await
+        .map_err(|_| "Client keys worker failed")?;
+        match saved {
+            Ok((keys, local)) => {
+                self.0
+                    .has_paired
+                    .store(!keys.0.is_empty(), Ordering::Release);
+                cached.keys = Some(keys);
+                cached.local = local;
+                Ok(())
+            }
+            Err(error) => {
+                cached.keys = None;
+                Err(error.to_owned())
+            }
+        }
+    }
+    async fn update_key(
+        &self,
+        fingerprint: String,
+        key: Option<ClientKey>,
+        hosts: &[Computer],
+    ) -> Result<()> {
+        #[cfg(test)]
+        {
+            let gate = self
+                .0
+                .hooks
+                .update_key_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+        }
+        let mut cached = self.cached().await;
+        let store = self.0.store.clone();
+        let writes = self.0.writes.clone();
+        let root = cached.keys.is_none().then(|| self.0.root.clone());
+        let (keys, local) = tokio::task::spawn_blocking(move || {
+            let _guard = writes.lock().map_err(|_| "Client keys lock failed")?;
+            let mut keys = ClientKeys::load(store.as_ref())?;
+            let local = root
+                .as_deref()
+                .map(directory::LocalDirectory::load)
+                .transpose()?;
             if let Some(key) = key {
                 keys.0.insert(fingerprint, key);
             } else {
                 keys.0.remove(&fingerprint);
             }
             keys.save(store.as_ref())?;
-            Ok::<_, &'static str>(keys)
+            Ok::<_, &'static str>((keys, local))
         })
         .await
         .map_err(|_| "Client keys worker failed")?
         .map_err(String::from)?;
+        if let Some(local) = local {
+            cached.local = local;
+        }
+        self.0
+            .has_paired
+            .store(!keys.0.is_empty(), Ordering::Release);
         cached.keys = Some(keys);
+        self.sync_directory(&mut cached, hosts).await;
         Ok(())
     }
     #[cfg(test)]
@@ -701,98 +1125,309 @@ impl Client {
             return Err(SLEEPING_ERROR.into());
         }
         self.wait_for_wake_release().await?;
-        let context = self.context().await?;
-        let mut cache = self.0.directory.lock().await;
-        let generation = self.0.http.generation();
-        let cached = cache.as_ref().filter(|entry| {
-            entry.origin == context.origin
-                && entry.host == context.host_id
-                && entry.expires > Instant::now()
-                && (entry.computers.is_ok()
-                    || is_rate_limited(&entry.computers)
-                    || entry.http_generation == generation)
-        });
-        let mut computers = match cached {
-            Some(entry) => entry.computers.clone()?,
-            None => {
-                #[cfg(test)]
-                {
-                    let gate = self
-                        .0
-                        .hooks
-                        .before_list_gate
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    if let Some(gate) = gate {
-                        gate.wait().await;
+        let context = self.context_opt().await?;
+        let (origin, mut computers) = if let Some(context) = context {
+            let mut cache = self.0.directory.lock().await;
+            let generation = self.0.http.generation();
+            let cached_entry = cache.as_ref().filter(|entry| {
+                entry.origin == context.origin
+                    && entry.host == context.host_id
+                    && entry.expires > Instant::now()
+                    && (entry.computers.is_ok()
+                        || is_rate_limited(&entry.computers)
+                        || entry.http_generation == generation)
+            });
+            let relay_result = match cached_entry {
+                Some(entry) => entry.computers.clone(),
+                None => {
+                    #[cfg(test)]
+                    {
+                        let gate = self
+                            .0
+                            .hooks
+                            .before_list_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(gate) = gate {
+                            gate.wait().await;
+                        }
                     }
-                }
-                let service = self.service().await?;
-                self.wait_for_wake_release().await?;
-                let generation = self.0.http.generation();
-                let computers = service.list(&context).await;
-                if let Ok(list) = &computers {
-                    let offline_routes: Vec<_> = {
-                        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-                        list.iter()
-                            .filter(|c| !c.online)
-                            .filter_map(|c| routes.get(&c.fingerprint))
-                            .filter(|r| {
-                                !r.cancel.is_cancelled()
-                                    && !r.ready.load(std::sync::atomic::Ordering::Acquire)
-                            })
-                            .cloned()
-                            .collect()
-                    };
-                    for route in offline_routes {
-                        route.mark_offline();
+                    let service = self.service().await?;
+                    self.wait_for_wake_release().await?;
+                    let generation = self.0.http.generation();
+                    let computers = service
+                        .list(&context)
+                        .await
+                        .map(directory::select_relay_hosts);
+                    let after_generation = self.0.http.generation();
+                    let rate_limited = is_rate_limited(&computers);
+                    let delay = if rate_limited { 60 } else { 5 };
+                    if computers.is_ok() || rate_limited || after_generation == generation {
+                        *cache = Some(Directory {
+                            origin: context.origin.clone(),
+                            host: context.host_id.clone(),
+                            http_generation: after_generation,
+                            expires: Instant::now() + Duration::from_secs(delay),
+                            computers: computers.clone(),
+                        });
+                    } else {
+                        *cache = None;
                     }
+                    computers
                 }
-                let after_generation = self.0.http.generation();
-                let rate_limited = is_rate_limited(&computers);
-                let delay = if rate_limited { 60 } else { 5 };
-                if computers.is_ok() || rate_limited || after_generation == generation {
-                    *cache = Some(Directory {
-                        origin: context.origin.clone(),
-                        host: context.host_id.clone(),
-                        http_generation: after_generation,
-                        expires: Instant::now() + Duration::from_secs(delay),
-                        computers: computers.clone(),
-                    });
-                } else {
-                    *cache = None;
-                }
-                computers?
+            };
+            drop(cache);
+            let mut cached = self.cached().await;
+            if cached.identity.0 != context.origin
+                || cached.identity.1.as_ref() != Some(&context.host_id)
+                || !cached.identity.2
+            {
+                return Err("The signed-in computer changed; try again.".into());
             }
+            let list = match relay_result {
+                Ok(mut list) => {
+                    let keys = self.load_keys(&mut cached).await?;
+                    self.sync_directory(&mut cached, &list).await;
+                    cached.local.merge(Some(&context.origin), &mut list, &keys);
+                    let mut relay_id_changed = false;
+                    {
+                        let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+                        for computer in &list {
+                            let Some(route) = routes.get_mut(&computer.id) else {
+                                continue;
+                            };
+                            let next_relay_origin = computer
+                                .relay_host_id
+                                .as_ref()
+                                .map(|_| context.origin.clone());
+                            if route.relay_host_id != computer.relay_host_id
+                                || route.relay_origin != next_relay_origin
+                            {
+                                route.relay_host_id.clone_from(&computer.relay_host_id);
+                                route.relay_origin = next_relay_origin;
+                                let has_direct = computer.lan_endpoint.is_some()
+                                    || computer.tailscale_endpoint.is_some();
+                                if (route.active_route() == Some(RouteKind::Relay)
+                                    || route.active_route().is_none())
+                                    && !has_direct
+                                {
+                                    route.cancel.cancel();
+                                    continue;
+                                }
+                                relay_id_changed = true;
+                            }
+                            route.relay_host_aliases = if computer.relay_host_id.is_some() {
+                                computer.relay_host_aliases.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            if !computer.online
+                                && !route.cancel.is_cancelled()
+                                && !route.ready.load(Ordering::Acquire)
+                            {
+                                route.mark_offline();
+                            }
+                        }
+                    }
+                    if relay_id_changed {
+                        self.0
+                            .policy_epoch_tx
+                            .send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                    list
+                }
+                Err(err) => {
+                    let Ok(keys) = self.load_keys(&mut cached).await else {
+                        return Err(err);
+                    };
+                    let mut local_list = Vec::new();
+                    cached
+                        .local
+                        .merge(Some(&context.origin), &mut local_list, &keys);
+                    local_list
+                        .retain(|c| c.lan_endpoint.is_some() || c.tailscale_endpoint.is_some());
+                    if local_list.is_empty() {
+                        return Err(err);
+                    }
+                    local_list
+                }
+            };
+            (Some(context.origin), list)
+        } else {
+            let mut cached = self.cached().await;
+            let keys = self.load_keys(&mut cached).await?;
+            let mut list = Vec::new();
+            cached.local.merge(None, &mut list, &keys);
+            (None, list)
         };
-        let keys = self.keys().await?;
-        for computer in &mut computers {
-            computer.paired = keys.0.contains_key(&computer.fingerprint);
+        let _ = origin;
+        {
+            let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+            for computer in &mut computers {
+                if let Some(route) = routes
+                    .get(&computer.id)
+                    .filter(|r| !r.cancel.is_cancelled())
+                {
+                    if route.ready.load(Ordering::Acquire) {
+                        computer.online = true;
+                        computer.active_route = route.active_route();
+                        computer.active_rtt_ms = route.active_rtt_ms();
+                    }
+                }
+            }
         }
         Ok(computers)
     }
+
     async fn computer(&self, id: &str) -> Result<Computer> {
-        self.computers()
-            .await?
-            .into_iter()
-            .find(|c| c.id == id && !c.is_self)
-            .ok_or_else(|| "No other computer has that id on this account.".into())
+        match self.computers().await {
+            Ok(computers) => {
+                let cached = self.cached().await;
+                let current_origin = (cached.identity.2 && !cached.identity.0.is_empty())
+                    .then_some(cached.identity.0.as_str());
+                computers
+                    .into_iter()
+                    .find(|c| {
+                        matches_computer(c, id)
+                            || (c.relay_host_id.is_none()
+                                && current_origin.is_some_and(|origin| {
+                                    cached.local.relay_id_for_origin(&c.id, origin) == Some(id)
+                                }))
+                    })
+                    .ok_or_else(|| "No other computer has that id.".into())
+            }
+            Err(err) => {
+                let mut cached = self.cached().await;
+                let Ok(keys) = self.load_keys(&mut cached).await else {
+                    return Err(err);
+                };
+                let origin = cached.identity.0.clone();
+                let origin_opt =
+                    (cached.identity.2 && !origin.is_empty()).then_some(origin.as_str());
+                let mut local_list = Vec::new();
+                cached.local.merge(origin_opt, &mut local_list, &keys);
+                local_list
+                    .into_iter()
+                    .find(|c| {
+                        matches_computer(c, id)
+                            || (c.relay_host_id.is_none()
+                                && origin_opt.is_some_and(|origin| {
+                                    cached.local.relay_id_for_origin(&c.id, origin) == Some(id)
+                                }))
+                    })
+                    .ok_or(err)
+            }
+        }
     }
+
+    pub async fn set_computer_routes(
+        &self,
+        id: String,
+        policy: ComputerRoutePolicy,
+    ) -> Result<Computer> {
+        let _pairing = self.0.pairing.lock().await;
+        let computer = self.computer(&id).await?;
+        if !computer.paired {
+            return Err("Pair with this computer first.".into());
+        }
+        let is_signed_in = signed_in(&self.0.status.borrow());
+        let has_usable_relay = is_signed_in && computer.relay_host_id.is_some();
+        let mut cached = self.cached().await;
+        let keys = self.load_keys(&mut cached).await?;
+        let origin = cached.identity.0.clone();
+        let previous_local = cached.local.clone();
+        if cached.local.get(&computer.fingerprint).is_none() {
+            cached
+                .local
+                .update(&origin, std::slice::from_ref(&computer), &keys);
+        }
+        if let Err(err) =
+            cached
+                .local
+                .set_route_override(&computer.fingerprint, policy, has_usable_relay)
+        {
+            cached.local = previous_local;
+            return Err(err.into());
+        }
+        if let Err(err) = self.save_directory(&mut cached).await {
+            cached.local = previous_local;
+            return Err(err);
+        }
+        drop(cached);
+        self.0
+            .policy_epoch_tx
+            .send_modify(|n| *n = n.wrapping_add(1));
+        self.computer(&computer.fingerprint).await
+    }
+
+    pub async fn set_computer_endpoint(
+        &self,
+        id: String,
+        route: RouteKind,
+        address: Option<String>,
+        port: Option<u16>,
+    ) -> Result<Computer> {
+        let _pairing = self.0.pairing.lock().await;
+        let computer = self.computer(&id).await?;
+        if !computer.paired {
+            return Err("Pair with this computer first.".into());
+        }
+        let is_signed_in = signed_in(&self.0.status.borrow());
+        let has_usable_relay = is_signed_in && computer.relay_host_id.is_some();
+        let mut cached = self.cached().await;
+        let keys = self.load_keys(&mut cached).await?;
+        let origin = cached.identity.0.clone();
+        let previous_local = cached.local.clone();
+        if cached.local.get(&computer.fingerprint).is_none() {
+            cached
+                .local
+                .update(&origin, std::slice::from_ref(&computer), &keys);
+        }
+        if let Err(err) = cached.local.set_manual_endpoint(
+            &computer.fingerprint,
+            route,
+            address,
+            port,
+            has_usable_relay,
+        ) {
+            cached.local = previous_local;
+            return Err(err.into());
+        }
+        if let Err(err) = self.save_directory(&mut cached).await {
+            cached.local = previous_local;
+            return Err(err);
+        }
+        drop(cached);
+        self.0
+            .policy_epoch_tx
+            .send_modify(|n| *n = n.wrapping_add(1));
+        self.computer(&computer.fingerprint).await
+    }
+
     pub async fn forget(&self, id: String) -> Result<()> {
         let _pairing = self.0.pairing.lock().await;
         drop(self.cached().await);
-        let fingerprint = self
-            .0
-            .routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .find(|route| route.computer == id && !route.cancel.is_cancelled())
-            .map(|route| route.fingerprint.clone());
-        let fingerprint = match fingerprint {
-            Some(fingerprint) => fingerprint,
-            None => self.computer(&id).await?.fingerprint,
+        let fingerprint = if let Some(route) = self.active_route(&id) {
+            route.fingerprint
+        } else {
+            self.wait_for_wake_release().await?;
+            let context = self.context_opt().await?;
+            if remote::valid_fingerprint(&id) && self.keys().await?.0.contains_key(&id) {
+                id
+            } else {
+                let computer = self.computer(&id).await?;
+                let cached = self.cached().await;
+                // Pair again names the replacement identity, while the saved key belongs to its predecessor.
+                match (&computer.relay_host_id, computer.paired, context.as_ref()) {
+                    (Some(host_id), false, Some(ctx)) => cached
+                        .local
+                        .fingerprint_for_relay(&ctx.origin, host_id)
+                        .unwrap_or(&computer.id)
+                        .to_owned(),
+                    _ => computer.id,
+                }
+            }
         };
         if let Some(route) = self
             .0
@@ -803,7 +1438,7 @@ impl Client {
         {
             route.cancel.cancel();
         }
-        self.update_key(fingerprint, None).await
+        self.update_key(fingerprint, None, &[]).await
     }
     pub async fn reset(&self) -> Result<()> {
         let _pairing = self.0.pairing.lock().await;
@@ -827,7 +1462,10 @@ impl Client {
         .await
         .map_err(|_| "Client keys worker failed")?
         .map_err(String::from)?;
+        self.0.has_paired.store(false, Ordering::Release);
         cached.keys = Some(ClientKeys::default());
+        cached.local = directory::LocalDirectory::default();
+        let _ = self.save_directory(&mut cached).await;
         Ok(())
     }
     pub async fn pair(&self, id: String, pin: Secret) -> Result<()> {
@@ -835,9 +1473,142 @@ impl Client {
         if self.is_fenced() {
             return Err(SLEEPING_ERROR.into());
         }
+        let context = self.context().await?;
         let computer = self.computer(&id).await?;
+        {
+            let status = self.0.status.borrow();
+            let trust = self.0.trust.borrow();
+            let same_fp = status.fingerprint.as_deref() == Some(computer.fingerprint.as_str())
+                || trust.fingerprint.as_deref() == Some(computer.fingerprint.as_str());
+            let same_host_id = signed_in(&status)
+                && computer
+                    .relay_host_id
+                    .as_deref()
+                    .is_some_and(|hid| status.host_id.as_deref() == Some(hid));
+            if computer.is_self || same_fp || same_host_id {
+                return Err("You can't pair a computer with itself.".into());
+            }
+        }
+        let host_id = match computer.relay_host_id.clone() {
+            Some(host_id) => host_id,
+            None if computer.lan_endpoint.is_some() || computer.tailscale_endpoint.is_some() => {
+                return Err("This computer is not available on Runner relay.".into());
+            }
+            None => return Err("This computer is offline.".into()),
+        };
+        // PIN pairing always uses the authenticated Runner relay, overriding route priority
+        // even when a direct LAN/Tailscale address is known.
+        let targets = vec![DialTarget::Relay {
+            context: context.clone(),
+            host_id: host_id.clone(),
+        }];
+        let relay_origin = context.origin.clone();
+        self.pair_with_targets(PairRequest {
+            fingerprint: computer.fingerprint,
+            secret: pin,
+            mode: runner_core::companion::channel::PairMode::Pin,
+            targets,
+            context_opt: Some(context),
+            expected_name: (!computer.name.trim().is_empty()).then_some(computer.name),
+            relay_host_id: Some(host_id),
+            relay_origin,
+            fallback_lan: computer.lan_endpoint,
+            fallback_tailscale: computer.tailscale_endpoint,
+            fallback_info: Some(computer.info),
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn pair_link(&self, raw_link: Secret) -> Result<Computer> {
+        let link = remote::PairingLink::parse(&raw_link.0).map_err(|error| error.to_string())?;
+        if self.is_fenced() {
+            return Err(SLEEPING_ERROR.into());
+        }
+        {
+            let status = self.0.status.borrow();
+            let trust = self.0.trust.borrow();
+            let same_fp = status.fingerprint.as_deref() == Some(link.fingerprint.as_str())
+                || trust.fingerprint.as_deref() == Some(link.fingerprint.as_str());
+            let status_origin = remote::canonical_origin(&status.origin)
+                .unwrap_or_else(|_| remote::DEFAULT_ORIGIN.to_owned());
+            let same_host_id = signed_in(&status)
+                && status_origin == link.origin
+                && link
+                    .relay_host_id
+                    .as_deref()
+                    .is_some_and(|hid| status.host_id.as_deref() == Some(hid));
+            if same_fp || same_host_id {
+                return Err("You can't pair a computer with itself.".into());
+            }
+        }
+        let context_opt = self.context_opt().await?;
+        let mut targets: Vec<DialTarget> = Vec::new();
+        if let Some(lan_addr) = link.lan.clone() {
+            targets.push(DialTarget::Lan(DirectEndpoint {
+                address: lan_addr,
+                port: link.port,
+            }));
+        }
+        if let Some(host_id) = link.relay_host_id.clone() {
+            match &context_opt {
+                Some(ctx) if ctx.origin == link.origin => {
+                    targets.push(DialTarget::Relay {
+                        context: ctx.clone(),
+                        host_id,
+                    });
+                }
+                Some(_) if targets.is_empty() => {
+                    return Err(format!(
+                        "This pairing link belongs to a different remote service ({}).",
+                        link.origin
+                    ));
+                }
+                None if targets.is_empty() => {
+                    return Err("Sign in to your account first.".into());
+                }
+                _ => {}
+            }
+        }
+        if targets.is_empty() {
+            return Err("This pairing link has no reachable route.".into());
+        }
+        let fallback_lan = link.lan.clone().map(|address| DirectEndpoint {
+            address,
+            port: link.port,
+        });
+        self.pair_with_targets(PairRequest {
+            fingerprint: link.fingerprint,
+            secret: link.secret,
+            mode: runner_core::companion::channel::PairMode::Link,
+            targets,
+            context_opt,
+            expected_name: link.name,
+            relay_host_id: link.relay_host_id,
+            relay_origin: link.origin,
+            fallback_lan,
+            fallback_tailscale: None,
+            fallback_info: None,
+        })
+        .await
+    }
+
+    async fn pair_with_targets(&self, request: PairRequest) -> Result<Computer> {
+        let PairRequest {
+            fingerprint,
+            secret,
+            mode,
+            targets,
+            context_opt,
+            expected_name,
+            relay_host_id,
+            relay_origin,
+            fallback_lan,
+            fallback_tailscale,
+            fallback_info,
+        } = request;
         let _pairing = self.0.pairing.lock().await;
-        if self.keys().await?.0.contains_key(&computer.fingerprint) {
+        if self.keys().await?.0.contains_key(&fingerprint) {
             return Err("This computer is already paired; Forget it before pairing again.".into());
         }
         if let Some(route) = self
@@ -845,16 +1616,15 @@ impl Client {
             .routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&computer.fingerprint)
+            .get(&fingerprint)
         {
             if !route.cancel.is_cancelled() {
                 return Err("A channel to this computer is already open.".into());
             }
         }
-        let context = self.context().await?;
         let key = remote::HostKey::generate().map_err(|_| "Could not generate a client key")?;
-
         let service = self.service().await?;
+
         #[cfg(test)]
         {
             let gate = self
@@ -934,130 +1704,322 @@ impl Client {
         };
 
         let mut power_rx = self.subscribe_power();
-        let pre_http_gen = self.0.http.generation();
-        enum OpenOutcome {
-            Opened(Box<(transport::Socket, Option<u64>)>),
-            Power(liveness::PowerSnapshot),
-            Failed(String),
-        }
-        let open_res = {
-            let open_fut = service.open(&context, &id);
-            tokio::pin!(open_fut);
-            loop {
-                let snap = *power_rx.borrow_and_update();
-                if snap.sleeping
-                    || snap.last_sleep_gen > pair_start_sleep_gen
-                    || *self.0.wake_released_rx.borrow() < snap.generation
-                {
-                    break OpenOutcome::Power(snap);
-                }
-                tokio::select! {
-                    biased;
-                    _ = wait_for_power_change(&mut power_rx) => {}
-                    res = &mut open_fut => break match res {
-                        Ok(opened) => OpenOutcome::Opened(Box::new(opened)),
-                        Err(f) => OpenOutcome::Failed(f.message),
-                    },
-                }
-            }
-        };
-        let (mut socket, http_generation) = match open_res {
-            OpenOutcome::Opened(opened) => *opened,
-            OpenOutcome::Power(snap) => {
-                self.0.http.invalidate_generation(pre_http_gen);
-                let park_gen = if snap.sleeping {
-                    snap.generation
+        let client_name = match &context_opt {
+            Some(ctx) => ctx.name.clone(),
+            None => {
+                let host = remote::HostInfo::current().hostname;
+                if host.trim().is_empty() {
+                    "Runner".into()
                 } else {
-                    snap.last_sleep_gen
-                };
-                {
-                    let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.close_outcome = Some((park_gen, None));
-                    state.transport_closed = true;
+                    host
                 }
-                advance_parked(&entry.parked_tx, park_gen);
-                return Err(SLEEPING_ERROR.into());
             }
-            OpenOutcome::Failed(message) => return Err(message),
         };
+        let label = pairing_label(&client_name);
 
-        enum PairStep {
-            Paired(
-                Box<(
-                    runner_core::companion::channel::Records,
-                    Vec<u8>,
-                    c::Welcome,
-                )>,
-            ),
-            Power(liveness::PowerSnapshot),
-            Failed(route::RouteError),
+        struct PairedChannel {
+            socket: transport::Socket,
+            http_generation: Option<u64>,
+            used_target: DialTarget,
+            used_route: RouteKind,
+            records: runner_core::companion::channel::Records,
+            public: Vec<u8>,
+            welcome: c::Welcome,
         }
-        let label = pairing_label(&context.name);
-        let pair_res = {
-            let pair_fut = route::pair(&mut socket, &key, &pin, label);
-            tokio::pin!(pair_fut);
-            loop {
-                let snap = *power_rx.borrow_and_update();
-                if snap.sleeping || snap.last_sleep_gen > pair_start_sleep_gen {
-                    break PairStep::Power(snap);
-                }
-                tokio::select! {
-                    biased;
-                    _ = wait_for_power_change(&mut power_rx) => {}
-                    res = &mut pair_fut => break match res {
-                        Ok(paired) => PairStep::Paired(Box::new(paired)),
-                        Err(err) => PairStep::Failed(err),
-                    },
-                }
+        let mut paired_result: Option<PairedChannel> = None;
+        let mut last_error: Option<String> = None;
+
+        for (index, target) in targets.iter().enumerate() {
+            let has_next = index + 1 < targets.len();
+            let is_direct = !matches!(target, DialTarget::Relay { .. });
+            let direct_deadline = is_direct.then(|| Instant::now() + route::DIRECT_LAN_TIMEOUT);
+            let pre_http_gen = self.0.http.generation();
+            enum OpenOutcome {
+                Opened(Box<(transport::Socket, Option<u64>)>),
+                Power(liveness::PowerSnapshot),
+                Failed(String),
             }
-        };
-        let (records, public, welcome) = match pair_res {
-            PairStep::Paired(paired) => *paired,
-            PairStep::Power(snap) => {
-                #[cfg(test)]
-                {
-                    let gate = self
-                        .0
-                        .hooks
-                        .pair_before_raw_close_gate
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    if let Some(gate) = gate {
-                        gate.wait().await;
+            let open_res = {
+                let open_fut: BoxFuture<
+                    '_,
+                    std::result::Result<(transport::Socket, Option<u64>), transport::Failure>,
+                > = match target {
+                    DialTarget::Lan(ep) => Box::pin(async {
+                        service
+                            .open_direct(ep, route::DIRECT_LAN_TIMEOUT)
+                            .await
+                            .map(|s| (s, None))
+                    }),
+                    DialTarget::Relay { context, host_id } => service.open(context, host_id),
+                };
+                tokio::pin!(open_fut);
+                loop {
+                    let snap = *power_rx.borrow_and_update();
+                    if snap.sleeping
+                        || snap.last_sleep_gen > pair_start_sleep_gen
+                        || *self.0.wake_released_rx.borrow() < snap.generation
+                    {
+                        break OpenOutcome::Power(snap);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_power_change(&mut power_rx) => {}
+                        res = &mut open_fut => break match res {
+                            Ok(opened) => OpenOutcome::Opened(Box::new(opened)),
+                            Err(f) => OpenOutcome::Failed(f.message),
+                        },
                     }
                 }
-                let close_outcome =
-                    transport::close_raw_socket(socket, CloseCode::Away, snap.close_deadline())
-                        .await;
-                if let Some(generation) = http_generation {
-                    self.0.http.invalidate_generation(generation);
+            };
+            let (mut socket, http_generation) = match open_res {
+                OpenOutcome::Opened(opened) => *opened,
+                OpenOutcome::Power(snap) => {
+                    if matches!(target, DialTarget::Relay { .. }) {
+                        self.0.http.invalidate_generation(pre_http_gen);
+                    }
+                    let park_gen = if snap.sleeping {
+                        snap.generation
+                    } else {
+                        snap.last_sleep_gen
+                    };
+                    {
+                        let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.close_outcome = Some((park_gen, None));
+                        state.transport_closed = true;
+                    }
+                    advance_parked(&entry.parked_tx, park_gen);
+                    return Err(SLEEPING_ERROR.into());
                 }
-                let park_gen = if snap.sleeping {
-                    snap.generation
-                } else {
-                    snap.last_sleep_gen
-                };
-                {
-                    let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.close_outcome = Some((park_gen, Some(close_outcome)));
-                    state.transport_closed = true;
+                OpenOutcome::Failed(message) => {
+                    last_error = Some(message);
+                    if has_next {
+                        continue;
+                    }
+                    return Err(last_error.unwrap());
                 }
-                advance_parked(&entry.parked_tx, park_gen);
-                return Err(SLEEPING_ERROR.into());
+            };
+
+            enum PairStep {
+                Paired(
+                    Box<(
+                        runner_core::companion::channel::Records,
+                        Vec<u8>,
+                        c::Welcome,
+                    )>,
+                ),
+                Power(liveness::PowerSnapshot),
+                Failed(route::RouteError),
             }
-            PairStep::Failed(error) => {
-                if error.transport {
+            let pair_timeout = match direct_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        drop(socket);
+                        last_error = Some("Local network pairing timed out.".into());
+                        if has_next {
+                            continue;
+                        }
+                        return Err(last_error.unwrap());
+                    }
+                    remaining
+                }
+                None => Duration::from_secs(20),
+            };
+            let pair_res = {
+                let pair_fut = route::pair(
+                    &mut socket,
+                    &key,
+                    mode,
+                    &secret,
+                    Some(fingerprint.as_str()),
+                    label,
+                    pair_timeout,
+                    is_direct,
+                );
+                tokio::pin!(pair_fut);
+                loop {
+                    let snap = *power_rx.borrow_and_update();
+                    if snap.sleeping || snap.last_sleep_gen > pair_start_sleep_gen {
+                        break PairStep::Power(snap);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_power_change(&mut power_rx) => {}
+                        res = &mut pair_fut => break match res {
+                            Ok(paired) => PairStep::Paired(Box::new(paired)),
+                            Err(err) => PairStep::Failed(err),
+                        },
+                    }
+                }
+            };
+            match pair_res {
+                PairStep::Paired(paired) => {
+                    let (records, public, welcome) = *paired;
+                    paired_result = Some(PairedChannel {
+                        socket,
+                        http_generation,
+                        used_target: target.clone(),
+                        used_route: target.kind(),
+                        records,
+                        public,
+                        welcome,
+                    });
+                    break;
+                }
+                PairStep::Power(snap) => {
+                    #[cfg(test)]
+                    {
+                        let gate = self
+                            .0
+                            .hooks
+                            .pair_before_raw_close_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(gate) = gate {
+                            gate.wait().await;
+                        }
+                    }
+                    let close_outcome =
+                        transport::close_raw_socket(socket, CloseCode::Away, snap.close_deadline())
+                            .await;
                     if let Some(generation) = http_generation {
                         self.0.http.invalidate_generation(generation);
                     }
+                    let park_gen = if snap.sleeping {
+                        snap.generation
+                    } else {
+                        snap.last_sleep_gen
+                    };
+                    {
+                        let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.close_outcome = Some((park_gen, Some(close_outcome)));
+                        state.transport_closed = true;
+                    }
+                    advance_parked(&entry.parked_tx, park_gen);
+                    return Err(SLEEPING_ERROR.into());
                 }
-                return Err(error.message);
+                PairStep::Failed(error) => {
+                    if error.transport {
+                        if let Some(generation) = http_generation {
+                            self.0.http.invalidate_generation(generation);
+                        }
+                    }
+                    // On direct LAN, a stale IP may point to a different Runner host that
+                    // rejects pairing (noPin/pinLocked/wrongPin/badHandshake) or stalls.
+                    // Fall through to relay before host verification, but stop once the
+                    // target host's fingerprint was verified and it rejected the secret.
+                    let verified_wrong_pin =
+                        error.host_verified && error.reject.as_deref() == Some("wrongPin");
+                    if !verified_wrong_pin && (is_direct || error.transport) && has_next {
+                        last_error = Some(error.message);
+                        continue;
+                    }
+                    let message = match mode {
+                        runner_core::companion::channel::PairMode::Pin => error.message,
+                        runner_core::companion::channel::PairMode::Link => {
+                            let display_name = expected_name
+                                .as_deref()
+                                .filter(|name| !name.trim().is_empty())
+                                .unwrap_or(&fingerprint);
+                            match error.reject.as_deref() {
+                                Some("noPin" | "pinLocked") => {
+                                    format!(
+                                        "Pairing isn't open on {display_name}. Choose Pair a device there."
+                                    )
+                                }
+                                Some("wrongPin") => {
+                                    "This pairing link has expired or was replaced.".into()
+                                }
+                                _ => error.message,
+                            }
+                        }
+                    };
+                    return Err(message);
+                }
+            }
+        }
+        let PairedChannel {
+            socket,
+            http_generation,
+            used_target,
+            used_route,
+            records,
+            public,
+            welcome,
+        } = match paired_result {
+            Some(paired) => paired,
+            None => {
+                return Err(
+                    last_error.unwrap_or_else(|| "Could not pair with this computer.".into())
+                )
             }
         };
-        if remote::fingerprint(&public) != computer.fingerprint {
-            return Err("The computer's identity does not match the account listing.".into());
-        }
+        self.record_route_usage(used_route);
+
+        let paired_at = self.0.clock.now();
+        let name = if !welcome.name.trim().is_empty() {
+            welcome.name.clone()
+        } else if let Some(expected) = expected_name.as_ref().filter(|n| !n.trim().is_empty()) {
+            expected.clone()
+        } else {
+            fingerprint.clone()
+        };
+        let paired_at_rfc3339 = paired_at.to_rfc3339();
+        let lan_endpoint = welcome.lan.clone().or(fallback_lan);
+        let tailscale_endpoint = welcome.tailscale.clone().or(fallback_tailscale);
+        let relay_matches_account = context_opt
+            .as_ref()
+            .is_some_and(|ctx| ctx.origin == relay_origin);
+        let live_relay_host_id = relay_matches_account
+            .then(|| relay_host_id.clone())
+            .flatten();
+        let available_routes = directory::available_routes(
+            lan_endpoint.as_ref(),
+            tailscale_endpoint.as_ref(),
+            live_relay_host_id.as_deref(),
+        );
+        let info = match fallback_info {
+            Some(mut existing) => {
+                if existing.hostname.trim().is_empty() {
+                    existing.hostname = name.clone();
+                }
+                if !welcome.platform.trim().is_empty() {
+                    existing.platform = welcome.platform.clone();
+                }
+                if !welcome.runner_version.trim().is_empty() {
+                    existing.runner_version = welcome.runner_version.clone();
+                }
+                existing
+            }
+            None => remote::HostInfo {
+                hostname: name.clone(),
+                platform: welcome.platform.clone(),
+                arch: String::new(),
+                os_version: String::new(),
+                runner_version: welcome.runner_version.clone(),
+            },
+        };
+        let computer = Computer {
+            id: fingerprint.clone(),
+            relay_host_id: live_relay_host_id,
+            relay_host_aliases: Vec::new(),
+            name: name.clone(),
+            info,
+            fingerprint: fingerprint.clone(),
+            online: true,
+            connected_at: Some(paired_at_rfc3339.clone()),
+            last_seen_at: Some(paired_at_rfc3339),
+            is_self: false,
+            paired: true,
+            available_routes,
+            active_route: Some(used_route),
+            active_rtt_ms: None,
+            lan_endpoint,
+            tailscale_endpoint,
+            route_pinned: false,
+            route_override: None,
+        };
 
         #[cfg(test)]
         {
@@ -1112,14 +2074,22 @@ impl Client {
             );
         }
 
-        self.update_key(
-            computer.fingerprint.clone(),
-            Some(ClientKey {
+        let mut computer_for_save = computer.clone();
+        computer_for_save.relay_host_id = relay_host_id;
+        let save_origin = if computer_for_save.relay_host_id.is_some() {
+            relay_origin.as_str()
+        } else {
+            ""
+        };
+        self.save_paired(
+            &computer_for_save,
+            save_origin,
+            ClientKey {
                 private: Secret(remote::encode_key(&key.private)),
                 public,
-                name: computer.name.clone(),
-                paired_at: chrono::Utc::now(),
-            }),
+                name,
+                paired_at,
+            },
         )
         .await?;
 
@@ -1142,17 +2112,23 @@ impl Client {
                     .is_none_or(|(req_gen, _)| req_gen <= pair_start_sleep_gen)
                 && !close_handle.is_sleep_closed();
             if can_install {
+                let relay_context = (used_route == RouteKind::Relay)
+                    .then(|| context_opt.clone())
+                    .flatten();
                 let handle = route::spawn(
                     self.clone(),
-                    computer,
-                    context,
+                    computer.clone(),
+                    context_opt,
                     Some(route::InitialRoute {
+                        target: used_target,
+                        route: used_route,
                         writer,
                         incoming,
                         records,
                         welcome,
                         http_generation,
                         admitted_sleep_gen: pair_start_sleep_gen,
+                        relay_context,
                     }),
                     None,
                 );
@@ -1160,7 +2136,7 @@ impl Client {
                 drop(state);
                 active.entries.remove(&pair_id);
                 pair_guard.disarmed = true;
-                return Ok(());
+                return Ok(computer);
             }
             let deadline = state
                 .sleep_requested
@@ -1188,33 +2164,52 @@ impl Client {
             latest
         };
         advance_parked(&entry.parked_tx, latest);
-        Ok(())
+        Ok(computer)
+    }
+    fn active_route(&self, id: &str) -> Option<route::Handle> {
+        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if id.parse::<u64>().is_ok() {
+            let status = self.0.status.borrow();
+            if !signed_in(&status) || status.origin.is_empty() {
+                return None;
+            }
+            routes
+                .values()
+                .find(|r| {
+                    !r.cancel.is_cancelled()
+                        && r.relay_origin.as_deref() == Some(status.origin.as_str())
+                        && (r.relay_host_id.as_deref() == Some(id)
+                            || r.relay_host_aliases.iter().any(|alias| alias == id))
+                })
+                .cloned()
+        } else {
+            routes.get(id).filter(|r| !r.cancel.is_cancelled()).cloned()
+        }
     }
     async fn route(&self, id: &str) -> Result<route::Handle> {
         drop(self.cached().await);
-        if signed_in(&self.0.status.borrow()) {
-            if let Some(route) = self
-                .0
-                .routes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .find(|r| r.computer == id && !r.cancel.is_cancelled())
-            {
-                return Ok(route.clone());
-            }
+        if let Some(route) = self.active_route(id) {
+            return Ok(route);
         }
         if self.is_sleeping() {
             return Err(SLEEPING_ERROR.into());
         }
         let computer = self.computer(id).await?;
-        let context = self.context().await?;
+        let context = self.context_opt().await?;
+        let has_any_route = computer.lan_endpoint.is_some()
+            || computer.tailscale_endpoint.is_some()
+            || (context.is_some() && computer.relay_host_id.is_some());
+        let next_relay_origin = computer
+            .relay_host_id
+            .as_ref()
+            .and_then(|_| context.as_ref().map(|c| c.origin.clone()));
         let route = {
             let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(route) = routes
-                .get(&computer.fingerprint)
-                .filter(|r| !r.cancel.is_cancelled() && r.computer == computer.id)
-            {
+            if let Some(route) = routes.get(&computer.fingerprint).filter(|r| {
+                !r.cancel.is_cancelled()
+                    && r.relay_host_id == computer.relay_host_id
+                    && r.relay_origin == next_relay_origin
+            }) {
                 return Ok(route.clone());
             }
             if let Some(old) = routes.remove(&computer.fingerprint) {
@@ -1222,6 +2217,9 @@ impl Client {
             }
             if !computer.paired {
                 return Err("Pair with this computer first.".into());
+            }
+            if !has_any_route {
+                return Err("This computer is offline.".into());
             }
             if self.is_fenced() {
                 return Err(SLEEPING_ERROR.into());
@@ -1282,53 +2280,51 @@ impl Client {
     }
     pub async fn follow(&self, id: String, owner: u64, follow: bool) -> Result<()> {
         if !follow {
-            let route = {
-                let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-                routes
-                    .values()
-                    .find(|r| r.computer == id && !r.cancel.is_cancelled())
-                    .cloned()
-            };
-            let Some(route) = route else {
+            let Some(route) = self.active_route(&id) else {
                 return Ok(());
             };
             return route.send(route::Command::Follow(owner, false)).await;
         }
         drop(self.cached().await);
-        if signed_in(&self.0.status.borrow()) {
-            let existing = {
-                let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-                routes
-                    .values()
-                    .find(|r| r.computer == id && !r.cancel.is_cancelled())
-                    .cloned()
-            };
-            if let Some(route) = existing {
-                return route.send(route::Command::Follow(owner, true)).await;
-            }
+        if let Some(route) = self.active_route(&id) {
+            return route.send(route::Command::Follow(owner, true)).await;
         }
         if self.is_sleeping() {
-            let context = self.context().await?;
-            let mut computer = {
+            let context = self.context_opt().await?;
+            let mut computer = if let Some(ctx) = &context {
                 let cache = self.0.directory.lock().await;
                 cache
                     .as_ref()
-                    .filter(|entry| entry.origin == context.origin && entry.host == context.host_id)
+                    .filter(|entry| entry.origin == ctx.origin && entry.host == ctx.host_id)
                     .and_then(|entry| entry.computers.as_ref().ok())
-                    .and_then(|list| list.iter().find(|c| c.id == id && !c.is_self).cloned())
+                    .and_then(|list| list.iter().find(|c| matches_computer(c, &id)).cloned())
+            } else {
+                None
+            };
+            if computer.is_none() {
+                let mut cached = self.cached().await;
+                let keys = self.load_keys(&mut cached).await?;
+                let mut local_list = Vec::new();
+                cached.local.merge(None, &mut local_list, &keys);
+                computer = local_list.into_iter().find(|c| matches_computer(c, &id));
             }
-            .ok_or_else(|| SLEEPING_ERROR.to_owned())?;
+            let mut computer = computer.ok_or_else(|| SLEEPING_ERROR.to_owned())?;
             let keys = self.keys().await?;
             if !keys.0.contains_key(&computer.fingerprint) {
                 return Err("Pair with this computer first.".into());
             }
             computer.paired = true;
+            let next_relay_origin = computer
+                .relay_host_id
+                .as_ref()
+                .and_then(|_| context.as_ref().map(|c| c.origin.clone()));
             let existing = {
                 let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(route) = routes
-                    .get(&computer.fingerprint)
-                    .filter(|r| !r.cancel.is_cancelled() && r.computer == computer.id)
-                {
+                if let Some(route) = routes.get(&computer.fingerprint).filter(|r| {
+                    !r.cancel.is_cancelled()
+                        && r.relay_host_id == computer.relay_host_id
+                        && r.relay_origin == next_relay_origin
+                }) {
                     Some(route.clone())
                 } else {
                     if let Some(old) = routes.remove(&computer.fingerprint) {
@@ -1379,12 +2375,9 @@ impl Client {
     pub async fn input(&self, computer: String, session: String, bytes: Vec<u8>) -> Result<()> {
         // Input uses an existing ready route only. Opening or reconnecting must never queue keystrokes.
         let (route, generation) = {
-            let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-            let route = routes
-                .values()
-                .find(|r| r.computer == computer)
-                .ok_or("Remote computer is disconnected; input was discarded.")?
-                .clone();
+            let route = self
+                .active_route(&computer)
+                .ok_or("Remote computer is disconnected; input was discarded.")?;
             let generation = route.generation();
             if !route.ready.load(std::sync::atomic::Ordering::Acquire) {
                 return Err("Remote computer is reconnecting; input was discarded.".into());
@@ -1404,10 +2397,9 @@ impl Client {
         cell_width: u16,
         cell_height: u16,
     ) -> Result<()> {
-        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-        let route = routes
-            .values()
-            .find(|r| r.computer == computer && r.ready.load(std::sync::atomic::Ordering::Acquire))
+        let route = self
+            .active_route(&computer)
+            .filter(|r| r.ready.load(std::sync::atomic::Ordering::Acquire))
             .ok_or("Remote computer is reconnecting; viewport was discarded.")?;
         route.viewport(target, cols, rows, cell_width, cell_height);
         Ok(())
@@ -1477,6 +2469,9 @@ impl Client {
             .map(|_| ())
             .map_err(|error| error.message)
     }
+}
+fn matches_computer(computer: &Computer, id: &str) -> bool {
+    !computer.is_self && (computer.id == id || computer.matches_relay_id(id))
 }
 fn is_rate_limited(result: &Result<Vec<Computer>>) -> bool {
     result

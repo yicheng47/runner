@@ -167,7 +167,7 @@ impl NativeRoot {
 
     pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let return_drawer_shell = self.settings_return_remote_drawer_shell.take();
-        self.dismiss_remote_dialog();
+        self.dismiss_remote_dialog(cx);
         if self.shortcut_recording_active() {
             self.finish_shortcut_recording(window, cx);
         }
@@ -702,9 +702,7 @@ impl NativeRoot {
             return;
         }
         self.remote_client.ui.picker_open = false;
-        if self.app_store.read(cx).remote_signed_in() {
-            self.remote_client.refresh_computers(cx);
-        }
+        self.remote_client.refresh_computers(cx);
         self.remote_client
             .refresh_remote_palette(&self.command_palette, cx);
         self.sync_palette_context(cx);

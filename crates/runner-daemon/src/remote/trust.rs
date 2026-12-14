@@ -35,6 +35,7 @@ impl Trust {
             Some(mut value) => {
                 for device in &mut value.devices {
                     device.connected = false;
+                    device.connected_route = None;
                 }
                 Ok(value)
             }
@@ -64,6 +65,7 @@ impl Trust {
         let mut saved = self.clone();
         for device in &mut saved.devices {
             device.connected = false;
+            device.connected_route = None;
         }
         serde_json::to_writer(&mut file, &saved).map_err(|_| "Could not serialize remote trust")?;
         file.flush().map_err(|_| "Could not write remote trust")?;
@@ -93,7 +95,7 @@ impl Trust {
         self.failed_pins = 0;
         self.pin_locked = false;
     }
-    pub fn record_paired(
+    pub fn record_paired_pin(
         &mut self,
         public_key: &[u8],
         name: String,
@@ -102,6 +104,16 @@ impl Trust {
         if self.pin_locked {
             return Err("PIN entry is locked. Unlock it in Settings.");
         }
+        self.record_paired(public_key, name, now)?;
+        self.failed_pins = 0;
+        Ok(())
+    }
+    pub fn record_paired(
+        &mut self,
+        public_key: &[u8],
+        name: String,
+        now: DateTime<Utc>,
+    ) -> Result<(), &'static str> {
         if public_key.len() != 32 {
             return Err("Invalid device public key");
         }
@@ -121,10 +133,10 @@ impl Trust {
                 paired_at: now,
                 last_seen_at: now,
                 connected: false,
+                connected_route: None,
                 kind: DeviceKind::Unknown,
             });
         }
-        self.failed_pins = 0;
         Ok(())
     }
     pub fn revoke(&mut self, fingerprint: &str) -> bool {
@@ -135,14 +147,60 @@ impl Trust {
 }
 
 pub fn validate_pin(pin: &str) -> Result<(), &'static str> {
-    runner_core::remote::validate_pin_format(pin).map_err(|error| error.message())
+    runner_core::remote::validate_pin_format(pin).map_err(runner_core::remote::PinError::message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn pin_validation_keeps_leading_zeroes_and_accepts_only_digits() {
+    fn v021_locked_trust_loads_and_record_paired_preserves_file_invariant() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = br#"{
+            "version": 1,
+            "devices": [{
+                "name": "Existing",
+                "fingerprint": "f35e 5616 160a 30bf 3c6e",
+                "public_key": "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=",
+                "paired_at": "2026-10-22T00:00:00Z",
+                "last_seen_at": "2026-10-23T00:00:00Z",
+                "kind": "computer",
+                "connected": false
+            }],
+            "failed_pins": 5,
+            "pin_locked": true
+        }"#;
+        std::fs::write(root.path().join("remote-trust.json"), legacy).unwrap();
+        let mut trust = Trust::load(root.path()).unwrap();
+        assert_eq!(trust.failed_pins, 5);
+        assert!(trust.pin_locked);
+        assert_eq!(trust.devices.len(), 1);
+
+        let now = Utc::now();
+        // PIN pairing is blocked while locked, while link pairing still succeeds without unlocking.
+        assert!(trust
+            .record_paired_pin(&[3; 32], "PIN Laptop".into(), now)
+            .is_err());
+        trust
+            .record_paired(&[3; 32], "New Laptop".into(), now)
+            .unwrap();
+        assert_eq!(trust.failed_pins, 5);
+        assert!(trust.pin_locked);
+        assert_eq!(trust.devices.len(), 2);
+        trust.save(root.path()).unwrap();
+
+        let mut restored = Trust::load(root.path()).unwrap();
+        assert!(!root.path().join("remote-trust.json.bad").exists());
+        assert_eq!(restored.devices, trust.devices);
+        assert_eq!(restored.failed_pins, 5);
+        assert!(restored.pin_locked);
+        assert!(restored.revoke(&fingerprint(&[3; 32])));
+        restored.save(root.path()).unwrap();
+        assert_eq!(Trust::load(root.path()).unwrap().devices.len(), 1);
+    }
+
+    #[test]
+    fn pin_validation_requires_six_ascii_digits() {
         for pin in ["001234", "019438", "000000", "123456", "121212", "987654"] {
             assert!(validate_pin(pin).is_ok());
         }
@@ -162,6 +220,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn failures_survive_restart_lock_at_five_and_success_resets_the_count() {
         let root = tempfile::tempdir().unwrap();
@@ -175,21 +234,28 @@ mod tests {
         }
         let now = Utc::now();
         assert!(trust
-            .record_paired(&[3; 32], "Browser".into(), now)
+            .record_paired_pin(&[3; 32], "Browser".into(), now)
             .is_err());
         trust.record_failed_pin();
         assert_eq!(trust.failed_pins, 5);
         trust.unlock();
         assert_eq!(trust.failed_pins, 0);
+        assert!(!trust.pin_locked);
         trust.record_failed_pin();
+        assert_eq!(trust.failed_pins, 1);
+        // Link pairing preserves failed_pins without resetting it.
+        trust.record_paired(&[4; 32], "Link".into(), now).unwrap();
+        assert_eq!(trust.failed_pins, 1);
+        // PIN pairing resets failed_pins on success.
         trust
-            .record_paired(&[3; 32], "Browser".into(), now)
+            .record_paired_pin(&[3; 32], "Browser".into(), now)
             .unwrap();
         assert_eq!(trust.failed_pins, 0);
         trust.save(root.path()).unwrap();
         let mut restored = Trust::load(root.path()).unwrap();
         assert_eq!(restored.devices, trust.devices);
         assert!(restored.revoke(&fingerprint(&[3; 32])));
+        assert!(restored.revoke(&fingerprint(&[4; 32])));
         restored.save(root.path()).unwrap();
         assert!(Trust::load(root.path()).unwrap().devices.is_empty());
     }
@@ -223,9 +289,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut trust = Trust::default();
         trust.save(root.path()).unwrap();
-        trust.record_failed_pin();
+        trust
+            .record_paired(&[3; 32], "Laptop".into(), Utc::now())
+            .unwrap();
         trust.save(root.path()).unwrap();
-        assert_eq!(Trust::load(root.path()).unwrap().failed_pins, 1);
+        assert_eq!(Trust::load(root.path()).unwrap().devices.len(), 1);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
         #[cfg(unix)]
         {

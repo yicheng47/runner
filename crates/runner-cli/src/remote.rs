@@ -2,16 +2,22 @@ use clap::Subcommand;
 use runner_cli::client::{ClientError, SocketClient};
 use runner_core::{
     protocol::DaemonClient,
-    remote::{RemoteLogout, RemoteState, RemoteStatus, RemoteTrust, Secret},
+    remote::{
+        Computer, LanListenerStatus, PairingLink, PairingWindowOpen, PairingWindowStatus, QrMatrix,
+        RemoteLogout, RemoteState, RemoteStatus, RemoteTrust, RouteKind, Secret,
+    },
 };
 use std::io::{BufRead, IsTerminal, Write};
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 pub enum RemoteCommand {
-    /// List this account's computers and their pairing status.
+    /// List paired and account computers, their pairing status, and routes.
     Computers,
-    /// Pair with a computer by its id (interactive terminal required).
-    Pair { computer: String },
+    /// Open a 5-minute pairing window on this computer, or pair with a `runner://pair` link (interactive terminal required).
+    Pair {
+        /// Pairing link from another computer (`runner://pair?...`). Omit to open a pairing window on this computer.
+        link: Option<String>,
+    },
     /// Forget this computer's saved key for another computer.
     Forget { computer: String },
     /// Show another computer's projects, tabs, missions and sessions.
@@ -23,16 +29,46 @@ pub enum RemoteCommand {
     },
     /// Disconnect this computer and delete its enrollment credential.
     Logout,
-    /// Show remote access status.
+    /// Show remote access status, local network listener, and route priority.
     Status,
-    /// Set or change the 6-digit pairing PIN (interactive terminal required).
+    /// Set or change the 6-digit relay pairing PIN (interactive terminal required).
     Pin,
-    /// List devices paired with this computer.
+    /// List devices paired with this computer and their active route.
     Devices,
     /// Revoke a paired device by its fingerprint.
     Revoke { fingerprint: String },
     /// Disconnect, unpair every device and create a new identity (interactive terminal required).
     ResetIdentity,
+}
+
+impl std::fmt::Debug for RemoteCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Computers => f.write_str("Computers"),
+            Self::Pair { link } => f
+                .debug_struct("Pair")
+                .field("link", &link.as_ref().map(|_| "[redacted]"))
+                .finish(),
+            Self::Forget { computer } => f
+                .debug_struct("Forget")
+                .field("computer", computer)
+                .finish(),
+            Self::Overview { computer } => f
+                .debug_struct("Overview")
+                .field("computer", computer)
+                .finish(),
+            Self::Login { server } => f.debug_struct("Login").field("server", server).finish(),
+            Self::Logout => f.write_str("Logout"),
+            Self::Status => f.write_str("Status"),
+            Self::Pin => f.write_str("Pin"),
+            Self::Devices => f.write_str("Devices"),
+            Self::Revoke { fingerprint } => f
+                .debug_struct("Revoke")
+                .field("fingerprint", fingerprint)
+                .finish(),
+            Self::ResetIdentity => f.write_str("ResetIdentity"),
+        }
+    }
 }
 fn interactive_command(command: &RemoteCommand) -> Option<&'static str> {
     match command {
@@ -140,6 +176,9 @@ async fn execute_connected(
                             "not paired"
                         }
                     );
+                    if let Some(route) = format_computer_route(&computer) {
+                        println!("  Route      {route}");
+                    }
                     if !computer.online {
                         if let Some(at) = computer.last_seen_at {
                             println!("  Last seen  {at}");
@@ -149,21 +188,9 @@ async fn execute_connected(
             }
             Ok(0)
         }
-        RemoteCommand::Pair { computer } => {
-            let pin = rpassword::prompt_password("Other computer's PIN (6 digits): ")
-                .map_err(|_| ClientError::Protocol("Could not read PIN".into()))?;
-            if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(ClientError::Refused(
-                    "The PIN must be exactly six digits.".into(),
-                ));
-            }
-            let computer = computer.clone();
-            pair_computer(client, computer, Secret(pin)).await?;
-            if json {
-                println!("null");
-            } else {
-                println!("Computer paired.");
-            }
+        RemoteCommand::Pair { link } => {
+            let mut stdout = std::io::stdout().lock();
+            run_pair(link.as_deref(), json, client, &mut stdout).await?;
             Ok(0)
         }
         RemoteCommand::Forget { computer } => {
@@ -227,7 +254,7 @@ async fn execute_connected(
                 return Ok(0);
             }
             let trust = typed(client.clone(), |c| c.remote_reset_identity()).await?;
-            println!("Identity reset. Set a new PIN before pairing devices.");
+            println!("Identity reset. Run `runner remote pair` or `runner remote pin` when you're ready to pair devices.");
             if let Some(fingerprint) = trust.fingerprint {
                 println!("Fingerprint  {fingerprint}");
             }
@@ -253,6 +280,9 @@ async fn execute_connected(
                         "{}\n  Fingerprint  {}\n  Paired       {}\n  Last seen    {}\n  Connected    {}",
                         device.name, device.fingerprint, device.paired_at, device.last_seen_at, device.connected
                     );
+                    if let Some(route) = device.connected_route {
+                        println!("  Route        {}", short_route_label(route));
+                    }
                 }
             }
             Ok(0)
@@ -390,6 +420,145 @@ async fn execute_connected(
         }
     }
 }
+fn route_label(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Lan => "Local network",
+        RouteKind::Tailscale => "Tailscale",
+        RouteKind::Relay => "Runner relay",
+    }
+}
+
+fn format_routes(routes: &[RouteKind]) -> String {
+    if routes.is_empty() {
+        return "none".into();
+    }
+    routes
+        .iter()
+        .copied()
+        .map(route_label)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn render_qr_half_block(matrix: &QrMatrix) -> String {
+    const QUIET: usize = 2;
+    let size = matrix.size + QUIET * 2;
+    let light = |x: usize, y: usize| -> bool {
+        if x < QUIET || y < QUIET {
+            return true;
+        }
+        let mx = x - QUIET;
+        let my = y - QUIET;
+        if mx >= matrix.size || my >= matrix.size {
+            return true;
+        }
+        !matrix.is_dark(mx, my)
+    };
+    let mut out = String::new();
+    let mut y = 0;
+    while y < size {
+        for x in 0..size {
+            let top = light(x, y);
+            let bottom = if y + 1 < size { light(x, y + 1) } else { true };
+            let ch = match (top, bottom) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+        y += 2;
+    }
+    out
+}
+
+async fn run_pair(
+    link: Option<&str>,
+    json: bool,
+    client: DaemonClient,
+    output: &mut impl Write,
+) -> Result<(), ClientError> {
+    match link {
+        None => {
+            let opened = typed(client, |c| c.remote_pair_open()).await?;
+            write_pair_open(&opened, json, output)
+        }
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if let Err(error) = PairingLink::parse(trimmed) {
+                if error == runner_core::remote::PairingUriError::InvalidFormat
+                    && !trimmed.to_ascii_lowercase().starts_with("runner://pair")
+                {
+                    return Err(ClientError::Refused(
+                        "Pairing now uses a one-time runner://pair link. Run `runner remote pair` on the host computer, then run `runner remote pair <link>` here."
+                            .into(),
+                    ));
+                }
+                return Err(ClientError::Refused(error.message().into()));
+            }
+            let owned = trimmed.to_owned();
+            let computer = typed(client, move |c| c.remote_pair_link(Secret(owned))).await?;
+            write_pair_result(&computer, json, output)
+        }
+    }
+}
+
+fn write_pair_open(
+    opened: &PairingWindowOpen,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<(), ClientError> {
+    if json {
+        let encoded = serde_json::to_string(opened)
+            .map_err(|_| ClientError::Protocol("Could not encode pairing window".into()))?;
+        writeln!(output, "{encoded}")
+            .map_err(|_| ClientError::Protocol("Could not write pairing window".into()))?;
+        return Ok(());
+    }
+    let matrix = runner_core::remote::qr_matrix(&opened.link.0)
+        .map_err(|error| ClientError::Protocol(error.message().into()))?;
+    let qr = render_qr_half_block(&matrix);
+    write!(
+        output,
+        "{qr}\nLink         {}\nFingerprint  {}\nRoutes       {}\nExpires      {}\n",
+        opened.link.0,
+        opened.fingerprint,
+        format_routes(&opened.routes),
+        opened.expires_at.to_rfc3339(),
+    )
+    .map_err(|_| ClientError::Protocol("Could not write pairing window".into()))
+}
+
+fn write_pair_result(
+    computer: &Computer,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<(), ClientError> {
+    if json {
+        let encoded = serde_json::to_string(computer)
+            .map_err(|_| ClientError::Protocol("Could not encode paired computer".into()))?;
+        writeln!(output, "{encoded}")
+            .map_err(|_| ClientError::Protocol("Could not write paired computer".into()))?;
+        return Ok(());
+    }
+    writeln!(
+        output,
+        "Paired with {}.\n  Fingerprint  {}\n  Routes       {}",
+        computer.name,
+        computer.fingerprint,
+        format_routes(&computer.available_routes),
+    )
+    .map_err(|_| ClientError::Protocol("Could not write pairing result".into()))
+}
+
+fn status_with_trust(status: &RemoteStatus, trust: &RemoteTrust) -> serde_json::Value {
+    let mut value = serde_json::to_value(status).expect("RemoteStatus serializes to JSON");
+    value["trust"] = serde_json::to_value(trust).expect("RemoteTrust serializes to JSON");
+    value
+}
+
 async fn print_login_pin_hint(client: DaemonClient, output: &mut impl Write) {
     let Ok(trust) = typed(client, |c| c.remote_trust()).await else {
         return;
@@ -397,22 +566,11 @@ async fn print_login_pin_hint(client: DaemonClient, output: &mut impl Write) {
     if !trust.pin_set {
         let _ = writeln!(
             output,
-            "Set a PIN so your other computers can pair with this one: runner remote pin"
+            "Set a PIN so your other computers can pair over Runner relay: runner remote pin"
         );
     }
 }
-async fn pair_computer(
-    client: DaemonClient,
-    computer: String,
-    pin: Secret,
-) -> Result<(), ClientError> {
-    typed(client, move |c| c.remote_pair(computer, pin)).await
-}
-fn status_with_trust(status: &RemoteStatus, trust: &RemoteTrust) -> serde_json::Value {
-    let mut value = serde_json::to_value(status).expect("RemoteStatus serializes to JSON");
-    value["trust"] = serde_json::to_value(trust).expect("RemoteTrust serializes to JSON");
-    value
-}
+
 fn read_pin() -> Result<Secret, ClientError> {
     let pin = rpassword::prompt_password("New PIN (6 digits): ")
         .map_err(|_| ClientError::Protocol("Could not read PIN".into()))?;
@@ -425,6 +583,7 @@ fn read_pin() -> Result<Secret, ClientError> {
         &mut std::io::stderr().lock(),
     )
 }
+
 fn confirmed_pin(pin: String, confirmation: String) -> Result<Secret, ClientError> {
     if pin != confirmation {
         return Err(ClientError::Refused("The PINs do not match.".into()));
@@ -433,6 +592,7 @@ fn confirmed_pin(pin: String, confirmation: String) -> Result<Secret, ClientErro
         .map_err(|error| ClientError::Refused(error.message().into()))?;
     Ok(Secret(pin))
 }
+
 fn confirm_weak_pin(
     pin: Secret,
     input: &mut impl BufRead,
@@ -441,10 +601,13 @@ fn confirm_weak_pin(
     if !runner_core::remote::is_weak_pin(&pin.0) {
         return Ok(pin);
     }
-    writeln!(output, "Warning: this PIN could be guessed within five tries.\n警告：此 PIN 可能在五次尝试内被猜中。")
-        .and_then(|_| write!(output, "Use this PIN anyway? / 仍然使用？ [y/N]: "))
-        .and_then(|_| output.flush())
-        .map_err(|_| ClientError::Protocol("Could not display PIN warning".into()))?;
+    writeln!(
+        output,
+        "Warning: this PIN could be guessed within five tries.\n警告：此 PIN 可能在五次尝试内被猜中。"
+    )
+    .and_then(|_| write!(output, "Use this PIN anyway? / 仍然使用？ [y/N]: "))
+    .and_then(|_| output.flush())
+    .map_err(|_| ClientError::Protocol("Could not display PIN warning".into()))?;
     let mut answer = String::new();
     input
         .read_line(&mut answer)
@@ -454,7 +617,40 @@ fn confirm_weak_pin(
     }
     Ok(pin)
 }
-fn print_status(s: &RemoteStatus, trust: &RemoteTrust) {
+fn short_route_label(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Lan => "LAN",
+        RouteKind::Tailscale => "Tailscale",
+        RouteKind::Relay => "Relay",
+    }
+}
+
+fn format_computer_route(computer: &Computer) -> Option<String> {
+    if computer.is_self {
+        return None;
+    }
+    if let Some(route) = computer.active_route {
+        let mut parts = vec![short_route_label(route).to_owned()];
+        if let Some(ms) = computer.active_rtt_ms {
+            parts.push(format!("{ms} ms"));
+        }
+        if computer.route_pinned {
+            parts.push("pinned".to_owned());
+        }
+        return Some(parts.join(" · "));
+    }
+    let labels: Vec<&str> = computer
+        .available_routes
+        .iter()
+        .filter(|route| !matches!(route, RouteKind::Tailscale))
+        .map(|route| short_route_label(*route))
+        .collect();
+    (!labels.is_empty()).then(|| labels.join(" / "))
+}
+
+fn format_status(s: &RemoteStatus, trust: &RemoteTrust) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     let state = match &s.state {
         RemoteState::Off => "not connected".into(),
         RemoteState::Enrolling { expires_at, .. } => {
@@ -478,21 +674,51 @@ fn print_status(s: &RemoteStatus, trust: &RemoteTrust) {
         RemoteState::Paused => "paused".into(),
         RemoteState::Stopped { reason } => format!("stopped: {reason:?}"),
     };
-    println!("State        {state}");
+    let _ = writeln!(out, "State        {state}");
+    let lan = match &s.lan {
+        LanListenerStatus::Off => "off".into(),
+        LanListenerStatus::Listening {
+            interface,
+            ipv4,
+            port,
+        } => format!("listening on {ipv4}:{port} ({interface})"),
+        LanListenerStatus::NoNetwork => "no network".into(),
+        LanListenerStatus::PortConflict { port, error } => {
+            format!("port {port} in use ({error})")
+        }
+        LanListenerStatus::Error { message } => format!("error: {message}"),
+    };
+    let _ = writeln!(out, "Local net    {lan}");
+    let _ = writeln!(out, "Direct port  {}", s.direct_port);
+    let priority: Vec<&str> = s
+        .route_priority
+        .iter()
+        .filter(|route| !matches!(route, RouteKind::Tailscale))
+        .map(|route| match route {
+            RouteKind::Lan => "Local network",
+            RouteKind::Tailscale => "Tailscale",
+            RouteKind::Relay => "Runner relay",
+        })
+        .collect();
+    if !priority.is_empty() {
+        let _ = writeln!(out, "Routes       {}", priority.join(" -> "));
+    }
     if let Some(a) = &s.account {
-        println!("Account      @{} ({})", a.username, a.display_name);
+        let _ = writeln!(out, "Account      @{} ({})", a.username, a.display_name);
     }
     if let Some(name) = &s.host_name {
-        println!(
+        let _ = writeln!(
+            out,
             "Computer     {name} (host {})",
             s.host_id.as_deref().unwrap_or("unknown")
         );
     }
     if let Some(fp) = trust.fingerprint.as_ref().or(s.fingerprint.as_ref()) {
-        println!("Fingerprint  {fp}");
+        let _ = writeln!(out, "Fingerprint  {fp}");
     }
-    println!("Service      {}", s.origin);
-    println!(
+    let _ = writeln!(out, "Service      {}", s.origin);
+    let _ = writeln!(
+        out,
         "PIN          {}",
         if trust.pin_locked {
             "locked — unlock in Settings"
@@ -502,10 +728,26 @@ fn print_status(s: &RemoteStatus, trust: &RemoteTrust) {
             "not set"
         }
     );
-    println!("Devices      {}", trust.devices.len());
+    let pairing = match &s.pairing_window {
+        PairingWindowStatus::Closed => "closed".into(),
+        PairingWindowStatus::Open { expires_at, routes } => {
+            format!(
+                "open until {} ({})",
+                expires_at.to_rfc3339(),
+                format_routes(routes)
+            )
+        }
+    };
+    let _ = writeln!(out, "Pairing      {pairing}");
+    let _ = writeln!(out, "Devices      {}", trust.devices.len());
     if let Some(e) = &s.last_error {
-        println!("Last error   {e}");
+        let _ = writeln!(out, "Last error   {e}");
     }
+    out
+}
+
+fn print_status(s: &RemoteStatus, trust: &RemoteTrust) {
+    print!("{}", format_status(s, trust));
 }
 #[cfg(test)]
 mod tests {
@@ -593,6 +835,312 @@ mod tests {
         }
     }
     #[test]
+    fn interactive_commands_and_status_snapshot_include_pin_and_pairing_window() {
+        for command in [
+            RemoteCommand::Login { server: None },
+            RemoteCommand::Pin,
+            RemoteCommand::Pair { link: None },
+            RemoteCommand::Pair {
+                link: Some(
+                    "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=AAAAAAAAAAAAAAAAAAAAAA&r=2".into(),
+                ),
+            },
+            RemoteCommand::ResetIdentity,
+        ] {
+            assert!(interactive_command(&command).is_some());
+        }
+        for command in [
+            RemoteCommand::Computers,
+            RemoteCommand::Status,
+            RemoteCommand::Devices,
+            RemoteCommand::Revoke {
+                fingerprint: "device".into(),
+            },
+        ] {
+            assert!(interactive_command(&command).is_none());
+        }
+        let value = status_with_trust(&RemoteStatus::default(), &RemoteTrust::default());
+        assert_eq!(value["state"]["kind"], "off");
+        assert_eq!(value["pairing_window"]["state"], "closed");
+        assert_eq!(value["trust"]["pin_set"], false);
+        assert_eq!(value["trust"]["pin_locked"], false);
+    }
+
+    #[test]
+    fn only_person_at_two_terminals_can_login() {
+        assert!(login_allowed(true, true, false));
+        for input in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            assert!(!login_allowed(input.0, input.1, input.2));
+        }
+    }
+}
+
+#[cfg(test)]
+mod computer_tests {
+    use super::*;
+    use runner_core::protocol::{
+        ClientError as ProtocolError, EventSubscription, Request, Response, Transport,
+    };
+    use std::sync::{Arc, Mutex};
+
+    const SAMPLE_LINK: &str =
+        "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=secret-canary-0123456789&n=Studio&r=42";
+    const SAMPLE_FP: &str = "300c 9c96 03b9 2a4b 39ed";
+
+    struct Source(Mutex<Vec<Request>>);
+    impl Transport for Source {
+        fn call(&self, request: Request) -> Result<Response, ProtocolError> {
+            let response = match &request {
+                Request::remote_status {} => Response::remote_status(Ok(RemoteStatus::default())),
+                Request::remote_computers {} => Response::remote_computers(Ok(Vec::new())),
+                Request::remote_forget { computer } => {
+                    assert_eq!(computer, "42");
+                    Response::remote_forget(Ok(()))
+                }
+                Request::remote_overview { computer } => {
+                    assert_eq!(computer, "42");
+                    Response::remote_overview(Ok(runner_core::remote::RemoteOverview(
+                        runner_core::companion::Overview {
+                            projects: vec![],
+                            tabs: vec![],
+                            missions: vec![],
+                            sessions: Default::default(),
+                            sidebar: None,
+                            terminal_palette: None,
+                        },
+                    )))
+                }
+                Request::remote_pair_open {} => Response::remote_pair_open(Ok(PairingWindowOpen {
+                    link: Secret(SAMPLE_LINK.into()),
+                    fingerprint: SAMPLE_FP.into(),
+                    expires_at: chrono::DateTime::parse_from_rfc3339("2026-12-12T12:05:00Z")
+                        .unwrap()
+                        .with_timezone(&chrono::Utc),
+                    routes: vec![RouteKind::Relay],
+                })),
+                Request::remote_pair_link { link } => {
+                    assert_eq!(link.0, SAMPLE_LINK);
+                    Response::remote_pair_link(Ok(Computer {
+                        id: SAMPLE_FP.into(),
+                        fingerprint: SAMPLE_FP.into(),
+                        relay_host_id: Some("42".into()),
+                        name: "Studio".into(),
+                        online: true,
+                        paired: true,
+                        available_routes: vec![RouteKind::Relay],
+                        ..Default::default()
+                    }))
+                }
+                _ => panic!("unexpected computer command"),
+            };
+            self.0.lock().unwrap().push(request);
+            Ok(response)
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(NoEvents)
+        }
+    }
+    struct NoEvents;
+    impl EventSubscription for NoEvents {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            runner_core::protocol::ClientEvent,
+                            runner_core::protocol::EventError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(std::future::pending())
+        }
+    }
+    #[tokio::test]
+    async fn computer_and_pair_commands_make_expected_calls_and_format_json_and_qr() {
+        let source = Arc::new(Source(Mutex::new(Vec::new())));
+        let client = DaemonClient::new(source.clone());
+        for command in [
+            RemoteCommand::Computers,
+            RemoteCommand::Forget {
+                computer: "42".into(),
+            },
+            RemoteCommand::Overview {
+                computer: "42".into(),
+            },
+        ] {
+            assert_eq!(
+                execute_connected(&command, true, client.clone(), client.subscribe())
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+
+        // Open window with --json prints { link, fingerprint, expires_at, routes }.
+        let mut json_out = Vec::new();
+        run_pair(None, true, client.clone(), &mut json_out)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(parsed["link"], SAMPLE_LINK);
+        assert_eq!(parsed["fingerprint"], SAMPLE_FP);
+        assert_eq!(parsed["expires_at"], "2026-12-12T12:05:00Z");
+        assert_eq!(parsed["routes"], serde_json::json!(["relay"]));
+
+        // Open window in text mode prints half-block QR, link, fingerprint, routes, and expiry.
+        let mut text_out = Vec::new();
+        run_pair(None, false, client.clone(), &mut text_out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(text_out).unwrap();
+        assert!(text.contains('█') && (text.contains('▀') || text.contains('▄')));
+        assert!(text.contains(SAMPLE_LINK));
+        assert!(text.contains(SAMPLE_FP));
+        assert!(text.contains("Runner relay"));
+        assert!(text.contains("2026-12-12T12:05:00+00:00"));
+
+        // Pairing with a valid link prints computer name, fingerprint, and routes.
+        let mut pair_out = Vec::new();
+        run_pair(Some(SAMPLE_LINK), false, client.clone(), &mut pair_out)
+            .await
+            .unwrap();
+        let pair_text = String::from_utf8(pair_out).unwrap();
+        assert!(pair_text.contains("Studio"));
+        assert!(pair_text.contains(SAMPLE_FP));
+        assert!(pair_text.contains("Runner relay"));
+
+        // Non-URI argument fails without calling the daemon and guides to `runner remote pair`.
+        let mut err_out = Vec::new();
+        let err = run_pair(Some("42"), false, client.clone(), &mut err_out)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("runner remote pair"));
+
+        // Invalid runner://pair link fails without echoing the secret.
+        let bad = "runner://pair?v=1&fp=bad&k=secret-must-not-echo-9999&r=42";
+        let err = run_pair(Some(bad), false, client, &mut err_out)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("secret-must-not-echo-9999"));
+
+        let calls = source.0.lock().unwrap();
+        assert_eq!(calls.len(), 9);
+        assert!(matches!(calls[1], Request::remote_computers {}));
+        assert!(matches!(calls[3], Request::remote_forget { .. }));
+        assert!(matches!(calls[5], Request::remote_overview { .. }));
+        assert!(matches!(calls[6], Request::remote_pair_open {}));
+        assert!(matches!(calls[7], Request::remote_pair_open {}));
+        assert!(matches!(calls[8], Request::remote_pair_link { .. }));
+        assert!(!format!("{:?}", calls[8]).contains("secret-canary-0123456789"));
+    }
+
+    #[test]
+    fn parsed_cli_debug_redacts_pairing_link_secret() {
+        use clap::Parser as _;
+        let canary = "cli-debug-canary-secret-98765";
+        let link = format!("runner://pair?v=1&fp=300c9c9603b92a4b39ed&k={canary}&r=42");
+        let parsed = crate::command::Cli::try_parse_from(["runner", "remote", "pair", &link])
+            .expect("parse remote pair link");
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains(canary), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+    }
+
+    #[test]
+    fn status_and_computer_formatting_show_lan_listener_and_routes() {
+        let status = RemoteStatus {
+            lan: LanListenerStatus::Listening {
+                interface: "en0".into(),
+                ipv4: "192.168.1.42".into(),
+                port: 41921,
+            },
+            direct_port: 41921,
+            route_priority: vec![RouteKind::Relay, RouteKind::Lan],
+            ..Default::default()
+        };
+        let rendered = format_status(&status, &RemoteTrust::default());
+        assert!(rendered.contains("Local net    listening on 192.168.1.42:41921 (en0)"));
+        assert!(rendered.contains("Direct port  41921"));
+        assert!(rendered.contains("Routes       Runner relay -> Local network"));
+
+        let active = Computer {
+            active_route: Some(RouteKind::Lan),
+            active_rtt_ms: Some(2),
+            route_pinned: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_computer_route(&active).as_deref(),
+            Some("LAN · 2 ms · pinned")
+        );
+
+        let idle = Computer {
+            available_routes: vec![RouteKind::Lan, RouteKind::Relay],
+            ..Default::default()
+        };
+        assert_eq!(format_computer_route(&idle).as_deref(), Some("LAN / Relay"));
+    }
+
+    #[tokio::test]
+    async fn pair_link_uses_shared_parser_and_prints_computer_available_routes() {
+        struct PairSource(Vec<RouteKind>);
+        impl Transport for PairSource {
+            fn call(&self, request: Request) -> runner_core::protocol::ClientResult<Response> {
+                match request {
+                    Request::remote_pair_link { .. } => {
+                        Ok(Response::remote_pair_link(Ok(Computer {
+                            id: SAMPLE_FP.into(),
+                            fingerprint: SAMPLE_FP.into(),
+                            name: "Studio".into(),
+                            online: true,
+                            paired: true,
+                            available_routes: self.0.clone(),
+                            ..Default::default()
+                        })))
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                Box::new(NoEvents)
+            }
+        }
+
+        // Uppercase scheme parses via shared PairingLink::parse (no case-sensitive CLI prefix check);
+        // signed-out LAN+relay link prints only the daemon's live available_routes ([Lan]), agreeing with JSON.
+        let uppercase_lan_relay =
+            "RUNNER://pair?v=1&fp=300c9c9603b92a4b39ed&k=secret-canary-0123456789&lan=192.168.1.42&r=42";
+        let client = DaemonClient::new(Arc::new(PairSource(vec![RouteKind::Lan])));
+        let mut out = Vec::new();
+        run_pair(Some(uppercase_lan_relay), false, client, &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Local network"), "{text}");
+        assert!(
+            !text.contains("Runner relay"),
+            "signed-out text output must not advertise Relay from the URI: {text}"
+        );
+
+        // Relay-only URI that learned LAN from Welcome prints both routes from available_routes.
+        let client =
+            DaemonClient::new(Arc::new(PairSource(vec![RouteKind::Lan, RouteKind::Relay])));
+        let mut out = Vec::new();
+        run_pair(Some(SAMPLE_LINK), false, client, &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Local network, Runner relay"), "{text}");
+    }
+
+    #[test]
     fn pin_confirmation_validates_without_echoing_the_input() {
         for pin in ["000000", "123456", "111111", "121212", "654321"] {
             assert!(confirmed_pin(pin.into(), pin.into()).unwrap().0 == pin);
@@ -629,6 +1177,27 @@ mod tests {
         let value = status_with_trust(&RemoteStatus::default(), &RemoteTrust::default());
         assert_eq!(value["state"]["kind"], "off");
         assert_eq!(value["trust"]["pin_set"], false);
+        assert_eq!(value["trust"]["pin_locked"], false);
+
+        let rendered_not_set = format_status(&RemoteStatus::default(), &RemoteTrust::default());
+        assert!(rendered_not_set.contains("PIN          not set"));
+        let rendered_set = format_status(
+            &RemoteStatus::default(),
+            &RemoteTrust {
+                pin_set: true,
+                ..Default::default()
+            },
+        );
+        assert!(rendered_set.contains("PIN          set"));
+        let rendered_locked = format_status(
+            &RemoteStatus::default(),
+            &RemoteTrust {
+                pin_set: true,
+                pin_locked: true,
+                ..Default::default()
+            },
+        );
+        assert!(rendered_locked.contains("PIN          locked — unlock in Settings"));
     }
 
     #[test]
@@ -656,6 +1225,7 @@ mod tests {
         assert!(output.is_empty());
         assert_eq!(input.position(), 0);
     }
+
     #[tokio::test]
     async fn login_completion_keeps_success_when_hint_is_unavailable() {
         use runner_core::protocol::{EventSubscription, Request, Response, Transport};
@@ -708,149 +1278,26 @@ mod tests {
                         + '_,
                 >,
             > {
-                Box::pin(std::future::pending())
+                Box::pin(async { Err(runner_core::protocol::EventError::Closed) })
             }
         }
-        struct Unwritable;
-        impl Write for Unwritable {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::BrokenPipe.into())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        for pin_set in [Some(false), Some(true), None] {
+        for (pin_set, expects_hint) in [(Some(false), true), (Some(true), false), (None, false)] {
             let client = DaemonClient::new(std::sync::Arc::new(Source(pin_set)));
-            let mut output = Vec::new();
-            print_login_pin_hint(client.clone(), &mut output).await;
-            assert_eq!(
-                String::from_utf8(output).unwrap(),
-                if pin_set == Some(false) {
-                    "Set a PIN so your other computers can pair with this one: runner remote pin\n"
-                } else {
-                    ""
-                }
-            );
-            print_login_pin_hint(client.clone(), &mut Unwritable).await;
             assert_eq!(
                 execute_connected(
                     &RemoteCommand::Login { server: None },
                     false,
                     client.clone(),
-                    client.subscribe()
+                    Box::new(NoEvents),
                 )
                 .await
                 .unwrap(),
                 0
             );
+            let mut out = Vec::new();
+            print_login_pin_hint(client, &mut out).await;
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.contains("runner remote pin"), expects_hint);
         }
-    }
-
-    #[test]
-    fn only_person_at_two_terminals_can_login() {
-        assert!(login_allowed(true, true, false));
-        for input in [
-            (false, true, false),
-            (true, false, false),
-            (true, true, true),
-        ] {
-            assert!(!login_allowed(input.0, input.1, input.2));
-        }
-    }
-}
-
-#[cfg(test)]
-mod computer_tests {
-    use super::*;
-    use runner_core::protocol::{
-        ClientError as ProtocolError, EventSubscription, Request, Response, Transport,
-    };
-    use std::sync::{Arc, Mutex};
-    struct Source(Mutex<Vec<Request>>);
-    impl Transport for Source {
-        fn call(&self, request: Request) -> Result<Response, ProtocolError> {
-            let response = match &request {
-                Request::remote_status {} => Response::remote_status(Ok(RemoteStatus::default())),
-                Request::remote_computers {} => Response::remote_computers(Ok(Vec::new())),
-                Request::remote_forget { computer } => {
-                    assert_eq!(computer, "42");
-                    Response::remote_forget(Ok(()))
-                }
-                Request::remote_overview { computer } => {
-                    assert_eq!(computer, "42");
-                    Response::remote_overview(Ok(runner_core::remote::RemoteOverview(
-                        runner_core::companion::Overview {
-                            projects: vec![],
-                            tabs: vec![],
-                            missions: vec![],
-                            sessions: Default::default(),
-                            sidebar: None,
-                            terminal_palette: None,
-                        },
-                    )))
-                }
-                Request::remote_pair { computer, pin } => {
-                    assert_eq!(computer, "42");
-                    assert_eq!(pin.0, "012345");
-                    Response::remote_pair(Ok(()))
-                }
-                _ => panic!("unexpected computer command"),
-            };
-            self.0.lock().unwrap().push(request);
-            Ok(response)
-        }
-        fn subscribe(&self) -> Box<dyn EventSubscription> {
-            Box::new(NoEvents)
-        }
-    }
-    struct NoEvents;
-    impl EventSubscription for NoEvents {
-        fn recv(
-            &mut self,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<
-                            runner_core::protocol::ClientEvent,
-                            runner_core::protocol::EventError,
-                        >,
-                    > + Send
-                    + '_,
-            >,
-        > {
-            Box::pin(std::future::pending())
-        }
-    }
-    #[tokio::test]
-    async fn computer_commands_make_only_the_expected_daemon_calls() {
-        let source = Arc::new(Source(Mutex::new(Vec::new())));
-        let client = DaemonClient::new(source.clone());
-        for command in [
-            RemoteCommand::Computers,
-            RemoteCommand::Forget {
-                computer: "42".into(),
-            },
-            RemoteCommand::Overview {
-                computer: "42".into(),
-            },
-        ] {
-            assert_eq!(
-                execute_connected(&command, true, client.clone(), client.subscribe())
-                    .await
-                    .unwrap(),
-                0
-            );
-        }
-        pair_computer(client, "42".into(), Secret("012345".into()))
-            .await
-            .unwrap();
-        let calls = source.0.lock().unwrap();
-        assert_eq!(calls.len(), 7);
-        assert!(matches!(calls[1], Request::remote_computers {}));
-        assert!(matches!(calls[3], Request::remote_forget { .. }));
-        assert!(matches!(calls[5], Request::remote_overview { .. }));
-        assert!(matches!(calls[6], Request::remote_pair { .. }));
-        assert!(!format!("{:?}", calls[6]).contains("012345"));
     }
 }

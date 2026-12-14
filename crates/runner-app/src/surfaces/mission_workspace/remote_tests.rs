@@ -4358,3 +4358,134 @@ fn remote_add_role_hides_host_disabled_runtimes_but_preserves_roles_own_runtime(
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn seamless_route_switch_refollows_open_mission_feed_and_catches_up_missed_entries_once() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_temp, mut cx, window, _, fake) = setup();
+    let workspace = workspace(window, &cx);
+    let feed = workspace.read_with(&cx, |workspace, _| {
+        workspace
+            .presentation
+            .remote_for_test()
+            .unwrap()
+            .feed
+            .clone()
+            .unwrap()
+    });
+    let message = |id: &str| entry(id, serde_json::json!({"kind":"message","text":id}));
+
+    // Seed initial connected state on LAN (generation 1) with entry "a".
+    fake.queue_result(
+        "feed",
+        Ok(serde_json::json!({"entries":[message("a")],"before":null})),
+    );
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"connected","route":"lan","generation":1}),
+    );
+    cx.run_until_parked();
+    feed.update(&mut cx, |feed, cx| feed.refresh(cx));
+    cx.run_until_parked();
+    let follows_after_initial = fake.request_count("follow");
+    let feeds_after_initial = fake.request_count("feed");
+    feed.read_with(&cx, |feed, _| {
+        assert_eq!(
+            feed.entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+    });
+
+    // 1. Seamless LAN -> Relay switch (Connected -> Connected, replaced=true, generation=2):
+    //    must invalidate capabilities, re-follow once, and catch up missed entry "b" without dupes.
+    fake.queue_result(
+        "feed",
+        Ok(serde_json::json!({"entries":[message("b"), message("a")],"before":null})),
+    );
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"connected","route":"relay","generation":2,"replaced":true}),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        fake.request_count("follow"),
+        follows_after_initial + 1,
+        "LAN->Relay seamless switch must re-follow open mission feed exactly once"
+    );
+    assert_eq!(
+        fake.request_count("feed"),
+        feeds_after_initial + 1,
+        "LAN->Relay seamless switch must fetch missed history once"
+    );
+    feed.read_with(&cx, |feed, _| {
+        assert_eq!(
+            feed.entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    });
+
+    // Live append after LAN -> Relay switch arrives cleanly.
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({"computer":"host","feed":{"mission":"remote-mission","entries":[message("c")]}}),
+    );
+    cx.run_until_parked();
+    feed.read_with(&cx, |feed, _| {
+        assert_eq!(
+            feed.entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+    });
+
+    // 2. Seamless Relay -> LAN switch (generation=3, replaced=true) catches up "d" once.
+    fake.queue_result(
+        "feed",
+        Ok(serde_json::json!({"entries":[message("d"), message("c")],"before":null})),
+    );
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"connected","route":"lan","generation":3,"replaced":true}),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        fake.request_count("follow"),
+        follows_after_initial + 2,
+        "Relay->LAN seamless switch must re-follow open mission feed exactly once"
+    );
+    assert_eq!(
+        fake.request_count("feed"),
+        feeds_after_initial + 2,
+        "Relay->LAN seamless switch must fetch missed history once"
+    );
+    feed.read_with(&cx, |feed, _| {
+        assert_eq!(
+            feed.entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+    });
+
+    // 3. Duplicate non-replacement connected event for the same generation=3 does NOT re-follow.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"connected","route":"lan","generation":3}),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        fake.request_count("follow"),
+        follows_after_initial + 2,
+        "same-generation connected event must not re-follow again"
+    );
+    assert_eq!(fake.request_count("feed"), feeds_after_initial + 2);
+}

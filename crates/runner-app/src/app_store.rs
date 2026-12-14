@@ -294,12 +294,14 @@ impl EventEmitter<String> for TerminalUpdates {}
 pub(crate) struct RemotePairing {
     pub name: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub consumed_window: bool,
 }
 
 impl EventEmitter<RemotePairing> for AppStore {}
 
 enum RemoteUpdate {
-    Status(runner_core::remote::RemoteStatus),
+    Status(Box<runner_core::remote::RemoteStatus>),
     Trust(runner_core::remote::RemoteTrust),
     Paired(RemotePairing),
 }
@@ -318,6 +320,7 @@ pub(crate) struct AppStore {
     pub(crate) remote_clients: Entity<crate::surfaces::remote_client::model::ClientState>,
     pub(crate) remote_status: Option<runner_core::remote::RemoteStatus>,
     pub(crate) enrollment_requests: Arc<crate::surfaces::settings::remote::EnrollmentRequests>,
+    pub(crate) pair_window_requests: Arc<crate::surfaces::settings::remote::PairWindowRequests>,
     pub(crate) remote_trust: Option<runner_core::remote::RemoteTrust>,
     pub(crate) remote_warning: Option<RemoteWarning>,
     pub(crate) terminal_updates: Entity<TerminalUpdates>,
@@ -447,11 +450,28 @@ impl AppStore {
             .is_some_and(crate::surfaces::settings::remote::account::signed_in)
     }
 
+    pub(crate) fn apply_remote_status(
+        &mut self,
+        status: runner_core::remote::RemoteStatus,
+        live: bool,
+    ) {
+        self.apply_remote_update(RemoteUpdate::Status(Box::new(status)), live);
+    }
+
+    pub(crate) fn apply_remote_trust(
+        &mut self,
+        trust: runner_core::remote::RemoteTrust,
+        live: bool,
+    ) {
+        self.apply_remote_update(RemoteUpdate::Trust(trust), live);
+    }
+
     fn apply_remote_update(&mut self, update: RemoteUpdate, live: bool) {
         let was_signed_in = self.remote_signed_in();
         let warning = match update {
             RemoteUpdate::Paired(_) => return,
             RemoteUpdate::Status(status) => {
+                let status = *status;
                 if live
                     && self.remote_status.as_ref().is_some_and(|previous| {
                         matches!(
@@ -596,8 +616,9 @@ impl AppStore {
             // background OS thread when tests apply themes or open `NativeRoot`.
             bridge.set_sync_palette(true);
         }
+        let store = cx.weak_entity();
         let remote_clients = cx.new(|cx| {
-            crate::surfaces::remote_client::model::ClientState::new(host.client.clone(), cx)
+            crate::surfaces::remote_client::model::ClientState::new(host.client.clone(), store, cx)
         });
         let terminal_updates = cx.new(|_| TerminalUpdates);
         bridge.set_graphics_observer(crate::terminal::graphics::TerminalTextureCache::observer(
@@ -861,7 +882,7 @@ impl AppStore {
         let remote_client = host.client.clone();
         let remote_events_task = cx.background_spawn(async move {
             if let Ok(status) = remote_client.remote_status() {
-                let _ = remote_tx.unbounded_send((RemoteUpdate::Status(status), false));
+                let _ = remote_tx.unbounded_send((RemoteUpdate::Status(Box::new(status)), false));
             }
             if let Ok(trust) = remote_client.remote_trust() {
                 let _ = remote_tx.unbounded_send((RemoteUpdate::Trust(trust), false));
@@ -871,7 +892,7 @@ impl AppStore {
                     Ok(event) if event.name == "remote/status" => {
                         if let Ok(status) = serde_json::from_value(event.payload) {
                             if remote_tx
-                                .unbounded_send((RemoteUpdate::Status(status), true))
+                                .unbounded_send((RemoteUpdate::Status(Box::new(status)), true))
                                 .is_err()
                             {
                                 break;
@@ -903,7 +924,8 @@ impl AppStore {
                             let _ = remote_tx.unbounded_send((RemoteUpdate::Trust(trust), false));
                         }
                         if let Ok(status) = remote_client.remote_status() {
-                            let _ = remote_tx.unbounded_send((RemoteUpdate::Status(status), false));
+                            let _ = remote_tx
+                                .unbounded_send((RemoteUpdate::Status(Box::new(status)), false));
                         }
                     }
                     Ok(_) => {}
@@ -912,7 +934,8 @@ impl AppStore {
                             let _ = remote_tx.unbounded_send((RemoteUpdate::Trust(trust), false));
                         }
                         if let Ok(status) = remote_client.remote_status() {
-                            let _ = remote_tx.unbounded_send((RemoteUpdate::Status(status), false));
+                            let _ = remote_tx
+                                .unbounded_send((RemoteUpdate::Status(Box::new(status)), false));
                         }
                     }
                     Err(_) => break,
@@ -942,6 +965,7 @@ impl AppStore {
             remote_clients,
             remote_status: None,
             enrollment_requests: Arc::default(),
+            pair_window_requests: Arc::default(),
             remote_trust: None,
             remote_warning: None,
             terminal_updates,

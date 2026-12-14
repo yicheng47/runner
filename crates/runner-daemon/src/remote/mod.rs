@@ -1,7 +1,10 @@
 mod channels;
 mod client;
+mod direct_config;
+mod direct_listener;
 mod liveness;
 mod machine;
+mod pairing_window;
 mod persistence;
 pub mod store;
 mod transport;
@@ -494,7 +497,12 @@ struct Inbox {
     commands: Mutex<mpsc::Receiver<Envelope>>,
     watcher: Mutex<liveness::Watcher>,
     trust_writes: std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    pairing_window: pairing_window::PairingWindow,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
+    route_usage_recorder: Arc<std::sync::OnceLock<channels::RouteUsageRecorder>>,
+    direct_listener: direct_listener::DirectListenerHandle,
+    direct_accepted: Mutex<mpsc::Receiver<direct_listener::AcceptedDirect>>,
+    priority_tx: watch::Sender<Vec<remote::RouteKind>>,
     signal: Arc<liveness::Signal>,
     host_gate: Arc<HostSleepGate>,
     wake_released_rx: watch::Receiver<u64>,
@@ -505,11 +513,14 @@ pub enum Reply {
     Status(Box<RemoteStatus>),
     Logout(RemoteLogout),
     Trust(RemoteTrust),
+    PairingWindowOpen(remote::PairingWindowOpen),
 }
 #[derive(Clone)]
 pub struct RemoteHandle {
     client: Option<client::Client>,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
+    route_usage_recorder: Arc<std::sync::OnceLock<channels::RouteUsageRecorder>>,
+    pairing_window: pairing_window::PairingWindow,
     tx: mpsc::Sender<Envelope>,
     status: watch::Receiver<RemoteStatus>,
     trust: watch::Receiver<RemoteTrust>,
@@ -527,6 +538,8 @@ pub struct RemoteHandle {
     hooks: TestHooks,
     #[cfg(test)]
     host_gate: Arc<HostSleepGate>,
+    #[cfg(test)]
+    direct_listener: Option<direct_listener::DirectListenerHandle>,
 }
 impl Default for RemoteHandle {
     fn default() -> Self {
@@ -536,6 +549,8 @@ impl Default for RemoteHandle {
         Self {
             client: None,
             companion: Default::default(),
+            route_usage_recorder: Default::default(),
+            pairing_window: pairing_window::PairingWindow::new(),
             tx,
             status,
             trust: watch::channel(RemoteTrust::default()).1,
@@ -553,6 +568,8 @@ impl Default for RemoteHandle {
             hooks: TestHooks::default(),
             #[cfg(test)]
             host_gate: HostSleepGate::new(),
+            #[cfg(test)]
+            direct_listener: None,
         }
     }
 }
@@ -567,6 +584,9 @@ impl RemoteHandle {
     }
     pub async fn pair(&self, computer: String, pin: remote::Secret) -> Result<(), String> {
         self.client()?.pair(computer, pin).await
+    }
+    pub async fn pair_link(&self, link: remote::Secret) -> Result<remote::Computer, String> {
+        self.client()?.pair_link(link).await
     }
     pub async fn forget(&self, computer: String) -> Result<(), String> {
         self.client()?.forget(computer).await
@@ -647,6 +667,41 @@ impl RemoteHandle {
     pub fn set_companion_core(&self, core: Arc<dyn crate::companion::core::Core>) {
         let _ = self.companion.set(core);
     }
+    pub fn set_route_usage_recorder(&self, recorder: Arc<dyn Fn(remote::RouteKind) + Send + Sync>) {
+        let _ = self.route_usage_recorder.set(recorder);
+    }
+    pub fn has_paired_computers(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(client::Client::has_paired_computers)
+    }
+    pub async fn set_lan(&self, enabled: bool, port: Option<u16>) -> Result<RemoteStatus, String> {
+        self.status_command(Command::SetLan { enabled, port }).await
+    }
+    pub async fn set_route_priority(
+        &self,
+        order: Vec<remote::RouteKind>,
+    ) -> Result<RemoteStatus, String> {
+        self.status_command(Command::SetRoutePriority(order)).await
+    }
+    pub async fn set_computer_routes(
+        &self,
+        computer: String,
+        policy: remote::ComputerRoutePolicy,
+    ) -> Result<remote::Computer, String> {
+        self.client()?.set_computer_routes(computer, policy).await
+    }
+    pub async fn set_computer_endpoint(
+        &self,
+        computer: String,
+        route: remote::RouteKind,
+        address: Option<String>,
+        port: Option<u16>,
+    ) -> Result<remote::Computer, String> {
+        self.client()?
+            .set_computer_endpoint(computer, route, address, port)
+            .await
+    }
     pub fn status(&self) -> RemoteStatus {
         self.status.borrow().clone()
     }
@@ -660,11 +715,17 @@ impl RemoteHandle {
     pub async fn unlock_pin(&self) -> Result<RemoteTrust, String> {
         self.trust_command(Command::UnlockPin).await
     }
+    pub async fn open_pairing_window(&self) -> Result<remote::PairingWindowOpen, String> {
+        match self.request(Command::OpenPairingWindow).await? {
+            Reply::PairingWindowOpen(opened) => Ok(opened),
+            _ => Err("Invalid remote reply".into()),
+        }
+    }
+    pub async fn close_pairing_window(&self) -> Result<RemoteStatus, String> {
+        self.status_command(Command::ClosePairingWindow).await
+    }
     pub async fn revoke_device(&self, fingerprint: String) -> Result<RemoteTrust, String> {
         self.trust_command(Command::RevokeDevice(fingerprint)).await
-    }
-    pub async fn record_failed_pin(&self) -> Result<RemoteTrust, String> {
-        self.trust_command(Command::RecordFailedPin).await
     }
     pub async fn record_paired(
         &self,
@@ -724,6 +785,7 @@ impl RemoteHandle {
         self.trust_command(Command::ResetIdentity(identity)).await
     }
     pub async fn shutdown(&self) {
+        self.pairing_window.close();
         self.cancel.cancel();
         let mut stopped = self.stopped.clone();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -833,6 +895,8 @@ fn spawn_with_signal(
         initial_power.generation
     };
     let (wake_released_tx, wake_released_rx) = watch::channel(initial_released);
+    let initial_direct = direct_config::DirectConfig::load(&root).unwrap_or_default();
+    let (priority_tx, priority_rx) = watch::channel(initial_direct.route_priority.clone());
     let initial_status = Saved::load(&root)
         .ok()
         .flatten()
@@ -855,8 +919,17 @@ fn spawn_with_signal(
             host_id: Some(saved.host_id),
             fingerprint: Some(saved.fingerprint),
             last_error: None,
+            pairing_window: remote::PairingWindowStatus::Closed,
+            lan: remote::LanListenerStatus::Off,
+            tailscale: remote::TailscaleListenerStatus::Off,
+            direct_port: initial_direct.direct_port,
+            route_priority: initial_direct.route_priority.clone(),
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| RemoteStatus {
+            direct_port: initial_direct.direct_port,
+            route_priority: initial_direct.route_priority.clone(),
+            ..RemoteStatus::default()
+        });
     let (status_tx, status) = watch::channel(initial_status);
     let (trust_tx, trust) = watch::channel(RemoteTrust::default());
     let status_tx = Snapshots {
@@ -864,19 +937,41 @@ fn spawn_with_signal(
         trust: trust_tx,
     };
     let companion = Arc::new(std::sync::OnceLock::new());
+    let route_usage_recorder = Arc::new(std::sync::OnceLock::new());
+    let window_clock = clock.clone();
+    let pairing_window =
+        pairing_window::PairingWindow::with_now(Arc::new(move || window_clock.now()));
     let host_gate = HostSleepGate::new();
+    let direct_sleep_gate = direct_listener::DirectSleepGate::new();
+    let cancel = CancellationToken::new();
+    let (direct_listener_handle, direct_accepted_rx) = direct_listener::spawn(
+        direct_listener::ListenerTarget {
+            lan_enabled: false,
+            port: initial_direct.direct_port,
+        },
+        signal.clone(),
+        wake_released_rx.clone(),
+        direct_sleep_gate.clone(),
+        cancel.clone(),
+    );
+    #[cfg(test)]
+    let handle_direct_listener = Some(direct_listener_handle.clone());
     let rx = Arc::new(Inbox {
         companion: companion.clone(),
+        route_usage_recorder: route_usage_recorder.clone(),
         commands: Mutex::new(rx),
         watcher: Mutex::new(watcher),
         trust_writes: std::sync::OnceLock::new(),
+        pairing_window: pairing_window.clone(),
+        direct_listener: direct_listener_handle,
+        direct_accepted: Mutex::new(direct_accepted_rx),
+        priority_tx,
         signal: signal.clone(),
         host_gate: host_gate.clone(),
         wake_released_rx: wake_released_rx.clone(),
         #[cfg(test)]
         hooks: hooks.clone(),
     });
-    let cancel = CancellationToken::new();
     let stop = cancel.clone();
     let (stopped_tx, stopped) = watch::channel(false);
     #[cfg(test)]
@@ -886,10 +981,14 @@ fn spawn_with_signal(
     let client_events = events.clone();
     let worker_http = http.clone();
     let client_http = http.clone();
-    let client = client::Client::new(
+    let client = client::Client::new_with_routes(
         client_root,
         client_store,
         status.clone(),
+        trust.clone(),
+        priority_rx,
+        signal.subscribe_network(),
+        route_usage_recorder.clone(),
         client_events,
         cancel.clone(),
         client_http,
@@ -900,6 +999,7 @@ fn spawn_with_signal(
     let coord_signal = signal.clone();
     let coord_http = http.clone();
     let coord_host_gate = host_gate.clone();
+    let coord_direct_gate = direct_sleep_gate.clone();
     let coord_client = client.clone();
     let coord_cancel = cancel.clone();
     #[cfg(test)]
@@ -912,6 +1012,7 @@ fn spawn_with_signal(
             wake_released_tx,
             coord_http,
             coord_host_gate,
+            coord_direct_gate,
             coord_client,
             coord_cancel,
             #[cfg(test)]
@@ -952,7 +1053,16 @@ fn spawn_with_signal(
                 worker_http.refresh();
             }
             let mut status = status_tx.status.borrow().clone();
+            let _ = rx
+                .direct_listener
+                .configure(direct_listener::ListenerTarget {
+                    lan_enabled: false,
+                    port: status.direct_port,
+                })
+                .await;
+            status.lan = remote::LanListenerStatus::Off;
             status.last_error = Some(error.clone());
+            status.pairing_window = remote::PairingWindowStatus::Closed;
             status_tx.status.send_replace(status.clone());
             events.emit("remote/status", &status);
             #[cfg(test)]
@@ -983,6 +1093,8 @@ fn spawn_with_signal(
     RemoteHandle {
         client: Some(client),
         companion,
+        route_usage_recorder,
+        pairing_window,
         tx,
         status,
         trust,
@@ -1000,6 +1112,8 @@ fn spawn_with_signal(
         hooks,
         #[cfg(test)]
         host_gate,
+        #[cfg(test)]
+        direct_listener: handle_direct_listener,
     }
 }
 
@@ -1011,6 +1125,7 @@ async fn power_coordinator(
     wake_released_tx: watch::Sender<u64>,
     http: transport::HttpClient,
     host_gate: Arc<HostSleepGate>,
+    direct_gate: Arc<direct_listener::DirectSleepGate>,
     client: client::Client,
     cancel: CancellationToken,
     #[cfg(test)] hooks: TestHooks,
@@ -1021,6 +1136,7 @@ async fn power_coordinator(
             initial,
             &signal,
             &host_gate,
+            &direct_gate,
             &client,
             #[cfg(test)]
             &hooks,
@@ -1046,6 +1162,7 @@ async fn power_coordinator(
                 snap,
                 &signal,
                 &host_gate,
+                &direct_gate,
                 &client,
                 #[cfg(test)]
                 &hooks,
@@ -1080,14 +1197,16 @@ async fn handle_coordinator_sleep(
     snap: liveness::PowerSnapshot,
     signal: &liveness::Signal,
     host_gate: &HostSleepGate,
+    direct_gate: &direct_listener::DirectSleepGate,
     client: &client::Client,
     #[cfg(test)] hooks: &TestHooks,
 ) {
     let deadline = snap.close_deadline();
     let host_snap = host_gate.begin_sleep(snap.generation, deadline);
     let client_snap = client.begin_sleep(snap.generation, deadline);
-    let (host_outcome, client_summary) = tokio::join!(
+    let (host_outcome, (), client_summary) = tokio::join!(
         host_gate.wait_parked(host_snap, snap.generation, deadline),
+        direct_gate.wait_parked(snap.generation, deadline),
         client.wait_parked(client_snap, snap.generation, deadline),
     );
     #[cfg(test)]
@@ -1125,15 +1244,26 @@ async fn apply_input(
     trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
 ) -> Result<Vec<Effect>, ApplyError> {
     let generation = machine.pairing_generation;
+    let pin_generation = machine.pin_generation;
+    let link_generation = machine.link_generation;
     // Reset may clear trust before its new identity is durably saved.
     let previous = machine.trust.clone();
     let (effects, _) = machine
         .step(input, clock.now(), &mut rand::random)
         .map_err(ApplyError::Command)?;
-    if machine.pairing_generation != generation {
+    let scope = if machine.pairing_generation != generation {
+        Some(channels::PendingScope::All)
+    } else if machine.pin_generation != pin_generation {
+        Some(channels::PendingScope::Pin)
+    } else if machine.link_generation != link_generation {
+        Some(channels::PendingScope::Link)
+    } else {
+        None
+    };
+    if let Some(scope) = scope {
         if let Some(writes) = trust_writes.get() {
             let removed = writes
-                .invalidate_pending(previous, root.to_path_buf())
+                .invalidate_pending(previous, root.to_path_buf(), scope)
                 .await
                 .map_err(ApplyError::Persistence)?;
             machine
@@ -1143,6 +1273,129 @@ async fn apply_input(
         }
     }
     Ok(effects)
+}
+
+fn active_pairing_routes(
+    machine: &Machine,
+    direct_config: &direct_config::DirectConfig,
+) -> Vec<remote::RouteKind> {
+    if machine.shutting_down {
+        return Vec::new();
+    }
+    let mut routes = Vec::new();
+    if direct_config.lan_enabled
+        && matches!(
+            machine.status.lan,
+            remote::LanListenerStatus::Listening { .. }
+        )
+    {
+        routes.push(remote::RouteKind::Lan);
+    }
+    let relay_ready = matches!(
+        machine.status.state,
+        remote::RemoteState::Connected { .. }
+            | remote::RemoteState::Connecting { .. }
+            | remote::RemoteState::Reconnecting { .. }
+    ) && machine.status.host_id.is_some();
+    if relay_ready {
+        routes.push(remote::RouteKind::Relay);
+    }
+    routes
+}
+
+async fn invalidate_pending_link_trust(
+    machine: &mut Machine,
+    root: &std::path::Path,
+    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+) -> Result<(), &'static str> {
+    machine.invalidate_link_pairing();
+    if let Some(writes) = trust_writes.get() {
+        let removed = writes
+            .invalidate_pending(
+                machine.trust.clone(),
+                root.to_path_buf(),
+                channels::PendingScope::Link,
+            )
+            .await?;
+        machine
+            .trust
+            .devices
+            .retain(|device| !removed.contains(&device.fingerprint));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn shutdown_direct_routes_for_config_change(
+    direct_config: &direct_config::DirectConfig,
+    next_config: &direct_config::DirectConfig,
+    machine: &mut Machine,
+    pairing_window: &pairing_window::PairingWindow,
+    linger: &crate::companion::LingerStore,
+    direct_channels: &mut Option<channels::Channels>,
+    root: &std::path::Path,
+    clock: &Clock,
+    events: &crate::events::EventChannel,
+    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    cancel: &CancellationToken,
+) -> Result<(), &'static str> {
+    let turning_off = !next_config.lan_enabled && direct_config.lan_enabled;
+    let port_changed = next_config.lan_enabled
+        && direct_config.lan_enabled
+        && next_config.direct_port != direct_config.direct_port;
+    let relay_active = matches!(
+        machine.status.state,
+        remote::RemoteState::Connected { .. }
+            | remote::RemoteState::Connecting { .. }
+            | remote::RemoteState::Reconnecting { .. }
+    );
+    let all_routes_off =
+        !next_config.lan_enabled && !next_config.tailscale_enabled && !relay_active;
+    if all_routes_off {
+        pairing_window.close();
+        linger.drop_all();
+    }
+    if (turning_off || port_changed) && direct_channels.as_ref().is_some_and(|c| !c.is_empty()) {
+        let reason = if all_routes_off {
+            runner_core::companion::ClosingReason::Paused
+        } else {
+            runner_core::companion::ClosingReason::RouteDisabled
+        };
+        if let Some(routes) = direct_channels {
+            drain_direct_closing_notices(
+                routes,
+                reason,
+                machine,
+                pairing_window,
+                root,
+                clock,
+                events,
+                cancel,
+            )
+            .await;
+            routes.clear();
+        }
+    }
+    if all_routes_off {
+        invalidate_pending_link_trust(machine, root, trust_writes).await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_pairing_window(
+    machine: &mut Machine,
+    direct_config: &direct_config::DirectConfig,
+    pairing_window: &pairing_window::PairingWindow,
+    root: &std::path::Path,
+    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+) -> Result<(), &'static str> {
+    let routes = active_pairing_routes(machine, direct_config);
+    let closed = pairing_window.sync_routes(routes);
+    if closed {
+        invalidate_pending_link_trust(machine, root, trust_writes).await?;
+    }
+    machine.status.pairing_window = pairing_window.status();
+    Ok(())
 }
 
 enum PerformOutcome {
@@ -1164,6 +1417,8 @@ async fn run(
     let startup_error = status_tx.status.borrow().last_error.clone();
     let mut rx = inbox.commands.lock().await;
     let mut watcher = inbox.watcher.lock().await;
+    let mut direct_accepted = inbox.direct_accepted.lock().await;
+    let mut lan_status_rx = inbox.direct_listener.subscribe_status();
     let mut power_rx = inbox.signal.subscribe_power();
     let mut wake_released_rx = inbox.wake_released_rx.clone();
     let host_gate = inbox.host_gate.clone();
@@ -1178,14 +1433,18 @@ async fn run(
     let prepare_store = store.clone();
     let mut preparation = tokio::task::spawn_blocking(move || -> Result<_, &'static str> {
         let saved = Saved::load(&prepare_root)?;
-        let (identity, secrets) = store::restore(
+        let direct_config = direct_config::DirectConfig::load(&prepare_root)?;
+        let (mut identity, secrets) = store::restore(
             prepare_store.as_ref(),
             saved.as_ref().map(|s| s.origin.as_str()),
         )?;
+        if (direct_config.lan_enabled || direct_config.tailscale_enabled) && identity.is_none() {
+            identity = Some(Identity::load_or_create(prepare_store.as_ref())?);
+        }
         let trust = trust::Trust::load(&prepare_root)?;
-        Ok((saved, identity, secrets, trust))
+        Ok((saved, direct_config, identity, secrets, trust))
     });
-    let (saved, identity, secrets, trust) = loop {
+    let (saved, mut direct_config, identity, secrets, trust) = loop {
         tokio::select! {
             prepared = &mut preparation => break prepared.map_err(|error| format!("Remote startup worker failed: {error}"))??,
             _ = cancel.cancelled() => return Ok(()),
@@ -1225,6 +1484,14 @@ async fn run(
     machine.set_identity(identity);
     machine.trust = trust;
     machine.host = remote::HostInfo::current();
+    machine.status.direct_port = direct_config.direct_port;
+    machine.status.route_priority = direct_config.route_priority.clone();
+    inbox
+        .priority_tx
+        .send_replace(direct_config.route_priority.clone());
+    if direct_config.lan_enabled {
+        machine.status.fingerprint = machine.trust().fingerprint;
+    }
     let mut socket = None;
     let trust_writes = &inbox.trust_writes;
     let initialized = {
@@ -1285,16 +1552,44 @@ async fn run(
             self.0.drop_all();
         }
     }
+    struct PairingWindowGuard(pairing_window::PairingWindow);
+    impl Drop for PairingWindowGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
     let linger = LingerGuard(crate::companion::LingerStore::new());
+    let _pairing_window_guard = PairingWindowGuard(inbox.pairing_window.clone());
+    let mut pairing_changed = inbox.pairing_window.subscribe();
     let mut pending_start: Option<oneshot::Sender<Result<Reply, String>>> = None;
     let mut channels: Option<channels::Channels> = None;
+    let route_usage_cb = {
+        let recorder = inbox.route_usage_recorder.clone();
+        Arc::new(move |route: remote::RouteKind| {
+            if let Some(cb) = recorder.get() {
+                (cb)(route);
+            }
+        }) as channels::RouteUsageRecorder
+    };
+    let endpoint_provider = inbox.direct_listener.endpoint_provider();
+    let mut direct_channels: Option<channels::Channels> = None;
+    machine.status.lan = inbox
+        .direct_listener
+        .configure(direct_listener::ListenerTarget {
+            lan_enabled: direct_config.lan_enabled,
+            port: direct_config.direct_port,
+        })
+        .await;
+    let _ = lan_status_rx.borrow_and_update();
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
+    machine.status.pairing_window = inbox.pairing_window.status();
     publish(&machine, &events, &status_tx);
     loop {
         if !reconcile_power(
             &mut machine,
             &mut socket,
             &mut channels,
+            &mut direct_channels,
             &linger.0,
             &mut applied_gen,
             &mut applied_sleep_gen,
@@ -1317,6 +1612,12 @@ async fn run(
         {
             return Ok(());
         }
+        inbox.pairing_window.recheck_expiry();
+        let current_window = inbox.pairing_window.status();
+        if machine.status.pairing_window != current_window {
+            machine.status.pairing_window = current_window;
+            publish(&machine, &events, &status_tx);
+        }
         resolve_pending_start(&machine, &mut pending_start);
         let watch_clock = !machine.sleeping
             && !power_rx.borrow().sleeping
@@ -1329,6 +1630,7 @@ async fn run(
         if watch_clock {
             if let Some((prev_wall, prev_mono)) = last_clock {
                 if liveness::wall_gap_jumped(prev_wall, wait_wall, prev_mono, wait_mono, true) {
+                    inbox.pairing_window.recheck_expiry();
                     watcher.fire();
                 }
             }
@@ -1372,8 +1674,12 @@ async fn run(
             Step(Input, Option<oneshot::Sender<Result<Reply, String>>>),
             SocketLost(transport::Failure),
             PowerChanged,
+            PairingWindowChanged,
+            LanStatusChanged,
+            DirectAccepted(Box<direct_listener::AcceptedDirect>),
+            DirectChannel(channels::Event),
             Probe,
-            Trust(channels::Completion),
+            Trust(Box<channels::Completion>),
             Channel(channels::Event),
             Continue,
             Closed,
@@ -1387,6 +1693,34 @@ async fn run(
                     Wake::PowerChanged
                 }
             }
+            _ = async {
+                if pairing_changed.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = *pairing_changed.borrow_and_update();
+                Wake::PairingWindowChanged
+            }
+            _ = async {
+                if lan_status_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = lan_status_rx.borrow_and_update();
+                Wake::LanStatusChanged
+            }
+            conn = async {
+                match direct_accepted.recv().await {
+                    Some(conn) => conn,
+                    None => std::future::pending().await,
+                }
+            } => Wake::DirectAccepted(Box::new(conn)),
+            event = async {
+                match &mut direct_channels {
+                    Some(routes) => routes.next().await,
+                    None => std::future::pending().await,
+                }
+            } => Wake::DirectChannel(event),
             envelope = rx.recv() => match envelope {
                 Some(e) => Wake::Step(Input::Command(e.command), Some(e.reply)),
                 None => Wake::Closed,
@@ -1408,7 +1742,7 @@ async fn run(
             _ = async { match &writer { Some(tx) => { let _ = tx.reserve_many(CONTROL_HEADROOM + 1).await; }, None => std::future::pending().await } }, if !writer_ready => Wake::Continue,
             completion = async {
                 match trust_writes.get() { Some(writes) => writes.next().await, None => std::future::pending().await }
-            } => Wake::Trust(completion),
+            } => Wake::Trust(Box::new(completion)),
             event = async {
                 match &mut channels { Some(routes) => routes.next().await, None => std::future::pending().await }
             }, if writer_ready => Wake::Channel(event),
@@ -1427,11 +1761,14 @@ async fn run(
                                 Ok(remote::Control::ChannelOpen { channel }) => {
                                     let writes=trust_writes.get_or_init(||Arc::new(channels::TrustWrites::default())).clone();
                                     let routes = channels.get_or_insert_with(|| {
-                                        channels::Channels::new(
+                                        let mut pool = channels::Channels::new(
                                             writes,
                                             inbox.companion.clone(),
                                             linger.0.clone(),
-                                        )
+                                        );
+                                        pool.set_endpoint_provider(endpoint_provider.clone());
+                                        pool.set_route_usage_recorder(Some(route_usage_cb.clone()));
+                                        pool
                                     });
                                     if let Err(reason) = routes.open(channel, &machine) {
                                         let frames = [Message::Binary(runner_core::companion::channel::wrap(channel, &reason.frame()).into()), channels::close_message(channel)];
@@ -1479,7 +1816,11 @@ async fn run(
                         let mut lost = None;
                         if let (Some(routes), Some((id, frame))) = (&mut channels, runner_core::companion::channel::unwrap(&bytes)) {
                             if !routes.feed(id, frame) {
-                                routes.sync(&mut machine);
+                                channels::sync_devices(
+                                    &mut machine,
+                                    Some(routes),
+                                    direct_channels.as_ref(),
+                                );
                                 publish(&machine, &events, &status_tx);
                                 if let Err(failure) = send_frames(&socket, [channels::close_message(id)]) { lost = Some(failure); }
                             }
@@ -1511,6 +1852,9 @@ async fn run(
         }
         let (input, reply) = match wake {
             Wake::Closed => {
+                if let Some(routes) = &mut direct_channels {
+                    routes.clear();
+                }
                 close_relay(
                     &mut socket,
                     &host_gate,
@@ -1520,7 +1864,84 @@ async fn run(
                 .await;
                 return Ok(());
             }
-            Wake::Continue | Wake::PowerChanged => continue,
+            Wake::Continue | Wake::PowerChanged => {
+                inbox.pairing_window.recheck_expiry();
+                continue;
+            }
+            Wake::PairingWindowChanged => {
+                machine.status.pairing_window = inbox.pairing_window.status();
+                publish(&machine, &events, &status_tx);
+                continue;
+            }
+            Wake::LanStatusChanged => {
+                let next_lan = lan_status_rx.borrow().clone();
+                let prev_window = machine.status.pairing_window.clone();
+                let lan_changed = machine.status.lan != next_lan;
+                if lan_changed {
+                    machine.status.lan = next_lan;
+                }
+                reconcile_pairing_window(
+                    &mut machine,
+                    &direct_config,
+                    &inbox.pairing_window,
+                    &root,
+                    trust_writes,
+                )
+                .await
+                .map_err(String::from)?;
+                if lan_changed || machine.status.pairing_window != prev_window {
+                    publish(&machine, &events, &status_tx);
+                }
+                continue;
+            }
+            Wake::DirectAccepted(conn) => {
+                let conn = *conn;
+                if direct_config.lan_enabled
+                    && !machine.sleeping
+                    && !power_rx.borrow().sleeping
+                    && !conn.binding_cancel.is_cancelled()
+                    && tokio::time::Instant::now() < conn.deadline
+                {
+                    let writes = trust_writes
+                        .get_or_init(|| Arc::new(channels::TrustWrites::default()))
+                        .clone();
+                    let routes = direct_channels.get_or_insert_with(|| {
+                        let mut pool = channels::Channels::new(
+                            writes,
+                            inbox.companion.clone(),
+                            linger.0.clone(),
+                        );
+                        pool.set_endpoint_provider(endpoint_provider.clone());
+                        pool.set_route_usage_recorder(Some(route_usage_cb.clone()));
+                        pool
+                    });
+                    routes.open_direct(conn, &machine);
+                }
+                continue;
+            }
+            Wake::DirectChannel(event) => {
+                let changed = !matches!(event, channels::Event::Send { .. });
+                if let Some(routes) = &mut direct_channels {
+                    let _ = routes.handle(
+                        event,
+                        &mut machine,
+                        &inbox.pairing_window,
+                        &root,
+                        &clock,
+                        &events,
+                    );
+                }
+                if changed {
+                    channels::sync_devices(
+                        &mut machine,
+                        channels.as_ref(),
+                        direct_channels.as_ref(),
+                    );
+                    machine.status.pairing_window = inbox.pairing_window.status();
+                    publish(&machine, &events, &status_tx);
+                }
+                continue;
+            }
             Wake::SocketLost(failure) => {
                 invalidate_socket(&client, &socket);
                 (Input::Failure(failure), None)
@@ -1534,28 +1955,38 @@ async fn run(
                 (Input::Probe, None)
             }
             Wake::Trust(completion) => {
-                trust_writes.get().unwrap().complete(
+                let completion = *completion;
+                trust_writes.get().unwrap().complete_in_pools(
                     completion,
                     channels.as_mut(),
+                    direct_channels.as_mut(),
                     &mut machine,
+                    &inbox.pairing_window,
                     &root,
                     &events,
                 );
-                if let Some(routes) = &channels {
-                    routes.sync(&mut machine);
-                }
+                channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
+                machine.status.pairing_window = inbox.pairing_window.status();
                 publish(&machine, &events, &status_tx);
                 continue;
             }
             Wake::Channel(event) => {
                 let changed = !matches!(event, channels::Event::Send { .. });
-                let output =
-                    channels
-                        .as_mut()
-                        .unwrap()
-                        .handle(event, &mut machine, &root, &clock, &events);
+                let output = channels.as_mut().unwrap().handle(
+                    event,
+                    &mut machine,
+                    &inbox.pairing_window,
+                    &root,
+                    &clock,
+                    &events,
+                );
                 if changed {
-                    channels.as_ref().unwrap().sync(&mut machine);
+                    channels::sync_devices(
+                        &mut machine,
+                        channels.as_ref(),
+                        direct_channels.as_ref(),
+                    );
+                    machine.status.pairing_window = inbox.pairing_window.status();
                     publish(&machine, &events, &status_tx);
                 }
                 match output.map(|frame| send_frames(&socket, [frame])) {
@@ -1670,6 +2101,7 @@ async fn run(
                             &mut machine,
                             &mut socket,
                             &mut channels,
+                            &mut direct_channels,
                             &linger.0,
                             &mut power_rx,
                             &wake_released_rx,
@@ -1712,6 +2144,7 @@ async fn run(
                         &mut machine,
                         &mut socket,
                         &mut channels,
+                        &mut direct_channels,
                         &linger.0,
                         &mut applied_gen,
                         &mut applied_sleep_gen,
@@ -1740,6 +2173,7 @@ async fn run(
                     &mut machine,
                     &mut socket,
                     &mut channels,
+                    &mut direct_channels,
                     &linger.0,
                     &mut applied_gen,
                     &mut applied_sleep_gen,
@@ -1772,6 +2206,7 @@ async fn run(
                     &mut machine,
                     &mut socket,
                     &mut channels,
+                    &mut direct_channels,
                     &linger.0,
                     &mut applied_gen,
                     &mut applied_sleep_gen,
@@ -1804,10 +2239,134 @@ async fn run(
                 continue;
             }
         }
+        if let Input::Command(Command::SetLan { enabled, port }) = input {
+            let mut next_config = direct_config.clone();
+            if let Err(error) = next_config.set_lan(enabled, port) {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error.into()));
+                }
+                continue;
+            }
+            if enabled && machine.identity.is_none() {
+                let id_store = store.clone();
+                let identity = tokio::task::spawn_blocking(move || {
+                    Identity::load_or_create(id_store.as_ref())
+                })
+                .await
+                .map_err(|_| "Host identity worker failed")?;
+                match identity {
+                    Ok(identity) => machine.set_identity(Some(identity)),
+                    Err(error) => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(error.into()));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let save_cfg = next_config.clone();
+            let save_root = root.clone();
+            let saved = tokio::task::spawn_blocking(move || save_cfg.save(&save_root))
+                .await
+                .map_err(|_| "Direct config worker failed")?;
+            if let Err(error) = saved {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error.into()));
+                }
+                continue;
+            }
+            if let Err(error) = shutdown_direct_routes_for_config_change(
+                &direct_config,
+                &next_config,
+                &mut machine,
+                &inbox.pairing_window,
+                &linger.0,
+                &mut direct_channels,
+                &root,
+                &clock,
+                &events,
+                trust_writes,
+                &cancel,
+            )
+            .await
+            {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error.into()));
+                }
+                return Err(error.into());
+            }
+            direct_config = next_config;
+            let next_lan = inbox
+                .direct_listener
+                .configure(direct_listener::ListenerTarget {
+                    lan_enabled: direct_config.lan_enabled,
+                    port: direct_config.direct_port,
+                })
+                .await;
+            let _ = lan_status_rx.borrow_and_update();
+            machine.status.direct_port = direct_config.direct_port;
+            machine.status.lan = next_lan;
+            if let Err(error) = reconcile_pairing_window(
+                &mut machine,
+                &direct_config,
+                &inbox.pairing_window,
+                &root,
+                trust_writes,
+            )
+            .await
+            {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error.into()));
+                }
+                return Err(error.into());
+            }
+            if direct_config.lan_enabled {
+                machine.status.fingerprint = machine.trust().fingerprint;
+            } else if machine.saved.is_none() && !direct_config.tailscale_enabled {
+                machine.status.fingerprint = None;
+            }
+            channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
+            publish(&machine, &events, &status_tx);
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(Reply::Status(Box::new(machine.status.clone()))));
+            }
+            continue;
+        }
+        if let Input::Command(Command::SetRoutePriority(order)) = input {
+            let mut next_config = direct_config.clone();
+            if let Err(error) = next_config.set_route_priority(order) {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error.into()));
+                }
+                continue;
+            }
+            let save_cfg = next_config.clone();
+            let save_root = root.clone();
+            let saved = tokio::task::spawn_blocking(move || save_cfg.save(&save_root))
+                .await
+                .map_err(|_| "Direct config worker failed")?;
+            if let Err(error) = saved {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error.into()));
+                }
+                continue;
+            }
+            direct_config = next_config;
+            machine.status.route_priority = direct_config.route_priority.clone();
+            inbox
+                .priority_tx
+                .send_replace(direct_config.route_priority.clone());
+            publish(&machine, &events, &status_tx);
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(Reply::Status(Box::new(machine.status.clone()))));
+            }
+            continue;
+        }
         let logout = matches!(&input, Input::Command(Command::Logout));
         let had_secrets_before = machine.secrets.is_some();
         let starting = matches!(&input, Input::Command(Command::Start { .. }));
         let retrying = matches!(&input, Input::Command(Command::Retry));
+        let resetting_identity = matches!(&input, Input::Command(Command::ResetIdentity(_)));
         #[cfg(test)]
         let socket_timeout_input = matches!(
             &input,
@@ -1822,25 +2381,48 @@ async fn run(
                     | Command::UnlockPin
                     | Command::RevokeDevice(_)
                     | Command::ResetIdentity(_)
-                    | Command::RecordFailedPin
                     | Command::RecordPaired { .. }
             )
         );
-        let needs_identity =
-            (starting && !machine.sleeping) || matches!(&input, Input::Command(Command::SetPin(_)));
+        let opening_pairing = matches!(&input, Input::Command(Command::OpenPairingWindow));
+        let any_direct_enabled = direct_config.lan_enabled || direct_config.tailscale_enabled;
+        let any_direct_ready = direct_config.lan_enabled
+            && matches!(
+                machine.status.lan,
+                remote::LanListenerStatus::Listening { .. }
+            );
+        let closing_pairing = matches!(
+            &input,
+            Input::Command(
+                Command::ClosePairingWindow | Command::ResetIdentity(_) | Command::Shutdown
+            )
+        ) || (!any_direct_ready
+            && matches!(
+                &input,
+                Input::Command(Command::Logout | Command::Pause(true))
+            ));
+        let pair_route_ready = matches!(
+            machine.status.lan,
+            remote::LanListenerStatus::Listening { .. }
+        ) || (matches!(
+            machine.status.state,
+            remote::RemoteState::Connected { .. }
+                | remote::RemoteState::Connecting { .. }
+                | remote::RemoteState::Reconnecting { .. }
+        ) && machine.status.host_id.is_some());
+        let needs_identity = ((starting || (opening_pairing && pair_route_ready))
+            && !machine.sleeping)
+            || matches!(&input, Input::Command(Command::SetPin(_)));
         if needs_identity && machine.identity.is_none() {
             #[cfg(test)]
             if let Some(gate) = TestHooks::take(&inbox.hooks.identity_save_gate) {
                 gate.wait().await;
             }
             let id_store = store.clone();
-            let identity = tokio::task::spawn_blocking(move || {
-                let identity = Identity::generate()?;
-                identity.save(id_store.as_ref())?;
-                Ok::<_, &'static str>(identity)
-            })
-            .await
-            .map_err(|_| "Host identity worker failed")?;
+            let identity =
+                tokio::task::spawn_blocking(move || Identity::load_or_create(id_store.as_ref()))
+                    .await
+                    .map_err(|_| "Host identity worker failed")?;
             match identity {
                 Ok(identity) => machine.set_identity(Some(identity)),
                 Err(error) => {
@@ -1859,6 +2441,7 @@ async fn run(
                     &mut machine,
                     &mut socket,
                     &mut channels,
+                    &mut direct_channels,
                     &linger.0,
                     &mut applied_gen,
                     &mut applied_sleep_gen,
@@ -1905,6 +2488,101 @@ async fn run(
                 return Err(error.into());
             }
         };
+        if closing_pairing {
+            inbox.pairing_window.close();
+        }
+        if resetting_identity {
+            if let Some(routes) = &mut direct_channels {
+                routes.clear();
+            }
+            linger.0.drop_all();
+        }
+        let mut opened_pairing: Option<remote::PairingWindowOpen> = None;
+        if opening_pairing {
+            let fingerprint = match machine.trust().fingerprint {
+                Some(fingerprint) => fingerprint,
+                None => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err("Host identity is unavailable".into()));
+                    }
+                    continue;
+                }
+            };
+            let mut routes = Vec::new();
+            let mut lan = None;
+            let mut link_port = direct_config.direct_port;
+            if let remote::LanListenerStatus::Listening { ipv4, port, .. } = &machine.status.lan {
+                lan = Some(ipv4.clone());
+                link_port = *port;
+                routes.push(remote::RouteKind::Lan);
+            }
+            let relay_ready = matches!(
+                machine.status.state,
+                remote::RemoteState::Connected { .. }
+                    | remote::RemoteState::Connecting { .. }
+                    | remote::RemoteState::Reconnecting { .. }
+            );
+            let relay_host_id = if relay_ready {
+                machine.status.host_id.clone()
+            } else {
+                None
+            };
+            if relay_host_id.is_some() {
+                routes.push(remote::RouteKind::Relay);
+            }
+            if routes.is_empty() {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(
+                        "Turn on Local network or Runner relay before pairing a device.".into(),
+                    ));
+                }
+                continue;
+            }
+            let name = machine
+                .status
+                .host_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| {
+                    (!machine.host.hostname.trim().is_empty())
+                        .then(|| machine.host.hostname.clone())
+                });
+            let origin = if machine.status.origin.is_empty() {
+                remote::DEFAULT_ORIGIN.to_owned()
+            } else {
+                machine.status.origin.clone()
+            };
+            let opened = inbox.pairing_window.open(clock.now(), routes);
+            let pairing_link = remote::PairingLink {
+                fingerprint: fingerprint.clone(),
+                secret: opened.secret,
+                name,
+                lan,
+                tailscale: None,
+                port: link_port,
+                relay_host_id,
+                origin,
+            };
+            match pairing_link.encode() {
+                Ok(link) => {
+                    opened_pairing = Some(remote::PairingWindowOpen {
+                        link,
+                        fingerprint,
+                        expires_at: opened.expires_at,
+                        routes: opened.routes,
+                    });
+                }
+                Err(error) => {
+                    inbox.pairing_window.close();
+                    machine.status.pairing_window = inbox.pairing_window.status();
+                    publish(&machine, &events, &status_tx);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(error.to_string()));
+                    }
+                    continue;
+                }
+            }
+        }
         let has_signout_effect = effects.iter().any(|e| matches!(e, Effect::SignOut { .. }));
         if retrying {
             client.refresh();
@@ -1920,12 +2598,19 @@ async fn run(
         let only_ping = matches!(effects.as_slice(), [Effect::Ping]);
         let changed = (!quiet_frame && !only_ping) || (!effects.is_empty() && !only_ping);
         if is_pause && matches!(machine.status.state, remote::RemoteState::Paused) {
-            linger.0.drop_all();
+            let reason = if any_direct_enabled {
+                runner_core::companion::ClosingReason::RouteDisabled
+            } else {
+                linger.0.drop_all();
+                runner_core::companion::ClosingReason::Paused
+            };
             if let (Some(routes), Some(relay)) = (channels.as_mut(), socket.as_mut()) {
                 drain_pause_notices(
                     routes,
                     relay,
+                    reason,
                     &mut machine,
+                    &inbox.pairing_window,
                     &root,
                     &clock,
                     &events,
@@ -1936,6 +2621,11 @@ async fn run(
                 .await;
             }
         }
+        if let Some(fingerprint) = revoke.as_deref() {
+            if let Some(routes) = &mut direct_channels {
+                let _ = routes.revoke(fingerprint);
+            }
+        }
         let frames = channels::transition(
             &mut channels,
             &linger.0,
@@ -1943,6 +2633,7 @@ async fn run(
             &effects,
             revoke.as_deref(),
         );
+        channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
         if !frames.is_empty() {
             if let Err(failure) = send_frames(&socket, frames) {
                 let snap = *power_rx.borrow();
@@ -2010,6 +2701,7 @@ async fn run(
                     &mut machine,
                     &mut socket,
                     &mut channels,
+                    &mut direct_channels,
                     &linger.0,
                     &mut applied_gen,
                     &mut applied_sleep_gen,
@@ -2037,6 +2729,9 @@ async fn run(
             }
             Some(Err(err)) => return Err(err.into()),
             None => {
+                if let Some(routes) = &mut direct_channels {
+                    routes.clear();
+                }
                 close_relay(
                     &mut socket,
                     &host_gate,
@@ -2057,14 +2752,19 @@ async fn run(
         if socket.is_none() {
             channels = None;
         }
-        if let Some(routes) = &channels {
-            routes.sync(&mut machine);
-        } else {
-            for device in &mut machine.trust.devices {
-                device.connected = false;
-            }
-        }
+        channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
+        let prev_window = machine.status.pairing_window.clone();
+        reconcile_pairing_window(
+            &mut machine,
+            &direct_config,
+            &inbox.pairing_window,
+            &root,
+            trust_writes,
+        )
+        .await
+        .map_err(String::from)?;
         let changed = changed
+            || machine.status.pairing_window != prev_window
             || (only_ping
                 && !matches!(machine.status.state, remote::RemoteState::Connected { .. }));
         if changed {
@@ -2079,6 +2779,7 @@ async fn run(
                 &mut machine,
                 &mut socket,
                 &mut channels,
+                &mut direct_channels,
                 &linger.0,
                 &mut applied_gen,
                 &mut applied_sleep_gen,
@@ -2113,7 +2814,9 @@ async fn run(
         } else {
             resolve_pending_start(&machine, &mut pending_start);
             if let Some(reply) = reply {
-                let _ = reply.send(Ok(if logout {
+                let _ = reply.send(Ok(if let Some(opened) = opened_pairing {
+                    Reply::PairingWindowOpen(opened)
+                } else if logout {
                     Reply::Logout(outcome)
                 } else if trust_command {
                     Reply::Trust(machine.trust())
@@ -2124,6 +2827,9 @@ async fn run(
         }
 
         if machine.shutting_down {
+            if let Some(routes) = &mut direct_channels {
+                routes.clear();
+            }
             return Ok(());
         }
     }
@@ -2147,6 +2853,7 @@ async fn reconcile_power(
     machine: &mut Machine,
     socket: &mut Option<Relay>,
     channels: &mut Option<channels::Channels>,
+    direct_channels: &mut Option<channels::Channels>,
     linger: &crate::companion::LingerStore,
     applied_gen: &mut u64,
     applied_sleep_gen: &mut u64,
@@ -2171,7 +2878,11 @@ async fn reconcile_power(
                 || *applied_sleep_gen < snap.last_sleep_gen
                 || !machine.sleeping
                 || socket.is_some()
+                || direct_channels.as_ref().is_some_and(|c| !c.is_empty())
             {
+                if let Some(routes) = direct_channels.as_mut() {
+                    routes.clear();
+                }
                 if !step_power_input(
                     Input::Sleep,
                     Some((snap.last_sleep_gen, snap.close_deadline())),
@@ -2179,6 +2890,7 @@ async fn reconcile_power(
                     machine,
                     socket,
                     channels,
+                    direct_channels,
                     linger,
                     power_rx,
                     wake_released_rx,
@@ -2225,6 +2937,9 @@ async fn reconcile_power(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
+                        if let Some(routes) = direct_channels.as_mut() {
+                            routes.clear();
+                        }
                         close_relay(
                             socket,
                             host_gate,
@@ -2253,6 +2968,9 @@ async fn reconcile_power(
                 continue;
             }
             if snap.last_sleep_gen > *applied_sleep_gen {
+                if let Some(routes) = direct_channels.as_mut() {
+                    routes.clear();
+                }
                 if !step_power_input(
                     Input::Sleep,
                     Some((snap.last_sleep_gen, snap.close_deadline())),
@@ -2260,6 +2978,7 @@ async fn reconcile_power(
                     machine,
                     socket,
                     channels,
+                    direct_channels,
                     linger,
                     power_rx,
                     wake_released_rx,
@@ -2299,6 +3018,7 @@ async fn reconcile_power(
                 machine,
                 socket,
                 channels,
+                direct_channels,
                 linger,
                 power_rx,
                 wake_released_rx,
@@ -2336,6 +3056,7 @@ async fn step_power_input(
     machine: &mut Machine,
     socket: &mut Option<Relay>,
     channels: &mut Option<channels::Channels>,
+    direct_channels: &mut Option<channels::Channels>,
     linger: &crate::companion::LingerStore,
     power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
     wake_released_rx: &watch::Receiver<u64>,
@@ -2383,6 +3104,9 @@ async fn step_power_input(
         Some(Ok(_)) => {}
         Some(Err(err)) => return Err(err.into()),
         None => {
+            if let Some(routes) = direct_channels.as_mut() {
+                routes.clear();
+            }
             close_relay(
                 socket,
                 host_gate,
@@ -2398,13 +3122,7 @@ async fn step_power_input(
     if socket.is_none() {
         *channels = None;
     }
-    if let Some(routes) = channels.as_ref() {
-        routes.sync(machine);
-    } else {
-        for device in &mut machine.trust.devices {
-            device.connected = false;
-        }
-    }
+    channels::sync_devices(machine, channels.as_ref(), direct_channels.as_ref());
     publish(machine, events, status_tx);
     Ok(true)
 }
@@ -3106,10 +3824,52 @@ async fn send_pause_write(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn drain_direct_closing_notices(
+    routes: &mut channels::Channels,
+    reason: runner_core::companion::ClosingReason,
+    machine: &mut Machine,
+    pairing_window: &pairing_window::PairingWindow,
+    root: &std::path::Path,
+    clock: &Clock,
+    events: &crate::events::EventChannel,
+    cancel: &CancellationToken,
+) {
+    let mut pending = routes.begin_closing(reason);
+    if pending.is_empty() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while !pending.is_empty() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep_until(deadline) => break,
+            event = routes.next() => {
+                match event {
+                    channels::Event::Handshake { reply, .. } => {
+                        let _ = reply.send(channels::Decision::Reject(
+                            runner_core::companion::channel::Reject::BadHandshake,
+                        ));
+                    }
+                    event => {
+                        if let channels::Event::Finished { channel, .. } = &event {
+                            pending.remove(channel);
+                        }
+                        let _ = routes.handle(event, machine, pairing_window, root, clock, events);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drain_pause_notices(
     routes: &mut channels::Channels,
     relay: &mut Relay,
+    reason: runner_core::companion::ClosingReason,
     machine: &mut Machine,
+    pairing_window: &pairing_window::PairingWindow,
     root: &std::path::Path,
     clock: &Clock,
     events: &crate::events::EventChannel,
@@ -3117,7 +3877,7 @@ async fn drain_pause_notices(
     power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
     applied_sleep_gen: u64,
 ) {
-    let mut pending = routes.begin_closing(runner_core::companion::ClosingReason::Paused);
+    let mut pending = routes.begin_closing(reason);
     if pending.is_empty() {
         return;
     }
@@ -3189,7 +3949,9 @@ async fn drain_pause_notices(
                 if let channels::Event::Finished { channel, .. } = &event {
                     pending.remove(channel);
                 }
-                if let Some(frame) = routes.handle(event, machine, root, clock, events) {
+                if let Some(frame) =
+                    routes.handle(event, machine, pairing_window, root, clock, events)
+                {
                     if !send_pause_write(
                         relay,
                         Write::Frame(frame),

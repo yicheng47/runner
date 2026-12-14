@@ -1,9 +1,85 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteKind {
+    Lan,
+    Tailscale,
+    Relay,
+}
+
+impl RouteKind {
+    pub const ALL: [Self; 3] = [Self::Lan, Self::Tailscale, Self::Relay];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Tailscale => "tailscale",
+            Self::Relay => "relay",
+        }
+    }
+
+    pub fn default_priority() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    pub fn normalize_priority(order: &[Self]) -> Vec<Self> {
+        let mut out = Vec::with_capacity(Self::ALL.len());
+        for route in order {
+            if !out.contains(route) {
+                out.push(*route);
+            }
+        }
+        for route in Self::ALL {
+            if !out.contains(&route) {
+                out.push(route);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectEndpoint {
+    pub address: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ComputerRoutePolicy {
+    pub use_default: bool,
+    pub order: Vec<RouteKind>,
+    pub disabled: Vec<RouteKind>,
+}
+
+impl Default for ComputerRoutePolicy {
+    fn default() -> Self {
+        Self {
+            use_default: true,
+            order: Vec::new(),
+            disabled: Vec::new(),
+        }
+    }
+}
+
+impl ComputerRoutePolicy {
+    pub fn is_default(&self) -> bool {
+        self.use_default && self.disabled.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Computer {
+    /// The same fingerprint used to pin the host's public key.
     pub id: String,
+    #[serde(default)]
+    pub relay_host_id: Option<String>,
+    /// Other IDs for this fingerprint in the current list, for legacy requests and settings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relay_host_aliases: Vec<String>,
     pub name: String,
     pub info: super::HostInfo,
     pub fingerprint: String,
@@ -13,12 +89,69 @@ pub struct Computer {
     #[serde(rename = "self")]
     pub is_self: bool,
     pub paired: bool,
+    #[serde(default)]
+    pub available_routes: Vec<RouteKind>,
+    #[serde(default)]
+    pub active_route: Option<RouteKind>,
+    #[serde(default)]
+    pub active_rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub lan_endpoint: Option<DirectEndpoint>,
+    #[serde(default)]
+    pub tailscale_endpoint: Option<DirectEndpoint>,
+    #[serde(default)]
+    pub route_pinned: bool,
+    #[serde(default)]
+    pub route_override: Option<ComputerRoutePolicy>,
+}
+
+impl Computer {
+    pub fn matches_relay_id(&self, id: &str) -> bool {
+        self.relay_host_id.as_deref() == Some(id)
+            || self.relay_host_aliases.iter().any(|alias| alias == id)
+    }
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Computers {
+    #[serde(deserialize_with = "relay_hosts")]
     pub hosts: Vec<Computer>,
+}
+
+pub fn valid_fingerprint(value: &str) -> bool {
+    value.len() == 24
+        && value.bytes().enumerate().all(|(i, byte)| {
+            if i % 5 == 4 {
+                byte == b' '
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
+}
+
+fn relay_hosts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Computer>, D::Error> {
+    let mut hosts = Vec::<Computer>::deserialize(deserializer)?;
+    for host in &mut hosts {
+        if !valid_fingerprint(&host.fingerprint) || host.id.parse::<u64>().is_err() {
+            return Err(serde::de::Error::custom("Invalid relay computer identity"));
+        }
+        host.relay_host_id = Some(std::mem::replace(&mut host.id, host.fingerprint.clone()));
+        host.relay_host_aliases.clear();
+        // Strip client-local fields at the relay list boundary: only authenticated
+        // Welcome, pairing links, and explicit user edits may set dial addresses or policy.
+        host.paired = false;
+        host.available_routes.clear();
+        host.active_route = None;
+        host.active_rtt_ms = None;
+        host.lan_endpoint = None;
+        host.tailscale_endpoint = None;
+        host.route_pinned = false;
+        host.route_override = None;
+    }
+    Ok(hosts)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,17 +183,40 @@ pub fn terminal_target(address: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
     #[test]
+    fn an_invalid_relay_identity_fails_the_listing() {
+        for row in [
+            r#"{"id":"42","fingerprint":""}"#,
+            r#"{"id":"42","fingerprint":"630d cd29 66c4 3366 911:"}"#,
+            r#"{"id":"other","fingerprint":"630d cd29 66c4 3366 9112"}"#,
+        ] {
+            assert!(serde_json::from_str::<Computers>(&format!(r#"{{"hosts":[{row}]}}"#)).is_err());
+        }
+    }
+
+    #[test]
     fn decodes_account_host_proto_json_and_preserves_terminal_address() {
-        let response: Computers = serde_json::from_str(r#"{"hosts":[{"id":"18446744073709551615","name":"Studio","info":{},"fingerprint":"abcd","online":true,"connectedAt":"2026-10-23T00:00:00Z","lastSeenAt":"2026-10-22T00:00:00Z","self":true}]}"#).unwrap();
+        let response: Computers = serde_json::from_str(r#"{"hosts":[{"id":"18446744073709551615","name":"Studio","info":{},"fingerprint":"630d cd29 66c4 3366 9112","online":true,"connectedAt":"2026-10-23T00:00:00Z","lastSeenAt":"2026-10-22T00:00:00Z","self":true,"relayHostAliases":["2"]}]}"#).unwrap();
         let computer = &response.hosts[0];
         assert!(computer.is_self);
         assert!(computer.online);
         assert!(!computer.paired);
-        assert_eq!(computer.id, "18446744073709551615");
+        assert_eq!(computer.id, computer.fingerprint);
+        assert_eq!(
+            computer.relay_host_id.as_deref(),
+            Some("18446744073709551615")
+        );
+        assert!(!computer.matches_relay_id("2"));
+        let mut merged = computer.clone();
+        merged.relay_host_aliases.push("2".into());
+        let local: Computer =
+            serde_json::from_value(serde_json::to_value(merged).unwrap()).unwrap();
+        assert!(local.matches_relay_id("2"));
+        assert_eq!(local.id, computer.id);
+        assert_eq!(local.relay_host_id, computer.relay_host_id);
         assert!(computer.connected_at.is_some());
         assert!(computer.last_seen_at.is_some());
         let config = RemoteTerminal {
-            computer: "42".into(),
+            computer: computer.id.clone(),
             session: "session".into(),
             cols: 80,
             rows: 24,
@@ -68,7 +224,14 @@ mod tests {
             cell_height: 32,
             take_control: true,
         };
-        assert_eq!(terminal_target(&config.address()), Some(("42", "session")));
+        assert_eq!(
+            terminal_target(&config.address()),
+            Some((computer.id.as_str(), "session"))
+        );
+        assert_eq!(
+            terminal_target("remote:42:session"),
+            Some(("42", "session"))
+        );
         assert_eq!(terminal_target("local-session"), None);
     }
 }
@@ -116,6 +279,49 @@ fn client_debug_keeps_snapshot_output_and_overview_bodies_private() {
     assert!(serde_json::to_string(&overview)
         .unwrap()
         .contains("body-canary"));
+}
+
+#[cfg(test)]
+#[test]
+fn relay_list_strips_client_local_fields_and_route_policy_defaults_to_use_default() {
+    let policy = ComputerRoutePolicy::default();
+    assert!(policy.use_default);
+    assert!(policy.is_default());
+    let empty_json: ComputerRoutePolicy = serde_json::from_str("{}").unwrap();
+    assert!(empty_json.use_default);
+    assert!(empty_json.is_default());
+
+    let parsed: Computers = serde_json::from_str(
+        r#"{
+            "hosts": [{
+                "id": "42",
+                "fingerprint": "300c 9c96 03b9 2a4b 39ed",
+                "name": "Studio",
+                "online": true,
+                "paired": true,
+                "availableRoutes": ["lan", "relay"],
+                "activeRoute": "lan",
+                "activeRttMs": 3,
+                "lanEndpoint": { "address": "10.99.99.99", "port": 41920 },
+                "tailscaleEndpoint": { "address": "100.64.0.9", "port": 41920 },
+                "routePinned": true,
+                "routeOverride": { "useDefault": false, "order": ["lan"], "disabled": ["relay"] }
+            }]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.hosts.len(), 1);
+    let host = &parsed.hosts[0];
+    assert_eq!(host.id, "300c 9c96 03b9 2a4b 39ed");
+    assert_eq!(host.relay_host_id.as_deref(), Some("42"));
+    assert!(!host.paired);
+    assert!(host.available_routes.is_empty());
+    assert_eq!(host.active_route, None);
+    assert_eq!(host.active_rtt_ms, None);
+    assert_eq!(host.lan_endpoint, None);
+    assert_eq!(host.tailscale_endpoint, None);
+    assert!(!host.route_pinned);
+    assert_eq!(host.route_override, None);
 }
 
 #[derive(Clone, Serialize, Deserialize)]

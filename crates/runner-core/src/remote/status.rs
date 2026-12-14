@@ -1,6 +1,75 @@
-use super::{StopReason, DEFAULT_ORIGIN};
+use super::{RouteKind, Secret, StopReason, DEFAULT_DIRECT_PORT, DEFAULT_ORIGIN};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LanListenerStatus {
+    #[default]
+    Off,
+    Listening {
+        interface: String,
+        ipv4: String,
+        port: u16,
+    },
+    NoNetwork,
+    PortConflict {
+        port: u16,
+        error: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TailscaleListenerStatus {
+    #[default]
+    Off,
+    Listening {
+        interface: String,
+        magic_dns: Option<String>,
+        ipv4: String,
+        port: u16,
+    },
+    NotInstalled,
+    Disconnected,
+    PortConflict {
+        port: u16,
+        error: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+fn default_direct_port() -> u16 {
+    DEFAULT_DIRECT_PORT
+}
+
+fn default_route_priority() -> Vec<RouteKind> {
+    RouteKind::default_priority()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PairingWindowStatus {
+    #[default]
+    Closed,
+    Open {
+        expires_at: DateTime<Utc>,
+        routes: Vec<RouteKind>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairingWindowOpen {
+    pub link: Secret,
+    pub fingerprint: String,
+    pub expires_at: DateTime<Utc>,
+    pub routes: Vec<RouteKind>,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteAccount {
@@ -54,6 +123,16 @@ pub struct RemoteStatus {
     pub host_id: Option<String>,
     pub fingerprint: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub pairing_window: PairingWindowStatus,
+    #[serde(default)]
+    pub lan: LanListenerStatus,
+    #[serde(default)]
+    pub tailscale: TailscaleListenerStatus,
+    #[serde(default = "default_direct_port")]
+    pub direct_port: u16,
+    #[serde(default = "default_route_priority")]
+    pub route_priority: Vec<RouteKind>,
 }
 impl Default for RemoteStatus {
     fn default() -> Self {
@@ -65,6 +144,11 @@ impl Default for RemoteStatus {
             host_id: None,
             fingerprint: None,
             last_error: None,
+            pairing_window: PairingWindowStatus::Closed,
+            lan: LanListenerStatus::Off,
+            tailscale: TailscaleListenerStatus::Off,
+            direct_port: DEFAULT_DIRECT_PORT,
+            route_priority: RouteKind::default_priority(),
         }
     }
 }
@@ -78,7 +162,9 @@ pub enum RemoteLogout {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteTrust {
     pub fingerprint: Option<String>,
+    #[serde(default)]
     pub pin_set: bool,
+    #[serde(default)]
     pub pin_locked: bool,
     pub devices: Vec<PairedDevice>,
 }
@@ -113,6 +199,8 @@ pub struct PairedDevice {
     #[serde(default)]
     pub connected: bool,
     #[serde(default)]
+    pub connected_route: Option<RouteKind>,
+    #[serde(default)]
     pub kind: DeviceKind,
 }
 
@@ -138,5 +226,18 @@ mod tests {
         .unwrap();
         assert_eq!(device.kind, DeviceKind::Unknown);
         assert!(!device.connected);
+        assert_eq!(device.connected_route, None);
+    }
+
+    #[test]
+    fn remote_status_saved_without_direct_fields_loads_with_defaults() {
+        let status: RemoteStatus = serde_json::from_str(
+            r#"{"state":{"kind":"off"},"origin":"https://runner.yeelinks.com.cn","account":null,"host_name":null,"host_id":null,"fingerprint":null,"last_error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(status.lan, LanListenerStatus::Off);
+        assert_eq!(status.tailscale, TailscaleListenerStatus::Off);
+        assert_eq!(status.direct_port, DEFAULT_DIRECT_PORT);
+        assert_eq!(status.route_priority, RouteKind::default_priority());
     }
 }
