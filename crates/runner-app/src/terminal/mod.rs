@@ -2,6 +2,7 @@
 
 pub(crate) mod clipboard;
 pub(crate) mod control;
+pub(crate) mod delivery;
 pub(crate) mod element;
 pub(crate) mod find;
 pub(crate) mod fonts;

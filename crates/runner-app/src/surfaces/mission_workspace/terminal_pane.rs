@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{div, px, rems, svg, AnyElement, FontWeight, MouseButton, SharedString, Window};
+use gpui::{div, px, AnyElement, SharedString, Window};
 use runner_app::ui::{SessionControlKind, SessionOverlay, SessionOverlayKind};
 use runner_core::protocol::model::SessionStatus;
 
@@ -178,33 +178,11 @@ impl MissionWorkspace {
             .rounded_b(inner_radius)
             .bg(terminal_background)
             .child(terminal_surface);
-        if let Some(blocked) = (session.session.status == SessionStatus::Running)
-            .then(|| self.delivery_blocked.get(&session_id).cloned())
-            .flatten()
-        {
-            let recoverable =
-                draft_recovery_available(self.session_statuses().get(&session.handle), &status);
-            let sidebar_width = if self.sidebar_collapsed {
-                0.
-            } else {
-                self.settings(cx).sidebar_width * self.settings(cx).app_zoom
-            };
-            let rail_width = if self.settings(cx).show_side_panel && self.rail_is_open(cx) {
-                self.settings(cx).mission_rail_width * self.settings(cx).app_zoom
-            } else {
-                0.
-            };
-            let pane_width = f32::from(window.viewport_size().width)
-                - sidebar_width
-                - rail_width
-                - 16. * self.settings(cx).app_zoom;
-            pane = pane.child(self.render_inbox_blocked_pill(
-                session_id.clone(),
-                blocked,
-                recoverable,
+        if interactive && matches!(overlay, SlotOverlayState::None) {
+            pane = pane.children(crate::terminal::delivery::pill(
+                &chat.terminal,
+                self.mission_id.clone(),
                 status.observation.needs_you(),
-                pane_width < 600. * self.settings(cx).app_zoom,
-                cx,
             ));
         }
         pane = pane.child(crate::terminal::find::find_bar(&terminal_find));
@@ -254,102 +232,6 @@ impl MissionWorkspace {
                     .cloned(),
             )
             .collect()
-    }
-
-    fn render_inbox_blocked_pill(
-        &self,
-        session_id: String,
-        blocked: DeliveryBlocked,
-        recoverable: bool,
-        needs_you: bool,
-        narrow: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let unread_count = blocked.unread_count;
-        let unsubmitted = blocked.reason.as_deref() == Some("unsubmitted");
-        let root = cx.entity();
-        let clear_root = root;
-        div()
-            .absolute()
-            .right_4()
-            .top_3()
-            .flex()
-            .items_center()
-            .gap_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme::with_alpha(theme::warning(), 0.25))
-            .bg(theme::panel())
-            .px_3()
-            .py_2()
-            .text_size(theme::text_ui())
-            .shadow_lg()
-            .child(
-                svg()
-                    .flex_none()
-                    .path("mail.svg")
-                    .size(rems(14. / 16.))
-                    .text_color(theme::warning()),
-            )
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::warning())
-                    .child(if unsubmitted {
-                        crate::i18n::text("ui.message_not_submitted_press_return").into()
-                    } else if unread_count > 1 {
-                        crate::i18n::tf(
-                            "format.inbox_waiting",
-                            &[("unread_count", (unread_count).to_string())],
-                        )
-                    } else {
-                        crate::i18n::text("ui.inbox_waiting").into()
-                    }),
-            )
-            .children((!narrow && !unsubmitted).then(|| {
-                div().text_color(theme::muted()).child(if needs_you {
-                    crate::i18n::text("ui.respond_to_the_agent_s_prompt_to_release_delivery")
-                } else {
-                    crate::i18n::text(
-                        "ui.a_draft_in_the_composer_is_holding_delivery_submit_or_clear_it",
-                    )
-                })
-            }))
-            .children(recoverable.then(|| {
-                div()
-                    .id(SharedString::from(format!(
-                        "clear-mission-draft-{session_id}"
-                    )))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme::with_alpha(theme::warning(), 0.4))
-                    .bg(theme::with_alpha(theme::warning(), 0.1))
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .text_size(theme::text_meta())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::warning())
-                    .hover(|button| button.bg(theme::with_alpha(theme::warning(), 0.15)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        clear_root.update(cx, |this, cx| {
-                            this.submit_or_clear_mission_input(&session_id, window, cx)
-                        });
-                    })
-                    .child(crate::i18n::text("ui.submit_clear"))
-                    .child(
-                        div()
-                            .text_size(theme::text_caption())
-                            .font_weight(FontWeight::NORMAL)
-                            .child("↵"),
-                    )
-            }))
-            .into_any_element()
     }
 
     fn render_stopped_slot_overlay(

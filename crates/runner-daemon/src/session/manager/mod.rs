@@ -301,6 +301,9 @@ struct SessionState {
     /// The latest line the router typed, and whether the agent has reported a turn from it.
     delivery_line: Option<String>,
     delivery_prompted: bool,
+    delivery_pending: bool,
+    delivery_hold: Option<runner_core::protocol::terminal::DeliveryHold>,
+    controller_revision: u64,
     handle: Option<SessionHandle>,
     model: SessionModel,
     optimistic_completion: Option<OptimisticCompletion>,
@@ -420,6 +423,11 @@ impl SessionState {
                 _ => R::Drafting,
             };
         }
+        self.turn_readiness(report)
+    }
+
+    fn turn_readiness(&self, report: bool) -> router::DeliveryReadiness {
+        use router::DeliveryReadiness as R;
         // Preserve Claude Code's existing queueing during a synthetic Busy, but every newly
         // qualifying runtime must keep its unconfirmed-submit hold.
         if self.model.unconfirmed_busy()

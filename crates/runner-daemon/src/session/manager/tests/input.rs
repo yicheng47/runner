@@ -962,3 +962,194 @@ fn a_dropped_input_leaves_a_stopped_session_as_the_stop_left_it() {
     assert!(reply.join().unwrap().is_err());
     assert_eq!(enters(&fake, &id), 0);
 }
+
+#[test]
+fn deliver_now_rechecks_the_live_terminal_under_the_gate() {
+    use router::{DeliveryPolicy as Policy, DraftAction, StdinInjector};
+    use runner_core::protocol::terminal::{DeliveryHold, DeliveryReason, InputEvent};
+    let temp = tempfile::tempdir().unwrap();
+    let mut core = crate::test_support::test_core_in(temp.path().to_owned());
+    let fake = fake_runtime();
+    core.sessions = mgr_with_fake(None, fake.clone());
+    let manager = &core.sessions;
+    manager.set_runtime_events(core.events.clone());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let id = "manual-delivery";
+    manager
+        .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
+        .unwrap();
+    install_test_session_handle(manager, id);
+    let session = manager.session_state(id).unwrap();
+    let start = Instant::now();
+    let apply = |event| {
+        session
+            .lock()
+            .unwrap()
+            .model
+            .apply(event, crate::session::clock::state_now());
+    };
+    let set_activity = |state| {
+        apply(SessionEvent::Transition {
+            state,
+            source: StatusSource::Forwarder,
+            live: true,
+        })
+    };
+    let draft = || {
+        apply(SessionEvent::TestInputAt(Some(start)));
+        manager.report_input_state(
+            id,
+            InputObservation {
+                state: InputState::Drafting,
+                composing: false,
+                since: start,
+                composer_visible: true,
+            },
+        );
+    };
+    let offered = || {
+        let DraftAction::Offer(input) = manager.draft_action(id, Policy::Report) else {
+            panic!("draft action missing")
+        };
+        input
+    };
+    set_activity(SessionActivityState::Idle);
+    draft();
+    crate::session::clock::at(start, 1000, || {
+        assert!(matches!(
+            manager.draft_action(id, Policy::Report),
+            DraftAction::Typing(_)
+        ));
+    });
+    crate::session::clock::at(start + Duration::from_secs(5), 6000, || {
+        let initial = offered();
+        manager
+            .observe_terminal_input(id, 1, InputEvent::Composing { composing: true })
+            .unwrap();
+        assert!(manager.reserve_now(id, Policy::Report, initial).is_none());
+        draft();
+        assert_eq!(
+            manager.draft_action(id, Policy::Report),
+            DraftAction::Unavailable
+        );
+        manager
+            .observe_terminal_input(id, 1, InputEvent::Composing { composing: false })
+            .unwrap();
+        draft();
+        assert!(manager.reserve_now(id, Policy::Report, initial).is_none());
+        let input = offered();
+        assert_ne!(initial.revision, input.revision);
+        manager
+            .browser_resize(id, 1, "Browser", 80, 24, 0, 0, true, false, &core.db)
+            .unwrap();
+        assert!(manager.reserve_now(id, Policy::Report, input).is_none());
+        manager
+            .take_back_terminal(id, 80, 24, 0, 0, &core.db)
+            .unwrap();
+        assert!(manager.reserve_now(id, Policy::Report, input).is_none());
+        let input = offered();
+        session.lock().unwrap().delivery_runtime = Runtime::Codex.key().to_owned();
+        set_activity(SessionActivityState::Busy);
+        for policy in [Policy::Report, Policy::IdleInbox] {
+            assert!(manager.reserve_now(id, policy, input).is_none());
+        }
+        let (token, mid_turn) = manager.reserve_now(id, Policy::NewInbox, input).unwrap();
+        assert!(mid_turn);
+        assert!(manager.reserve_now(id, Policy::NewInbox, input).is_none());
+        manager.finish_delivery(id, token);
+        set_activity(SessionActivityState::Idle);
+        let input = offered();
+        let (token, mid_turn) = manager.reserve_now(id, Policy::Report, input).unwrap();
+        assert!(!mid_turn);
+        assert!(manager
+            .inject_reserved(id, token, b"[runner] notice")
+            .unwrap());
+        assert_eq!(
+            fake.bytes_writes(),
+            [(id.to_owned(), b"[runner] notice".to_vec())]
+        );
+        assert!(fake.keys().is_empty());
+        assert_eq!(
+            manager.terminal_model(id).unwrap().input_reset_guard(),
+            input.revision
+        );
+        manager.finish_delivery(id, token);
+
+        draft();
+        let capture = Arc::new(DeliveryEventCapture::default());
+        let listener: Arc<dyn router::SessionDeliveryListener> = capture.clone();
+        manager.register_delivery_listener(id, Arc::downgrade(&listener));
+        manager.delivery_blocked(id, true, None);
+        manager.publish_agent_event(
+            id,
+            crate::session::state::agent::AgentEvent::EditorDraft { drafting: true },
+            events.as_ref(),
+        );
+        assert!(capture
+            .0
+            .lock()
+            .unwrap()
+            .contains(&router::SessionDeliveryEvent::IndicatorChanged));
+        assert_eq!(
+            manager.draft_action(id, Policy::Report),
+            DraftAction::Native
+        );
+        assert!(manager.reserve_now(id, Policy::Report, input).is_none());
+        session.lock().unwrap().resuming = true;
+        assert_eq!(
+            manager.draft_action(id, Policy::Report),
+            DraftAction::Unavailable
+        );
+        session.lock().unwrap().resuming = false;
+        session.lock().unwrap().killed = true;
+        assert_eq!(
+            manager.draft_action(id, Policy::NewInbox),
+            DraftAction::Unavailable
+        );
+        session.lock().unwrap().killed = false;
+        manager.synthesize_report_busy(id);
+        assert_eq!(
+            manager.draft_action(id, Policy::NewInbox),
+            DraftAction::Unavailable
+        );
+        capture.0.lock().unwrap().clear();
+        manager.publish_agent_event(
+            id,
+            crate::session::state::agent::AgentEvent::TurnStarted,
+            events.as_ref(),
+        );
+        assert!(capture
+            .0
+            .lock()
+            .unwrap()
+            .contains(&router::SessionDeliveryEvent::IndicatorChanged));
+        for policy in [Policy::Report, Policy::IdleInbox] {
+            assert_eq!(manager.draft_action(id, policy), DraftAction::Unavailable);
+        }
+        assert_eq!(
+            manager.draft_action(id, Policy::NewInbox),
+            DraftAction::Native
+        );
+        set_activity(SessionActivityState::Idle);
+        let mut rx = core.events.subscribe();
+        let hold = DeliveryHold {
+            count: 2,
+            reason: DeliveryReason::NativeDraft,
+        };
+        manager.delivery_blocked(id, true, Some(hold.clone()));
+        assert_eq!(
+            terminal::metadata(&core, id).unwrap().delivery,
+            Some(hold.clone())
+        );
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.name, "router/delivery-blocked");
+        assert_eq!(
+            event.payload,
+            serde_json::json!({"session_id": id, "hold": hold})
+        );
+        manager.delivery_blocked(id, false, None);
+        assert!(terminal::metadata(&core, id).unwrap().delivery.is_none());
+        assert!(rx.try_recv().unwrap().payload["hold"].is_null());
+    });
+    manager.drain_terminal_workers();
+}

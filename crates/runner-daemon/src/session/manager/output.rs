@@ -1319,7 +1319,7 @@ impl SessionManager {
         let settle_ms = self
             .resize_settle_ms
             .load(std::sync::atomic::Ordering::Relaxed);
-        let (settle_generation, resize_result) = {
+        let (settle_generation, resize_result, controller_changed) = {
             let mut session = state.lock().unwrap();
             let previous_controller = session.controller.clone();
             let previous_size = session
@@ -1381,6 +1381,9 @@ impl SessionManager {
                 }
             }
 
+            if controller_changed {
+                session.controller_revision = session.controller_revision.wrapping_add(1);
+            }
             let controller = session.controller.wire();
             let (out_cell_w, out_cell_h) = effective_cell.unwrap_or((0, 0));
             if let Some(model) = &session.terminal {
@@ -1435,8 +1438,11 @@ impl SessionManager {
                     Some(generation)
                 }
             };
-            (settle_generation, resize_result)
+            (settle_generation, resize_result, controller_changed)
         };
+        if controller_changed {
+            self.notify_delivery_event(session_id, router::SessionDeliveryEvent::IndicatorChanged);
+        }
         if let Some(generation) = settle_generation {
             Self::spawn_settle_worker(session_id.to_owned(), Arc::clone(&state), generation);
         }

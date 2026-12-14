@@ -617,6 +617,7 @@ impl NativeRoot {
             let terminal_background =
                 crate::terminal::element::to_hsla(terminal_style.palette.background, 1.);
             let inner_radius = runner_app::ui::work_card::island_inner_corner_radius(window);
+            let mut find_bar = None;
             let terminal_surface = if secondary_state.secondary
                 && (self.remote_client.is_active()
                     || self
@@ -705,7 +706,8 @@ impl NativeRoot {
                                 ))
                         },
                     );
-                crate::terminal::find::with_find_bar(surface, &terminal_find)
+                find_bar = Some(crate::terminal::find::find_bar(&terminal_find));
+                surface.into_any_element()
             } else {
                 div()
                     .absolute()
@@ -923,6 +925,21 @@ impl NativeRoot {
                 .rounded_b(inner_radius)
                 .bg(terminal_background)
                 .child(terminal_surface)
+                .when(
+                    interactive && self.remote_client.is_local() && overlay_element.is_none(),
+                    |body| {
+                        let needs_you = self
+                            .app_store
+                            .read(cx)
+                            .session_statuses
+                            .get(&session_id)
+                            .is_some_and(|status| status.observation.needs_you());
+                        body.children(self.attached.get(&session_id).and_then(|chat| {
+                            crate::terminal::delivery::pill(&chat.terminal, None, needs_you)
+                        }))
+                    },
+                )
+                .children(find_bar)
                 .children(overlay_element);
             #[cfg(test)]
             let pane_body =

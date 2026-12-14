@@ -571,7 +571,7 @@ impl SessionManager {
             SessionEvent::Agent { event, .. } => event.conversation_recovered(),
             _ => false,
         };
-        let (status, sink, effects, startup_ready, became_idle) = {
+        let (status, sink, effects, startup_ready, became_idle, indicator_changed) = {
             let mut session = session.lock().unwrap();
             if launch.is_some_and(|launch| {
                 launch.load(Ordering::Acquire)
@@ -643,7 +643,18 @@ impl SessionManager {
             let prompted = matches!(&event, SessionEvent::Agent { event, live: true }
                 if session.delivery_line.as_deref().is_some_and(|line| agent_prompted(event, line)));
             let was_idle = session.model.activity() == Some(SessionActivityState::Idle);
+            let indicator_state = |model: &SessionModel| {
+                (
+                    model.native_draft(),
+                    model.status().observation.needs_you(),
+                    model.unconfirmed_busy(),
+                )
+            };
+            let before = indicator_state(&session.model);
             let effects = session.model.apply(event, super::super::clock::state_now());
+            let indicator_changed = session.delivery_pending
+                && (before != indicator_state(&session.model)
+                    || was_idle && session.model.activity() != Some(SessionActivityState::Idle));
             if effects.clear_optimistic_completion {
                 session.optimistic_completion = None;
             }
@@ -702,6 +713,7 @@ impl SessionManager {
                 effects,
                 startup_ready,
                 became_idle,
+                indicator_changed,
             )
         };
         if effects.revert_unread {
@@ -744,6 +756,9 @@ impl SessionManager {
                     router::SessionDeliveryEvent::ReadinessChanged
                 },
             );
+        }
+        if indicator_changed && !effects.input_cleared {
+            self.notify_delivery_event(session_id, router::SessionDeliveryEvent::IndicatorChanged);
         }
         effects.agent_feedback
     }

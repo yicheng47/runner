@@ -464,7 +464,6 @@ fn restart_notification_failure_warns_without_failing_the_completed_restart() {
         crew.system_prompt_addendum,
         log.clone(),
         mgr.clone(),
-        Arc::new(router::ChannelRouterUiNotifier(core.events.clone())),
     )
     .unwrap();
     router.register_sessions(&[("slot".into(), id.clone())]);

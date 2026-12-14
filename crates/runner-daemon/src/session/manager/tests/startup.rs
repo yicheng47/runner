@@ -1,11 +1,6 @@
 use super::*;
-use crate::router::{DeliveryReservation, Router, RouterUiNotifier};
+use crate::router::{DeliveryReservation, Router};
 use crate::session::state::agent::AgentEvent;
-
-struct NoUi;
-impl RouterUiNotifier for NoUi {
-    fn delivery_blocked(&self, _: &crate::router::DeliveryBlockedEvent) {}
-}
 
 struct StartupFixture {
     manager: Arc<SessionManager>,
@@ -37,7 +32,6 @@ impl StartupFixture {
             None,
             log.clone(),
             manager.clone(),
-            Arc::new(NoUi),
         )
         .unwrap();
         router.register_pending_sessions(&[("tester".into(), "session".into())]);

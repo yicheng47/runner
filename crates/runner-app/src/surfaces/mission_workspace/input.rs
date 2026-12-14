@@ -1,8 +1,5 @@
-use std::sync::Arc;
-
 use gpui::prelude::*;
 use gpui::{KeyDownEvent, Window};
-use runner_terminal::input_state::ECHO_WINDOW;
 
 use super::*;
 use crate::*;
@@ -390,36 +387,6 @@ impl MissionWorkspace {
         if let Err(error) = chat.terminal.paste(&text) {
             self.report_error(error.to_string(), cx);
         }
-        cx.notify();
-    }
-
-    pub(super) fn submit_or_clear_mission_input(
-        &mut self,
-        session_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.mission_terminal_interactive(session_id, cx) {
-            return;
-        }
-        let Some(chat) = self.attached.get(session_id) else {
-            self.report_error(crate::i18n::message("ui.terminal_is_not_attached"), cx);
-            cx.notify();
-            return;
-        };
-        let terminal = Arc::clone(&chat.terminal);
-        if let Err(error) = terminal.send_key("enter", false, false, false, None) {
-            self.report_error(error.to_string(), cx);
-            cx.notify();
-            return;
-        }
-        let reset_guard = terminal.input_reset_guard();
-        cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(ECHO_WINDOW).await;
-            terminal.reset_input_state(reset_guard);
-        })
-        .detach();
-        chat.terminal_focus.focus(window, cx);
         cx.notify();
     }
 }

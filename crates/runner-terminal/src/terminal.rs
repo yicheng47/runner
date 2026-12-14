@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use runner_core::companion::MAX_MESSAGE_SIZE as REMOTE_QUEUE_MAX_BYTES;
 use runner_core::protocol::terminal::{
-    GraphicsAck, SnapshotFormat, TerminalAttachment, TerminalController, TerminalFrame,
-    TerminalMetadata, TerminalPalette, TerminalSnapshot, TerminalSnapshotActivity,
+    DeliveryHold, GraphicsAck, SnapshotFormat, TerminalAttachment, TerminalController,
+    TerminalFrame, TerminalMetadata, TerminalPalette, TerminalSnapshot, TerminalSnapshotActivity,
     TerminalSubscription, REMOTE_TERMINAL_QUEUE_CAPACITY, TERMINAL_QUEUE_CAPACITY,
 };
 use runner_core::protocol::{ClientError, ClientEvent, DaemonClient};
@@ -983,7 +983,8 @@ impl MirrorShared {
     }
 
     fn metadata_changed(current: &TerminalMetadata, metadata: &TerminalMetadata) -> bool {
-        current.title != metadata.title
+        current.delivery != metadata.delivery
+            || current.title != metadata.title
             || current.live_cwd != metadata.live_cwd
             || current.link_cwd != metadata.link_cwd
             || current.controller != metadata.controller
@@ -4961,6 +4962,33 @@ impl TerminalMirror {
         }
     }
 
+    pub fn delivery_hold(&self) -> Option<DeliveryHold> {
+        self.shared
+            .metadata_state
+            .lock()
+            .unwrap()
+            .current
+            .delivery
+            .clone()
+    }
+
+    pub fn deliver_now(&self, mission_id: Option<String>, action: String) {
+        let shared = Arc::clone(&self.shared);
+        self.shared.rpc_pool.spawn(move || {
+            if shared.shutting_down.load(Ordering::Acquire) || !shared.control().desktop() {
+                return;
+            }
+            if let Err(error) =
+                shared
+                    .client
+                    .terminal_deliver_now(&shared.session_id, mission_id, action)
+            {
+                log::warn!("request delivery session={}: {error}", shared.session_id);
+                shared.request_metadata_refresh(true);
+            }
+        });
+    }
+
     pub fn title(&self) -> String {
         self.shared
             .metadata_state
@@ -6011,6 +6039,7 @@ enum AttachOutcome {
 }
 
 struct InFlightAttach {
+    metadata_changed: AtomicBool,
     epoch: u64,
     conn_gen: u64,
     done: Mutex<Option<AttachOutcome>>,
@@ -6293,6 +6322,7 @@ impl TerminalBridge {
                         Claim::Waiter(Arc::clone(existing))
                     } else {
                         let entry = Arc::new(InFlightAttach {
+                            metadata_changed: AtomicBool::new(false),
                             epoch: current_epoch,
                             conn_gen: current_conn_gen,
                             done: Mutex::new(None),
@@ -6309,6 +6339,7 @@ impl TerminalBridge {
                     }
                 } else {
                     let entry = Arc::new(InFlightAttach {
+                        metadata_changed: AtomicBool::new(false),
                         epoch: current_epoch,
                         conn_gen: current_conn_gen,
                         done: Mutex::new(None),
@@ -6456,6 +6487,9 @@ impl TerminalBridge {
                     self.reconcile_observer_if_newer(&mirror, pre_obs_version);
                     self.reconcile_palette_if_newer(&mirror, pre_pal_version);
 
+                    if entry.metadata_changed.load(Ordering::Acquire) {
+                        mirror.shared.request_metadata_refresh(true);
+                    }
                     guard.finish(AttachOutcome::Ready(Arc::clone(&mirror)));
                     return Ok(mirror);
                 }
@@ -6611,8 +6645,15 @@ impl TerminalBridge {
                 }
                 (self.waker)(id);
             }
-            "session/updated" | "terminal/metadata-changed" => {
-                if let Some(mirror) = self.session(id) {
+            "session/updated" | "terminal/metadata-changed" | "router/delivery-blocked" => {
+                let mirror = {
+                    let sessions = self.sessions.lock().unwrap();
+                    if let Some(entry) = sessions.attaching.get(id) {
+                        entry.metadata_changed.store(true, Ordering::Release);
+                    }
+                    sessions.mirrors.get(id).cloned()
+                };
+                if let Some(mirror) = mirror {
                     mirror.shared.request_metadata_refresh(true);
                 }
             }

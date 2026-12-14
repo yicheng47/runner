@@ -320,6 +320,24 @@ pub(crate) enum RemoteWarning {
 type TestGateSlot =
     Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
 
+#[derive(PartialEq)]
+struct TerminalLabel {
+    mirror_id: u64,
+    title: String,
+    cwd: Option<PathBuf>,
+    control: runner_terminal::terminal::TerminalControl,
+    delivery: Option<runner_core::protocol::terminal::DeliveryHold>,
+}
+
+impl TerminalLabel {
+    fn same_structure(&self, other: &Self) -> bool {
+        self.mirror_id == other.mirror_id
+            && self.cwd == other.cwd
+            && self.control == other.control
+            && self.delivery == other.delivery
+    }
+}
+
 pub(crate) struct AppStore {
     pub(crate) remote_clients: Entity<crate::surfaces::remote_client::model::ClientState>,
     pub(crate) remote_status: Option<runner_core::remote::RemoteStatus>,
@@ -328,15 +346,7 @@ pub(crate) struct AppStore {
     pub(crate) remote_trust: Option<runner_core::remote::RemoteTrust>,
     pub(crate) remote_warning: Option<RemoteWarning>,
     pub(crate) terminal_updates: Entity<TerminalUpdates>,
-    terminal_labels: BTreeMap<
-        String,
-        (
-            u64,
-            String,
-            Option<PathBuf>,
-            runner_terminal::terminal::TerminalControl,
-        ),
-    >,
+    terminal_labels: BTreeMap<String, TerminalLabel>,
     pub(crate) client: DaemonClient,
     pub(crate) app_data_dir: PathBuf,
     pub(crate) launcher_tabs_pending: crate::surfaces::start_chat::launcher::PendingLauncherTabs,
@@ -660,19 +670,16 @@ impl AppStore {
                         for id in changed {
                             match this.bridge.session(&id) {
                                 Some(terminal) => {
-                                    let label = (
-                                        terminal.mirror_id(),
-                                        terminal.title(),
-                                        terminal.live_cwd(),
-                                        terminal.control(),
-                                    );
+                                    let label = TerminalLabel {
+                                        mirror_id: terminal.mirror_id(),
+                                        title: terminal.title(),
+                                        cwd: terminal.live_cwd(),
+                                        control: terminal.control(),
+                                        delivery: terminal.delivery_hold(),
+                                    };
                                     match this.terminal_labels.get(&id) {
                                         Some(prev) if prev == &label => {}
-                                        Some(prev)
-                                            if prev.0 == label.0
-                                                && prev.2 == label.2
-                                                && prev.3 == label.3 =>
-                                        {
+                                        Some(prev) if prev.same_structure(&label) => {
                                             this.terminal_labels.insert(id.clone(), label);
                                             title_changed.insert(id.clone());
                                         }
@@ -1960,7 +1967,7 @@ impl AppStore {
     pub(crate) fn live_terminal_cwd(&self, session_id: &str) -> Option<&Path> {
         self.terminal_labels
             .get(session_id)
-            .and_then(|(_, _, cwd, _)| cwd.as_deref())
+            .and_then(|label| label.cwd.as_deref())
     }
 
     pub(crate) fn working_agent_count(&self) -> usize {

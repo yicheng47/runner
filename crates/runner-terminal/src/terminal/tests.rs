@@ -10795,6 +10795,10 @@ fn metadata_refresh_rejects_stale_yields_pool_and_preserves_hidden_wake_1626() {
                             let _ = done.send(());
                         }
                         Ok(Response::terminal_metadata(Ok(TerminalMetadata {
+                            delivery: matches!(title.as_str(), "HELD" | "STALE_OLD").then_some(DeliveryHold {
+                                count: 2,
+                                reason: runner_core::protocol::terminal::DeliveryReason::NativeDraft,
+                            }),
                             title,
                             ..Default::default()
                         })))
@@ -10832,6 +10836,40 @@ fn metadata_refresh_rejects_stale_yields_pool_and_preserves_hidden_wake_1626() {
                 frames: Box::new(NoopPushFrames),
             })
         }
+    }
+
+    {
+        let transport = Arc::new(MetaTransport {
+            replies: Mutex::default(),
+            next_sub: AtomicU64::new(1),
+        });
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        transport.push_reply("chat", Some((entered_tx, release_rx)), "OLD", None);
+        transport.push_reply("chat", None, "HELD", None);
+        let bridge =
+            TerminalBridge::new(DaemonClient::new(transport.clone()), Arc::new(|| {})).unwrap();
+        let attaching = bridge.clone();
+        let thread = thread::spawn(move || attaching.attach("chat").unwrap());
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let changed = ClientEvent {
+            name: "router/delivery-blocked".into(),
+            payload: serde_json::json!({"session_id": "chat"}),
+        };
+        bridge.handle_event(&changed);
+        release_tx.send(()).unwrap();
+        let mirror = thread.join().unwrap();
+        assert!(wait_for(Duration::from_secs(5), || mirror
+            .delivery_hold()
+            .is_some_and(|hold| hold.count == 2)));
+        assert!(bridge.attach("neighbor").unwrap().delivery_hold().is_none());
+        transport.push_reply("chat", None, "HELD", None);
+        mirror.reattach().unwrap();
+        assert!(mirror.delivery_hold().is_some());
+        bridge.handle_event(&changed);
+        assert!(wait_for(Duration::from_secs(5), || mirror
+            .delivery_hold()
+            .is_none()));
     }
 
     // Subcase A: an older in-flight async metadata refresh cannot regress title installed by
@@ -10879,6 +10917,10 @@ fn metadata_refresh_rejects_stale_yields_pool_and_preserves_hidden_wake_1626() {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+        assert!(
+            mirror.delivery_hold().is_none(),
+            "stale hold after reconnect"
+        );
         assert_eq!(
             mirror.title(),
             "FRESH_REATTACH",

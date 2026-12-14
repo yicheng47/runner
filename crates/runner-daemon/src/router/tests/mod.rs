@@ -13,7 +13,9 @@ struct FakeState {
     readiness: HashMap<String, DeliveryReadiness>,
     reserved: HashMap<String, u64>,
     pushes: Vec<(String, Vec<u8>)>,
-    blocked: Vec<DeliveryBlockedEvent>,
+    blocked: Vec<Option<DeliveryHold>>,
+    draft_action: Option<DraftAction>,
+    fail_write: bool,
     busy: usize,
     input: String,
     sticky: bool,
@@ -73,6 +75,9 @@ impl StdinInjector for Fake {
     fn inject_reserved(&self, session: &str, token: u64, bytes: &[u8]) -> Result<bool> {
         let mut state = self.0.lock().unwrap();
         if state.reserved.get(session) != Some(&token) {
+            return Ok(false);
+        }
+        if state.fail_write {
             return Ok(false);
         }
         state.pushes.push((session.into(), bytes.to_vec()));
@@ -170,10 +175,62 @@ impl StdinInjector for Fake {
     fn now(&self) -> Instant {
         self.0.lock().unwrap().clock.unwrap_or_else(Instant::now)
     }
+
+    fn delivery_blocked(&self, _: &str, _: bool, hold: Option<DeliveryHold>) {
+        self.0.lock().unwrap().blocked.push(hold);
+    }
+
+    fn draft_action(&self, _: &str, _: DeliveryPolicy) -> DraftAction {
+        let state = self.0.lock().unwrap();
+        state
+            .draft_action
+            .unwrap_or(DraftAction::Offer(DeliveryInput {
+                generation: 1,
+                ticket: 0,
+                revision: state.revision,
+                controller: 0,
+            }))
+    }
+
+    fn reserve_now(
+        &self,
+        id: &str,
+        policy: DeliveryPolicy,
+        input: DeliveryInput,
+    ) -> Option<(u64, bool)> {
+        if self.delivery_readiness(id) != DeliveryReadiness::Drafting
+            || self.draft_action(id, policy) != DraftAction::Offer(input)
+        {
+            return None;
+        }
+        let mut state = self.0.lock().unwrap();
+        state.reserved.insert(id.to_owned(), 1);
+        if let Some(router) = state
+            .ack_on_reserve
+            .take()
+            .and_then(|router| router.upgrade())
+        {
+            router
+                .state
+                .lock()
+                .unwrap()
+                .unread_by_handle
+                .insert("worker".into(), 0);
+        }
+        Some((1, false))
+    }
 }
-impl RouterUiNotifier for Fake {
-    fn delivery_blocked(&self, event: &DeliveryBlockedEvent) {
-        self.0.lock().unwrap().blocked.push(event.clone());
+
+impl Fake {
+    fn action(&self) -> String {
+        let DeliveryReason::InferredDraft { action } = self.hold().unwrap().reason else {
+            panic!("expected an actionable draft")
+        };
+        action
+    }
+
+    fn hold(&self) -> Option<DeliveryHold> {
+        self.0.lock().unwrap().blocked.last().cloned().flatten()
     }
 }
 
@@ -200,7 +257,6 @@ impl Fixture {
             vec![],
             None,
             Arc::new(EventLog::open(dir.path()).unwrap()),
-            port.clone(),
             port.clone(),
         )
         .unwrap();
@@ -276,8 +332,15 @@ impl Fixture {
             .map(|entry| entry.event.payload["message"].as_str().unwrap().to_owned())
             .collect()
     }
-    fn block_reason(&self) -> Option<String> {
-        self.port.0.lock().unwrap().blocked.last()?.reason.clone()
+    fn click(&mut self, action: &str) {
+        self.tick(Some(Input::DeliverNow {
+            session_id: "W".into(),
+            action: action.into(),
+        }));
+    }
+
+    fn block_reason(&self) -> Option<DeliveryReason> {
+        Some(self.port.hold()?.reason)
     }
     fn writes(&self) -> Vec<String> {
         self.port
@@ -514,7 +577,7 @@ fn confirmation_and_unsent_detection_hold_for_a_working_target() {
     f.after(dispatch::CONFIRM_WINDOW);
     assert_eq!(f.writes().len(), 3, "one more Enter for an ignored one");
     f.after(dispatch::CONFIRM_WINDOW);
-    assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
     assert_eq!(f.port.0.lock().unwrap().busy, 0);
     f.backlog(2);
     f.after(Duration::from_secs(10 * 60));
@@ -573,7 +636,7 @@ fn a_mid_turn_leftover_starts_its_warning_backoff_only_at_the_next_idle() {
             f.after(Duration::from_secs(10 * 60));
             assert!(f.warnings().is_empty(), "{event:?}");
         }
-        assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+        assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
         assert_eq!(f.notices(), 1);
         f.session(event);
         f.after(Duration::from_secs(119));
@@ -625,7 +688,7 @@ fn cursor_input_keeps_a_seen_notice_paused_past_the_draft_cap_without_enter() {
     f.after(Duration::from_secs(11 * 60));
     f.session(SessionDeliveryEvent::Idle);
     assert_eq!(f.writes(), writes);
-    assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
 }
 
 #[test]
@@ -688,6 +751,106 @@ fn all_readiness_holds_release_on_the_matching_session_event() {
 }
 
 #[test]
+fn deliver_now_attempts_one_inbox_notice_without_acknowledging_the_backlog() {
+    let mut f = Fixture::new();
+    f.readiness(DeliveryReadiness::Drafting);
+    f.backlog(2);
+    assert_eq!(f.port.hold().unwrap().count, 2);
+    let action = f.port.action();
+    f.click(&action);
+    f.click(&action);
+    let line = "[inbox] 2 new messages — run `runner msg read` to view.";
+    assert_eq!(f.writes(), [line]);
+    assert!(f.port.hold().is_none());
+    f.after(SUBMIT_DELAY);
+    assert_eq!(f.writes(), [line, "\r"]);
+    assert_eq!(f.router.state.lock().unwrap().unread_by_handle["worker"], 2);
+    assert_eq!(f.port.0.lock().unwrap().confirmed, 0);
+    f.after(dispatch::CONFIRM_WINDOW);
+    assert_eq!(f.port.0.lock().unwrap().confirmed, 1);
+    f.after(SUBMIT_DELAY);
+    f.backlog(3);
+    assert_ne!(f.port.action(), action);
+    f.click(&action);
+    assert_eq!(f.writes(), [line, "\r"]);
+}
+
+#[test]
+fn deliver_now_rechecks_a_refused_click_when_typing_grace_ends() {
+    let mut f = Fixture::new();
+    f.readiness(DeliveryReadiness::Drafting);
+    f.backlog(1);
+    let action = f.port.action();
+    let delay = Duration::from_millis(320);
+    f.readiness(DeliveryReadiness::RecentlyTyping(delay));
+    let deadline = f.tick(Some(Input::DeliverNow {
+        session_id: "W".into(),
+        action,
+    }));
+    assert_eq!(deadline, Some(f.now + delay));
+    assert!(f.port.hold().is_none());
+    f.readiness(DeliveryReadiness::Drafting);
+    f.after(delay);
+    assert!(f.port.hold().is_some());
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_prompt_after_reading_the_inbox_keeps_only_the_unsubmitted_warning() {
+    let mut f = Fixture::new();
+    leave_unsent_notice(&mut f, Leftover::Unsubmitted);
+    f.readiness(DeliveryReadiness::NeedsYou);
+    f.backlog(0);
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
+    assert_eq!(f.port.hold().unwrap().count, 0);
+    f.backlog(1);
+    assert_eq!(f.block_reason(), Some(DeliveryReason::NeedsYou));
+}
+
+#[test]
+fn deliver_now_rejects_a_replaced_projected_or_acknowledged_inbox_and_new_input() {
+    for race in [
+        "replaced",
+        "projecting",
+        "ack",
+        "input",
+        "failed",
+        "prompt",
+        "native",
+    ] {
+        let mut f = Fixture::new();
+        f.readiness(DeliveryReadiness::Drafting);
+        f.backlog(1);
+        let action = f.port.action();
+        match race {
+            "replaced" => {
+                f.project_backlog(0);
+                f.project_backlog(1);
+            }
+            "projecting" => f.router.update_inbox(&InboxUpdate {
+                mission_id: "mission".into(),
+                role_handle: "worker".into(),
+                unread_count: 0,
+                last_id: None,
+                watermark: None,
+            }),
+            "ack" => f.port.0.lock().unwrap().ack_on_reserve = Some(Arc::downgrade(&f.router)),
+            "input" => f.port.0.lock().unwrap().revision += 1,
+            "failed" => f.port.0.lock().unwrap().fail_write = true,
+            "prompt" => f.readiness(DeliveryReadiness::NeedsYou),
+            "native" => f.port.0.lock().unwrap().draft_action = Some(DraftAction::Native),
+            _ => unreachable!(),
+        }
+        f.click(&action);
+        f.port.0.lock().unwrap().fail_write = false;
+        f.after(Duration::from_secs(40));
+        f.click(&action);
+        assert!(f.writes().is_empty(), "{race}");
+        assert!(f.port.0.lock().unwrap().reserved.is_empty(), "{race}");
+    }
+}
+
+#[test]
 fn input_clear_grace_is_rechecked_when_the_person_types_again() {
     let mut f = Fixture::new();
     f.readiness(DeliveryReadiness::Drafting);
@@ -699,7 +862,7 @@ fn input_clear_grace_is_rechecked_when_the_person_types_again() {
     f.readiness(DeliveryReadiness::Drafting);
     f.after(Duration::from_millis(1));
     assert!(f.writes().is_empty());
-    assert!(f.port.0.lock().unwrap().blocked.last().unwrap().blocked);
+    assert!(f.port.hold().is_some());
 }
 
 #[test]
@@ -918,7 +1081,6 @@ fn slot_restart_records_the_signal_before_notices_to_the_right_members() {
             vec![],
             None,
             Arc::new(EventLog::open(dir.path()).unwrap()),
-            port.clone(),
             port,
         )
         .unwrap();
@@ -1128,7 +1290,7 @@ fn unsubmitted_gets_one_more_enter_then_only_enters_until_the_rows_clear() {
     f.after(dispatch::CONFIRM_WINDOW);
     assert_eq!(f.writes().len(), 3);
     f.after(dispatch::CONFIRM_WINDOW);
-    assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
     f.backlog(2);
     f.after(Duration::from_secs(60));
     assert_eq!(f.writes().len(), 3, "the reconcile waits out the backoff");
@@ -1185,7 +1347,7 @@ fn leave_unsent_notice(f: &mut Fixture, leftover: Leftover) {
         }
     }
     f.tick(None);
-    assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
 }
 
 #[test]
@@ -1204,8 +1366,8 @@ fn a_leftover_notice_is_resubmitted_when_the_turn_ends_and_never_retyped() {
         f.after(Duration::from_secs(60));
         assert_eq!(f.writes().len(), enters, "{leftover:?}");
         assert_eq!(
-            f.block_reason().as_deref(),
-            Some("unsubmitted"),
+            f.block_reason(),
+            Some(DeliveryReason::Unsubmitted),
             "{leftover:?}"
         );
         f.port.0.lock().unwrap().sticky = false;
@@ -1313,7 +1475,7 @@ fn a_prompt_over_a_moved_leftover_keeps_it_for_an_enter_after_release() {
     f.backlog(2);
     f.after(Duration::from_secs(300));
     assert_eq!(f.writes().len(), enters);
-    assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+    assert_eq!(f.block_reason(), Some(DeliveryReason::NeedsYou));
     f.port.0.lock().unwrap().unsent = false;
     f.readiness(DeliveryReadiness::Unsent);
     f.session(SessionDeliveryEvent::ReadinessChanged);
@@ -1337,7 +1499,7 @@ fn a_person_edit_stops_the_leftovers_enters_but_still_blocks_a_second_notice() {
     f.session(SessionDeliveryEvent::Idle);
     f.after(Duration::from_secs(300));
     assert_eq!(f.writes().len(), 3);
-    assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
     assert_eq!(
         f.warnings(),
         ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal"]
@@ -1358,7 +1520,7 @@ fn unsent_readiness_without_a_leftover_is_never_typed_over() {
     f.after(Duration::from_secs(150));
     assert!(f.writes().is_empty());
     assert!(f.port.0.lock().unwrap().rechecks > 0);
-    assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
     assert_eq!(
         f.warnings(),
         ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal"]
@@ -1419,7 +1581,7 @@ fn a_notice_the_transcript_keeps_stops_holding_once_its_turn_ran() {
     f.after(dispatch::CONFIRM_WINDOW);
     assert_eq!(f.port.0.lock().unwrap().confirmed, 0, "unverified");
     f.tick(None);
-    assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
 
     f.port.0.lock().unwrap().unsent = false;
     f.session(SessionDeliveryEvent::Idle);
@@ -1464,8 +1626,8 @@ fn a_turn_does_not_take_a_notice_the_tracker_never_held() {
         f.session(SessionDeliveryEvent::Idle);
         f.after(Duration::from_secs(60));
         assert_eq!(
-            f.block_reason().as_deref(),
-            Some("unsubmitted"),
+            f.block_reason(),
+            Some(DeliveryReason::Unsubmitted),
             "{before_check}"
         );
         assert_eq!(f.notices(), 1, "{before_check}");
@@ -1505,7 +1667,7 @@ fn a_prompt_reported_after_the_check_releases_a_notice_the_tracker_never_held() 
     f.after(dispatch::CONFIRM_WINDOW);
     assert_eq!(f.port.0.lock().unwrap().confirmed, 0, "unverified");
     f.tick(None);
-    assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
     {
         let mut state = f.port.0.lock().unwrap();
         state.turn_started += 1;
@@ -1931,18 +2093,7 @@ fn a_resized_paused_input_resumes_on_input_cleared_without_interrupting_a_new_dr
         f.after(SUBMIT_DELAY);
         f.after(dispatch::CONFIRM_WINDOW);
         f.after(dispatch::CONFIRM_WINDOW);
-        assert_eq!(
-            f.port
-                .0
-                .lock()
-                .unwrap()
-                .blocked
-                .last()
-                .unwrap()
-                .reason
-                .as_deref(),
-            Some("unsubmitted")
-        );
+        assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
         {
             let mut state = f.port.0.lock().unwrap();
             state.extra_rows = 1;
@@ -2000,7 +2151,7 @@ fn approval_release_resubmits_but_never_retypes_an_unchanged_notification_even_a
         f.after(dispatch::CONFIRM_WINDOW);
         f.after(Duration::from_secs(120));
         assert_eq!(f.notices(), 1, "resized={resized}");
-        assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
+        assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
         f.after(dispatch::CONFIRM_WINDOW);
         if !resized {
             f.session(SessionDeliveryEvent::InputCleared);
@@ -2033,7 +2184,6 @@ fn addressed_members_alone_receive_notifications_on_the_manual_clock() {
             vec![],
             None,
             Arc::new(EventLog::open(dir.path()).unwrap()),
-            port.clone(),
             port.clone(),
         )
         .unwrap();
@@ -2158,7 +2308,8 @@ mod report {
             }
         }
         fn tick(&mut self) -> Option<Instant> {
-            self.dispatcher.advance(&self.port, &self.lines, self.now)
+            self.dispatcher
+                .advance(&self.port, &self.lines, self.now, None)
         }
         fn wait(&mut self, by: Duration) -> Option<Instant> {
             self.now += by;
@@ -2190,6 +2341,11 @@ mod report {
                 .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
                 .collect()
         }
+        fn click(&mut self, action: &str) {
+            self.dispatcher
+                .advance(&self.port, &self.lines, self.now, Some(("C", action)));
+        }
+
         fn enters(&self) -> usize {
             self.port
                 .0
@@ -2199,6 +2355,139 @@ mod report {
                 .iter()
                 .filter(|(_, bytes)| bytes == b"\r")
                 .count()
+        }
+    }
+
+    #[test]
+    fn deliver_now_tracks_applicable_missions_and_writes_only_the_displayed_report() {
+        let mut r = Reports::new();
+        r.readiness(DeliveryReadiness::Drafting);
+        r.dispatcher.queue("C", "m1", ReportKind::State);
+        r.dispatcher.queue("C", "m2", ReportKind::Linked);
+        r.tick();
+        assert_eq!(r.port.hold().unwrap().count, 2);
+        let action = r.port.action();
+        r.dispatcher.queue("C", "m1", ReportKind::Crashed);
+        r.click(&action);
+        assert!(r.typed().is_empty());
+        assert_eq!(r.port.hold().unwrap().count, 2);
+        assert_ne!(r.port.action(), action);
+        r.dispatcher.drop_mission("m2");
+        r.tick();
+        assert_eq!(r.port.hold().unwrap().count, 1);
+        let action = r.port.action();
+        r.click(&action);
+        r.click(&action);
+        assert_eq!(r.typed(), ["[runner] Mission m1 Crashed"]);
+        assert_eq!(r.enters(), 0);
+        assert!(r.port.hold().is_none());
+        assert_eq!(r.dispatcher.pending("C").len(), 1);
+        r.wait(SUBMIT_DELAY);
+        assert_eq!(r.enters(), 1);
+        assert_eq!(r.port.0.lock().unwrap().confirmed, 0);
+        r.wait(super::super::dispatch::CONFIRM_WINDOW);
+        assert_eq!(r.port.0.lock().unwrap().confirmed, 1);
+        assert!(r.dispatcher.pending("C").is_empty());
+        r.dispatcher.queue("C", "m1", ReportKind::State);
+        r.tick();
+        r.click(&action);
+        assert_ne!(r.port.action(), action);
+        assert_eq!(r.typed().len(), 1);
+    }
+
+    #[test]
+    fn deliver_now_never_transfers_a_stale_or_failed_request() {
+        for race in ["phase", "unlink", "replacement", "input", "prompt", "write"] {
+            let mut r = Reports::new();
+            r.readiness(DeliveryReadiness::Drafting);
+            r.dispatcher.queue("C", "m1", ReportKind::State);
+            r.dispatcher.queue("C", "m2", ReportKind::Linked);
+            r.tick();
+            let action = r.port.action();
+            match race {
+                "phase" => r.lines.stale.lock().unwrap().push("m1".into()),
+                "unlink" => r.dispatcher.drop_mission("m1"),
+                "replacement" => r.dispatcher.queue("C", "m1", ReportKind::State),
+                "input" => r.port.0.lock().unwrap().revision += 1,
+                "prompt" => r.readiness(DeliveryReadiness::NeedsYou),
+                "write" => r.port.0.lock().unwrap().fail_write = true,
+                _ => unreachable!(),
+            }
+            r.click(&action);
+            r.port.0.lock().unwrap().fail_write = false;
+            r.readiness(DeliveryReadiness::Drafting);
+            r.wait(Duration::from_secs(60));
+            r.click(&action);
+            assert!(r.port.0.lock().unwrap().pushes.is_empty(), "{race}");
+            assert!(r.port.0.lock().unwrap().reserved.is_empty());
+            let count = if matches!(race, "phase" | "unlink") {
+                1
+            } else {
+                2
+            };
+            assert_eq!(r.port.hold().unwrap().count, count);
+        }
+    }
+
+    #[test]
+    fn held_reports_clear_while_drafting_and_resume_with_a_fresh_target() {
+        let mut r = Reports::new();
+        r.readiness(DeliveryReadiness::Drafting);
+        r.dispatcher.queue("C", "m1", ReportKind::State);
+        r.tick();
+        let action = r.port.action();
+        r.readiness(DeliveryReadiness::Unavailable);
+        r.dispatcher
+            .session_event(&r.port, "C", SessionDeliveryEvent::Exited);
+        r.tick();
+        assert!(r.port.hold().is_none());
+        r.readiness(DeliveryReadiness::Drafting);
+        r.dispatcher
+            .session_event(&r.port, "C", SessionDeliveryEvent::Respawned);
+        r.tick();
+        assert_ne!(r.port.action(), action);
+        r.lines.stale.lock().unwrap().push("m1".into());
+        r.tick();
+        assert!(r.port.hold().is_none());
+        assert!(r.dispatcher.pending("C").is_empty());
+        assert!(r.typed().is_empty());
+    }
+
+    #[test]
+    fn deliver_now_distinguishes_a_visible_leftover_from_an_unknown_probe() {
+        for (visible, tracked) in [(false, false), (false, true), (true, false)] {
+            let mut r = Reports::new();
+            r.readiness(DeliveryReadiness::Drafting);
+            r.port.0.lock().unwrap().sticky = true;
+            r.dispatcher.queue("C", "m1", ReportKind::State);
+            r.tick();
+            let action = r.port.action();
+            r.click(&action);
+            r.port.0.lock().unwrap().unknown = !visible;
+            r.port.0.lock().unwrap().unsent = tracked;
+            r.wait(SUBMIT_DELAY);
+            r.wait(super::super::dispatch::CONFIRM_WINDOW);
+            r.wait(super::super::dispatch::CONFIRM_WINDOW);
+            r.click(&action);
+            assert_eq!(
+                r.port.hold().map(|h| h.reason),
+                (visible || tracked).then_some(DeliveryReason::Unsubmitted)
+            );
+            assert_eq!(r.typed().len(), 1);
+            if visible {
+                r.readiness(DeliveryReadiness::NeedsYou);
+                r.tick();
+                assert_eq!(r.port.hold().unwrap().reason, DeliveryReason::NeedsYou);
+                r.dispatcher.drop_mission("m1");
+                r.tick();
+                assert_eq!(
+                    r.port.hold(),
+                    Some(DeliveryHold {
+                        count: 0,
+                        reason: DeliveryReason::Unsubmitted
+                    })
+                );
+            }
         }
     }
 

@@ -410,9 +410,6 @@ fn pty_paste_holds_queued_mission_delivery_until_non_tui_fallback_finishes() {
         crew.system_prompt_addendum,
         Arc::clone(&log),
         mgr.clone(),
-        Arc::new(router::ChannelRouterUiNotifier(
-            crate::test_support::test_core_in(app_data.path().to_path_buf()).events,
-        )),
     )
     .unwrap();
     router.register_sessions(&[("slot".into(), slot_id.clone())]);

@@ -996,7 +996,17 @@ impl<A: Sample, B: Sample, C: Sample> Sample for (A, B, C) {
 }
 record!(ClientEvent { name, payload });
 
+record!(DeliveryHold { count, reason });
+impl Sample for DeliveryReason {
+    fn sample() -> Self {
+        Self::InferredDraft {
+            action: String::sample(),
+        }
+    }
+}
+
 record!(TerminalMetadata {
+    delivery,
     title,
     live_cwd,
     link_cwd,

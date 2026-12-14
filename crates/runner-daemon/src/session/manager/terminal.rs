@@ -56,7 +56,10 @@ impl ControlState {
         controller: Controller,
     ) {
         self.record_session_controller(session, &controller);
-        state.controller = controller;
+        if state.controller != controller {
+            state.controller_revision = state.controller_revision.wrapping_add(1);
+            state.controller = controller;
+        }
     }
 
     pub(super) fn record_session_controller(&mut self, session: &str, controller: &Controller) {
@@ -1455,6 +1458,98 @@ impl SessionManager {
         rx
     }
 
+    pub(crate) fn publish_delivery_hold(
+        &self,
+        id: &str,
+        pending: bool,
+        hold: Option<runner_core::protocol::terminal::DeliveryHold>,
+    ) {
+        let Some(session) = self.session_state(id) else {
+            return;
+        };
+        let hold = {
+            let mut state = session.lock().unwrap();
+            state.delivery_pending = pending;
+            let hold = hold.filter(|_| state.handle.is_some());
+            if state.delivery_hold == hold {
+                return;
+            }
+            state.delivery_hold = hold.clone();
+            hold
+        };
+        if let Some(events) = self.runtime_events.read().unwrap().as_ref() {
+            events.emit(
+                "router/delivery-blocked",
+                &serde_json::json!({"session_id": id, "hold": hold}),
+            );
+        }
+    }
+
+    pub(crate) fn check_delivery_action(
+        &self,
+        id: &str,
+        policy: router::DeliveryPolicy,
+        expected: Option<router::DeliveryInput>,
+    ) -> (router::DraftAction, Option<(u64, bool)>) {
+        use router::{DeliveryPolicy as P, DeliveryReadiness as R, DraftAction as A};
+        let refused = (A::Unavailable, None);
+        let Some(session) = self.session_state(id) else {
+            return refused;
+        };
+        let control = self.terminal_control.lock().unwrap();
+        let gate = session.lock().unwrap().delivery_gate.clone();
+        let mut delivery = gate.state.lock().unwrap();
+        let session = session.lock().unwrap();
+        let now = crate::session::clock::now();
+        let report = policy == P::Report;
+        if session.killed
+            || session.resuming
+            || session.readiness_for(&delivery, now, report) != R::Drafting
+        {
+            return refused;
+        }
+        let mid_turn = match session.turn_readiness(report) {
+            R::Ready { idle: true } => false,
+            R::Working if policy == P::NewInbox => true,
+            _ => return refused,
+        };
+        if session.model.native_draft() {
+            return (A::Native, None);
+        }
+        let Some(terminal) = &session.terminal else {
+            return refused;
+        };
+        if !matches!(
+            session.model.draft_hold(now),
+            Some(router::DeliveryReservation::Drafting { .. })
+        ) || session.controller != Controller::Desktop
+            || control.compositions.contains_key(id)
+        {
+            return refused;
+        }
+        if let Some(delay) = session.model.typing_delay(now) {
+            return (A::Typing(delay), None);
+        }
+        // The terminal worker can have accepted input before it takes a gate ticket.
+        let Some(queue) = &session.terminal_input else {
+            return refused;
+        };
+        if queue.queued.load(Ordering::Acquire) != 0 {
+            return (A::Typing(Duration::from_millis(100)), None);
+        }
+        let input = router::DeliveryInput {
+            generation: delivery.generation,
+            ticket: delivery.next_ticket,
+            revision: terminal.input_reset_guard(),
+            controller: session.controller_revision,
+        };
+        let reservation = (expected == Some(input)).then(|| {
+            delivery.in_flight = true;
+            (delivery.generation, mid_turn)
+        });
+        (A::Offer(input), reservation)
+    }
+
     pub fn desktop_input(&self, id: &str, bytes: &[u8]) -> Result<()> {
         let _control = self.terminal_control.lock().unwrap();
         if !self
@@ -1487,6 +1582,9 @@ impl SessionManager {
                 .clone()
                 .ok_or_else(|| Error::msg("terminal not found"))?
         };
+        let composition_changed = matches!(input, InputEvent::Composing { composing: true })
+            || (matches!(input, InputEvent::Composing { composing: false })
+                && control.compositions.contains_key(id));
         match input {
             InputEvent::Composing { composing: true } => {
                 if control
@@ -1511,6 +1609,9 @@ impl SessionManager {
             _ => {}
         }
         model.observe_input(&input);
+        if composition_changed {
+            self.notify_delivery_event(id, router::SessionDeliveryEvent::IndicatorChanged);
+        }
         Ok(())
     }
 
@@ -1687,6 +1788,7 @@ impl SessionManager {
             Self::push_controller(&mut state);
             drop(state);
             self.clear_composition(id, control);
+            self.notify_delivery_event(id, router::SessionDeliveryEvent::IndicatorChanged);
         }
     }
 
@@ -2033,6 +2135,7 @@ pub fn metadata(core: &crate::AppCore, id: &str) -> Result<TerminalMetadata> {
         .ok_or_else(|| Error::msg("terminal not found"))?;
     let (cols, rows) = model.size();
     Ok(TerminalMetadata {
+        delivery: state.delivery_hold.clone(),
         title: model.title(),
         live_cwd: model.live_cwd(),
         link_cwd: None,

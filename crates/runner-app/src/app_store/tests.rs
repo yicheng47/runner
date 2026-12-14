@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn delivery_changes_bypass_title_coalescing() {
+    use runner_core::protocol::terminal::{DeliveryHold, DeliveryReason};
+    let label = |title: &str, action: Option<&str>| TerminalLabel {
+        mirror_id: 1,
+        title: title.into(),
+        cwd: None,
+        control: Default::default(),
+        delivery: action.map(|action| DeliveryHold {
+            count: 1,
+            reason: DeliveryReason::InferredDraft {
+                action: action.into(),
+            },
+        }),
+    };
+    let clear = label("chat", None);
+    let held = label("chat", Some("first"));
+    assert!(!clear.same_structure(&held));
+    assert!(held.same_structure(&label("renamed", Some("first"))));
+    assert!(!held.same_structure(&label("renamed", Some("replacement"))));
+    assert!(!held.same_structure(&label("renamed", None)));
+}
+
+#[test]
 fn remote_status_shows_signed_in_surfaces_and_wakes_every_window() {
     use runner_core::remote::{RemoteState, RemoteStatus, StopReason};
     let temp = tempfile::tempdir().unwrap();

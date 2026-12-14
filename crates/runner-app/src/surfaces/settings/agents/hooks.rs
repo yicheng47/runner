@@ -375,20 +375,7 @@ pub(super) fn format_hooks_caption(
     }
 }
 
-const MIN_ACCENT_TEXT_CONTRAST: f64 = 4.8;
 const ACCENT_PILL_FILL_ALPHA: f32 = 0.1;
-
-fn srgb_luminance(rgb: gpui::Rgba) -> f64 {
-    let channel = |value: f32| {
-        let s = f64::from(value.clamp(0., 1.));
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b)
-}
 
 pub(super) fn composite_over(foreground: gpui::Rgba, background: gpui::Rgba) -> gpui::Rgba {
     let alpha = foreground.a.clamp(0., 1.);
@@ -401,41 +388,8 @@ pub(super) fn composite_over(foreground: gpui::Rgba, background: gpui::Rgba) -> 
     }
 }
 
-pub(super) fn contrast_ratio(a: gpui::Rgba, b: gpui::Rgba) -> f64 {
-    let (la, lb) = (srgb_luminance(a), srgb_luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
-/// Preserves the theme accent hue and saturation while shifting lightness when
-/// needed so small accent labels and icons stay readable (>= 4.8:1) on light
-/// and tinted surfaces.
 pub(super) fn accent_text_on(surface: gpui::Rgba) -> gpui::Hsla {
-    let accent = theme::accent();
-    if contrast_ratio(accent.to_rgb(), surface) >= MIN_ACCENT_TEXT_CONTRAST {
-        return accent;
-    }
-    let is_light = theme::active_variant().is_light();
-    let (mut lo, mut hi) = if is_light {
-        (0.0_f32, accent.l)
-    } else {
-        (accent.l, 1.0_f32)
-    };
-    for _ in 0..24 {
-        let mid = (lo + hi) * 0.5;
-        let candidate = gpui::hsla(accent.h, accent.s, mid, 1.);
-        if contrast_ratio(candidate.to_rgb(), surface) >= MIN_ACCENT_TEXT_CONTRAST {
-            if is_light {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        } else if is_light {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    gpui::hsla(accent.h, accent.s, if is_light { lo } else { hi }, 1.)
+    theme::text_on_surface(theme::accent(), surface)
 }
 
 pub(super) fn accent_pill_colors() -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {

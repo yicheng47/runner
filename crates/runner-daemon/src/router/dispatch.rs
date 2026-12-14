@@ -7,7 +7,7 @@ use runner_core::model::{EventDraft, SignalType};
 use runner_terminal::delivery_probe::{InputProbe, ProbeState};
 
 use super::{
-    DeliveryBlockedEvent, DeliveryReadiness, DeliveryReservation, DeliverySnapshot, Router,
+    DeliveryPolicy, DeliveryReadiness, DeliveryReservation, DeliverySnapshot, Indicator, Router,
     SessionDeliveryEvent, SUBMIT_DELAY,
 };
 
@@ -24,6 +24,10 @@ pub(crate) enum Input {
     Session {
         session_id: String,
         event: SessionDeliveryEvent,
+    },
+    DeliverNow {
+        session_id: String,
+        action: String,
     },
     RosterChanged,
     Stop,
@@ -60,7 +64,7 @@ struct Subscriber {
     retry: Option<Instant>,
     last_attempt: Option<Instant>,
     warned: bool,
-    blocked: Option<(usize, String)>,
+    indicator: Indicator,
     unsent: Option<Unsent>,
     pause_check: Option<Instant>,
     input_cleared: bool,
@@ -100,11 +104,12 @@ impl Dispatcher {
         input: Option<Input>,
         now: Instant,
     ) -> Option<Instant> {
-        let (sessions, backlogs) = {
+        let (sessions, backlogs, revisions) = {
             let state = router.state.lock().unwrap();
             (
                 state.session_by_handle.clone(),
                 state.unread_by_handle.clone(),
+                state.backlog_revision.clone(),
             )
         };
         self.subscribers.retain(|handle, subscriber| {
@@ -125,7 +130,7 @@ impl Dispatcher {
                     retry: None,
                     last_attempt: None,
                     warned: false,
-                    blocked: None,
+                    indicator: Indicator::default(),
                     unsent: None,
                     pause_check: None,
                     input_cleared: false,
@@ -138,7 +143,11 @@ impl Dispatcher {
         if reconcile {
             self.redelivery = now + REDELIVERY_INTERVAL;
         }
+        let mut requested = None;
         match input {
+            Some(Input::DeliverNow { session_id, action }) => {
+                requested = Some((session_id, action))
+            }
             Some(Input::Stop) => {
                 self.stopped = true;
                 for (handle, subscriber) in &mut self.subscribers {
@@ -198,6 +207,12 @@ impl Dispatcher {
                             subscriber.retry = Some(now + INPUT_CLEAR_GRACE)
                         }
                         SessionDeliveryEvent::Exited | SessionDeliveryEvent::Respawned => {
+                            subscriber.indicator.update(
+                                router.injector.as_ref(),
+                                &session_id,
+                                0,
+                                None,
+                            );
                             if let Some(attempt) = subscriber.attempt.take() {
                                 log::info!("router attempt outcome=Unverified mission={} session={session_id} runtime={} reason={event:?}", router.mission_id, attempt.snapshot.as_ref().map(|s| s.runtime.as_str()).unwrap_or("unknown"));
                                 router.injector.finish_delivery(&session_id, attempt.token);
@@ -217,7 +232,8 @@ impl Dispatcher {
                         }
                         SessionDeliveryEvent::StartupReady
                         | SessionDeliveryEvent::InputQueueDrained => subscriber.retry = None,
-                        SessionDeliveryEvent::DeliveryFinished => {}
+                        SessionDeliveryEvent::DeliveryFinished
+                        | SessionDeliveryEvent::IndicatorChanged => {}
                     }
                 }
             }
@@ -227,6 +243,31 @@ impl Dispatcher {
             return None;
         }
         for (handle, subscriber) in &mut self.subscribers {
+            if let Some((_, action)) = requested
+                .as_ref()
+                .filter(|(id, _)| id == &subscriber.session_id)
+            {
+                let revision = revisions.get(handle).copied().unwrap_or_default();
+                if let Some(input) = subscriber.indicator.take(action, revision) {
+                    let policy = subscriber.policy();
+                    if let Some((token, mid_turn)) =
+                        router
+                            .injector
+                            .reserve_now(&subscriber.session_id, policy, input)
+                    {
+                        Self::start_notice(
+                            router,
+                            handle,
+                            subscriber,
+                            token,
+                            mid_turn,
+                            Some(revision),
+                            now,
+                        );
+                    }
+                }
+                continue;
+            }
             let unread = backlogs.get(handle).copied().unwrap_or(0);
             if subscriber.retry.is_some_and(|deadline| now >= deadline) {
                 subscriber.retry = None;
@@ -353,7 +394,6 @@ impl Dispatcher {
                             log::warn!("publish confirmed delivery busy: {error}");
                         }
                         Self::hold(router, handle, subscriber, None, unread, now);
-                        Self::blocked(router, handle, subscriber, unread, None);
                     } else if let Some(snapshot) = attempt.snapshot {
                         subscriber.unsent = Some(Unsent {
                             snapshot,
@@ -460,7 +500,6 @@ impl Dispatcher {
                         unread,
                         now,
                     );
-                    Self::blocked(router, handle, subscriber, unread, Some("unsubmitted"));
                     continue;
                 }
                 if !gone {
@@ -474,19 +513,11 @@ impl Dispatcher {
                 {
                     Self::hold(router, handle, subscriber, None, unread, now);
                 }
-                if subscriber
-                    .blocked
-                    .as_ref()
-                    .is_some_and(|(_, reason)| reason == "unsubmitted")
-                {
-                    Self::blocked(router, handle, subscriber, unread, None);
-                }
             }
             subscriber.nudged = false;
             if unread == 0 {
                 subscriber.wanted = false;
                 Self::hold(router, handle, subscriber, None, 0, now);
-                Self::blocked(router, handle, subscriber, 0, None);
                 continue;
             }
             if reconcile && subscriber.attempt.is_none() && !subscriber.wanted && backoff_passed {
@@ -501,23 +532,14 @@ impl Dispatcher {
                             unread,
                             now,
                         );
-                        Self::blocked(router, handle, subscriber, unread, None);
                     }
                     DeliveryReadiness::Working => {
                         subscriber.wanted = false;
                         Self::hold(router, handle, subscriber, None, unread, now);
-                        Self::blocked(router, handle, subscriber, unread, None);
                     }
                     DeliveryReadiness::Unavailable => {}
                     readiness => {
                         Self::hold(router, handle, subscriber, Some(readiness), unread, now);
-                        Self::blocked(
-                            router,
-                            handle,
-                            subscriber,
-                            unread,
-                            blocked_reason(readiness),
-                        );
                     }
                 }
             }
@@ -541,72 +563,22 @@ impl Dispatcher {
                 unread,
                 now,
             );
-            Self::blocked(
-                router,
-                handle,
-                subscriber,
-                unread,
-                blocked_reason(readiness),
-            );
             match readiness {
                 DeliveryReadiness::Ready { idle: true } | DeliveryReadiness::Working => {
-                    match router.injector.reserve_delivery(&subscriber.session_id) {
-                        Ok(DeliveryReservation::Ready(token)) => {
-                            let unread = router
-                                .state
-                                .lock()
-                                .unwrap()
-                                .unread_by_handle
-                                .get(handle)
-                                .copied()
-                                .unwrap_or(0);
-                            if unread == 0 {
-                                router
-                                    .injector
-                                    .finish_delivery(&subscriber.session_id, token);
-                                subscriber.wanted = false;
-                                Self::blocked(router, handle, subscriber, 0, None);
-                                continue;
-                            }
-                            let snapshot =
-                                router.injector.delivery_snapshot(&subscriber.session_id);
-                            let body = format!(
-                                "[inbox] {unread} new messages — run `runner msg read` to view."
-                            );
-                            match router.injector.inject_reserved(
-                                &subscriber.session_id,
-                                token,
-                                body.as_bytes(),
-                            ) {
-                                Ok(true) => {
-                                    subscriber.wanted = false;
-                                    subscriber.unsent = None;
-                                    subscriber.last_attempt = Some(now);
-                                    subscriber.mid_turn = readiness == DeliveryReadiness::Working;
-                                    subscriber.attempt = Some(Attempt {
-                                        token,
-                                        deadline: router.injector.now() + SUBMIT_DELAY,
-                                        probe: InputProbe::new(
-                                            snapshot
-                                                .as_ref()
-                                                .map(|s| s.rows.clone())
-                                                .unwrap_or_default(),
-                                            &body,
-                                        ),
-                                        snapshot,
-                                        submitted: false,
-                                        second_enter: false,
-                                    });
-                                }
-                                _ => {
-                                    router
-                                        .injector
-                                        .finish_delivery(&subscriber.session_id, token);
-                                    subscriber.retry = Some(now + REDELIVERY_INTERVAL);
-                                }
-                            }
-                        }
-                        _ => subscriber.retry = Some(now + REDELIVERY_INTERVAL),
+                    if let Ok(DeliveryReservation::Ready(token)) =
+                        router.injector.reserve_delivery(&subscriber.session_id)
+                    {
+                        Self::start_notice(
+                            router,
+                            handle,
+                            subscriber,
+                            token,
+                            readiness == DeliveryReadiness::Working,
+                            None,
+                            now,
+                        );
+                    } else {
+                        subscriber.retry = Some(now + REDELIVERY_INTERVAL);
                     }
                 }
                 DeliveryReadiness::RecentlyTyping(delay) => subscriber.retry = Some(now + delay),
@@ -619,6 +591,53 @@ impl Dispatcher {
                 _ => {}
             }
         }
+        let mut deadline = self.redelivery;
+        for (handle, subscriber) in &mut self.subscribers {
+            let unread = backlogs.get(handle).copied().unwrap_or_default();
+            let port = router.injector.as_ref();
+            let id = &subscriber.session_id;
+            let resubmitting = subscriber
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.second_enter)
+                && subscriber
+                    .indicator
+                    .published
+                    .as_ref()
+                    .is_some_and(|hold| hold.reason == super::DeliveryReason::Unsubmitted);
+            let paused = subscriber.pause_check.is_some() || resubmitting;
+            if (subscriber.attempt.is_some() && !resubmitting)
+                || (!paused
+                    && (unread == 0
+                        || subscriber.retry.is_some()
+                        || (!subscriber.wanted && subscriber.hold.is_none())))
+            {
+                subscriber.indicator.update(port, id, 0, None);
+                continue;
+            }
+            let mut readiness = port.delivery_readiness(id);
+            if paused
+                && (unread == 0 || readiness != DeliveryReadiness::NeedsYou)
+                && !matches!(
+                    readiness,
+                    DeliveryReadiness::Unavailable
+                        | DeliveryReadiness::Pending
+                        | DeliveryReadiness::Starting
+                )
+            {
+                readiness = DeliveryReadiness::Unsent;
+            }
+            if let Some(delay) = subscriber.indicator.refresh(
+                port,
+                id,
+                subscriber.policy(),
+                unread,
+                revisions.get(handle).copied().unwrap_or_default(),
+                readiness,
+            ) {
+                deadline = deadline.min(now + delay);
+            }
+        }
         Some(
             self.subscribers
                 .values()
@@ -629,8 +648,86 @@ impl Dispatcher {
                         .chain(subscriber.attempt.as_ref().map(|a| a.deadline))
                         .chain(subscriber.pause_check)
                 })
-                .fold(self.redelivery, Instant::min),
+                .fold(deadline, Instant::min),
         )
+    }
+
+    fn start_notice(
+        router: &Router,
+        handle: &str,
+        subscriber: &mut Subscriber,
+        token: u64,
+        mid_turn: bool,
+        requested_revision: Option<u64>,
+        now: Instant,
+    ) {
+        let (unread, stale) = {
+            let state = router.state.lock().unwrap();
+            let unread = state
+                .unread_by_handle
+                .get(handle)
+                .copied()
+                .unwrap_or_default();
+            let stale = requested_revision.is_some_and(|revision| {
+                state
+                    .backlog_revision
+                    .get(handle)
+                    .copied()
+                    .unwrap_or_default()
+                    != revision
+                    || state.projecting_unread.contains_key(handle)
+                    || state.changed_backlogs.contains(handle)
+                    || state.session_by_handle.get(handle) != Some(&subscriber.session_id)
+                    || subscriber
+                        .indicator
+                        .published
+                        .as_ref()
+                        .is_none_or(|hold| hold.count != unread)
+            });
+            (unread, stale)
+        };
+        if unread == 0 || stale {
+            router
+                .injector
+                .finish_delivery(&subscriber.session_id, token);
+            if unread == 0 {
+                subscriber.wanted = false;
+            }
+            return;
+        }
+        let snapshot = router.injector.delivery_snapshot(&subscriber.session_id);
+        let body = format!("[inbox] {unread} new messages — run `runner msg read` to view.");
+        match router
+            .injector
+            .inject_reserved(&subscriber.session_id, token, body.as_bytes())
+        {
+            Ok(true) => {
+                subscriber.wanted = false;
+                subscriber.unsent = None;
+                subscriber.last_attempt = Some(now);
+                subscriber.mid_turn = mid_turn;
+                subscriber.attempt = Some(Attempt {
+                    token,
+                    deadline: router.injector.now() + SUBMIT_DELAY,
+                    probe: InputProbe::new(
+                        snapshot
+                            .as_ref()
+                            .map(|s| s.rows.clone())
+                            .unwrap_or_default(),
+                        &body,
+                    ),
+                    snapshot,
+                    submitted: false,
+                    second_enter: false,
+                });
+            }
+            _ => {
+                router
+                    .injector
+                    .finish_delivery(&subscriber.session_id, token);
+                subscriber.retry = Some(now + REDELIVERY_INTERVAL);
+            }
+        }
     }
 
     /// An unsent notice or draft that no unconfirmed attempt of ours left behind is re-checked
@@ -714,28 +811,6 @@ impl Dispatcher {
         router.warn(format!("delivery to @{handle} is held: {words}"));
     }
 
-    fn blocked(
-        router: &Router,
-        handle: &str,
-        subscriber: &mut Subscriber,
-        unread: usize,
-        reason: Option<&str>,
-    ) {
-        let next = reason.map(|reason| (unread, reason.to_owned()));
-        if subscriber.blocked == next {
-            return;
-        }
-        subscriber.blocked = next.clone();
-        router.ui_notifier.delivery_blocked(&DeliveryBlockedEvent {
-            mission_id: router.mission_id.clone(),
-            session_id: subscriber.session_id.clone(),
-            handle: handle.to_owned(),
-            unread_count: unread,
-            blocked: next.is_some(),
-            reason: next.map(|(_, reason)| reason),
-        });
-    }
-
     fn clear(router: &Router, handle: &str, subscriber: &mut Subscriber) {
         if let Some(attempt) = subscriber.attempt.take() {
             log::info!("router attempt outcome=Unverified mission={} session={} handle=@{handle} runtime={} reason=Unmounted", router.mission_id, subscriber.session_id, attempt.snapshot.as_ref().map(|s| s.runtime.as_str()).unwrap_or("unknown"));
@@ -743,16 +818,19 @@ impl Dispatcher {
                 .injector
                 .finish_delivery(&subscriber.session_id, attempt.token);
         }
-        Self::blocked(router, handle, subscriber, 0, None);
+        subscriber
+            .indicator
+            .update(router.injector.as_ref(), &subscriber.session_id, 0, None);
     }
 }
 
-fn blocked_reason(readiness: DeliveryReadiness) -> Option<&'static str> {
-    match readiness {
-        DeliveryReadiness::Drafting => Some("draft"),
-        DeliveryReadiness::Unsent => Some("unsubmitted"),
-        DeliveryReadiness::NeedsYou => Some("needs_you"),
-        _ => None,
+impl Subscriber {
+    fn policy(&self) -> DeliveryPolicy {
+        if self.wanted {
+            DeliveryPolicy::NewInbox
+        } else {
+            DeliveryPolicy::IdleInbox
+        }
     }
 }
 

@@ -967,6 +967,53 @@ pub fn surface_tint(base: Hsla, tone: Hsla, alpha: f32) -> Hsla {
     .into()
 }
 
+fn srgb_luminance(rgb: gpui::Rgba) -> f64 {
+    let channel = |value: f32| {
+        let s = f64::from(value.clamp(0., 1.));
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b)
+}
+
+pub(crate) fn contrast_ratio(a: gpui::Rgba, b: gpui::Rgba) -> f64 {
+    let (la, lb) = (srgb_luminance(a), srgb_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Keep the hue and saturation, with headroom for rounding in small text on tinted surfaces.
+pub(crate) fn text_on_surface(tone: Hsla, surface: gpui::Rgba) -> Hsla {
+    const MIN_CONTRAST: f64 = 4.8;
+    if contrast_ratio(tone.to_rgb(), surface) >= MIN_CONTRAST {
+        return tone;
+    }
+    let is_light = active_variant().is_light();
+    let (mut lo, mut hi) = if is_light {
+        (0.0_f32, tone.l)
+    } else {
+        (tone.l, 1.0_f32)
+    };
+    for _ in 0..24 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = gpui::hsla(tone.h, tone.s, mid, 1.);
+        if contrast_ratio(candidate.to_rgb(), surface) >= MIN_CONTRAST {
+            if is_light {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        } else if is_light {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    gpui::hsla(tone.h, tone.s, if is_light { lo } else { hi }, 1.)
+}
+
 pub fn surface_bg(tone: Hsla) -> Hsla {
     surface_tint(panel(), tone, SURFACE_BG_TINT)
 }

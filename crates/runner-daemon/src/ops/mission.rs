@@ -1028,8 +1028,7 @@ enum Mount<'a> {
 fn mount_mission_router(state: &AppCore, mission: &Mission, mount: Mount<'_>) -> Result<()> {
     use crate::event_bus::{BusEmitter, ChannelBusEvents};
     use crate::router::{
-        open_log_for_mission, ChannelRouterUiNotifier, CompositeBusEmitter, Router,
-        RouterSubscriber, StdinInjector,
+        open_log_for_mission, CompositeBusEmitter, Router, RouterSubscriber, StdinInjector,
     };
     use std::sync::Arc;
     let loaded = roster::load(&*state.db.get()?, &state.app_data_dir, mission)?;
@@ -1067,7 +1066,6 @@ fn mount_mission_router(state: &AppCore, mission: &Mission, mount: Mount<'_>) ->
         crew_addendum,
         Arc::clone(&log_arc),
         injector,
-        Arc::new(ChannelRouterUiNotifier(state.events.clone())),
     )?;
     router.register_sessions(&session_pairs);
 

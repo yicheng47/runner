@@ -13,11 +13,10 @@ use std::time::Duration;
 
 use runner_core::event_log::{EventLog, LogEntry};
 use runner_core::model::{Event, EventDraft, EventKind, SignalType};
-use serde::Serialize;
+use runner_core::protocol::terminal::{DeliveryHold, DeliveryReason};
 
 use crate::error::Result;
 use crate::event_bus::{AppendedEvent, BusEmitter, InboxUpdate, WatermarkUpdate};
-use crate::events::EventChannel;
 use crate::model::SlotWithRole;
 use crate::session::manager::SessionManager;
 
@@ -44,6 +43,15 @@ pub trait StdinInjector: Send + Sync + 'static {
     fn delivery_readiness(&self, session_id: &str) -> DeliveryReadiness;
 
     fn reserve_delivery(&self, session_id: &str) -> Result<DeliveryReservation>;
+
+    fn draft_action(&self, session_id: &str, policy: DeliveryPolicy) -> DraftAction;
+    fn reserve_now(
+        &self,
+        session_id: &str,
+        policy: DeliveryPolicy,
+        input: DeliveryInput,
+    ) -> Option<(u64, bool)>;
+    fn delivery_blocked(&self, session_id: &str, pending: bool, hold: Option<DeliveryHold>);
 
     fn inject_reserved(&self, session_id: &str, token: u64, bytes: &[u8]) -> Result<bool>;
 
@@ -85,29 +93,138 @@ pub trait StdinInjector: Send + Sync + 'static {
     fn now(&self) -> std::time::Instant;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DeliveryBlockedEvent {
-    pub mission_id: String,
-    pub session_id: String,
-    pub handle: String,
-    pub unread_count: usize,
-    pub blocked: bool,
-    pub reason: Option<String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryPolicy {
+    Report,
+    NewInbox,
+    IdleInbox,
 }
 
-pub trait RouterUiNotifier: Send + Sync + 'static {
-    fn delivery_blocked(&self, event: &DeliveryBlockedEvent);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryInput {
+    pub generation: u64,
+    pub ticket: u64,
+    pub revision: u64,
+    pub controller: u64,
 }
 
-pub struct ChannelRouterUiNotifier(pub EventChannel);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftAction {
+    Native,
+    Unavailable,
+    Typing(Duration),
+    Offer(DeliveryInput),
+}
 
-impl RouterUiNotifier for ChannelRouterUiNotifier {
-    fn delivery_blocked(&self, event: &DeliveryBlockedEvent) {
-        self.0.emit("router/delivery-blocked", event);
+#[derive(Default)]
+struct Indicator {
+    pending: bool,
+    published: Option<DeliveryHold>,
+    target: Option<(u64, DeliveryInput)>,
+}
+
+impl Indicator {
+    fn update(
+        &mut self,
+        port: &dyn StdinInjector,
+        session: &str,
+        count: usize,
+        reason: Option<DeliveryReason>,
+    ) {
+        let hold = reason.map(|reason| DeliveryHold { count, reason });
+        let pending = count > 0 || hold.is_some();
+        if self.pending != pending || self.published != hold {
+            self.pending = pending;
+            self.published = hold.clone();
+            port.delivery_blocked(session, pending, hold);
+        }
+        if !matches!(
+            self.published,
+            Some(DeliveryHold {
+                reason: DeliveryReason::InferredDraft { .. },
+                ..
+            })
+        ) {
+            self.target = None;
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        port: &dyn StdinInjector,
+        session: &str,
+        policy: DeliveryPolicy,
+        count: usize,
+        item: u64,
+        readiness: DeliveryReadiness,
+    ) -> Option<Duration> {
+        let mut recheck = None;
+        let reason = match readiness {
+            DeliveryReadiness::NeedsYou => Some(DeliveryReason::NeedsYou),
+            DeliveryReadiness::Unsent => Some(DeliveryReason::Unsubmitted),
+            DeliveryReadiness::RecentlyTyping(delay) => {
+                recheck = Some(delay);
+                None
+            }
+            DeliveryReadiness::Drafting => match port.draft_action(session, policy) {
+                DraftAction::Native => Some(DeliveryReason::NativeDraft),
+                DraftAction::Offer(input) => Some(self.draft(count, item, input)),
+                DraftAction::Typing(delay) => {
+                    recheck = Some(delay);
+                    None
+                }
+                DraftAction::Unavailable => None,
+            },
+            _ => None,
+        };
+        self.update(port, session, count, reason);
+        recheck
+    }
+
+    fn draft(&mut self, count: usize, item: u64, input: DeliveryInput) -> DeliveryReason {
+        if self.target == Some((item, input)) {
+            if let Some(hold) = &self.published {
+                if hold.count == count {
+                    return hold.reason.clone();
+                }
+            }
+        }
+        self.target = Some((item, input));
+        DeliveryReason::InferredDraft {
+            action: ulid::Ulid::new().to_string(),
+        }
+    }
+
+    fn take(&mut self, action: &str, item: u64) -> Option<DeliveryInput> {
+        let hold = self.published.as_ref()?;
+        if !matches!(&hold.reason, DeliveryReason::InferredDraft {action: current} if current == action)
+        {
+            return None;
+        }
+        let (expected, input) = self.target.take()?;
+        (expected == item).then_some(input)
     }
 }
 
 impl StdinInjector for SessionManager {
+    fn draft_action(&self, session_id: &str, policy: DeliveryPolicy) -> DraftAction {
+        self.check_delivery_action(session_id, policy, None).0
+    }
+
+    fn reserve_now(
+        &self,
+        session_id: &str,
+        policy: DeliveryPolicy,
+        input: DeliveryInput,
+    ) -> Option<(u64, bool)> {
+        self.check_delivery_action(session_id, policy, Some(input))
+            .1
+    }
+
+    fn delivery_blocked(&self, session_id: &str, pending: bool, hold: Option<DeliveryHold>) {
+        self.publish_delivery_hold(session_id, pending, hold);
+    }
+
     fn delivery_readiness(&self, session_id: &str) -> DeliveryReadiness {
         SessionManager::delivery_readiness(self, session_id)
     }
@@ -216,6 +333,7 @@ pub enum SessionDeliveryEvent {
     InputCleared,
     ReadinessChanged,
     InputQueueDrained,
+    IndicatorChanged,
     DeliveryFinished,
     Respawned,
     StartupReady,
@@ -247,6 +365,7 @@ struct RouterState {
     interrupted: Interruptions,
     cursor: u64,
     unread_by_handle: HashMap<String, usize>,
+    backlog_revision: HashMap<String, u64>,
     projecting_unread: HashMap<String, usize>,
     changed_backlogs: HashSet<String>,
     backlogs_initialized: bool,
@@ -383,7 +502,6 @@ pub struct Router {
     crew_id: Option<String>,
     log: Arc<EventLog>,
     injector: Arc<dyn StdinInjector>,
-    ui_notifier: Arc<dyn RouterUiNotifier>,
     launch: LaunchInputs,
     state: Mutex<RouterState>,
     dispatch_tx: mpsc::Sender<dispatch::Input>,
@@ -405,7 +523,6 @@ impl Router {
         _crew_addendum: Option<String>,
         log: Arc<EventLog>,
         injector: Arc<dyn StdinInjector>,
-        ui_notifier: Arc<dyn RouterUiNotifier>,
     ) -> Result<Arc<Self>> {
         let launch = LaunchInputs::new(roster);
 
@@ -415,7 +532,6 @@ impl Router {
             crew_id,
             log,
             injector,
-            ui_notifier,
             launch,
             state: Mutex::new(RouterState::default()),
             dispatch_tx,
@@ -572,14 +688,21 @@ impl Router {
         }
     }
 
+    pub(crate) fn deliver_now(&self, session_id: String, action: String) {
+        self.dispatch(dispatch::Input::DeliverNow { session_id, action });
+    }
+
     fn dispatch(&self, input: dispatch::Input) {
         let _ = self.dispatch_tx.send(input);
     }
 
     fn update_inbox(&self, update: &InboxUpdate) {
-        self.state
-            .lock()
-            .unwrap()
+        let mut state = self.state.lock().unwrap();
+        *state
+            .backlog_revision
+            .entry(update.role_handle.clone())
+            .or_default() += 1;
+        state
             .projecting_unread
             .insert(update.role_handle.clone(), update.unread_count);
     }
