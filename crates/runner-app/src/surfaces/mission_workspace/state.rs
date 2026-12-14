@@ -280,6 +280,7 @@ impl MissionWorkspace {
             shell,
             app_store: app_store.clone(),
             store_revisions,
+            drawer_title_revisions: app_store.read(cx).terminal_title_revisions.clone(),
             attached: HashMap::new(),
             mission_node_id: None,
             layout: MissionLayout::default(),
@@ -997,15 +998,54 @@ impl MissionWorkspace {
                 self.report_error(error.to_string(), cx);
             }
         }
+        let drawer_title_changed = if reactions.terminal_wake && !self.presentation.is_remote() {
+            let latest = &self.app_store.read(cx).terminal_title_revisions;
+            let changed =
+                self.layout.drawer.shells().iter().any(|id| {
+                    latest.get(id).copied() != self.drawer_title_revisions.get(id).copied()
+                });
+            self.drawer_title_revisions = latest.clone();
+            changed
+        } else {
+            false
+        };
         let pin_moved = self
             .mission_view()
             .is_some_and(|mission| self.mission_pinned(&mission, cx) != self.menu_pinned);
         if revisions.locale != previous.locale
             || revisions.settings != previous.settings
             || revisions.worktrees != previous.worktrees
-            || (reactions.terminal_wake && self.is_active(cx))
+            || (reactions.terminal_structure && self.is_active(cx))
             || pin_moved
         {
+            cx.notify();
+        } else if drawer_title_changed && self.is_active(cx) {
+            if let Some(region) = self.render_regions.get("mission-drawer-strip").cloned() {
+                region.update(cx, |_, cx| cx.notify());
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn notify_drawer_strip_titles(
+        &self,
+        changed: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_active(cx)
+            || !self
+                .layout
+                .drawer
+                .shells()
+                .iter()
+                .any(|id| changed.contains(id))
+        {
+            return;
+        }
+        if let Some(region) = self.render_regions.get("mission-drawer-strip").cloned() {
+            region.update(cx, |_, cx| cx.notify());
+        } else {
             cx.notify();
         }
     }

@@ -96,6 +96,18 @@ impl MissionWorkspace {
         self.presentation.set_terminal_sizes(sizes);
     }
 
+    pub(crate) fn sync_remote_shell_titles(
+        &mut self,
+        overview: Option<Overview>,
+        changed: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(remote) = self.presentation.remote_mut() {
+            remote.overview = overview;
+        }
+        self.notify_drawer_strip_titles(changed, cx);
+    }
+
     pub(crate) fn sync_remote(
         &mut self,
         client: FrontPageClient,

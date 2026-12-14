@@ -2712,4 +2712,74 @@ mod clipboard_tests {
             worker.join().unwrap();
         }
     }
+
+    #[test]
+    fn shell_osc2_keeps_raw_glyphs_and_empty_osc2_clears_title_and_notifies_host() {
+        #[derive(Default)]
+        struct TitleHost {
+            titles: Mutex<Vec<String>>,
+        }
+        impl TerminalHost for TitleHost {
+            fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn report_input_state(&self, _: &str, _: InputObservation) {}
+            fn set_live_title(&self, _: &str, title: &str) -> Result<()> {
+                self.titles.lock().unwrap().push(title.to_owned());
+                Ok(())
+            }
+            fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+                Ok(())
+            }
+            fn is_local_host(&self, _: &str) -> bool {
+                true
+            }
+            fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+        }
+        let host = Arc::new(TitleHost::default());
+        let model = TerminalModel::new(
+            host.clone(),
+            "shell-osc2".into(),
+            80,
+            4,
+            ModelOptions {
+                runtime: Some(runner_core::Runtime::Shell),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        model.feed_output(1, b"\x1b]2;\xe2\xa0\x8b Fix OSC 133 | runner\x1b\\");
+        model.flush_events();
+        assert_eq!(model.title(), "⠋ Fix OSC 133 | runner");
+
+        model.feed_output(2, b"\x1b]2;\x1b\\");
+        model.flush_events();
+        assert_eq!(model.title(), "");
+
+        model.feed_output(3, b"\x1b]2;newsboat\x07");
+        model.flush_events();
+        assert_eq!(model.title(), "newsboat");
+
+        model.feed_output(4, b"\x1b]2;\x07");
+        model.flush_events();
+        assert_eq!(model.title(), "");
+
+        let titles = host.titles.lock().unwrap().clone();
+        assert_eq!(
+            titles,
+            vec![
+                "⠋ Fix OSC 133 | runner".to_owned(),
+                String::new(),
+                "newsboat".to_owned(),
+                String::new(),
+            ]
+        );
+        for worker in model.stop_workers() {
+            worker.join().unwrap();
+        }
+    }
 }

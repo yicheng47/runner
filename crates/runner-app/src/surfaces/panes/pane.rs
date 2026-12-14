@@ -51,15 +51,7 @@ impl NativeRoot {
                 .is_some_and(|entry| entry.status == SessionStatus::Running);
             let mark_label = entry
                 .as_ref()
-                .map(|entry| {
-                    entry.label(
-                        self.remote_client
-                            .is_local()
-                            .then(|| self.attached_title(&entry.session_id, cx))
-                            .flatten()
-                            .as_deref(),
-                    )
-                })
+                .map(|entry| entry.label(self.attached_title(&entry.session_id, cx).as_deref()))
                 .unwrap_or_else(|| crate::i18n::text("launcher.new").into());
             let drag_pane = pane_id.clone();
             let drag_session = entry.as_ref().map(|entry| entry.session_id.clone());
@@ -125,11 +117,7 @@ impl NativeRoot {
                 ));
             let (identity, lifecycle_control) = if let Some(entry) = entry.as_ref() {
                 let session_id = entry.session_id.clone();
-                let live = self
-                    .remote_client
-                    .is_local()
-                    .then(|| self.attached_title(&session_id, cx))
-                    .flatten();
+                let live = self.attached_title(&session_id, cx);
                 let label = entry.label(live.as_deref());
                 let shell = entry.identity.runtime == "shell";
                 let status = self

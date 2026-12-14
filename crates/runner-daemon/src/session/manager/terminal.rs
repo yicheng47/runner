@@ -695,6 +695,7 @@ impl TerminalHost for Host {
 
 pub(super) struct SessionTerminalBinding {
     runtime: Option<Runtime>,
+    plain_shell: bool,
     agent: bool,
     cwd: Option<String>,
     initial_title: String,
@@ -710,6 +711,10 @@ pub(super) fn session_terminal_binding(
         .as_deref()
         .and_then(Runtime::parse);
     let row = crate::repo::session::get_row(conn, id)?;
+    let plain_shell = runtime.is_some_and(Runtime::is_shell)
+        && row
+            .as_ref()
+            .is_some_and(|row| row.role_id.is_none() && row.mission_id.is_none());
     let agent = runtime.is_some_and(|runtime| !runtime.is_shell());
     let cwd = row.as_ref().and_then(|row| row.cwd.clone());
     let initial_title = row
@@ -729,6 +734,7 @@ pub(super) fn session_terminal_binding(
         .map(|time| time.to_rfc3339());
     Ok(SessionTerminalBinding {
         runtime,
+        plain_shell,
         agent,
         cwd,
         initial_title,
@@ -843,6 +849,7 @@ impl SessionManager {
                 .as_ref()
                 .and_then(|handle| handle.startup.as_ref())
                 .is_none_or(|startup| startup.status_hooks_enabled());
+            state.model.set_shell(binding.plain_shell);
             state.model.set_program_status_authority(
                 semantics.program_status_authoritative(status_hooks_enabled),
             );

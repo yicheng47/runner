@@ -112,6 +112,7 @@ pub(crate) struct StoreRevisions {
     pub(crate) remote_notice: u64,
     pub(crate) remote_enrollment: u64,
     pub(crate) terminal_wake: u64,
+    pub(crate) terminal_structure: u64,
     pub(crate) sessions: u64,
     pub(crate) roles: u64,
     pub(crate) role_surfaces: u64,
@@ -148,6 +149,7 @@ pub(crate) struct StoreReactions {
     pub(crate) notify: bool,
     pub(crate) notify_without_settings: bool,
     pub(crate) terminal_wake: bool,
+    pub(crate) terminal_structure: bool,
 }
 
 impl StoreReactions {
@@ -160,6 +162,7 @@ impl StoreRevisions {
     pub(crate) fn reactions_since(self, previous: Self) -> StoreReactions {
         let mut data_revisions = self;
         data_revisions.terminal_wake = previous.terminal_wake;
+        data_revisions.terminal_structure = previous.terminal_structure;
         let mut non_settings_revisions = data_revisions;
         non_settings_revisions.settings = previous.settings;
         non_settings_revisions.mission_settings = previous.mission_settings;
@@ -177,6 +180,7 @@ impl StoreRevisions {
             notify: data_revisions != previous,
             notify_without_settings: non_settings_revisions != previous,
             terminal_wake: self.terminal_wake != previous.terminal_wake,
+            terminal_structure: self.terminal_structure != previous.terminal_structure,
         }
     }
 }
@@ -350,6 +354,10 @@ pub(crate) struct AppStore {
     pub(crate) mission_sessions: BTreeMap<String, Vec<runner_core::protocol::SessionRow>>,
     pub(crate) session_statuses: BTreeMap<String, runner_core::protocol::status::AgentStatus>,
     pub(crate) session_activity: BTreeMap<String, SessionActivityState>,
+    pub(crate) terminal_title_revisions: HashMap<String, u64>,
+    pending_title_sessions: BTreeSet<String>,
+    title_cooldown_active: bool,
+    title_cooldown_task: Option<Task<()>>,
     mission_agent_ids: std::collections::BTreeSet<String>,
     pub(crate) live_session_count: usize,
     pub(crate) settings: AppSettings,
@@ -647,7 +655,8 @@ impl AppStore {
                 }
                 if weak
                     .update(cx, |this, cx| {
-                        let mut labels_changed = false;
+                        let mut structure_changed = false;
+                        let mut title_changed = BTreeSet::new();
                         for id in changed {
                             match this.bridge.session(&id) {
                                 Some(terminal) => {
@@ -657,21 +666,48 @@ impl AppStore {
                                         terminal.live_cwd(),
                                         terminal.control(),
                                     );
-                                    if this.terminal_labels.get(&id) != Some(&label) {
-                                        this.terminal_labels.insert(id.clone(), label);
-                                        labels_changed = true;
+                                    match this.terminal_labels.get(&id) {
+                                        Some(prev) if prev == &label => {}
+                                        Some(prev)
+                                            if prev.0 == label.0
+                                                && prev.2 == label.2
+                                                && prev.3 == label.3 =>
+                                        {
+                                            this.terminal_labels.insert(id.clone(), label);
+                                            title_changed.insert(id.clone());
+                                        }
+                                        _ => {
+                                            this.terminal_labels.insert(id.clone(), label);
+                                            structure_changed = true;
+                                            title_changed.insert(id.clone());
+                                        }
                                     }
                                 }
                                 _ => {
-                                    labels_changed |= this.terminal_labels.remove(&id).is_some();
+                                    if this.terminal_labels.remove(&id).is_some() {
+                                        structure_changed = true;
+                                        this.terminal_title_revisions.remove(&id);
+                                        this.pending_title_sessions.remove(&id);
+                                    }
                                 }
                             }
                             this.terminal_updates.update(cx, |_, cx| cx.emit(id));
                         }
-                        if labels_changed {
+                        if structure_changed {
+                            title_changed.extend(std::mem::take(&mut this.pending_title_sessions));
+                            for id in title_changed {
+                                if this.terminal_labels.contains_key(&id) {
+                                    let rev = this.terminal_title_revisions.entry(id).or_insert(0);
+                                    *rev = rev.wrapping_add(1);
+                                }
+                            }
+                            this.revisions.terminal_structure =
+                                this.revisions.terminal_structure.wrapping_add(1);
                             this.revisions.terminal_wake =
                                 this.revisions.terminal_wake.wrapping_add(1);
                             cx.notify();
+                        } else if !title_changed.is_empty() {
+                            this.publish_or_coalesce_titles(title_changed, cx);
                         }
                     })
                     .is_err()
@@ -987,6 +1023,10 @@ impl AppStore {
             mission_sessions: BTreeMap::new(),
             session_statuses: BTreeMap::new(),
             session_activity: BTreeMap::new(),
+            terminal_title_revisions: HashMap::new(),
+            pending_title_sessions: BTreeSet::new(),
+            title_cooldown_active: false,
+            title_cooldown_task: None,
             mission_agent_ids: Default::default(),
             live_session_count: 0,
             resolved_locale: runner_app::i18n::active_locale(),
@@ -1093,6 +1133,51 @@ impl AppStore {
         }
         store.sync_worktree_checkouts(cx);
         store
+    }
+
+    fn publish_or_coalesce_titles(&mut self, sessions: BTreeSet<String>, cx: &mut Context<Self>) {
+        const TITLE_COALESCE_INTERVAL: Duration = Duration::from_millis(120);
+        if self.title_cooldown_active {
+            self.pending_title_sessions.extend(sessions);
+            return;
+        }
+        for id in sessions {
+            if self.terminal_labels.contains_key(&id) {
+                let rev = self.terminal_title_revisions.entry(id).or_insert(0);
+                *rev = rev.wrapping_add(1);
+            }
+        }
+        self.revisions.terminal_wake = self.revisions.terminal_wake.wrapping_add(1);
+        self.title_cooldown_active = true;
+        cx.notify();
+        self.title_cooldown_task = Some(cx.spawn(async move |weak, cx| loop {
+            cx.background_executor()
+                .timer(TITLE_COALESCE_INTERVAL)
+                .await;
+            let keep_waiting = weak
+                .update(cx, |this, cx| {
+                    let pending = std::mem::take(&mut this.pending_title_sessions);
+                    if pending.is_empty() {
+                        this.title_cooldown_active = false;
+                        this.title_cooldown_task = None;
+                        false
+                    } else {
+                        for id in pending {
+                            if this.terminal_labels.contains_key(&id) {
+                                let rev = this.terminal_title_revisions.entry(id).or_insert(0);
+                                *rev = rev.wrapping_add(1);
+                            }
+                        }
+                        this.revisions.terminal_wake = this.revisions.terminal_wake.wrapping_add(1);
+                        cx.notify();
+                        true
+                    }
+                })
+                .unwrap_or(false);
+            if !keep_waiting {
+                break;
+            }
+        }));
     }
 
     fn runtime_refresh_inputs(&self) -> RuntimeRefreshInputs {

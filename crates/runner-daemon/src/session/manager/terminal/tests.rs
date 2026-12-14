@@ -3935,6 +3935,7 @@ fn rebind_abandoning_displayed_image_replacement_resyncs_immediately_without_out
         &started_at,
         SessionTerminalBinding {
             runtime: None,
+            plain_shell: false,
             agent: false,
             cwd: None,
             started_at: Some("gen-2".into()),

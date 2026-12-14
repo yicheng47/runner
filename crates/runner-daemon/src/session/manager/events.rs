@@ -328,15 +328,12 @@ impl CoreSessionEvents {
 impl SessionEvents for CoreSessionEvents {
     fn terminal_metadata_changed(&self, id: &str) {
         match self.observer.observer() {
-            Some(observer) => {
-                observer.updated(&SessionUpdatedEvent {
-                    session_id: id.to_owned(),
-                    mission_id: None,
-                });
-            }
+            Some(observer) => observer.terminal_metadata_changed(id),
             _ => {
-                self.events
-                    .emit("session/updated", &serde_json::json!({"session_id": id}));
+                self.events.emit(
+                    "terminal/metadata-changed",
+                    &serde_json::json!({"session_id": id}),
+                );
             }
         }
     }

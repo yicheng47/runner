@@ -349,13 +349,16 @@ pub struct StatusRow {
     pub stopped_at: Option<String>,
     pub unread_since: Option<i64>,
     pub error_acknowledged_at: Option<String>,
+    pub runtime: Option<String>,
 }
 
 pub fn status_rows(conn: &Connection) -> rusqlite::Result<Vec<StatusRow>> {
     let mut stmt = conn.prepare(
-        "SELECT s.id, s.status, s.stopped_at, a.unread_since, a.error_acknowledged_at
+        "SELECT s.id, s.status, s.stopped_at, a.unread_since, a.error_acknowledged_at,
+                COALESCE(s.agent_runtime, r.runtime)
            FROM sessions s
            LEFT JOIN session_attention a ON a.session_id = s.id
+           LEFT JOIN roles r ON r.id = s.role_id
           WHERE s.archived_at IS NULL",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -365,6 +368,7 @@ pub fn status_rows(conn: &Connection) -> rusqlite::Result<Vec<StatusRow>> {
             stopped_at: row.get(2)?,
             unread_since: row.get(3)?,
             error_acknowledged_at: row.get(4)?,
+            runtime: row.get(5)?,
         })
     })?;
     rows.collect()

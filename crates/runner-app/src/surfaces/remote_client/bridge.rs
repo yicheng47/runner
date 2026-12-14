@@ -123,8 +123,13 @@ impl NativeRoot {
         let connection = self.remote_client.connection_marker();
         let previous_remote_active = self.remote_client.layout().cloned();
         let was_empty = self.launcher_is_empty_state();
-        if self.remote_client.sync_remote_state(cx) {
+        let outcome = self.remote_client.sync_remote_state(cx);
+        if outcome.disconnected {
             self.clear_remote_transients();
+        }
+        if let Some(changed_shells) = outcome.shell_titles_only {
+            self.notify_remote_title_regions(&changed_shells, false, cx);
+            return;
         }
         self.prune_remote_add_role_modal(cx);
         if !was_empty && self.launcher_is_empty_state() {

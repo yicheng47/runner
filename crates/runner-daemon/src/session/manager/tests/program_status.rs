@@ -10,7 +10,7 @@ fn stream_status_publishes_without_panes_and_holds_delivery_for_chats_and_missio
         pool.get()
             .unwrap()
             .execute(
-                "INSERT INTO sessions(id, status, agent_runtime) VALUES (?1, 'running', 'shell')",
+                "INSERT INTO sessions(id, status) VALUES (?1, 'running')",
                 [id],
             )
             .unwrap();
@@ -156,7 +156,7 @@ fn replaced_launch_output_is_rejected_before_terminal_parsing() {
         .get()
         .unwrap()
         .execute(
-            "INSERT INTO sessions(id, status, agent_runtime) VALUES (?1, 'running', 'shell')",
+            "INSERT INTO sessions(id, status) VALUES (?1, 'running')",
             [id],
         )
         .unwrap();
@@ -194,7 +194,7 @@ fn process_exit_drops_child_records_and_partial_reports_before_resume() {
         .get()
         .unwrap()
         .execute(
-            "INSERT INTO sessions(id, status, agent_runtime) VALUES (?1, 'running', 'shell')",
+            "INSERT INTO sessions(id, status) VALUES (?1, 'running')",
             [id],
         )
         .unwrap();
@@ -299,7 +299,7 @@ fn tui_transcript_markers_preserve_native_work_and_wait_until_shell_return() {
         .get()
         .unwrap()
         .execute(
-            "INSERT INTO sessions(id, status, agent_runtime) VALUES (?1, 'running', 'shell')",
+            "INSERT INTO sessions(id, status, agent_runtime) VALUES (?1, 'running', 'pi')",
             [id],
         )
         .unwrap();
@@ -940,7 +940,7 @@ fn hooks_off_chats_promote_osc7501_across_start_resume_and_fork_while_shells_and
         core.sessions.kill(&spawned.id).unwrap();
     }
 
-    // Bare shell tabs stay passive: OSC 7501 shows status, never unread completion badges (RT-STATUS-14).
+    // Bare shell tabs ignore OSC 7501 reports and never surface agent Working/Completed/unread status (#1596).
     let dir = tempfile::tempdir().unwrap();
     let fake = fake_runtime();
     let core = crate::test_support::test_core_with_runtime(fake);
@@ -973,17 +973,43 @@ fn hooks_off_chats_promote_osc7501_across_start_resume_and_fork_while_shells_and
     core.sessions.ingest_output_chunk(
         &shell.id,
         None,
-        b"\x1b]7501;state=working:app=claude\x07\x1b]7501;state=done:app=claude\x07",
+        b"\x1b]7501;state=working:app=claude\x07\x1b]7501;state=blocked:reason=approval:app=claude\x07\x1b]7501;state=done:app=claude\x07",
         events.as_ref(),
     );
     let status = core.sessions.agent_status(&shell.id);
-    assert_eq!(status.observation.outcome, Some(TurnOutcome::Completed));
+    assert_eq!(status.observation.activity, Activity::Idle);
+    assert_eq!(status.observation.program_status, None);
+    assert_eq!(status.observation.outcome, None);
+    assert!(!status.observation.needs_you());
     assert_eq!(status.unread_since, None);
     assert!(!crate::repo::session_attention::any_unread(
         &core.db.get().unwrap(),
         std::slice::from_ref(&shell.id),
     )
     .unwrap());
+    // OSC 133 C/D shell activity stays tracked internally for #1366 without surfacing Working.
+    core.sessions.note_forwarder_transition(
+        &shell.id,
+        SessionActivityState::Busy,
+        StatusSource::Forwarder,
+    );
+    assert_eq!(
+        core.sessions.activity_snapshot().get(&shell.id),
+        Some(&SessionActivityState::Busy)
+    );
+    assert_eq!(
+        core.sessions.agent_status(&shell.id).observation.activity,
+        Activity::Idle
+    );
+    core.sessions.note_forwarder_transition(
+        &shell.id,
+        SessionActivityState::Idle,
+        StatusSource::Forwarder,
+    );
+    assert_eq!(
+        core.sessions.activity_snapshot().get(&shell.id),
+        Some(&SessionActivityState::Idle)
+    );
     core.sessions.kill(&shell.id).unwrap();
 }
 

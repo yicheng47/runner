@@ -1729,7 +1729,7 @@ impl Adapter {
             if event.name == "event/appended" {
                 self.feed_changes();
             }
-            if !event.name.starts_with("files/") {
+            if !event.name.starts_with("files/") && event.name != "terminal/metadata-changed" {
                 self.mark_status_dirty();
                 self.start_statuses();
             }
@@ -2444,6 +2444,7 @@ fn relevant_event(event: &AppEvent) -> bool {
         "slot/",
         "event/appended",
         "terminal/palette",
+        "terminal/metadata-changed",
     ]
     .iter()
     .any(|prefix| event.name.starts_with(prefix))

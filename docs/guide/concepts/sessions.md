@@ -6,7 +6,7 @@ The runtime supplies its own terminal interface, authentication, commands and co
 
 ## Read the state
 
-Working and idle indicators help you find active agents. Supported runtimes report those states through hooks; others use terminal activity as a baseline. An idle indicator is not proof that a task passed its checks. Some runtimes also report when they need an approval or answer; [Supported agents](../reference/supported-agents.md) lists the differences.
+Working and idle indicators apply to agents and help you find active chats and mission members. Supported runtimes report those states through hooks; others use terminal activity as a baseline. An idle indicator is not proof that a task passed its checks. Some runtimes also report when they need an approval or answer; [Supported agents](../reference/supported-agents.md) lists the differences. Plain terminals do not show agent working spinners or unread indicators; instead, they reflect foreground activity through the running program’s title (explicit terminal title, the running command via zsh and bash shell integration, or the shell name when idle).
 
 Stopped and crashed sessions have no running agent to receive input. Read the terminal and any error before choosing the next action.
 
