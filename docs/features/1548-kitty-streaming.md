@@ -2,29 +2,76 @@
 
 [Tracking issue #1548](https://github.com/yicheng47/runner/issues/1548) · Draft for review · 2026-12-14 · Investigated on [`b4d01615`](https://github.com/yicheng47/runner/commit/b4d0161538dab407f375a4e4d45ba6b338c5bd13).
 
-**Start with the relay.** Avoid exporting pixels when no local subscriber can see them. For visible panes, remove duplicate full-image copies, preserve small frame edits and make repeated placements cheap. Require a gain on whole-image replacements as well. That is what the local browser sent on automatic, and even in animation mode scrolling changed 93% of the pane.
+**The desktop viewer will own Kitty graphics for each live session.** Keep the work in two steps.
 
-## Motivation
+1. [Move graphics into the viewer](#viewer-owned-graphics) for #1548. Forward the program's original commands to the local terminal mirror. This removes the intermediate file Runner wrote for each of the 281 full images in the automatic browser trace. Measure the effect on visible scrolling in the native app.
+2. [Add image persistence](#follow-up-image-persistence) in a separate change. Restore images when the desktop app reopens a running session, while keeping graphics ownership in the viewer.
 
-Scrolling a page in a terminal pane should track the user's input and stop on the correct frame. An adjacent shell should stay responsive. A tab that nobody is watching should keep its terminal state without writing a stream of pixel files.
+Remote graphics are outside both steps. Remote control continues to work with text-only terminal output.
 
-The [original implementation](archive/1489-kitty-graphics-protocol.md#open-questions) delivered 90/90 distinct paints at 30 Hz in a two-process headless benchmark. [Native Metal QA](../tests/runs/1489-kitty-graphics-protocol-mac.md) recorded 29.8 visible changes/s on a different fixture. Neither result measures interactive latency at 60–120 Hz.
+## What happens when you come back
+
+Run `kitten icat cat.png` and wait for the shell prompt. The program sent the image once and exited. Today Runner's background process keeps the image and its position alongside the terminal text. When the desktop app reconnects, it gets a [snapshot of the terminal](../tech/libghostty-vt.md#snapshots-streamed-binary-local-vs-vt-companion) and then receives new output. The shell never has to run the command again.
+
+In the first step, the desktop app keeps images and their positions only in memory. Its copy of the terminal for a session is called a mirror. The background process keeps the session and its text, so a new mirror gets a snapshot without the old pictures.
+
+| Action | Result after the first step |
+| --- | --- |
+| Switch tabs, scroll back or move a session between panes while its mirror stays alive | The image stays available. The mirror continues receiving changes in the background. |
+| Quit the desktop app with **Keep running**, then reopen it | The shell, prompt and text history return. The old picture is missing. The original file on disk is untouched. |
+| Reconnect after losing the mirror's state or replacing it with a fresh snapshot | The new mirror starts without images. A fresh full image can be displayed. A command to move or edit a missing image cannot reconstruct it. |
+
+A live browser can recover when it sends another full frame. An idle page may send nothing. Even a recording of the old terminal commands would be insufficient for the reported workload. The browser gave the terminal the name of a [shared memory object](../../vendor/libghostty-vt/src/terminal/kitty/graphics_image.zig) that the terminal unlinks after reading it. Replaying that name cannot recover the pixels.
+
+This temporarily changes the [Keep running guarantee](../guide/concepts/sessions.md#images-and-pixel-mouse). Document the limitation when the viewer change ships. Image persistence is a separate deliverable and does not block #1548.
+
+## Why change the path
+
+Scrolling a page should track input and stop on the correct frame. An adjacent shell should stay responsive. The [original implementation](archive/1489-kitty-graphics-protocol.md#open-questions) delivered 90/90 distinct paints at 30 Hz in a two-process headless benchmark. [Native Metal QA](../tests/runs/1489-kitty-graphics-protocol-mac.md) recorded 29.8 visible changes/s on a different fixture. Neither result measures interactive latency at 60–120 Hz.
+
+The following measurements describe the existing daemon relay. They establish the cost of the current design and a baseline for [PR #1700](https://github.com/yicheng47/runner/pull/1700#issuecomment-7687542777).
 
 ### What the browser sent
 
-The installed `terminal-browser` **0.16.3** ran in a private PTY on an M5 Pro with macOS 26.6.2. Runner's release `TerminalModel` handled real terminal queries and transfers through a temporary harness. The issue reports **0.16.4**. Check its automatic selection separately and record the version used in each comparison.
+The build from the report, `terminal-browser` **0.16.4**, ran in a private PTY on an M5 Pro with macOS 26.6.2. The arm64 archive matched the [Homebrew checksum](https://github.com/Homebrew/homebrew-cask/blob/fce544e4589a2fb5cb038fccc96b301f2dd1c867/Casks/t/terminal-browser.rb). Runner's release `TerminalModel` handled queries and transfers. The installed 0.16.3 had also selected `Full` on automatic, sending 278 full images on this fixture.
 
-Each run used a fresh profile, `TERM=xterm-256color`, no `TERM_PROGRAM`, 100×30 cells at 16×36 device pixels, `render.fps=display` and automatic transport. A local page changed a fixed 32 CSS-pixel square every animation tick for one second, paused for a second, then scrolled 1,000 CSS pixels over one second. The trace pairs `PIXEL_KITTY_LOG` with incoming and relayed Kitty headers. Counts include startup and settling and exclude the 1×1 animation capability probe. Bytes are logical RGBA payloads derived from dimensions. They exclude headers and filesystem overhead.
+Each run used a fresh profile, `TERM=xterm-256color`, no `TERM_PROGRAM`, 100×30 cells at 16×36 device pixels, `render.fps=display` and automatic transport. A local page changed a fixed 32 CSS-pixel square every animation tick for one second, paused for a second, then scrolled 1,000 CSS pixels over one second. The trace pairs `PIXEL_KITTY_LOG` with incoming and relayed Kitty headers. Counts include startup and settling and exclude the 1×1 animation capability probe. Bytes are logical RGBA payloads derived from dimensions.
 
-| Presenter | Browser → model | Model output for local mirrors |
+| Presenter in 0.16.4 | Browser → model | Model output for local mirrors |
 | --- | --- | --- |
-| Automatic, logged as `Full`, terminal `Unknown` | 278 full `a=T` transfers via `t=s` | 278 full `t=f` transfers, 1,921,536,000 bytes |
-| Forced `animation` | 1 base image and 276 frame edits, 940,457,176 bytes | 277 full transfers, 1,914,624,000 bytes |
-| Forced `patched` | 1,549 image transfers and 5,676 placements | 267,137,640 pixel bytes across 1,549 files, plus the placements |
+| Automatic, logged as `Full`, terminal `Unknown` | 281 full `a=T` transfers via `t=s` | 281 full `t=f` transfers, 1,942,272,000 bytes |
+| Forced `animation` | 1 base image and 278 frame edits, 947,385,560 bytes | 279 full transfers, 1,928,448,000 bytes |
+| Forced `patched` | 1,547 image transfers and 5,675 placements | 266,214,376 pixel bytes across 1,547 files, plus the placements |
 
-In the animation run, 119 edits of 64×64 pixels accounted for **1.95 MB in and 822.53 MB out**. Each became a 1600×1080 canvas, a 422× expansion. During the scroll, 120 edits were 1582×1018. Cropping those saves only 6.8%. Preserving all known rectangles would have cut the animation run's payload by 50.9% and saved zero bytes on automatic.
+In animation mode, 120 edits of 64×64 pixels expanded from **1.97 MB to 829.44 MB**. Each became a 1600×1080 canvas, a 422× expansion. The 1582×1018 scrolling updates covered 93.2% of the canvas. Preserving the rectangles would have saved 50.9% across the animation run, 6.8% per scrolling update and zero bytes on automatic.
 
-### What Runner spent
+### Where automatic scrolling spends time
+
+A temporary probe connected the release model to a real [`TerminalMirror`](../../crates/runner-terminal/src/terminal.rs) via an in-process frame sink. A graphics observer fetched the visible pixels and performed the [in-place Accelerate conversion](../../crates/runner-app/src/surfaces/files/image.rs). After publication, a separate worker allocated a shared BGRA8 texture and called `replaceRegion` for each generation, matching the large-image operations in `gpui_platform_apple` 0.3.0. The tables report nearest-rank percentiles of elapsed time through the offscreen upload. The probe omits Runner's input routing, daemon socket, GPUI scheduling, atlas bookkeeping, GPU completion and display presentation.
+
+**Wheel response.** Three fresh automatic runs used a static scrolling page with a grayscale ramp repeating every 8 CSS pixels. Each run injected 24 SGR pixel wheel events at (800,600), 317 ms apart, reversing every six events. The first image header read from the PTY after each input corresponded to a changed frame in all 72 cases. The probe checked for a change of at least four intensity levels at any of three device-pixel positions on the ramp, (90,550), (90,750) and (90,900). The mirror replayed all 899 replacements without a resync, using the original relay headers.
+
+| Interval for the 72 first responses | Median | p95 |
+| --- | ---: | ---: |
+| PTY wheel write to receipt of the first changed image command | 17.01 ms | 21.51 ms |
+| Model scan start through relay return | 2.71 ms | 3.06 ms |
+| Model scan start through mirror commit, including the relay | 3.94 ms | 4.39 ms |
+| Model scan start through offscreen Metal upload return, including the above processing | 5.31 ms | 5.92 ms |
+
+The last three rows share a start time. The first row includes browser input handling, production and PTY delivery, which a faster relay cannot directly shorten. These isolated wheel events leave time to drain between inputs. Sustained lag, queueing and time to visible movement still need a native trace.
+
+**Exact file length.** Four more automatic runs on the original page produced 573 replacements. Every one included `CSI ? 2026 h`, cursor home, the image and `CSI ? 2026 l` in the same relayed output. The median interval between updates was about 16.7 ms here, versus 8 ms in the 281-image capture. Compare within runs. For each group of four, the probe used the original header, added `S=6912000` twice, then used the original again. It reversed this order on alternate runs. After 16 warmups per run, the next 124 frames gave 248 samples per variant.
+
+| Stage, median / p95 | Original header | With `S=` |
+| --- | ---: | ---: |
+| Frame enqueue to mirror preparation callback, including file replay | 0.489 / 0.684 ms | 0.494 / 0.693 ms |
+| Pixel fetch and copy | 0.112 / 0.140 ms | 0.110 / 0.146 ms |
+| RGBA → BGRA | 0.114 / 0.144 ms | 0.113 / 0.151 ms |
+| Offscreen texture allocation and upload | 0.748 / 1.053 ms | 0.747 / 1.051 ms |
+
+[`S=` selects an exact read](../../vendor/libghostty-vt/src/terminal/kitty/graphics_image.zig) and makes truncation detectable. This trace showed no consistent speedup. Forwarding original commands removes the Runner file and its generated header entirely.
+
+### Synthetic relay costs
 
 A separate release probe (Rust 1.100.1, Zig 0.17.1) timed `scan_output_for_graphics` through the return of `feed_graphics_items` with a fresh model, a prewritten raw `t=f` source per size and a new relay file per operation. Each row used four warmups and 32 samples with the same image ID and RGBA data. Edits overwrote frame 1. File lengths were checked outside the timed interval. The canvas matches the existing 1648×1200 benchmark.
 
@@ -38,82 +85,96 @@ A separate release probe (Rust 1.100.1, Zig 0.17.1) timed `scan_output_for_graph
 Two controls narrow the diagnosis.
 
 - One burst of 48 identical `a=p,i=1,p=1,C=1` placements took a median 0.097 ms with one stored 1×1 image, 0.562 ms with 128 and 1.971 ms with 512 (50 samples each). The p95 at 512 images was 2.085 ms.
-- With a resident 1600×1080 buffer, the median producer time was 0.440 ms for `RelayStore::write_handoff` and 0.379 ms for the Unix shared-memory helper (40 interleaved samples each, cleanup excluded). Shared memory merits testing for write volume. The 0.061 ms difference alone does not explain the reported lag.
+- With a resident 1600×1080 buffer, the median producer time was 0.440 ms for `RelayStore::write_handoff` and 0.379 ms for the Unix shared-memory helper (40 interleaved samples each, cleanup excluded). The 0.061 ms difference alone does not explain the reported lag.
 
-These probes stop before socket delivery, mirror replay, GPU upload and presentation. They measure amplification and CPU-side elapsed time. The dominant source of visible latency remains unmeasured. In particular, file lengths cannot establish physical SSD writes.
+These synthetic timings end at the model. The full replacement reads a source file, whereas the browser sent shared memory. File lengths cannot establish physical SSD writes.
 
-## Scope
+## Viewer-owned graphics
 
-Keep the [local terminal contract](../guide/concepts/sessions.md) and [Kitty frame semantics](https://sw.kovidgoyal.net/kitty/graphics-protocol/#transferring-animation-frame-data). Only runnerd reads program-supplied media and replies to the PTY. Local mirrors reproduce ordered state and tick their own animations. Companions receive text only. Preserve the snapshot format, storage limits, pixel geometry, input, z-order, clipping, alpha, scrollback and synchronized output. No new UI, preferences, guide changes or CLI flags.
+Follow the division of work in [Herdr's desktop relay](https://github.com/herdrdev/herdr-core/blob/2df14d7dde7cbe1160e536e544d3c96f52bd3225/crates/herdr-core/src/relay.rs#L1-L18) and [desktop terminal](https://github.com/herdrdev/herdr-app/blob/3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885/src/terminal.rs#L679-L705). Use Runner's existing terminal connection, local mirror and GPUI renderer.
 
-Do not change `TERM_PROGRAM`, force a browser presenter or add a direct browser channel. [#1492](https://github.com/yicheng47/runner/issues/1492) was dropped in favor of [#1595](https://github.com/yicheng47/runner/issues/1595). Any program speaking Kitty should benefit.
-
-## Implementation phases
-
-### 1. Measure the same work on both builds
-
-Extend [`kitty_transport_end_to_end_benchmark`](../../crates/runner-app/src/terminal/element.rs) with the workloads and counters below. Run the same harness against the base and each candidate. Use a common monotonic time base across processes and test-only counters. Log no payloads or paths. Make a unique frame number visible in the fixture so repeats, losses and stale final paints are distinguishable. Record separately when the producer issued a command, when runnerd published it, when the mirror finished applying it, when the texture was ready and when the pane painted that generation. A paint event measures submission. Use native capture to measure presentation.
-
-### 2. Reduce work in runnerd
-
-**Decide visibility before copying.** [`ingest_output_for_launch`](../../crates/runner-daemon/src/session/manager/output.rs) holds the session lock through model execution. [`push_graphics_frame`](../../crates/runner-daemon/src/session/manager/terminal.rs) filters subscribers only after the files exist. Pass whether any subscriber is local and visible with the graphics burst, under that same lock. Several panes can share a single mirror subscription.
-
-With no visible local subscriber, still execute every command, process effects and replies, maintain chunk state and retire replaced or evicted handoffs. Skip pixel extraction and file creation. Return ordered text including VT cancellation boundaries and signal skipped graphics to the manager. Mark hidden locals via `graphics_skipped` so the existing visibility transition queues one resync. A pure query or unfinished chunk alone needs none. Preserve sequence accounting and suppress empty output. With any visible local subscriber, create one immutable handoff for all local readers and keep the existing hidden and companion filtering.
-
-**Copy only what the relay sends.** [`kitty_image_pixels` and `kitty_image_frame_pixels`](../../crates/runner-terminal/src/vt/terminal.rs) copy the whole FFI slice. [`normalize_relay_pixels`](../../crates/runner-terminal/src/kitty/transport.rs) clones RGB/RGBA a second time for `a=t/T` only. Write straight from a validated borrow for RGB/RGBA, confined to the synchronous call inside the VT wrapper. This avoids two 6.91 MB copies per 1600×1080 RGBA replacement. Keep gray conversion. For rectangles, copy only packed rows directly from the borrowed frame. No Ghostty pointer may escape the actor or survive another mutation. Keep owned pixels for asynchronous consumers.
-
-**Relay the final edited pixels.** In [`KittyRelay::process_command`](../../crates/runner-terminal/src/kitty/relay.rs), retain the first header's format and `x,y,s,v` alongside the resolved target and `r` in per-screen `PendingKind::Frame`. Continuations may omit the action. Use the existing successful-completion, eviction and deletion decisions. [Ghostty](../../vendor/libghostty-vt/src/terminal/kitty/graphics_exec.zig) edits RGBA in place. A non-displayed frame can change without advancing the displayed image generation.
-
-| Completed operation | Mirror command |
+| Component | Responsibility |
 | --- | --- |
-| Existing frame, reliable raw dimensions, nonempty clipped region | Read that frame **after** composition. Emit `a=f,i=<resolved>,r=<frame>,X=1,f=32,x=<left>,y=<top>,s=<width>,v=<height>,z=<gap>,t=f,q=2` with the private file reference. Overwrite applies the already blended result exactly once. |
-| New frame, PNG with decoded dimensions, ambiguous metadata, conversion that could change other pixels, or empty intersection | Keep the full resulting frame and effective gap. PNG dimensions come from the decoder. A fully clipped edit can still change timing. |
-| Image replacement, placement, seek, compose, delete, rejection or incomplete transmission | Preserve the existing action and ordering. Never reinterpret a replacement as a frame edit. |
+| Program | Send standard Kitty commands and provide the image data. Keep the browser's default presenter and environment. |
+| `runnerd` | Own the running process, PTY, text terminal, snapshots and ordered delivery. Route graphics to one local desktop attachment. Keep companion and other subscribers text-only. |
+| Desktop `TerminalMirror` | Execute Kitty commands, read the original media once, reply to graphics requests and own images, frames, placements and eviction. |
+| Visible pane | Draw the mirror's current state with the existing texture preparation, clipping, alpha, z-order and synchronized output handling. |
 
-Validate the full source length and checked stride. After checking the origin, clip width and height against the remaining canvas extent. Pack exactly `4 × width × height` bytes. Preserve the effective gap, encoding zero as `z=-1`. Use the full-frame path on uncertain bounds. If accepted data cannot be exported, trigger graphics resync. Preserve atomic private files, two-second retirement grace, cleanup, whole commands within the 1 MiB output limit and missing-handoff recovery.
+### One mirror per session
 
-**Avoid inventory scans for simple placements.** The relay currently builds two maps of every image for each command and reconciles the store on mutation. For an ordinary explicit-ID `a=p,C=1` with no pending load or rebind, use the target lookup and storage mutation result. Execute the original command in Ghostty, which still handles pin and orphan cleanup. Skip image enumeration only where image membership and frame ownership cannot change. Retain the general path for ambiguous cases and compare both paths in tests.
+[Assigning a chat](../../crates/runner-core/src/pane_layout.rs) moves it between panes. When the same chat is selected in two windows, [the secondary normally shows a placeholder](../arch/arch.md#36-surface-hierarchy--project--window--tab--pane). The desktop [`TerminalBridge`](../../crates/runner-terminal/src/terminal.rs) already shares one mirror per session. The benchmark's two independent subscribers exercise the daemon API.
 
-### 3. Coalesce presentation only where the trace shows a backlog
+Use the local desktop attachment's subscriber identity for graphics. Keep the same owner across focus changes, pane moves, hidden tabs and changes to who controls input. A second subscriber cannot consume the same temporary media or send another answer. Invalidate ownership on detach or session replacement and reject late replies from the old attachment. A fresh owner receives only new commands after its snapshot boundary.
 
-[`MirrorActor::drain_mailbox_slice`](../../crates/runner-terminal/src/terminal.rs) already wakes viewers once per slice of up to eight frames. A visible local mirror can still publish and synchronously [prepare missing textures](../../crates/runner-app/src/terminal/graphics.rs) for each output in that slice. Keep the remote `coalesce_bursts` switch separate because it disables graphics.
+A hidden owner continues to apply commands, consume temporary media and answer queries. Skip texture preparation, animation ticks and paint until visible again. This costs decoding work while hidden, but preserves the base for later edits. Remove the hidden graphics skip and catch-up snapshot for this path. With no owner, keep the text session running without advertising graphics support or opening media. Check what happens to unread temporary objects if a producer keeps streaming after detach.
 
-If several generations are being prepared per paint, combine only consecutive, already queued graphics updates with the same presentation target. Start with frame edits and same-size replacements for one visible image in the same mirror and screen lineage. Apply **every** VT operation in order. A later patch can depend on any earlier one. Defer the expensive pixel fetch, conversion and viewport publication together until the last eligible update in the slice. Never wait for a second update. Keep the last complete snapshot and its textures pinned until the new snapshot is ready.
+### Forward original commands
 
-The browser's automatic trace opens synchronized output (`CSI ? 2026 h`) ahead of the image. Count eligible batches in that trace before doing this work. Flush before mixed text, placement or geometry changes, screen changes, image deletion, animation control, synchronized-output boundaries, resize, visibility changes, deadlines and end of slice. Preserve an existing DEC 2026 hold through its release or timeout. On failed replay, overflow or reattach, discard pending presentation and recover through the existing resync path. Keep sequence, metadata and input observations current. Preserve the prepare → publish → commit order, outstanding prepaint reservations, per-pane fallback and atlas release. If the trace shows a single preparation per paint, omit this phase.
+Keep the plain output fast path in [session ingestion](../../crates/runner-daemon/src/session/manager/output.rs). Use the existing [scanner](../../crates/runner-terminal/src/kitty/scanner.rs) to separate graphics for routing. Preserve the order of text, cursor movement, Kitty commands, synchronized output boundaries and resize events. Preserve VT cancellation when stripping a command. Keep partial commands and media references out of text snapshots, companion output and logs.
 
-### 4. Decide on transport and GPU work from the measurements
+Disable image storage in the [daemon model](../../crates/runner-terminal/src/terminal/model.rs). Remove the production pixel relay, file store, image inventory comparisons, command rewriting and mirror checks for missing relay files. Forward the original command bytes unchanged to the owner. A small frame edit stays small. A shared memory transfer carries the program's reference directly. Inline data still crosses the socket. Split large commands into bounded ordered chunks that fit the transport and mirror queue, preserving parser state across chunks. Never resume an interrupted image transfer on a different owner.
 
-- **Whole-image writes.** At 1600×1080 and 120 replacements/s the relay produces 829 MB/s of logical pixel data. Re-run the existing single-reader `t=s` comparison at 60 and 120 Hz and record actual process write counters and memory. Keep private `t=f` in production for this change. [Ghostty unlinks a shared object on read](../../vendor/libghostty-vt/src/terminal/kitty/graphics_image.zig), so a second reader can miss it. The benchmark helper also lacks cleanup for unread objects. If writes remain the limiting cost, bring back a separate design for bounded ownership, late readers, crash cleanup and portable fallback before changing the medium. This draft leaves visible whole-image file volume unchanged.
-- **GPU uploads.** Runner now pins [GPUI 0.3.0](../../crates/runner-app/Cargo.toml). `Window::paint_image` keys by image ID and frame index. Apple's `MetalAtlas` dedicates a texture when either side exceeds 512 px. A new painted `RenderImage` can still require a full upload after a small relay edit. The macOS color conversion [already uses Accelerate in place](../../crates/runner-app/src/surfaces/files/image.rs). `paint_surface` accepts bi-planar YCbCr on this backend and cannot preserve Kitty RGBA. Profile native allocation and upload before proposing a new renderer. Never overwrite pixels referenced by another window or an in-flight frame.
+Configure the local mirror's VT with the current model's 320,000,000-byte limit per screen and media policy, including inline data, regular files, temporary files and Unix shared memory where supported. Preserve the existing file restrictions. Use the same configuration after restoring a text snapshot. Do not enable local file access for remote sessions. Keep the existing renderer and scheduling for this change.
 
-## Verification
+### Replies and cursor position
 
-### Paired measurements and proposed acceptance criteria
+Only the current mirror may answer a Kitty request. Return these answers through the [PTY reply path](../../crates/runner-daemon/src/session/manager/terminal.rs), separate from user input. Leave unrelated host callbacks in the daemon. A program can probe graphics and immediately request device attributes to tell when the probe has finished. A daemon answer that overtakes the graphics answer can make a working viewer look unsupported.
 
-Use the same machine, power mode, display rate, pane geometry, producer version, page, build profile and capture settings. Alternate base and candidate for three pairs per workload. Report each run and compare the median of each build's run-level results. Keep the existing 90-frame control. For the new sustained streams separate cold start, ten seconds of steady updates after warmup, and drain after stop. Record p50/p95 per stage, unique generations presented, repeats, blanks, queue depth, resyncs, logical and OS-reported writes, CPU and peak and settled footprint per process. Measure input to visible response with a numbered input echoed into the next rendered frame. Record the capture rate and clock resolution.
+Preserve reply order for a pending probe and subsequent device reports. Release waiting reports on completion even if the command produced no reply, and bound the wait on timeout or disconnect. Do not hold the session lock while waiting or require a round trip for every silent `q=2` frame. Verify that the browser still selects the measured automatic path.
 
-| Workload | Pass condition |
+**Compatibility check before rollout.** The browser used `C=1`, which leaves the cursor in place. [Other image placements can advance the cursor and scroll the terminal](../../vendor/libghostty-vt/src/terminal/kitty/graphics_exec.zig). A text-only daemon may then put following text or report the cursor in a different place from the viewer. Test both modes with trailing text, a cursor position request and a fresh attach. Resolve any mismatch before shipping. The browser trace alone cannot establish terminal compatibility.
+
+## Verification for #1548
+
+Keep the spec and implementation together on `fix/1548-kitty-streaming`. Use `Refs #1548` until the native targets below are demonstrated. The session manager and protocol changes need core review.
+
+Update the [English](../guide/concepts/sessions.md#images-and-pixel-mouse) and [Chinese](../guide/zh-CN/concepts/sessions.md) session guides, [session architecture](../arch/arch.md#55-sessions-outlive-views-terminals-outlive-panes), [terminal architecture notes](../tech/libghostty-vt.md#kitty-graphics-pixel-geometry-and-visibility-signaling) and [TERM-GFX-01](../tests/regression/terminal.md) in the implementation PR. Keep separate checks for returning to a retained mirror and reopening a session with a fresh mirror.
+
+### Comparable measurements
+
+Use the first implementation commit on the branch for fixtures, counters and extensions to [`kitty_transport_end_to_end_benchmark`](../../crates/runner-app/src/terminal/element.rs) on the unchanged relay. Record the base and instrumented commit IDs and retain the release binary. Apply the viewer change in subsequent commits. Keep fixtures, counters and flags comparable. Rebuild both if the base or instrumentation changes.
+
+Alternate three baseline and candidate pairs on the same machine, power mode, display, pane geometry, producer version, page and capture settings. Separate startup, ten seconds of steady updates after warmup and drain after stop. Use a monotonic clock and a visible frame number to correlate PTY output, daemon routing, socket receipt, mirror processing, [texture preparation](../../crates/runner-app/src/terminal/graphics.rs), publication and paint. Log no media paths or payloads. Report individual runs and medians across runs, p50/p95 per stage, unique frames, preparations per paint, queue depth, resyncs, CPU, logical bytes, OS writes and peak and settled memory per process.
+
+### Automated and headless checks
+
+The headless harness ends at paint submission. It cannot measure presentation or wheel-to-visible latency.
+
+| Workload | Required result |
 | --- | --- |
-| Existing 30 Hz release fixture, one and two local subscribers | Match the historical 90/90 distinct exact paints per subscriber with no blank or fallback. The current test only asserts ≥80 distinct paints. One file per transfer independent of viewer count. |
-| 1648×1200 RGBA at 60 Hz, 64×64 and full-width 64-row edits | Exactly 16,384 and 421,888 relay bytes per eligible edit. No full-canvas extraction. At least 50% lower p95 model time for the small edit. |
-| 48 placements with 128 and 512 stored images | No full image enumerations for eligible placements. At least 50% lower p95 burst time at 512. |
-| Full replacements and near-full scrolling at 60 Hz on a display sustaining 60 Hz | At least 57 distinct visible updates/s for the paced fixture. Reduce p95 producer-to-paint time or combined CPU per distinct paint by at least 10% for full replacements. Allow at most 5% regression in either metric or p95 input latency across workloads. |
-| Automatic browser, repeated scroll and stop on the same page | Measure wheel-to-visible movement and stop-to-stable time using timestamped inputs and native capture. Improve p95 wheel latency by ≥15% or keep it within two display intervals if already there. No backwards movement after settling. |
-| 120 Hz producer, including when the display is slower | No growing backlog, no blank after first paint, no stale reversal and no normal-load resync. Final marker visible within two display intervals of the last accepted update. Report display-limited cadence separately. |
-| Hidden, detached or companion-only during writes | Zero new pixel handoff files. Text and replies remain ordered. A returning hidden subscriber resyncs once and shows the correct final image. |
+| 30 Hz release control with one local owner, then an additional text subscriber | 90/90 distinct exact paints on the owner, no blanks or fallback. Check the count explicitly. The second subscriber gets ordered text, no media and no reply rights. |
+| Automatic 1600×1080 replacements at 60 and 120 Hz, cursor home inside DEC 2026 | One read of the producer's shared memory per transfer by the mirror. Zero daemon media reads, decoded images or Runner pixel files. Correct final frame. |
+| Inline, file, temporary file and shared memory, including chunked uploads and large inline commands | Verify pixels, permissions, single consumption, bounded queues and cleanup. Exercise invalid media, oversize commands, interrupted sequences and detach mid-transfer. No media references reach a companion. |
+| Animation edits, placements, compose, delete, eviction and both screens | Match a single VT fed the original stream for pixels, frame timing, cursor, placements and replies. Include small edits, alpha, clipping, image numbers and Unicode placeholders. |
+| Hidden tab, pane move, duplicate window, repeated attach, disconnect and launch replacement | A retained mirror applies all updates without hidden texture work. A fresh mirror starts empty, ignores edits with no base according to Kitty semantics and recovers on a new full image. No stale replies or replay of consumed media. |
+| Graphics probe followed by device reports, silent frames, no owner and owner timeout | Correct answer order and count. No indefinite wait, duplicate reply or false support when detached. Test cursor movement and scrolling against daemon text, companion text and a restored snapshot. |
 
-These are proposed targets. A failed target calls for a trace of the slow stage before widening scope. Keep the issue open if the automatic browser workload still lags even when synthetic throughput passes.
-
-### Automated and live checks
-
-1. Extend [relay parity tests](../../crates/runner-terminal/src/kitty/relay.rs) to compare every frame's bytes and gap, placements and replies after overlapping and disjoint edits, alpha blend, right/bottom clipping, off-canvas gap-only changes, raw/zlib, PNG fallback, `I=` resolution, chunk continuation, non-current frame edits, append, compose, seek, deletion, eviction and replacement. Verify surrounding pixels, exact handoff length and final state after snapshot restore.
-2. Exercise [daemon filtering](../../crates/runner-daemon/src/session/manager/terminal/tests.rs) across zero, one and two visible locals, hidden and companion mixes, visibility changes mid-upload, failed writes, missing files, rebind and both screens. Test an interrupted VT sequence and text on both sides of a command. Check the two-second reaper and session cleanup after sustained bursts.
-3. If presentation changes, force a backlog and an interrupted slice in [mirror tests](../../crates/runner-terminal/src/terminal/tests.rs). Run the [texture lifetime, replacement, hold and crop tests](../../crates/runner-app/src/terminal/element.rs) with two windows including a delayed paint. Assert exact final pixels and no stale completion after resync. Run scoped crate tests, workspace Clippy and the paired Unix benchmark. Stress changed tests that wait on real workers per the [agent guide](../../AGENTS.md#engineering-conventions).
+Run scoped terminal, daemon and app tests, workspace Clippy and the paired release benchmark. Stress changed tests that wait on real workers per the [agent guide](../../AGENTS.md#engineering-conventions).
 
 ```sh
 cargo test --release -p runner-app --lib terminal::element::tests::kitty_transport_end_to_end_benchmark -- --exact --ignored --nocapture
 ```
 
-4. In the locked development app run [TERM-GFX-01](../tests/regression/terminal.md) for image placement, synchronized resize, animation, Keep/reopen, hidden return, two viewers and companion text-only behavior. On Apple Silicon repeat the page with automatic, animation and patched presenters. Include manual wheel reversals, rapid stops, hover, typing in an adjacent shell and a two-window run. Confirm the actual transport and presenter in each run. Record native screen evidence and compare with the same producer in a native Kitty-capable terminal as a control. Check Windows and Linux file handoff, rendering and return from hidden on their native backends.
-5. Record results in `docs/tests/runs/1548-kitty-streaming-<platform>.md` with candidate identity, fixture, command lines and distinct Passed, Failed, Blocked and Skipped results. The session-manager changes require core review.
+### Native QA
+
+Run the applicable [TERM-GFX-01](../tests/regression/terminal.md) checks in the locked development app. Check placement, pixel geometry, alpha, animations, synchronized resize, hover, adjacent shell responsiveness and companion text-only behavior. Verify a one-time image survives tab switches and a pane move. Quit with **Keep running** and reopen. Confirm the same process and text history return, the old image is absent and a newly sent image displays correctly. Repeat with a paused browser, a streaming browser and a fresh full redraw. Check temporary resource growth during detach. Cover supported media, hidden return and reconnect on macOS, Windows and Linux. Record build identities, fixtures, commands, evidence and separate Passed, Failed, Blocked and Skipped results in `docs/tests/runs/1548-kitty-streaming-<platform>.md`.
+
+On Apple Silicon, repeat the automatic 0.16.4 page with isolated wheel inputs, sustained scrolling and rapid reversals. Verify the actual presenter and medium. Compare a native Kitty-capable terminal using the same producer. Also exercise forced animation and patched modes. Timestamp input, PTY write, first changed command, mirror publication, Metal allocation and upload, submission and first visible movement. Record capture resolution, actual producer and display rates, stop-to-stable time, skipped generations and final-frame delay. Mark insufficient capture resolution inconclusive.
+
+### Issue-level targets
+
+Reserve `Fixes #1548` for native results against the original instrumented baseline. If scrolling still lags, use the trace to distinguish browser turnaround, transport, queued work, unpainted texture preparation and GPU or display time before adding another optimization.
+
+| Workload | Target |
+| --- | --- |
+| Full replacements and near-full scrolling at a sustained 60 Hz | At least 57 distinct visible updates/s. For full replacements, improve p95 producer-to-paint time or combined CPU per distinct paint by ≥10%, with neither metric regressing by more than 5%. |
+| Automatic wheel input | Improve p95 wheel-to-visible latency by ≥15%, or keep it within two display intervals if already there. Keep p95 input regressions across workloads within 5%. |
+| 120 Hz producer, including a slower display | No growing queue, blank after first paint, stale reversal or normal-load resync. Show the final marker within two display intervals of the last accepted update. |
+
+## Follow-up: Image persistence
+
+Restore the images the local viewer had already received when the user quits with **Keep running** and reopens the same live session. Keep the saved image data and placements under viewer ownership. Choose the storage format and save timing in the follow-up. Keep per-frame file writes out of the streaming path.
+
+Use the one-time `kitten icat` example as the acceptance test. After the command exits, quit and reopen Runner. The picture should return next to the same text in scrollback without rerunning the command, reading the original file again or waiting for a redraw.
+
+Repeat with text output while the viewer is closed. Restore each image at its updated position only if its original rows still exist and can be identified. Discard stale placements when rows leave history or the session is replaced. Verify that a new full image can replace a restored one. Update the guides and reinstate the image restoration expectation in TERM-GFX-01 when this ships.
