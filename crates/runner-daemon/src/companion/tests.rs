@@ -3932,12 +3932,49 @@ async fn companion_defers_unavailable_snapshot_without_blanking_prior_screen() {
     app.sessions.drain_terminal_workers();
 }
 
+fn run_bounded_git(dir: &std::path::Path, args: &[&str]) {
+    let mut command = std::process::Command::new("git");
+    command
+        .current_dir(dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "user.name=Runner",
+            "-c",
+            "user.email=runner@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    crate::session::process::prepare_headless_fork(&mut command);
+    let output = crate::session::process::run_command_with_timeout(
+        command,
+        crate::files::git::GIT_COMMAND_DEADLINE,
+    )
+    .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", dir.display()));
+    assert!(
+        output.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+}
+
 fn init_git_repo(repo_dir: &std::path::Path) {
     std::fs::create_dir_all(repo_dir).unwrap();
-    crate::files::fixture::git(repo_dir, &["init", "-q", "-b", "main"]);
+    run_bounded_git(repo_dir, &["init", "-q", "-b", "main"]);
     std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
-    crate::files::fixture::git(repo_dir, &["add", "-A"]);
-    crate::files::fixture::git(repo_dir, &["commit", "-q", "-m", "init"]);
+    run_bounded_git(repo_dir, &["add", "-A"]);
+    run_bounded_git(repo_dir, &["commit", "-q", "-m", "init"]);
 }
 
 async fn next_reply(adapter: &mut Adapter) -> serde_json::Value {
@@ -4610,40 +4647,31 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
 
     // Linked worktree with a real auto-base (`main`).
     let feat_wt = main_repo.join(".worktrees/feat-ab");
-    assert!(std::process::Command::new("git")
-        .args([
+    run_bounded_git(
+        &main_repo,
+        &[
             "worktree",
             "add",
             "-q",
             "-b",
             "feat/ab",
-            ".worktrees/feat-ab"
-        ])
-        .current_dir(&main_repo)
-        .status()
-        .unwrap()
-        .success());
+            ".worktrees/feat-ab",
+        ],
+    );
     // Linked worktree on an unrelated branch with no default base (`main` deleted).
-    assert!(std::process::Command::new("git")
-        .args(["branch", "-m", "main", "sole"])
-        .current_dir(&orphan_repo)
-        .status()
-        .unwrap()
-        .success());
+    run_bounded_git(&orphan_repo, &["branch", "-m", "main", "sole"]);
     let orphan_wt = orphan_repo.join(".worktrees/orphan-wt");
-    assert!(std::process::Command::new("git")
-        .args([
+    run_bounded_git(
+        &orphan_repo,
+        &[
             "worktree",
             "add",
             "-q",
             "-b",
             "side",
             ".worktrees/orphan-wt",
-        ])
-        .current_dir(&orphan_repo)
-        .status()
-        .unwrap()
-        .success());
+        ],
+    );
 
     let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
     {
@@ -4686,17 +4714,84 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
     }
 
     // Keep the full per-path deadline for `orphan_wt` and `feat_wt`'s
-    // `worktree_checkout` (1st lookup on `feat_wt`), then shrink it inside
+    // `worktree_checkout` (1st lookup on `feat_wt`), shrink it inside
     // `feat_wt`'s checkout hook so ONLY `worktree_auto_base` (2nd lookup on
-    // `feat_wt`) hits a short timeout.
+    // `feat_wt`) takes the 120 ms deadline, then restore the default as soon as
+    // the auto-base hold is entered.
     let feat_top = runner_core::app_paths::normalize_checkout_path(&feat_wt);
-    let pl = core.files.path_lookup.clone();
+    let pl_shrink = core.files.path_lookup.clone();
     core.files.path_lookup.add_hook(&feat_wt, move || {
-        pl.set_timeout(Duration::from_millis(120));
+        pl_shrink.set_timeout(Duration::from_millis(120));
     });
-    let (ab_entered, ab_release) = core.files.path_lookup.hold_path(&feat_top);
+    let (ab_entered, ab_release) = {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pl_restore = core.files.path_lookup.clone();
+        core.files.path_lookup.add_hook(&feat_top, move || {
+            pl_restore.set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        (entered_rx, release_tx)
+    };
 
-    let backend = Arc::new(super::core::DaemonCore(Arc::downgrade(&core)));
+    // Overview watch setup is tested separately; skip spawning background
+    // `RootWatch` / `git status` threads on temp repos so they cannot race
+    // lookup deadlines or teardown on Windows.
+    struct NoWatchCore(super::core::DaemonCore);
+    impl Core for NoWatchCore {
+        fn overview(&self) -> core::Result<Overview> {
+            self.0.overview()
+        }
+        fn statuses(&self) -> core::Result<BTreeMap<String, SessionStatus>> {
+            self.0.statuses()
+        }
+        fn subscribe(&self) -> core::Result<broadcast::Receiver<crate::events::AppEvent>> {
+            self.0.subscribe()
+        }
+        fn attach(
+            self: Arc<Self>,
+            session: &str,
+            history: usize,
+            channel: u64,
+        ) -> core::Result<super::core::Attachment> {
+            Arc::new(super::core::DaemonCore(self.0 .0.clone())).attach(session, history, channel)
+        }
+        fn resize(
+            &self,
+            session: &str,
+            channel: u64,
+            name: &str,
+            size: (u16, u16),
+            cell_size: (u16, u16),
+            control: Control,
+        ) -> core::Result<()> {
+            self.0
+                .resize(session, channel, name, size, cell_size, control)
+        }
+        fn input(&self, session: &str, channel: u64, bytes: &[u8]) -> core::Result<()> {
+            self.0.input(session, channel, bytes)
+        }
+        fn detach(&self, session: &str, subscriber: u64, channel: u64, release: bool) {
+            self.0.detach(session, subscriber, channel, release)
+        }
+        fn closed_reason(&self, session: &str) -> ClosedReason {
+            self.0.closed_reason(session)
+        }
+        fn release_channel(&self, channel: u64) {
+            self.0.release_channel(channel)
+        }
+        fn sync_overview_watches(
+            &self,
+            _channel: u64,
+            _to_watch: Vec<std::path::PathBuf>,
+            _to_unwatch: Vec<std::path::PathBuf>,
+        ) -> Vec<std::path::PathBuf> {
+            Vec::new()
+        }
+    }
+
+    let backend = Arc::new(NoWatchCore(super::core::DaemonCore(Arc::downgrade(&core))));
     let mut adapter = Adapter::new(backend, 1510, String::new()).unwrap();
     adapter
         .request(serde_json::from_str::<ClientMessage>(r#"{"id":1,"type":"overview"}"#).unwrap())
@@ -4706,6 +4801,7 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
         .await
         .expect("overview returns with auto-base timeout degraded to None");
     assert_eq!(reply["type"], "result");
+    assert_eq!(reply["id"], 1);
     assert!(
         reply["result"]["sessions"]["s-feat-ab"]["checkout"].is_null(),
         "timed-out auto-base must degrade checkout to None: {reply}"
@@ -4721,6 +4817,10 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
     ab_entered
         .recv_timeout(Duration::from_secs(5))
         .expect("auto-base stage was the lookup held");
+    assert_eq!(
+        core.files.path_lookup.timeout(),
+        crate::files::path_lookup::PATH_LOOKUP_DEADLINE
+    );
 
     // Release and confirm recovery restores checkout + autoBase.
     ab_release.send(()).unwrap();
@@ -4728,11 +4828,6 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
         .files
         .path_lookup
         .wait_until_clear(&feat_top, Duration::from_secs(5)));
-    core.files
-        .path_lookup
-        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
-    core.files
-        .set_overview_deadline(super::core::OVERVIEW_DEADLINE);
     adapter
         .request(serde_json::from_str::<ClientMessage>(r#"{"id":2,"type":"overview"}"#).unwrap())
         .await
@@ -4740,6 +4835,8 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
     let recovered = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
         .await
         .expect("recovered overview");
+    assert_eq!(recovered["type"], "result");
+    assert_eq!(recovered["id"], 2);
     assert_eq!(
         recovered["result"]["sessions"]["s-feat-ab"]["checkout"]["status"], "git",
         "{recovered}"
@@ -4748,6 +4845,18 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
         recovered["result"]["sessions"]["s-feat-ab"]["checkout"]["autoBase"], "main",
         "{recovered}"
     );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            while adapter.next(false).await.unwrap().is_some() {}
+            if adapter.is_overview_idle() {
+                break;
+            }
+            adapter.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("overview and watch sync settle before teardown");
+    assert_eq!(core.files.path_lookup.active_entries(), 0);
 }
 
 #[tokio::test]
