@@ -243,7 +243,7 @@ impl RemoteClient {
                 computers.push(remote.computer.clone());
             }
         }
-        computers.sort_by_key(|computer| !computer.is_self);
+        computers.sort_by_key(|computer| (!computer.is_self, !computer.online));
         (signed_in, computers)
     }
 
