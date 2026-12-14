@@ -3,6 +3,15 @@ use crate::file_links::FileLinkRoute;
 use crate::surfaces::files::FilesView;
 use crate::surfaces::side_panel::PanelViewId;
 
+pub(super) fn action_divider() -> Div {
+    div()
+        .flex_none()
+        .mx_1()
+        .w(px(1.))
+        .h(rems(14. / 16.))
+        .bg(theme::border_strong())
+}
+
 impl NativeRoot {
     pub(crate) fn showing_archived_chat(&self) -> bool {
         self.remote_client.is_local() && self.route == AppRoute::ArchivedChat
@@ -536,7 +545,7 @@ impl NativeRoot {
                 .flex_none()
                 .flex()
                 .items_center()
-                .ml_2()
+                .child(action_divider().debug_selector(|| "CHAT_PANEL_DIVIDER".into()))
                 .child(
                     IconButton::new("open-chat-panel", "panel-right-hidden.svg")
                         .size(IconButtonSize::Sm)

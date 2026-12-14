@@ -268,9 +268,18 @@ impl NativeRoot {
                     )
                 });
                 let lifecycle_control = status.is_some().then(|| {
-                    div().flex_none().ml_2().mr_2().child(
-                        runner_app::ui::agent_status::pane_lifecycle_slot(lifecycle_control),
-                    )
+                    let divider = header::action_divider()
+                        .debug_selector(|| "PANE_LIFECYCLE_DIVIDER".into())
+                        .when(lifecycle_control.is_none(), |divider| divider.invisible());
+                    div()
+                        .flex_none()
+                        .ml_2()
+                        .flex()
+                        .items_center()
+                        .child(runner_app::ui::agent_status::pane_lifecycle_slot(
+                            lifecycle_control,
+                        ))
+                        .child(divider)
                 });
                 let target = pane_id.clone();
                 let identity = gpui::container_query(move |size, window, cx| {
