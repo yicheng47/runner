@@ -3680,6 +3680,65 @@ fn every_connection_state_has_a_host_tone_and_a_row_label() {
 }
 
 #[test]
+fn picker_keeps_self_first_and_directory_order_within_online_and_offline_peers() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, _fake, clients) = fixture(&mut cx, temp.path());
+    let window = add_window(&mut cx, &store, temp.path(), "picker-order");
+    clients.update(&mut cx, |clients, _| {
+        clients.computers = vec![
+            Computer {
+                id: "offline".into(),
+                ..Default::default()
+            },
+            Computer {
+                id: "unpaired".into(),
+                online: true,
+                ..Default::default()
+            },
+            Computer {
+                id: "direct".into(),
+                paired: true,
+                lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                    address: "192.168.1.42".into(),
+                    port: 41920,
+                }),
+                ..Default::default()
+            },
+            Computer {
+                id: "self".into(),
+                is_self: true,
+                ..Default::default()
+            },
+            Computer {
+                id: "connected".into(),
+                paired: true,
+                online: true,
+                active_route: Some(runner_core::remote::RouteKind::Tailscale),
+                ..Default::default()
+            },
+        ];
+    });
+    let (_, entries) = window
+        .read_with(&cx, |root, cx| {
+            root.remote_client.switch_computer_entries(cx)
+        })
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.computer.id.as_str())
+            .collect::<Vec<_>>(),
+        ["self", "unpaired", "connected", "offline", "direct"]
+    );
+    assert!(entries[0].current);
+    assert!(entries[1].unpaired);
+    assert!(entries[3].offline);
+    assert!(!entries[4].offline);
+}
+
+#[test]
 fn picker_status_precedes_unpaired_detail_from_directory() {
     for (locale, online, offline) in [
         (
