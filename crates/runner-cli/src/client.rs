@@ -769,6 +769,7 @@ mod remote_tests {
             "remote_enroll_cancel",
             "remote_set_paused",
             "remote_set_lan",
+            "remote_set_tailscale",
             "remote_set_route_priority",
             "remote_set_computer_routes",
             "remote_set_computer_endpoint",

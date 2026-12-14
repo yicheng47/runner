@@ -9,7 +9,7 @@ use crate::companion::core::Core;
 use futures_util::{SinkExt, StreamExt};
 use runner_core::{companion::channel, protocol::terminal::*};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     Mutex as StdMutex,
 };
 use tokio_tungstenite::{
@@ -537,6 +537,9 @@ struct TestCore {
     closed: tokio::sync::Notify,
     action_gate: StdMutex<Option<ActionGate>>,
     feed_gate: StdMutex<Option<ActionGate>>,
+    attach_gate: StdMutex<Option<ActionGate>>,
+    reattach_gate: StdMutex<Option<ActionGate>>,
+    resume_notify: tokio::sync::Notify,
     fork_calls: AtomicU32,
 }
 struct ActionGate {
@@ -688,6 +691,11 @@ impl crate::companion::core::Core for TestCore {
             return core.clone().attach(target, history, channel);
         }
         self.attaches.fetch_add(1, Ordering::Relaxed);
+        let gate = self.attach_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
         if self.stopped.load(Ordering::Relaxed) {
             return Err(crate::companion::core::Failure(
                 c::ErrorCode::NotFound,
@@ -711,7 +719,13 @@ impl crate::companion::core::Core for TestCore {
         if let Some(core) = self.backend.get() {
             return core.reattach_channel(session, subscriber, channel);
         }
+        let gate = self.reattach_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
         self.resumes.fetch_add(1, Ordering::Relaxed);
+        self.resume_notify.notify_waiters();
         Ok(true)
     }
     fn controller_cutoff_seq(&self, session: &str) -> Option<u64> {
@@ -1554,7 +1568,7 @@ async fn a_client_without_credit_does_not_stall_a_second_client() {
         Some(fixture.fingerprint().as_str()),
         "stalled",
         Duration::from_secs(20),
-        false,
+        remote::RouteKind::Relay,
     )
     .await
     .unwrap();
@@ -5285,6 +5299,9 @@ mod lan_route_tests {
     enum DirectBehavior {
         Live,
         Down,
+        DelayedLive(Duration),
+        DelayedDown(Duration),
+        Silent,
         Reject(channel::Reject),
         WrongHostKey,
         StalledAfterOpen(Duration),
@@ -5293,6 +5310,7 @@ mod lan_route_tests {
     #[derive(Clone, Copy)]
     enum RelayOpenBehavior {
         Live,
+        DelayedLive(Duration),
         NotFound,
         Reject(channel::Reject),
         RateLimited(u64),
@@ -5301,9 +5319,11 @@ mod lan_route_tests {
     enum DualCmd {
         RelayOpen(Box<transport::Socket>),
         RelayFrame(u32, Option<Vec<u8>>),
-        DirectOpen(Box<transport::Socket>),
+        DirectOpen(Box<transport::Socket>, RouteKind),
         DisableLan(oneshot::Sender<()>),
         EnableLan(oneshot::Sender<()>),
+        DisableTailscale(oneshot::Sender<()>),
+        EnableTailscale(oneshot::Sender<()>),
         SetPin(Secret, oneshot::Sender<()>),
         UnlockPin(oneshot::Sender<()>),
         RevokeAll(oneshot::Sender<()>),
@@ -5314,6 +5334,7 @@ mod lan_route_tests {
         hosts: StdMutex<Vec<Computer>>,
         lan_addr: std::net::SocketAddr,
         direct_behavior: Arc<StdMutex<DirectBehavior>>,
+        tailscale_behavior: Arc<StdMutex<DirectBehavior>>,
         direct_open_gate: StdMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
         direct_corrupt_rx: StdMutex<Option<oneshot::Receiver<()>>>,
         relay_open_behavior: Arc<StdMutex<RelayOpenBehavior>>,
@@ -5321,8 +5342,32 @@ mod lan_route_tests {
         relay_list_error: Arc<StdMutex<Option<String>>>,
         relay_opened_ids: Arc<StdMutex<Vec<String>>>,
         lan_opened_endpoints: Arc<StdMutex<Vec<DirectEndpoint>>>,
+        tailscale_opened_endpoints: Arc<StdMutex<Vec<DirectEndpoint>>>,
         lan_opens: Arc<AtomicU32>,
+        tailscale_opens: Arc<AtomicU32>,
         relay_opens: Arc<AtomicU32>,
+        in_flight_dials: Arc<AtomicUsize>,
+    }
+
+    struct InFlightGuard(Arc<AtomicUsize>);
+
+    impl InFlightGuard {
+        fn enter(counter: &Arc<AtomicUsize>) -> Self {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(counter))
+        }
+    }
+
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn is_test_tailscale_endpoint(endpoint: &DirectEndpoint) -> bool {
+        endpoint.address.ends_with(".ts.net")
+            || endpoint.address.starts_with("100.")
+            || endpoint.address.starts_with("fd7a:")
     }
 
     impl Service for DualService {
@@ -5343,6 +5388,7 @@ mod lan_route_tests {
         {
             let host_id = host_id.to_owned();
             Box::pin(async move {
+                let _in_flight = InFlightGuard::enter(&self.in_flight_dials);
                 self.relay_opens.fetch_add(1, Ordering::Relaxed);
                 self.relay_opened_ids.lock().unwrap().push(host_id);
                 let behavior = *self.relay_open_behavior.lock().unwrap();
@@ -5377,7 +5423,10 @@ mod lan_route_tests {
                         });
                         Ok((client, None))
                     }
-                    RelayOpenBehavior::Live => {
+                    RelayOpenBehavior::Live | RelayOpenBehavior::DelayedLive(_) => {
+                        if let RelayOpenBehavior::DelayedLive(delay) = behavior {
+                            tokio::time::sleep(delay).await;
+                        }
                         let corrupt_rx = self.relay_corrupt_rx.lock().unwrap().take();
                         let (client, host) = if let Some(corrupt_rx) = corrupt_rx {
                             corruptible_ws_pair(corrupt_rx).await
@@ -5409,20 +5458,50 @@ mod lan_route_tests {
         fn open_direct<'a>(
             &'a self,
             endpoint: &'a DirectEndpoint,
-            _timeout: Duration,
+            timeout: Duration,
         ) -> BoxFuture<'a, std::result::Result<transport::Socket, transport::Failure>> {
             let endpoint = endpoint.clone();
             Box::pin(async move {
-                self.lan_opens.fetch_add(1, Ordering::Relaxed);
-                self.lan_opened_endpoints.lock().unwrap().push(endpoint);
-                let gate = self.direct_open_gate.lock().unwrap().take();
-                if let Some((entered, release)) = gate {
-                    entered.notify_one();
-                    release.notified().await;
+                let _in_flight = InFlightGuard::enter(&self.in_flight_dials);
+                let is_ts = is_test_tailscale_endpoint(&endpoint);
+                let route = if is_ts {
+                    self.tailscale_opens.fetch_add(1, Ordering::Relaxed);
+                    self.tailscale_opened_endpoints
+                        .lock()
+                        .unwrap()
+                        .push(endpoint);
+                    RouteKind::Tailscale
+                } else {
+                    self.lan_opens.fetch_add(1, Ordering::Relaxed);
+                    self.lan_opened_endpoints.lock().unwrap().push(endpoint);
+                    RouteKind::Lan
+                };
+                if !is_ts {
+                    let gate = self.direct_open_gate.lock().unwrap().take();
+                    if let Some((entered, release)) = gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
                 }
-                let behavior = *self.direct_behavior.lock().unwrap();
+                let behavior = if is_ts {
+                    *self.tailscale_behavior.lock().unwrap()
+                } else {
+                    *self.direct_behavior.lock().unwrap()
+                };
                 match behavior {
                     DirectBehavior::Down => Err(transport::Failure::network()),
+                    DirectBehavior::DelayedDown(delay) => {
+                        tokio::time::sleep(delay).await;
+                        Err(transport::Failure::network())
+                    }
+                    DirectBehavior::Silent => {
+                        tokio::time::sleep(timeout).await;
+                        Err(transport::Failure {
+                            code: "timeout".into(),
+                            message: "Direct connection timed out.".into(),
+                            retry: remote::Retry::Backoff,
+                        })
+                    }
                     DirectBehavior::Reject(reject) => {
                         let (client, host) = tokio::io::duplex(64 * 1024);
                         let client = WebSocketStream::from_raw_socket(
@@ -5464,8 +5543,8 @@ mod lan_route_tests {
                         Ok(client)
                     }
                     DirectBehavior::WrongHostKey => {
-                        // A different machine at the same LAN IP answers Noise IK with its own key
-                        // or rejects because it cannot decrypt the initiator's handshake.
+                        // A different machine at the same direct address answers Noise IK with its
+                        // own key or rejects because it cannot decrypt the initiator's handshake.
                         let (client, host) = tokio::io::duplex(64 * 1024);
                         let client = WebSocketStream::from_raw_socket(
                             Box::new(client) as Box<dyn transport::Connection>,
@@ -5488,8 +5567,15 @@ mod lan_route_tests {
                         });
                         Ok(client)
                     }
-                    DirectBehavior::Live => {
-                        let corrupt_rx = self.direct_corrupt_rx.lock().unwrap().take();
+                    DirectBehavior::Live | DirectBehavior::DelayedLive(_) => {
+                        if let DirectBehavior::DelayedLive(delay) = behavior {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let corrupt_rx = if is_ts {
+                            None
+                        } else {
+                            self.direct_corrupt_rx.lock().unwrap().take()
+                        };
                         let (client, host) = if let Some(corrupt_rx) = corrupt_rx {
                             corruptible_ws_pair(corrupt_rx).await
                         } else {
@@ -5509,7 +5595,7 @@ mod lan_route_tests {
                             (client, host)
                         };
                         self.tx
-                            .send(DualCmd::DirectOpen(Box::new(host)))
+                            .send(DualCmd::DirectOpen(Box::new(host), route))
                             .map_err(|_| transport::Failure::network())?;
                         Ok(client)
                     }
@@ -5690,7 +5776,9 @@ mod lan_route_tests {
 
             let lan_addr: std::net::SocketAddr = "192.168.1.42:41920".parse().unwrap();
             let direct_behavior = Arc::new(StdMutex::new(DirectBehavior::Live));
+            let tailscale_behavior = Arc::new(StdMutex::new(DirectBehavior::Live));
             let lan_opens = Arc::new(AtomicU32::new(0));
+            let tailscale_opens = Arc::new(AtomicU32::new(0));
             let relay_opens = Arc::new(AtomicU32::new(0));
             let (tx, mut rx) = mpsc::unbounded_channel();
             let service = Arc::new(DualService {
@@ -5705,6 +5793,7 @@ mod lan_route_tests {
                 }]),
                 lan_addr,
                 direct_behavior: direct_behavior.clone(),
+                tailscale_behavior: tailscale_behavior.clone(),
                 direct_open_gate: StdMutex::new(None),
                 direct_corrupt_rx: StdMutex::new(None),
                 relay_open_behavior: Arc::new(StdMutex::new(RelayOpenBehavior::Live)),
@@ -5712,8 +5801,11 @@ mod lan_route_tests {
                 relay_list_error: Arc::new(StdMutex::new(None)),
                 relay_opened_ids: Arc::new(StdMutex::new(Vec::new())),
                 lan_opened_endpoints: Arc::new(StdMutex::new(Vec::new())),
+                tailscale_opened_endpoints: Arc::new(StdMutex::new(Vec::new())),
                 lan_opens: lan_opens.clone(),
+                tailscale_opens: tailscale_opens.clone(),
                 relay_opens: relay_opens.clone(),
+                in_flight_dials: Arc::new(AtomicUsize::new(0)),
             });
             assert!(client.0.service.set(service.clone()).is_ok());
 
@@ -5740,7 +5832,9 @@ mod lan_route_tests {
             let fixture_pairing_window = pairing_window.clone();
             let host_events = crate::events::EventChannel::new();
             let lan_enabled = Arc::new(AtomicBool::new(true));
+            let tailscale_enabled = Arc::new(AtomicBool::new(false));
             let ep_lan_enabled = lan_enabled.clone();
+            let ep_ts_enabled = tailscale_enabled.clone();
             let endpoint_provider: super::super::super::channels::DirectEndpointProvider =
                 Arc::new(move || {
                     let lan = ep_lan_enabled
@@ -5749,7 +5843,13 @@ mod lan_route_tests {
                             address: "192.168.1.42".into(),
                             port: lan_addr.port(),
                         });
-                    (lan, None)
+                    let tailscale = ep_ts_enabled
+                        .load(Ordering::Acquire)
+                        .then(|| DirectEndpoint {
+                            address: "mac-studio.tail1a2b.ts.net".into(),
+                            port: lan_addr.port(),
+                        });
+                    (lan, tailscale)
                 });
             let mut relay_channels =
                 Channels::new(writes.clone(), companion.clone(), linger.clone());
@@ -5770,14 +5870,18 @@ mod lan_route_tests {
                         cmd = rx.recv() => {
                             let Some(cmd) = cmd else { break };
                             match cmd {
-                                DualCmd::DirectOpen(ws) => {
-                                    let peer_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+                                DualCmd::DirectOpen(ws, route) => {
+                                    let peer_ip: std::net::IpAddr = if route == RouteKind::Tailscale {
+                                        "100.88.14.9".parse().unwrap()
+                                    } else {
+                                        "127.0.0.1".parse().unwrap()
+                                    };
                                     if let Some((og, hg)) = limiter.try_acquire(peer_ip) {
                                         let deadline = Instant::now() + Duration::from_secs(5);
                                         direct_channels.open_direct(
                                             AcceptedDirect {
                                                 stream: *ws,
-                                                route: RouteKind::Lan,
+                                                route,
                                                 deadline,
                                                 binding_cancel: tokio_util::sync::CancellationToken::new(),
                                                 open_guard: og,
@@ -5820,7 +5924,10 @@ mod lan_route_tests {
                                 DualCmd::DisableLan(reply) => {
                                     lan_enabled.store(false, Ordering::Release);
                                     *direct_behavior.lock().unwrap() = DirectBehavior::Down;
-                                    let mut closing = direct_channels.begin_closing(c::ClosingReason::RouteDisabled);
+                                    let mut closing = direct_channels.begin_closing_routes(
+                                        &[RouteKind::Lan],
+                                        c::ClosingReason::RouteDisabled,
+                                    );
                                     while !closing.is_empty() {
                                         let ev = direct_channels.next().await;
                                         if let super::super::super::channels::Event::Finished { channel, .. } = &ev {
@@ -5833,6 +5940,27 @@ mod lan_route_tests {
                                 DualCmd::EnableLan(reply) => {
                                     lan_enabled.store(true, Ordering::Release);
                                     *direct_behavior.lock().unwrap() = DirectBehavior::Live;
+                                    let _ = reply.send(());
+                                }
+                                DualCmd::DisableTailscale(reply) => {
+                                    tailscale_enabled.store(false, Ordering::Release);
+                                    *tailscale_behavior.lock().unwrap() = DirectBehavior::Down;
+                                    let mut closing = direct_channels.begin_closing_routes(
+                                        &[RouteKind::Tailscale],
+                                        c::ClosingReason::RouteDisabled,
+                                    );
+                                    while !closing.is_empty() {
+                                        let ev = direct_channels.next().await;
+                                        if let super::super::super::channels::Event::Finished { channel, .. } = &ev {
+                                            closing.remove(channel);
+                                        }
+                                        let _ = direct_channels.handle(ev, &mut machine, &pairing_window, &host_dir, &Clock::default(), &host_events);
+                                    }
+                                    let _ = reply.send(());
+                                }
+                                DualCmd::EnableTailscale(reply) => {
+                                    tailscale_enabled.store(true, Ordering::Release);
+                                    *tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
                                     let _ = reply.send(());
                                 }
                                 DualCmd::SetPin(pin, reply) => {
@@ -5927,6 +6055,31 @@ mod lan_route_tests {
 
         fn open_link(&self, with_relay: bool, with_lan: bool) -> Secret {
             self.open_link_with_origin(with_relay, with_lan, "https://relay.invalid")
+        }
+
+        fn open_link_tri(&self, with_lan: bool, with_tailscale: bool, with_relay: bool) -> Secret {
+            let mut routes = Vec::new();
+            if with_lan {
+                routes.push(RouteKind::Lan);
+            }
+            if with_tailscale {
+                routes.push(RouteKind::Tailscale);
+            }
+            if with_relay {
+                routes.push(RouteKind::Relay);
+            }
+            let opened = self.pairing_window.open(chrono::Utc::now(), routes);
+            let link = PairingLink {
+                fingerprint: self.host_fp.clone(),
+                secret: opened.secret,
+                name: Some("Studio".into()),
+                relay_host_id: with_relay.then(|| "2".into()),
+                origin: "https://relay.invalid".into(),
+                lan: with_lan.then(|| "192.168.1.42".into()),
+                tailscale: with_tailscale.then(|| "mac-studio.tail1a2b.ts.net".into()),
+                port: self.service.lan_addr.port(),
+            };
+            link.encode().unwrap()
         }
 
         fn open_link_with_origin(&self, with_relay: bool, with_lan: bool, origin: &str) -> Secret {
@@ -7997,5 +8150,1410 @@ mod lan_route_tests {
                 .as_deref(),
             Some(expected_reconnect_seen.as_str())
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_relay_fallback_500ms_head_start_covers_every_954_case() {
+        let wall = Arc::new(StdMutex::new(chrono::Utc::now()));
+        let fixture = DualFixture::new_with_wall(true, Some(wall.clone())).await;
+        // Enable Tailscale on host and pair with all 3 routes (LAN + Tailscale + Relay).
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::EnableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        let link = fixture.open_link_tri(true, true, true);
+        let paired = fixture.client.pair_link(link).await.unwrap();
+        assert_eq!(
+            paired.available_routes,
+            vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay]
+        );
+        fixture.drop_client_routes();
+
+        let mut events = fixture.client.0.events.subscribe();
+
+        // Case 1: Both LAN and Tailscale are silent -> both start concurrently at t=0,
+        // relay does NOT start before 500ms, starts at exactly 500ms while direct attempts remain in flight,
+        // and connects cleanly on Relay.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::DelayedLive(Duration::from_millis(20));
+        let lan0 = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let ts0 = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay0 = fixture.service.relay_opens.load(Ordering::Relaxed);
+
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.lan_opens.load(Ordering::Relaxed) > lan0
+                && fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts0
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan0 + 1,
+            "LAN must start immediately at t=0"
+        );
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts0 + 1,
+            "Tailscale must start concurrently with LAN at t=0"
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay0,
+            "Relay must not start at t=0"
+        );
+
+        tokio::time::advance(Duration::from_millis(499)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay0,
+            "Relay must not start before 500ms while direct attempts are pending"
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay0 {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay0 + 1,
+            "Relay must start at exactly 500ms"
+        );
+
+        tokio::time::advance(Duration::from_millis(25)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Relay must connect after 500ms head start");
+
+        // Case 2: Tailscale recovers later -> higher-route probe switches from Relay -> Tailscale
+        // via seamless #1263 resume (replaced == true).
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("tailscale")
+                {
+                    assert_eq!(ev.payload["replaced"].as_bool(), Some(true));
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("higher-route probe should switch Relay -> Tailscale");
+
+        // Case 3: Preferred direct connects BEFORE 500ms (Tailscale answers at 150ms while LAN is silent)
+        // -> Relay NEVER starts!
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(150));
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 2, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(160)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("tailscale")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Tailscale must win inside 500ms");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "Tailscale must connect inside 500ms, elapsed={:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before,
+            "Relay must never start when a direct route connects inside 500ms"
+        );
+
+        // Case 3b: Lower direct beats higher direct (Tailscale at 150ms, LAN at 250ms) ->
+        // Tailscale activates first with zero Relay dial, while higher LAN stays in flight and
+        // seamlessly replaces Tailscale at 250ms WITHOUT injecting a network refresh!
+        fixture.drop_client_routes();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.in_flight_dials.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.in_flight_dials.load(Ordering::SeqCst),
+            0,
+            "dropping routes must abort any in-flight higher-route dial"
+        );
+        while events.try_recv().is_ok() {}
+        *fixture.service.direct_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(250));
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(150));
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 20, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.lan_opens.load(Ordering::Relaxed) > lan_before
+                && fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before
+            {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(160)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("tailscale")
+                {
+                    assert!(
+                        ev.payload.get("replaced").is_none(),
+                        "initial Tailscale win must not be marked replaced"
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Tailscale must connect at 150ms");
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before
+        );
+        assert_eq!(
+            fixture.service.in_flight_dials.load(Ordering::SeqCst),
+            1,
+            "higher LAN dial must remain in flight after lower Tailscale connects"
+        );
+        // Advance 110ms (to 270ms) with NO network refresh: LAN completes and replaces Tailscale!
+        tokio::time::advance(Duration::from_millis(110)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    assert_eq!(
+                        ev.payload["replaced"].as_bool(),
+                        Some(true),
+                        "higher LAN finishing inside original deadline must seamlessly replace Tailscale"
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("in-flight LAN dial must replace Tailscale at 250ms without refresh");
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before + 1,
+            "must reuse the original in-flight LAN dial rather than opening a second probe"
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before
+        );
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.in_flight_dials.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+        }
+        assert_eq!(fixture.service.in_flight_dials.load(Ordering::SeqCst), 0);
+
+        // Case 4a: Direct connects AFTER 500ms while Relay is still dialing (Tailscale answers at 650ms,
+        // Relay takes 400ms after starting at 500ms -> would finish at 900ms) -> Tailscale wins at 650ms
+        // and cancels the slower Relay loser!
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(650));
+        *fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::DelayedLive(Duration::from_millis(400));
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 3, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before + 1,
+            "Relay must start at 500ms while Tailscale keeps running"
+        );
+        tokio::time::advance(Duration::from_millis(160)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                {
+                    assert_eq!(
+                        ev.payload["route"].as_str(),
+                        Some("tailscale"),
+                        "Tailscale finishing at 650ms before slow Relay must win"
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Tailscale must win over slower Relay after 500ms");
+        assert!(t0.elapsed() < Duration::from_millis(800));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.in_flight_dials.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.in_flight_dials.load(Ordering::SeqCst),
+            1,
+            "slower Relay loser must be canceled while higher LAN remains in flight"
+        );
+
+        // Case 4b: Relay connects at 520ms while Tailscale finishes at 650ms (LAN silent) ->
+        // Relay becomes the single initial channel at 520ms, Tailscale stays alive through its
+        // original deadline WITHOUT any refresh, and replaces Relay at 650ms via #1263 resume!
+        fixture.drop_client_routes();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.in_flight_dials.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+        }
+        assert_eq!(fixture.service.in_flight_dials.load(Ordering::SeqCst), 0);
+        while events.try_recv().is_ok() {}
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(650));
+        *fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::DelayedLive(Duration::from_millis(20));
+        let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let attaches_before = fixture.core.attaches.load(Ordering::Relaxed);
+        let resumes_before = fixture.core.resumes.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 30, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.lan_opens.load(Ordering::Relaxed) > lan_before
+                && fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before
+            {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before + 1
+        );
+        tokio::time::advance(Duration::from_millis(30)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                {
+                    assert_eq!(ev.payload["route"].as_str(), Some("relay"));
+                    assert!(
+                        ev.payload.get("replaced").is_none(),
+                        "Relay at 520ms must be the single initial channel"
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Relay must connect at 520ms");
+        assert!(
+            t0.elapsed() < Duration::from_millis(600),
+            "Relay should connect around 520ms, elapsed={:?}",
+            t0.elapsed()
+        );
+        // Attach a terminal on Relay at 520ms so we prove #1263 resume on the 650ms Tailscale switch.
+        let attached_term = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.core.attaches.load(Ordering::Relaxed),
+            attaches_before + 1
+        );
+        assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), resumes_before);
+        // Advance 140ms (to ~670ms) with NO network refresh: Tailscale finishes and replaces Relay!
+        tokio::time::advance(Duration::from_millis(140)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                {
+                    assert_eq!(ev.payload["route"].as_str(), Some("tailscale"));
+                    assert_eq!(
+                        ev.payload["replaced"].as_bool(),
+                        Some(true),
+                        "in-flight Tailscale finishing at 650ms must replace Relay without refresh"
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("in-flight Tailscale dial must replace Relay at 650ms without refresh");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "replacement must occur from the original in-flight dial (~650ms), not the 30s probe, elapsed={:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_before + 1,
+            "must finish the single original Tailscale dial rather than opening a second probe"
+        );
+        assert_eq!(
+            fixture.core.attaches.load(Ordering::Relaxed),
+            attaches_before + 1,
+            "switching from Relay to in-flight Tailscale must not trigger a cold re-attach"
+        );
+        // Allow the reattach resume handshake on Tailscale to complete cleanly.
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.core.resumes.load(Ordering::Relaxed) > resumes_before {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.core.resumes.load(Ordering::Relaxed),
+            resumes_before + 1,
+            "switching from Relay to in-flight Tailscale must resume the attached terminal via #1263"
+        );
+        drop(attached_term);
+
+        // Case 5: All preferred direct routes fail BEFORE 500ms (LAN at 50ms, Tailscale at 100ms)
+        // -> Relay starts IMMEDIATELY at 100ms without waiting for 500ms!
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        *fixture.service.direct_behavior.lock().unwrap() =
+            DirectBehavior::DelayedDown(Duration::from_millis(50));
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedDown(Duration::from_millis(100));
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 4, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before,
+            "Relay must wait while Tailscale is still pending at 60ms"
+        );
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before + 1,
+            "Relay must open immediately at ~100ms once all directs fail (before advancing past 110ms)"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Relay must connect immediately at ~100ms once all direct routes fail early");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "immediate Relay fallback must connect well before 500ms, elapsed={:?}",
+            t0.elapsed()
+        );
+        assert_eq!(fixture.service.in_flight_dials.load(Ordering::SeqCst), 0);
+
+        // Case 6: Relay ranked FIRST ([Relay, Lan, Tailscale]) -> zero delay, direct routes not dialed.
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        fixture
+            .priority_tx
+            .send(vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale])
+            .unwrap();
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 5, true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Relay ranked first must connect at t=0");
+        assert_eq!(
+            t0.elapsed(),
+            Duration::ZERO,
+            "Relay ranked first must connect with zero virtual delay"
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before + 1
+        );
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before
+        );
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_before
+        );
+        assert_eq!(fixture.service.in_flight_dials.load(Ordering::SeqCst), 0);
+
+        // Case 7: Relay disabled via per-computer route policy -> Relay skipped even after 500ms!
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        fixture
+            .priority_tx
+            .send(vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay])
+            .unwrap();
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay],
+                    disabled: vec![RouteKind::Relay],
+                },
+            )
+            .await
+            .unwrap();
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(700));
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 6, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(720)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("tailscale")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Tailscale must connect at 700ms with Relay disabled");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before,
+            "Disabled Relay must never be dialed"
+        );
+
+        // Case 8: Signed-out reconnect with known relay_host_id skips Relay past 500ms, AND
+        // higher direct winning cancels lower direct loser cleanly (in_flight_dials == 0).
+        fixture.drop_client_routes();
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy::default(),
+            )
+            .await
+            .unwrap();
+        fixture.status.send(RemoteStatus::default()).unwrap();
+        while events.try_recv().is_ok() {}
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(600));
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 7, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(550)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before,
+            "Signed-out reconnect with known relay_host_id must never dial Relay past 500ms"
+        );
+        tokio::time::advance(Duration::from_millis(70)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("tailscale")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Tailscale must connect at 600ms while signed out");
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before
+        );
+
+        // Loser cleanup when highest route (LAN) wins at 100ms over Silent Tailscale.
+        fixture.drop_client_routes();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.in_flight_dials.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+        }
+        while events.try_recv().is_ok() {}
+        *fixture.service.direct_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(100));
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Silent;
+        let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 8, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.lan_opens.load(Ordering::Relaxed) > lan_before
+                && fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before
+            {
+                break;
+            }
+        }
+        assert_eq!(fixture.service.in_flight_dials.load(Ordering::SeqCst), 2);
+        tokio::time::advance(Duration::from_millis(120)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("LAN must win at 100ms");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.in_flight_dials.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.in_flight_dials.load(Ordering::SeqCst),
+            0,
+            "lower Tailscale loser must be canceled and cleaned up when LAN wins"
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before
+        );
+
+        // Case 9: Concurrent direct success + Relay HTTP 429 preserves Retry-After cooldown on
+        // immediate direct drop (never redialing Relay before expiry).
+        fixture.drop_client_routes();
+        fixture
+            .status
+            .send(RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                origin: "https://relay.invalid".into(),
+                host_id: Some("1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        while events.try_recv().is_ok() {}
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(550));
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::RateLimited(60);
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 9, true)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        // At 500ms Relay starts and immediately hits HTTP 429 (60s cooldown recorded in dial task).
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before + 1
+        );
+        let relay_after_429 = fixture.service.relay_opens.load(Ordering::Relaxed);
+        // At 550ms Tailscale succeeds cleanly while Relay already returned 429.
+        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("tailscale")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Tailscale must connect at 550ms alongside Relay 429");
+        // Immediately drop Tailscale on the same route loop with LAN + Tailscale down and Relay Live.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Down;
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::DisableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        // Wait for reconnect attempt, advance 5s and bump network signal: Relay MUST stay cooled down!
+        *wall.lock().unwrap() += chrono::Duration::seconds(5);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_after_429,
+            "Relay 429 Retry-After received alongside a winning direct dial must survive immediate reconnect"
+        );
+        // Once the 60s cooldown expires, Relay recovers cleanly.
+        *wall.lock().unwrap() += chrono::Duration::seconds(60);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Relay must recover once the preserved 60s cooldown expires");
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_after_429 + 1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn higher_dial_completing_during_pending_attach_or_resume_defers_switch_without_cold_reattach_or_error(
+    ) {
+        let fixture = DualFixture::new(true).await;
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::EnableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        let link = fixture.open_link_tri(true, true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        let mut events = fixture.client.0.events.subscribe();
+
+        // Part 1: Reconnect with an open terminal — Relay connects at 520ms and queues #1263
+        // resume (clearing resume_eligible), while Tailscale completes at 650ms BEFORE Relay's
+        // attach result returns. The higher switch must wait for Relay's resume reply so Switched
+        // sees resume_eligible=true and resumes on Tailscale with zero cold re-attach or Resync.
+        let term = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), 0);
+        while events.try_recv().is_ok() {}
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *fixture.core.reattach_gate.lock().unwrap() = Some(ActionGate {
+            fork_only: false,
+            entered: entered_tx,
+            release: release_rx,
+        });
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(650));
+        *fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::DelayedLive(Duration::from_millis(20));
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+
+        // Disable LAN cleanly so host parks the terminal in LingerStore and client reconnects
+        // immediately over [Tailscale (650ms), Relay (+20ms after 500ms)].
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+        rx.await.unwrap();
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_before + 1
+        );
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before + 1
+        );
+        tokio::time::advance(Duration::from_millis(30)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Relay must connect at 520ms");
+        // Wait until the host is actively executing Relay's #1263 resume attach (held at gate).
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("Relay #1263 resume must reach host reattach_channel")
+            .unwrap();
+
+        // Arm a positive post-Welcome signal for Tailscale, then advance past 650ms WHILE
+        // Relay's resume reply is still held so Tailscale completes IK + Welcome first!
+        let ts_ready = Arc::new(tokio::sync::Notify::new());
+        *fixture
+            .client
+            .0
+            .hooks
+            .tailscale_connected_notify
+            .lock()
+            .unwrap() = Some(ts_ready.clone());
+        let ts_ready_wait = ts_ready.notified();
+        tokio::time::advance(Duration::from_millis(160)).await;
+        tokio::time::timeout(Duration::from_secs(5), ts_ready_wait)
+            .await
+            .expect("Tailscale IK + Welcome must finish while Relay resume is still pending");
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !(ev.name == "remote/connection"
+                    && ev.payload["route"].as_str() == Some("tailscale")),
+                "higher Tailscale switch must wait for Relay's pending #1263 resume: {}",
+                ev.payload
+            );
+        }
+
+        // Release Relay's resume reply: Tailscale switch must fire immediately after and resume
+        // via #1263 with ZERO cold re-attach and ZERO Resync frames.
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("tailscale")
+                {
+                    assert_eq!(ev.payload["replaced"].as_bool(), Some(true));
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("deferred Tailscale switch must fire once Relay resume completes");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = fixture.core.resume_notify.notified();
+                if fixture.core.resumes.load(Ordering::Relaxed) >= 2 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("Tailscale must resume the terminal via #1263");
+        assert_eq!(
+            fixture.core.attaches.load(Ordering::Relaxed),
+            1,
+            "deferring switch during pending resume must prevent cold re-attach"
+        );
+        assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), 2);
+        // Push live output on the resumed stream and confirm the very next frame is Output (never Resync).
+        fixture
+            .core
+            .streams
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .send(TerminalFrame::Output {
+                seq: 1,
+                bytes: b"post-resume".to_vec().into(),
+            })
+            .unwrap();
+        let (term, frame) = receive_terminal(term).await;
+        assert!(
+            matches!(frame, TerminalFrame::Output { ref bytes, .. } if bytes == b"post-resume"),
+            "no Resync frame may be emitted when scrollback-preserving resume succeeds, got {frame:?}"
+        );
+        drop(term);
+
+        // Part 2: Pending initial attach on Relay when higher Tailscale dial completes at 650ms —
+        // initial attach must complete cleanly (no error!) before the deferred switch runs, and
+        // then resume on Tailscale with zero cold re-attach.
+        fixture.drop_client_routes();
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::EnableLan(tx)).unwrap();
+        rx.await.unwrap();
+        while events.try_recv().is_ok() {}
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(650));
+        *fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::DelayedLive(Duration::from_millis(20));
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let attaches_before = fixture.core.attaches.load(Ordering::Relaxed);
+        let resumes_before = fixture.core.resumes.load(Ordering::Relaxed);
+
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 99, true)
+            .await
+            .unwrap();
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(30)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Relay must connect at 520ms for initial attach test");
+
+        let (attach_entered_tx, mut attach_entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (attach_release_tx, attach_release_rx) = std::sync::mpsc::channel();
+        *fixture.core.attach_gate.lock().unwrap() = Some(ActionGate {
+            fork_only: false,
+            entered: attach_entered_tx,
+            release: attach_release_rx,
+        });
+        let client_for_attach = fixture.client.clone();
+        let fp_for_attach = fixture.host_fp.clone();
+        let attach_task = tokio::spawn(async move {
+            client_for_attach
+                .attach(RemoteTerminal {
+                    computer: fp_for_attach,
+                    session: "session".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: true,
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), attach_entered_rx.recv())
+            .await
+            .expect("initial attach must reach host TestCore::attach")
+            .unwrap();
+
+        // Arm a positive post-Welcome signal for Tailscale, then advance past 650ms WHILE
+        // initial attach is still held so Tailscale completes IK + Welcome first!
+        let ts_ready2 = Arc::new(tokio::sync::Notify::new());
+        *fixture
+            .client
+            .0
+            .hooks
+            .tailscale_connected_notify
+            .lock()
+            .unwrap() = Some(ts_ready2.clone());
+        let ts_ready2_wait = ts_ready2.notified();
+        tokio::time::advance(Duration::from_millis(160)).await;
+        tokio::time::timeout(Duration::from_secs(5), ts_ready2_wait)
+            .await
+            .expect("Tailscale IK + Welcome must finish while initial attach is still pending");
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !attach_task.is_finished(),
+            "higher Tailscale dial completing must not fail the pending initial attach"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !(ev.name == "remote/connection"
+                    && ev.payload["route"].as_str() == Some("tailscale")),
+                "higher Tailscale switch must wait for pending initial attach: {}",
+                ev.payload
+            );
+        }
+
+        // Release initial attach: caller receives Ok(attachment), then Tailscale takes over cleanly
+        // via #1263 resume with zero cold re-attach!
+        attach_release_tx.send(()).unwrap();
+        let attached = tokio::time::timeout(Duration::from_secs(5), attach_task)
+            .await
+            .expect("initial attach must finish")
+            .unwrap()
+            .expect("initial attach must succeed without error when higher dial raced it");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("tailscale")
+                {
+                    assert_eq!(ev.payload["replaced"].as_bool(), Some(true));
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("deferred Tailscale switch must complete after initial attach delivers");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = fixture.core.resume_notify.notified();
+                if fixture.core.resumes.load(Ordering::Relaxed) > resumes_before {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("Tailscale switch after initial attach must resume via #1263");
+        assert_eq!(
+            fixture.core.attaches.load(Ordering::Relaxed),
+            attaches_before + 1,
+            "no extra cold re-attach after deferred switch"
+        );
+        assert_eq!(
+            fixture.core.resumes.load(Ordering::Relaxed),
+            resumes_before + 1
+        );
+        fixture
+            .core
+            .streams
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .send(TerminalFrame::Output {
+                seq: 1,
+                bytes: b"after-initial".to_vec().into(),
+            })
+            .unwrap();
+        let (attached, frame) = receive_terminal(attached).await;
+        assert!(
+            matches!(frame, TerminalFrame::Output { ref bytes, .. } if bytes == b"after-initial"),
+            "expected continuous Output without Resync after deferred switch, got {frame:?}"
+        );
+        drop(attached);
+    }
+
+    #[tokio::test]
+    async fn tailscale_account_free_pairing_welcome_learning_override_mismatch_and_route_disabled()
+    {
+        // 1. Account-free Tailscale-only pairing, overview, telemetry, and forget.
+        let signed_out = DualFixture::new(false).await;
+        let (tx, rx) = oneshot::channel();
+        signed_out.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+        rx.await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        signed_out
+            .service
+            .tx
+            .send(DualCmd::EnableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        let link = signed_out.open_link_tri(false, true, false);
+        let paired = signed_out.client.pair_link(link).await.unwrap();
+        assert_eq!(paired.available_routes, vec![RouteKind::Tailscale]);
+        assert_eq!(
+            paired.tailscale_endpoint,
+            Some(DirectEndpoint {
+                address: "mac-studio.tail1a2b.ts.net".into(),
+                port: signed_out.service.lan_addr.port(),
+            })
+        );
+        let overview = signed_out
+            .client
+            .overview(signed_out.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(!overview.sessions.is_empty());
+        assert!(signed_out
+            .recorded_routes
+            .lock()
+            .unwrap()
+            .contains(&RouteKind::Tailscale));
+        signed_out
+            .client
+            .forget(signed_out.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(signed_out.client.computers().await.unwrap().is_empty());
+
+        // Tailscale-only pairing handshake failure must report Tailscale rather than Local network.
+        *signed_out.service.tailscale_behavior.lock().unwrap() = DirectBehavior::WrongHostKey;
+        let fail_link = signed_out.open_link_tri(false, true, false);
+        let err = signed_out.client.pair_link(fail_link).await.unwrap_err();
+        assert!(
+            err.contains("Tailscale"),
+            "Tailscale-only pairing failure must report Tailscale, got: {err}"
+        );
+        assert!(
+            !err.contains("Local network"),
+            "Tailscale-only pairing failure must not mention Local network, got: {err}"
+        );
+        *signed_out.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
+
+        // 2. Paired Relay host auto-learns Welcome.tailscale on reconnect, manual override sticks,
+        //    Tailscale WrongHostKey / UnknownDevice falls through neutrally to Relay, and
+        //    Tailscale RouteDisabled moves cleanly to Relay without RemotePaused.
+        let fixture = DualFixture::new(true).await;
+        let relay_only = fixture.open_link_tri(false, false, true);
+        let paired = fixture.client.pair_link(relay_only).await.unwrap();
+        assert_eq!(paired.tailscale_endpoint, None);
+        fixture.drop_client_routes();
+
+        // Host enables Tailscale (with LAN down); client reconnects over Relay and learns Welcome.tailscale!
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+        rx.await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::EnableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        let listed = fixture.client.computers().await.unwrap();
+        assert_eq!(
+            listed[0].tailscale_endpoint,
+            Some(DirectEndpoint {
+                address: "mac-studio.tail1a2b.ts.net".into(),
+                port: fixture.service.lan_addr.port(),
+            }),
+            "Welcome.tailscale must be auto-learned on reconnect without prompting"
+        );
+
+        // Manual Tailscale endpoint edit sets auto_learned = false and survives subsequent Welcome.
+        fixture
+            .client
+            .set_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Tailscale,
+                Some("100.88.14.99".into()),
+                Some(41925),
+            )
+            .await
+            .unwrap();
+        fixture.drop_client_routes();
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        let listed = fixture.client.computers().await.unwrap();
+        assert_eq!(
+            listed[0].tailscale_endpoint,
+            Some(DirectEndpoint {
+                address: "100.88.14.99".into(),
+                port: 41925,
+            }),
+            "manual Tailscale override must not be overwritten by Welcome.tailscale"
+        );
+        assert_eq!(listed[0].active_route, Some(RouteKind::Tailscale));
+
+        // Direct Tailscale WrongHostKey & UnknownDevice must fall through neutrally to Relay
+        // without deleting ClientKeys.
+        for bad in [
+            DirectBehavior::WrongHostKey,
+            DirectBehavior::Reject(channel::Reject::UnknownDevice),
+        ] {
+            fixture.drop_client_routes();
+            *fixture.service.tailscale_behavior.lock().unwrap() = bad;
+            let overview = fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            assert!(!overview.sessions.is_empty());
+            let listed = fixture.client.computers().await.unwrap();
+            assert_eq!(listed[0].active_route, Some(RouteKind::Relay));
+            assert_eq!(ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(), 1);
+        }
+
+        // Seamless Tailscale -> Relay failover on host DisableTailscale (RouteDisabled).
+        fixture.drop_client_routes();
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
+        let mut events = fixture.client.0.events.subscribe();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("tailscale")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("connected on Tailscale");
+
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::DisableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection" {
+                    assert_eq!(
+                        ev.payload["state"].as_str(),
+                        Some("connected"),
+                        "Tailscale RouteDisabled must seamlessly move to Relay without RemotePaused: {}",
+                        ev.payload
+                    );
+                    if ev.payload["route"].as_str() == Some("relay") {
+                        assert_eq!(ev.payload["replaced"].as_bool(), Some(true));
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("seamless Tailscale -> Relay switch");
     }
 }

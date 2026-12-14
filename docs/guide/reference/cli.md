@@ -287,7 +287,7 @@ Commands:
   overview        Show another computer's projects, tabs, missions and sessions
   login           Connect this computer to your account (interactive terminal required)
   logout          Disconnect this computer and delete its enrollment credential
-  status          Show remote access status, local network listener, and route priority
+  status          Show remote access status, direct listeners (LAN and Tailscale), and route priority
   pin             Set or change the 6-digit relay pairing PIN (interactive terminal required)
   devices         List devices paired with this computer and their active route
   revoke          Revoke a paired device by its fingerprint
@@ -390,7 +390,7 @@ Options:
 ## runner remote status
 
 ```text
-Show remote access status, local network listener, and route priority
+Show remote access status, direct listeners (LAN and Tailscale), and route priority
 
 Usage: runner remote status [OPTIONS]
 

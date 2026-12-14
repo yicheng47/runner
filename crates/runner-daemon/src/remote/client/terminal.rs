@@ -149,6 +149,12 @@ impl Terminals {
     pub fn is_empty(&self) -> bool {
         self.streams.is_empty()
     }
+    pub fn has_pending_attach(&self) -> bool {
+        self.streams.values().any(|stream| {
+            !stream.closed
+                && (stream.requested || stream.assembling.is_some() || !stream.waiting.is_empty())
+        })
+    }
     pub fn attach(
         &mut self,
         config: RemoteTerminal,

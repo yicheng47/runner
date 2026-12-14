@@ -6183,7 +6183,7 @@ async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds()
 
     let direct_listener = handle.direct_listener.as_ref().unwrap();
     assert_eq!(
-        direct_listener.trigger_rebind().await,
+        direct_listener.trigger_rebind().await.lan,
         remote::LanListenerStatus::Off,
         "direct listener must remain Off (lan_enabled=false) until identity/trust restore succeeds"
     );
@@ -6200,7 +6200,7 @@ async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds()
     .expect("LAN listener must activate after identity/trust restore succeeds")
     .unwrap();
     assert_ne!(
-        direct_listener.trigger_rebind().await,
+        direct_listener.trigger_rebind().await.lan,
         remote::LanListenerStatus::Off,
         "actual listener target must be enabled once restore completes"
     );
@@ -6242,7 +6242,8 @@ async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds()
             .as_ref()
             .unwrap()
             .trigger_rebind()
-            .await,
+            .await
+            .lan,
         remote::LanListenerStatus::Off,
         "LAN listener must stay Off while identity/trust restore fails"
     );
@@ -6340,4 +6341,288 @@ async fn pairing_window_reconciles_routes_and_closes_when_last_route_drops() {
         remote::PairingWindowStatus::Closed
     );
     assert!(pairing_window.secret_if_open().is_none());
+
+    // 3. Tailscale-only window closes on Disconnected; LAN + Tailscale retains LAN when Tailscale disables.
+    let mut ts_cfg = direct_config::DirectConfig::default();
+    ts_cfg.set_tailscale(true, Some(41920)).unwrap();
+    machine.status.lan = remote::LanListenerStatus::Off;
+    machine.status.state = remote::RemoteState::Off;
+    machine.status.tailscale = remote::TailscaleListenerStatus::Listening {
+        interface: "utun4".into(),
+        magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+        ipv4: "100.88.14.2".into(),
+        port: 41920,
+    };
+    let _opened = pairing_window.open(Utc::now(), vec![remote::RouteKind::Tailscale]);
+    let gen_before_ts = machine.link_generation;
+    machine.status.tailscale = remote::TailscaleListenerStatus::Disconnected;
+    reconcile_pairing_window(&mut machine, &ts_cfg, &pairing_window, root.path(), &writes)
+        .await
+        .unwrap();
+    assert_eq!(
+        machine.status.pairing_window,
+        remote::PairingWindowStatus::Closed
+    );
+    assert!(pairing_window.secret_if_open().is_none());
+    assert_ne!(machine.link_generation, gen_before_ts);
+
+    ts_cfg.set_lan(true, Some(41920)).unwrap();
+    machine.status.lan = remote::LanListenerStatus::Listening {
+        interface: "en0".into(),
+        ipv4: "192.168.1.42".into(),
+        port: 41920,
+    };
+    machine.status.tailscale = remote::TailscaleListenerStatus::Listening {
+        interface: "utun4".into(),
+        magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+        ipv4: "100.88.14.2".into(),
+        port: 41920,
+    };
+    let opened_both = pairing_window.open(
+        Utc::now(),
+        vec![remote::RouteKind::Lan, remote::RouteKind::Tailscale],
+    );
+    ts_cfg.set_tailscale(false, None).unwrap();
+    machine.status.tailscale = remote::TailscaleListenerStatus::Off;
+    reconcile_pairing_window(&mut machine, &ts_cfg, &pairing_window, root.path(), &writes)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &machine.status.pairing_window,
+        remote::PairingWindowStatus::Open { routes, .. } if routes == &[remote::RouteKind::Lan]
+    ));
+    assert_eq!(
+        pairing_window.secret_if_open().map(|(_, g)| g),
+        Some(opened_both.generation)
+    );
+}
+
+#[tokio::test]
+async fn set_tailscale_creates_identity_when_absent_and_never_replaces_load_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let handle = spawn_with_clock(
+        dir.path().to_path_buf(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    assert!(handle.trust().fingerprint.is_none());
+    let status = handle.set_tailscale(true, Some(41931)).await.unwrap();
+    assert_eq!(status.direct_port, 41931);
+    assert!(status.fingerprint.is_some());
+    assert_eq!(status.fingerprint, handle.trust().fingerprint);
+    let saved = direct_config::DirectConfig::load(dir.path()).unwrap();
+    assert!(saved.tailscale_enabled);
+    assert_eq!(saved.direct_port, 41931);
+
+    let off = handle.set_tailscale(false, None).await.unwrap();
+    assert_eq!(off.tailscale, remote::TailscaleListenerStatus::Off);
+    assert!(off.fingerprint.is_none());
+    handle.shutdown().await;
+
+    // Keychain load error during set_tailscale must never overwrite an existing identity.
+    struct FailingIdentityStore;
+    impl store::SecretStore for FailingIdentityStore {
+        fn get(&self, key: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            if key == "host-identity" {
+                Err("keychain locked")
+            } else {
+                Ok(None)
+            }
+        }
+        fn put(&self, _key: &str, _value: &[u8]) -> store::StoreResult<()> {
+            panic!("set_tailscale must never overwrite identity after a load error");
+        }
+        fn delete(&self, _key: &str) -> store::StoreResult<()> {
+            Ok(())
+        }
+    }
+    let fail_dir = tempfile::tempdir().unwrap();
+    let failing = spawn_with_clock(
+        fail_dir.path().to_path_buf(),
+        Arc::new(FailingIdentityStore),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    let err = failing.set_tailscale(true, None).await.unwrap_err();
+    assert!(!err.is_empty());
+    failing.shutdown().await;
+}
+
+#[tokio::test]
+async fn pausing_relay_with_enabled_but_unavailable_tailscale_sends_paused_and_closes_window() {
+    use runner_core::companion::{
+        channel::{self, BrowserConnect, NoiseKeys, Records},
+        Closing, ClosingReason, HostMessage,
+    };
+
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let hooks = TestHooks {
+        tailscale_disconnected_override: true,
+        ..Default::default()
+    };
+    let handle = spawn_with_signal(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks,
+    );
+    handle.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    handle
+        .start(Some(service.origin.clone()), false)
+        .await
+        .unwrap();
+    until(&handle, |s| {
+        matches!(s.state, RemoteState::Connected { .. })
+    })
+    .await;
+
+    // Enable Tailscale in DirectConfig, while the listener deterministically reports Disconnected.
+    let ts_status = handle.set_tailscale(true, None).await.unwrap();
+    assert_eq!(
+        ts_status.tailscale,
+        remote::TailscaleListenerStatus::Disconnected,
+        "test hook must keep Tailscale enabled in config but not ready"
+    );
+
+    // Open a pairing window (active on Relay only) and attach an authenticated Relay channel.
+    let opened = handle.open_pairing_window().await.unwrap();
+    assert_eq!(opened.routes, vec![remote::RouteKind::Relay]);
+    assert!(handle.pairing_window.secret_if_open().is_some());
+
+    let identity = store::Identity::load(store.as_ref()).unwrap().unwrap();
+    let host_key = identity.host_key().unwrap();
+    let device = remote::HostKey::generate().unwrap();
+    handle
+        .record_paired(device.public.to_vec(), "test".into())
+        .await
+        .unwrap();
+    let (host, peer) = tokio::io::duplex(1024 * 1024);
+    let host = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(host) as Box<dyn transport::Connection>,
+        Role::Client,
+        None,
+    )
+    .await;
+    let mut peer =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+    handle
+        .request(Command::TestSocket(transport::TestSocket(Box::new(host))))
+        .await
+        .unwrap();
+
+    let mut records = tokio::time::timeout(Duration::from_secs(5), async {
+        peer.send(Message::Text(
+            "{\"type\":\"channelOpen\",\"channel\":1}".into(),
+        ))
+        .await
+        .unwrap();
+        let (connect, first) = BrowserConnect::start(
+            NoiseKeys {
+                private: &device.private,
+                fixed_ephemeral: None,
+            },
+            &host_key.public,
+        )
+        .unwrap();
+        peer.send(Message::Binary(channel::wrap(1, &first).into()))
+            .await
+            .unwrap();
+        let Message::Binary(accept) = peer.next().await.unwrap().unwrap() else {
+            panic!("accept required");
+        };
+        let (ch, accept) = channel::unwrap(&accept).unwrap();
+        assert_eq!(ch, 1);
+        let mut records = Records::new(connect.accept(accept).unwrap());
+        records
+            .queue(br#"{"type":"hello","versions":[1],"client":"test","build":"test"}"#.to_vec())
+            .unwrap();
+        peer.send(Message::Binary(
+            channel::wrap(1, &records.next_frame().unwrap().unwrap()).into(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            let Message::Binary(bytes) = peer.next().await.unwrap().unwrap() else {
+                panic!("welcome required");
+            };
+            let (ch, frame) = channel::unwrap(&bytes).unwrap();
+            assert_eq!(ch, 1);
+            if let Some(payload) = records.receive(frame).unwrap() {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["type"],
+                    "welcome"
+                );
+                records.handled();
+                break;
+            }
+        }
+        records
+    })
+    .await
+    .unwrap();
+
+    // Pause Relay while Tailscale is enabled in config but Disconnected -> must send Closing(Paused),
+    // close the pairing window, and invalidate the copied pairing secret!
+    let caller = handle.clone();
+    let pause_task = tokio::spawn(async move { caller.pause(true).await.unwrap() });
+    let mut closing_reason = None;
+    let mut saw_close = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = peer.next().await {
+            match frame.unwrap() {
+                Message::Binary(bytes) => {
+                    let (ch, payload) = channel::unwrap(&bytes).unwrap();
+                    assert_eq!(ch, 1);
+                    if let Some(msg) = records.receive(payload).unwrap() {
+                        let decoded: HostMessage = serde_json::from_slice(&msg).unwrap();
+                        records.handled();
+                        if let HostMessage::Closing(Closing { reason }) = decoded {
+                            closing_reason = Some(reason);
+                        }
+                    }
+                }
+                Message::Close(_) => {
+                    saw_close = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    pause_task.await.unwrap();
+
+    assert!(saw_close, "relay socket must close cleanly on pause");
+    assert_eq!(
+        closing_reason,
+        Some(ClosingReason::Paused),
+        "pausing Relay with only a Disconnected Tailscale toggle must send Closing(Paused), not RouteDisabled"
+    );
+    assert_eq!(
+        handle.status().pairing_window,
+        remote::PairingWindowStatus::Closed,
+        "pausing Relay with no ready direct route must close the pairing window"
+    );
+    assert!(
+        handle.pairing_window.secret_if_open().is_none(),
+        "pairing secret must be invalidated when pausing the last ready route"
+    );
+    handle.shutdown().await;
 }

@@ -5,6 +5,7 @@ use runner_core::{
     remote::{
         Computer, LanListenerStatus, PairingLink, PairingWindowOpen, PairingWindowStatus, QrMatrix,
         RemoteLogout, RemoteState, RemoteStatus, RemoteTrust, RouteKind, Secret,
+        TailscaleListenerStatus,
     },
 };
 use std::io::{BufRead, IsTerminal, Write};
@@ -29,7 +30,7 @@ pub enum RemoteCommand {
     },
     /// Disconnect this computer and delete its enrollment credential.
     Logout,
-    /// Show remote access status, local network listener, and route priority.
+    /// Show remote access status, direct listeners (LAN and Tailscale), and route priority.
     Status,
     /// Set or change the 6-digit relay pairing PIN (interactive terminal required).
     Pin,
@@ -642,7 +643,6 @@ fn format_computer_route(computer: &Computer) -> Option<String> {
     let labels: Vec<&str> = computer
         .available_routes
         .iter()
-        .filter(|route| !matches!(route, RouteKind::Tailscale))
         .map(|route| short_route_label(*route))
         .collect();
     (!labels.is_empty()).then(|| labels.join(" / "))
@@ -689,11 +689,36 @@ fn format_status(s: &RemoteStatus, trust: &RemoteTrust) -> String {
         LanListenerStatus::Error { message } => format!("error: {message}"),
     };
     let _ = writeln!(out, "Local net    {lan}");
+    let tailscale = match &s.tailscale {
+        TailscaleListenerStatus::Off => "off".into(),
+        TailscaleListenerStatus::Listening {
+            interface,
+            magic_dns,
+            ipv4,
+            port,
+        } => {
+            let host_port = if ipv4.contains(':') && !ipv4.starts_with('[') {
+                format!("[{ipv4}]:{port}")
+            } else {
+                format!("{ipv4}:{port}")
+            };
+            match magic_dns {
+                Some(dns) => format!("listening on {dns} ({host_port}, {interface})"),
+                None => format!("listening on {host_port} ({interface})"),
+            }
+        }
+        TailscaleListenerStatus::NotInstalled => "not installed".into(),
+        TailscaleListenerStatus::Disconnected => "disconnected".into(),
+        TailscaleListenerStatus::PortConflict { port, error } => {
+            format!("port {port} in use ({error})")
+        }
+        TailscaleListenerStatus::Error { message } => format!("error: {message}"),
+    };
+    let _ = writeln!(out, "Tailscale    {tailscale}");
     let _ = writeln!(out, "Direct port  {}", s.direct_port);
     let priority: Vec<&str> = s
         .route_priority
         .iter()
-        .filter(|route| !matches!(route, RouteKind::Tailscale))
         .map(|route| match route {
             RouteKind::Lan => "Local network",
             RouteKind::Tailscale => "Tailscale",
@@ -1198,6 +1223,56 @@ mod computer_tests {
             },
         );
         assert!(rendered_locked.contains("PIN          locked — unlock in Settings"));
+
+        let ts_status = RemoteStatus {
+            tailscale: TailscaleListenerStatus::Listening {
+                interface: "utun4".into(),
+                magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                ipv4: "100.88.14.2".into(),
+                port: 41920,
+            },
+            route_priority: RouteKind::default_priority(),
+            ..Default::default()
+        };
+        let rendered_ts = format_status(&ts_status, &RemoteTrust::default());
+        assert!(rendered_ts.contains(
+            "Tailscale    listening on mac-studio.tail1a2b.ts.net (100.88.14.2:41920, utun4)"
+        ));
+        assert!(rendered_ts.contains("Routes       Local network -> Tailscale -> Runner relay"));
+
+        let ts_ipv6_status = RemoteStatus {
+            tailscale: TailscaleListenerStatus::Listening {
+                interface: "utun4".into(),
+                magic_dns: None,
+                ipv4: "fd7a:115c:a1e0::1234".into(),
+                port: 41920,
+            },
+            ..Default::default()
+        };
+        let rendered_ts_v6 = format_status(&ts_ipv6_status, &RemoteTrust::default());
+        assert!(rendered_ts_v6
+            .contains("Tailscale    listening on [fd7a:115c:a1e0::1234]:41920 (utun4)"));
+
+        let ts_computer = Computer {
+            id: "1111 2222 3333 4444 5555".into(),
+            fingerprint: "1111 2222 3333 4444 5555".into(),
+            name: "Mac Studio".into(),
+            available_routes: vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_computer_route(&ts_computer).as_deref(),
+            Some("LAN / Tailscale / Relay")
+        );
+        let ts_active = Computer {
+            active_route: Some(RouteKind::Tailscale),
+            active_rtt_ms: Some(4),
+            ..ts_computer
+        };
+        assert_eq!(
+            format_computer_route(&ts_active).as_deref(),
+            Some("Tailscale · 4 ms")
+        );
     }
 
     #[test]

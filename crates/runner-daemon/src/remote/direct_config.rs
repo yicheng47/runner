@@ -113,6 +113,17 @@ impl DirectConfig {
         Ok(())
     }
 
+    pub fn set_tailscale(&mut self, enabled: bool, port: Option<u16>) -> Result<(), &'static str> {
+        if let Some(port) = port {
+            if port == 0 {
+                return Err("Port must be between 1 and 65535.");
+            }
+            self.direct_port = port;
+        }
+        self.tailscale_enabled = enabled;
+        Ok(())
+    }
+
     pub fn set_route_priority(&mut self, order: Vec<RouteKind>) -> Result<(), &'static str> {
         if order.is_empty() {
             return Err("Route priority must include at least one route.");
@@ -141,7 +152,12 @@ mod tests {
 
         let mut cfg = initial;
         assert!(cfg.set_lan(true, Some(0)).is_err());
+        assert!(cfg.set_tailscale(true, Some(0)).is_err());
         cfg.set_lan(true, Some(41921)).unwrap();
+        cfg.set_tailscale(true, Some(41922)).unwrap();
+        assert!(cfg.lan_enabled);
+        assert!(cfg.tailscale_enabled);
+        assert_eq!(cfg.direct_port, 41922);
         cfg.set_route_priority(vec![RouteKind::Relay, RouteKind::Lan])
             .unwrap();
         assert_eq!(

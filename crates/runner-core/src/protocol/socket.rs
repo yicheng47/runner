@@ -41,6 +41,7 @@ pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration>
         | Request::remote_enroll_cancel { .. }
         | Request::remote_set_paused { .. }
         | Request::remote_set_lan { .. }
+        | Request::remote_set_tailscale { .. }
         | Request::remote_set_route_priority { .. }
         | Request::remote_set_computer_routes { .. }
         | Request::remote_set_computer_endpoint { .. }
@@ -2173,6 +2174,10 @@ mod remote_deadline_tests {
             Request::remote_enroll_cancel {},
             Request::remote_set_paused { paused: false },
             Request::remote_set_lan {
+                enabled: true,
+                port: None,
+            },
+            Request::remote_set_tailscale {
                 enabled: true,
                 port: None,
             },

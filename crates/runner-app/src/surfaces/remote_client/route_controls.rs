@@ -1,8 +1,8 @@
 use super::*;
-use gpui::{anchored, Anchor, AnchoredPositionMode, DragMoveEvent, Render};
+use gpui::{anchored, Anchor, AnchoredPositionMode, DragMoveEvent, Render, WeakEntity};
 use runner_app::ui::{FieldValidation, TextField, Toggle};
 use runner_core::remote::{ComputerRoutePolicy, DirectEndpoint, RouteKind, DEFAULT_DIRECT_PORT};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -43,6 +43,7 @@ pub(crate) struct ComputerRoutesPopover {
     pub(crate) computer_name: String,
     pub(crate) policy: ComputerRoutePolicy,
     pub(crate) lan_endpoint: Option<DirectEndpoint>,
+    pub(crate) tailscale_endpoint: Option<DirectEndpoint>,
     pub(crate) has_relay: bool,
     pub(crate) global_priority: Vec<RouteKind>,
     pub(crate) anchor: Option<Bounds<Pixels>>,
@@ -57,6 +58,10 @@ pub(crate) struct ComputerRoutesPopover {
 pub(crate) struct EditDirectAddressDialog {
     pub(crate) computer_id: String,
     pub(crate) computer_name: String,
+    pub(crate) route: RouteKind,
+    pub(crate) lan_endpoint: Option<DirectEndpoint>,
+    pub(crate) tailscale_endpoint: Option<DirectEndpoint>,
+    pub(crate) default_port: u16,
     pub(crate) address_field: Entity<TextField>,
     pub(crate) port_field: Entity<TextField>,
     pub(crate) saving: bool,
@@ -68,19 +73,45 @@ pub(crate) struct EditDirectAddressDialog {
     _subscriptions: [Subscription; 2],
 }
 
-fn pair_from_order(order: &[RouteKind]) -> [RouteKind; 2] {
-    let mut pair = Vec::with_capacity(2);
-    for route in order {
-        if matches!(route, RouteKind::Lan | RouteKind::Relay) && !pair.contains(route) {
-            pair.push(*route);
+fn order_routes(order: &[RouteKind]) -> [RouteKind; 3] {
+    let normalized = RouteKind::normalize_priority(order);
+    [normalized[0], normalized[1], normalized[2]]
+}
+
+fn reorder_route_move(
+    order: [RouteKind; 3],
+    dragged: RouteKind,
+    target: RouteKind,
+) -> Vec<RouteKind> {
+    let mut next: Vec<RouteKind> = order.into_iter().filter(|r| *r != dragged).collect();
+    let target_idx = order
+        .iter()
+        .position(|r| *r == target)
+        .unwrap_or(next.len())
+        .min(next.len());
+    next.insert(target_idx, dragged);
+    next
+}
+
+fn promote_route(order: [RouteKind; 3], route: RouteKind) -> Vec<RouteKind> {
+    let mut next = Vec::with_capacity(3);
+    next.push(route);
+    for candidate in order {
+        if candidate != route {
+            next.push(candidate);
         }
     }
-    for fallback in [RouteKind::Lan, RouteKind::Relay] {
-        if !pair.contains(&fallback) {
-            pair.push(fallback);
-        }
+    next
+}
+
+fn format_endpoint_subtitle(ep: &DirectEndpoint) -> String {
+    if ep.port == DEFAULT_DIRECT_PORT {
+        ep.address.clone()
+    } else if ep.address.contains(':') && !ep.address.starts_with('[') {
+        format!("[{}]:{}", ep.address, ep.port)
+    } else {
+        format!("{}:{}", ep.address, ep.port)
     }
-    [pair[0], pair[1]]
 }
 
 fn short_route_label(route: RouteKind) -> &'static str {
@@ -94,7 +125,7 @@ fn short_route_label(route: RouteKind) -> &'static str {
 fn route_icon(route: RouteKind) -> &'static str {
     match route {
         RouteKind::Lan => "wifi.svg",
-        RouteKind::Tailscale => "route.svg",
+        RouteKind::Tailscale => "network.svg",
         RouteKind::Relay => "cloud.svg",
     }
 }
@@ -117,6 +148,64 @@ fn parse_ipv4_or_empty(raw: &str) -> Result<Option<String>, ()> {
         .parse::<Ipv4Addr>()
         .map(|ip| Some(ip.to_string()))
         .map_err(|_| ())
+}
+
+fn parse_tailscale_or_empty(raw: &str) -> Result<Option<String>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains("://")
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
+    {
+        return Err(());
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .parse::<Ipv6Addr>()
+            .map(|ip| Some(ip.to_string()))
+            .map_err(|_| ());
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(Some(ip.to_string()));
+    }
+    let normalized = trimmed.trim_end_matches('.');
+    if normalized.is_empty()
+        || normalized.contains(':')
+        || normalized.starts_with('-')
+        || normalized.ends_with('-')
+        || normalized.starts_with('.')
+        || normalized.contains("..")
+        || !normalized
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    {
+        return Err(());
+    }
+    Ok(Some(normalized.to_owned()))
+}
+
+fn parse_direct_address_for_route(route: RouteKind, raw: &str) -> Result<Option<String>, ()> {
+    match route {
+        RouteKind::Tailscale => parse_tailscale_or_empty(raw),
+        RouteKind::Lan | RouteKind::Relay => parse_ipv4_or_empty(raw),
+    }
+}
+
+fn address_invalid_key(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Tailscale => "remote.tailscale_address_invalid",
+        RouteKind::Lan | RouteKind::Relay => "remote.address_invalid",
+    }
+}
+
+fn address_placeholder_key(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Tailscale => "remote.tailscale_address_placeholder",
+        RouteKind::Lan | RouteKind::Relay => "remote.address_placeholder",
+    }
 }
 
 impl RemoteClient {
@@ -151,6 +240,7 @@ impl RemoteClient {
             computer_name: computer.name.clone(),
             policy,
             lan_endpoint: computer.lan_endpoint.clone(),
+            tailscale_endpoint: computer.tailscale_endpoint.clone(),
             has_relay,
             global_priority: status.route_priority.clone(),
             anchor,
@@ -222,6 +312,7 @@ impl RemoteClient {
                                 popover.busy = false;
                                 popover.policy = updated.route_override.clone().unwrap_or_default();
                                 popover.lan_endpoint = updated.lan_endpoint.clone();
+                                popover.tailscale_endpoint = updated.tailscale_endpoint.clone();
                             }
                         }
                     }
@@ -248,34 +339,49 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) -> Option<AnyElement> {
         let popover = self.ui.routes_popover.as_ref()?;
-        let effective_pair = if popover.policy.use_default || popover.policy.order.is_empty() {
-            pair_from_order(&popover.global_priority)
+        let effective_order = if popover.policy.use_default || popover.policy.order.is_empty() {
+            order_routes(&popover.global_priority)
         } else {
-            pair_from_order(&popover.policy.order)
+            order_routes(&popover.policy.order)
         };
         let is_override = !popover.policy.is_default();
         let lan_enabled = !popover.policy.disabled.contains(&RouteKind::Lan);
+        let tailscale_enabled = !popover.policy.disabled.contains(&RouteKind::Tailscale);
         let relay_enabled = !popover.policy.disabled.contains(&RouteKind::Relay);
         let lan_usable = popover.lan_endpoint.is_some();
+        let tailscale_usable = popover.tailscale_endpoint.is_some();
         let relay_usable = popover.has_relay;
-        let has_any_usable = lan_usable || relay_usable;
-        let can_disable_lan = if has_any_usable {
-            relay_usable && relay_enabled
-        } else {
-            relay_enabled
+        let has_any_usable = lan_usable || tailscale_usable || relay_usable;
+        let usable_enabled_count = [
+            lan_usable && lan_enabled,
+            tailscale_usable && tailscale_enabled,
+            relay_usable && relay_enabled,
+        ]
+        .into_iter()
+        .filter(|active| *active)
+        .count();
+        let enabled_count = [lan_enabled, tailscale_enabled, relay_enabled]
+            .into_iter()
+            .filter(|active| *active)
+            .count();
+        let can_disable = |usable: bool| -> bool {
+            if !has_any_usable {
+                enabled_count > 1
+            } else if usable {
+                usable_enabled_count > 1
+            } else {
+                true
+            }
         };
-        let can_disable_relay = if has_any_usable {
-            lan_usable && lan_enabled
-        } else {
-            lan_enabled
-        };
+        let can_disable_lan = can_disable(lan_usable);
+        let can_disable_tailscale = can_disable(tailscale_usable);
+        let can_disable_relay = can_disable(relay_usable);
         let policy_snapshot = popover.policy.clone();
         let dragged = popover.dragged;
         let drop_target = popover.drop_target;
         let busy = popover.busy;
 
         let chip = |index: usize, route: RouteKind, cx: &mut Context<NativeRoot>| -> AnyElement {
-            let other = effective_pair[1 - index];
             let primary = index == 0;
             let enabled = !policy_snapshot.disabled.contains(&route);
             let label = short_route_label(route);
@@ -301,7 +407,7 @@ impl RemoteClient {
                     route.as_str()
                 )))
                 .debug_selector(move || selector.into())
-                .px(rems(8. / 16.))
+                .px(rems(7. / 16.))
                 .py(rems(4. / 16.))
                 .rounded(rems(6. / 16.))
                 .border_1()
@@ -320,13 +426,13 @@ impl RemoteClient {
                 .when(!enabled || dragged == Some(route), |el| el.opacity(0.45))
                 .flex()
                 .items_center()
-                .gap(rems(5. / 16.))
+                .gap(rems(4. / 16.))
                 .cursor_grab()
                 .on_click(cx.listener(move |root, _, _, cx| {
                     if !primary && !busy {
                         let mut next = click_policy.clone();
                         next.use_default = false;
-                        next.order = vec![route, other, RouteKind::Tailscale];
+                        next.order = promote_route(effective_order, route);
                         root.remote_client.save_computer_routes_policy(next, cx);
                     }
                 }))
@@ -361,14 +467,9 @@ impl RemoteClient {
                         p.drop_target = None;
                     }
                     if drag.route != route && !busy {
-                        let (first, second) = if index == 0 {
-                            (drag.route, route)
-                        } else {
-                            (route, drag.route)
-                        };
                         let mut next = drop_policy.clone();
                         next.use_default = false;
-                        next.order = vec![first, second, RouteKind::Tailscale];
+                        next.order = reorder_route_move(effective_order, drag.route, route);
                         root.remote_client.save_computer_routes_policy(next, cx);
                     } else {
                         cx.notify();
@@ -377,7 +478,7 @@ impl RemoteClient {
                 .child(
                     svg()
                         .path("grip-vertical.svg")
-                        .size(rems(11. / 16.))
+                        .size(rems(10. / 16.))
                         .text_color(theme::faint()),
                 )
                 .child(
@@ -391,16 +492,9 @@ impl RemoteClient {
                         })
                         .child((index + 1).to_string()),
                 )
-                .child(svg().path(icon_path).size(rems(12. / 16.)).text_color(
-                    if primary && enabled {
-                        theme::accent()
-                    } else {
-                        theme::muted()
-                    },
-                ))
                 .child(
                     div()
-                        .text_size(theme::text_ui())
+                        .text_size(theme::text_meta())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if primary && enabled {
                             theme::text()
@@ -423,8 +517,7 @@ impl RemoteClient {
                     if use_default {
                         next.order.clear();
                     } else if next.order.is_empty() {
-                        next.order =
-                            vec![effective_pair[0], effective_pair[1], RouteKind::Tailscale];
+                        next.order = effective_order.to_vec();
                     }
                     use_default_root.update(cx, |root, cx| {
                         root.remote_client.save_computer_routes_policy(next, cx);
@@ -443,6 +536,22 @@ impl RemoteClient {
                     next.disabled.push(RouteKind::Lan);
                 }
                 lan_toggle_root.update(cx, |root, cx| {
+                    root.remote_client.save_computer_routes_policy(next, cx);
+                });
+            });
+
+        let ts_toggle_root = cx.entity();
+        let ts_toggle_policy = policy_snapshot.clone();
+        let tailscale_toggle = Toggle::new("computer-routes-tailscale-toggle", tailscale_enabled)
+            .disabled(busy || (tailscale_enabled && !can_disable_tailscale))
+            .on_change(move |enabled, _, cx| {
+                let mut next = ts_toggle_policy.clone();
+                if enabled {
+                    next.disabled.retain(|r| *r != RouteKind::Tailscale);
+                } else if !next.disabled.contains(&RouteKind::Tailscale) {
+                    next.disabled.push(RouteKind::Tailscale);
+                }
+                ts_toggle_root.update(cx, |root, cx| {
                     root.remote_client.save_computer_routes_policy(next, cx);
                 });
             });
@@ -466,7 +575,12 @@ impl RemoteClient {
         let lan_subtitle = popover
             .lan_endpoint
             .as_ref()
-            .map(|ep| format!("{}:{}", ep.address, ep.port))
+            .map(format_endpoint_subtitle)
+            .unwrap_or_else(|| crate::i18n::text("remote.routes_no_address").to_string());
+        let tailscale_subtitle = popover
+            .tailscale_endpoint
+            .as_ref()
+            .map(format_endpoint_subtitle)
             .unwrap_or_else(|| crate::i18n::text("remote.routes_no_address").to_string());
         let relay_subtitle = crate::i18n::text(if popover.has_relay {
             "remote.routes_relay_ready"
@@ -484,8 +598,9 @@ impl RemoteClient {
             .flex()
             .flex_col();
         let mut lan_toggle = Some(lan_toggle);
+        let mut tailscale_toggle = Some(tailscale_toggle);
         let mut relay_toggle = Some(relay_toggle);
-        for (rank_index, route) in effective_pair.into_iter().enumerate() {
+        for (rank_index, route) in effective_order.into_iter().enumerate() {
             let primary = rank_index == 0;
             let enabled = !popover.policy.disabled.contains(&route);
             let (title, subtitle, mono_sub, selector, toggle) = match route {
@@ -496,6 +611,13 @@ impl RemoteClient {
                     "REMOTE_COMPUTER_ROUTE_LAN_TOGGLE",
                     lan_toggle.take().unwrap(),
                 ),
+                RouteKind::Tailscale => (
+                    crate::i18n::text("remote.route_tailscale"),
+                    tailscale_subtitle.clone(),
+                    popover.tailscale_endpoint.is_some(),
+                    "REMOTE_COMPUTER_ROUTE_TAILSCALE_TOGGLE",
+                    tailscale_toggle.take().unwrap(),
+                ),
                 RouteKind::Relay => (
                     crate::i18n::text("remote.relay"),
                     relay_subtitle.clone(),
@@ -503,7 +625,6 @@ impl RemoteClient {
                     "REMOTE_COMPUTER_ROUTE_RELAY_TOGGLE",
                     relay_toggle.take().unwrap(),
                 ),
-                RouteKind::Tailscale => continue,
             };
             ranked_rows = ranked_rows.child(
                 div()
@@ -581,7 +702,7 @@ impl RemoteClient {
 
         let panel = div()
             .debug_selector(|| "REMOTE_ROUTES_POPOVER".into())
-            .w(rems(336. / 16.))
+            .w(rems(360. / 16.))
             .flex()
             .flex_col()
             .gap(rems(10. / 16.))
@@ -679,15 +800,22 @@ impl RemoteClient {
                     .py_2()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(chip(0, effective_pair[0], cx))
+                    .gap(rems(6. / 16.))
+                    .child(chip(0, effective_order[0], cx))
                     .child(
                         svg()
                             .path("arrow-right.svg")
-                            .size(rems(12. / 16.))
+                            .size(rems(11. / 16.))
                             .text_color(theme::faint()),
                     )
-                    .child(chip(1, effective_pair[1], cx)),
+                    .child(chip(1, effective_order[1], cx))
+                    .child(
+                        svg()
+                            .path("arrow-right.svg")
+                            .size(rems(11. / 16.))
+                            .text_color(theme::faint()),
+                    )
+                    .child(chip(2, effective_order[2], cx)),
             )
             .child(ranked_rows)
             .child(
@@ -765,14 +893,18 @@ impl RemoteClient {
     ) {
         self.ui.route_controls_generation += 1;
         let generation = self.ui.route_controls_generation;
-        let existing_ip = computer
-            .lan_endpoint
-            .as_ref()
-            .map(|ep| ep.address.clone())
-            .unwrap_or_default();
-        let existing_port = computer
-            .lan_endpoint
-            .as_ref()
+        let initial_route =
+            if computer.lan_endpoint.is_none() && computer.tailscale_endpoint.is_some() {
+                RouteKind::Tailscale
+            } else {
+                RouteKind::Lan
+            };
+        let initial_ep = match initial_route {
+            RouteKind::Tailscale => computer.tailscale_endpoint.as_ref(),
+            RouteKind::Lan | RouteKind::Relay => computer.lan_endpoint.as_ref(),
+        };
+        let existing_addr = initial_ep.map(|ep| ep.address.clone()).unwrap_or_default();
+        let existing_port = initial_ep
             .map(|ep| ep.port)
             .unwrap_or(default_port)
             .to_string();
@@ -781,8 +913,8 @@ impl RemoteClient {
         let address_field = cx.new(move |field_cx| {
             TextField::new(
                 field_cx.focus_handle(),
-                existing_ip,
-                crate::i18n::message("remote.address_placeholder"),
+                existing_addr,
+                crate::i18n::message(address_placeholder_key(initial_route)),
                 true,
             )
             .text_size(theme::text_ui())
@@ -832,11 +964,18 @@ impl RemoteClient {
         });
 
         let addr_sub = cx.observe(&address_field, |root, field, cx| {
+            let route = root
+                .remote_client
+                .ui
+                .edit_address
+                .as_ref()
+                .map(|d| d.route)
+                .unwrap_or(RouteKind::Lan);
             let text = field.read(cx).text().to_owned();
-            let validation = if parse_ipv4_or_empty(&text).is_ok() {
+            let validation = if parse_direct_address_for_route(route, &text).is_ok() {
                 FieldValidation::Valid
             } else {
-                FieldValidation::error(crate::i18n::message("remote.address_invalid"))
+                FieldValidation::error(crate::i18n::message(address_invalid_key(route)))
             };
             if field.read(cx).validation() != &validation {
                 field.update(cx, |field, field_cx| {
@@ -871,6 +1010,10 @@ impl RemoteClient {
         self.ui.edit_address = Some(EditDirectAddressDialog {
             computer_id: computer.id.clone(),
             computer_name: computer.name.clone(),
+            route: initial_route,
+            lan_endpoint: computer.lan_endpoint.clone(),
+            tailscale_endpoint: computer.tailscale_endpoint.clone(),
+            default_port,
             address_field,
             port_field,
             saving: false,
@@ -880,6 +1023,45 @@ impl RemoteClient {
             save_focus: cx.focus_handle(),
             generation,
             _subscriptions: [addr_sub, port_sub],
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn switch_edit_direct_address_route(
+        &mut self,
+        route: RouteKind,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let Some(dialog) = self.ui.edit_address.as_mut() else {
+            return;
+        };
+        if dialog.saving || dialog.route == route {
+            return;
+        }
+        dialog.route = route;
+        dialog.error = None;
+        let endpoint = match route {
+            RouteKind::Tailscale => dialog.tailscale_endpoint.as_ref(),
+            RouteKind::Lan | RouteKind::Relay => dialog.lan_endpoint.as_ref(),
+        };
+        let next_addr = endpoint.map(|ep| ep.address.clone()).unwrap_or_default();
+        let next_port = endpoint
+            .map(|ep| ep.port)
+            .unwrap_or(dialog.default_port)
+            .to_string();
+        let addr_field = dialog.address_field.clone();
+        let port_field = dialog.port_field.clone();
+        addr_field.update(cx, |field, field_cx| {
+            field.set_placeholder(
+                crate::i18n::message(address_placeholder_key(route)),
+                field_cx,
+            );
+            field.set_validation(FieldValidation::Valid, field_cx);
+            field.reset(next_addr, field_cx);
+        });
+        port_field.update(cx, |field, field_cx| {
+            field.set_validation(FieldValidation::Valid, field_cx);
+            field.reset(next_port, field_cx);
         });
         cx.notify();
     }
@@ -907,12 +1089,13 @@ impl RemoteClient {
         if dialog.saving {
             return;
         }
+        let route = dialog.route;
         let raw_addr = dialog.address_field.read(cx).text().to_owned();
         let raw_port = dialog.port_field.read(cx).text().to_owned();
-        let Ok(address) = parse_ipv4_or_empty(&raw_addr) else {
+        let Ok(address) = parse_direct_address_for_route(route, &raw_addr) else {
             dialog.address_field.update(cx, |field, field_cx| {
                 field.set_validation(
-                    FieldValidation::error(crate::i18n::message("remote.address_invalid")),
+                    FieldValidation::error(crate::i18n::message(address_invalid_key(route))),
                     field_cx,
                 )
             });
@@ -936,7 +1119,7 @@ impl RemoteClient {
         } else {
             None
         };
-        self.send_edit_direct_address(address, port, window, cx);
+        self.send_edit_direct_address(route, address, port, window, cx);
     }
 
     pub(crate) fn clear_edit_direct_address(
@@ -944,11 +1127,15 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
-        self.send_edit_direct_address(None, None, window, cx);
+        let Some(route) = self.ui.edit_address.as_ref().map(|d| d.route) else {
+            return;
+        };
+        self.send_edit_direct_address(route, None, None, window, cx);
     }
 
     fn send_edit_direct_address(
         &mut self,
+        route: RouteKind,
         address: Option<String>,
         port: Option<u16>,
         window: &mut Window,
@@ -972,7 +1159,7 @@ impl RemoteClient {
             .update(cx, |field, field_cx| field.set_disabled(true, field_cx));
         let client = self.core(cx).clone();
         let task = cx.background_spawn(async move {
-            client.remote_set_computer_endpoint(computer_id, RouteKind::Lan, address, port)
+            client.remote_set_computer_endpoint(computer_id, route, address, port)
         });
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
@@ -1027,9 +1214,10 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) -> Option<AnyElement> {
         let dialog = self.ui.edit_address.as_ref()?;
+        let route = dialog.route;
         let raw_addr = dialog.address_field.read(cx).text().to_owned();
         let raw_port = dialog.port_field.read(cx).text().to_owned();
-        let valid_addr = parse_ipv4_or_empty(&raw_addr).is_ok();
+        let valid_addr = parse_direct_address_for_route(route, &raw_addr).is_ok();
         let valid_port = raw_addr.trim().is_empty() || parse_direct_port(&raw_port).is_some();
         let can_save = !dialog.saving && valid_addr && valid_port;
 
@@ -1037,6 +1225,76 @@ impl RemoteClient {
         let cancel_root = cx.weak_entity();
         let clear_root = cx.weak_entity();
         let save_root = cx.weak_entity();
+        let lan_tab_root = cx.weak_entity();
+        let ts_tab_root = cx.weak_entity();
+        let saving = dialog.saving;
+        let detail_key = match route {
+            RouteKind::Tailscale => "remote.edit_address_detail_tailscale",
+            RouteKind::Lan | RouteKind::Relay => "remote.edit_address_detail",
+        };
+        let address_label_key = match route {
+            RouteKind::Tailscale => "remote.tailscale_address_label",
+            RouteKind::Lan | RouteKind::Relay => "remote.address_label",
+        };
+        let route_tab = |tab_route: RouteKind,
+                         id: &'static str,
+                         selector: &'static str,
+                         label: &'static str,
+                         icon_path: &'static str,
+                         target_root: WeakEntity<NativeRoot>| {
+            let active = route == tab_route;
+            div()
+                .id(id)
+                .debug_selector(move || selector.into())
+                .flex_1()
+                .px_3()
+                .py(rems(6. / 16.))
+                .rounded(rems(6. / 16.))
+                .border_1()
+                .border_color(if active {
+                    theme::with_alpha(theme::accent(), 0.45)
+                } else {
+                    gpui::transparent_black()
+                })
+                .bg(if active {
+                    theme::with_alpha(theme::accent(), 0.12)
+                } else {
+                    gpui::transparent_black()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(rems(6. / 16.))
+                .text_size(theme::text_ui())
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    theme::text()
+                } else {
+                    theme::muted()
+                })
+                .when(!saving, |el| el.cursor_pointer())
+                .on_click(move |_, _, cx| {
+                    let _ = target_root.update(cx, |root, cx| {
+                        root.remote_client
+                            .switch_edit_direct_address_route(tab_route, cx);
+                    });
+                })
+                .child(
+                    svg()
+                        .path(icon_path)
+                        .size(rems(13. / 16.))
+                        .text_color(if active {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        }),
+                )
+                .child(label)
+        };
 
         Some(
             div()
@@ -1105,9 +1363,36 @@ impl RemoteClient {
                         )
                         .child(
                             div()
+                                .rounded(rems(8. / 16.))
+                                .border_1()
+                                .border_color(theme::border())
+                                .bg(theme::bg())
+                                .p_1()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(route_tab(
+                                    RouteKind::Lan,
+                                    "edit-address-tab-lan",
+                                    "REMOTE_EDIT_ADDRESS_TAB_LAN",
+                                    crate::i18n::text("remote.lan_title"),
+                                    "wifi.svg",
+                                    lan_tab_root,
+                                ))
+                                .child(route_tab(
+                                    RouteKind::Tailscale,
+                                    "edit-address-tab-tailscale",
+                                    "REMOTE_EDIT_ADDRESS_TAB_TAILSCALE",
+                                    crate::i18n::text("remote.route_tailscale"),
+                                    "network.svg",
+                                    ts_tab_root,
+                                )),
+                        )
+                        .child(
+                            div()
                                 .text_size(theme::text_body())
                                 .text_color(theme::muted())
-                                .child(crate::i18n::text("remote.edit_address_detail")),
+                                .child(crate::i18n::text(detail_key)),
                         )
                         .child(
                             div()
@@ -1123,7 +1408,7 @@ impl RemoteClient {
                                             div()
                                                 .text_size(theme::text_ui())
                                                 .text_color(theme::muted())
-                                                .child(crate::i18n::text("remote.address_label")),
+                                                .child(crate::i18n::text(address_label_key)),
                                         )
                                         .child(dialog.address_field.clone()),
                                 )

@@ -745,27 +745,21 @@ pub(super) fn connection_subtitle(
 ) -> (String, Hsla) {
     let (key, color) = match connection {
         Connection::Connected => {
-            let is_lan = route == Some(runner_core::remote::RouteKind::Lan);
+            let (live_key, latency_key) = match route {
+                Some(runner_core::remote::RouteKind::Lan) => (
+                    "client.connection_live_lan",
+                    "client.connection_latency_lan",
+                ),
+                Some(runner_core::remote::RouteKind::Tailscale) => (
+                    "client.connection_live_tailscale",
+                    "client.connection_latency_tailscale",
+                ),
+                _ => ("client.connection_live", "client.connection_latency"),
+            };
             return (
                 latency.map_or_else(
-                    || {
-                        crate::i18n::text(if is_lan {
-                            "client.connection_live_lan"
-                        } else {
-                            "client.connection_live"
-                        })
-                        .into()
-                    },
-                    |ms| {
-                        crate::i18n::tf(
-                            if is_lan {
-                                "client.connection_latency_lan"
-                            } else {
-                                "client.connection_latency"
-                            },
-                            &[("ms", ms.to_string())],
-                        )
-                    },
+                    || crate::i18n::text(live_key).into(),
+                    |ms| crate::i18n::tf(latency_key, &[("ms", ms.to_string())]),
                 ),
                 match quality {
                     LinkQuality::Good => theme::faint(),

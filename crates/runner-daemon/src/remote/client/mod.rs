@@ -47,6 +47,7 @@ pub(super) struct Context {
 #[derive(Clone)]
 pub(super) enum DialTarget {
     Lan(DirectEndpoint),
+    Tailscale(DirectEndpoint),
     Relay { context: Context, host_id: String },
 }
 
@@ -54,6 +55,7 @@ impl DialTarget {
     pub(super) fn kind(&self) -> RouteKind {
         match self {
             Self::Lan(_) => RouteKind::Lan,
+            Self::Tailscale(_) => RouteKind::Tailscale,
             Self::Relay { .. } => RouteKind::Relay,
         }
     }
@@ -61,6 +63,7 @@ impl DialTarget {
     pub(super) fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Lan(a), Self::Lan(b)) => a == b,
+            (Self::Tailscale(a), Self::Tailscale(b)) => a == b,
             (
                 Self::Relay {
                     context: ca,
@@ -224,6 +227,7 @@ pub(super) struct ClientTestHooks {
     pub probe_recheck_gate: StdMutex<Option<Arc<TestGate>>>,
     pub probe_recheck_rejected: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     pub probe_after_429_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub tailscale_connected_notify: StdMutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -465,9 +469,9 @@ impl Client {
         &self,
         fingerprint: &str,
         fallback_relay: Option<(&str, &str)>,
-    ) -> (Vec<DialTarget>, bool) {
+    ) -> (Vec<DialTarget>, bool, bool) {
         // Resolve async context and directory cache before snapshotting status and priority so
-        // the dial plan and auto-learned flag come from one consistent post-await state.
+        // the dial plan and auto-learned flags come from one consistent post-await state.
         let context = if signed_in(&self.0.status.borrow()) {
             self.context_opt().await.ok().flatten()
         } else {
@@ -481,6 +485,10 @@ impl Client {
         let lan_is_auto_learned = local
             .as_ref()
             .and_then(|l| l.lan.as_ref())
+            .is_some_and(|e| e.auto_learned);
+        let tailscale_is_auto_learned = local
+            .as_ref()
+            .and_then(|l| l.tailscale.as_ref())
             .is_some_and(|e| e.auto_learned);
         drop(cached);
         let relay_host_id = if let Some(ctx) = &context {
@@ -511,7 +519,11 @@ impl Client {
                         plan.push(DialTarget::Lan(ep.endpoint.clone()));
                     }
                 }
-                RouteKind::Tailscale => {}
+                RouteKind::Tailscale => {
+                    if let Some(ep) = local.as_ref().and_then(|l| l.tailscale.as_ref()) {
+                        plan.push(DialTarget::Tailscale(ep.endpoint.clone()));
+                    }
+                }
                 RouteKind::Relay => {
                     if let (Some(ctx), Some(host_id)) = (&context, &relay_host_id) {
                         plan.push(DialTarget::Relay {
@@ -522,7 +534,7 @@ impl Client {
                 }
             }
         }
-        (plan, lan_is_auto_learned)
+        (plan, lan_is_auto_learned, tailscale_is_auto_learned)
     }
 
     pub(super) async fn effective_dial_plan(
@@ -541,18 +553,22 @@ impl Client {
         fallback_relay: Option<(&str, &str)>,
         active: &DialTarget,
     ) -> (bool, Vec<DialTarget>) {
-        let (plan, lan_is_auto_learned) = self
+        let (plan, lan_is_auto_learned, tailscale_is_auto_learned) = self
             .dial_plan_and_auto_learned(fingerprint, fallback_relay)
             .await;
         let matches_active = |target: &DialTarget| -> bool {
             if target.same_target(active) {
                 return true;
             }
-            // A multi-homed host can advertise a different primary LAN IP in Welcome while
-            // the endpoint remains auto-learned; keep the live LAN channel instead of flapping.
-            // Manual endpoint edits set auto_learned=false, so they still trigger an exact mismatch.
-            matches!((target, active), (DialTarget::Lan(_), DialTarget::Lan(_)))
-                && lan_is_auto_learned
+            // A multi-homed host can advertise a different primary LAN IP or MagicDNS vs IPv4
+            // Tailscale endpoint in Welcome while auto-learned; keep the live channel instead of
+            // flapping. Manual edits set auto_learned=false, so they still trigger an exact mismatch.
+            (matches!((target, active), (DialTarget::Lan(_), DialTarget::Lan(_)))
+                && lan_is_auto_learned)
+                || (matches!(
+                    (target, active),
+                    (DialTarget::Tailscale(_), DialTarget::Tailscale(_))
+                ) && tailscale_is_auto_learned)
         };
         let active_allowed = plan.iter().any(matches_active);
         let higher = plan
@@ -1543,37 +1559,61 @@ impl Client {
             }
         }
         let context_opt = self.context_opt().await?;
+        let global_priority = RouteKind::normalize_priority(&self.0.route_priority.borrow());
         let mut targets: Vec<DialTarget> = Vec::new();
-        if let Some(lan_addr) = link.lan.clone() {
-            targets.push(DialTarget::Lan(DirectEndpoint {
-                address: lan_addr,
-                port: link.port,
-            }));
-        }
-        if let Some(host_id) = link.relay_host_id.clone() {
-            match &context_opt {
-                Some(ctx) if ctx.origin == link.origin => {
-                    targets.push(DialTarget::Relay {
-                        context: ctx.clone(),
-                        host_id,
-                    });
+        let mut relay_origin_mismatch = false;
+        let mut relay_needs_signin = false;
+        for kind in global_priority {
+            match kind {
+                RouteKind::Lan => {
+                    if let Some(lan_addr) = link.lan.clone() {
+                        targets.push(DialTarget::Lan(DirectEndpoint {
+                            address: lan_addr,
+                            port: link.port,
+                        }));
+                    }
                 }
-                Some(_) if targets.is_empty() => {
-                    return Err(format!(
-                        "This pairing link belongs to a different remote service ({}).",
-                        link.origin
-                    ));
+                RouteKind::Tailscale => {
+                    if let Some(ts_addr) = link.tailscale.clone() {
+                        targets.push(DialTarget::Tailscale(DirectEndpoint {
+                            address: ts_addr,
+                            port: link.port,
+                        }));
+                    }
                 }
-                None if targets.is_empty() => {
-                    return Err("Sign in to your account first.".into());
+                RouteKind::Relay => {
+                    if let Some(host_id) = link.relay_host_id.clone() {
+                        match &context_opt {
+                            Some(ctx) if ctx.origin == link.origin => {
+                                targets.push(DialTarget::Relay {
+                                    context: ctx.clone(),
+                                    host_id,
+                                });
+                            }
+                            Some(_) => relay_origin_mismatch = true,
+                            None => relay_needs_signin = true,
+                        }
+                    }
                 }
-                _ => {}
             }
         }
         if targets.is_empty() {
+            if relay_origin_mismatch {
+                return Err(format!(
+                    "This pairing link belongs to a different remote service ({}).",
+                    link.origin
+                ));
+            }
+            if relay_needs_signin {
+                return Err("Sign in to your account first.".into());
+            }
             return Err("This pairing link has no reachable route.".into());
         }
         let fallback_lan = link.lan.clone().map(|address| DirectEndpoint {
+            address,
+            port: link.port,
+        });
+        let fallback_tailscale = link.tailscale.clone().map(|address| DirectEndpoint {
             address,
             port: link.port,
         });
@@ -1587,7 +1627,7 @@ impl Client {
             relay_host_id: link.relay_host_id,
             relay_origin: link.origin,
             fallback_lan,
-            fallback_tailscale: None,
+            fallback_tailscale,
             fallback_info: None,
         })
         .await
@@ -1731,8 +1771,13 @@ impl Client {
 
         for (index, target) in targets.iter().enumerate() {
             let has_next = index + 1 < targets.len();
-            let is_direct = !matches!(target, DialTarget::Relay { .. });
-            let direct_deadline = is_direct.then(|| Instant::now() + route::DIRECT_LAN_TIMEOUT);
+            let direct_timeout = match target {
+                DialTarget::Lan(_) => Some(route::DIRECT_LAN_TIMEOUT),
+                DialTarget::Tailscale(_) => Some(route::DIRECT_TAILSCALE_TIMEOUT),
+                DialTarget::Relay { .. } => None,
+            };
+            let is_direct = direct_timeout.is_some();
+            let direct_deadline = direct_timeout.map(|timeout| Instant::now() + timeout);
             let pre_http_gen = self.0.http.generation();
             enum OpenOutcome {
                 Opened(Box<(transport::Socket, Option<u64>)>),
@@ -1747,6 +1792,12 @@ impl Client {
                     DialTarget::Lan(ep) => Box::pin(async {
                         service
                             .open_direct(ep, route::DIRECT_LAN_TIMEOUT)
+                            .await
+                            .map(|s| (s, None))
+                    }),
+                    DialTarget::Tailscale(ep) => Box::pin(async {
+                        service
+                            .open_direct(ep, route::DIRECT_TAILSCALE_TIMEOUT)
                             .await
                             .map(|s| (s, None))
                     }),
@@ -1815,7 +1866,10 @@ impl Client {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         drop(socket);
-                        last_error = Some("Local network pairing timed out.".into());
+                        last_error = Some(match target {
+                            DialTarget::Tailscale(_) => "Tailscale pairing timed out.".into(),
+                            _ => "Local network pairing timed out.".into(),
+                        });
                         if has_next {
                             continue;
                         }
@@ -1834,7 +1888,7 @@ impl Client {
                     Some(fingerprint.as_str()),
                     label,
                     pair_timeout,
-                    is_direct,
+                    target.kind(),
                 );
                 tokio::pin!(pair_fut);
                 loop {
@@ -2129,6 +2183,7 @@ impl Client {
                         http_generation,
                         admitted_sleep_gen: pair_start_sleep_gen,
                         relay_context,
+                        pending_higher: None,
                     }),
                     None,
                 );

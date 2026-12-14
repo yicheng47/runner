@@ -623,6 +623,8 @@ const SAMPLE_PAIR_LINK: &str =
     "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=Studio&r=42";
 const SAMPLE_LAN_ONLY_LINK: &str =
     "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=Studio&lan=192.168.1.42";
+const SAMPLE_TAILSCALE_ONLY_LINK: &str =
+    "runner://pair?v=1&fp=630dcd2966c433669112&k=secret-canary-0123456789&n=Studio&ts=mac-studio.tail1a2b.ts.net";
 
 pub(crate) fn computers() -> Vec<Computer> {
     vec![
@@ -1232,6 +1234,29 @@ fn one_link_request_per_submit_and_every_refusal_is_rendered_without_exposing_se
                         .link_field()
                         .unwrap()
                         .clone();
+                    field.update(cx, |field, cx| {
+                        field.set_text(SAMPLE_TAILSCALE_ONLY_LINK, cx)
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_some());
+            assert!(visual
+                .debug_bounds("COMPUTER_PAIR_ROUTE_TAILSCALE")
+                .is_some());
+            assert!(visual.debug_bounds("COMPUTER_PAIR_ERROR").is_none());
+
+            window
+                .update(&mut cx, |root, _, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
                     field.update(cx, |field, cx| field.set_text(SAMPLE_PAIR_LINK, cx));
                 })
                 .unwrap();
@@ -1425,6 +1450,7 @@ fn offline_pairing_gates_every_entry_point_and_refreshes_without_submitting() {
                         .unwrap();
                 } else {
                     if entry == "settings" {
+                        cx.simulate_window_resize(window.into(), size(px(1440.), px(1200.)));
                         window
                             .update(&mut cx, |root, _, cx| {
                                 root.route = crate::AppRoute::Settings;
@@ -3427,6 +3453,26 @@ fn the_connected_row_shows_latency_once_a_sample_has_arrived() {
             };
             assert_eq!(row(Some(42)), (measured.to_owned(), theme::faint()));
             assert_eq!(row(None), (unmeasured.to_owned(), theme::faint()));
+            let ts_row = |latency| {
+                picker::connection_subtitle(
+                    Connection::Connected,
+                    latency,
+                    Some(runner_core::remote::RouteKind::Tailscale),
+                    LinkQuality::Good,
+                    "Studio",
+                )
+            };
+            let (ts_measured, ts_unmeasured) = match locale {
+                Locale::English => (
+                    "4 ms · Tailscale · encrypted",
+                    "Connected · Tailscale · encrypted",
+                ),
+                Locale::SimplifiedChinese => {
+                    ("4 ms · Tailscale · 已加密", "已连接 · Tailscale · 已加密")
+                }
+            };
+            assert_eq!(ts_row(Some(4)), (ts_measured.to_owned(), theme::faint()));
+            assert_eq!(ts_row(None), (ts_unmeasured.to_owned(), theme::faint()));
         });
     }
 }
@@ -18315,6 +18361,7 @@ fn relay_pin_pairing_dialog_covers_entry_wrong_pin_locked_no_pin_and_use_pairing
             clients.update(&mut cx, |clients, cx| clients.refresh(cx));
             cx.run_until_parked();
             let window = add_window(&mut cx, &store, temp.path(), "pin-pair");
+            cx.simulate_window_resize(window.into(), size(px(1440.), px(1200.)));
             window
                 .update(&mut cx, |root, _, cx| {
                     root.route = crate::AppRoute::Settings;
