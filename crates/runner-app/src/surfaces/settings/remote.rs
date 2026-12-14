@@ -42,8 +42,11 @@ pub(crate) struct RemotePaneState {
     route_drag: Option<RouteKind>,
     route_drop_target: Option<RouteKind>,
     fingerprint_copy: gpui::Entity<CopyValueButton>,
+    lan_firewall_copy: gpui::Entity<CopyValueButton>,
     tailscale_magic_dns_copy: gpui::Entity<CopyValueButton>,
     tailscale_ipv4_copy: gpui::Entity<CopyValueButton>,
+    #[cfg(test)]
+    pub(crate) firewall_hint_platform: Option<routes::HostFirewallHintPlatform>,
     pub(crate) focus: gpui::FocusHandle,
     generation: u64,
 }
@@ -95,6 +98,15 @@ impl RemotePaneState {
             )
             .debug_selector("REMOTE_FINGERPRINT_COPY")
         });
+        let lan_firewall_copy = cx.new(|copy_cx| {
+            CopyValueButton::new(
+                copy_cx.focus_handle(),
+                None,
+                crate::i18n::message("ui.copy"),
+            )
+            .labeled()
+            .debug_selector("REMOTE_LAN_FIREWALL_COPY")
+        });
         let tailscale_magic_dns_copy = cx.new(|copy_cx| {
             CopyValueButton::new(
                 copy_cx.focus_handle(),
@@ -128,8 +140,11 @@ impl RemotePaneState {
             route_drag: None,
             route_drop_target: None,
             fingerprint_copy,
+            lan_firewall_copy,
             tailscale_magic_dns_copy,
             tailscale_ipv4_copy,
+            #[cfg(test)]
+            firewall_hint_platform: None,
             focus: cx.focus_handle(),
             generation: 0,
         }
@@ -496,10 +511,14 @@ impl NativeRoot {
                 body = body.child(account::approval_reminder());
             }
         }
+        let default_order_bar = self.render_outbound_default_order_bar(&status, cx);
         body = body
             .child(self.status_card(&status, &trust, cx))
             .child(self.render_routes_section(&status, &trust, cx))
-            .child(self.remote_client.render_computers(&trust, &status, cx))
+            .child(
+                self.remote_client
+                    .render_computers(&trust, &status, default_order_bar, cx),
+            )
             .child(SettingsCard::new(vec![self.remote_reset_row(cx)]))
             .child(account::footer("remote.footer"));
         body.into_any_element()
@@ -514,7 +533,8 @@ impl NativeRoot {
         let lan_ready = matches!(status.lan, LanListenerStatus::Listening { .. });
         let tailscale_ready = matches!(status.tailscale, TailscaleListenerStatus::Listening { .. });
         let relay_on = account::signed_in(status) && !matches!(status.state, RemoteState::Paused);
-        let (title, subtitle, color, spinning) = status_card_copy(status);
+        let host_name = host_display_name(status);
+        let (title, subtitle, color, spinning) = status_card_copy(status, &host_name);
 
         let mut header = div().p_4().flex().items_center().gap_4();
         header = header
@@ -594,18 +614,6 @@ impl NativeRoot {
                     copy_cx,
                 )
             });
-        let host_name = status
-            .host_name
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| {
-                let host = runner_core::remote::HostInfo::current();
-                if host.hostname == "unknown" {
-                    crate::i18n::text("client.this_computer").to_owned()
-                } else {
-                    host.hostname
-                }
-            });
         let fingerprint_display = if fingerprint.is_empty() {
             crate::i18n::text("client.access_self").to_owned()
         } else {
@@ -674,7 +682,6 @@ impl NativeRoot {
         self.remote_close_pair_device(None, cx);
         self.close_direct_port_dialog(None, cx);
         self.remote_client.close_computer_routes_popover(None, cx);
-        self.remote_client.close_edit_direct_address(None, cx);
         self.settings_page.remote.pin = None;
         self.settings_page.remote.confirm = false;
         self.settings_page.remote.reset_identity = false;
@@ -685,7 +692,6 @@ impl NativeRoot {
             || self.settings_page.remote.pair_device.is_some()
             || self.settings_page.remote.port_dialog.is_some()
             || self.remote_client.ui.routes_popover.is_some()
-            || self.remote_client.ui.edit_address.is_some()
     }
     pub(crate) fn remote_pair_device_open(&self) -> bool {
         self.settings_page.remote.pair_device.is_some()
@@ -1114,9 +1120,6 @@ impl NativeRoot {
         {
             return popover;
         }
-        if let Some(edit_address) = self.remote_client.render_edit_direct_address(cx) {
-            return edit_address;
-        }
         let reset = self.settings_page.remote.reset_identity;
         let root = cx.entity();
         let cancel = root.clone();
@@ -1193,7 +1196,25 @@ fn tr(key: &str, args: &[(&str, &str)]) -> String {
     )
 }
 
-fn status_card_copy(status: &RemoteStatus) -> (SharedString, String, gpui::Hsla, bool) {
+pub(super) fn host_display_name(status: &RemoteStatus) -> String {
+    status
+        .host_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            let host = runner_core::remote::HostInfo::current();
+            if host.hostname == "unknown" {
+                crate::i18n::text("client.this_computer").to_owned()
+            } else {
+                host.hostname
+            }
+        })
+}
+
+fn status_card_copy(
+    status: &RemoteStatus,
+    host_name: &str,
+) -> (SharedString, String, gpui::Hsla, bool) {
     let lan_ready = matches!(status.lan, LanListenerStatus::Listening { .. });
     let tailscale_ready = matches!(status.tailscale, TailscaleListenerStatus::Listening { .. });
     let signed_in = account::signed_in(status);
@@ -1271,30 +1292,21 @@ fn status_card_copy(status: &RemoteStatus) -> (SharedString, String, gpui::Hsla,
         )
     } else if relay_on {
         match status.state {
-            RemoteState::Connected { since } => (
-                crate::i18n::text("remote.reachable_relay_only").into(),
-                tr(
-                    "remote.online_since",
-                    &[
-                        (
-                            "time",
-                            &since
-                                .with_timezone(&chrono::Local)
-                                .format("%H:%M")
-                                .to_string(),
-                        ),
-                        (
-                            "minutes",
-                            &chrono::Utc::now()
-                                .signed_duration_since(since)
-                                .num_minutes()
-                                .to_string(),
-                        ),
-                    ],
-                ),
-                theme::accent(),
-                false,
-            ),
+            RemoteState::Connected { .. } => {
+                let both_direct_off = matches!(status.lan, LanListenerStatus::Off)
+                    && matches!(status.tailscale, TailscaleListenerStatus::Off);
+                let detail_key = if both_direct_off {
+                    "remote.reachable_relay_only_detail"
+                } else {
+                    "remote.reachable_relay_only_other_detail"
+                };
+                (
+                    crate::i18n::text("remote.reachable_relay_only").into(),
+                    tr(detail_key, &[("computer", host_name)]),
+                    theme::accent(),
+                    false,
+                )
+            }
             RemoteState::Reconnecting { next_retry_at, .. } => (
                 crate::i18n::text("remote.reconnecting").into(),
                 tr(

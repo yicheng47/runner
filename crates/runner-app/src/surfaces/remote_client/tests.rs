@@ -1021,12 +1021,7 @@ fn cached_row_menus_follow_a_language_change() {
         english,
         [
             vec!["Fingerprint", "Revoke incoming access"],
-            vec![
-                "Fingerprint",
-                "Routes",
-                "Edit direct address…",
-                "Forget computer"
-            ],
+            vec!["Fingerprint", "Routes & addresses", "Forget computer"],
         ]
     );
     let (chinese_menus, chinese) = render(&mut cx, Locale::SimplifiedChinese);
@@ -1034,7 +1029,7 @@ fn cached_row_menus_follow_a_language_change() {
         chinese,
         [
             vec!["指纹", "撤销访问权限"],
-            vec!["指纹", "线路", "编辑直连地址…", "忘记电脑"],
+            vec!["指纹", "线路与地址", "忘记电脑"],
         ]
     );
     let mut kept: Vec<_> = english_menus.iter().map(|menu| menu.entity_id()).collect();

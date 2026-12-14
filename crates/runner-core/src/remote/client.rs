@@ -46,6 +46,59 @@ pub struct DirectEndpoint {
     pub port: u16,
 }
 
+impl DirectEndpoint {
+    pub fn format_host_port(&self) -> String {
+        if self.address.contains(':') && !self.address.starts_with('[') {
+            format!("[{}]:{}", self.address, self.port)
+        } else {
+            format!("{}:{}", self.address, self.port)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectProbeFailureKind {
+    TimedOut,
+    ConnectionRefused,
+    HostMismatch,
+    Unreachable,
+}
+
+impl DirectProbeFailureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TimedOut => "timed_out",
+            Self::ConnectionRefused => "connection_refused",
+            Self::HostMismatch => "host_mismatch",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectRouteDiagnostic {
+    pub kind: DirectProbeFailureKind,
+    pub endpoint: DirectEndpoint,
+    pub failed_at: String,
+    #[serde(default)]
+    pub manual_or_explicit: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DirectEndpointTestResult {
+    Reachable {
+        #[serde(rename = "rttMs")]
+        rtt_ms: u32,
+    },
+    Failed {
+        kind: DirectProbeFailureKind,
+        message: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ComputerRoutePolicy {
@@ -100,6 +153,14 @@ pub struct Computer {
     #[serde(default)]
     pub tailscale_endpoint: Option<DirectEndpoint>,
     #[serde(default)]
+    pub lan_auto_learned: Option<bool>,
+    #[serde(default)]
+    pub tailscale_auto_learned: Option<bool>,
+    #[serde(default)]
+    pub lan_diagnostic: Option<DirectRouteDiagnostic>,
+    #[serde(default)]
+    pub tailscale_diagnostic: Option<DirectRouteDiagnostic>,
+    #[serde(default)]
     pub route_pinned: bool,
     #[serde(default)]
     pub route_override: Option<ComputerRoutePolicy>,
@@ -148,6 +209,10 @@ fn relay_hosts<'de, D: serde::Deserializer<'de>>(
         host.active_rtt_ms = None;
         host.lan_endpoint = None;
         host.tailscale_endpoint = None;
+        host.lan_auto_learned = None;
+        host.tailscale_auto_learned = None;
+        host.lan_diagnostic = None;
+        host.tailscale_diagnostic = None;
         host.route_pinned = false;
         host.route_override = None;
     }
@@ -305,6 +370,20 @@ fn relay_list_strips_client_local_fields_and_route_policy_defaults_to_use_defaul
                 "activeRttMs": 3,
                 "lanEndpoint": { "address": "10.99.99.99", "port": 41920 },
                 "tailscaleEndpoint": { "address": "100.64.0.9", "port": 41920 },
+                "lanAutoLearned": false,
+                "tailscaleAutoLearned": true,
+                "lanDiagnostic": {
+                    "kind": "timed_out",
+                    "endpoint": { "address": "10.99.99.99", "port": 41920 },
+                    "failedAt": "2026-12-14T00:00:00Z",
+                    "manualOrExplicit": true
+                },
+                "tailscaleDiagnostic": {
+                    "kind": "connection_refused",
+                    "endpoint": { "address": "100.64.0.9", "port": 41920 },
+                    "failedAt": "2026-12-14T00:00:00Z",
+                    "manualOrExplicit": false
+                },
                 "routePinned": true,
                 "routeOverride": { "useDefault": false, "order": ["lan"], "disabled": ["relay"] }
             }]
@@ -321,8 +400,46 @@ fn relay_list_strips_client_local_fields_and_route_policy_defaults_to_use_defaul
     assert_eq!(host.active_rtt_ms, None);
     assert_eq!(host.lan_endpoint, None);
     assert_eq!(host.tailscale_endpoint, None);
+    assert_eq!(host.lan_auto_learned, None);
+    assert_eq!(host.tailscale_auto_learned, None);
+    assert_eq!(host.lan_diagnostic, None);
+    assert_eq!(host.tailscale_diagnostic, None);
     assert!(!host.route_pinned);
     assert_eq!(host.route_override, None);
+
+    // Backwards compatibility: older serialized Computer payloads without diagnostic/auto-learned
+    // fields decode cleanly with defaults.
+    let legacy: Computer = serde_json::from_str(
+        r#"{
+            "id": "300c 9c96 03b9 2a4b 39ed",
+            "fingerprint": "300c 9c96 03b9 2a4b 39ed",
+            "name": "Studio",
+            "online": true,
+            "paired": true,
+            "lanEndpoint": { "address": "192.168.1.42", "port": 41920 }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.lan_auto_learned, None);
+    assert_eq!(legacy.tailscale_auto_learned, None);
+    assert_eq!(legacy.lan_diagnostic, None);
+    assert_eq!(legacy.tailscale_diagnostic, None);
+
+    let reachable = DirectEndpointTestResult::Reachable { rtt_ms: 4 };
+    let reachable_json = serde_json::to_string(&reachable).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DirectEndpointTestResult>(&reachable_json).unwrap(),
+        reachable
+    );
+    let failed = DirectEndpointTestResult::Failed {
+        kind: DirectProbeFailureKind::HostMismatch,
+        message: "Different computer answered.".into(),
+    };
+    let failed_json = serde_json::to_string(&failed).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DirectEndpointTestResult>(&failed_json).unwrap(),
+        failed
+    );
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -711,6 +711,36 @@ impl RemoteHandle {
             .set_computer_endpoint(computer, route, address, port)
             .await
     }
+    pub async fn test_computer_endpoint(
+        &self,
+        computer: String,
+        route: remote::RouteKind,
+        address: String,
+        port: u16,
+        attempt_id: Option<u64>,
+    ) -> Result<remote::DirectEndpointTestResult, String> {
+        self.client()?
+            .test_computer_endpoint(computer, route, address, port, attempt_id)
+            .await
+    }
+    pub async fn cancel_computer_endpoint_test(
+        &self,
+        computer: String,
+        route: remote::RouteKind,
+        attempt_id: u64,
+    ) -> Result<(), String> {
+        self.client()?
+            .cancel_computer_endpoint_test(computer, route, attempt_id)
+            .await;
+        Ok(())
+    }
+    pub async fn retry_computer_route(
+        &self,
+        computer: String,
+        route: remote::RouteKind,
+    ) -> Result<remote::DirectEndpointTestResult, String> {
+        self.client()?.retry_computer_route(computer, route).await
+    }
     pub fn status(&self) -> RemoteStatus {
         self.status.borrow().clone()
     }

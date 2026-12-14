@@ -138,6 +138,32 @@ pub struct LearnOutcome {
     pub dirty: bool,
 }
 
+pub(super) fn normalize_direct_endpoint(
+    route: RouteKind,
+    address: &str,
+    port: u16,
+) -> Result<DirectEndpoint, &'static str> {
+    if route == RouteKind::Relay {
+        return Err("Only direct routes can have a manual address.");
+    }
+    let trimmed = address.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || trimmed.chars().any(char::is_whitespace) {
+        return Err("Enter a host IP address or hostname without a scheme or spaces.");
+    }
+    let normalized = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
+        .unwrap_or(trimmed);
+    if port == 0 {
+        return Err("Port must be between 1 and 65535.");
+    }
+    Ok(DirectEndpoint {
+        address: normalized.to_owned(),
+        port,
+    })
+}
+
 impl LocalDirectory {
     pub fn load(root: &Path) -> Result<Self, &'static str> {
         let path = root.join("remote-computers.json");
@@ -361,23 +387,10 @@ impl LocalDirectory {
         let trimmed = address.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let next = match trimmed {
             Some(addr) => {
-                if addr.contains("://") || addr.chars().any(char::is_whitespace) {
-                    return Err("Enter a host IP address or hostname without a scheme or spaces.");
-                }
-                let normalized = addr
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .filter(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
-                    .unwrap_or(addr);
-                let port = port.unwrap_or(DEFAULT_DIRECT_PORT);
-                if port == 0 {
-                    return Err("Port must be between 1 and 65535.");
-                }
+                let endpoint =
+                    normalize_direct_endpoint(route, addr, port.unwrap_or(DEFAULT_DIRECT_PORT))?;
                 Some(LearnedEndpoint {
-                    endpoint: DirectEndpoint {
-                        address: normalized.to_owned(),
-                        port,
-                    },
+                    endpoint,
                     auto_learned: false,
                 })
             }
@@ -491,6 +504,8 @@ impl LocalDirectory {
 fn apply_local_metadata(host: &mut Computer, local: &LocalComputer) {
     host.lan_endpoint = local.lan.as_ref().map(|e| e.endpoint.clone());
     host.tailscale_endpoint = local.tailscale.as_ref().map(|e| e.endpoint.clone());
+    host.lan_auto_learned = local.lan.as_ref().map(|e| e.auto_learned);
+    host.tailscale_auto_learned = local.tailscale.as_ref().map(|e| e.auto_learned);
     host.route_override = local.route_override.clone();
     host.route_pinned = local
         .route_override

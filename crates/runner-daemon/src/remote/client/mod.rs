@@ -15,8 +15,9 @@ use runner_core::{
     companion as c,
     protocol::terminal::TerminalAttachment,
     remote::{
-        self, Computer, ComputerRoutePolicy, DirectEndpoint, RemoteState, RemoteStatus,
-        RemoteTerminal, RemoteTrust, RouteKind, Secret,
+        self, Computer, ComputerRoutePolicy, DirectEndpoint, DirectEndpointTestResult,
+        DirectProbeFailureKind, DirectRouteDiagnostic, RemoteState, RemoteStatus, RemoteTerminal,
+        RemoteTrust, RouteKind, Secret,
     },
 };
 use std::{
@@ -208,6 +209,63 @@ pub(super) struct ClientSleepSummary {
     pub timed_out: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoggedDirectFailure {
+    endpoint: DirectEndpoint,
+    kind: DirectProbeFailureKind,
+}
+
+#[derive(Default)]
+struct DirectDiagnostics {
+    active: HashMap<(String, RouteKind), DirectRouteDiagnostic>,
+    last_logged_scheduled: HashMap<(String, RouteKind), LoggedDirectFailure>,
+    last_logged_explicit: HashMap<(String, RouteKind), LoggedDirectFailure>,
+    last_endpoint_test:
+        HashMap<(String, RouteKind), (chrono::DateTime<chrono::Utc>, DirectRouteDiagnostic)>,
+}
+
+struct ActiveEndpointTest {
+    internal_id: u64,
+    client_attempt_id: Option<u64>,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct EndpointTestRegistry {
+    active: HashMap<(String, RouteKind), ActiveEndpointTest>,
+    cancelled: std::collections::VecDeque<(String, RouteKind, u64)>,
+}
+
+impl EndpointTestRegistry {
+    const MAX_CANCELLED_IDS: usize = 64;
+
+    fn record_cancelled(&mut self, key: (String, RouteKind, u64)) {
+        if self.cancelled.contains(&key) {
+            return;
+        }
+        if self.cancelled.len() >= Self::MAX_CANCELLED_IDS {
+            self.cancelled.pop_front();
+        }
+        self.cancelled.push_back(key);
+    }
+
+    fn take_cancelled(&mut self, fingerprint: &str, route: RouteKind, attempt_id: u64) -> bool {
+        if let Some(pos) = self
+            .cancelled
+            .iter()
+            .position(|(fp, r, id)| fp == fingerprint && *r == route && *id == attempt_id)
+        {
+            self.cancelled.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) type DirectProbeLogObserver = Arc<dyn Fn(String) + Send + Sync>;
+
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct ClientTestHooks {
@@ -228,6 +286,8 @@ pub(super) struct ClientTestHooks {
     pub probe_recheck_rejected: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     pub probe_after_429_gate: StdMutex<Option<Arc<TestGate>>>,
     pub tailscale_connected_notify: StdMutex<Option<Arc<tokio::sync::Notify>>>,
+    pub direct_probe_log_observer: StdMutex<Option<DirectProbeLogObserver>>,
+    pub test_endpoint_before_open_gate: StdMutex<Option<Arc<TestGate>>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -297,6 +357,9 @@ struct Inner {
     directory: Mutex<Option<Directory>>,
     cached: Mutex<Cached>,
     routes: StdMutex<HashMap<String, route::Handle>>,
+    diagnostics: StdMutex<DirectDiagnostics>,
+    active_endpoint_tests: StdMutex<EndpointTestRegistry>,
+    next_endpoint_test_id: AtomicU64,
     active_pairs: StdMutex<ActivePairs>,
     next_pair_id: AtomicU64,
     pairing: Mutex<()>,
@@ -384,6 +447,9 @@ impl Client {
                 ..Default::default()
             }),
             routes: StdMutex::new(HashMap::new()),
+            diagnostics: StdMutex::new(DirectDiagnostics::default()),
+            active_endpoint_tests: StdMutex::new(EndpointTestRegistry::default()),
+            next_endpoint_test_id: AtomicU64::new(1),
             active_pairs: StdMutex::new(ActivePairs::default()),
             next_pair_id: AtomicU64::new(0),
             pairing: Mutex::new(()),
@@ -448,6 +514,16 @@ impl Client {
         if cached.keys.is_none() && self.load_keys(&mut cached).await.is_err() {
             return;
         }
+        let prev_lan = cached
+            .local
+            .get(fingerprint)
+            .and_then(|l| l.lan.as_ref())
+            .map(|e| e.endpoint.clone());
+        let prev_ts = cached
+            .local
+            .get(fingerprint)
+            .and_then(|l| l.tailscale.as_ref())
+            .map(|e| e.endpoint.clone());
         let now = Some(self.0.clock.now().to_rfc3339());
         let outcome = cached.local.learn_endpoints(
             fingerprint,
@@ -455,8 +531,25 @@ impl Client {
             welcome.tailscale.clone(),
             now,
         );
+        let next_lan = cached
+            .local
+            .get(fingerprint)
+            .and_then(|l| l.lan.as_ref())
+            .map(|e| e.endpoint.clone());
+        let next_ts = cached
+            .local
+            .get(fingerprint)
+            .and_then(|l| l.tailscale.as_ref())
+            .map(|e| e.endpoint.clone());
         if outcome.dirty {
             let _ = self.save_directory(&mut cached).await;
+        }
+        drop(cached);
+        if prev_lan != next_lan {
+            self.clear_direct_diagnostic(fingerprint, RouteKind::Lan);
+        }
+        if prev_ts != next_ts {
+            self.clear_direct_diagnostic(fingerprint, RouteKind::Tailscale);
         }
         if outcome.endpoints_changed {
             self.0
@@ -465,7 +558,7 @@ impl Client {
         }
     }
 
-    async fn dial_plan_and_auto_learned(
+    pub(super) async fn dial_plan_and_auto_learned(
         &self,
         fingerprint: &str,
         fallback_relay: Option<(&str, &str)>,
@@ -576,6 +669,342 @@ impl Client {
             .take_while(|t| !matches_active(t))
             .collect();
         (active_allowed, higher)
+    }
+
+    pub(super) async fn direct_auto_learned(&self, fingerprint: &str) -> (bool, bool) {
+        let cached = self.cached().await;
+        let local = cached.local.get(fingerprint);
+        let lan = local
+            .and_then(|l| l.lan.as_ref())
+            .is_some_and(|e| e.auto_learned);
+        let ts = local
+            .and_then(|l| l.tailscale.as_ref())
+            .is_some_and(|e| e.auto_learned);
+        (lan, ts)
+    }
+
+    fn emit_route_diagnostic(
+        &self,
+        fingerprint: &str,
+        route: RouteKind,
+        diagnostic: Option<&DirectRouteDiagnostic>,
+    ) {
+        self.0.events.emit(
+            "remote/route-diagnostic",
+            &serde_json::json!({
+                "computer": fingerprint,
+                "route": route.as_str(),
+                "diagnostic": diagnostic,
+            }),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_direct_probe_failure(
+        &self,
+        fingerprint: &str,
+        host_name: &str,
+        route: RouteKind,
+        endpoint: &DirectEndpoint,
+        kind: DirectProbeFailureKind,
+        next_retry_s: Option<u64>,
+        explicit_test: bool,
+    ) {
+        let should_log = {
+            let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (fingerprint.to_owned(), route);
+            let next = LoggedDirectFailure {
+                endpoint: endpoint.clone(),
+                kind,
+            };
+            let bucket = if explicit_test {
+                &mut state.last_logged_explicit
+            } else {
+                &mut state.last_logged_scheduled
+            };
+            if bucket.get(&key) == Some(&next) {
+                false
+            } else {
+                bucket.insert(key, next);
+                true
+            }
+        };
+        if !should_log {
+            return;
+        }
+        let host = sanitize_log_host(host_name);
+        let endpoint_str = endpoint.format_host_port();
+        let line = match next_retry_s {
+            Some(retry_s) => format!(
+                "direct probe failed host={host} route={} endpoint={endpoint_str} reason={} next_retry_s={retry_s}",
+                route.as_str(),
+                kind.as_str(),
+            ),
+            None => format!(
+                "direct probe failed host={host} route={} endpoint={endpoint_str} reason={}",
+                route.as_str(),
+                kind.as_str(),
+            ),
+        };
+        log::warn!(target: "runner_daemon::remote::client::route", "{line}");
+        #[cfg(test)]
+        if let Some(observer) = self
+            .0
+            .hooks
+            .direct_probe_log_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            observer(line);
+        }
+    }
+
+    async fn direct_route_matches_current(
+        &self,
+        fingerprint: &str,
+        route: RouteKind,
+        endpoint: &DirectEndpoint,
+    ) -> bool {
+        if route == RouteKind::Relay {
+            return false;
+        }
+        let mut cached = self.cached().await;
+        let Ok(keys) = self.load_keys(&mut cached).await else {
+            return false;
+        };
+        if !keys.0.contains_key(fingerprint) {
+            return false;
+        }
+        let Some(local) = cached.local.get(fingerprint) else {
+            return false;
+        };
+        if local
+            .route_override
+            .as_ref()
+            .is_some_and(|p| p.disabled.contains(&route))
+        {
+            return false;
+        }
+        let current = match route {
+            RouteKind::Lan => local.lan.as_ref().map(|e| &e.endpoint),
+            RouteKind::Tailscale => local.tailscale.as_ref().map(|e| &e.endpoint),
+            RouteKind::Relay => None,
+        };
+        current == Some(endpoint)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn record_direct_failure(
+        &self,
+        fingerprint: &str,
+        host_name: &str,
+        route: RouteKind,
+        endpoint: DirectEndpoint,
+        kind: DirectProbeFailureKind,
+        explicit_or_manual: bool,
+        next_retry_s: Option<u64>,
+    ) {
+        if route == RouteKind::Relay {
+            return;
+        }
+        if !self
+            .direct_route_matches_current(fingerprint, route, &endpoint)
+            .await
+        {
+            return;
+        }
+        let now = self.0.clock.now().to_rfc3339();
+        let emitted = {
+            let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (fingerprint.to_owned(), route);
+            let prev = state.active.get(&key);
+            let manual_or_explicit = explicit_or_manual
+                || prev.is_some_and(|p| p.endpoint == endpoint && p.manual_or_explicit);
+            let next = DirectRouteDiagnostic {
+                kind,
+                endpoint: endpoint.clone(),
+                failed_at: now,
+                manual_or_explicit,
+            };
+            let changed = prev.is_none_or(|p| {
+                p.kind != next.kind
+                    || p.endpoint != next.endpoint
+                    || p.manual_or_explicit != next.manual_or_explicit
+            }) || explicit_or_manual;
+            state.active.insert(key, next.clone());
+            changed.then_some(next)
+        };
+        self.log_direct_probe_failure(
+            fingerprint,
+            host_name,
+            route,
+            &endpoint,
+            kind,
+            next_retry_s,
+            false,
+        );
+        if let Some(diag) = emitted {
+            self.emit_route_diagnostic(fingerprint, route, Some(&diag));
+        }
+    }
+
+    pub(super) fn clear_direct_diagnostic(&self, fingerprint: &str, route: RouteKind) {
+        if route == RouteKind::Relay {
+            return;
+        }
+        let removed = {
+            let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (fingerprint.to_owned(), route);
+            state.last_logged_scheduled.remove(&key);
+            state.last_logged_explicit.remove(&key);
+            state.last_endpoint_test.remove(&key);
+            state.active.remove(&key).is_some()
+        };
+        if removed {
+            self.emit_route_diagnostic(fingerprint, route, None);
+        }
+    }
+
+    pub(super) fn clear_direct_diagnostic_for_endpoint(
+        &self,
+        fingerprint: &str,
+        route: RouteKind,
+        endpoint: &DirectEndpoint,
+    ) {
+        if route == RouteKind::Relay {
+            return;
+        }
+        let removed = {
+            let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (fingerprint.to_owned(), route);
+            if state
+                .last_logged_scheduled
+                .get(&key)
+                .is_some_and(|logged| &logged.endpoint == endpoint)
+            {
+                state.last_logged_scheduled.remove(&key);
+            }
+            if state
+                .last_logged_explicit
+                .get(&key)
+                .is_some_and(|logged| &logged.endpoint == endpoint)
+            {
+                state.last_logged_explicit.remove(&key);
+            }
+            if state
+                .last_endpoint_test
+                .get(&key)
+                .is_some_and(|(_, diag)| &diag.endpoint == endpoint)
+            {
+                state.last_endpoint_test.remove(&key);
+            }
+            if state
+                .active
+                .get(&key)
+                .is_some_and(|diag| &diag.endpoint == endpoint)
+            {
+                state.active.remove(&key);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.emit_route_diagnostic(fingerprint, route, None);
+        }
+    }
+
+    fn clear_computer_diagnostics(&self, fingerprint: &str) {
+        for route in [RouteKind::Lan, RouteKind::Tailscale] {
+            self.cancel_endpoint_test(fingerprint, route);
+            self.clear_direct_diagnostic(fingerprint, route);
+        }
+    }
+
+    fn clear_all_diagnostics(&self) {
+        let active_tests: Vec<CancellationToken> = {
+            let mut reg = self
+                .0
+                .active_endpoint_tests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.cancelled.clear();
+            reg.active.drain().map(|(_, entry)| entry.cancel).collect()
+        };
+        for tok in active_tests {
+            tok.cancel();
+        }
+        let cleared: Vec<(String, RouteKind)> = {
+            let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            state.last_logged_scheduled.clear();
+            state.last_logged_explicit.clear();
+            state.last_endpoint_test.clear();
+            state.active.drain().map(|(k, _)| k).collect()
+        };
+        for (fingerprint, route) in cleared {
+            self.emit_route_diagnostic(&fingerprint, route, None);
+        }
+    }
+
+    fn cancel_endpoint_test(&self, fingerprint: &str, route: RouteKind) {
+        if let Some(entry) = self
+            .0
+            .active_endpoint_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .remove(&(fingerprint.to_owned(), route))
+        {
+            entry.cancel.cancel();
+        }
+    }
+
+    fn attach_diagnostics(
+        &self,
+        computers: &mut [Computer],
+        active_endpoints: &HashMap<String, DirectEndpoint>,
+    ) {
+        let state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        for computer in computers {
+            let disabled = computer
+                .route_override
+                .as_ref()
+                .map(|p| p.disabled.as_slice())
+                .unwrap_or(&[]);
+            let active_ep = active_endpoints.get(&computer.fingerprint);
+            computer.lan_diagnostic = if let Some(lan_ep) = computer.lan_endpoint.as_ref() {
+                let lan_active_same_ep = computer.active_route == Some(RouteKind::Lan)
+                    && active_ep.is_none_or(|ep| ep == lan_ep);
+                if !disabled.contains(&RouteKind::Lan) && !lan_active_same_ep {
+                    state
+                        .active
+                        .get(&(computer.fingerprint.clone(), RouteKind::Lan))
+                        .filter(|diag| &diag.endpoint == lan_ep)
+                        .cloned()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            computer.tailscale_diagnostic =
+                if let Some(ts_ep) = computer.tailscale_endpoint.as_ref() {
+                    let ts_active_same_ep = computer.active_route == Some(RouteKind::Tailscale)
+                        && active_ep.is_none_or(|ep| ep == ts_ep);
+                    if !disabled.contains(&RouteKind::Tailscale) && !ts_active_same_ep {
+                        state
+                            .active
+                            .get(&(computer.fingerprint.clone(), RouteKind::Tailscale))
+                            .filter(|diag| &diag.endpoint == ts_ep)
+                            .cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+        }
     }
 
     pub(super) fn is_sleeping(&self) -> bool {
@@ -1278,6 +1707,7 @@ impl Client {
             (None, list)
         };
         let _ = origin;
+        let mut active_endpoints = HashMap::new();
         {
             let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
             for computer in &mut computers {
@@ -1289,10 +1719,14 @@ impl Client {
                         computer.online = true;
                         computer.active_route = route.active_route();
                         computer.active_rtt_ms = route.active_rtt_ms();
+                        if let Some(ep) = route.active_direct_endpoint() {
+                            active_endpoints.insert(computer.fingerprint.clone(), ep);
+                        }
                     }
                 }
             }
         }
+        self.attach_diagnostics(&mut computers, &active_endpoints);
         Ok(computers)
     }
 
@@ -1337,6 +1771,40 @@ impl Client {
         }
     }
 
+    async fn local_paired_computer(&self, id: &str) -> Result<Computer> {
+        let mut cached = self.cached().await;
+        let keys = self.load_keys(&mut cached).await?;
+        let origin = cached.identity.0.clone();
+        let origin_opt = (cached.identity.2 && !origin.is_empty()).then_some(origin.as_str());
+        let mut list = Vec::new();
+        cached.local.merge(origin_opt, &mut list, &keys);
+        for (fp, key) in &keys.0 {
+            if !list.iter().any(|c| c.id == *fp) {
+                list.push(Computer {
+                    id: fp.clone(),
+                    fingerprint: fp.clone(),
+                    name: key.name.clone(),
+                    paired: true,
+                    ..Default::default()
+                });
+            }
+        }
+        let computer = list
+            .into_iter()
+            .find(|c| {
+                matches_computer(c, id)
+                    || (c.relay_host_id.is_none()
+                        && origin_opt.is_some_and(|origin| {
+                            cached.local.relay_id_for_origin(&c.id, origin) == Some(id)
+                        }))
+            })
+            .ok_or_else(|| "Pair with this computer first.".to_owned())?;
+        if !computer.paired || !keys.0.contains_key(&computer.fingerprint) {
+            return Err("Pair with this computer first.".into());
+        }
+        Ok(computer)
+    }
+
     pub async fn set_computer_routes(
         &self,
         id: String,
@@ -1358,6 +1826,7 @@ impl Client {
                 .local
                 .update(&origin, std::slice::from_ref(&computer), &keys);
         }
+        let disabled_routes = policy.disabled.clone();
         if let Err(err) =
             cached
                 .local
@@ -1371,6 +1840,12 @@ impl Client {
             return Err(err);
         }
         drop(cached);
+        for route in disabled_routes {
+            if route != RouteKind::Relay {
+                self.cancel_endpoint_test(&computer.fingerprint, route);
+                self.clear_direct_diagnostic(&computer.fingerprint, route);
+            }
+        }
         self.0
             .policy_epoch_tx
             .send_modify(|n| *n = n.wrapping_add(1));
@@ -1400,6 +1875,7 @@ impl Client {
                 .local
                 .update(&origin, std::slice::from_ref(&computer), &keys);
         }
+        let clearing = address.as_deref().map(str::trim).is_none_or(str::is_empty);
         if let Err(err) = cached.local.set_manual_endpoint(
             &computer.fingerprint,
             route,
@@ -1410,15 +1886,404 @@ impl Client {
             cached.local = previous_local;
             return Err(err.into());
         }
+        let saved_endpoint = cached
+            .local
+            .get(&computer.fingerprint)
+            .and_then(|l| match route {
+                RouteKind::Lan => l.lan.as_ref().map(|e| e.endpoint.clone()),
+                RouteKind::Tailscale => l.tailscale.as_ref().map(|e| e.endpoint.clone()),
+                RouteKind::Relay => None,
+            });
         if let Err(err) = self.save_directory(&mut cached).await {
             cached.local = previous_local;
             return Err(err);
         }
         drop(cached);
+        self.cancel_endpoint_test(&computer.fingerprint, route);
+        if clearing {
+            self.clear_direct_diagnostic(&computer.fingerprint, route);
+        } else if let Some(saved_ep) = saved_endpoint {
+            // If this manual save follows a recent failed `Test & Save` for the exact same
+            // endpoint (`Save anyway`), promote that failure diagnostic immediately so the
+            // warning stays visible until a probe succeeds.
+            let now = self.0.clock.now();
+            let promoted = {
+                let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                let key = (computer.fingerprint.clone(), route);
+                state.last_logged_scheduled.remove(&key);
+                match state.last_endpoint_test.remove(&key) {
+                    Some((tested_at, mut diag))
+                        if diag.endpoint == saved_ep
+                            && now.signed_duration_since(tested_at)
+                                <= chrono::Duration::minutes(5) =>
+                    {
+                        diag.manual_or_explicit = true;
+                        state.active.insert(key, diag.clone());
+                        Some(diag)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(diag) = promoted {
+                self.emit_route_diagnostic(&computer.fingerprint, route, Some(&diag));
+            } else {
+                self.clear_direct_diagnostic(&computer.fingerprint, route);
+            }
+        }
         self.0
             .policy_epoch_tx
             .send_modify(|n| *n = n.wrapping_add(1));
         self.computer(&computer.fingerprint).await
+    }
+
+    pub async fn test_computer_endpoint(
+        &self,
+        id: String,
+        route: RouteKind,
+        address: String,
+        port: u16,
+        attempt_id: Option<u64>,
+    ) -> Result<DirectEndpointTestResult> {
+        let endpoint = directory::normalize_direct_endpoint(route, &address, port)?;
+        if self.is_fenced() {
+            return Err(SLEEPING_ERROR.into());
+        }
+        let computer = self.local_paired_computer(&id).await?;
+        let result = self
+            .probe_direct_endpoint_once(&computer, route, &endpoint, attempt_id)
+            .await?;
+        match &result {
+            DirectEndpointTestResult::Reachable { .. } => {
+                self.clear_direct_diagnostic_for_endpoint(&computer.fingerprint, route, &endpoint);
+            }
+            DirectEndpointTestResult::Failed { kind, .. } => {
+                let now = self.0.clock.now();
+                let diag = DirectRouteDiagnostic {
+                    kind: *kind,
+                    endpoint: endpoint.clone(),
+                    failed_at: now.to_rfc3339(),
+                    manual_or_explicit: true,
+                };
+                {
+                    let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                    state
+                        .last_endpoint_test
+                        .insert((computer.fingerprint.clone(), route), (now, diag));
+                }
+                self.log_direct_probe_failure(
+                    &computer.fingerprint,
+                    &computer.name,
+                    route,
+                    &endpoint,
+                    *kind,
+                    None,
+                    true,
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    pub async fn cancel_computer_endpoint_test(
+        &self,
+        id: String,
+        route: RouteKind,
+        attempt_id: u64,
+    ) {
+        if route == RouteKind::Relay {
+            return;
+        }
+        let fingerprint = if remote::valid_fingerprint(&id) {
+            id
+        } else if let Ok(computer) = self.local_paired_computer(&id).await {
+            computer.fingerprint
+        } else {
+            return;
+        };
+        let mut reg = self
+            .0
+            .active_endpoint_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (fingerprint.clone(), route);
+        let matches_active = reg
+            .active
+            .get(&key)
+            .is_some_and(|entry| entry.client_attempt_id == Some(attempt_id));
+        if matches_active {
+            if let Some(entry) = reg.active.remove(&key) {
+                entry.cancel.cancel();
+            }
+        } else {
+            reg.record_cancelled((fingerprint, route, attempt_id));
+        }
+    }
+
+    pub async fn retry_computer_route(
+        &self,
+        id: String,
+        route: RouteKind,
+    ) -> Result<DirectEndpointTestResult> {
+        if route == RouteKind::Relay {
+            return Err("Only direct routes can be retried directly.".into());
+        }
+        if self.is_fenced() {
+            return Err(SLEEPING_ERROR.into());
+        }
+        let computer = self.local_paired_computer(&id).await?;
+        if computer
+            .route_override
+            .as_ref()
+            .is_some_and(|p| p.disabled.contains(&route))
+        {
+            return Err("This route is disabled for this computer.".into());
+        }
+        let endpoint = match route {
+            RouteKind::Lan => computer.lan_endpoint.clone(),
+            RouteKind::Tailscale => computer.tailscale_endpoint.clone(),
+            RouteKind::Relay => None,
+        }
+        .ok_or_else(|| "No direct address is saved for this route.".to_owned())?;
+        let result = self
+            .probe_direct_endpoint_once(&computer, route, &endpoint, None)
+            .await?;
+        if !self
+            .direct_route_matches_current(&computer.fingerprint, route, &endpoint)
+            .await
+        {
+            return Ok(result);
+        }
+        match &result {
+            DirectEndpointTestResult::Reachable { .. } => {
+                self.clear_direct_diagnostic_for_endpoint(&computer.fingerprint, route, &endpoint);
+                self.0
+                    .policy_epoch_tx
+                    .send_modify(|n| *n = n.wrapping_add(1));
+            }
+            DirectEndpointTestResult::Failed { kind, .. } => {
+                self.record_direct_failure(
+                    &computer.fingerprint,
+                    &computer.name,
+                    route,
+                    endpoint,
+                    *kind,
+                    true,
+                    Some(route::HIGHER_ROUTE_PROBE_BACKOFF_INITIAL_SECS),
+                )
+                .await;
+            }
+        }
+        Ok(result)
+    }
+
+    async fn probe_direct_endpoint_once(
+        &self,
+        computer: &Computer,
+        route: RouteKind,
+        endpoint: &DirectEndpoint,
+        client_attempt_id: Option<u64>,
+    ) -> Result<DirectEndpointTestResult> {
+        let keys = self.keys().await?;
+        let key = keys
+            .0
+            .get(&computer.fingerprint)
+            .ok_or_else(|| "Pair with this computer first.".to_owned())?;
+        if remote::fingerprint(&key.public) != computer.fingerprint {
+            return Err("The pinned computer key does not match.".into());
+        }
+        let private = remote::HostKey::from_private(&key.private.0)?;
+        let public = key.public.clone();
+        let service = self.service().await?;
+
+        let probe_cancel = self.0.cancel.child_token();
+        let internal_id = self.0.next_endpoint_test_id.fetch_add(1, Ordering::Relaxed);
+        let map_key = (computer.fingerprint.clone(), route);
+        {
+            let mut reg = self
+                .0
+                .active_endpoint_tests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(attempt_id) = client_attempt_id {
+                if reg.take_cancelled(&computer.fingerprint, route, attempt_id) {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
+            }
+            if let Some(prev) = reg.active.insert(
+                map_key.clone(),
+                ActiveEndpointTest {
+                    internal_id,
+                    client_attempt_id,
+                    cancel: probe_cancel.clone(),
+                },
+            ) {
+                prev.cancel.cancel();
+            }
+        }
+        struct ActiveTestGuard {
+            client: Client,
+            key: (String, RouteKind),
+            internal_id: u64,
+        }
+        impl Drop for ActiveTestGuard {
+            fn drop(&mut self) {
+                let mut reg = self
+                    .client
+                    .0
+                    .active_endpoint_tests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if reg
+                    .active
+                    .get(&self.key)
+                    .is_some_and(|entry| entry.internal_id == self.internal_id)
+                {
+                    reg.active.remove(&self.key);
+                }
+            }
+        }
+        let _guard = ActiveTestGuard {
+            client: self.clone(),
+            key: map_key,
+            internal_id,
+        };
+
+        #[cfg(test)]
+        {
+            let gate = self
+                .0
+                .hooks
+                .test_endpoint_before_open_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                tokio::select! {
+                    biased;
+                    _ = probe_cancel.cancelled() => return Err("Remote endpoint test cancelled.".into()),
+                    _ = gate.wait() => {}
+                }
+            }
+        }
+
+        let mut power_rx = self.subscribe_power();
+        let start_snap = *power_rx.borrow_and_update();
+        if start_snap.sleeping || *self.0.wake_released_rx.borrow() < start_snap.generation {
+            return Err(SLEEPING_ERROR.into());
+        }
+        let start_sleep_gen = start_snap.last_sleep_gen;
+        let started = Instant::now();
+        let deadline = started + route::EXPLICIT_DIRECT_TEST_TIMEOUT;
+
+        enum OpenStep {
+            Opened(Box<transport::Socket>),
+            Failed(DirectProbeFailureKind),
+            Power,
+            Cancelled,
+        }
+        let open_step = {
+            let open_fut = service.open_direct(endpoint, route::EXPLICIT_DIRECT_TEST_TIMEOUT);
+            tokio::pin!(open_fut);
+            loop {
+                let snap = *power_rx.borrow_and_update();
+                if snap.sleeping
+                    || snap.last_sleep_gen > start_sleep_gen
+                    || *self.0.wake_released_rx.borrow() < snap.generation
+                {
+                    break OpenStep::Power;
+                }
+                tokio::select! {
+                    biased;
+                    _ = probe_cancel.cancelled() => break OpenStep::Cancelled,
+                    _ = wait_for_power_change(&mut power_rx) => {}
+                    res = &mut open_fut => break match res {
+                        Ok(socket) => OpenStep::Opened(Box::new(socket)),
+                        Err(failure) => OpenStep::Failed(route::classify_direct_open_failure(&failure)),
+                    },
+                }
+            }
+        };
+        let mut socket = match open_step {
+            OpenStep::Opened(socket) => *socket,
+            OpenStep::Failed(kind) => {
+                return Ok(DirectEndpointTestResult::Failed {
+                    kind,
+                    message: direct_probe_failure_message(route, kind).into(),
+                });
+            }
+            OpenStep::Power => return Err(SLEEPING_ERROR.into()),
+            OpenStep::Cancelled => return Err("Remote endpoint test cancelled.".into()),
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(socket);
+            return Ok(DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::TimedOut,
+                message: direct_probe_failure_message(route, DirectProbeFailureKind::TimedOut)
+                    .into(),
+            });
+        }
+
+        enum HandshakeStep {
+            Ok,
+            Failed(DirectProbeFailureKind),
+            Power(liveness::PowerSnapshot),
+            Cancelled,
+        }
+        let hs_step = {
+            let hs_fut = route::connect_handshake(&mut socket, &private, &public, remaining, route);
+            tokio::pin!(hs_fut);
+            loop {
+                let snap = *power_rx.borrow_and_update();
+                if snap.sleeping || snap.last_sleep_gen > start_sleep_gen {
+                    break HandshakeStep::Power(snap);
+                }
+                tokio::select! {
+                    biased;
+                    _ = probe_cancel.cancelled() => break HandshakeStep::Cancelled,
+                    _ = wait_for_power_change(&mut power_rx) => {}
+                    res = &mut hs_fut => break match res {
+                        Ok((_records, _welcome)) => HandshakeStep::Ok,
+                        Err(err) => HandshakeStep::Failed(err.direct_failure_kind()),
+                    },
+                }
+            }
+        };
+        match hs_step {
+            HandshakeStep::Ok => {
+                let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                let _ = transport::close_raw_socket(
+                    socket,
+                    CloseCode::Normal,
+                    Instant::now() + Duration::from_millis(250),
+                )
+                .await;
+                if probe_cancel.is_cancelled() {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
+                Ok(DirectEndpointTestResult::Reachable { rtt_ms })
+            }
+            HandshakeStep::Failed(kind) => {
+                drop(socket);
+                if probe_cancel.is_cancelled() {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
+                Ok(DirectEndpointTestResult::Failed {
+                    kind,
+                    message: direct_probe_failure_message(route, kind).into(),
+                })
+            }
+            HandshakeStep::Power(snap) => {
+                let _ = transport::close_raw_socket(socket, CloseCode::Away, snap.close_deadline())
+                    .await;
+                Err(SLEEPING_ERROR.into())
+            }
+            HandshakeStep::Cancelled => {
+                drop(socket);
+                Err("Remote endpoint test cancelled.".into())
+            }
+        }
     }
 
     pub async fn forget(&self, id: String) -> Result<()> {
@@ -1454,6 +2319,7 @@ impl Client {
         {
             route.cancel.cancel();
         }
+        self.clear_computer_diagnostics(&fingerprint);
         self.update_key(fingerprint, None, &[]).await
     }
     pub async fn reset(&self) -> Result<()> {
@@ -1468,6 +2334,7 @@ impl Client {
         for (_, route) in drained {
             route.cancel.cancel();
         }
+        self.clear_all_diagnostics();
         let mut cached = self.cached().await;
         let store = self.0.store.clone();
         let writes = self.0.writes.clone();
@@ -2069,6 +2936,10 @@ impl Client {
             available_routes,
             active_route: Some(used_route),
             active_rtt_ms: None,
+            lan_auto_learned: lan_endpoint.as_ref().map(|_| true),
+            tailscale_auto_learned: tailscale_endpoint.as_ref().map(|_| true),
+            lan_diagnostic: None,
+            tailscale_diagnostic: None,
             lan_endpoint,
             tailscale_endpoint,
             route_pinned: false,
@@ -2544,6 +3415,41 @@ fn pairing_label(name: &str) -> &str {
     }
     &name[..end]
 }
+fn sanitize_log_host(name: &str) -> String {
+    let redacted = remote::redact(name);
+    let cleaned: String = redacted
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "[unknown]".into()
+    } else {
+        cleaned
+    }
+}
+
+fn direct_probe_failure_message(route: RouteKind, kind: DirectProbeFailureKind) -> &'static str {
+    match (route, kind) {
+        (RouteKind::Tailscale, DirectProbeFailureKind::TimedOut) => {
+            "Tailscale connection timed out."
+        }
+        (_, DirectProbeFailureKind::TimedOut) => "Local network connection timed out.",
+        (RouteKind::Tailscale, DirectProbeFailureKind::ConnectionRefused) => {
+            "Tailscale connection refused."
+        }
+        (_, DirectProbeFailureKind::ConnectionRefused) => "Local network connection refused.",
+        (_, DirectProbeFailureKind::HostMismatch) => {
+            "A different computer answered at this address."
+        }
+        (RouteKind::Tailscale, DirectProbeFailureKind::Unreachable) => {
+            "Tailscale route unreachable."
+        }
+        (_, DirectProbeFailureKind::Unreachable) => "Local network route unreachable.",
+    }
+}
+
 fn signed_in(status: &RemoteStatus) -> bool {
     matches!(
         status.state,

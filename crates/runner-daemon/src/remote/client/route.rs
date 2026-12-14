@@ -19,9 +19,11 @@ const RECONNECT_GRACE_ATTEMPTS: u32 = 3;
 const RECONNECT_GRACE_DURATION: Duration = Duration::from_secs(15);
 pub(super) const DIRECT_LAN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DIRECT_TAILSCALE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const EXPLICIT_DIRECT_TEST_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const DIRECT_RELAY_HEAD_START: Duration = Duration::from_millis(500);
+pub(super) const HIGHER_ROUTE_PROBE_BACKOFF_INITIAL_SECS: u64 = 30;
 const HIGHER_ROUTE_PROBE_BACKOFF: [Duration; 3] = [
-    Duration::from_secs(30),
+    Duration::from_secs(HIGHER_ROUTE_PROBE_BACKOFF_INITIAL_SECS),
     Duration::from_secs(60),
     Duration::from_secs(120),
 ];
@@ -64,6 +66,7 @@ pub(super) struct RouteError {
     pub transport: bool,
     pub reject: Option<String>,
     pub host_verified: bool,
+    pub direct_failure: Option<DirectProbeFailureKind>,
 }
 impl RouteError {
     pub(super) fn transport(message: impl Into<String>) -> Self {
@@ -72,6 +75,7 @@ impl RouteError {
             transport: true,
             reject: None,
             host_verified: false,
+            direct_failure: None,
         }
     }
     fn protocol(message: impl Into<String>) -> Self {
@@ -80,14 +84,33 @@ impl RouteError {
             transport: false,
             reject: None,
             host_verified: false,
+            direct_failure: None,
+        }
+    }
+    fn direct_failure(route: RouteKind, kind: DirectProbeFailureKind) -> Self {
+        let message = match kind {
+            DirectProbeFailureKind::TimedOut => direct_route_timed_out(route),
+            _ => direct_route_unavailable(route),
+        };
+        Self {
+            message: message.into(),
+            transport: true,
+            reject: None,
+            host_verified: false,
+            direct_failure: Some(kind),
         }
     }
     fn direct_reject(route: RouteKind, reason: &str) -> Self {
+        let direct_failure = match reason {
+            "unknownDevice" | "badHandshake" => Some(DirectProbeFailureKind::HostMismatch),
+            _ => Some(DirectProbeFailureKind::Unreachable),
+        };
         Self {
             message: direct_route_unavailable(route).into(),
             transport: true,
             reject: Some(reason.to_owned()),
             host_verified: false,
+            direct_failure,
         }
     }
     fn relay_reject(reason: &str, message: impl Into<String>) -> Self {
@@ -96,6 +119,17 @@ impl RouteError {
             transport: false,
             reject: Some(reason.to_owned()),
             host_verified: false,
+            direct_failure: None,
+        }
+    }
+    pub(super) fn direct_failure_kind(&self) -> DirectProbeFailureKind {
+        if let Some(kind) = self.direct_failure {
+            return kind;
+        }
+        if self.message.to_ascii_lowercase().contains("timed out") {
+            DirectProbeFailureKind::TimedOut
+        } else {
+            DirectProbeFailureKind::Unreachable
         }
     }
 }
@@ -323,6 +357,7 @@ pub(super) struct Handle {
     pub cancel: CancellationToken,
     pub ready: Arc<AtomicBool>,
     active_route: Arc<StdMutex<Option<RouteKind>>>,
+    active_direct_endpoint: Arc<StdMutex<Option<DirectEndpoint>>>,
     active_rtt_ms: Arc<StdMutex<Option<u32>>>,
     directory_offline: Arc<AtomicBool>,
     directory_offline_notify: Arc<tokio::sync::Notify>,
@@ -351,12 +386,23 @@ impl Handle {
         *self.active_route.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(super) fn active_direct_endpoint(&self) -> Option<DirectEndpoint> {
+        self.active_direct_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(super) fn active_rtt_ms(&self) -> Option<u32> {
         *self.active_rtt_ms.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn set_active_route(&self, route: Option<RouteKind>) {
+    fn set_active_route(&self, route: Option<RouteKind>, endpoint: Option<DirectEndpoint>) {
         *self.active_route.lock().unwrap_or_else(|e| e.into_inner()) = route;
+        *self
+            .active_direct_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = endpoint;
         if route.is_none() {
             *self.active_rtt_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -767,6 +813,10 @@ pub(super) fn spawn(
     let (parked_tx, _) = watch::channel(0u64);
     let initial_close = initial.as_ref().map(|init| init.writer.close_handle());
     let initial_route_kind = initial.as_ref().map(|init| init.route);
+    let initial_direct_endpoint = initial.as_ref().and_then(|init| match &init.target {
+        DialTarget::Lan(ep) | DialTarget::Tailscale(ep) => Some(ep.clone()),
+        DialTarget::Relay { .. } => None,
+    });
     let mut followers = HashSet::new();
     if let Some(owner) = initial_follower {
         followers.insert(owner);
@@ -784,6 +834,7 @@ pub(super) fn spawn(
         cancel: client.0.cancel.child_token(),
         ready: Arc::new(AtomicBool::new(false)),
         active_route: Arc::new(StdMutex::new(initial_route_kind)),
+        active_direct_endpoint: Arc::new(StdMutex::new(initial_direct_endpoint)),
         active_rtt_ms: Arc::new(StdMutex::new(None)),
         directory_offline: Arc::new(AtomicBool::new(false)),
         directory_offline_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1169,7 +1220,42 @@ fn direct_route_timed_out(route: RouteKind) -> &'static str {
     }
 }
 
-async fn connect_handshake(
+pub(super) fn classify_direct_open_failure(f: &transport::Failure) -> DirectProbeFailureKind {
+    match f.code.as_str() {
+        "timed_out" | "timeout" => DirectProbeFailureKind::TimedOut,
+        "connection_refused" => DirectProbeFailureKind::ConnectionRefused,
+        "host_mismatch" => DirectProbeFailureKind::HostMismatch,
+        "unreachable" => DirectProbeFailureKind::Unreachable,
+        _ if f.message.to_ascii_lowercase().contains("timed out") => {
+            DirectProbeFailureKind::TimedOut
+        }
+        _ if f.message.to_ascii_lowercase().contains("refused") => {
+            DirectProbeFailureKind::ConnectionRefused
+        }
+        _ => DirectProbeFailureKind::Unreachable,
+    }
+}
+
+#[derive(Clone)]
+struct DirectProbeContext {
+    fingerprint: String,
+    host_name: String,
+    lan_auto_learned: bool,
+    tailscale_auto_learned: bool,
+    next_retry_s: u64,
+}
+
+impl DirectProbeContext {
+    fn is_manual(&self, route: RouteKind) -> bool {
+        match route {
+            RouteKind::Lan => !self.lan_auto_learned,
+            RouteKind::Tailscale => !self.tailscale_auto_learned,
+            RouteKind::Relay => false,
+        }
+    }
+}
+
+pub(super) async fn connect_handshake(
     socket: &mut transport::Socket,
     private: &remote::HostKey,
     public: &[u8],
@@ -1181,30 +1267,30 @@ async fn connect_handshake(
         let (connect, first) =
             BrowserConnect::start(self::keys(private), public).map_err(|err| {
                 if is_direct {
-                    RouteError::transport(direct_route_unavailable(route))
+                    RouteError::direct_failure(route, DirectProbeFailureKind::Unreachable)
                 } else {
                     RouteError::protocol(bad_handshake(err))
                 }
             })?;
         send(socket, first).await?;
-        let mut records =
-            Records::new(connect.accept(&read(socket, route).await?).map_err(|err| {
-                if is_direct {
-                    RouteError::transport(direct_route_unavailable(route))
-                } else {
-                    RouteError::protocol(bad_handshake(err))
-                }
-            })?);
+        let reply = read(socket, route).await?;
+        let mut records = Records::new(connect.accept(&reply).map_err(|err| {
+            if is_direct {
+                RouteError::direct_failure(route, DirectProbeFailureKind::HostMismatch)
+            } else {
+                RouteError::protocol(bad_handshake(err))
+            }
+        })?);
         let welcome = welcome(socket, &mut records, route).await?;
         Ok::<_, RouteError>((records, welcome))
     })
     .await
     .map_err(|_| {
-        RouteError::transport(if is_direct {
-            direct_route_timed_out(route)
+        if is_direct {
+            RouteError::direct_failure(route, DirectProbeFailureKind::TimedOut)
         } else {
-            "Remote connect timed out"
-        })
+            RouteError::transport("Remote connect timed out")
+        }
     })?
 }
 
@@ -1215,6 +1301,7 @@ async fn connect_one_route(
     private: &remote::HostKey,
     public: &[u8],
     target: &DialTarget,
+    probe_ctx: &DirectProbeContext,
     relay_cooldown: &RelayCooldown,
     cancel: &CancellationToken,
     power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
@@ -1229,6 +1316,10 @@ async fn connect_one_route(
         return ConnectOutcome::Power(pre_open_snap, None);
     }
     let route = target.kind();
+    let direct_endpoint = match target {
+        DialTarget::Lan(ep) | DialTarget::Tailscale(ep) => Some(ep),
+        DialTarget::Relay { .. } => None,
+    };
     let direct_timeout = direct_timeout_for(target);
     let is_direct = direct_timeout.is_some();
     let direct_deadline = direct_timeout.map(|timeout| Instant::now() + timeout);
@@ -1273,13 +1364,29 @@ async fn connect_one_route(
         Ok(Ok(opened)) => opened,
         Ok(Err(f)) => {
             if is_direct {
+                let kind = classify_direct_open_failure(&f);
+                if !cancel.is_cancelled() {
+                    if let Some(ep) = direct_endpoint {
+                        client
+                            .record_direct_failure(
+                                &probe_ctx.fingerprint,
+                                &probe_ctx.host_name,
+                                route,
+                                ep.clone(),
+                                kind,
+                                probe_ctx.is_manual(route),
+                                Some(probe_ctx.next_retry_s),
+                            )
+                            .await;
+                    }
+                }
                 return ConnectOutcome::Failed(ConnectFailure {
                     after: None,
                     relay_after: None,
                     fatal: false,
                     stop_plan: false,
                     has_direct: true,
-                    message: if f.message.contains("timed out") {
+                    message: if kind == DirectProbeFailureKind::TimedOut {
                         direct_route_timed_out(route).into()
                     } else {
                         direct_route_unavailable(route).into()
@@ -1317,6 +1424,21 @@ async fn connect_one_route(
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 drop(socket);
+                if !cancel.is_cancelled() {
+                    if let Some(ep) = direct_endpoint {
+                        client
+                            .record_direct_failure(
+                                &probe_ctx.fingerprint,
+                                &probe_ctx.host_name,
+                                route,
+                                ep.clone(),
+                                DirectProbeFailureKind::TimedOut,
+                                probe_ctx.is_manual(route),
+                                Some(probe_ctx.next_retry_s),
+                            )
+                            .await;
+                    }
+                }
                 return ConnectOutcome::Failed(ConnectFailure {
                     message: direct_route_timed_out(route).into(),
                     after: None,
@@ -1348,6 +1470,9 @@ async fn connect_one_route(
     };
     match handshake_res {
         Ok(Ok((records, welcome))) => {
+            if let Some(ep) = direct_endpoint {
+                client.clear_direct_diagnostic_for_endpoint(&probe_ctx.fingerprint, route, ep);
+            }
             #[cfg(test)]
             if route == RouteKind::Tailscale {
                 if let Some(notify) = client
@@ -1387,10 +1512,26 @@ async fn connect_one_route(
                 }
             }
             if is_direct {
+                let kind = error.direct_failure_kind();
+                if !cancel.is_cancelled() {
+                    if let Some(ep) = direct_endpoint {
+                        client
+                            .record_direct_failure(
+                                &probe_ctx.fingerprint,
+                                &probe_ctx.host_name,
+                                route,
+                                ep.clone(),
+                                kind,
+                                probe_ctx.is_manual(route),
+                                Some(probe_ctx.next_retry_s),
+                            )
+                            .await;
+                    }
+                }
                 // Keep direct route failures strictly neutral end-to-end so a wrong host on
                 // a learned IP/hostname never classifies as Revoked/unpaired or touches ClientKeys.
                 ConnectOutcome::Failed(ConnectFailure {
-                    message: if error.message.contains("timed out") {
+                    message: if kind == DirectProbeFailureKind::TimedOut {
                         direct_route_timed_out(route).into()
                     } else {
                         direct_route_unavailable(route).into()
@@ -1632,6 +1773,7 @@ async fn race_direct_and_optional_relay(
     public: &Arc<[u8]>,
     directs: &[DialTarget],
     relay: Option<&DialTarget>,
+    probe_ctx: &DirectProbeContext,
     relay_cooldown: &RelayCooldown,
     cancel: &CancellationToken,
     power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
@@ -1649,6 +1791,7 @@ async fn race_direct_and_optional_relay(
         let service = Arc::clone(service);
         let private = Arc::clone(private);
         let public = Arc::clone(public);
+        let probe_ctx = probe_ctx.clone();
         let relay_cooldown = relay_cooldown.clone();
         let task_cancel = cancel.child_token();
         let token_for_task = task_cancel.clone();
@@ -1661,6 +1804,7 @@ async fn race_direct_and_optional_relay(
                 &private,
                 &public,
                 &target,
+                &probe_ctx,
                 &relay_cooldown,
                 &token_for_task,
                 &mut power_rx,
@@ -1911,9 +2055,16 @@ async fn connect(
             }
         }
     }
-    let mut plan = client
-        .effective_dial_plan(&computer.fingerprint, fallback_relay)
+    let (mut plan, lan_auto_learned, tailscale_auto_learned) = client
+        .dial_plan_and_auto_learned(&computer.fingerprint, fallback_relay)
         .await;
+    let probe_ctx = DirectProbeContext {
+        fingerprint: computer.fingerprint.clone(),
+        host_name: computer.name.clone(),
+        lan_auto_learned,
+        tailscale_auto_learned,
+        next_retry_s: HIGHER_ROUTE_PROBE_BACKOFF[0].as_secs(),
+    };
     let has_direct_in_plan = plan
         .iter()
         .any(|target| !matches!(target, DialTarget::Relay { .. }));
@@ -1965,6 +2116,7 @@ async fn connect(
         &public,
         preferred_directs,
         relay_target,
+        &probe_ctx,
         relay_cooldown,
         cancel,
         power_rx,
@@ -1999,6 +2151,7 @@ async fn connect(
             &public,
             trailing_directs,
             None,
+            &probe_ctx,
             relay_cooldown,
             cancel,
             power_rx,
@@ -2469,7 +2622,9 @@ impl RelayCooldown {
 fn spawn_higher_route_probe(
     client: Client,
     fingerprint: String,
+    host_name: String,
     targets: Vec<DialTarget>,
+    next_retry_s: u64,
     relay_cooldown: RelayCooldown,
     cancel: CancellationToken,
     mut power_rx: watch::Receiver<liveness::PowerSnapshot>,
@@ -2484,6 +2639,15 @@ fn spawn_higher_route_probe(
         }
         let private = remote::HostKey::from_private(&key.private.0).ok()?;
         let service = client.service().await.ok()?;
+        let (lan_auto_learned, tailscale_auto_learned) =
+            client.direct_auto_learned(&fingerprint).await;
+        let probe_ctx = DirectProbeContext {
+            fingerprint: fingerprint.clone(),
+            host_name,
+            lan_auto_learned,
+            tailscale_auto_learned,
+            next_retry_s,
+        };
         for target in &targets {
             if cancel.is_cancelled() {
                 return None;
@@ -2494,6 +2658,7 @@ fn spawn_higher_route_probe(
                 &private,
                 &key.public,
                 target,
+                &probe_ctx,
                 &relay_cooldown,
                 &cancel,
                 &mut power_rx,
@@ -3423,8 +3588,17 @@ async fn run(
             }
             continue;
         }
-        if active_route_kind == RouteKind::Relay {
-            relay_cooldown.clear();
+        match &active_target {
+            DialTarget::Relay { .. } => {
+                relay_cooldown.clear();
+            }
+            DialTarget::Lan(ep) | DialTarget::Tailscale(ep) => {
+                client.clear_direct_diagnostic_for_endpoint(
+                    &computer.fingerprint,
+                    active_route_kind,
+                    ep,
+                );
+            }
         }
         ever_connected = true;
         offline = false;
@@ -3527,7 +3701,11 @@ async fn run(
         };
         // #1263 order: activate new channel and queue terminal resume reattaches BEFORE
         // publishing `connected` and refreshing overview/latency.
-        handle.set_active_route(Some(active_route_kind));
+        let active_direct_ep = match &active_target {
+            DialTarget::Lan(ep) | DialTarget::Tailscale(ep) => Some(ep.clone()),
+            DialTarget::Relay { .. } => None,
+        };
+        handle.set_active_route(Some(active_route_kind), active_direct_ep);
         handle.set_active_rtt_ms(None);
         let channel_gen = handle.generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Err(error) = terminals.reattach(&mut session, &handle, can_resume) {
@@ -3536,7 +3714,7 @@ async fn run(
                 format_drop_log(relay_id, &RouteError::protocol(error))
             );
             drop(tx);
-            handle.set_active_route(None);
+            handle.set_active_route(None, None);
             handle.set_active_rtt_ms(None);
             handle.clear_writer(None);
             drop((session, incoming));
@@ -3808,11 +3986,16 @@ async fn run(
                                     next_higher_probe = Some(Instant::now() + rem);
                                 }
                             } else {
+                                let retry_idx = next_probe_backoff_idx
+                                    .min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
+                                let next_retry_s = HIGHER_ROUTE_PROBE_BACKOFF[retry_idx].as_secs();
                                 *probe_guard.0 = handle.cancel.child_token();
                                 *probe_guard.1 = Some(spawn_higher_route_probe(
                                     client.clone(),
                                     computer.fingerprint.clone(),
+                                    computer.name.clone(),
                                     probe_targets,
+                                    next_retry_s,
                                     relay_cooldown.clone(),
                                     probe_guard.0.clone(),
                                     power_rx.clone(),
@@ -4233,7 +4416,7 @@ async fn run(
         }
         .await;
         handle.ready.store(false, Ordering::Release);
-        handle.set_active_route(None);
+        handle.set_active_route(None, None);
         handle.set_active_rtt_ms(None);
         handle.generation.fetch_add(1, Ordering::AcqRel);
         match outcome {
@@ -4630,6 +4813,7 @@ mod tests {
             cancel: CancellationToken::new(),
             ready: Arc::new(AtomicBool::new(true)),
             active_route: Arc::new(StdMutex::new(Some(RouteKind::Relay))),
+            active_direct_endpoint: Arc::new(StdMutex::new(None)),
             active_rtt_ms: Arc::new(StdMutex::new(None)),
             directory_offline: Arc::new(AtomicBool::new(false)),
             directory_offline_notify: Arc::new(tokio::sync::Notify::new()),

@@ -337,6 +337,7 @@ impl ClientState {
                                 | "remote/session-status"
                                 | "remote/connection"
                                 | "remote/latency"
+                                | "remote/route-diagnostic"
                                 | "remote/status"
                                 | "daemon/disconnected"
                         ) =>
@@ -689,6 +690,8 @@ impl ClientState {
                         row.paired = false;
                         row.active_route = None;
                         row.active_rtt_ms = None;
+                        row.lan_diagnostic = None;
+                        row.tailscale_diagnostic = None;
                     }
                 }
             }
@@ -1123,6 +1126,11 @@ impl ClientState {
                     if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
                         if let Some(route) = next_route {
                             row.active_route = Some(route);
+                            match route {
+                                RouteKind::Lan => row.lan_diagnostic = None,
+                                RouteKind::Tailscale => row.tailscale_diagnostic = None,
+                                RouteKind::Relay => {}
+                            }
                         } else if current != Connection::Connected {
                             row.active_route = None;
                         }
@@ -1142,6 +1150,25 @@ impl ClientState {
                         row.paired = false;
                         row.active_route = None;
                         row.active_rtt_ms = None;
+                        row.lan_diagnostic = None;
+                        row.tailscale_diagnostic = None;
+                    }
+                }
+            }
+            "remote/route-diagnostic" => {
+                let route = parse_route(event.payload.get("route").and_then(|v| v.as_str()));
+                let diagnostic: Option<runner_core::remote::DirectRouteDiagnostic> =
+                    serde_json::from_value(event.payload["diagnostic"].clone())
+                        .ok()
+                        .flatten();
+                if let (Some(route), Some(row)) = (
+                    route,
+                    self.computers.iter_mut().find(|row| row.id == computer),
+                ) {
+                    match route {
+                        RouteKind::Lan => row.lan_diagnostic = diagnostic,
+                        RouteKind::Tailscale => row.tailscale_diagnostic = diagnostic,
+                        RouteKind::Relay => {}
                     }
                 }
             }
