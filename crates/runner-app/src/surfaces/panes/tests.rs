@@ -923,7 +923,11 @@ fn island_status_details_truncate_inside_the_header_without_displacing_controls(
                 assert!(
                         lifecycle.left() >= status.right() && lifecycle.right() <= actions.left(), "pane={pane_width}, status={status:?}, action={lifecycle:?}, controls={actions:?}, identity={:?}", visual.debug_bounds("ISLAND_HEADER_IDENTITY")
                     );
-                assert!((actions.left() - lifecycle.right() - px(8. * zoom)).abs() < px(0.5));
+                let divider = visual.debug_bounds("PANE_LIFECYCLE_DIVIDER").unwrap();
+                assert_eq!(divider.size.width, px(1.));
+                assert!((divider.size.height - px(14. * zoom)).abs() < px(0.5));
+                assert!((divider.left() - lifecycle.right() - px(4. * zoom)).abs() < px(0.5));
+                assert!((actions.left() - divider.right() - px(4. * zoom)).abs() < px(0.5));
                 assert!(actions.right() <= header.right() && header.right() < pane.right());
                 host.update(&mut visual, |_, _, cx| {
                     store.update(cx, |store, _| {
@@ -2444,6 +2448,7 @@ fn cached_chat_header_spans_the_chat_column_with_or_without_the_side_panel() {
                     "panel={panel_open}, zoom={zoom}, width={width}"
                 );
                 if panel_open {
+                    assert!(visual.debug_bounds("CHAT_PANEL_DIVIDER").is_none());
                     let panel = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
                     let gutter = visual.debug_bounds("CHAT_PANEL_GUTTER").unwrap();
                     assert!(
@@ -2455,6 +2460,15 @@ fn cached_chat_header_spans_the_chat_column_with_or_without_the_side_panel() {
                     );
                     assert!((gutter.center().x - panel.left()).abs() <= px(0.5));
                     assert_eq!(gutter.size.width, px(6. * zoom));
+                } else {
+                    let actions = visual.debug_bounds("PANE_HEADER_ACTIONS").unwrap();
+                    let panel_divider = visual.debug_bounds("CHAT_PANEL_DIVIDER").unwrap();
+                    let divider = visual.debug_bounds("PANE_LIFECYCLE_DIVIDER").unwrap();
+                    assert_eq!(panel_divider.size, divider.size);
+                    assert_eq!(panel_divider.top(), divider.top());
+                    assert!(
+                        (panel_divider.left() - actions.right() - px(4. * zoom)).abs() < px(0.5)
+                    );
                 }
             }
         }

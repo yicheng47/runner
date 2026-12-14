@@ -1317,7 +1317,7 @@ mod pane_control_tests {
     }
 
     #[test]
-    fn lifecycle_button_and_divider_keep_design_geometry_in_narrow_panes() {
+    fn lifecycle_button_keeps_design_geometry_in_narrow_panes() {
         let _theme = crate::theme_snapshot::ThemeGuard::new();
         for zoom in [1., 1.3] {
             for width in [640., 300.] {
@@ -1347,7 +1347,6 @@ mod pane_control_tests {
                         })
                         .unwrap();
                     let icon = visual.debug_bounds("PANE_LIFECYCLE_ICON").unwrap();
-                    assert!(visual.debug_bounds("PANE_LIFECYCLE_DIVIDER").is_none());
                     assert!((button.size.width - px(22. * zoom)).abs() < px(0.5));
                     assert!((button.size.height - px(22. * zoom)).abs() < px(0.5));
                     assert!((icon.size.width - px(13. * zoom)).abs() < px(0.5));
