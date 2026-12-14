@@ -132,13 +132,15 @@ Use one unified, off-lock graphics fence in `runnerd` for both reply ordering (`
 
 Keep the spec and implementation together on `fix/1548-kitty-streaming`. Use `Refs #1548` until the native targets below are demonstrated. The session manager and protocol changes need core review.
 
-Update the [English](../guide/concepts/sessions.md#images-and-pixel-mouse) and [Chinese](../guide/zh-CN/concepts/sessions.md) session guides, [session architecture](../arch/arch.md#55-sessions-outlive-views-terminals-outlive-panes), [terminal architecture notes](../tech/libghostty-vt.md#kitty-graphics-pixel-geometry-and-visibility-signaling) and [TERM-GFX-01](../tests/regression/terminal.md) in the implementation PR. Keep separate checks for returning to a retained mirror and reopening a session with a fresh mirror.
+Update the [English](../guide/concepts/sessions.md#images-and-pixel-mouse) and [Chinese](../guide/zh-CN/concepts/sessions.md) session guides, [session architecture](../arch/arch.md#55-sessions-outlive-views-terminals-outlive-panes), [terminal architecture notes](../tech/libghostty-vt.md#viewer-owned-kitty-graphics-and-pixel-geometry) and [TERM-GFX-01](../tests/regression/terminal.md) in the implementation PR. Keep separate checks for returning to a retained mirror and reopening a session with a fresh mirror.
 
 ### Comparable measurements
 
 Use the first implementation commit on the branch for fixtures, counters and extensions to [`kitty_transport_end_to_end_benchmark`](../../crates/runner-app/src/terminal/element.rs) on the unchanged relay. Record the base and instrumented commit IDs and retain the release binary. Apply the viewer change in subsequent commits. Keep fixtures, counters and flags comparable. Rebuild both if the base or instrumentation changes.
 
 Alternate three baseline and candidate pairs on the same machine, power mode, display, pane geometry, producer version, page and capture settings. Separate startup, ten seconds of steady updates after warmup and drain after stop. Use a monotonic clock and a visible frame number to correlate PTY output, daemon routing, socket receipt, mirror processing, [texture preparation](../../crates/runner-app/src/terminal/graphics.rs), publication and paint. Log no media paths or payloads. Report individual runs and medians across runs, p50/p95 per stage, unique frames, preparations per paint, queue depth, resyncs, CPU, logical bytes, OS writes and peak and settled memory per process.
+
+The [paired headless results](../tests/1548-kitty-streaming.md) record each run and the medians. Native checks below determine whether the issue-level targets are met.
 
 ### Automated and headless checks
 

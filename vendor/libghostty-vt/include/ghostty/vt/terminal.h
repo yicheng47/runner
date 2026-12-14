@@ -3167,6 +3167,10 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * Output type: uint64_t *
    */
   GHOSTTY_TERMINAL_DATA_SYNC_HOLD_REOPENS = 45,
+
+  /** uint64_t. High 32 bits count cursor-moving Kitty placements. Low 32
+   * bits count successful index calls in the last such placement. */
+  GHOSTTY_TERMINAL_DATA_KITTY_CURSOR_ADVANCE = 46,
   GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyTerminalData;
 

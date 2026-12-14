@@ -3702,12 +3702,13 @@ fn store_update_and_runtime_changed_never_block_on_usage_or_runtime_rpcs_1626() 
         fn attach(&self, id: &str) -> Result<TerminalAttachment, ClientError> {
             self.inner.attach(id)
         }
-        fn attach_with_visibility(
+        fn attach_with_graphics(
             &self,
             id: &str,
-            visible: bool,
+            claim: bool,
+            replaces: u64,
         ) -> Result<TerminalAttachment, ClientError> {
-            self.inner.attach_with_visibility(id, visible)
+            self.inner.attach_with_graphics(id, claim, replaces)
         }
         fn observe_terminals(&self, observer: std::sync::Weak<dyn TerminalLifecycle>) {
             self.inner.observe_terminals(observer);

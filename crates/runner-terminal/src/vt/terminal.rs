@@ -138,8 +138,7 @@ pub(crate) struct TerminalConfig {
     pub(crate) cell_size_px: (u32, u32),
     /// Install query/effect callbacks (`WRITE_PTY`, `COLOR_SCHEME`, `SIZE`,
     /// `PROGRAM_STATUS`, `SEMANTIC_PROMPT`, `PWD_CHANGED`, `CLIPBOARD_WRITE`,
-    /// `TITLE_CHANGED`, `RESET`). Mirrors disable reply-producing callbacks so
-    /// only `TerminalModel` answers queries.
+    /// `TITLE_CHANGED`, `RESET`). Graphics owners install only a filtered write callback for Kitty replies.
     pub(crate) enable_host_callbacks: bool,
     /// Install only `TITLE_CHANGED` and `RESET` callbacks (used by
     /// `TitleParser` without enabling reply-producing host callbacks).
@@ -1067,6 +1066,13 @@ impl Terminal {
                     title as *const c_void,
                 ))?;
             }
+            if !config.enable_host_callbacks && config.kitty_image_storage_limit != 0 {
+                check(sys::ghostty_terminal_set(
+                    self.raw,
+                    sys::GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                    on_graphics_reply as *const c_void,
+                ))?;
+            }
             if config.enable_host_callbacks {
                 let write_pty: unsafe extern "C" fn(
                     sys::GhosttyTerminal,
@@ -1810,6 +1816,18 @@ impl Terminal {
             );
         }
         generation
+    }
+
+    pub(crate) fn kitty_cursor_advance(&self) -> u64 {
+        let mut value = 0u64;
+        unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_KITTY_CURSOR_ADVANCE,
+                (&raw mut value).cast(),
+            );
+        }
+        value
     }
 
     pub(crate) fn sync_hold_reopens(&self) -> u64 {
@@ -2764,25 +2782,6 @@ impl Terminal {
         }
     }
 
-    fn kitty_graphics_raw_for_screen(
-        &self,
-        screen: ActiveScreen,
-    ) -> Option<sys::GhosttyKittyGraphics> {
-        let mut gfx: sys::GhosttyKittyGraphics = ptr::null_mut();
-        let rc = unsafe {
-            sys::ghostty_kitty_graphics_for_screen(
-                self.raw,
-                screen == ActiveScreen::Alternate,
-                &mut gfx,
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS && !gfx.is_null() {
-            Some(gfx)
-        } else {
-            None
-        }
-    }
-
     fn read_kitty_image_info(img: sys::GhosttyKittyGraphicsImage) -> Option<KittyImageInfo> {
         if img.is_null() {
             return None;
@@ -2870,15 +2869,6 @@ impl Terminal {
         let Some(gfx) = self.kitty_graphics_raw() else {
             return 0;
         };
-        Self::kitty_graphics_generation_raw(gfx)
-    }
-
-    pub(crate) fn kitty_graphics_generation_for_screen(&self, screen: ActiveScreen) -> Option<u64> {
-        let gfx = self.kitty_graphics_raw_for_screen(screen)?;
-        Some(Self::kitty_graphics_generation_raw(gfx))
-    }
-
-    fn kitty_graphics_generation_raw(gfx: sys::GhosttyKittyGraphics) -> u64 {
         let mut generation: u64 = 0;
         unsafe {
             sys::ghostty_kitty_graphics_get(
@@ -2890,6 +2880,7 @@ impl Terminal {
         generation
     }
 
+    #[cfg(test)]
     pub(crate) fn kitty_graphics_total_bytes(&self) -> usize {
         let Some(gfx) = self.kitty_graphics_raw() else {
             return 0;
@@ -2905,6 +2896,7 @@ impl Terminal {
         total
     }
 
+    #[cfg(test)]
     pub(crate) fn kitty_graphics_has_loading(&self) -> bool {
         let Some(gfx) = self.kitty_graphics_raw() else {
             return false;
@@ -2924,20 +2916,6 @@ impl Terminal {
         let Some(gfx) = self.kitty_graphics_raw() else {
             return Vec::new();
         };
-        Self::kitty_graphics_images_raw(gfx)
-    }
-
-    pub(crate) fn kitty_graphics_images_for_screen(
-        &self,
-        screen: ActiveScreen,
-    ) -> Vec<KittyImageInfo> {
-        let Some(gfx) = self.kitty_graphics_raw_for_screen(screen) else {
-            return Vec::new();
-        };
-        Self::kitty_graphics_images_raw(gfx)
-    }
-
-    fn kitty_graphics_images_raw(gfx: sys::GhosttyKittyGraphics) -> Vec<KittyImageInfo> {
         let mut iter: sys::GhosttyKittyGraphicsImageIterator = ptr::null_mut();
         if unsafe { sys::ghostty_kitty_graphics_image_iterator_new(ptr::null(), &mut iter) }
             != sys::GHOSTTY_SUCCESS
@@ -3010,6 +2988,7 @@ impl Terminal {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn kitty_image_frame_pixels(
         &self,
         image_id: u32,
@@ -3033,6 +3012,7 @@ impl Terminal {
         Some(unsafe { slice::from_raw_parts(pixels.ptr, pixels.len) }.to_vec())
     }
 
+    #[cfg(test)]
     pub(crate) fn kitty_image_frame_gap_ms(&self, image_id: u32, frame_number: u32) -> Option<u32> {
         let gfx = self.kitty_graphics_raw()?;
         let img = unsafe { sys::ghostty_kitty_graphics_image(gfx, image_id) };
@@ -3746,6 +3726,20 @@ unsafe fn push_effect(userdata: *mut c_void, effect: TerminalEffect) {
     unsafe { (*cell.get()).effects.push(effect) };
 }
 
+unsafe extern "C" fn on_graphics_reply(
+    terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    data: *const u8,
+    len: usize,
+) {
+    if !data.is_null() && len >= 5 {
+        let bytes = unsafe { slice::from_raw_parts(data, len) };
+        if bytes.starts_with(b"\x1b_G") && bytes.ends_with(b"\x1b\\") {
+            unsafe { on_write_pty(terminal, userdata, data, len) };
+        }
+    }
+}
+
 unsafe extern "C" fn on_write_pty(
     _terminal: sys::GhosttyTerminal,
     userdata: *mut c_void,
@@ -4207,9 +4201,10 @@ unsafe extern "C" fn on_device_attributes(
         return false;
     }
     let attrs = unsafe { &mut *out };
-    // DA1: VT102 with no feature list -> `ESC[?6c`.
+    // kitten icat ignores a bare VT102 DA1 (ESC[?6c) and waits for its probe to time out.
     attrs.primary.conformance_level = sys::GHOSTTY_DA_CONFORMANCE_VT102 as u16;
-    attrs.primary.num_features = 0;
+    attrs.primary.features[0] = sys::GHOSTTY_DA_FEATURE_ANSI_COLOR as u16;
+    attrs.primary.num_features = 1;
     // DA2: Runner's established secondary identity -> `ESC[>0;2600;1c`.
     attrs.secondary.device_type = 0;
     attrs.secondary.firmware_version = 2600;

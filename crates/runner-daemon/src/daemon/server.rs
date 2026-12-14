@@ -1741,12 +1741,6 @@ async fn connection_with_limits_inner(
                     } else {
                         input_core.sessions.desktop_input(&session, binary.0)?;
                     }
-                } else if frame.kind == wire::SET_VISIBILITY {
-                    let subscriber = binary.u64()?;
-                    let visible = binary.take(1)?[0] != 0;
-                    input_core
-                        .sessions
-                        .set_terminal_visibility(&session, subscriber, visible);
                 } else {
                     let origin = binary.u64()?;
                     let cols = binary.u16()?;
@@ -2081,15 +2075,10 @@ async fn connection_with_limits_inner(
                         }
                         wire::ATTACH => {
                             let mut binary = Binary(&frame.payload); let id = binary.u64()?; let session = binary.string()?;
-                            let (config, visible): (Option<runner_core::remote::RemoteTerminal>, bool) = if binary.0.is_empty() {
-                                (None, true)
-                            } else if binary.0.len() == 1 && (binary.0[0] == 0 || binary.0[0] == 1) {
-                                (None, binary.0[0] != 0)
-                            } else {
-                                (
-                                    Some(serde_json::from_slice(binary.0).map_err(|_| anyhow::anyhow!("Invalid remote terminal configuration"))?),
-                                    true,
-                                )
+                            let (config, claim_graphics, replaces): (Option<runner_core::remote::RemoteTerminal>, bool, u64) = match binary.0 {
+                                [] => (None, false, 0),
+                                [claim @ 0..=1, rest @ ..] if rest.len() == 8 => (None,*claim != 0, Binary(rest).u64()?),
+                                _ => (Some(serde_json::from_slice(binary.0).map_err(|_| anyhow::anyhow!("Invalid remote terminal configuration"))?), false, 0)
                             };
                             if config.as_ref().is_some_and(|c| c.address() != session) { anyhow::bail!("Remote terminal address does not match"); }
                             let displaced = attachments.replace_pending(id, session.clone());
@@ -2118,7 +2107,7 @@ async fn connection_with_limits_inner(
                                 let remote = config.is_some();
                                 let attached = match config {
                                     Some(config) => super::block_on(core.remote.attach_remote(config)).map_err(crate::error::Error::msg),
-                                    None => core.sessions.attach_terminal_with_visibility(&session, visible),
+                                    None => core.sessions.attach_terminal_with_graphics(&session, claim_graphics, replaces),
                                 };
                                 match attached {
                                     Ok(attachment) => {
@@ -2177,7 +2166,29 @@ async fn connection_with_limits_inner(
                             });
                         }
                         wire::DETACH => { attachments.remove_nonblocking(Binary(&frame.payload).u64()?); }
-                        wire::INPUT | wire::RESIZE | wire::SET_VISIBILITY => { input_tx.send(frame)?; }
+                        wire::GRAPHICS_ACK => {
+                            let mut binary = Binary(&frame.payload);
+                            let session = binary.string()?;
+                            let subscriber_id = binary.u64()?;
+                            let fence_id = binary.u64()?;
+                            let cursor_advance = match binary.take(1)?[0] {
+                                0 => None,
+                                1 => Some((binary.u32()?, binary.u16()?)),
+                                _ => anyhow::bail!("invalid graphics cursor"),
+                            };
+                            let reply = binary.0;
+                            if !valid_graphics_replies(reply) {
+                                anyhow::bail!("invalid graphics reply");
+                            }
+                            if attachments.ids.lock().unwrap().values().any(|(id,sub)| *id == session && *sub == subscriber_id) {
+                                let core = core.clone();
+                                let ack = runner_core::protocol::terminal::GraphicsAck {
+                                    subscriber_id, fence_id, reply_bytes: reply.to_vec(), cursor_advance,
+                                };
+                                tokio::task::spawn_blocking(move || core.sessions.graphics_ack(&session, ack));
+                            }
+                        }
+                        wire::INPUT | wire::RESIZE => { input_tx.send(frame)?; }
                         _ => anyhow::bail!("unexpected client frame"),
                     }
                 }
@@ -2191,6 +2202,20 @@ async fn connection_with_limits_inner(
     drop(input_tx);
     result
 }
+fn valid_graphics_replies(mut replies: &[u8]) -> bool {
+    while let Some(body) = replies.strip_prefix(b"\x1b_G") {
+        let end = body
+            .iter()
+            .take_while(|&&b| b.is_ascii_graphic() || b == b' ')
+            .count();
+        let Some(rest) = body[end..].strip_prefix(b"\x1b\\") else {
+            return false;
+        };
+        replies = rest;
+    }
+    replies.is_empty()
+}
+
 fn forward_terminal(
     id: u64,
     mut attachment: TerminalAttachment,
@@ -2234,6 +2259,15 @@ fn forward_terminal(
                 frame.payload.extend_from_slice(&cell_width.to_le_bytes());
                 frame.payload.extend_from_slice(&cell_height.to_le_bytes());
                 frame.payload.extend(serde_json::to_vec(&controller)?);
+                frame
+            }
+            Ok(TerminalFrame::GraphicsSync {
+                fence_id,
+                report_cursor,
+            }) => {
+                let mut frame = wire::numbered(wire::GRAPHICS_SYNC, id);
+                frame.payload.extend_from_slice(&fence_id.to_le_bytes());
+                frame.payload.push(u8::from(report_cursor));
                 frame
             }
             Ok(TerminalFrame::Resync) => wire::numbered(wire::RESYNC, id),

@@ -20,7 +20,9 @@ When a runtime wraps an underlined URL onto indented rows or a hyperlink inside 
 
 ## Images and pixel mouse
 
-Local terminals display images emitted by programs that use the Kitty graphics protocol, such as `kitten icat` and `chafa`, including Unicode placeholders and animations. Images follow scrollback and stay visible after **Keep running** and reopening Runner.
+Local terminals display images emitted by programs that use the Kitty graphics protocol, such as `kitten icat` and `chafa`, including Unicode placeholders and animations. Images stay in scrollback when you switch tabs or move a chat between panes.
+
+If you quit with **Keep running** and reopen Runner, the process and text history return, but earlier images are missing. This also happens when Runner has to rebuild the terminal view after a connection loss. Run the image command again or ask the program to redraw the full image. Your original image file stays on disk. Remote terminals show text only.
 
 Terminals also report their pixel dimensions and pixel-accurate mouse coordinates (SGR-Pixels, mode 1016) to programs that request them, including pointer hover under any-event mouse tracking (mode 1003). Hold Shift to bypass program mouse reporting for local text selection and scrolling.
 

@@ -49,20 +49,19 @@ impl Transport for InProcessTransport {
             .attach_terminal(id)
             .map_err(|error| ClientError::msg(error.to_string()))
     }
-    fn attach_with_visibility(
+    fn attach_with_graphics(
         &self,
         id: &str,
-        visible: bool,
+        claim_graphics: bool,
+        replaces_subscriber: u64,
     ) -> Result<TerminalAttachment, ClientError> {
         self.0
             .sessions
-            .attach_terminal_with_visibility(id, visible)
+            .attach_terminal_with_graphics(id, claim_graphics, replaces_subscriber)
             .map_err(|error| ClientError::msg(error.to_string()))
     }
-    fn set_visibility(&self, id: &str, subscriber: u64, visible: bool) {
-        self.0
-            .sessions
-            .set_terminal_visibility(id, subscriber, visible);
+    fn graphics_ack(&self, id: &str, ack: GraphicsAck) {
+        self.0.sessions.graphics_ack(id, ack);
     }
     fn attach_remote(
         &self,

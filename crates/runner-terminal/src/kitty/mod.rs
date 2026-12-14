@@ -1,23 +1,16 @@
-//! Kitty graphics protocol relay, framing scanner, and pixel handoff transport.
-//!
-//! `libghostty-vt` executes all Kitty graphics commands, storage, eviction,
-//! placements, animation state, replies, and snapshots. This module implements
-//! Runner's daemon-to-mirror relay layer on top of `vt::Terminal`.
+//! Streaming Kitty command boundaries and local graphics routing.
 
-pub mod relay;
+mod routing;
 pub mod scanner;
+#[cfg(all(unix, any(test, feature = "test-support")))]
 pub mod transport;
 
-pub use relay::{split_relayed_frames, split_relayed_frames_default, KittyRelay};
+pub use routing::GraphicsBatch;
+pub(crate) use routing::GraphicsRouting;
 pub use scanner::{strip_graphics_commands, ScanItem, ScanOutput, Scanner, MAX_COMMAND_BYTES};
-pub use transport::{PixelTransportMode, RelayStore};
 
-/// Per-screen Kitty graphics storage limit in `runnerd` (Ghostty's default: 320 MB).
+/// Ghostty's default storage limit per screen on the owning mirror.
 pub const KITTY_PER_SCREEN_LIMIT: u64 = 320_000_000;
-
-/// Per-screen Kitty graphics storage limit in local mirrors (2x `runnerd` so
-/// mirrors never evict on their own ahead of `runnerd`'s explicit deletes).
-pub const MIRROR_KITTY_PER_SCREEN_LIMIT: u64 = 2 * KITTY_PER_SCREEN_LIMIT;
 
 /// Maximum byte size of a single relayed `TerminalFrame::Output` frame (1 MiB).
 pub const MAX_RELAY_FRAME_BYTES: usize = 1024 * 1024;

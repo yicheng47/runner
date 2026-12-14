@@ -99,6 +99,7 @@ impl Transport for RecordingHost {
         Ok(TerminalAttachment {
             subscriber_id: 1,
             snapshot: TerminalSnapshot {
+                graphics_owner: false,
                 seq: 0,
                 activity: None,
                 format: Default::default(),

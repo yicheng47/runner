@@ -10208,17 +10208,18 @@ fn async_bridge_attach_transitions_chat_and_mission_panes_from_attaching_1626() 
             }
             self.inner.attach(id)
         }
-        fn attach_with_visibility(
+        fn attach_with_graphics(
             &self,
             id: &str,
-            visible: bool,
+            claim: bool,
+            replaces: u64,
         ) -> Result<TerminalAttachment, ClientError> {
             let gate = self.gates.lock().unwrap().remove(id);
             if let Some((entered, release)) = gate {
                 let _ = entered.send(());
                 let _ = release.recv();
             }
-            self.inner.attach_with_visibility(id, visible)
+            self.inner.attach_with_graphics(id, claim, replaces)
         }
         fn input(&self, id: &str, bytes: &[u8]) -> Result<(), ClientError> {
             self.inner.input(id, bytes)
@@ -10235,8 +10236,8 @@ fn async_bridge_attach_transitions_chat_and_mission_panes_from_attaching_1626() 
             self.inner
                 .resize(id, origin, cols, rows, cell_width, cell_height);
         }
-        fn set_visibility(&self, id: &str, subscriber: u64, visible: bool) {
-            self.inner.set_visibility(id, subscriber, visible);
+        fn graphics_ack(&self, id: &str, ack: runner_core::protocol::terminal::GraphicsAck) {
+            self.inner.graphics_ack(id, ack);
         }
         fn observe_terminals(&self, observer: std::sync::Weak<dyn TerminalLifecycle>) {
             self.inner.observe_terminals(observer);
@@ -10557,12 +10558,13 @@ fn mission_open_and_grid_hint_never_block_main_thread_1626() {
         fn attach(&self, id: &str) -> Result<TerminalAttachment, ClientError> {
             self.inner.attach(id)
         }
-        fn attach_with_visibility(
+        fn attach_with_graphics(
             &self,
             id: &str,
-            visible: bool,
+            claim: bool,
+            replaces: u64,
         ) -> Result<TerminalAttachment, ClientError> {
-            self.inner.attach_with_visibility(id, visible)
+            self.inner.attach_with_graphics(id, claim, replaces)
         }
         fn observe_terminals(&self, observer: std::sync::Weak<dyn TerminalLifecycle>) {
             self.inner.observe_terminals(observer);

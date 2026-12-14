@@ -430,10 +430,15 @@ fn display(
                     requested_rows,
                     rows_before_scroll +| @as(usize, terminal.rows),
                 );
-                for (0..rows_to_move) |_| terminal.index() catch |err| {
-                    log.warn("failed to move cursor: {}", .{err});
-                    break;
-                };
+                terminal.kitty_cursor_moves +%= 1;
+                terminal.kitty_cursor_rows = 0;
+                for (0..rows_to_move) |_| {
+                    terminal.index() catch |err| {
+                        log.warn("failed to move cursor: {}", .{err});
+                        break;
+                    };
+                    terminal.kitty_cursor_rows += 1;
+                }
 
                 // Kitty wraps once when the movement reaches the right edge;
                 // otherwise it leaves the cursor immediately to the right of

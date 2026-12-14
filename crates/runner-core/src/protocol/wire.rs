@@ -26,7 +26,8 @@ pub const ATTACH_ERROR: u8 = 16;
 pub const DETACH: u8 = 17;
 pub const SNAPSHOT_DATA: u8 = 18;
 pub const REQUEST_ERROR: u8 = 19;
-pub const SET_VISIBILITY: u8 = 20;
+pub const GRAPHICS_SYNC: u8 = 22;
+pub const GRAPHICS_ACK: u8 = 23;
 pub const SNAPSHOT_ERROR: u8 = 21;
 pub const PROTOCOL_MISMATCH: &str =
     "Runner CLI and daemon use different client protocols. Restart Runner and retry.";
@@ -34,6 +35,8 @@ pub const PROTOCOL_MISMATCH: &str =
 /// JSON metadata appended to `SNAPSHOT` header frames alongside the binary fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotHeaderMeta {
+    #[serde(default)]
+    pub graphics_owner: bool,
     pub controller: super::terminal::TerminalController,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub title_stack: Vec<Option<String>>,
@@ -229,6 +232,7 @@ pub fn snapshot_header(id: u64, subscriber: u64, snapshot: &TerminalSnapshot) ->
             .to_le_bytes(),
     );
     let meta = SnapshotHeaderMeta {
+        graphics_owner: snapshot.graphics_owner,
         controller: snapshot.controller.clone(),
         title_stack: snapshot.title_stack.clone(),
     };

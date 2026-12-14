@@ -94,6 +94,7 @@ impl SessionManager {
                 .as_ref()
                 .is_some_and(|current| !Arc::ptr_eq(current, &terminal))
             {
+                state.invalidate_graphics();
                 state.finish_companion_terminals();
                 for sub in state.subscribers.drain(..) {
                     sub.queue.close();

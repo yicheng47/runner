@@ -1482,8 +1482,6 @@ impl KittySocketFixture {
             streams: Mutex::new(Vec::new()),
         });
         let core = crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime);
-        core.sessions
-            .init_kitty_relay_store(core.app_data_dir.join("kitty-relay"));
         let role = {
             let conn = core.db.get().unwrap();
             crate::test_support::insert_test_role(&conn, "kitty", "kitty", "shell", "/bin/sh");
@@ -1577,6 +1575,12 @@ impl KittySocketFixture {
             .ingest_output_chunk(&self.session_id, None, bytes, &events);
     }
 
+    fn reply(&self) -> Vec<u8> {
+        self.pty_writes_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("missing PTY reply")
+    }
+
     async fn finish(self) {
         let _ = self.core.sessions.kill(&self.session_id);
         self.core.sessions.drain_terminal_workers();
@@ -1598,444 +1602,310 @@ fn wait_until_cond(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kitty_socket_single_reader_single_reply_and_shared_handoff() {
+async fn kitty_socket_owner_hidden_media_and_fresh_reattach() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use runner_terminal::terminal::TerminalMirror;
-
-    let fixture = KittySocketFixture::start().await;
-    let session_id = fixture.session_id.clone();
-    fixture
-        .core
+    let f = KittySocketFixture::start().await;
+    let id = &f.session_id;
+    f.core
         .sessions
-        .resize_with_cell_size(&session_id, 80, 24, 10, 20, &fixture.core.db)
+        .resize_with_cell_size(id, 80, 24, 16, 32, &f.core.db)
         .unwrap();
+    f.ingest(b"\x1b]2;outer-title\x07\x1b[22;2t\x1b]2;inner-title\x07");
+    let client = f.connect().client();
+    let owner = TerminalMirror::attach(client.clone(), id.clone(), Arc::new(|| {})).unwrap();
+    let second = TerminalMirror::attach(f.connect().client(), id.clone(), Arc::new(|| {})).unwrap();
+    let _second_view = second.view();
+    assert_eq!(
+        owner.cell_size(),
+        runner_terminal::kitty::CellSize::new(16, 32)
+    );
+    assert_eq!(owner.title(), "inner-title");
+    let path = f._root.path().join("tty-graphics-protocol-hidden.rgba");
+    std::fs::write(&path, [1, 2, 3, 255]).unwrap();
+    let name = STANDARD.encode(path.as_os_str().as_encoded_bytes());
+    f.ingest(
+        format!("\x1b[23;2t\x1b_Ga=T,i=42,t=t,f=32,s=1,v=1,C=1,q=2;{name}\x1b\\hidden").as_bytes(),
+    );
+    assert!(wait_until_cond(Duration::from_secs(5), || owner
+        .kitty_image_pixels(42)
+        .is_some()
+        && second.visible_lines()[0].contains("hidden")));
+    assert!(!path.exists());
+    assert!(second.kitty_image_pixels(42).is_none());
+    let _view = owner.view();
+    assert_eq!(owner.kitty_image_pixels(42).unwrap().data, [1, 2, 3, 255]);
+    assert_eq!(owner.title(), "outer-title");
+    owner.reattach().unwrap();
+    assert!(owner.kitty_image_pixels(42).is_none());
+    assert!(owner.visible_lines()[0].contains("hidden"));
+    f.ingest(b"\x1b_Ga=p,i=42,C=1,q=2\x1b\\\x1b_Ga=q,i=1,f=32,s=1,v=1;AAAAAA==\x1b\\");
+    assert_eq!(f.reply(), b"\x1b_Gi=1;OK\x1b\\");
+    assert!(owner.viewport_snapshot().image_placements().is_empty());
+    let shm = runner_terminal::kitty::transport::write_shm_object(&[100, 4, 3, 255]).unwrap();
+    let encoded = STANDARD.encode(&shm);
+    f.ingest(format!("\x1b_Ga=T,i=42,t=s,f=32,s=1,v=1,C=1,q=2;{encoded}\x1b\\new").as_bytes());
+    assert!(wait_until_cond(Duration::from_secs(5), || owner
+        .kitty_image_pixels(42)
+        .is_some()
+        && second.visible_lines()[0].contains("new")));
+    assert!(runner_terminal::kitty::transport::shm_consumed(&shm));
+    assert_eq!(owner.kitty_image_pixels(42).unwrap().data, [100, 4, 3, 255]);
+    assert!(second.kitty_image_pixels(42).is_none());
+    drop((owner, second));
+    f.finish().await;
+}
 
-    let model = fixture.core.sessions.terminal_model(&session_id).unwrap();
-    let emit_query_and_temp_file = |id: u32, pixels: &[u8; 16]| {
-        let query = format!("\x1b_Ga=q,i={id},f=32,s=1,v=1;AAAAAA==\x1b\\");
-        fixture.ingest(query.as_bytes());
-        model.flush_events();
-        let reply = fixture
-            .pty_writes_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("query reply");
-        assert_eq!(reply, format!("\x1b_Gi={id};OK\x1b\\").into_bytes());
-        assert!(
-            fixture.pty_writes_rx.try_recv().is_err(),
-            "a=q must produce exactly one reply"
-        );
-
-        let path = std::env::temp_dir().join(format!(
-            "tty-graphics-protocol-single-reader-{}-{id}",
-            ulid::Ulid::new()
-        ));
-        std::fs::write(&path, pixels).unwrap();
-        let b64_path = STANDARD.encode(path.to_str().unwrap().as_bytes());
-        let transmit = format!("\x1b_Ga=T,t=t,f=32,s=2,v=2,i={id};{b64_path}\x1b\\");
-        fixture.ingest(transmit.as_bytes());
-        model.flush_events();
-        let reply = fixture
-            .pty_writes_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("transmit reply");
-        assert_eq!(reply, format!("\x1b_Gi={id};OK\x1b\\").into_bytes());
-        assert!(
-            fixture.pty_writes_rx.try_recv().is_err(),
-            "a=T,t=t must produce exactly one reply"
-        );
-        assert!(
-            !path.exists(),
-            "runnerd must read and unlink the t=t temp file once"
-        );
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kitty_socket_detached_mid_transfer_cleans_media_without_replies() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use runner_terminal::kitty::transport::{shm_consumed, write_shm_object};
+    let f = KittySocketFixture::start().await;
+    let id = &f.session_id;
+    let owner = f.core.sessions.attach_terminal(id).unwrap();
+    let (mut companion, _source) = f.core.sessions.attach_companion_terminal(id, 100).unwrap();
+    let tmp = f._root.path().join("tty-graphics-protocol-temp");
+    let kept = f._root.path().join("tty-graphics-protocol-permanent");
+    for path in [&tmp, &kept] {
+        std::fs::write(path, [42, 0, 42, 255]).unwrap();
+    }
+    let shm = write_shm_object(&[1, 2, 3, 255]).unwrap();
+    let sh = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&shm);
+    let t = STANDARD.encode(tmp.as_os_str().as_encoded_bytes());
+    let file = STANDARD.encode(kept.as_os_str().as_encoded_bytes());
+    f.ingest(b"\x1b_Ga=T,i=1,s=1,v=1,f=32,t=s;");
+    drop(owner);
+    f.ingest(format!("{sh}\x1b\\\x1b_Ga=t,i=2,s=1,v=1,f=32,t=t;{t}\x1b\\\x1b_Ga=t,i=3,s=1,v=1,f=32,t=f;{file}\x1b\\\x1b_Ga=q,i=4,s=1,v=1,f=24;AAAA\x1b\\kept\x1b[c").as_bytes());
+    assert_eq!(f.reply(), b"\x1b[?6;22c");
+    assert!(shm_consumed(&shm));
+    assert!(!tmp.exists());
+    assert_eq!(std::fs::read(kept).unwrap(), [42, 0, 42, 255]);
+    let TerminalFrame::Output { bytes, .. } = companion.frames.recv().unwrap() else {
+        panic!("expected text")
     };
+    assert_eq!(bytes.as_slice(), b"kept\x1b[c");
+    assert!(!f.core.app_data_dir.join("kitty-relay").exists());
+    drop(companion);
+    f.finish().await;
+}
 
-    // 0 mirrors attached.
-    let pixels0 = [0x11u8; 16];
-    emit_query_and_temp_file(10, &pixels0);
+#[test]
+fn kitty_ack_only_accepts_complete_printable_graphics_replies() {
+    assert!(valid_graphics_replies(b""));
+    assert!(valid_graphics_replies(
+        b"\x1b_Gi=1;OK\x1b\\\x1b_Gi=2;ENOENT: image not found\x1b\\"
+    ));
+    for invalid in [
+        b"input".as_slice(),
+        b"\x1b_Gi=1;OK\x1b\\input",
+        b"\x1b_Gi=1;OK\x1b\\\x1b[6n\x1b_Gi=2;OK\x1b\\",
+        b"\x1b_Gi=1;OK\x1b\\\x1b_Gi=2;OK",
+        b"\x1b_Gi=1;OK\r\n\x1b\\",
+        b"\x1b_Gi=1;\x80\x1b\\",
+    ] {
+        assert!(!valid_graphics_replies(invalid));
+    }
+}
 
-    // 1 mirror attached over real daemon socket.
-    let sock1 = fixture.connect();
-    let mirror1 = tokio::task::spawn_blocking({
-        let client = sock1.client();
-        let sid = session_id.clone();
-        move || TerminalMirror::attach(client, sid, Arc::new(|| {})).unwrap()
-    })
-    .await
-    .unwrap();
-    let _hold1 = mirror1.view();
-    assert!(wait_until_cond(Duration::from_secs(5), || {
-        let vis = fixture.core.sessions.subscriber_visibilities(&session_id);
-        !vis.is_empty() && vis.iter().all(|&v| v)
-    }));
-    let pixels1 = [0x22u8; 16];
-    emit_query_and_temp_file(11, &pixels1);
-    assert!(wait_until_cond(Duration::from_secs(5), || {
-        mirror1
-            .viewport_snapshot()
-            .image_placements()
-            .iter()
-            .any(|p| p.image_id == 11)
-    }));
-    let placement1 = mirror1
-        .viewport_snapshot()
-        .image_placements()
-        .iter()
-        .find(|p| p.image_id == 11)
-        .copied()
-        .unwrap();
-    assert_eq!(
-        mirror1
-            .kitty_image_pixels(placement1.image_id)
-            .unwrap()
-            .data
-            .as_slice(),
-        &pixels1
-    );
-
-    // 2 mirrors attached over real daemon sockets.
-    let sock2 = fixture.connect();
-    let mirror2 = tokio::task::spawn_blocking({
-        let client = sock2.client();
-        let sid = session_id.clone();
-        move || TerminalMirror::attach(client, sid, Arc::new(|| {})).unwrap()
-    })
-    .await
-    .unwrap();
-    let _hold2 = mirror2.view();
-    assert!(wait_until_cond(Duration::from_secs(5), || {
-        let vis = fixture.core.sessions.subscriber_visibilities(&session_id);
-        vis.len() == 2 && vis.iter().all(|&v| v)
-    }));
-    let pixels2 = [0x33u8; 16];
-    emit_query_and_temp_file(12, &pixels2);
-    for mirror in [&mirror1, &mirror2] {
-        assert!(wait_until_cond(Duration::from_secs(5), || {
-            mirror
-                .viewport_snapshot()
-                .image_placements()
-                .iter()
-                .any(|p| p.image_id == 12)
-        }));
-        let placement = mirror
-            .viewport_snapshot()
-            .image_placements()
-            .iter()
-            .find(|p| p.image_id == 12)
-            .copied()
-            .unwrap();
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kitty_socket_chunk_errors_survive_packing_and_frame_splits() {
+    use runner_terminal::terminal::TerminalMirror;
+    let f = KittySocketFixture::start().await;
+    let id = &f.session_id;
+    let owner = TerminalMirror::attach(f.connect().client(), id.clone(), Arc::new(|| {})).unwrap();
+    let _view = owner.view();
+    for (width, height) in [(1, 1), (1024, 257)] {
+        let mut stream = format!(
+            "\x1b_Ga=f,i=42,q=1,m=1,f=24,s=1,v=1;AAAA\x1b\\\x1b_Ga=t,i=7,f=24,s={width},v={height},"
+        );
+        if width * height > 1 {
+            // Let the mirror process the split upload before the final chunk starts
+            // the 200 ms fence. The pending error must survive both output frames.
+            stream.push_str("m=1;");
+            stream.push_str(&"AAAA".repeat(width * height - 1));
+            stream.push_str("\x1b\\ready");
+            f.ingest(stream.as_bytes());
+            assert!(wait_until_cond(Duration::from_secs(5), || owner
+                .visible_lines()[0]
+                .contains("ready")));
+            stream.clear();
+            stream.push_str("\x1b_G");
+        }
+        stream.push_str("m=0;AAAA\x1b\\\x1b[c");
+        f.ingest(stream.as_bytes());
         assert_eq!(
-            mirror
-                .kitty_image_pixels(placement.image_id)
-                .unwrap()
-                .data
-                .as_slice(),
-            &pixels2
+            f.reply(),
+            b"\x1b_Gi=42;ENOENT: image not found\x1b\\\x1b_Gi=7;OK\x1b\\"
+        );
+        assert_eq!(f.reply(), b"\x1b[?6;22c");
+        assert_eq!(
+            owner.kitty_image_pixels(7).unwrap().data.len(),
+            width * height * 3
         );
     }
-
-    drop((_hold1, _hold2, mirror1, mirror2, sock1, sock2));
-    fixture.finish().await;
+    drop(owner);
+    f.finish().await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kitty_streamed_snapshot_over_64mib_preserves_images_cell_size_title_stack_and_does_not_block_output(
-) {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use runner_terminal::kitty::CellSize;
+async fn kitty_socket_fifo_remote_control_and_cursor_parity() {
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+    use runner_terminal::kitty::transport::{shm_consumed, write_shm_object};
     use runner_terminal::terminal::TerminalMirror;
-    use std::os::unix::net::UnixStream;
-
-    let fixture = KittySocketFixture::start().await;
-    let session_id = fixture.session_id.clone();
-    fixture
-        .core
+    let f = KittySocketFixture::start().await;
+    let id = &f.session_id;
+    let owner = TerminalMirror::attach(f.connect().client(), id.clone(), Arc::new(|| {})).unwrap();
+    let _view = owner.view();
+    f.core
         .sessions
-        .resize_with_cell_size(&session_id, 80, 24, 16, 32, &fixture.core.db)
+        .browser_resize(id, 7, "browser", 80, 24, 10, 20, true, true, &f.core.db)
         .unwrap();
-
-    // Push xterm title stack (`outer-title` -> `inner-title`).
-    fixture.ingest(b"\x1b]2;outer-title\x07\x1b[22;2t\x1b]2;inner-title\x07");
-
-    // Place 17 distinct 1024x1024 uncompressed RGBA images (68 MiB raw -> binary snapshot > 64 MiB
-    // wire::MAX_FRAME) via `t=t` temp files that runnerd immediately unlinks.
-    let model = fixture.core.sessions.terminal_model(&session_id).unwrap();
-    let mut raw = vec![0u8; 1024 * 1024 * 4];
-    for idx in 1u32..=17 {
-        raw[0] = idx as u8;
-        raw[1] = 0x55;
-        raw[2] = 0xAA;
-        raw[3] = 0xFF;
-        let path = std::env::temp_dir().join(format!(
-            "tty-graphics-protocol-snap64-{}-{idx}",
-            ulid::Ulid::new()
-        ));
-        std::fs::write(&path, &raw).unwrap();
-        let b64 = STANDARD.encode(path.to_str().unwrap().as_bytes());
-        let cmd = format!("\x1b_Ga=T,t=t,f=32,s=1024,v=1024,c=1,r=1,i={idx},q=2;{b64}\x1b\\");
-        fixture.ingest(cmd.as_bytes());
-        assert!(!path.exists(), "t=t temp file must be deleted by runnerd");
-    }
-    model.flush_events();
-
-    // 1. Attach a mirror over a real daemon socket: snapshot > 64 MiB streams cleanly without
-    // hitting wire::MAX_FRAME, carrying all 17 images, cell_size_px, and title_stack.
-    let sock_fast = fixture.connect();
-    let fast_mirror = tokio::task::spawn_blocking({
-        let client = sock_fast.client();
-        let sid = session_id.clone();
-        move || TerminalMirror::attach(client, sid, Arc::new(|| {})).unwrap()
-    })
-    .await
-    .unwrap();
-    let _hold_fast = fast_mirror.view();
-    assert_eq!(
-        fast_mirror.cell_size(),
-        CellSize {
-            width: 16,
-            height: 32
-        }
+    assert!(f.core.sessions.desktop_input(id, b"ignored").is_err());
+    // kitten icat 0.51.1 probes all three media and waits for DA1 before
+    // falling back to inline PNG. Its two indirect probes use the name length as S.
+    let tmp = f._root.path().join("tty-graphics-protocol-icat");
+    std::fs::write(&tmp, b"123").unwrap();
+    let path = tmp.as_os_str().as_encoded_bytes();
+    let shm = write_shm_object(b"123").unwrap();
+    let probes = format!(
+        "\x1b[5n\x1b_Ga=q,f=24,s=1,v=1,S=3,i=1;MTIz\x1b\\\
+         \x1b_Ga=q,f=24,t=t,s=1,v=1,S={},i=2;{}\x1b\\\
+         \x1b_Ga=q,f=24,t=s,s=1,v=1,S={},i=3;{}\x1b\\\
+         \x1b[c\x1b[6n\x1b[?25$p",
+        path.len(),
+        STANDARD_NO_PAD.encode(path),
+        shm.len(),
+        STANDARD_NO_PAD.encode(&shm),
     );
-    assert_eq!(fast_mirror.title(), "inner-title");
-    let snap_view = fast_mirror.viewport_snapshot();
-    assert_eq!(
-        snap_view.image_placements().len(),
-        17,
-        "all 17 images must survive the >64 MiB streamed snapshot after temp files are gone"
-    );
-    for p in snap_view.image_placements() {
-        let decoded = fast_mirror
-            .kitty_image_pixels(p.image_id)
-            .expect("image pixels decoded from streamed snapshot");
-        assert_eq!(decoded.width, 1024);
-        assert_eq!(decoded.height, 1024);
-        assert_eq!(decoded.data[0], p.image_id as u8);
-        assert_eq!(decoded.data[1..4], [0x55, 0xAA, 0xFF]);
-    }
-    // Verify title_stack was carried in the SNAPSHOT header: popping restores `outer-title`.
-    fixture.ingest(b"\x1b[23;2t");
-    assert!(wait_until_cond(Duration::from_secs(5), || {
-        fast_mirror.title() == "outer-title"
-    }));
-
-    // 2. Open a raw slow attaching client that reads only the SNAPSHOT header and then stalls
-    // without reading any of the 68 MiB SNAPSHOT_DATA stream. Verify PTY output ingestion and
-    // delivery to `fast_mirror` are NOT blocked by the slow client.
-    let slow_stream = tokio::task::spawn_blocking({
-        let endpoint = fixture.endpoint.0.clone();
-        let sid = session_id.clone();
-        move || {
-            let mut stream = UnixStream::connect(&endpoint).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            wire::Frame::json(
-                wire::HELLO,
-                &wire::Hello {
-                    exe_sha256: "hash".into(),
-                    client: "slow-test".into(),
-                },
-            )
-            .unwrap()
-            .write(&mut stream)
-            .unwrap();
-            let welcome = wire::Frame::read(&mut stream).unwrap();
-            assert_eq!(welcome.kind, wire::WELCOME);
-
-            let mut attach = wire::numbered(wire::ATTACH, 1);
-            attach.payload.extend(wire::session_payload(&sid).unwrap());
-            attach.write(&mut stream).unwrap();
-            // Read the SNAPSHOT header frame so we know the server has started streaming
-            // the >64 MiB SNAPSHOT_DATA body, then stop reading to backpressure the socket.
-            let header = wire::Frame::read(&mut stream).unwrap();
-            assert_eq!(header.kind, wire::SNAPSHOT);
-            stream
-        }
-    })
-    .await
-    .unwrap();
-
-    fixture.ingest(b"\r\nLIVE-UNBLOCKED\r\n");
-    assert!(
-        wait_until_cond(Duration::from_secs(5), || {
-            fast_mirror
-                .visible_lines()
-                .iter()
-                .any(|line| line.contains("LIVE-UNBLOCKED"))
-        }),
-        "slow >64 MiB attaching client must not block PTY output ingestion or other mirrors"
-    );
-
-    drop((slow_stream, _hold_fast, fast_mirror, sock_fast));
-    fixture.finish().await;
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kitty_hidden_subscriber_suppresses_graphics_keeps_text_and_resyncs_only_when_graphics_skipped(
-) {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use runner_core::protocol::terminal::TerminalFrame;
-    use runner_terminal::terminal::TerminalMirror;
-
-    let fixture = KittySocketFixture::start().await;
-    let session_id = fixture.session_id.clone();
-    fixture
-        .core
-        .sessions
-        .resize_with_cell_size(&session_id, 80, 24, 10, 20, &fixture.core.db)
-        .unwrap();
-
-    // Attach a TerminalMirror WITHOUT holding `mirror.view()` (starts hidden: visible = false)
-    // and a raw subscriber attached with visible = false so we can inspect exact wire frames.
-    let sock_mirror = fixture.connect();
-    let mirror = tokio::task::spawn_blocking({
-        let client = sock_mirror.client();
-        let sid = session_id.clone();
-        move || TerminalMirror::attach(client, sid, Arc::new(|| {})).unwrap()
-    })
-    .await
-    .unwrap();
-    let sock_raw = fixture.connect();
-    let mut raw_att = tokio::task::spawn_blocking({
-        let client = sock_raw.client();
-        let sid = session_id.clone();
-        move || client.attach_with_visibility(&sid, false).unwrap()
-    })
-    .await
-    .unwrap();
-    let raw_sub_id = raw_att.subscriber_id;
-
-    // Plain text while hidden flows normally.
-    fixture.ingest(b"PLAIN-1");
-    let frame = tokio::task::spawn_blocking(move || (raw_att.frames.recv().unwrap(), raw_att))
-        .await
-        .unwrap();
-    raw_att = frame.1;
-    assert!(
-        matches!(&frame.0, TerminalFrame::Output { bytes, .. } if bytes.as_slice() == b"PLAIN-1"),
-        "expected plain output while hidden, got {:?}",
-        frame.0
-    );
-    assert!(wait_until_cond(Duration::from_secs(5), || {
-        mirror
-            .visible_lines()
-            .iter()
-            .any(|line| line.contains("PLAIN-1"))
-    }));
-
-    // Becoming visible after text-only output must NOT emit Resync.
-    sock_raw
-        .client()
-        .set_visibility(&session_id, raw_sub_id, true);
-    let hold = mirror.view();
-    assert!(wait_until_cond(Duration::from_secs(5), || {
-        let vis = fixture.core.sessions.subscriber_visibilities(&session_id);
-        vis.len() == 2 && vis.iter().all(|&v| v)
-    }));
-    fixture.ingest(b"-PLAIN-2");
-    let frame = tokio::task::spawn_blocking(move || (raw_att.frames.recv().unwrap(), raw_att))
-        .await
-        .unwrap();
-    raw_att = frame.1;
-    assert!(
-        matches!(&frame.0, TerminalFrame::Output { bytes, .. } if bytes.as_slice() == b"-PLAIN-2"),
-        "text-only period while hidden must not emit Resync, got {:?}",
-        frame.0
-    );
-
-    // Hide both again and wait for runnerd to observe visible = false.
-    sock_raw
-        .client()
-        .set_visibility(&session_id, raw_sub_id, false);
-    drop(hold);
-    assert!(wait_until_cond(Duration::from_secs(5), || {
-        let vis = fixture.core.sessions.subscriber_visibilities(&session_id);
-        vis.len() == 2 && vis.iter().all(|&v| !v)
-    }));
-
-    // Emit mixed text + Kitty graphics while hidden. Hidden subscribers must receive surrounding
-    // text with zero graphics bytes and zero empty frames.
-    let pixels = [0x44u8, 0x55, 0x66, 0xff];
-    let b64 = STANDARD.encode(pixels);
-    let mixed = format!("BEFORE-GFX\x1b_Ga=T,f=32,s=1,v=1,i=77,q=2;{b64}\x1b\\AFTER-GFX");
-    fixture.ingest(mixed.as_bytes());
-    let (collected, raw_att_back) = tokio::task::spawn_blocking(move || {
-        let mut collected = Vec::new();
-        while !collected.windows(9).any(|w| w == b"AFTER-GFX") {
-            match raw_att.frames.recv().unwrap() {
-                TerminalFrame::Output { bytes, .. } => {
-                    assert!(
-                        !bytes.is_empty(),
-                        "hidden subscriber must not get empty frames"
-                    );
-                    assert!(
-                        !bytes.windows(3).any(|w| w == b"\x1b_G"),
-                        "hidden subscriber must not receive Kitty graphics"
-                    );
-                    collected.extend_from_slice(&bytes);
-                }
-                other => panic!("unexpected frame while hidden: {other:?}"),
+    f.ingest(probes.as_bytes());
+    assert_eq!(f.reply(), b"\x1b[0n");
+    assert_eq!(f.reply(), b"\x1b_Gi=1;OK\x1b\\");
+    assert_eq!(f.reply(), b"\x1b_Gi=2;EINVAL: invalid data\x1b\\");
+    assert_eq!(f.reply(), b"\x1b_Gi=3;EINVAL: invalid data\x1b\\");
+    assert_eq!(f.reply(), b"\x1b[?6;22c");
+    assert!(!tmp.exists() && shm_consumed(&shm));
+    assert_eq!(f.reply(), b"\x1b[1;1R");
+    assert_eq!(f.reply(), b"\x1b[?25;1$y");
+    let (mut companion, _source) = f.core.sessions.attach_companion_terminal(id, 100).unwrap();
+    let mut replay = runner_terminal::replay::Terminal::from_snapshot(&companion.snapshot).unwrap();
+    let cases = [
+        ("a=T,q=2,f=100,s=1,v=1;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg","24;2"),
+        ("a=T,i=5,f=100,c=3,r=3,q=2;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==","24;4"),
+        ("a=p,i=5,c=80,r=3,q=2","24;1"),
+        ("a=T,i=6,f=24,s=1,v=2,c=4,r=2,m=1,q=2;AAAA\x1b\\\x1b_Gm=0,q=2;BBBB","24;5"),
+        ("a=T,i=7,f=24,s=1,v=2,c=5,r=2,m=2,q=3;AAAA\x1b\\\x1b_Ga=d,d=9\x1b\\\x1b_Gm=0,q=3;BBBB","24;6"),
+        ("a=p,i=999,c=7,r=3,q=2","24;1"),
+    ];
+    for (cmd, expected) in cases {
+        f.ingest(format!("\x1b[24;1H\x1b_G{cmd}\x1b\\\x1b[6nX").as_bytes());
+        assert_eq!(f.reply(), format!("\x1b[{expected}R").as_bytes(), "{cmd}");
+        loop {
+            let TerminalFrame::Output { bytes, .. } = companion.frames.recv().unwrap() else {
+                panic!("unexpected companion frame")
+            };
+            assert!(!bytes.windows(3).any(|b| b == b"\x1b_G"));
+            replay.advance(&bytes);
+            if bytes.ends_with(b"X") {
+                break;
             }
         }
-        (collected, raw_att)
-    })
-    .await
-    .unwrap();
-    raw_att = raw_att_back;
-    assert_eq!(collected, b"BEFORE-GFXAFTER-GFX");
-    assert!(wait_until_cond(Duration::from_secs(5), || {
-        mirror
+        let snap = f
+            .core
+            .sessions
+            .attach_terminal_with_history(id, 100)
+            .unwrap()
+            .snapshot;
+        let model = runner_terminal::replay::Terminal::from_snapshot(&snap)
+            .unwrap()
+            .snapshot_state();
+        let other = replay.snapshot_state();
+        assert_eq!(
+            other.active_grid.cursor.point,
+            model.active_grid.cursor.point
+        );
+        assert_eq!(
+            other.active_grid.history_size,
+            model.active_grid.history_size
+        );
+        assert!(wait_until_cond(Duration::from_secs(2), || owner
+            .with_screen(|screen| {
+                screen.view().raw_cursor_point() == model.active_grid.cursor.point
+                    && screen.view().history_size() == model.active_grid.history_size
+            })));
+    }
+    f.core.sessions.terminal_model(id).unwrap().flush_events();
+    assert!(f.pty_writes_rx.try_recv().is_err());
+    drop((owner, companion));
+    f.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kitty_socket_large_inline_and_chunked_uploads_keep_prior_images() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use runner_terminal::terminal::TerminalMirror;
+    let f = KittySocketFixture::start().await;
+    let owner = TerminalMirror::attach(f.connect().client(), f.session_id.clone(), Arc::new(|| {}))
+        .unwrap();
+    let _view = owner.view();
+    f.ingest(b"\x1b_Ga=T,i=1,f=24,s=1,v=1,C=1,q=2;AAAA\x1b\\");
+    for (id, height, chunked) in [(2, 320, false), (3, 2303, false), (4, 1024, true)] {
+        let size = 4096 * height * 4;
+        let data = STANDARD.encode(vec![id; size]);
+        let mut cmd = format!("\x1b_Ga=T,i={id},s=4096,v={height},f=32,C=1,q=2");
+        if chunked {
+            for (i, chunk) in data.as_bytes().chunks(4096).enumerate() {
+                if i > 0 {
+                    cmd.push_str("\x1b_Gq=2");
+                }
+                cmd.push_str(if (i + 1) * 4096 < data.len() {
+                    ",m=1;"
+                } else {
+                    ",m=0;"
+                });
+                cmd.push_str(std::str::from_utf8(chunk).unwrap());
+                cmd.push_str("\x1b\\");
+            }
+        } else {
+            cmd.push(';');
+            cmd.push_str(&data);
+            cmd.push_str("\x1b\\");
+        }
+        drop(data);
+        let marker = format!("done-{id}");
+        cmd.push_str(&marker);
+        for bytes in cmd.as_bytes().chunks(1024 * 1024) {
+            f.ingest(bytes);
+        }
+        assert!(wait_until_cond(Duration::from_secs(20), || owner
             .visible_lines()
             .iter()
-            .any(|line| line.contains("AFTER-GFX"))
-    }));
-    assert!(
-        mirror.viewport_snapshot().image_placements().is_empty(),
-        "hidden mirror must not store graphics emitted while hidden"
-    );
-
-    // Becoming visible again after skipped graphics emits TerminalFrame::Resync on the raw
-    // subscriber, and causes the TerminalMirror to resync and display image 77.
-    sock_raw
-        .client()
-        .set_visibility(&session_id, raw_sub_id, true);
-    let _hold_again = mirror.view();
-    let resync_frame = tokio::task::spawn_blocking(move || raw_att.frames.recv().unwrap())
-        .await
-        .unwrap();
-    assert!(
-        matches!(resync_frame, TerminalFrame::Resync),
-        "returning to visible after skipped graphics must emit Resync, got {resync_frame:?}"
-    );
-    assert!(
-        wait_until_cond(Duration::from_secs(5), || {
-            mirror
-                .viewport_snapshot()
-                .image_placements()
-                .iter()
-                .any(|p| p.image_id == 77)
-        }),
-        "mirror must catch up to image 77 via Resync snapshot upon becoming visible"
-    );
-    let placement = mirror
-        .viewport_snapshot()
-        .image_placements()
+            .any(|line| line.contains(&marker))));
+        let img = owner.kitty_image_pixels(id.into()).unwrap();
+        assert_eq!(img.data.len(), size);
+        assert!(img.data.iter().all(|b| *b == id));
+        assert!(
+            owner.kitty_image_pixels(1).is_some(),
+            "resync lost the original image"
+        );
+    }
+    f.ingest(b"\x1b_Ga=T,i=7,f=32,s=1,v=1,q=2,C=1;");
+    let run = vec![b'A'; 1024 * 1024];
+    for _ in 0..48 {
+        f.ingest(&run);
+    }
+    f.ingest(b"\x1b\\overlimit");
+    assert!(wait_until_cond(Duration::from_secs(5), || owner
+        .visible_lines()
         .iter()
-        .find(|p| p.image_id == 77)
-        .copied()
-        .unwrap();
-    assert_eq!(
-        mirror
-            .kitty_image_pixels(placement.image_id)
-            .unwrap()
-            .data
-            .as_slice(),
-        &pixels
-    );
-
-    drop((_hold_again, mirror, sock_mirror, sock_raw));
-    fixture.finish().await;
+        .any(|line| line.contains("overlimit"))));
+    assert!(owner.kitty_image_pixels(7).is_none());
+    assert!(owner.kitty_image_pixels(1).is_some());
+    drop(owner);
+    f.finish().await;
 }
 
 #[test]

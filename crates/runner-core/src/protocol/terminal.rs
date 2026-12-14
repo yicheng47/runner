@@ -578,7 +578,8 @@ impl Drop for StagedStreamReader {
     }
 }
 
-pub const TERMINAL_QUEUE_CAPACITY: usize = 64;
+pub const TERMINAL_QUEUE_CAPACITY: usize = 256;
+pub const REMOTE_TERMINAL_QUEUE_CAPACITY: usize = 64;
 pub const TERMINAL_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_CELL_PIXEL_SIZE: u16 = 1024;
 
@@ -636,8 +637,20 @@ pub struct TerminalMetadata {
     pub controller: TerminalController,
 }
 
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct GraphicsAck {
+    pub subscriber_id: u64,
+    pub fence_id: u64,
+    pub reply_bytes: Vec<u8>,
+    pub cursor_advance: Option<(u32, u16)>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub enum TerminalFrame {
+    GraphicsSync {
+        fence_id: u64,
+        report_cursor: bool,
+    },
     Output {
         seq: u64,
         bytes: SharedBytes,
@@ -672,6 +685,8 @@ pub enum SnapshotFormat {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TerminalSnapshot {
+    #[serde(default)]
+    pub graphics_owner: bool,
     pub seq: u64,
     #[serde(default)]
     pub activity: Option<TerminalSnapshotActivity>,

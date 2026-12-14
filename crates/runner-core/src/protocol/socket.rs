@@ -191,6 +191,7 @@ struct FrameState {
 }
 #[derive(Default)]
 struct Frames {
+    remote: bool,
     state: Mutex<FrameState>,
     ready: Condvar,
 }
@@ -198,7 +199,9 @@ impl Frames {
     fn frame_bytes(frame: &TerminalFrame) -> usize {
         match frame {
             TerminalFrame::Output { bytes, .. } => bytes.len(),
-            TerminalFrame::Resized { .. } | TerminalFrame::Resync => 0,
+            TerminalFrame::Resized { .. }
+            | TerminalFrame::GraphicsSync { .. }
+            | TerminalFrame::Resync => 0,
         }
     }
     fn push(&self, frame: TerminalFrame) {
@@ -211,7 +214,12 @@ impl Frames {
                 Some(sink)
             } else {
                 let size = Self::frame_bytes(&frame);
-                if state.frames.len() == TERMINAL_QUEUE_CAPACITY
+                if state.frames.len()
+                    >= if self.remote {
+                        REMOTE_TERMINAL_QUEUE_CAPACITY
+                    } else {
+                        TERMINAL_QUEUE_CAPACITY
+                    }
                     || state.bytes.saturating_add(size) > TERMINAL_QUEUE_MAX_BYTES
                 {
                     state.frames.clear();
@@ -689,6 +697,7 @@ impl SocketTransport {
                             unfinished_len,
                             preceding_char,
                             controller: meta.controller,
+                            graphics_owner: meta.graphics_owner,
                         }));
                     }
                 } else if let Some(pending) = attaching.get_mut(&id) {
@@ -708,6 +717,7 @@ impl SocketTransport {
                         unfinished_len,
                         preceding_char,
                         controller: meta.controller,
+                        graphics_owner: meta.graphics_owner,
                     });
                 }
             }
@@ -753,7 +763,11 @@ impl SocketTransport {
                     }
                 }
             }
-            wire::OUTPUT | wire::RESIZED | wire::RESYNC | wire::TERMINAL_CLOSED => {
+            wire::OUTPUT
+            | wire::RESIZED
+            | wire::RESYNC
+            | wire::GRAPHICS_SYNC
+            | wire::TERMINAL_CLOSED => {
                 let mut binary = Binary(&frame.payload);
                 let id = binary.u64()?;
                 if frame.kind == wire::TERMINAL_CLOSED {
@@ -806,6 +820,10 @@ impl SocketTransport {
                                 controller: serde_json::from_slice(binary.0)?,
                             });
                         }
+                        wire::GRAPHICS_SYNC => queue.push(TerminalFrame::GraphicsSync {
+                            fence_id: binary.u64()?,
+                            report_cursor: binary.take(1)?[0] != 0,
+                        }),
                         wire::RESYNC => queue.push(TerminalFrame::Resync),
                         _ => queue.close(),
                     }
@@ -917,20 +935,21 @@ impl Transport for SocketTransport {
         *self.observer.lock().unwrap() = Some(observer);
     }
     fn attach(&self, session_id: &str) -> Result<TerminalAttachment, ClientError> {
-        self.attach_terminal(session_id, None, true)
+        self.attach_terminal(session_id, None, true, 0)
     }
-    fn attach_with_visibility(
+    fn attach_with_graphics(
         &self,
         session_id: &str,
-        visible: bool,
+        claim_graphics: bool,
+        replaces_subscriber: u64,
     ) -> Result<TerminalAttachment, ClientError> {
-        self.attach_terminal(session_id, None, visible)
+        self.attach_terminal(session_id, None, claim_graphics, replaces_subscriber)
     }
     fn attach_remote(
         &self,
         config: crate::remote::RemoteTerminal,
     ) -> Result<TerminalAttachment, ClientError> {
-        self.attach_terminal(&config.address(), Some(&config), true)
+        self.attach_terminal(&config.address(), Some(&config), false, 0)
     }
     fn input(&self, session_id: &str, bytes: &[u8]) -> Result<(), ClientError> {
         let _ordered = self.one_way.lock().unwrap();
@@ -971,13 +990,18 @@ impl Transport for SocketTransport {
             }
         }
     }
-    fn set_visibility(&self, session_id: &str, subscriber: u64, visible: bool) {
-        let _ordered = self.one_way.lock().unwrap();
+    fn graphics_ack(&self, session_id: &str, ack: GraphicsAck) {
         if let Ok(mut payload) = wire::session_payload(session_id) {
-            payload.extend_from_slice(&subscriber.to_le_bytes());
-            payload.push(u8::from(visible));
+            payload.extend_from_slice(&ack.subscriber_id.to_le_bytes());
+            payload.extend_from_slice(&ack.fence_id.to_le_bytes());
+            payload.push(u8::from(ack.cursor_advance.is_some()));
+            if let Some((rows, col)) = ack.cursor_advance {
+                payload.extend_from_slice(&rows.to_le_bytes());
+                payload.extend_from_slice(&col.to_le_bytes());
+            }
+            payload.extend(ack.reply_bytes);
             let _ = self.send(Frame {
-                kind: wire::SET_VISIBILITY,
+                kind: wire::GRAPHICS_ACK,
                 payload,
             });
         }
@@ -988,11 +1012,15 @@ impl SocketTransport {
         &self,
         session_id: &str,
         config: Option<&crate::remote::RemoteTerminal>,
-        visible: bool,
+        claim_graphics: bool,
+        replaces_subscriber: u64,
     ) -> Result<TerminalAttachment, ClientError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (done, result) = mpsc::channel();
-        let queue = Arc::new(Frames::default());
+        let queue = Arc::new(Frames {
+            remote: config.is_some(),
+            ..Default::default()
+        });
         let subscriber = Arc::new(AtomicU64::new(0));
         self.attaching.lock().unwrap().insert(
             id,
@@ -1013,8 +1041,11 @@ impl SocketTransport {
                     ClientError::msg("Could not encode remote terminal configuration")
                 })?,
             );
-        } else if !visible {
-            frame.payload.push(0);
+        } else {
+            frame.payload.push(u8::from(claim_graphics));
+            frame
+                .payload
+                .extend_from_slice(&replaces_subscriber.to_le_bytes());
         }
         let snapshot = self.send(frame).and_then(|()| {
             result
@@ -1431,6 +1462,7 @@ mod tests {
             let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
             let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
             let expected = TerminalSnapshot {
+                graphics_owner: false,
                 seq: 55,
                 format,
                 unavailable,
@@ -1542,6 +1574,7 @@ mod tests {
             let id = binary.u64().unwrap();
             assert_eq!(binary.string().unwrap(), "big-session");
             let header = TerminalSnapshot {
+                graphics_owner: false,
                 seq: 1,
                 activity: None,
                 format: crate::protocol::terminal::SnapshotFormat::GhosttyBinary,

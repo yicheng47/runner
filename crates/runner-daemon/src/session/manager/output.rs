@@ -1626,10 +1626,11 @@ impl SessionManager {
         events: &dyn SessionEvents,
         launch: Option<&Arc<AtomicBool>>,
     ) {
+        use runner_core::protocol::terminal::TerminalFrame;
         let _ = mission_id;
-        let state = self.session_state_or_insert(session_id);
+        let session = self.session_state_or_insert(session_id);
         let (model, observation, program_statuses, launch) = {
-            let mut state = state.lock().unwrap();
+            let mut state = session.lock().unwrap();
             if launch.is_some_and(|launch| {
                 launch.load(Ordering::Acquire)
                     || state
@@ -1665,19 +1666,45 @@ impl SessionManager {
                         model.feed_output(seq, bytes)
                     }
                     Some(items) => {
-                        let first_seq = state.output_seq + 1;
-                        let (observation, frames) = model.feed_graphics_items(first_seq, items);
-                        let last_seq =
-                            first_seq.saturating_add(frames.len().saturating_sub(1) as u64);
-                        state.output_seq = last_seq;
-                        for (idx, frame) in frames.into_iter().enumerate() {
-                            Self::push_graphics_frame(
-                                &mut state,
-                                first_seq + idx as u64,
-                                frame.into(),
-                            );
+                        let generation = state.graphics_generation;
+                        let mut remaining = items.into_iter();
+                        let mut latest = None;
+                        while remaining.len() != 0 {
+                            let first_seq = state.output_seq + 1;
+                            let owner = state.graphics_owner;
+                            let (observation, batch) =
+                                model.feed_graphics_items(first_seq, remaining, owner);
+                            latest = observation.or(latest);
+                            state.route_graphics_output(first_seq, batch.owner, batch.text);
+                            remaining = batch.remaining;
+                            let Some(report) = batch.fence else { break };
+                            let Some(rx) = state.arm_graphics_fence(report) else {
+                                continue;
+                            };
+
+                            // Detach and replacement must be able to drop the sender while we wait.
+                            drop(state);
+                            let ack = rx.recv_timeout(Duration::from_millis(200)).ok();
+                            state = session.lock().unwrap();
+                            if state.graphics_generation != generation
+                                || launch.is_some_and(|launch| {
+                                    launch.load(Ordering::Acquire)
+                                        || state
+                                            .handle
+                                            .as_ref()
+                                            .is_some_and(|h| !Arc::ptr_eq(&h.stop, launch))
+                                })
+                            {
+                                return;
+                            }
+                            state.graphics_fence = None;
+                            if let Some(ack) =
+                                ack.filter(|ack| state.graphics_owner == Some(ack.subscriber_id))
+                            {
+                                latest = state.apply_graphics_ack(model, ack, report).or(latest);
+                            }
                         }
-                        observation
+                        latest
                     }
                 }
             } else {
@@ -1698,18 +1725,7 @@ impl SessionManager {
                 .as_ref()
                 .is_some_and(|model| model.take_resync_needed())
             {
-                if let Some(model) = model.as_ref() {
-                    let _ = model.take_graphics_resync_needed();
-                }
-                Self::push_plain_frame(
-                    &mut state,
-                    runner_core::protocol::terminal::TerminalFrame::Resync,
-                );
-            } else if model
-                .as_ref()
-                .is_some_and(|model| model.take_graphics_resync_needed())
-            {
-                Self::push_graphics_resync(&mut state);
+                Self::push_plain_frame(&mut state, TerminalFrame::Resync);
             }
             let program_statuses = model
                 .as_ref()

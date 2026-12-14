@@ -5174,8 +5174,7 @@ mod tests {
 
         // 4. Actual storage-limit eviction WITHOUT another prepaint:
         //    victim i=20 is evicted & released while unrelated placement i=21 stays visible & cached.
-        let model = core.sessions.terminal_model(terminal.session_id()).unwrap();
-        model.set_kitty_storage_limit(10_000);
+        terminal.set_kitty_storage_limit(10_000);
         let block_px = STANDARD.encode(vec![0x7Au8; 32 * 32 * 4]); // 4,096 B each
         let send_block = |id: u32| {
             let cmd = format!("\x1b_Ga=T,i={id},f=32,s=32,v=32,c=2,r=1,C=1,q=2;{block_px}\x1b\\");
@@ -5230,7 +5229,7 @@ mod tests {
                 .any(|p| p.image_id == 21),
             "unrelated placement i=21 must stay visible after i=20 eviction"
         );
-        model.set_kitty_storage_limit(runner_terminal::kitty::KITTY_PER_SCREEN_LIMIT);
+        terminal.set_kitty_storage_limit(runner_terminal::kitty::KITTY_PER_SCREEN_LIMIT);
 
         // Clear all images cleanly before next section.
         emit_output(&runtime, &terminal, b"\x1b_Ga=d,d=A,q=2\x1b\\", |t| {
@@ -7104,6 +7103,7 @@ mod tests {
             let decodes = stage("decode").len();
             println!("BENCH_TRACE hz={hz} warmup={warmup} steady_paints={steady} final_ms={:.3} preparations={decodes} per_paint={:.3} daemon_q={} mailbox_q={} resyncs={resyncs} files={} file_bytes={}",final_delay.unwrap() as f64/1e6,decodes as f64/paints.len() as f64,depth("daemon_queue"),depth("mailbox"),files.len(),files.iter().map(|s|s.0).sum::<u64>());
             assert_eq!(resyncs, 0);
+            assert!(files.is_empty());
             for (name, mut samples) in [
                 "ingest",
                 "route",
@@ -7156,8 +7156,7 @@ mod tests {
                     .unwrap();
 
                 // Pre-write and fsync two alternating RGBA source files before
-                // sampling process metrics so daemon disk accounting reflects only
-                // RelayStore transport I/O.
+                // sampling disk writes during the benchmark.
                 let mut paths = Vec::with_capacity(2);
                 for idx in 0..if hz == 30 { 2u8 } else { 0 } {
                     let path = dir.join(format!("bench_src_{idx}.raw"));
@@ -7259,6 +7258,7 @@ mod tests {
 
                 let after = current_process_metrics();
                 bench::finish(&dir.join("daemon.json"));
+                assert!(!core.app_data_dir.join("kitty-relay").exists());
                 for name in shm_names {
                     assert!(runner_terminal::kitty::transport::shm_consumed(&name));
                 }
@@ -7360,7 +7360,8 @@ mod tests {
                     .collect();
 
                 let text = (subs == 2).then(|| {
-                    let mut sub = client.attach_with_visibility(&session_id, false).unwrap();
+                    let mut sub = client.attach(&session_id).unwrap();
+                    assert!(!sub.snapshot.graphics_owner);
                     sub.snapshot.collect_bytes().unwrap();
                     std::thread::spawn(move || {
                         let mut expected = 0;
@@ -9927,6 +9928,7 @@ mod tests {
                 Ok(TerminalAttachment {
                     subscriber_id: (n + 1) as u64,
                     snapshot: TerminalSnapshot {
+                        graphics_owner: false,
                         seq: (n + 1) as u64,
                         format: SnapshotFormat::Vt,
                         unavailable: false,

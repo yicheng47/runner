@@ -28,9 +28,6 @@ impl ForwarderCapture {
             .push(terminal::Subscriber {
                 id: 1,
                 queue: Arc::clone(&self.1),
-                companion: false,
-                visible: true,
-                graphics_skipped: false,
             });
     }
 }

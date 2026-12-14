@@ -932,7 +932,7 @@ fn hidden_terminal_answers_each_query_once() {
             "expected one OSC 11 report and one DA1 reply, got {writes:?}"
         );
         assert_eq!(writes[0], background);
-        assert_eq!(writes[1], b"\x1b[?6c");
+        assert_eq!(writes[1], b"\x1b[?6;22c");
         core.sessions.kill(&spawned.id).ok();
     }
 }
@@ -1907,7 +1907,7 @@ fn da1_has_one_reply_with_zero_one_and_two_mirrors() {
                 .filter(|bytes| !bytes.is_empty())
                 .collect::<Vec<_>>(),
             vec![
-                b"\x1b[?6c".to_vec(),
+                b"\x1b[?6;22c".to_vec(),
                 b"\x1b[>0;2600;1c".to_vec(),
                 b"\x1bP!|00000000\x1b\\".to_vec(),
             ],
@@ -2577,6 +2577,7 @@ fn companion_snapshot_rep_continuation_fixtures_match_host() {
             assert_eq!(snap.unfinished_len, unfinished.len(), "{label}");
             let mut restored = runner_terminal::replay::Terminal::from_snapshot(
                 &runner_core::protocol::terminal::TerminalSnapshot {
+                    graphics_owner: false,
                     seq: snap.seq,
                     format: runner_core::protocol::terminal::SnapshotFormat::Vt,
                     unavailable: false,
@@ -3515,8 +3516,6 @@ async fn companion_strips_30mib_kitty_transmission_without_empty_frame_or_resync
     let temp = tempfile::tempdir().unwrap();
     let runtime = Arc::new(RecordingRuntime::default());
     let core = Arc::new(test_core_with_runtime(temp.path(), runtime.clone()));
-    core.sessions
-        .init_kitty_relay_store(core.app_data_dir.join("kitty-relay"));
     let role = {
         let conn = core.db.get().unwrap();
         crate::test_support::insert_test_role(&conn, "probe", "probe", "trae", "probe");
@@ -3763,7 +3762,7 @@ fn companion_terminal_attach_handles_close_and_rebind_interleaving() {
 }
 
 #[test]
-fn ingest_output_preserves_vt_cancellation_boundary_for_visible_hidden_and_companion() {
+fn kitty_output_preserves_vt_cancellation_for_owner_text_and_companion() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use runner_core::protocol::terminal::TerminalFrame;
@@ -3778,11 +3777,11 @@ fn ingest_output_preserves_vt_cancellation_boundary_for_visible_hidden_and_compa
 
     let mut vis_att = core
         .sessions
-        .attach_terminal_with_visibility(session_id, true)
+        .attach_terminal_with_graphics(session_id, true, 0)
         .unwrap();
     let mut hid_att = core
         .sessions
-        .attach_terminal_with_visibility(session_id, false)
+        .attach_terminal_with_graphics(session_id, false, 0)
         .unwrap();
     let (mut comp_att, _comp_src) = core
         .sessions
@@ -3823,157 +3822,180 @@ fn ingest_output_preserves_vt_cancellation_boundary_for_visible_hidden_and_compa
 }
 
 #[test]
-fn handoff_write_failure_resyncs_visible_suppresses_hidden_and_ignores_companion() {
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
-    use runner_core::protocol::terminal::TerminalFrame;
-
+fn kitty_atomic_transfer_and_detach_cancel_fences_without_promoting_text() {
+    use runner_core::protocol::terminal::{GraphicsAck, TerminalFrame};
     let temp = tempfile::tempdir().unwrap();
     let core = test_core(temp.path());
     let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
-    let session_id = "handoff-fail-resync";
-    core.sessions
-        .prepare_unlisted_terminal(session_id, (40, 12), &core.db, &events)
+    let id = "graphics-transfer";
+    let sessions = &core.sessions;
+    sessions
+        .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
         .unwrap();
-
-    let mut vis_att = core
-        .sessions
-        .attach_terminal_with_visibility(session_id, true)
-        .unwrap();
-    let mut hid_att = core
-        .sessions
-        .attach_terminal_with_visibility(session_id, false)
-        .unwrap();
-    let hid_sub_id = hid_att.subscriber_id;
-    let (mut comp_att, _comp_src) = core
-        .sessions
-        .attach_companion_terminal(session_id, 100)
-        .unwrap();
-
-    // Break the daemon's relay directory so `write_handoff_for_screen` fails.
-    std::fs::remove_dir_all(core.sessions.kitty_relay_store().dir()).unwrap();
-
-    let img_b64 = STANDARD.encode([10u8, 20, 30, 255]);
-    let cmd = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,q=2;{img_b64}\x1b\\AFTER");
-    core.sessions
-        .ingest_output_chunk(session_id, None, cmd.as_bytes(), events.as_ref());
-
-    // Visible subscriber must receive TerminalFrame::Resync.
-    loop {
-        match vis_att.frames.recv().unwrap() {
-            TerminalFrame::Resync => break,
-            TerminalFrame::Output { .. } => continue,
-            other => panic!("unexpected visible frame: {other:?}"),
+    let mut owner = sessions.attach_terminal(id).unwrap();
+    let mut text = sessions.attach_terminal(id).unwrap();
+    assert!(owner.snapshot.graphics_owner);
+    assert!(!text.snapshot.graphics_owner);
+    let state = sessions.session_state(id).unwrap();
+    let ingest = |data: &[u8]| sessions.ingest_output_chunk(id, None, data, events.as_ref());
+    let read_fence = |att: &mut runner_core::protocol::terminal::TerminalAttachment| {
+        assert!(matches!(
+            att.frames.recv().unwrap(),
+            TerminalFrame::Output { .. }
+        ));
+        let TerminalFrame::GraphicsSync {
+            fence_id,
+            report_cursor: false,
+        } = att.frames.recv().unwrap()
+        else {
+            panic!("expected reply fence")
+        };
+        fence_id
+    };
+    std::thread::scope(|scope| {
+        let query = b"\x1b_Ga=q,i=8,s=1,v=1,f=24;AAAA\x1b\\";
+        let worker = scope.spawn(|| ingest(query));
+        let fence = read_fence(&mut owner);
+        let mut replacement = sessions
+            .attach_terminal_with_graphics(id, true, owner.subscriber_id)
+            .unwrap();
+        worker.join().unwrap();
+        assert!(replacement.snapshot.graphics_owner);
+        sessions.detach_terminal(id, owner.subscriber_id);
+        let worker = scope.spawn(|| ingest(query));
+        let next = read_fence(&mut replacement);
+        assert!(next > fence);
+        for (subscriber_id, fence_id) in [
+            (owner.subscriber_id, next),
+            (text.subscriber_id, next),
+            (replacement.subscriber_id, fence),
+        ] {
+            sessions.graphics_ack(
+                id,
+                GraphicsAck {
+                    subscriber_id,
+                    fence_id,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                state.lock().unwrap().graphics_fence.as_ref().unwrap().0,
+                next
+            );
         }
-    }
-
-    // Companion subscriber receives AFTER without a spurious Resync.
-    match comp_att.frames.recv().unwrap() {
-        TerminalFrame::Output { bytes, .. } => assert_eq!(bytes.as_slice(), b"AFTER"),
-        other => panic!("companion must not receive Resync on handoff failure, got {other:?}"),
-    }
-
-    // Hidden subscriber receives AFTER while hidden, and Resync once it becomes visible.
-    match hid_att.frames.recv().unwrap() {
-        TerminalFrame::Output { bytes, .. } => assert_eq!(bytes.as_slice(), b"AFTER"),
-        other => panic!("hidden subscriber should get text while hidden, got {other:?}"),
-    }
-    core.sessions
-        .set_terminal_visibility(session_id, hid_sub_id, true);
+        sessions.detach_terminal(id, replacement.subscriber_id);
+        worker.join().unwrap();
+    });
+    assert!(state.lock().unwrap().graphics_owner.is_none());
+    ingest(b"\x1b_Ga=T,i=2,q=2,s=1,v=1;AAAA\x1b\\text");
+    let TerminalFrame::Output { bytes, .. } = text.frames.recv().unwrap() else {
+        panic!("expected text")
+    };
+    assert_eq!(bytes.as_slice(), b"text");
+    let mut fresh = sessions.attach_terminal(id).unwrap();
+    assert!(fresh.snapshot.graphics_owner);
+    let start = Instant::now();
+    ingest(b"\x1b_Ga=q,i=8,s=1,v=1,f=24;AAAA\x1b\\tail");
+    assert!(start.elapsed() >= Duration::from_millis(190));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    read_fence(&mut fresh);
+    assert!(state.lock().unwrap().graphics_fence.is_none());
+    let TerminalFrame::Output { bytes, .. } = fresh.frames.recv().unwrap() else {
+        panic!("expected trailing text")
+    };
+    assert_eq!(bytes.as_slice(), b"tail");
+    let rx = state.lock().unwrap().arm_graphics_fence(true).unwrap();
+    drop(fresh);
     assert!(matches!(
-        hid_att.frames.recv().unwrap(),
-        TerminalFrame::Resync
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
     ));
-
-    core.sessions.discard_unlisted_terminal(session_id);
-}
-
-#[test]
-fn rebind_abandoning_displayed_image_replacement_resyncs_immediately_without_output() {
-    use crate::session::manager::terminal::SessionTerminalBinding;
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
-    use runner_core::protocol::terminal::TerminalFrame;
-
-    let temp = tempfile::tempdir().unwrap();
-    let core = test_core(temp.path());
-    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
-    let session_id = "rebind-silent-resync";
-    core.sessions
-        .prepare_unlisted_terminal(session_id, (40, 12), &core.db, &events)
-        .unwrap();
-
-    // Display image 1 first, then attach visible, hidden, and companion subscribers
-    // (each starts cleanly synced with image 1 in its initial snapshot and graphics_skipped == false).
-    let red = STANDARD.encode([255u8, 0, 0, 255]);
-    let initial = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,q=2;{red}\x1b\\READY");
-    core.sessions
-        .ingest_output_chunk(session_id, None, initial.as_bytes(), events.as_ref());
-
-    let mut vis_att = core
-        .sessions
-        .attach_terminal_with_visibility(session_id, true)
-        .unwrap();
-    let mut hid_att = core
-        .sessions
-        .attach_terminal_with_visibility(session_id, false)
-        .unwrap();
-    let hid_sub_id = hid_att.subscriber_id;
-    let (mut comp_att, _comp_src) = core
-        .sessions
-        .attach_companion_terminal(session_id, 100)
-        .unwrap();
-
-    // Start an incomplete chunked replacement for already-displayed image 1 (so image 1 stays on screen).
-    let partial = format!("\x1b_Ga=T,i=1,f=32,s=1,v=1,m=1,q=2;{red}\x1b\\");
-    core.sessions
-        .ingest_output_chunk(session_id, None, partial.as_bytes(), events.as_ref());
-
-    // Rebind the terminal to a silent successor process: no subsequent PTY bytes arrive!
-    let (terminal, started_at) = {
-        let state = core.sessions.session_state(session_id).unwrap();
+    let mut fresh = sessions.attach_terminal(id).unwrap();
+    assert!(fresh.snapshot.graphics_owner);
+    let rx = state.lock().unwrap().arm_graphics_fence(true).unwrap();
+    let (model, started_at) = {
         let state = state.lock().unwrap();
         (
             state.terminal.clone().unwrap(),
             state.terminal_started_at.clone().unwrap(),
         )
     };
-    core.sessions.rebind_terminal_session_from_binding(
-        session_id,
-        &terminal,
+    sessions.rebind_terminal_session_from_binding(
+        id,
+        &model,
         &started_at,
-        SessionTerminalBinding {
+        super::SessionTerminalBinding {
             runtime: None,
             plain_shell: false,
             agent: false,
             cwd: None,
-            started_at: Some("gen-2".into()),
-            initial_title: "gen-2".into(),
+            initial_title: "rebound".into(),
             initial_conversation_id: None,
+            started_at: None,
         },
     );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    assert!(matches!(
+        fresh.frames.recv().unwrap(),
+        TerminalFrame::Resync
+    ));
+    let owner = sessions.attach_terminal(id).unwrap();
+    assert!(owner.snapshot.graphics_owner);
+    let rx = state.lock().unwrap().arm_graphics_fence(true).unwrap();
+    sessions.begin_shutdown();
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    sessions.discard_unlisted_terminal(id);
+}
 
-    // Visible subscriber must receive Resync immediately without any new PTY output.
-    assert!(
-        matches!(vis_att.frames.recv().unwrap(), TerminalFrame::Resync),
-        "visible mirror must receive Resync immediately when rebind deletes a replaced image"
-    );
-
-    // Hidden subscriber must have graphics_skipped set and receive Resync as soon as it becomes visible.
+#[test]
+fn kitty_silent_stream_is_ordered_packed_and_unfenced() {
+    use runner_core::protocol::terminal::TerminalFrame;
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let id = "graphics-stream";
     core.sessions
-        .set_terminal_visibility(session_id, hid_sub_id, true);
-    assert!(
-        matches!(hid_att.frames.recv().unwrap(), TerminalFrame::Resync),
-        "hidden mirror must receive Resync upon returning visible after silent rebind delete"
-    );
-
-    // Companion subscriber must not receive Resync (next plain output arrives cleanly without Resync).
-    core.sessions
-        .ingest_output_chunk(session_id, None, b"NEXT", events.as_ref());
-    match comp_att.frames.recv().unwrap() {
-        TerminalFrame::Output { bytes, .. } => assert_eq!(bytes.as_slice(), b"NEXT"),
-        other => panic!("companion must not receive Resync on rebind graphics delete: {other:?}"),
+        .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
+        .unwrap();
+    let mut owner = core.sessions.attach_terminal(id).unwrap();
+    let mut text = core.sessions.attach_terminal_with_history(id, 0).unwrap();
+    let mut stream = b"\x1b[?2026h\x1b[H\x1b_Ga=T,i=1,f=24,s=1024,v=600,C=1,q=2,m=1;".to_vec();
+    for i in 0..600 {
+        if i > 0 {
+            stream.extend_from_slice(if i == 599 {
+                b"\x1b_Gm=0,q=2;"
+            } else {
+                b"\x1b_Gm=1,q=2;"
+            });
+        }
+        stream.extend([b'A'; 4096]);
+        stream.extend_from_slice(b"\x1b\\");
     }
-
-    core.sessions.forget_session_state(session_id);
+    stream.extend_from_slice(b"\x1b_Ga=p,i=1,C=1,q=2\x1b\\\x1b[?2026lEND");
+    core.sessions
+        .ingest_output_chunk(id, None, &stream, events.as_ref());
+    let mut received = Vec::new();
+    let mut seq = 0;
+    while received.len() < stream.len() {
+        let TerminalFrame::Output { bytes, seq: next } = owner.frames.recv().unwrap() else {
+            panic!("silent stream fenced or resynced")
+        };
+        assert_eq!(next, seq + 1);
+        seq = next;
+        assert!(bytes.len() <= runner_terminal::kitty::MAX_RELAY_FRAME_BYTES);
+        received.extend_from_slice(&bytes);
+    }
+    assert_eq!(seq, 3);
+    assert_eq!(received, stream);
+    let TerminalFrame::Output { bytes, .. } = text.frames.recv().unwrap() else {
+        panic!("companion graphics leak")
+    };
+    assert_eq!(bytes.as_slice(), b"\x1b[?2026h\x1b[H\x1b[?2026lEND");
+    core.sessions.discard_unlisted_terminal(id);
 }
