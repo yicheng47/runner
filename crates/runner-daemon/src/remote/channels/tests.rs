@@ -352,6 +352,8 @@ async fn invalidating_commands_remove_pending_trust_before_a_fresh_daemon_load()
         "logout",
         "reset",
         "disable_lan",
+        "disable_tailscale",
+        "disable_tailscale_with_unavailable_lan",
     ] {
         let mut relay = Relay::new();
         let store = Arc::new(MemoryStore::default());
@@ -366,14 +368,46 @@ async fn invalidating_commands_remove_pending_trust_before_a_fresh_daemon_load()
         relay.hello(1, &mut confirmed).await;
         let completion = relay.saved_pending_pair(2).await;
         let mut events_rx = relay.events.subscribe();
-        if action == "disable_lan" {
-            // Exercise the production `SetLan(false)` last-route shutdown helper directly
-            // (with LAN transitioning true -> false while Relay is Off).
+        if action == "disable_lan"
+            || action == "disable_tailscale"
+            || action == "disable_tailscale_with_unavailable_lan"
+        {
+            // Exercise the production `SetLan(false)` / `SetTailscale(false)` last-route shutdown helper directly
+            // (including disabling Tailscale when LAN is toggled on in config but unavailable / NoNetwork).
             relay.machine.status.state = remote::RemoteState::Off;
             let mut prev_cfg = super::super::direct_config::DirectConfig::default();
-            prev_cfg.set_lan(true, None).unwrap();
+            if action == "disable_lan" {
+                prev_cfg.set_lan(true, None).unwrap();
+                relay.machine.status.lan = remote::LanListenerStatus::Listening {
+                    interface: "en0".into(),
+                    ipv4: "192.168.1.42".into(),
+                    port: 41920,
+                };
+            } else if action == "disable_tailscale" {
+                prev_cfg.set_tailscale(true, None).unwrap();
+                relay.machine.status.tailscale = remote::TailscaleListenerStatus::Listening {
+                    interface: "utun4".into(),
+                    magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                    ipv4: "100.88.14.2".into(),
+                    port: 41920,
+                };
+            } else {
+                prev_cfg.set_lan(true, None).unwrap();
+                prev_cfg.set_tailscale(true, None).unwrap();
+                relay.machine.status.lan = remote::LanListenerStatus::NoNetwork;
+                relay.machine.status.tailscale = remote::TailscaleListenerStatus::Listening {
+                    interface: "utun4".into(),
+                    magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                    ipv4: "100.88.14.2".into(),
+                    port: 41920,
+                };
+            }
             let mut next_cfg = prev_cfg.clone();
-            next_cfg.set_lan(false, None).unwrap();
+            if action == "disable_lan" {
+                next_cfg.set_lan(false, None).unwrap();
+            } else {
+                next_cfg.set_tailscale(false, None).unwrap();
+            }
             let writes = std::sync::OnceLock::from(relay.writes.clone());
             let cancel = tokio_util::sync::CancellationToken::new();
             super::super::shutdown_direct_routes_for_config_change(
@@ -391,6 +425,10 @@ async fn invalidating_commands_remove_pending_trust_before_a_fresh_daemon_load()
             )
             .await
             .unwrap();
+            assert!(
+                relay.pairing_window.secret_if_open().is_none(),
+                "disabling last active route ({action}) must close pairing window"
+            );
             // Late completion arriving after LAN disable must not confirm the device or emit remote/paired.
             relay.writes.clone().complete_in_pools(
                 completion,
@@ -3961,4 +3999,589 @@ async fn set_pin_and_window_commands_do_not_cancel_each_others_in_flight_pairing
     assert_eq!(relay.frame(3).await, Reject::BadHandshake.frame());
     assert!(matches!(relay.output().await, Message::Text(_)));
     assert_eq!(relay.machine.trust.devices.len(), 2);
+}
+
+#[tokio::test]
+async fn tailscale_direct_refuses_pin_advertises_welcome_tailscale_and_closes_independently_of_lan()
+{
+    use futures_util::{SinkExt, StreamExt};
+    use runner_core::companion::channel::{BrowserConnect, BrowserPair, NoiseKeys, Reject};
+    use runner_core::companion::{ClosingReason, HostMessage};
+    use runner_core::remote::{DirectEndpoint, RouteKind};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    fn encode_record(records: &mut Records, value: serde_json::Value) -> Vec<u8> {
+        records.queue(value.to_string().into_bytes()).unwrap();
+        records.next_frame().unwrap().unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let events = crate::events::EventChannel::new();
+    let pairing_window = PairingWindow::new();
+    let mut machine = Machine::default();
+    let mut identity = super::super::store::Identity::generate().unwrap();
+    identity.pin = Some(remote::Secret("482913".into()));
+    let host_public = identity.host_key().unwrap().public.clone();
+    machine.set_identity(Some(identity));
+    let opened = pairing_window.open(
+        chrono::Utc::now(),
+        vec![RouteKind::Lan, RouteKind::Tailscale],
+    );
+
+    let writes = Arc::new(TrustWrites::default());
+    let companion = Arc::new(std::sync::OnceLock::new());
+    let _ = companion
+        .set(Arc::new(crate::companion::tests::Fake::default())
+            as Arc<dyn crate::companion::core::Core>);
+    let linger = crate::companion::LingerStore::new();
+    let mut direct_channels = Channels::new(writes.clone(), companion, linger.clone());
+    direct_channels.set_endpoint_provider(Arc::new(|| {
+        (
+            Some(DirectEndpoint {
+                address: "192.168.1.42".into(),
+                port: 41920,
+            }),
+            Some(DirectEndpoint {
+                address: "mac-studio.tail1a2b.ts.net".into(),
+                port: 41920,
+            }),
+        )
+    }));
+    let limiter = Arc::new(super::super::direct_listener::IpLimiter::default());
+    let ts_peer = IpAddr::V4(Ipv4Addr::new(100, 88, 14, 9));
+    let lan_peer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88));
+
+    // 1. Direct Tailscale refuses 0x03 relay PIN opener pre-CPace without touching failed_pins or window.
+    let (_browser, pin_open) = BrowserPair::start(
+        NoiseKeys {
+            private: &[41u8; 32],
+            fixed_ephemeral: None,
+        },
+        "482913",
+        [41u8; 16],
+        [9u8; 32],
+    )
+    .unwrap();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut client_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(server_io) as _,
+        Role::Server,
+        None,
+    )
+    .await;
+    let (open_guard, handshake_guard) = limiter.try_acquire(ts_peer).unwrap();
+    direct_channels.open_direct(
+        super::super::direct_listener::AcceptedDirect {
+            stream: server_ws,
+            route: RouteKind::Tailscale,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            binding_cancel: tokio_util::sync::CancellationToken::new(),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+    client_ws
+        .send(Message::Binary(pin_open.into()))
+        .await
+        .unwrap();
+    let reply = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = client_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    break bytes;
+                }
+            }
+        }
+    };
+    assert_eq!(reply.as_ref(), Reject::BadHandshake.frame().as_slice());
+    assert_eq!(machine.trust.failed_pins, 0);
+    assert!(pairing_window.secret_if_open().is_some());
+
+    // 2. Pair via 0x08 link over Tailscale, complete Hello, and confirm Welcome.tailscale (MagicDNS).
+    let (ts_client_io, ts_server_io) = tokio::io::duplex(64 * 1024);
+    let mut ts_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(ts_client_io, Role::Client, None).await;
+    let ts_server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(ts_server_io) as _,
+        Role::Server,
+        None,
+    )
+    .await;
+    let (open_guard, handshake_guard) = limiter.try_acquire(ts_peer).unwrap();
+    direct_channels.open_direct(
+        super::super::direct_listener::AcceptedDirect {
+            stream: ts_server_ws,
+            route: RouteKind::Tailscale,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            binding_cancel: tokio_util::sync::CancellationToken::new(),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+    let ts_private = [42u8; 32];
+    let (browser, link_open) = BrowserPair::start_link(
+        NoiseKeys {
+            private: &ts_private,
+            fixed_ephemeral: None,
+        },
+        &opened.secret.0,
+        [42u8; 16],
+        [9u8; 32],
+    )
+    .unwrap();
+    ts_ws.send(Message::Binary(link_open.into())).await.unwrap();
+    let reply = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = ts_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    break bytes;
+                }
+            }
+        }
+    };
+    let (ts_transport, finish, seen_host) = browser.finish(&reply, "Tailscale Mac").unwrap();
+    assert_eq!(seen_host, host_public);
+    ts_ws.send(Message::Binary(finish.into())).await.unwrap();
+    let mut ts_records = Records::new(ts_transport);
+    let hello = encode_record(
+        &mut ts_records,
+        serde_json::json!({"type":"hello","versions":[1],"client":"desktop","build":"test"}),
+    );
+    ts_ws.send(Message::Binary(hello.into())).await.unwrap();
+    let welcome_msg: HostMessage = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            completion = writes.next() => {
+                writes.clone().complete_in_pools(
+                    completion,
+                    None,
+                    Some(&mut direct_channels),
+                    &mut machine,
+                    &pairing_window,
+                    dir.path(),
+                    &events,
+                );
+            }
+            msg = ts_ws.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Ok(Some(payload)) = ts_records.receive(&bytes) {
+                            ts_records.handled();
+                            break serde_json::from_slice(&payload).unwrap();
+                        }
+                    }
+                    other => panic!("unexpected Tailscale ws event while awaiting Welcome: {other:?}"),
+                }
+            }
+        }
+    };
+    match welcome_msg {
+        HostMessage::Welcome(welcome) => {
+            assert_eq!(
+                welcome.tailscale,
+                Some(DirectEndpoint {
+                    address: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 41920,
+                })
+            );
+            assert_eq!(
+                welcome.lan,
+                Some(DirectEndpoint {
+                    address: "192.168.1.42".into(),
+                    port: 41920,
+                })
+            );
+        }
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+
+    // 3. Open a concurrent LAN IK channel with the same paired key.
+    let (lan_client_io, lan_server_io) = tokio::io::duplex(64 * 1024);
+    let mut lan_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(lan_client_io, Role::Client, None)
+            .await;
+    let lan_server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(lan_server_io) as _,
+        Role::Server,
+        None,
+    )
+    .await;
+    let (open_guard, handshake_guard) = limiter.try_acquire(lan_peer).unwrap();
+    direct_channels.open_direct(
+        super::super::direct_listener::AcceptedDirect {
+            stream: lan_server_ws,
+            route: RouteKind::Lan,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            binding_cancel: tokio_util::sync::CancellationToken::new(),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+    let (lan_client, lan_open) = BrowserConnect::start(
+        NoiseKeys {
+            private: &ts_private,
+            fixed_ephemeral: None,
+        },
+        &host_public,
+    )
+    .unwrap();
+    lan_ws.send(Message::Binary(lan_open.into())).await.unwrap();
+    let lan_reply = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = lan_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    break bytes;
+                }
+            }
+        }
+    };
+    let mut lan_records = Records::new(lan_client.accept(&lan_reply).unwrap());
+    let lan_hello = encode_record(
+        &mut lan_records,
+        serde_json::json!({"type":"hello","versions":[1],"client":"desktop","build":"test"}),
+    );
+    lan_ws
+        .send(Message::Binary(lan_hello.into()))
+        .await
+        .unwrap();
+    loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = lan_ws.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Ok(Some(payload)) = lan_records.receive(&bytes) {
+                            lan_records.handled();
+                            let msg: HostMessage = serde_json::from_slice(&payload).unwrap();
+                            assert!(matches!(msg, HostMessage::Welcome(_)));
+                            break;
+                        }
+                    }
+                    other => panic!("unexpected LAN ws event while awaiting Welcome: {other:?}"),
+                }
+            }
+        }
+    }
+
+    // 4. Disable Tailscale while LAN stays actively Listening -> Tailscale receives Closing { routeDisabled }
+    //    and closes, while the LAN channel remains alive!
+    machine.status.lan = remote::LanListenerStatus::Listening {
+        interface: "en0".into(),
+        ipv4: "192.168.1.42".into(),
+        port: 41920,
+    };
+    machine.status.tailscale = remote::TailscaleListenerStatus::Listening {
+        interface: "utun4".into(),
+        magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+        ipv4: "100.88.14.2".into(),
+        port: 41920,
+    };
+    let mut prev_cfg = super::super::direct_config::DirectConfig::default();
+    prev_cfg.set_lan(true, Some(41920)).unwrap();
+    prev_cfg.set_tailscale(true, Some(41920)).unwrap();
+    let mut next_cfg = prev_cfg.clone();
+    next_cfg.set_tailscale(false, None).unwrap();
+    let writes_cell = std::sync::OnceLock::from(writes.clone());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut direct_opt = Some(direct_channels);
+    super::super::shutdown_direct_routes_for_config_change(
+        &prev_cfg,
+        &next_cfg,
+        &mut machine,
+        &pairing_window,
+        &linger,
+        &mut direct_opt,
+        dir.path(),
+        &Clock::default(),
+        &events,
+        &writes_cell,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let mut direct_channels = direct_opt.unwrap();
+    assert!(!direct_channels.has_any_route(&[RouteKind::Tailscale]));
+    assert!(
+        direct_channels.has_any_route(&[RouteKind::Lan]),
+        "disabling Tailscale must never drop active LAN channels"
+    );
+
+    let ts_closing = loop {
+        match ts_ws.next().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                if let Ok(Some(payload)) = ts_records.receive(&bytes) {
+                    ts_records.handled();
+                    let msg: HostMessage = serde_json::from_slice(&payload).unwrap();
+                    break msg;
+                }
+            }
+            other => panic!("expected Closing notice on Tailscale channel, got {other:?}"),
+        }
+    };
+    assert!(matches!(
+        ts_closing,
+        HostMessage::Closing(c) if c.reason == ClosingReason::RouteDisabled
+    ));
+
+    // Verify LAN channel still serves requests cleanly.
+    let overview_req = encode_record(
+        &mut lan_records,
+        serde_json::json!({"type":"overview","id":1}),
+    );
+    lan_ws
+        .send(Message::Binary(overview_req.into()))
+        .await
+        .unwrap();
+    loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = lan_ws.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Ok(Some(payload)) = lan_records.receive(&bytes) {
+                            lan_records.handled();
+                            let msg: HostMessage = serde_json::from_slice(&payload).unwrap();
+                            assert!(matches!(msg, HostMessage::Result(_)));
+                            break;
+                        }
+                    }
+                    other => panic!("unexpected LAN ws event while awaiting overview result: {other:?}"),
+                }
+            }
+        }
+    }
+
+    // 5. Now disable LAN (the last remaining active route) -> LAN receives Closing { paused }
+    //    and pairing window closes.
+    machine.status.tailscale = remote::TailscaleListenerStatus::Off;
+    let mut last_off = next_cfg.clone();
+    last_off.set_lan(false, None).unwrap();
+    let mut direct_opt = Some(direct_channels);
+    super::super::shutdown_direct_routes_for_config_change(
+        &next_cfg,
+        &last_off,
+        &mut machine,
+        &pairing_window,
+        &linger,
+        &mut direct_opt,
+        dir.path(),
+        &Clock::default(),
+        &events,
+        &writes_cell,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(pairing_window.secret_if_open().is_none());
+    let lan_closing = loop {
+        match lan_ws.next().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                if let Ok(Some(payload)) = lan_records.receive(&bytes) {
+                    let msg: HostMessage = serde_json::from_slice(&payload).unwrap();
+                    break msg;
+                }
+            }
+            other => panic!("expected Paused closing notice on last route, got {other:?}"),
+        }
+    };
+    assert!(matches!(
+        lan_closing,
+        HostMessage::Closing(c) if c.reason == ClosingReason::Paused
+    ));
+}
+
+#[tokio::test]
+async fn disabling_tailscale_with_enabled_but_unavailable_lan_sends_paused_and_closes_window() {
+    use futures_util::{SinkExt, StreamExt};
+    use runner_core::companion::channel::{BrowserPair, NoiseKeys};
+    use runner_core::companion::{ClosingReason, HostMessage};
+    use runner_core::remote::RouteKind;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    fn encode_record(records: &mut Records, value: serde_json::Value) -> Vec<u8> {
+        records.queue(value.to_string().into_bytes()).unwrap();
+        records.next_frame().unwrap().unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let events = crate::events::EventChannel::new();
+    let pairing_window = PairingWindow::new();
+    let mut machine = Machine::default();
+    let identity = super::super::store::Identity::generate().unwrap();
+    machine.set_identity(Some(identity));
+    machine.status.state = remote::RemoteState::Off;
+    machine.status.lan = remote::LanListenerStatus::NoNetwork;
+    machine.status.tailscale = remote::TailscaleListenerStatus::Listening {
+        interface: "utun4".into(),
+        magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+        ipv4: "100.88.14.2".into(),
+        port: 41920,
+    };
+    let opened = pairing_window.open(chrono::Utc::now(), vec![RouteKind::Tailscale]);
+    let writes = Arc::new(TrustWrites::default());
+    let companion = Arc::new(std::sync::OnceLock::new());
+    let _ = companion
+        .set(Arc::new(crate::companion::tests::Fake::default())
+            as Arc<dyn crate::companion::core::Core>);
+    let linger = crate::companion::LingerStore::new();
+    let mut direct_channels = Channels::new(writes.clone(), companion, linger.clone());
+    let limiter = Arc::new(super::super::direct_listener::IpLimiter::default());
+    let ts_peer = IpAddr::V4(Ipv4Addr::new(100, 88, 14, 9));
+
+    let (ts_client_io, ts_server_io) = tokio::io::duplex(64 * 1024);
+    let mut ts_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(ts_client_io, Role::Client, None).await;
+    let ts_server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(ts_server_io) as _,
+        Role::Server,
+        None,
+    )
+    .await;
+    let (open_guard, handshake_guard) = limiter.try_acquire(ts_peer).unwrap();
+    direct_channels.open_direct(
+        super::super::direct_listener::AcceptedDirect {
+            stream: ts_server_ws,
+            route: RouteKind::Tailscale,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            binding_cancel: tokio_util::sync::CancellationToken::new(),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+    let ts_private = [51u8; 32];
+    let (browser, link_open) = BrowserPair::start_link(
+        NoiseKeys {
+            private: &ts_private,
+            fixed_ephemeral: None,
+        },
+        &opened.secret.0,
+        [51u8; 16],
+        [9u8; 32],
+    )
+    .unwrap();
+    ts_ws.send(Message::Binary(link_open.into())).await.unwrap();
+    let reply = loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            msg = ts_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    break bytes;
+                }
+            }
+        }
+    };
+    let (ts_transport, finish, _) = browser.finish(&reply, "Tailscale Mac").unwrap();
+    ts_ws.send(Message::Binary(finish.into())).await.unwrap();
+    let mut ts_records = Records::new(ts_transport);
+    let hello = encode_record(
+        &mut ts_records,
+        serde_json::json!({"type":"hello","versions":[1],"client":"desktop","build":"test"}),
+    );
+    ts_ws.send(Message::Binary(hello.into())).await.unwrap();
+    loop {
+        tokio::select! {
+            ev = direct_channels.next() => {
+                let _ = direct_channels.handle(ev, &mut machine, &pairing_window, dir.path(), &Clock::default(), &events);
+            }
+            completion = writes.next() => {
+                writes.clone().complete_in_pools(
+                    completion,
+                    None,
+                    Some(&mut direct_channels),
+                    &mut machine,
+                    &pairing_window,
+                    dir.path(),
+                    &events,
+                );
+            }
+            msg = ts_ws.next() => {
+                if let Some(Ok(Message::Binary(bytes))) = msg {
+                    if let Ok(Some(payload)) = ts_records.receive(&bytes) {
+                        ts_records.handled();
+                        let msg: HostMessage = serde_json::from_slice(&payload).unwrap();
+                        assert!(matches!(msg, HostMessage::Welcome(_)));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Reopen window and disable Tailscale while LAN is toggled on in config but NoNetwork.
+    let _reopened = pairing_window.open(chrono::Utc::now(), vec![RouteKind::Tailscale]);
+    let link_gen_before = machine.link_generation;
+    let mut prev_cfg = super::super::direct_config::DirectConfig::default();
+    prev_cfg.set_lan(true, Some(41920)).unwrap();
+    prev_cfg.set_tailscale(true, Some(41920)).unwrap();
+    let mut next_cfg = prev_cfg.clone();
+    next_cfg.set_tailscale(false, None).unwrap();
+    let writes_cell = std::sync::OnceLock::from(writes.clone());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut direct_opt = Some(direct_channels);
+    super::super::shutdown_direct_routes_for_config_change(
+        &prev_cfg,
+        &next_cfg,
+        &mut machine,
+        &pairing_window,
+        &linger,
+        &mut direct_opt,
+        dir.path(),
+        &Clock::default(),
+        &events,
+        &writes_cell,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(
+        pairing_window.secret_if_open().is_none(),
+        "losing the last ready route must close the pairing window even when LAN toggle is on but NoNetwork"
+    );
+    assert_ne!(
+        machine.link_generation, link_gen_before,
+        "losing the last ready route must bump link_generation to invalidate pending link trust"
+    );
+    let ts_closing = loop {
+        match ts_ws.next().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                if let Ok(Some(payload)) = ts_records.receive(&bytes) {
+                    let msg: HostMessage = serde_json::from_slice(&payload).unwrap();
+                    break msg;
+                }
+            }
+            other => panic!("expected Paused closing notice, got {other:?}"),
+        }
+    };
+    assert!(
+        matches!(
+            ts_closing,
+            HostMessage::Closing(ref c) if c.reason == ClosingReason::Paused
+        ),
+        "disabling Tailscale with LAN NoNetwork and Relay Off must send Closing(Paused), got {ts_closing:?}"
+    );
 }

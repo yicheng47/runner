@@ -7,7 +7,7 @@ use gpui::{
 use runner_app::ui::{Button, ButtonSize, ButtonVariant};
 use runner_core::remote::{
     qr_matrix, LanListenerStatus, PairingWindowOpen, PairingWindowStatus, QrMatrix, RemoteState,
-    RouteKind,
+    RouteKind, TailscaleListenerStatus,
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -130,6 +130,19 @@ fn sync_opened_link_with_status(
     } else {
         None
     };
+    let expected_tailscale = if window_routes.contains(&RouteKind::Tailscale) {
+        match &status.tailscale {
+            TailscaleListenerStatus::Listening {
+                magic_dns,
+                ipv4,
+                port,
+                ..
+            } => Some((magic_dns.clone().unwrap_or_else(|| ipv4.clone()), *port)),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let relay_ready = account::signed_in(status) && !matches!(status.state, RemoteState::Paused);
     let expected_relay = if window_routes.contains(&RouteKind::Relay) && relay_ready {
         status.host_id.clone()
@@ -140,6 +153,9 @@ fn sync_opened_link_with_status(
     if expected_lan.is_some() {
         next_routes.push(RouteKind::Lan);
     }
+    if expected_tailscale.is_some() {
+        next_routes.push(RouteKind::Tailscale);
+    }
     if expected_relay.is_some() {
         next_routes.push(RouteKind::Relay);
     }
@@ -147,9 +163,11 @@ fn sync_opened_link_with_status(
         return false;
     }
     let next_lan = expected_lan.as_ref().map(|(ip, _)| ip.clone());
+    let next_tailscale = expected_tailscale.as_ref().map(|(addr, _)| addr.clone());
     let next_port = expected_lan
         .as_ref()
         .map(|(_, port)| *port)
+        .or_else(|| expected_tailscale.as_ref().map(|(_, port)| *port))
         .unwrap_or(runner_core::remote::DEFAULT_DIRECT_PORT);
     let next_origin = if expected_relay.is_some() && !status.origin.is_empty() {
         runner_core::remote::canonical_origin(&status.origin)
@@ -158,12 +176,14 @@ fn sync_opened_link_with_status(
         runner_core::remote::DEFAULT_ORIGIN.to_owned()
     };
     if parsed.lan != next_lan
+        || parsed.tailscale != next_tailscale
         || parsed.port != next_port
         || parsed.relay_host_id != expected_relay
         || parsed.origin != next_origin
         || opened.routes != next_routes
     {
         parsed.lan = next_lan;
+        parsed.tailscale = next_tailscale;
         parsed.port = next_port;
         parsed.relay_host_id = expected_relay;
         parsed.origin = next_origin;
@@ -186,7 +206,6 @@ fn format_countdown(remaining_secs: i64) -> String {
 fn routes_label(routes: &[RouteKind]) -> String {
     let names: Vec<String> = routes
         .iter()
-        .filter(|route| **route != RouteKind::Tailscale)
         .map(|route| match route {
             RouteKind::Lan => crate::i18n::text("remote.route_lan").to_string(),
             RouteKind::Tailscale => crate::i18n::text("remote.route_tailscale").to_string(),
@@ -454,8 +473,10 @@ impl NativeRoot {
             };
             let no_route_ready = status.as_ref().is_some_and(|s| {
                 let lan_ready = matches!(s.lan, LanListenerStatus::Listening { .. });
+                let tailscale_ready =
+                    matches!(s.tailscale, TailscaleListenerStatus::Listening { .. });
                 let relay_ready = account::signed_in(s) && !matches!(s.state, RemoteState::Paused);
-                !lan_ready && !relay_ready
+                !lan_ready && !tailscale_ready && !relay_ready
             });
             if no_route_ready {
                 let daemon_closed = status

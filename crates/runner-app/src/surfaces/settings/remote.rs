@@ -11,6 +11,7 @@ use runner_core::{
     protocol::DaemonClient,
     remote::{
         LanListenerStatus, RemoteState, RemoteStatus, RemoteTrust, RouteKind, Secret, StopReason,
+        TailscaleListenerStatus,
     },
 };
 use std::rc::Rc;
@@ -41,6 +42,8 @@ pub(crate) struct RemotePaneState {
     route_drag: Option<RouteKind>,
     route_drop_target: Option<RouteKind>,
     fingerprint_copy: gpui::Entity<CopyValueButton>,
+    tailscale_magic_dns_copy: gpui::Entity<CopyValueButton>,
+    tailscale_ipv4_copy: gpui::Entity<CopyValueButton>,
     pub(crate) focus: gpui::FocusHandle,
     generation: u64,
 }
@@ -92,6 +95,22 @@ impl RemotePaneState {
             )
             .debug_selector("REMOTE_FINGERPRINT_COPY")
         });
+        let tailscale_magic_dns_copy = cx.new(|copy_cx| {
+            CopyValueButton::new(
+                copy_cx.focus_handle(),
+                None,
+                crate::i18n::message("remote.copy_magic_dns"),
+            )
+            .debug_selector("REMOTE_TAILSCALE_COPY_MAGIC_DNS")
+        });
+        let tailscale_ipv4_copy = cx.new(|copy_cx| {
+            CopyValueButton::new(
+                copy_cx.focus_handle(),
+                None,
+                crate::i18n::message("remote.copy_tailscale_ipv4"),
+            )
+            .debug_selector("REMOTE_TAILSCALE_COPY_IPV4")
+        });
         Self {
             busy: false,
             opening: false,
@@ -109,6 +128,8 @@ impl RemotePaneState {
             route_drag: None,
             route_drop_target: None,
             fingerprint_copy,
+            tailscale_magic_dns_copy,
+            tailscale_ipv4_copy,
             focus: cx.focus_handle(),
             generation: 0,
         }
@@ -491,6 +512,7 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lan_ready = matches!(status.lan, LanListenerStatus::Listening { .. });
+        let tailscale_ready = matches!(status.tailscale, TailscaleListenerStatus::Listening { .. });
         let relay_on = account::signed_in(status) && !matches!(status.state, RemoteState::Paused);
         let (title, subtitle, color, spinning) = status_card_copy(status);
 
@@ -532,7 +554,8 @@ impl NativeRoot {
                     ),
             );
         let pair_root = cx.entity();
-        let can_pair = (lan_ready || relay_on) && !self.settings_page.remote.busy;
+        let can_pair =
+            (lan_ready || tailscale_ready || relay_on) && !self.settings_page.remote.busy;
         let mut header_actions = div().flex_none().flex().items_center().gap_2();
         if matches!(status.state, RemoteState::Reconnecting { .. }) {
             header_actions = header_actions.child(
@@ -1172,14 +1195,45 @@ fn tr(key: &str, args: &[(&str, &str)]) -> String {
 
 fn status_card_copy(status: &RemoteStatus) -> (SharedString, String, gpui::Hsla, bool) {
     let lan_ready = matches!(status.lan, LanListenerStatus::Listening { .. });
+    let tailscale_ready = matches!(status.tailscale, TailscaleListenerStatus::Listening { .. });
     let signed_in = account::signed_in(status);
     let relay_connected = matches!(status.state, RemoteState::Connected { .. });
     let relay_on = signed_in && !matches!(status.state, RemoteState::Paused);
 
-    if lan_ready && relay_connected {
+    if lan_ready && tailscale_ready && relay_connected {
+        (
+            crate::i18n::text("remote.reachable_all").into(),
+            crate::i18n::text("remote.reachable_all_detail").into(),
+            theme::accent(),
+            false,
+        )
+    } else if lan_ready && tailscale_ready {
+        let detail = match status.state {
+            RemoteState::Reconnecting { .. } => {
+                crate::i18n::text("remote.reachable_direct_relay_reconnecting_detail")
+            }
+            RemoteState::Connecting { .. } => {
+                crate::i18n::text("remote.reachable_direct_relay_connecting_detail")
+            }
+            _ => crate::i18n::text("remote.reachable_lan_and_tailscale_detail"),
+        };
+        (
+            crate::i18n::text("remote.reachable_lan_and_tailscale").into(),
+            detail.into(),
+            theme::accent(),
+            false,
+        )
+    } else if lan_ready && relay_connected {
         (
             crate::i18n::text("remote.reachable_lan_and_relay").into(),
             crate::i18n::text("remote.reachable_lan_and_relay_detail").into(),
+            theme::accent(),
+            false,
+        )
+    } else if tailscale_ready && relay_connected {
+        (
+            crate::i18n::text("remote.reachable_tailscale_and_relay").into(),
+            crate::i18n::text("remote.reachable_tailscale_and_relay_detail").into(),
             theme::accent(),
             false,
         )
@@ -1195,6 +1249,22 @@ fn status_card_copy(status: &RemoteStatus) -> (SharedString, String, gpui::Hsla,
         };
         (
             crate::i18n::text("remote.reachable_lan_only").into(),
+            detail.into(),
+            theme::accent(),
+            false,
+        )
+    } else if tailscale_ready {
+        let detail = match status.state {
+            RemoteState::Reconnecting { .. } => {
+                crate::i18n::text("remote.reachable_direct_relay_reconnecting_detail")
+            }
+            RemoteState::Connecting { .. } => {
+                crate::i18n::text("remote.reachable_direct_relay_connecting_detail")
+            }
+            _ => crate::i18n::text("remote.reachable_tailscale_only_detail"),
+        };
+        (
+            crate::i18n::text("remote.reachable_tailscale_only").into(),
             detail.into(),
             theme::accent(),
             false,
@@ -1249,14 +1319,9 @@ fn status_card_copy(status: &RemoteStatus) -> (SharedString, String, gpui::Hsla,
             ),
         }
     } else {
-        match &status.lan {
-            LanListenerStatus::NoNetwork => (
-                crate::i18n::text("remote.lan_no_network_badge").into(),
-                crate::i18n::text("remote.lan_no_network_detail").into(),
-                theme::warning(),
-                false,
-            ),
-            LanListenerStatus::PortConflict { port, .. } => (
+        match (&status.lan, &status.tailscale) {
+            (LanListenerStatus::PortConflict { port, .. }, _)
+            | (_, TailscaleListenerStatus::PortConflict { port, .. }) => (
                 tr(
                     "remote.lan_port_conflict_badge",
                     &[("port", &port.to_string())],
@@ -1269,10 +1334,29 @@ fn status_card_copy(status: &RemoteStatus) -> (SharedString, String, gpui::Hsla,
                 theme::danger(),
                 false,
             ),
-            LanListenerStatus::Error { message } => (
+            (LanListenerStatus::Error { message }, _)
+            | (_, TailscaleListenerStatus::Error { message }) => (
                 crate::i18n::text("remote.lan_error_badge").into(),
                 message.clone(),
                 theme::danger(),
+                false,
+            ),
+            (LanListenerStatus::NoNetwork, _) => (
+                crate::i18n::text("remote.lan_no_network_badge").into(),
+                crate::i18n::text("remote.lan_no_network_detail").into(),
+                theme::warning(),
+                false,
+            ),
+            (_, TailscaleListenerStatus::Disconnected) => (
+                crate::i18n::text("remote.tailscale_disconnected_badge").into(),
+                crate::i18n::text("remote.tailscale_disconnected_detail").into(),
+                theme::warning(),
+                false,
+            ),
+            (_, TailscaleListenerStatus::NotInstalled) => (
+                crate::i18n::text("remote.tailscale_not_installed_badge").into(),
+                crate::i18n::text("remote.tailscale_not_installed_detail").into(),
+                theme::warning(),
                 false,
             ),
             _ => (

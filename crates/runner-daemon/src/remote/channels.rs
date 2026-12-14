@@ -692,19 +692,47 @@ impl Channels {
             },
         );
     }
+    pub fn route_of(&self, id: u32) -> Option<RouteKind> {
+        self.entries.get(&id).map(|entry| entry.route)
+    }
+    pub fn has_any_route(&self, routes: &[RouteKind]) -> bool {
+        self.entries
+            .values()
+            .any(|entry| routes.contains(&entry.route))
+    }
     pub fn begin_closing(
         &mut self,
         reason: companion::ClosingReason,
     ) -> std::collections::HashSet<u32> {
+        self.begin_closing_routes(&RouteKind::ALL, reason)
+    }
+    pub fn begin_closing_routes(
+        &mut self,
+        routes: &[RouteKind],
+        reason: companion::ClosingReason,
+    ) -> std::collections::HashSet<u32> {
         let mut pending = std::collections::HashSet::new();
         for (&id, entry) in &mut self.entries {
-            if let Some(tx) = entry.closing.take() {
-                if tx.send(reason.clone()).is_ok() {
-                    pending.insert(id);
+            if routes.contains(&entry.route) {
+                if let Some(tx) = entry.closing.take() {
+                    if tx.send(reason.clone()).is_ok() {
+                        pending.insert(id);
+                    }
                 }
             }
         }
         pending
+    }
+    pub fn clear_routes(&mut self, routes: &[RouteKind]) {
+        let ids: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| routes.contains(&entry.route))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            self.closed(id);
+        }
     }
     pub fn closed(&mut self, id: u32) {
         if let Some(entry) = self.entries.remove(&id) {

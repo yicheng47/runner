@@ -318,14 +318,13 @@ impl LocalDirectory {
         policy.disabled = dedup_disabled;
         policy.order = RouteKind::normalize_priority(&policy.order);
 
-        // Only count routes the PR D dialer can actually dial (Tailscale is reserved for 2b).
-        let supported = [RouteKind::Lan, RouteKind::Relay];
+        let supported = RouteKind::ALL;
         let configured: Vec<RouteKind> = supported
             .into_iter()
             .filter(|r| match r {
                 RouteKind::Lan => entry.lan.is_some(),
+                RouteKind::Tailscale => entry.tailscale.is_some(),
                 RouteKind::Relay => has_usable_relay,
-                RouteKind::Tailscale => false,
             })
             .collect();
         let all_disabled = if configured.is_empty() {
@@ -365,13 +364,18 @@ impl LocalDirectory {
                 if addr.contains("://") || addr.chars().any(char::is_whitespace) {
                     return Err("Enter a host IP address or hostname without a scheme or spaces.");
                 }
+                let normalized = addr
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .filter(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
+                    .unwrap_or(addr);
                 let port = port.unwrap_or(DEFAULT_DIRECT_PORT);
                 if port == 0 {
                     return Err("Port must be between 1 and 65535.");
                 }
                 Some(LearnedEndpoint {
                     endpoint: DirectEndpoint {
-                        address: addr.to_owned(),
+                        address: normalized.to_owned(),
                         port,
                     },
                     auto_learned: false,
@@ -386,9 +390,11 @@ impl LocalDirectory {
                     .as_ref()
                     .map(|p| p.disabled.as_slice())
                     .unwrap_or(&[]);
-                // Only count routes the PR D dialer can actually dial (Tailscale is reserved for 2b).
                 let other_route_usable = match route {
-                    RouteKind::Lan => has_usable_relay && !disabled.contains(&RouteKind::Relay),
+                    RouteKind::Lan => {
+                        (entry.tailscale.is_some() && !disabled.contains(&RouteKind::Tailscale))
+                            || (has_usable_relay && !disabled.contains(&RouteKind::Relay))
+                    }
                     RouteKind::Tailscale => {
                         (entry.lan.is_some() && !disabled.contains(&RouteKind::Lan))
                             || (has_usable_relay && !disabled.contains(&RouteKind::Relay))
@@ -935,8 +941,8 @@ mod tests {
             signed_out[0].lan_endpoint.as_ref().unwrap().address,
             "10.0.0.5"
         );
-        // Populating the reserved Tailscale endpoint (not dialed in Phase 2a) must not
-        // weaken either last-route guard for a LAN-only peer.
+        // Populating Tailscale enables disabling LAN alone (while Tailscale stays usable),
+        // and still rejects disabling BOTH LAN and Tailscale when Relay is unusable.
         directory
             .set_manual_endpoint(
                 HOST,
@@ -951,27 +957,44 @@ mod tests {
                 HOST,
                 ComputerRoutePolicy {
                     use_default: false,
-                    order: vec![RouteKind::Lan],
+                    order: vec![RouteKind::Lan, RouteKind::Tailscale],
                     disabled: vec![RouteKind::Lan],
                 },
                 false,
             )
+            .is_ok());
+        assert!(directory
+            .set_route_override(
+                HOST,
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![RouteKind::Lan, RouteKind::Tailscale],
+                },
+                false,
+            )
             .is_err());
+        // With Tailscale usable and enabled, clearing LAN removes the LAN endpoint,
+        // while subsequently clearing Tailscale (now the sole usable route) keeps it and flips auto_learned=true.
         directory
             .set_manual_endpoint(HOST, RouteKind::Lan, None, None, false)
             .unwrap();
-        let kept_with_reserved_ts = directory.get(HOST).unwrap().lan.as_ref().unwrap();
-        assert_eq!(kept_with_reserved_ts.endpoint.address, "10.0.0.5");
-        assert!(kept_with_reserved_ts.auto_learned);
+        assert_eq!(directory.get(HOST).unwrap().lan, None);
+        directory
+            .set_manual_endpoint(HOST, RouteKind::Tailscale, None, None, false)
+            .unwrap();
+        let kept_ts = directory.get(HOST).unwrap().tailscale.as_ref().unwrap();
+        assert_eq!(kept_ts.endpoint.address, "100.64.0.9");
+        assert!(kept_ts.auto_learned);
 
-        // When relay IS usable and enabled, clearing LAN clears the endpoint so relay re-learns it.
+        // When relay IS usable and enabled, clearing Tailscale clears the endpoint so relay re-learns it.
         directory
             .set_route_override(HOST, ComputerRoutePolicy::default(), true)
             .unwrap();
         directory
-            .set_manual_endpoint(HOST, RouteKind::Lan, None, None, true)
+            .set_manual_endpoint(HOST, RouteKind::Tailscale, None, None, true)
             .unwrap();
-        assert_eq!(directory.get(HOST).unwrap().lan, None);
+        assert_eq!(directory.get(HOST).unwrap().tailscale, None);
     }
 
     #[test]

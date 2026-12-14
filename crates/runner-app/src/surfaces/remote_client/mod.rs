@@ -456,6 +456,11 @@ impl RemoteClient {
             .and_then(|c| c.lan_endpoint.as_ref())
             .map(|ep| format!("{}:{}", ep.address, ep.port))
             .unwrap_or_default();
+        let ts_ep_key = outgoing
+            .as_ref()
+            .and_then(|c| c.tailscale_endpoint.as_ref())
+            .map(|ep| format!("{}:{}", ep.address, ep.port))
+            .unwrap_or_default();
 
         let mut items = Vec::new();
         let mut actions: Vec<Option<ComputerMenuAction>> = Vec::new();
@@ -537,12 +542,13 @@ impl RemoteClient {
             actions.push(Some(ComputerMenuAction::Forget));
         }
         let cache_key = format!(
-            "{menu_key}-{}-{}-{}-{}-{}-{}",
+            "{menu_key}-{}-{}-{}-{}-{}-{}-{}",
             incoming.join("-"),
             outgoing.is_some(),
             unpaired_relay.is_some(),
             is_custom_routes,
             lan_ep_key,
+            ts_ep_key,
             fingerprint.as_deref().unwrap_or("")
         );
         let selector_id = outgoing
@@ -774,10 +780,7 @@ impl RemoteClient {
                 ) {
                     return None;
                 }
-                clients_read
-                    .active_route(&c.id)
-                    .or(c.active_route)
-                    .filter(|r| *r != RouteKind::Tailscale)
+                clients_read.active_route(&c.id).or(c.active_route)
             });
             let active_rtt = row.computer.and_then(|c| {
                 if matches!(
@@ -798,8 +801,7 @@ impl RemoteClient {
                 .devices
                 .iter()
                 .find(|d| d.connected)
-                .and_then(|d| d.connected_route)
-                .filter(|r| *r != RouteKind::Tailscale);
+                .and_then(|d| d.connected_route);
             let connected = connected_incoming || active_outgoing_route.is_some();
             let signed_in = crate::surfaces::settings::remote::account::signed_in(status);
             let relay_pin_target = row
@@ -907,11 +909,10 @@ impl RemoteClient {
                 let available: Vec<&str> = computer
                     .available_routes
                     .iter()
-                    .filter(|r| **r != RouteKind::Tailscale)
                     .map(|r| match r {
                         RouteKind::Lan => crate::i18n::text("remote.lan_short"),
+                        RouteKind::Tailscale => crate::i18n::text("remote.route_tailscale"),
                         RouteKind::Relay => crate::i18n::text("remote.relay_short"),
-                        RouteKind::Tailscale => "",
                     })
                     .filter(|s| !s.is_empty())
                     .collect();

@@ -221,6 +221,7 @@ struct RemoteRequests {
     trust: std::sync::Mutex<RemoteTrust>,
     computers: std::sync::Mutex<Vec<runner_core::remote::Computer>>,
     lan_requests: std::sync::Mutex<Vec<(bool, Option<u16>)>>,
+    tailscale_requests: std::sync::Mutex<Vec<(bool, Option<u16>)>>,
     priority_requests: std::sync::Mutex<Vec<Vec<RouteKind>>>,
     route_policy_requests:
         std::sync::Mutex<Vec<(String, runner_core::remote::ComputerRoutePolicy)>>,
@@ -302,10 +303,27 @@ impl runner_core::protocol::Transport for RemoteRequests {
                     .clone()
                     .unwrap_or_else(|| "630d cd29 66c4 3366 9112".into());
                 let secret = format!("pair-secret-token-{n:06}");
-                let (lan, port) = match &status.lan {
-                    LanListenerStatus::Listening { ipv4, port, .. } => (Some(ipv4.clone()), *port),
-                    _ => (None, runner_core::remote::DEFAULT_DIRECT_PORT),
+                let (lan, lan_port) = match &status.lan {
+                    LanListenerStatus::Listening { ipv4, port, .. } => {
+                        (Some(ipv4.clone()), Some(*port))
+                    }
+                    _ => (None, None),
                 };
+                let (tailscale, ts_port) = match &status.tailscale {
+                    runner_core::remote::TailscaleListenerStatus::Listening {
+                        magic_dns,
+                        ipv4,
+                        port,
+                        ..
+                    } => (
+                        Some(magic_dns.clone().unwrap_or_else(|| ipv4.clone())),
+                        Some(*port),
+                    ),
+                    _ => (None, None),
+                };
+                let port = lan_port
+                    .or(ts_port)
+                    .unwrap_or(runner_core::remote::DEFAULT_DIRECT_PORT);
                 let relay_host_id = if matches!(status.state, RemoteState::Connected { .. }) {
                     Some(status.host_id.clone().unwrap_or_else(|| "42".into()))
                 } else {
@@ -315,6 +333,9 @@ impl runner_core::protocol::Transport for RemoteRequests {
                 if lan.is_some() {
                     routes.push(runner_core::remote::RouteKind::Lan);
                 }
+                if tailscale.is_some() {
+                    routes.push(runner_core::remote::RouteKind::Tailscale);
+                }
                 if relay_host_id.is_some() {
                     routes.push(runner_core::remote::RouteKind::Relay);
                 }
@@ -323,7 +344,7 @@ impl runner_core::protocol::Transport for RemoteRequests {
                     secret: runner_core::remote::Secret(secret),
                     name: status.host_name.clone(),
                     lan,
-                    tailscale: None,
+                    tailscale,
                     port,
                     relay_host_id,
                     origin: runner_core::remote::DEFAULT_ORIGIN.into(),
@@ -383,6 +404,27 @@ impl runner_core::protocol::Transport for RemoteRequests {
                 };
                 Response::remote_set_lan(Ok(status.clone()))
             }
+            Request::remote_set_tailscale { enabled, port } => {
+                calls.push("set tailscale");
+                self.tailscale_requests
+                    .lock()
+                    .unwrap()
+                    .push((enabled, port));
+                if let Some(p) = port {
+                    status.direct_port = p;
+                }
+                status.tailscale = if enabled {
+                    runner_core::remote::TailscaleListenerStatus::Listening {
+                        interface: "utun4".into(),
+                        magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                        ipv4: "100.88.14.2".into(),
+                        port: status.direct_port,
+                    }
+                } else {
+                    runner_core::remote::TailscaleListenerStatus::Off
+                };
+                Response::remote_set_tailscale(Ok(status.clone()))
+            }
             Request::remote_set_route_priority { order } => {
                 calls.push("set priority");
                 self.priority_requests.lock().unwrap().push(order.clone());
@@ -425,12 +467,14 @@ impl runner_core::protocol::Transport for RemoteRequests {
                     .iter_mut()
                     .find(|c| c.id == computer)
                     .map(|c| {
-                        if route == RouteKind::Lan {
-                            c.lan_endpoint =
-                                address.map(|addr| runner_core::remote::DirectEndpoint {
-                                    address: addr,
-                                    port: port.unwrap_or(runner_core::remote::DEFAULT_DIRECT_PORT),
-                                });
+                        let next_ep = address.map(|addr| runner_core::remote::DirectEndpoint {
+                            address: addr,
+                            port: port.unwrap_or(runner_core::remote::DEFAULT_DIRECT_PORT),
+                        });
+                        match route {
+                            RouteKind::Lan => c.lan_endpoint = next_ep,
+                            RouteKind::Tailscale => c.tailscale_endpoint = next_ep,
+                            RouteKind::Relay => {}
                         }
                         c.clone()
                     })
@@ -2142,11 +2186,11 @@ fn computers_table_route_column_routes_popover_and_edit_direct_address() {
             .debug_bounds("REMOTE_COMPUTER_ROUTE_CHIP_LAN")
             .is_some());
         assert!(visual
-            .debug_bounds("REMOTE_COMPUTER_ROUTE_CHIP_RELAY")
+            .debug_bounds("REMOTE_COMPUTER_ROUTE_CHIP_TAILSCALE")
             .is_some());
         assert!(visual
-            .debug_bounds("REMOTE_COMPUTER_ROUTE_CHIP_TAILSCALE")
-            .is_none());
+            .debug_bounds("REMOTE_COMPUTER_ROUTE_CHIP_RELAY")
+            .is_some());
 
         // Turn Use default order off (custom order), then back on: must stay use_default=true after clearing override.
         let use_default_toggle = visual
@@ -3126,6 +3170,254 @@ fn status_card_distinguishes_relay_reconnecting_and_priority_order_in_both_local
                     crate::i18n::text("remote.reachable_lan_and_relay_detail")
                 );
             }
+        });
+    }
+}
+
+#[test]
+fn tailscale_route_states_priority_bar_and_address_edit_work_across_locales_and_themes() {
+    use runner_core::remote::{DirectEndpoint, TailscaleListenerStatus};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for (locale, variant) in [
+        (Locale::English, theme::ThemeVariant::Carbon),
+        (Locale::English, theme::ThemeVariant::RunnerLight),
+        (Locale::SimplifiedChinese, theme::ThemeVariant::Carbon),
+        (Locale::SimplifiedChinese, theme::ThemeVariant::RunnerLight),
+    ] {
+        with_locale(locale, || {
+            theme::set_active_variant(variant);
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+            let requests = std::sync::Arc::new(RemoteRequests::default());
+            let studio = runner_core::remote::Computer {
+                id: "1111 2222 3333 4444 5555".into(),
+                fingerprint: "1111 2222 3333 4444 5555".into(),
+                relay_host_id: Some("42".into()),
+                name: "Mac Studio".into(),
+                online: true,
+                paired: true,
+                available_routes: vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay],
+                active_route: Some(RouteKind::Tailscale),
+                active_rtt_ms: Some(4),
+                lan_endpoint: Some(DirectEndpoint {
+                    address: "192.168.1.42".into(),
+                    port: 41920,
+                }),
+                tailscale_endpoint: Some(DirectEndpoint {
+                    address: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 41920,
+                }),
+                ..Default::default()
+            };
+            *requests.computers.lock().unwrap() = vec![studio.clone()];
+            let window = switch_window(&mut cx, &store, temp.path(), "tailscale-ui");
+            cx.run_until_parked();
+            store.update(&mut cx, |store, cx| {
+                store.client = DaemonClient::new(requests.clone());
+                store.remote_clients.update(cx, |clients, cx| {
+                    clients.computers = vec![studio.clone()];
+                    cx.notify();
+                });
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, _, cx| {
+                    root.route = crate::AppRoute::Settings;
+                    root.settings_page.pane = SettingsPane::Remote;
+                    cx.notify();
+                })
+                .unwrap();
+
+            // 1. Account-free Tailscale-only listening: Pair a device works without account,
+            //    MagicDNS + IPv4 copy chips and technical strip render, no Priority bar.
+            let ts_only = RemoteStatus {
+                state: RemoteState::Off,
+                lan: LanListenerStatus::Off,
+                tailscale: TailscaleListenerStatus::Listening {
+                    interface: "utun4".into(),
+                    magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                    ipv4: "100.88.14.2".into(),
+                    port: 41920,
+                },
+                direct_port: 41920,
+                route_priority: RouteKind::default_priority(),
+                fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+                ..Default::default()
+            };
+            *requests.status.lock().unwrap() = ts_only.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_status = Some(ts_only);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            assert!(visual.debug_bounds("REMOTE_ROUTE_TAILSCALE").is_some());
+            assert!(visual.debug_bounds("REMOTE_TAILSCALE_MAGIC_DNS").is_some());
+            assert!(visual.debug_bounds("REMOTE_TAILSCALE_IPV4").is_some());
+            assert!(visual.debug_bounds("REMOTE_TAILSCALE_TECH_STRIP").is_some());
+            assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_none());
+
+            // 2. All 4 non-active Tailscale states render their expected blocks.
+            for (ts_state, expected_selector) in [
+                (
+                    TailscaleListenerStatus::NotInstalled,
+                    "REMOTE_TAILSCALE_NOT_INSTALLED",
+                ),
+                (
+                    TailscaleListenerStatus::Disconnected,
+                    "REMOTE_TAILSCALE_DISCONNECTED",
+                ),
+                (
+                    TailscaleListenerStatus::PortConflict {
+                        port: 41920,
+                        error: "address in use".into(),
+                    },
+                    "REMOTE_TAILSCALE_PORT_CONFLICT",
+                ),
+                (
+                    TailscaleListenerStatus::Error {
+                        message: "bind failed".into(),
+                    },
+                    "REMOTE_TAILSCALE_ERROR",
+                ),
+            ] {
+                store.update(&mut cx, |store, cx| {
+                    store.remote_status = Some(RemoteStatus {
+                        tailscale: ts_state,
+                        direct_port: 41920,
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                assert!(
+                    visual.debug_bounds(expected_selector).is_some(),
+                    "{expected_selector} missing in {locale:?} {variant:?}"
+                );
+            }
+
+            // 3. Change port from Tailscale PortConflict calls remote_set_tailscale(true, Some(41921))
+            //    and does NOT accidentally call remote_set_lan.
+            store.update(&mut cx, |store, cx| {
+                store.remote_status = Some(RemoteStatus {
+                    lan: LanListenerStatus::Off,
+                    tailscale: TailscaleListenerStatus::PortConflict {
+                        port: 41920,
+                        error: "address in use".into(),
+                    },
+                    direct_port: 41920,
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let change_port = visual.debug_bounds("REMOTE_TAILSCALE_CHANGE_PORT").unwrap();
+            visual.simulate_click(change_port.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_PORT_DIALOG").is_some());
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let dialog = root.settings_page.remote.port_dialog.as_ref().unwrap();
+                    dialog.field.update(cx, |f, fcx| f.reset("41921", fcx));
+                    root.submit_direct_port_dialog(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(
+                requests.tailscale_requests.lock().unwrap().last(),
+                Some(&(true, Some(41921)))
+            );
+            assert!(
+                requests.lan_requests.lock().unwrap().is_empty(),
+                "Tailscale port change must not enable LAN"
+            );
+
+            // 4. All 3 routes active -> 3-chip Priority bar renders; promoting Tailscale calls
+            //    remote_set_route_priority([Tailscale, Lan, Relay]).
+            let all_three = RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                account: Some(runner_core::remote::RemoteAccount {
+                    username: "jason".into(),
+                    display_name: "Jason".into(),
+                }),
+                host_id: Some("42".into()),
+                host_name: Some("Mac Studio".into()),
+                fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+                lan: LanListenerStatus::Listening {
+                    interface: "en0".into(),
+                    ipv4: "192.168.1.42".into(),
+                    port: 41921,
+                },
+                tailscale: TailscaleListenerStatus::Listening {
+                    interface: "utun4".into(),
+                    magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                    ipv4: "100.88.14.2".into(),
+                    port: 41921,
+                },
+                direct_port: 41921,
+                route_priority: vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay],
+                ..Default::default()
+            };
+            *requests.status.lock().unwrap() = all_three.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_status = Some(all_three);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
+            assert!(visual.debug_bounds("REMOTE_PRIORITY_CHIP_LAN").is_some());
+            assert!(visual.debug_bounds("REMOTE_PRIORITY_CHIP_RELAY").is_some());
+            let ts_chip = visual
+                .debug_bounds("REMOTE_PRIORITY_CHIP_TAILSCALE")
+                .unwrap();
+            visual.simulate_click(ts_chip.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                requests.priority_requests.lock().unwrap().last(),
+                Some(&vec![
+                    RouteKind::Tailscale,
+                    RouteKind::Lan,
+                    RouteKind::Relay
+                ])
+            );
+
+            // 5. Edit direct address dialog switches to Tailscale tab and saves MagicDNS hostname.
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client
+                        .open_edit_direct_address(&studio, 41920, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let ts_tab = visual
+                .debug_bounds("REMOTE_EDIT_ADDRESS_TAB_TAILSCALE")
+                .unwrap();
+            visual.simulate_click(ts_tab.center(), Default::default());
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let dialog = root.remote_client.ui.edit_address.as_ref().unwrap();
+                    dialog
+                        .address_field
+                        .update(cx, |f, fcx| f.reset("workstation.tail1a2b.ts.net.", fcx));
+                    dialog.port_field.update(cx, |f, fcx| f.reset("41925", fcx));
+                    root.remote_client.submit_edit_direct_address(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(
+                requests.endpoint_requests.lock().unwrap().last(),
+                Some(&(
+                    studio.id.clone(),
+                    RouteKind::Tailscale,
+                    Some("workstation.tail1a2b.ts.net".into()),
+                    Some(41925),
+                ))
+            );
         });
     }
 }

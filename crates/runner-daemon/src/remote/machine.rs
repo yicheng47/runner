@@ -40,6 +40,10 @@ pub enum Command {
         enabled: bool,
         port: Option<u16>,
     },
+    SetTailscale {
+        enabled: bool,
+        port: Option<u16>,
+    },
     SetRoutePriority(Vec<RouteKind>),
     Retry,
     Logout,
@@ -480,20 +484,26 @@ impl Machine {
                     self.trust.unlock();
                     effects.push(Effect::SaveTrust);
                 }
-                Command::SetLan { .. } | Command::SetRoutePriority(_) => {}
+                Command::SetLan { .. }
+                | Command::SetTailscale { .. }
+                | Command::SetRoutePriority(_) => {}
                 Command::OpenPairingWindow => {
                     if self.sleeping {
                         return Err(super::SLEEPING_ERROR.into());
                     }
                     let lan_ready =
                         matches!(self.status.lan, remote::LanListenerStatus::Listening { .. });
+                    let tailscale_ready = matches!(
+                        self.status.tailscale,
+                        remote::TailscaleListenerStatus::Listening { .. }
+                    );
                     let relay_ready = matches!(
                         self.status.state,
                         RemoteState::Connected { .. }
                             | RemoteState::Connecting { .. }
                             | RemoteState::Reconnecting { .. }
                     ) && self.status.host_id.is_some();
-                    if !lan_ready && !relay_ready {
+                    if !lan_ready && !tailscale_ready && !relay_ready {
                         match self.status.state {
                             RemoteState::Paused => {
                                 return Err(
@@ -507,7 +517,7 @@ impl Machine {
                             }
                             _ => {
                                 return Err(
-                                    "Turn on Local network or sign in to Runner relay before pairing a device."
+                                    "Turn on Local network, Tailscale, or Runner relay before pairing a device."
                                         .into(),
                                 );
                             }

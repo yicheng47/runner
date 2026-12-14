@@ -73,6 +73,15 @@ impl CopyValueButton {
         cx.notify();
     }
 
+    pub fn set_label(&mut self, label: impl Into<crate::i18n::Text>, cx: &mut Context<Self>) {
+        self.label_source = label.into();
+        let label = self.label_source.resolve();
+        if self.label != label {
+            self.label = label;
+            cx.notify();
+        }
+    }
+
     pub fn set_value(&mut self, value: Option<String>, cx: &mut Context<Self>) {
         let value = value.filter(|value| !value.is_empty());
         if self.value == value {

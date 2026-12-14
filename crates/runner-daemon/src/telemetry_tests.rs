@@ -1641,8 +1641,28 @@ fn remote_route_telemetry_emits_only_allowlisted_sorted_values_and_matches_previ
         preview["meta"]["remote_routes_used_7d"]
     );
 
-    // 5. Turning LAN off still keeps `remote_enabled == true` because a locally paired computer exists.
+    // 5. Turning Tailscale on emits "tailscale" in remote_routes_enabled; recording recent Tailscale usage emits it in remote_routes_used_7d.
     let _ = rt.block_on(core.remote.set_lan(false, None));
+    let _ = rt.block_on(core.remote.set_tailscale(true, Some(41929)));
+    {
+        let conn = core.db.get().unwrap();
+        record_remote_route_used_at(&conn, RouteKind::Tailscale, t0 - TimeDelta::minutes(10))
+            .unwrap();
+    }
+    let ts_on = core.telemetry.status_at(&core, t0).unwrap();
+    let ts_on_json: serde_json::Value = serde_json::from_str(&ts_on.payload_preview).unwrap();
+    assert_eq!(ts_on_json["remote_enabled"], true);
+    assert_eq!(
+        ts_on_json["meta"]["remote_routes_enabled"],
+        serde_json::json!(["tailscale"])
+    );
+    assert_eq!(
+        ts_on_json["meta"]["remote_routes_used_7d"],
+        serde_json::json!(["lan", "relay", "tailscale"])
+    );
+
+    // 6. Turning Tailscale off still keeps `remote_enabled == true` because a locally paired computer exists.
+    let _ = rt.block_on(core.remote.set_tailscale(false, None));
     let lan_off = core.telemetry.status_at(&core, t0).unwrap();
     let lan_off_json: serde_json::Value = serde_json::from_str(&lan_off.payload_preview).unwrap();
     assert_eq!(lan_off_json["remote_enabled"], true);

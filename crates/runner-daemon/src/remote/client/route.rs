@@ -18,6 +18,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const RECONNECT_GRACE_ATTEMPTS: u32 = 3;
 const RECONNECT_GRACE_DURATION: Duration = Duration::from_secs(15);
 pub(super) const DIRECT_LAN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const DIRECT_TAILSCALE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const DIRECT_RELAY_HEAD_START: Duration = Duration::from_millis(500);
 const HIGHER_ROUTE_PROBE_BACKOFF: [Duration; 3] = [
     Duration::from_secs(30),
     Duration::from_secs(60),
@@ -80,9 +82,9 @@ impl RouteError {
             host_verified: false,
         }
     }
-    fn direct_reject(reason: &str) -> Self {
+    fn direct_reject(route: RouteKind, reason: &str) -> Self {
         Self {
-            message: "Local network route unavailable.".into(),
+            message: direct_route_unavailable(route).into(),
             transport: true,
             reject: Some(reason.to_owned()),
             host_verified: false,
@@ -247,6 +249,31 @@ pub(super) struct RouteHandoff {
     pub snapshotted_gen: Option<u64>,
 }
 
+pub(super) struct InFlightHigherProbe {
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<Option<Box<InitialRoute>>>>,
+}
+
+impl InFlightHigherProbe {
+    fn take(
+        mut self,
+    ) -> (
+        CancellationToken,
+        Option<tokio::task::JoinHandle<Option<Box<InitialRoute>>>>,
+    ) {
+        (self.cancel.clone(), self.task.take())
+    }
+}
+
+impl Drop for InFlightHigherProbe {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            self.cancel.cancel();
+            task.abort();
+        }
+    }
+}
+
 pub(super) struct InitialRoute {
     pub target: DialTarget,
     pub route: RouteKind,
@@ -257,6 +284,7 @@ pub(super) struct InitialRoute {
     pub http_generation: Option<u64>,
     pub admitted_sleep_gen: u64,
     pub relay_context: Option<Context>,
+    pub pending_higher: Option<InFlightHigherProbe>,
 }
 fn reconnect_delay(attempt: u32) -> Duration {
     let step = (1u64 << attempt.min(5)).min(30) * 1000;
@@ -871,16 +899,38 @@ fn close_error(code: u16) -> RouteError {
         RouteError::protocol(message)
     }
 }
+fn direct_route_closed(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Tailscale => "Tailscale route closed.",
+        _ => "Local network route closed.",
+    }
+}
+
+fn direct_pairing_failed(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Tailscale => "Tailscale pairing failed.",
+        _ => "Local network pairing failed.",
+    }
+}
+
+fn direct_pairing_timed_out(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Tailscale => "Tailscale pairing timed out.",
+        _ => "Local network pairing timed out.",
+    }
+}
+
 async fn read(
     socket: &mut transport::Socket,
-    is_direct: bool,
+    route: RouteKind,
 ) -> std::result::Result<Vec<u8>, RouteError> {
+    let is_direct = route != RouteKind::Relay;
     loop {
         match socket.next().await {
             Some(Ok(Message::Binary(bytes))) => {
                 if let Some(reason) = rejection(&bytes) {
                     if is_direct {
-                        return Err(RouteError::direct_reject(reason));
+                        return Err(RouteError::direct_reject(route, reason));
                     }
                     if reason == "unknownDevice" {
                         return Err(RouteError::relay_reject(
@@ -899,13 +949,13 @@ async fn read(
             Some(Ok(Message::Pong(_))) => {}
             Some(Ok(Message::Close(frame))) => {
                 if is_direct {
-                    return Err(RouteError::transport("Local network route closed."));
+                    return Err(RouteError::transport(direct_route_closed(route)));
                 }
                 return Err(close_error(frame.map(|f| f.code.into()).unwrap_or(1006)));
             }
             _ => {
                 return Err(RouteError::transport(if is_direct {
-                    "Local network route closed."
+                    direct_route_closed(route)
                 } else {
                     "Remote route closed"
                 }))
@@ -925,11 +975,12 @@ async fn flush(
 async fn welcome(
     socket: &mut transport::Socket,
     records: &mut Records,
-    is_direct: bool,
+    route: RouteKind,
 ) -> std::result::Result<c::Welcome, RouteError> {
+    let is_direct = route != RouteKind::Relay;
     let map_handshake = |err: Reject| {
         if is_direct {
-            RouteError::transport("Local network route unavailable.")
+            RouteError::transport(direct_route_unavailable(route))
         } else {
             RouteError::protocol(bad_handshake(err))
         }
@@ -947,18 +998,18 @@ async fn welcome(
     loop {
         flush(socket, records).await.map_err(|err| {
             if is_direct {
-                RouteError::transport("Local network route unavailable.")
+                RouteError::transport(direct_route_unavailable(route))
             } else {
                 err
             }
         })?;
         if let Some(bytes) = records
-            .receive(&read(socket, is_direct).await?)
+            .receive(&read(socket, route).await?)
             .map_err(map_handshake)?
         {
             let message: c::HostMessage = serde_json::from_slice(&bytes).map_err(|_| {
                 if is_direct {
-                    RouteError::transport("Local network route unavailable.")
+                    RouteError::transport(direct_route_unavailable(route))
                 } else {
                     RouteError::protocol("Invalid companion welcome")
                 }
@@ -968,7 +1019,7 @@ async fn welcome(
                     records.handled();
                     flush(socket, records).await.map_err(|err| {
                         if is_direct {
-                            RouteError::transport("Local network route unavailable.")
+                            RouteError::transport(direct_route_unavailable(route))
                         } else {
                             err
                         }
@@ -977,7 +1028,7 @@ async fn welcome(
                 }
                 c::HostMessage::Error(_) => {
                     return Err(if is_direct {
-                        RouteError::transport("Local network route unavailable.")
+                        RouteError::transport(direct_route_unavailable(route))
                     } else {
                         RouteError::protocol(
                             "The remote computer does not support this companion protocol version.",
@@ -986,7 +1037,7 @@ async fn welcome(
                 }
                 _ => {
                     return Err(if is_direct {
-                        RouteError::transport("Local network route unavailable.")
+                        RouteError::transport(direct_route_unavailable(route))
                     } else {
                         RouteError::protocol("Invalid companion welcome")
                     })
@@ -1004,26 +1055,27 @@ pub(super) async fn pair(
     expected_fingerprint: Option<&str>,
     name: &str,
     timeout: Duration,
-    is_direct: bool,
+    route: RouteKind,
 ) -> std::result::Result<(Records, Vec<u8>, c::Welcome), RouteError> {
+    let is_direct = route != RouteKind::Relay;
     tokio::time::timeout(timeout, async {
         let (pair, first) =
             BrowserPair::start_mode(keys(key), mode, &secret.0, rand::random(), rand::random())
                 .map_err(bad_handshake)?;
         send(socket, first).await?;
-        let (transport, finish, public) = pair
-            .finish(&read(socket, is_direct).await?, name)
-            .map_err(|err| {
-                if is_direct {
-                    RouteError::transport("Local network pairing failed.")
-                } else {
-                    RouteError::protocol(bad_handshake(err))
-                }
-            })?;
+        let (transport, finish, public) =
+            pair.finish(&read(socket, route).await?, name)
+                .map_err(|err| {
+                    if is_direct {
+                        RouteError::transport(direct_pairing_failed(route))
+                    } else {
+                        RouteError::protocol(bad_handshake(err))
+                    }
+                })?;
         if let Some(expected) = expected_fingerprint {
             if remote::fingerprint(&public) != expected {
                 return Err(if is_direct {
-                    RouteError::transport("Local network route unavailable.")
+                    RouteError::transport(direct_route_unavailable(route))
                 } else {
                     RouteError::protocol(match mode {
                         channel::PairMode::Pin => {
@@ -1038,7 +1090,7 @@ pub(super) async fn pair(
         }
         send(socket, finish).await?;
         let mut records = Records::new(transport);
-        let welcome = welcome(socket, &mut records, is_direct)
+        let welcome = welcome(socket, &mut records, route)
             .await
             .map_err(|mut err| {
                 if expected_fingerprint.is_some() {
@@ -1051,7 +1103,7 @@ pub(super) async fn pair(
     .await
     .map_err(|_| {
         RouteError::transport(if is_direct {
-            "Local network pairing timed out."
+            direct_pairing_timed_out(route)
         } else if mode == channel::PairMode::Pin {
             "Pairing timed out; enter the PIN again to retry."
         } else {
@@ -1095,39 +1147,61 @@ enum ConnectOutcome {
     Cancelled,
 }
 
+fn direct_timeout_for(target: &DialTarget) -> Option<Duration> {
+    match target {
+        DialTarget::Lan(_) => Some(DIRECT_LAN_TIMEOUT),
+        DialTarget::Tailscale(_) => Some(DIRECT_TAILSCALE_TIMEOUT),
+        DialTarget::Relay { .. } => None,
+    }
+}
+
+fn direct_route_unavailable(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Tailscale => "Tailscale route unavailable.",
+        _ => "Local network route unavailable.",
+    }
+}
+
+fn direct_route_timed_out(route: RouteKind) -> &'static str {
+    match route {
+        RouteKind::Tailscale => "Tailscale connection timed out.",
+        _ => "Local network connection timed out.",
+    }
+}
+
 async fn connect_handshake(
     socket: &mut transport::Socket,
     private: &remote::HostKey,
     public: &[u8],
     timeout: Duration,
-    is_direct: bool,
+    route: RouteKind,
 ) -> std::result::Result<(Records, c::Welcome), RouteError> {
+    let is_direct = route != RouteKind::Relay;
     tokio::time::timeout(timeout, async {
         let (connect, first) =
             BrowserConnect::start(self::keys(private), public).map_err(|err| {
                 if is_direct {
-                    RouteError::transport("Local network route unavailable.")
+                    RouteError::transport(direct_route_unavailable(route))
                 } else {
                     RouteError::protocol(bad_handshake(err))
                 }
             })?;
         send(socket, first).await?;
-        let mut records = Records::new(connect.accept(&read(socket, is_direct).await?).map_err(
-            |err| {
+        let mut records =
+            Records::new(connect.accept(&read(socket, route).await?).map_err(|err| {
                 if is_direct {
-                    RouteError::transport("Local network route unavailable.")
+                    RouteError::transport(direct_route_unavailable(route))
                 } else {
                     RouteError::protocol(bad_handshake(err))
                 }
-            },
-        )?);
-        let welcome = welcome(socket, &mut records, is_direct).await?;
+            })?);
+        let welcome = welcome(socket, &mut records, route).await?;
         Ok::<_, RouteError>((records, welcome))
     })
     .await
     .map_err(|_| {
         RouteError::transport(if is_direct {
-            "Local network connection timed out."
+            direct_route_timed_out(route)
         } else {
             "Remote connect timed out"
         })
@@ -1141,6 +1215,7 @@ async fn connect_one_route(
     private: &remote::HostKey,
     public: &[u8],
     target: &DialTarget,
+    relay_cooldown: &RelayCooldown,
     cancel: &CancellationToken,
     power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
     wake_released_rx: &watch::Receiver<u64>,
@@ -1153,8 +1228,10 @@ async fn connect_one_route(
     {
         return ConnectOutcome::Power(pre_open_snap, None);
     }
-    let is_direct = !matches!(target, DialTarget::Relay { .. });
-    let direct_deadline = is_direct.then(|| Instant::now() + DIRECT_LAN_TIMEOUT);
+    let route = target.kind();
+    let direct_timeout = direct_timeout_for(target);
+    let is_direct = direct_timeout.is_some();
+    let direct_deadline = direct_timeout.map(|timeout| Instant::now() + timeout);
     let pre_http_gen = client.0.http.generation();
     let opened = {
         let open_fut: BoxFuture<
@@ -1164,6 +1241,12 @@ async fn connect_one_route(
             DialTarget::Lan(ep) => Box::pin(async {
                 service
                     .open_direct(ep, DIRECT_LAN_TIMEOUT)
+                    .await
+                    .map(|s| (s, None))
+            }),
+            DialTarget::Tailscale(ep) => Box::pin(async {
+                service
+                    .open_direct(ep, DIRECT_TAILSCALE_TIMEOUT)
                     .await
                     .map(|s| (s, None))
             }),
@@ -1197,14 +1280,16 @@ async fn connect_one_route(
                     stop_plan: false,
                     has_direct: true,
                     message: if f.message.contains("timed out") {
-                        "Local network connection timed out.".into()
+                        direct_route_timed_out(route).into()
                     } else {
-                        "Local network route unavailable.".into()
+                        direct_route_unavailable(route).into()
                     },
                 });
             }
             let retry_after = if let remote::Retry::After(seconds) = f.retry {
-                Some(Duration::from_secs(seconds))
+                let after = Duration::from_secs(seconds);
+                relay_cooldown.record(client.0.clock.now(), after);
+                Some(after)
             } else {
                 None
             };
@@ -1213,7 +1298,7 @@ async fn connect_one_route(
                 relay_after: retry_after,
                 fatal: matches!(f.retry, remote::Retry::Stop(_)) || f.code == "not_found",
                 // Route-specific relay unavailability (404 / account stop) must still allow
-                // remaining routes in the plan (such as LAN) to be tried.
+                // remaining routes in the plan (such as LAN or Tailscale) to be tried.
                 stop_plan: false,
                 has_direct: false,
                 message: f.message,
@@ -1233,7 +1318,7 @@ async fn connect_one_route(
             if remaining.is_zero() {
                 drop(socket);
                 return ConnectOutcome::Failed(ConnectFailure {
-                    message: "Local network connection timed out.".into(),
+                    message: direct_route_timed_out(route).into(),
                     after: None,
                     relay_after: None,
                     fatal: false,
@@ -1246,8 +1331,7 @@ async fn connect_one_route(
         None => Duration::from_secs(20),
     };
     let handshake_res = {
-        let handshake =
-            connect_handshake(&mut socket, private, public, handshake_timeout, is_direct);
+        let handshake = connect_handshake(&mut socket, private, public, handshake_timeout, route);
         tokio::pin!(handshake);
         loop {
             let snap = *power_rx.borrow_and_update();
@@ -1264,14 +1348,27 @@ async fn connect_one_route(
     };
     match handshake_res {
         Ok(Ok((records, welcome))) => {
+            #[cfg(test)]
+            if route == RouteKind::Tailscale {
+                if let Some(notify) = client
+                    .0
+                    .hooks
+                    .tailscale_connected_notify
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    notify.notify_one();
+                }
+            }
             let (writer, incoming) = Writer::new(socket);
             let relay_context = match target {
                 DialTarget::Relay { context, .. } => Some(context.clone()),
-                DialTarget::Lan(_) => None,
+                DialTarget::Lan(_) | DialTarget::Tailscale(_) => None,
             };
             ConnectOutcome::Connected(Box::new(InitialRoute {
                 target: target.clone(),
-                route: target.kind(),
+                route,
                 writer,
                 incoming,
                 records,
@@ -1279,6 +1376,7 @@ async fn connect_one_route(
                 http_generation,
                 admitted_sleep_gen,
                 relay_context,
+                pending_higher: None,
             }))
         }
         Ok(Err(error)) => {
@@ -1290,12 +1388,12 @@ async fn connect_one_route(
             }
             if is_direct {
                 // Keep direct route failures strictly neutral end-to-end so a wrong host on
-                // a learned IP never classifies as Revoked/unpaired or touches ClientKeys.
+                // a learned IP/hostname never classifies as Revoked/unpaired or touches ClientKeys.
                 ConnectOutcome::Failed(ConnectFailure {
                     message: if error.message.contains("timed out") {
-                        "Local network connection timed out.".into()
+                        direct_route_timed_out(route).into()
                     } else {
-                        "Local network route unavailable.".into()
+                        direct_route_unavailable(route).into()
                     },
                     after: None,
                     relay_after: None,
@@ -1322,6 +1420,450 @@ async fn connect_one_route(
     }
 }
 
+struct RaceTasksGuard {
+    tasks: HashMap<usize, (CancellationToken, tokio::task::AbortHandle)>,
+}
+
+impl RaceTasksGuard {
+    fn new() -> Self {
+        Self {
+            tasks: HashMap::new(),
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        for (_, (token, abort)) in self.tasks.drain() {
+            token.cancel();
+            abort.abort();
+        }
+    }
+}
+
+impl Drop for RaceTasksGuard {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
+fn spawn_higher_watcher(
+    parent_cancel: &CancellationToken,
+    winner_idx: usize,
+    mut join_set: tokio::task::JoinSet<(usize, ConnectOutcome)>,
+    higher_tasks: HashMap<usize, (CancellationToken, tokio::task::AbortHandle)>,
+) -> InFlightHigherProbe {
+    let handoff_cancel = parent_cancel.child_token();
+    let parent_for_next = parent_cancel.clone();
+    let watcher_cancel = handoff_cancel.clone();
+    let task = tokio::spawn(async move {
+        let mut guard = RaceTasksGuard {
+            tasks: higher_tasks,
+        };
+        while !guard.tasks.is_empty() {
+            let first = tokio::select! {
+                biased;
+                _ = watcher_cancel.cancelled() => {
+                    guard.cancel_all();
+                    join_set.abort_all();
+                    while let Some(res) = join_set.join_next().await {
+                        drop(res);
+                    }
+                    return None;
+                }
+                res = join_set.join_next() => res,
+            };
+            let Some(first) = first else {
+                break;
+            };
+            let mut batch = vec![first];
+            while let Some(more) = join_set.try_join_next() {
+                batch.push(more);
+            }
+            let mut connected: Vec<(usize, Box<InitialRoute>)> = Vec::new();
+            let mut saw_power = false;
+            for (idx, outcome) in batch.into_iter().flatten() {
+                guard.tasks.remove(&idx);
+                if idx >= winner_idx {
+                    continue;
+                }
+                match outcome {
+                    ConnectOutcome::Connected(conn) => connected.push((idx, conn)),
+                    ConnectOutcome::Power(..) => saw_power = true,
+                    ConnectOutcome::Failed(_) | ConnectOutcome::Cancelled => {}
+                }
+            }
+            if saw_power {
+                drop(connected);
+                guard.cancel_all();
+                join_set.abort_all();
+                while let Some(res) = join_set.join_next().await {
+                    drop(res);
+                }
+                return None;
+            }
+            if !connected.is_empty() {
+                connected.sort_by_key(|(idx, _)| *idx);
+                let mut iter = connected.into_iter();
+                let (better_idx, mut better) = iter.next().unwrap();
+                drop(iter);
+                let mut still_higher = HashMap::new();
+                for (other_idx, (token, abort)) in guard.tasks.drain() {
+                    if other_idx < better_idx {
+                        still_higher.insert(other_idx, (token, abort));
+                    } else {
+                        token.cancel();
+                        abort.abort();
+                    }
+                }
+                if !still_higher.is_empty() {
+                    better.pending_higher = Some(spawn_higher_watcher(
+                        &parent_for_next,
+                        better_idx,
+                        join_set,
+                        still_higher,
+                    ));
+                } else {
+                    join_set.abort_all();
+                    while let Some(res) = join_set.join_next().await {
+                        drop(res);
+                    }
+                }
+                return Some(better);
+            }
+        }
+        guard.cancel_all();
+        join_set.abort_all();
+        while let Some(res) = join_set.join_next().await {
+            drop(res);
+        }
+        None
+    });
+    InFlightHigherProbe {
+        cancel: handoff_cancel,
+        task: Some(task),
+    }
+}
+
+enum RaceResult {
+    Connected(Box<InitialRoute>),
+    Power(liveness::PowerSnapshot, Option<liveness::CloseOutcome>),
+    Cancelled,
+    AllFailed {
+        failure: Option<ConnectFailure>,
+        fresh_relay_after: Option<Duration>,
+    },
+}
+
+fn merge_close_outcome(
+    current: Option<liveness::CloseOutcome>,
+    next: Option<liveness::CloseOutcome>,
+) -> Option<liveness::CloseOutcome> {
+    match (current, next) {
+        (Some(liveness::CloseOutcome::TimedOut), _)
+        | (_, Some(liveness::CloseOutcome::TimedOut)) => Some(liveness::CloseOutcome::TimedOut),
+        (Some(liveness::CloseOutcome::Sent), _) | (_, Some(liveness::CloseOutcome::Sent)) => {
+            Some(liveness::CloseOutcome::Sent)
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+async fn finish_race_on_power(
+    mut snap: liveness::PowerSnapshot,
+    mut close_outcome: Option<liveness::CloseOutcome>,
+    extra_connected: Vec<InitialRoute>,
+    join_set: &mut tokio::task::JoinSet<(usize, ConnectOutcome)>,
+    guard: &mut RaceTasksGuard,
+) -> (liveness::PowerSnapshot, Option<liveness::CloseOutcome>) {
+    for mut conn in extra_connected {
+        let outcome = conn
+            .writer
+            .close(CloseCode::Away, snap.close_deadline())
+            .await;
+        close_outcome = merge_close_outcome(close_outcome, Some(outcome));
+        drop(conn);
+    }
+    let deadline = snap.close_deadline();
+    loop {
+        if join_set.is_empty() {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(Ok((idx, ConnectOutcome::Power(other_snap, other_outcome))))) => {
+                guard.tasks.remove(&idx);
+                if other_snap.generation > snap.generation {
+                    snap = other_snap;
+                }
+                close_outcome = merge_close_outcome(close_outcome, other_outcome);
+            }
+            Ok(Some(Ok((idx, ConnectOutcome::Connected(mut conn))))) => {
+                guard.tasks.remove(&idx);
+                let outcome = conn
+                    .writer
+                    .close(CloseCode::Away, snap.close_deadline())
+                    .await;
+                close_outcome = merge_close_outcome(close_outcome, Some(outcome));
+                drop(conn);
+            }
+            Ok(Some(Ok((idx, _)))) => {
+                guard.tasks.remove(&idx);
+            }
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                close_outcome =
+                    merge_close_outcome(close_outcome, Some(liveness::CloseOutcome::TimedOut));
+                break;
+            }
+        }
+    }
+    guard.cancel_all();
+    join_set.abort_all();
+    while let Some(res) = join_set.join_next().await {
+        drop(res);
+    }
+    (snap, close_outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn race_direct_and_optional_relay(
+    client: &Client,
+    service: &Arc<dyn Service>,
+    private: &Arc<remote::HostKey>,
+    public: &Arc<[u8]>,
+    directs: &[DialTarget],
+    relay: Option<&DialTarget>,
+    relay_cooldown: &RelayCooldown,
+    cancel: &CancellationToken,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    wake_released_rx: &watch::Receiver<u64>,
+    admitted_sleep_gen: u64,
+) -> RaceResult {
+    let mut guard = RaceTasksGuard::new();
+    let mut join_set = tokio::task::JoinSet::<(usize, ConnectOutcome)>::new();
+
+    let spawn_dial = |join_set: &mut tokio::task::JoinSet<(usize, ConnectOutcome)>,
+                      guard: &mut RaceTasksGuard,
+                      idx: usize,
+                      target: DialTarget| {
+        let client = client.clone();
+        let service = Arc::clone(service);
+        let private = Arc::clone(private);
+        let public = Arc::clone(public);
+        let relay_cooldown = relay_cooldown.clone();
+        let task_cancel = cancel.child_token();
+        let token_for_task = task_cancel.clone();
+        let mut power_rx = power_rx.clone();
+        let wake_released_rx = wake_released_rx.clone();
+        let abort_handle = join_set.spawn(async move {
+            let outcome = connect_one_route(
+                &client,
+                &service,
+                &private,
+                &public,
+                &target,
+                &relay_cooldown,
+                &token_for_task,
+                &mut power_rx,
+                &wake_released_rx,
+                admitted_sleep_gen,
+            )
+            .await;
+            (idx, outcome)
+        });
+        guard.tasks.insert(idx, (task_cancel, abort_handle));
+    };
+
+    for (idx, target) in directs.iter().enumerate() {
+        spawn_dial(&mut join_set, &mut guard, idx, target.clone());
+    }
+
+    let mut pending_directs = directs.len();
+    let mut relay_started = false;
+    let mut head_start_deadline = if pending_directs > 0 && relay.is_some() {
+        Some(Instant::now() + DIRECT_RELAY_HEAD_START)
+    } else {
+        if let Some(relay_target) = relay {
+            relay_started = true;
+            spawn_dial(&mut join_set, &mut guard, usize::MAX, relay_target.clone());
+        }
+        None
+    };
+
+    let mut last_direct_failure: Option<ConnectFailure> = None;
+    let mut relay_failure: Option<ConnectFailure> = None;
+    let mut fresh_relay_after: Option<Duration> = None;
+
+    while !join_set.is_empty() {
+        enum RaceStep {
+            HeadStartElapsed,
+            Completed(Option<std::result::Result<(usize, ConnectOutcome), tokio::task::JoinError>>),
+        }
+        let step = tokio::select! {
+            biased;
+            res = join_set.join_next() => RaceStep::Completed(res),
+            _ = async {
+                match head_start_deadline {
+                    Some(deadline) if !relay_started && relay.is_some() => {
+                        tokio::time::sleep_until(deadline).await
+                    }
+                    _ => std::future::pending().await,
+                }
+            } => RaceStep::HeadStartElapsed,
+        };
+        match step {
+            RaceStep::HeadStartElapsed => {
+                head_start_deadline = None;
+                if !relay_started {
+                    if let Some(relay_target) = relay {
+                        relay_started = true;
+                        spawn_dial(&mut join_set, &mut guard, usize::MAX, relay_target.clone());
+                    }
+                }
+            }
+            RaceStep::Completed(None) => break,
+            RaceStep::Completed(Some(first)) => {
+                let mut batch = vec![first];
+                while let Some(more) = join_set.try_join_next() {
+                    batch.push(more);
+                }
+                let mut power_hit: Option<(
+                    liveness::PowerSnapshot,
+                    Option<liveness::CloseOutcome>,
+                )> = None;
+                let mut connected: Vec<(usize, Box<InitialRoute>)> = Vec::new();
+                let mut failed: Vec<(usize, ConnectFailure)> = Vec::new();
+                let mut saw_cancel = false;
+
+                for item in batch {
+                    match item {
+                        Ok((idx, outcome)) => {
+                            guard.tasks.remove(&idx);
+                            match outcome {
+                                ConnectOutcome::Connected(conn) => {
+                                    connected.push((idx, conn));
+                                }
+                                ConnectOutcome::Power(snap, outcome) => {
+                                    power_hit = Some(match power_hit {
+                                        Some((prev_snap, prev_out)) => (
+                                            if snap.generation > prev_snap.generation {
+                                                snap
+                                            } else {
+                                                prev_snap
+                                            },
+                                            merge_close_outcome(prev_out, outcome),
+                                        ),
+                                        None => (snap, outcome),
+                                    });
+                                }
+                                ConnectOutcome::Cancelled => {
+                                    saw_cancel = true;
+                                }
+                                ConnectOutcome::Failed(failure) => {
+                                    failed.push((idx, failure));
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            saw_cancel = true;
+                        }
+                    }
+                }
+
+                if let Some((snap, outcome)) = power_hit {
+                    let extras = connected.into_iter().map(|(_, c)| *c).collect();
+                    let (snap, outcome) =
+                        finish_race_on_power(snap, outcome, extras, &mut join_set, &mut guard)
+                            .await;
+                    let _ = power_rx.borrow_and_update();
+                    return RaceResult::Power(snap, outcome);
+                }
+
+                if !connected.is_empty() {
+                    connected.sort_by_key(|(idx, _)| *idx);
+                    let mut iter = connected.into_iter();
+                    let (winner_idx, mut winner) = iter.next().unwrap();
+                    drop(iter);
+                    let mut higher_tasks = HashMap::new();
+                    for (other_idx, (token, abort)) in guard.tasks.drain() {
+                        if other_idx < winner_idx {
+                            higher_tasks.insert(other_idx, (token, abort));
+                        } else {
+                            token.cancel();
+                            abort.abort();
+                        }
+                    }
+                    if !higher_tasks.is_empty() {
+                        winner.pending_higher = Some(spawn_higher_watcher(
+                            cancel,
+                            winner_idx,
+                            join_set,
+                            higher_tasks,
+                        ));
+                    } else {
+                        join_set.abort_all();
+                        while let Some(res) = join_set.join_next().await {
+                            drop(res);
+                        }
+                    }
+                    let _ = power_rx.borrow_and_update();
+                    return RaceResult::Connected(winner);
+                }
+
+                if saw_cancel && cancel.is_cancelled() {
+                    guard.cancel_all();
+                    join_set.abort_all();
+                    while let Some(res) = join_set.join_next().await {
+                        drop(res);
+                    }
+                    let _ = power_rx.borrow_and_update();
+                    return RaceResult::Cancelled;
+                }
+
+                for (idx, mut failure) in failed {
+                    if idx == usize::MAX {
+                        if let Some(after) = failure.relay_after.take() {
+                            fresh_relay_after = fresh_relay_after.max(Some(after));
+                        }
+                        if failure.stop_plan && pending_directs == 0 {
+                            guard.cancel_all();
+                            join_set.abort_all();
+                            while let Some(res) = join_set.join_next().await {
+                                drop(res);
+                            }
+                            let _ = power_rx.borrow_and_update();
+                            return RaceResult::AllFailed {
+                                failure: Some(failure),
+                                fresh_relay_after,
+                            };
+                        }
+                        relay_failure = Some(failure);
+                    } else {
+                        pending_directs = pending_directs.saturating_sub(1);
+                        last_direct_failure = Some(failure);
+                    }
+                }
+
+                if pending_directs == 0 && !relay_started {
+                    if let Some(relay_target) = relay {
+                        relay_started = true;
+                        head_start_deadline = None;
+                        spawn_dial(&mut join_set, &mut guard, usize::MAX, relay_target.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = power_rx.borrow_and_update();
+    if cancel.is_cancelled() {
+        return RaceResult::Cancelled;
+    }
+    RaceResult::AllFailed {
+        failure: relay_failure.or(last_direct_failure),
+        fresh_relay_after,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect(
     client: &Client,
@@ -1345,9 +1887,10 @@ async fn connect(
         return ConnectOutcome::Failed("The pinned computer key does not match.".into());
     }
     let private = match remote::HostKey::from_private(&key.private.0) {
-        Ok(private) => private,
+        Ok(private) => Arc::new(private),
         Err(err) => return ConnectOutcome::Failed(err.into()),
     };
+    let public: Arc<[u8]> = Arc::from(key.public.as_slice());
     let service = match client.service().await {
         Ok(service) => service,
         Err(err) => return ConnectOutcome::Failed(err.into()),
@@ -1403,30 +1946,42 @@ async fn connect(
             has_direct: false,
         });
     }
+
+    let relay_idx = plan
+        .iter()
+        .position(|target| matches!(target, DialTarget::Relay { .. }));
+    let (preferred_directs, relay_target, trailing_directs) = match relay_idx {
+        Some(idx) => (&plan[..idx], Some(&plan[idx]), &plan[idx + 1..]),
+        None => (&plan[..], None, &[][..]),
+    };
+
     let mut last_failure: Option<ConnectFailure> = None;
     let mut fresh_relay_after: Option<Duration> = None;
-    for target in &plan {
-        match connect_one_route(
-            client,
-            &service,
-            &private,
-            &key.public,
-            target,
-            cancel,
-            power_rx,
-            wake_released_rx,
-            admitted_sleep_gen,
-        )
-        .await
-        {
-            ConnectOutcome::Connected(conn) => return ConnectOutcome::Connected(conn),
-            ConnectOutcome::Power(snap, outcome) => return ConnectOutcome::Power(snap, outcome),
-            ConnectOutcome::Cancelled => return ConnectOutcome::Cancelled,
-            ConnectOutcome::Failed(mut failure) => {
-                if let Some(after) = failure.relay_after.take() {
-                    relay_cooldown.record(client.0.clock.now(), after);
-                    fresh_relay_after = fresh_relay_after.max(Some(after));
-                }
+
+    match race_direct_and_optional_relay(
+        client,
+        &service,
+        &private,
+        &public,
+        preferred_directs,
+        relay_target,
+        relay_cooldown,
+        cancel,
+        power_rx,
+        wake_released_rx,
+        admitted_sleep_gen,
+    )
+    .await
+    {
+        RaceResult::Connected(conn) => return ConnectOutcome::Connected(conn),
+        RaceResult::Power(snap, outcome) => return ConnectOutcome::Power(snap, outcome),
+        RaceResult::Cancelled => return ConnectOutcome::Cancelled,
+        RaceResult::AllFailed {
+            failure,
+            fresh_relay_after: relay_after,
+        } => {
+            fresh_relay_after = fresh_relay_after.max(relay_after);
+            if let Some(mut failure) = failure {
                 if failure.stop_plan {
                     failure.has_direct = has_direct_in_plan;
                     return ConnectOutcome::Failed(failure);
@@ -1435,6 +1990,34 @@ async fn connect(
             }
         }
     }
+
+    if !trailing_directs.is_empty() {
+        match race_direct_and_optional_relay(
+            client,
+            &service,
+            &private,
+            &public,
+            trailing_directs,
+            None,
+            relay_cooldown,
+            cancel,
+            power_rx,
+            wake_released_rx,
+            admitted_sleep_gen,
+        )
+        .await
+        {
+            RaceResult::Connected(conn) => return ConnectOutcome::Connected(conn),
+            RaceResult::Power(snap, outcome) => return ConnectOutcome::Power(snap, outcome),
+            RaceResult::Cancelled => return ConnectOutcome::Cancelled,
+            RaceResult::AllFailed { failure, .. } => {
+                if let Some(failure) = failure {
+                    last_failure = Some(failure);
+                }
+            }
+        }
+    }
+
     let mut failure = last_failure.unwrap_or_else(|| ConnectFailure {
         message: "This computer is offline.".into(),
         after: None,
@@ -1911,6 +2494,7 @@ fn spawn_higher_route_probe(
                 &private,
                 &key.public,
                 target,
+                &relay_cooldown,
                 &cancel,
                 &mut power_rx,
                 &wake_released_rx,
@@ -1921,8 +2505,7 @@ fn spawn_higher_route_probe(
                 ConnectOutcome::Connected(conn) => return Some(conn),
                 ConnectOutcome::Cancelled | ConnectOutcome::Power(..) => return None,
                 ConnectOutcome::Failed(failure) => {
-                    if let Some(after) = failure.relay_after {
-                        relay_cooldown.record(client.0.clock.now(), after);
+                    if failure.relay_after.is_some() {
                         #[cfg(test)]
                         {
                             let gate = client
@@ -2754,6 +3337,7 @@ async fn run(
             http_generation,
             admitted_sleep_gen: conn_sleep_gen,
             relay_context,
+            pending_higher,
         } = conn;
         // Never install or publish a cancelled route or one disallowed by a concurrent policy change.
         if handle.cancel.is_cancelled() {
@@ -2891,21 +3475,29 @@ async fn run(
             attempt = 0;
             continue 'outer;
         }
-        let mut next_higher_probe: Option<Instant> = (!higher_targets.is_empty()).then(|| {
-            let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[0];
-            if higher_targets
-                .iter()
-                .all(|t| matches!(t, DialTarget::Relay { .. }))
-            {
-                if let Some(rem) = relay_cooldown.remaining(client.0.clock.now()) {
-                    delay = delay.max(rem);
+        let (mut next_higher_probe, mut next_probe_backoff_idx, mut probe_cancel, mut higher_probe) =
+            match (pending_higher, !higher_targets.is_empty()) {
+                (Some(in_flight), true) => {
+                    let (cancel_tok, task) = in_flight.take();
+                    (None, 0usize, cancel_tok, task)
                 }
-            }
-            Instant::now() + delay
-        });
-        let mut next_probe_backoff_idx: usize = 1;
-        let mut probe_cancel = handle.cancel.child_token();
-        let mut higher_probe: Option<tokio::task::JoinHandle<Option<Box<InitialRoute>>>> = None;
+                (dropped_probe, has_higher) => {
+                    drop(dropped_probe);
+                    let next = has_higher.then(|| {
+                        let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[0];
+                        if higher_targets
+                            .iter()
+                            .all(|t| matches!(t, DialTarget::Relay { .. }))
+                        {
+                            if let Some(rem) = relay_cooldown.remaining(client.0.clock.now()) {
+                                delay = delay.max(rem);
+                            }
+                        }
+                        Instant::now() + delay
+                    });
+                    (next, 1usize, handle.cancel.child_token(), None)
+                }
+            };
         struct ProbeAbortGuard<'a>(
             &'a mut CancellationToken,
             &'a mut Option<tokio::task::JoinHandle<Option<Box<InitialRoute>>>>,
@@ -3069,6 +3661,8 @@ async fn run(
                     }
                 };
                 let has_probe_task = probe_guard.1.is_some();
+                let defer_higher_switch =
+                    !session.attachments.is_empty() || terminals.has_pending_attach();
                 tokio::select! {
                     _ = handle.cancel.cancelled() => return SessionOutcome::Lost(RouteError::protocol("Remote channel closed")),
                     _ = wait_for_power_change(&mut power_rx), if !defer_power => {
@@ -3233,7 +3827,7 @@ async fn run(
                             Some(task) => task.await,
                             None => std::future::pending().await,
                         }
-                    }, if has_probe_task => {
+                    }, if has_probe_task && !defer_higher_switch => {
                         *probe_guard.1 = None;
                         if let Ok(Some(mut new_route)) = probed {
                             let prio_before = route_priority.borrow().clone();
@@ -3532,7 +4126,7 @@ async fn run(
                                 if let Some(reason) = rejection(&bytes) {
                                     if active_route_kind != RouteKind::Relay {
                                         return SessionOutcome::Lost(RouteError::transport(
-                                            "Local network route unavailable.",
+                                            direct_route_unavailable(active_route_kind),
                                         ));
                                     }
                                     return SessionOutcome::Lost(RouteError::protocol(format!(
@@ -3571,7 +4165,7 @@ async fn run(
                             Ok(received) => received,
                             Err(err) => {
                                 return SessionOutcome::Lost(if active_route_kind != RouteKind::Relay {
-                                    RouteError::transport("Local network route unavailable.")
+                                    RouteError::transport(direct_route_unavailable(active_route_kind))
                                 } else {
                                     bad_handshake(err).into()
                                 });
@@ -3885,7 +4479,7 @@ async fn run(
                     .iter()
                     .any(|s| error.message.contains(s))
                     {
-                        error = RouteError::transport("Local network route unavailable.");
+                        error = RouteError::transport(direct_route_unavailable(active_route_kind));
                     }
                 }
                 terminals.disconnected(&error.message);
@@ -4844,7 +5438,7 @@ mod tests {
                 })))
                 .await
                 .unwrap();
-            let error = read(&mut client, false).await.unwrap_err();
+            let error = read(&mut client, RouteKind::Relay).await.unwrap_err();
             assert!(!error.transport);
             assert!(error.message.contains(reason));
             assert!(error.message.contains(&code.to_string()));

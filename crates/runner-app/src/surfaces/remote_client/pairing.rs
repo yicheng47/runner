@@ -153,7 +153,7 @@ fn target_matches_link(target: &Computer, link: &PairingLink) -> bool {
     if link.fingerprint != target.fingerprint {
         return false;
     }
-    if link.lan.is_some() {
+    if link.lan.is_some() || link.tailscale.is_some() {
         match (
             link.relay_host_id.as_deref(),
             target.relay_host_id.as_deref(),
@@ -175,12 +175,12 @@ fn validate_link(
     status: Option<&runner_core::remote::RemoteStatus>,
 ) -> Option<LinkProblem> {
     let signed_in = status.is_some_and(crate::surfaces::settings::remote::account::signed_in);
-    let has_lan = link.lan.is_some();
+    let has_direct = link.lan.is_some() || link.tailscale.is_some();
     let has_relay = link.relay_host_id.is_some();
-    if !has_lan && !has_relay {
+    if !has_direct && !has_relay {
         return Some(LinkProblem::NoRelayRoute);
     }
-    if !has_lan && has_relay && status.is_some() && !signed_in {
+    if !has_direct && has_relay && status.is_some() && !signed_in {
         return Some(LinkProblem::NoRelayRoute);
     }
     if let Some(target) = target {
@@ -205,7 +205,7 @@ fn validate_link(
         if same_fp || same_host {
             return Some(LinkProblem::SelfPair);
         }
-        if !has_lan && has_relay && link.origin != status_origin {
+        if !has_direct && has_relay && link.origin != status_origin {
             return Some(LinkProblem::WrongOrigin);
         }
     }
@@ -348,6 +348,14 @@ fn observe_link_field(field: &Entity<TextField>, cx: &mut Context<NativeRoot>) -
 fn destination_display(link: &PairingLink) -> String {
     if let Some(lan) = &link.lan {
         format!("{lan}:{}", link.port)
+    } else if let Some(ts) = &link.tailscale {
+        if link.port == runner_core::remote::DEFAULT_DIRECT_PORT {
+            ts.clone()
+        } else if ts.contains(':') && !ts.starts_with('[') {
+            format!("[{ts}]:{}", link.port)
+        } else {
+            format!("{ts}:{}", link.port)
+        }
     } else if link.relay_host_id.is_some() {
         link.origin
             .trim()
@@ -1719,12 +1727,7 @@ impl RemoteClient {
                                                 .truncate()
                                                 .child(SharedString::from(name)),
                                         )
-                                        .children(
-                                            routes
-                                                .into_iter()
-                                                .filter(|route| *route != RouteKind::Tailscale)
-                                                .map(route_badge),
-                                        ),
+                                        .children(routes.into_iter().map(route_badge)),
                                 )
                                 .child(
                                     div()
