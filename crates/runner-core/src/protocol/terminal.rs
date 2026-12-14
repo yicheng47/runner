@@ -627,8 +627,24 @@ pub enum TerminalController {
     None,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryHold {
+    pub count: usize,
+    pub reason: DeliveryReason,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryReason {
+    InferredDraft { action: String },
+    NativeDraft,
+    NeedsYou,
+    Unsubmitted,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TerminalMetadata {
+    #[serde(default)]
+    pub delivery: Option<DeliveryHold>,
     pub title: String,
     pub live_cwd: Option<PathBuf>,
     pub link_cwd: Option<PathBuf>,

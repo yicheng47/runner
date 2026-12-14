@@ -3024,7 +3024,8 @@ fn hooks_i18n_keys_and_captions_resolve_cleanly_in_english_and_chinese() {
 
 #[test]
 fn hooks_section_paints_theme_safe_tokens_in_dark_and_light_modes() {
-    use super::hooks::{accent_pill_colors, accent_text_on, composite_over, contrast_ratio};
+    use super::hooks::{accent_pill_colors, accent_text_on, composite_over};
+    use crate::theme::contrast_ratio;
     use crate::theme_snapshot::{assert_border, assert_fill_color, assert_text, ThemeGuard};
 
     let _guard = ThemeGuard::new();

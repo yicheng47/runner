@@ -304,6 +304,8 @@ impl SessionManager {
             state.invalidate_graphics();
             match state.handle.take() {
                 Some(mut h) => {
+                    state.delivery_pending = false;
+                    state.delivery_hold = None;
                     delivery.generation = delivery.generation.wrapping_add(1);
                     delivery.in_flight = false;
                     delivery.next_ticket = 0;
@@ -528,6 +530,8 @@ impl SessionManager {
                 Self::runtime_session_matches(&h.runtime_session, runtime_session)
                     && stop.is_none_or(|expected| Arc::ptr_eq(&h.stop, expected))
             }) {
+                state.delivery_pending = false;
+                state.delivery_hold = None;
                 delivery.generation = delivery.generation.wrapping_add(1);
                 delivery.in_flight = false;
                 delivery.next_ticket = 0;

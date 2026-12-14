@@ -288,14 +288,14 @@ impl Fixture {
         self.core.reports.refresh_now();
         self.core
             .reports
-            .tick(&self.core, self.now + Duration::from_secs(seconds));
+            .tick(&self.core, self.now + Duration::from_secs(seconds), None);
     }
 
     /// Advance the service `ms` after the fixture's start without asking for a refresh.
     fn tick_ms(&self, ms: u64) -> Option<Instant> {
         self.core
             .reports
-            .tick(&self.core, self.now + Duration::from_millis(ms))
+            .tick(&self.core, self.now + Duration::from_millis(ms), None)
     }
 
     fn ask(&self, mission: &Mission) {
@@ -870,6 +870,18 @@ fn stopping_an_interrupted_member_clears_its_mark() {
     assert!(crate::router::Interruptions::from_entries(&entries)
         .get("worker")
         .is_none());
+}
+
+#[test]
+fn working_again_drops_a_queued_settlement_even_before_the_chat_can_receive_it() {
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    f.at(0);
+    f.at(31);
+    assert_eq!(f.pending("chat"), [(mission.id.clone(), ReportKind::State)]);
+    f.activity(&mission, SessionActivityState::Busy);
+    f.at(32);
+    assert!(f.pending("chat").is_empty());
 }
 
 #[test]

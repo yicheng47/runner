@@ -78,6 +78,16 @@ macro_rules! daemon_api {
         runtime_task_stop(id: &str => String = { id.to_owned() }) -> () [false] => |core: &crate::AppCore, id: String| { crate::ops::runtime_tasks::stop(core, &id) };
         runtime_task_dismiss(id: &str => String = { id.to_owned() }) -> () [false] => |core: &crate::AppCore, id: String| { crate::ops::runtime_tasks::dismiss(core, &id) };
         terminal_take_back(session_id: &str => String = { session_id.to_owned() }, cols: u16 => u16 = { cols }, rows: u16 => u16 = { rows }, cell_width: u16 => u16 = { cell_width }, cell_height: u16 => u16 = { cell_height }) -> () [true] => |core: &crate::AppCore, session_id: String, cols: u16, rows: u16, cell_width: u16, cell_height: u16| { core.sessions.take_back_terminal(&session_id, cols, rows, cell_width, cell_height, &core.db) };
+        terminal_deliver_now(session_id: &str => String = { session_id.to_owned() }, mission_id: Option<String> => Option<String> = { mission_id }, action: String => String = { action }) -> () [true] => |core: &crate::AppCore, session_id: String, mission_id: Option<String>, action: String| {
+            if let Some(id) = mission_id {
+                if let Some(router) = core.routers.get(&id) {
+                    router.deliver_now(session_id, action);
+                }
+            } else {
+                core.reports.deliver_now(session_id, action);
+            }
+            Ok(())
+        };
         terminal_metadata(session_id: &str => String = { session_id.to_owned() }) -> TerminalMetadata [true] => |core: &crate::AppCore, session_id: String| { crate::session::manager::terminal::metadata(core, &session_id) };
         terminal_link_cwd(session_id: &str => String = { session_id.to_owned() }) -> Option<PathBuf> [false] => |core: &crate::AppCore, session_id: String| { crate::session::manager::terminal::link_cwd(core, &session_id) };
         terminal_configure(session_id: &str => String = { session_id.to_owned() }, scrollback: usize => usize = { scrollback }, shape: &str => String = { shape.to_owned() }) -> () [true] => |core: &crate::AppCore, session_id: String, scrollback: usize, shape: String| { crate::session::manager::terminal::configure(core, &session_id, scrollback, &shape) };

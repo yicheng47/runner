@@ -251,6 +251,7 @@ struct Delivery {
 }
 
 enum Wake {
+    DeliverNow(String, String),
     Refresh,
     Session(String, SessionDeliveryEvent),
 }
@@ -272,6 +273,10 @@ impl SessionDeliveryListener for Reports {
 }
 
 impl Reports {
+    pub(crate) fn deliver_now(&self, session_id: String, action: String) {
+        self.send(Wake::DeliverNow(session_id, action));
+    }
+
     fn send(&self, wake: Wake) {
         if let Some(tx) = self.wake.lock().unwrap().as_ref() {
             let _ = tx.send(wake);
@@ -354,24 +359,27 @@ impl Reports {
                         .map(|deadline| deadline.saturating_duration_since(Instant::now()))
                         .unwrap_or(HEARTBEAT)
                         .min(HEARTBEAT);
-                    match rx.recv_timeout(timeout) {
+                    let mut request = match rx.recv_timeout(timeout) {
                         Ok(wake) => core.reports.wake_with(&core, wake),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             core.reports.tracking.lock().unwrap().refresh_due = true;
+                            None
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    };
+                    while request.is_none() {
+                        let Ok(wake) = rx.try_recv() else { break };
+                        request = core.reports.wake_with(&core, wake);
                     }
-                    while let Ok(wake) = rx.try_recv() {
-                        core.reports.wake_with(&core, wake);
-                    }
-                    deadline = core.reports.tick(&core, Instant::now());
+                    deadline = core.reports.tick(&core, Instant::now(), request);
                 }
             })
             .expect("start mission reports");
     }
 
-    fn wake_with(&self, core: &AppCore, wake: Wake) {
+    fn wake_with(&self, core: &AppCore, wake: Wake) -> Option<(String, String)> {
         match wake {
+            Wake::DeliverNow(id, action) => return Some((id, action)),
             Wake::Refresh => self.tracking.lock().unwrap().refresh_due = true,
             Wake::Session(chat, event) => self.delivery.lock().unwrap().dispatcher.session_event(
                 core.sessions.as_ref(),
@@ -379,30 +387,38 @@ impl Reports {
                 event,
             ),
         }
+        None
     }
 
     /// Re-read the states when due, queue reports for transitions, and advance
     /// delivery. Returns when it next needs to run.
-    pub(crate) fn tick(&self, core: &AppCore, now: Instant) -> Option<Instant> {
+    fn tick(
+        &self,
+        core: &AppCore,
+        now: Instant,
+        mut request: Option<(String, String)>,
+    ) -> Option<Instant> {
         let previous = {
             let mut tracking = self.tracking.lock().unwrap();
-            tracking
-                .refresh_deadline(now)
-                .is_some_and(|deadline| deadline <= now)
-                .then(|| {
-                    tracking.refresh_due = false;
-                    tracking.last_refresh = Some(now);
-                    (
-                        tracking.missions.clone(),
-                        tracking.baselined,
-                        tracking.restarts.clone(),
-                    )
-                })
+            (request.is_some()
+                || tracking
+                    .refresh_deadline(now)
+                    .is_some_and(|deadline| deadline <= now))
+            .then(|| {
+                tracking.refresh_due = false;
+                tracking.last_refresh = Some(now);
+                (
+                    tracking.missions.clone(),
+                    tracking.baselined,
+                    tracking.restarts.clone(),
+                )
+            })
         };
         if let Some((previous, baselined, restarts)) = previous {
             match read_states(core, &previous, &restarts, now) {
                 Ok(states) => self.apply(core, previous, baselined, &restarts, states),
                 Err(error) => {
+                    request = None;
                     log::warn!("mission state refresh failed: {error}");
                     let mut tracking = self.tracking.lock().unwrap();
                     tracking.refresh_due = true;
@@ -428,10 +444,15 @@ impl Reports {
             .collect();
         let refresh = tracking.refresh_deadline(now);
         drop(tracking);
-        let delivery_deadline =
-            delivery
-                .dispatcher
-                .advance(core.sessions.as_ref(), &LineSource { core, phases }, now);
+        let source = LineSource { core, phases };
+        let delivery_deadline = delivery.dispatcher.advance(
+            core.sessions.as_ref(),
+            &source,
+            now,
+            request
+                .as_ref()
+                .map(|(id, action)| (id.as_str(), action.as_str())),
+        );
         [delivery_deadline, refresh].into_iter().flatten().min()
     }
 

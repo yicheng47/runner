@@ -11,7 +11,8 @@ use runner_terminal::delivery_probe::{InputProbe, ProbeState};
 
 use super::dispatch::CONFIRM_WINDOW;
 use super::{
-    DeliveryReadiness, DeliverySnapshot, SessionDeliveryEvent, StdinInjector, SUBMIT_DELAY,
+    DeliveryPolicy, DeliveryReadiness, DeliverySnapshot, Indicator, SessionDeliveryEvent,
+    StdinInjector, SUBMIT_DELAY,
 };
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -89,10 +90,12 @@ struct Unsent {
     probe: InputProbe,
     seen: bool,
     tracked: bool,
+    in_composer: bool,
 }
 
 #[derive(Default)]
 struct Chat {
+    indicator: Indicator,
     queue: Vec<Pending>,
     attempt: Option<Attempt>,
     unsent: Option<Unsent>,
@@ -174,10 +177,12 @@ impl ReportDispatcher {
                     );
                     port.finish_delivery(chat_id, attempt.token);
                 }
+                chat.indicator.update(port, chat_id, 0, None);
                 chat.unsent = None;
                 chat.pause_check = None;
                 chat.input_cleared = false;
             }
+            SessionDeliveryEvent::IndicatorChanged => return,
             SessionDeliveryEvent::InputCleared => chat.input_cleared = true,
             _ => {}
         }
@@ -190,6 +195,7 @@ impl ReportDispatcher {
         port: &dyn StdinInjector,
         source: &dyn ReportSource,
         now: Instant,
+        request: Option<(&str, &str)>,
     ) -> Option<Instant> {
         self.chats.retain(|chat_id, chat| {
             if source.chat_open(chat_id) {
@@ -198,10 +204,18 @@ impl ReportDispatcher {
             if let Some(attempt) = chat.attempt.take() {
                 port.finish_delivery(chat_id, attempt.token);
             }
+            chat.indicator.update(port, chat_id, 0, None);
             false
         });
+        let mut recheck = None;
         for (chat_id, chat) in &mut self.chats {
-            Self::advance_chat(port, source, chat_id, chat, now);
+            let action = request
+                .filter(|(id, _)| *id == chat_id)
+                .map(|(_, action)| action);
+            Self::advance_chat(port, source, chat_id, chat, now, action);
+            if let Some(delay) = Self::publish(port, source, chat_id, chat) {
+                recheck = Some(recheck.map_or(now + delay, |at: Instant| at.min(now + delay)));
+            }
         }
         self.chats.retain(|_, chat| {
             !chat.queue.is_empty() || chat.attempt.is_some() || chat.pause_check.is_some()
@@ -214,7 +228,64 @@ impl ReportDispatcher {
                     .chain(chat.attempt.as_ref().map(|attempt| attempt.deadline))
                     .chain(chat.pause_check)
             })
+            .chain(recheck)
             .min()
+    }
+
+    fn publish(
+        port: &dyn StdinInjector,
+        source: &dyn ReportSource,
+        id: &str,
+        chat: &mut Chat,
+    ) -> Option<Duration> {
+        if chat.attempt.is_some() {
+            chat.indicator.update(port, id, 0, None);
+            return None;
+        }
+        let mut count = 0;
+        let mut waiting = false;
+        chat.queue.retain(
+            |pending| match source.line(id, &pending.mission, pending.kind) {
+                Line::Send(_) => {
+                    count += 1;
+                    true
+                }
+                Line::Wait => {
+                    waiting = true;
+                    true
+                }
+                Line::Drop(reason) => {
+                    log::info!(
+                        "report dropped session={id} mission={} reason={reason}",
+                        pending.mission
+                    );
+                    false
+                }
+            },
+        );
+        let readiness = port.report_readiness(id);
+        let own_line = chat.unsent.as_ref().is_some_and(|line| line.in_composer);
+        let reason = match readiness {
+            DeliveryReadiness::Unavailable
+            | DeliveryReadiness::Pending
+            | DeliveryReadiness::Starting => None,
+            DeliveryReadiness::NeedsYou if count > 0 => Some(super::DeliveryReason::NeedsYou),
+            _ if own_line => Some(super::DeliveryReason::Unsubmitted),
+            DeliveryReadiness::Unsent if count > 0 => Some(super::DeliveryReason::Unsubmitted),
+            _ if count > 0 && !waiting && chat.retry.is_none() && chat.pause_check.is_none() => {
+                return chat.indicator.refresh(
+                    port,
+                    id,
+                    DeliveryPolicy::Report,
+                    count,
+                    chat.queue[0].seq,
+                    readiness,
+                );
+            }
+            _ => None,
+        };
+        chat.indicator.update(port, id, count, reason);
+        waiting.then_some(WAIT_INTERVAL)
     }
 
     fn advance_chat(
@@ -223,6 +294,7 @@ impl ReportDispatcher {
         chat_id: &str,
         chat: &mut Chat,
         now: Instant,
+        action: Option<&str>,
     ) {
         if let Some(mut attempt) = chat.attempt.take() {
             if now < attempt.deadline {
@@ -315,6 +387,7 @@ impl ReportDispatcher {
                         probe: attempt.probe,
                         seen: false,
                         tracked: unsent || current.as_ref().is_some_and(|current| current.held),
+                        in_composer: present,
                     });
                     chat.input_cleared = false;
                     chat.pause_check = Some(now + CONFIRM_WINDOW);
@@ -349,7 +422,8 @@ impl ReportDispatcher {
                     && unsent.seen
                     && chat.input_cleared
                     && port.report_readiness(chat_id) == (DeliveryReadiness::Ready { idle: true }));
-            if !gone && (unsent.seen || tracked) {
+            unsent.in_composer = !gone && (unsent.seen || tracked);
+            if unsent.in_composer {
                 if !chat.queue.is_empty() {
                     Self::log_hold(chat_id, &mut chat.held, Some("OwnLine".into()));
                 }
@@ -375,10 +449,23 @@ impl ReportDispatcher {
         }
         chat.retry = None;
         while let Some(pending) = chat.queue.first() {
-            let readiness = Self::readiness(port, chat_id, chat.unsent.is_some());
+            let manual = if let Some(action) = action {
+                let Some(input) = chat.indicator.take(action, pending.seq) else {
+                    return;
+                };
+                Some(input)
+            } else {
+                None
+            };
+            let readiness = if manual.is_some() {
+                port.report_readiness(chat_id)
+            } else {
+                Self::readiness(port, chat_id, chat.unsent.is_some())
+            };
             Self::log_hold(chat_id, &mut chat.held, Self::hold(readiness));
             match readiness {
-                DeliveryReadiness::Ready { idle: true } => {}
+                DeliveryReadiness::Drafting if manual.is_some() => {}
+                DeliveryReadiness::Ready { idle: true } if manual.is_none() => {}
                 DeliveryReadiness::RecentlyTyping(delay) => {
                     chat.retry = Some(now + delay);
                     return;
@@ -426,13 +513,21 @@ impl ReportDispatcher {
                 }
             };
             let (seq, mission) = (pending.seq, pending.mission.clone());
-            let token = match port.reserve_report(chat_id) {
-                Ok(Some(token)) => token,
-                Ok(None) => return,
-                Err(error) => {
-                    log::warn!("reserve report session={chat_id}: {error}");
-                    chat.retry = Some(now + RETRY_INTERVAL);
+            let token = if let Some(input) = manual {
+                let Some((token, _)) = port.reserve_now(chat_id, DeliveryPolicy::Report, input)
+                else {
                     return;
+                };
+                token
+            } else {
+                match port.reserve_report(chat_id) {
+                    Ok(Some(token)) => token,
+                    Ok(None) => return,
+                    Err(error) => {
+                        log::warn!("reserve report session={chat_id}: {error}");
+                        chat.retry = Some(now + RETRY_INTERVAL);
+                        return;
+                    }
                 }
             };
             let snapshot = port.delivery_snapshot(chat_id);

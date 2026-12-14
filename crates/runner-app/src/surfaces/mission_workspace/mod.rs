@@ -123,21 +123,6 @@ fn mission_slot_actions_available(
     status == Some(MissionStatus::Running) && !archived && !secondary
 }
 
-fn draft_recovery_available(
-    activity: Option<&SessionActivityState>,
-    status: &runner_core::protocol::status::AgentStatus,
-) -> bool {
-    use runner_core::protocol::status::{Activity, ObservationSource};
-    if status.observation.needs_you() {
-        return false;
-    }
-    // A Return that starts no turn, such as confirming a Codex rollback, leaves
-    // the session busy; while hooks report status, they say whether a turn runs.
-    activity == Some(&SessionActivityState::Idle)
-        || (status.observation.source == ObservationSource::Hook
-            && status.observation.activity != Activity::Working)
-}
-
 fn mission_divider_label(event: &Event) -> String {
     let kind = event
         .signal_type
@@ -391,12 +376,6 @@ pub(crate) struct MissionRestoreFallback {
     pub(crate) prompt: crate::surfaces::worktree_restore::RestoreFallbackPrompt,
 }
 
-#[derive(Clone, Debug)]
-struct DeliveryBlocked {
-    unread_count: usize,
-    reason: Option<String>,
-}
-
 pub(crate) struct MissionWorkspace {
     pub(super) render_regions: HashMap<String, Entity<super::render_cache::CachedRegion<Self>>>,
     client: super::front_page::FrontPageClient,
@@ -473,7 +452,6 @@ pub(crate) struct MissionWorkspace {
     last_measured_terminal_size: Option<CachedTerminalSize>,
     last_grid_hint: Option<((u16, u16), u64)>,
     grid_hint_pending: bool,
-    delivery_blocked: HashMap<String, DeliveryBlocked>,
     transitions: HashMap<String, MissionTransition>,
     next_transition_generation: u64,
     slot_actions: HashSet<String>,

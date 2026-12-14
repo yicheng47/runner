@@ -225,7 +225,6 @@ impl MissionWorkspace {
                             event.name.as_str(),
                             "event/appended"
                                 | "mission/changed"
-                                | "router/delivery-blocked"
                                 | "session/exit"
                                 | "session/status"
                                 | "session/spawned"
@@ -348,7 +347,6 @@ impl MissionWorkspace {
             last_measured_terminal_size: None,
             last_grid_hint: None,
             grid_hint_pending: false,
-            delivery_blocked: HashMap::new(),
             transitions: HashMap::new(),
             next_transition_generation: 0,
             slot_actions: HashSet::new(),
@@ -482,7 +480,6 @@ impl MissionWorkspace {
         self.open_tabs.clear();
         self.last_measured_terminal_size = None;
         self.last_grid_hint = None;
-        self.delivery_blocked.clear();
         self.transitions.clear();
         self.slot_actions.clear();
         self.slot_exit_codes.clear();
@@ -773,10 +770,6 @@ impl MissionWorkspace {
             };
         }
         status
-    }
-
-    pub(super) fn session_statuses(&self) -> &BTreeMap<String, SessionActivityState> {
-        &self.session_statuses
     }
 
     pub(super) fn goal(&self) -> Option<String> {

@@ -69,51 +69,6 @@ impl MissionWorkspace {
                     cx.notify();
                 }
             }
-            "router/delivery-blocked" => {
-                if event
-                    .payload
-                    .get("mission_id")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(mission_id.as_str())
-                {
-                    return;
-                }
-                let Some(session_id) = event
-                    .payload
-                    .get("session_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                else {
-                    return;
-                };
-                let blocked = event
-                    .payload
-                    .get("blocked")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let unread_count = event
-                    .payload
-                    .get("unread_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let reason = event
-                    .payload
-                    .get("reason")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-                if blocked && (unread_count > 0 || reason.as_deref() == Some("unsubmitted")) {
-                    self.delivery_blocked.insert(
-                        session_id,
-                        DeliveryBlocked {
-                            unread_count,
-                            reason,
-                        },
-                    );
-                } else {
-                    self.delivery_blocked.remove(&session_id);
-                }
-                cx.notify();
-            }
             "session/warning" => {
                 if event
                     .payload
@@ -170,7 +125,6 @@ impl MissionWorkspace {
                         .iter()
                         .any(|session| session.session.id == session_id);
                     self.attached.remove(session_id);
-                    self.delivery_blocked.remove(session_id);
                     self.transitions.remove(session_id);
                     if relevant {
                         self.refresh_open_mission(window, cx);
@@ -194,7 +148,6 @@ impl MissionWorkspace {
                 if mission_event || drawer_event {
                     if event.name == "session/exit" {
                         if let Some(session_id) = session_id.as_deref() {
-                            self.delivery_blocked.remove(session_id);
                             if self.transition_kind(session_id)
                                 != Some(MissionTransitionKind::Restarting)
                             {
@@ -228,7 +181,6 @@ impl MissionWorkspace {
                         if let Some(session_id) = session_id.as_deref() {
                             let spawned_seq = chat_lifecycle::spawned_output_seq(&event.payload);
                             self.attached.remove(session_id);
-                            self.delivery_blocked.remove(session_id);
                             self.drawer_exit_codes.remove(session_id);
                             self.slot_exit_codes.remove(session_id);
                             let existing = self.transitions.get_mut(session_id).map(|transition| {
@@ -402,8 +354,6 @@ impl MissionWorkspace {
                         this.mission = Some(mission);
                         this.sessions = sessions;
                         this.roster = roster;
-                        this.delivery_blocked
-                            .retain(|session_id, _| valid_ids.contains(session_id));
                         let drawer_ids = this
                             .layout
                             .drawer

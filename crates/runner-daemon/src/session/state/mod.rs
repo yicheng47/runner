@@ -583,6 +583,16 @@ impl SessionModel {
             .is_some_and(|observed| observed.state == InputState::Unsent)
     }
 
+    pub fn native_draft(&self) -> bool {
+        self.native_input
+            .is_some_and(|input| input.state == InputState::Drafting)
+    }
+
+    pub fn typing_delay(&self, now: Instant) -> Option<Duration> {
+        let elapsed = now.saturating_duration_since(self.last_local_input_at?);
+        (elapsed < RECENT_LOCAL_INPUT_WINDOW).then(|| RECENT_LOCAL_INPUT_WINDOW - elapsed)
+    }
+
     pub fn draft_hold(&self, now: Instant) -> Option<crate::router::DeliveryReservation> {
         use crate::router::DeliveryReservation;
         match self.native_input.or(self.observed_input) {
@@ -614,15 +624,8 @@ impl SessionModel {
             }
             None => {}
         }
-        if let Some(last) = self.last_local_input_at {
-            let elapsed = now.saturating_duration_since(last);
-            if elapsed < RECENT_LOCAL_INPUT_WINDOW {
-                return Some(DeliveryReservation::RecentlyTyping(
-                    RECENT_LOCAL_INPUT_WINDOW - elapsed,
-                ));
-            }
-        }
-        None
+        self.typing_delay(now)
+            .map(DeliveryReservation::RecentlyTyping)
     }
 
     /// A report to a linked chat shares the screen-observed draft cap as a fallback when
