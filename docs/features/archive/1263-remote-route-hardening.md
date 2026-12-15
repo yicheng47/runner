@@ -1,6 +1,6 @@
 # Harden remote control routes: terminal resume
 
-Tracking issue: [#1263](https://github.com/yicheng47/runner/issues/1263), step 1 of the [remote control program](../impls/remote-control/README.md). No new screen. The machinery it changes is walked through in the [remote control note](../tech/remote-control.md), whose section numbers this spec cites as "note §n".
+Tracking issue: [#1263](https://github.com/yicheng47/runner/issues/1263), step 1 of the [remote control program](../../impls/remote-control/README.md). No new screen. The machinery it changes is walked through in the [remote control note](../../tech/remote-control.md), whose section numbers this spec cites as "note §n".
 
 Signed off by Jason on 2026-11-11 for four phases. The spec lives on `main` and not on one of their branches because it covers several pull requests.
 
@@ -48,7 +48,7 @@ The iPhone app adopts `resume` in [runner-ios#66](https://github.com/yicheng47/r
 
 Automated: resume within the buffer continues with no resync frame; resume past the buffer, after 60 seconds, or for a different device falls back to a snapshot; Revoke, Reset identity and turning remote access off drop lingering streams.
 
-Live checks, by the trio's `qa`, on the [same-Mac two-host relay fixture](../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos):
+Live checks, by the trio's `qa`, on the [same-Mac two-host relay fixture](../../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos):
 
 | Check | Reason |
 | --- | --- |

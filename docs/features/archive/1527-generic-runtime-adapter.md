@@ -292,7 +292,7 @@ Goal: adding a new curated baseline runtime touches only its `Runtime` variant +
 
 ### 7. Sub-issue preset rollout (#1545, #1605, #1606)
 
-The foundation PR (#1527) builds and tests `DeclarativeRuntimeSpec` + `GenericAdapter` and ships oh-my-pi (#1605) as its first production preset, live-probed before landing. Devin and Qoder then each land as a tiny, independently live-probed preset (~30–50 lines + icon + guide row) after probing the current CLI binary on macOS (and Windows where available) per [Adding an agent runtime](../arch/runtime-integration.md#checklist-for-a-runtime-spec):
+The foundation PR (#1527) builds and tests `DeclarativeRuntimeSpec` + `GenericAdapter` and ships oh-my-pi (#1605) as its first production preset, live-probed before landing. Devin and Qoder then each land as a tiny, independently live-probed preset (~30–50 lines + icon + guide row) after probing the current CLI binary on macOS (and Windows where available) per [Adding an agent runtime](../../arch/runtime-integration.md#checklist-for-a-runtime-spec):
 
 | Sub-issue | Candidate runtime | Expected declarative mapping (to live-probe before landing) |
 | --- | --- | --- |

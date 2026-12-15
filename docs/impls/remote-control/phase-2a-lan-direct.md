@@ -2,14 +2,14 @@
 
 **Landed on `main` on 2026-12-14** in umbrella [#1682](https://github.com/yicheng47/runner/pull/1682) (PRs A–E and the umbrella review fixes); Phase 2b (Tailscale) followed the same day in [#1702](https://github.com/yicheng47/runner/pull/1702), directly on `main`.
 
-Parent spec: [docs/features/954-tailscale-remote-access.md](../../features/954-tailscale-remote-access.md). Program overview: [README.md](README.md) and [plan.md](plan.md). Tracking issues: [#1640](https://github.com/yicheng47/runner/issues/1640) (Local network / same Wi-Fi), [#1041](https://github.com/yicheng47/runner/issues/1041) (paused, offline and reconnecting host states), and the shared foundation for [#954](https://github.com/yicheng47/runner/issues/954) (Tailscale, Phase 2b).
+Parent spec: [docs/features/archive/954-tailscale-remote-access.md](../../features/archive/954-tailscale-remote-access.md). Program overview: [README.md](README.md) and [plan.md](plan.md). Tracking issues: [#1640](https://github.com/yicheng47/runner/issues/1640) (Local network / same Wi-Fi), [#1041](https://github.com/yicheng47/runner/issues/1041) (paused, offline and reconnecting host states), and the shared foundation for [#954](https://github.com/yicheng47/runner/issues/954) (Tailscale, Phase 2b).
 
 Signed-off designs (`YeelinksCo/yeelinks_design` `main` @ `d452bc3`):
 
 - Desktop: `runner/desktop/specs/954-tailscale-remote-access.pen` (`Board 1` `N5m6c`, `Board 2` `fUwcy`, `Board 3` `HFFNi`).
 - iOS companion contract: `runner/ios/specs/111-tailscale-remote-access.pen` (`Board 1` `lbAv5`, `Board 2` `nyFun`, `Board 3` `rbntm`).
 
-The pairing link drawn in the `Pair a device` (`NeCv9`) and `Add computer` (`PmRdY`) modals (`runner://pair?host=…&fp=2f4b9d01&code=7K9M-2Q4P`) predates the spec; the link format in [Pairing: One-Time Links & QR plus Relay PIN](../../features/954-tailscale-remote-access.md#3-pairing-one-time-links--qr-runnerpair-plus-relay-pin-1691-phase-2a) wins.
+The pairing link drawn in the `Pair a device` (`NeCv9`) and `Add computer` (`PmRdY`) modals (`runner://pair?host=…&fp=2f4b9d01&code=7K9M-2Q4P`) predates the spec; the link format in [Pairing: One-Time Links & QR plus Relay PIN](../../features/archive/954-tailscale-remote-access.md#3-pairing-one-time-links--qr-runnerpair-plus-relay-pin-1691-phase-2a) wins.
 
 ## Pull requests
 
@@ -294,7 +294,7 @@ Each pull request runs the crate tests its section names (`cargo test -p runner-
 
 ## Umbrella review fixes
 
-Before landing `feat/1611-remote-control` on `main`, a whole-umbrella review ([findings](../briefs/1611-umbrella-review-findings.md)) audited PRs B–E together with `runner-ios#128` and produced a targeted hardening pass (`fix/1611-umbrella-review`):
+Before landing `feat/1611-remote-control` on `main`, a whole-umbrella review ([findings](umbrella-review-findings.md)) audited PRs B–E together with `runner-ios#128` and produced a targeted hardening pass (`fix/1611-umbrella-review`):
 
 - **Pairing-window and trust lifecycle:** losing the last active route (`NoNetwork`, `PortConflict`, `SetLan(false)`, `Pause`/`Logout` with no direct route) closes the daemon pairing window and invalidates pending link trust before acknowledging disable; `PairDeviceDialog` keeps daemon-window ownership until daemon closure and refreshes its displayed QR/link/routes in place when surviving endpoints or ports change.
 - **Direct-channel liveness and listener startup:** host direct WebSockets run a 10 s idle Ping / 5 s Pong heartbeat so half-open peers release per-IP permits, `connected` status, and terminal control/linger claims within 15 s; the LAN listener stays inactive until identity/trust restore succeeds (and during worker restarts), retires in-flight upgrades when a binding stops or rebinds, bounds handoff queueing by the 10 s handshake deadline, excludes Docker `br-<hex>` bridges, and moves best-effort route-usage SQLite writes off the async route worker.

@@ -2,7 +2,7 @@
 
 ## 2026-12-11 · 542498d9
 
-**Verdict — Passed.** All selected macOS live checks passed in the local development app. The [feature spec](../../features/1670-launcher-tab-focus.md) defines the expected behavior and states.
+**Verdict — Passed.** All selected macOS live checks passed in the local development app. The [feature spec at v0.22.0](https://github.com/yicheng47/runner/blob/v0.22.0/docs/features/1670-launcher-tab-focus.md) defines the expected behavior and states.
 
 ### Candidate and environment
 

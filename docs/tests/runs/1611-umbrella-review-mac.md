@@ -8,7 +8,7 @@ Reviewed candidate `698aa81fd278bb6062c45fe5c28b2a742f405afe` on `fix/1611-umbre
 
 Both wrappers ran Runner 0.21.4 (dev) on the same Apple Silicon Mac with macOS 26.6.2 (25G83). Each absolute fixture CLI reported a separate private development daemon socket and outside-mission mode. Native computer use drove the two candidate windows. Per-instance `status --json`, `remote status --json`, `remote computers --json` and `remote devices --json` corroborated the UI. One empty private mission and a bounded zsh shell supplied feed and terminal markers. QA did not start a coding agent or rerun the automated suite. Evidence is under `/private/tmp/q1611.tVkeTg/evidence/`. Pairing inputs and QR areas are covered where visible, and no pairing secrets are included in evidence.
 
-The three check groups come from the [mission brief](../../impls/briefs/1611-umbrella-review.md#4-validation-and-handoffs). The [two-host fixture](../full-smoke-test.md#same-mac-two-host-relay-fixture-macos) covers LAN and hosted relay on one Mac. Physical two-computer, iOS, Windows and Linux coverage is outside this run.
+The three check groups come from the [mission brief at v0.22.0](https://github.com/yicheng47/runner/blob/v0.22.0/docs/impls/briefs/1611-umbrella-review.md#4-validation-and-handoffs). The [two-host fixture](../full-smoke-test.md#same-mac-two-host-relay-fixture-macos) covers LAN and hosted relay on one Mac. Physical two-computer, iOS, Windows and Linux coverage is outside this run.
 
 ## Results
 

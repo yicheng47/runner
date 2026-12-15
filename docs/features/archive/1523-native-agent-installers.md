@@ -84,7 +84,7 @@ Keep Unix fallback directories and add `~/.pi/agent/bin` and `~/.grok/bin`. Wind
 
 ### Selected live QA checks (Test Scope)
 
-Required because this feature modifies Setup, Settings → Agents (list and detail page), `AgentUpdateDialog`, and real daemon-spawned install execution + post-install discovery. Hold `script/qa-lock` and prove isolation of the development app, daemon, HOME, shell startup files, resolved PATH, data and writes with disposable directories or an isolated machine before installing. A PATH prefix alone cannot override login-shell discovery. Stop and report when isolation is uncertain. Preserve existing sessions, tools and settings. Use existing or user-local prerequisites, never approve sudo or use a provider. See the [brief](../impls/briefs/1523-native-agent-installers.md).
+Required because this feature modifies Setup, Settings → Agents (list and detail page), `AgentUpdateDialog`, and real daemon-spawned install execution + post-install discovery. Hold `script/qa-lock` and prove isolation of the development app, daemon, HOME, shell startup files, resolved PATH, data and writes with disposable directories or an isolated machine before installing. A PATH prefix alone cannot override login-shell discovery. Stop and report when isolation is uncertain. Preserve existing sessions, tools and settings. Use existing or user-local prerequisites, never approve sudo or use a provider. See the [brief at v0.22.0](https://github.com/yicheng47/runner/blob/v0.22.0/docs/impls/briefs/1523-native-agent-installers.md).
 
 | Check | Scope / origin | What to verify & why |
 | --- | --- | --- |

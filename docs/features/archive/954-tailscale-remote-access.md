@@ -1,6 +1,6 @@
 # Direct remote access over Local network (LAN) and Tailscale
 
-Tracking issues: [#954](https://github.com/yicheng47/runner/issues/954) (Tailscale) and [#1640](https://github.com/yicheng47/runner/issues/1640) (Local network / same Wi-Fi), step 2 of the [remote control program](../impls/remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)). Builds on [#1041](https://github.com/yicheng47/runner/issues/1041) (paused vs. offline vs. reconnecting host states), a fix to today's relay connection that ships on its own. Companion iPhone issue: [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111). Prerequisite Step 1 (`terminalResume`, [#1263](https://github.com/yicheng47/runner/issues/1263)) and macOS interface-churn filtering ([#1593](https://github.com/yicheng47/runner/issues/1593)) are already on `main`.
+Tracking issues: [#954](https://github.com/yicheng47/runner/issues/954) (Tailscale) and [#1640](https://github.com/yicheng47/runner/issues/1640) (Local network / same Wi-Fi), step 2 of the [remote control program](../../impls/remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)). Builds on [#1041](https://github.com/yicheng47/runner/issues/1041) (paused vs. offline vs. reconnecting host states), a fix to today's relay connection that ships on its own. Companion iPhone issue: [runner-ios#111](https://github.com/yicheng47/runner-ios/issues/111). Prerequisite Step 1 (`terminalResume`, [#1263](https://github.com/yicheng47/runner/issues/1263)) and macOS interface-churn filtering ([#1593](https://github.com/yicheng47/runner/issues/1593)) are already on `main`.
 
 Signed-off designs in `YeelinksCo/yeelinks_design`:
 
@@ -29,8 +29,8 @@ Implementing in two sequential phases — **Phase 2a: Direct core + Local networ
 - **Settings navigation `Nav A` (2026-12-11):** Separate **Remote access** from **Cloud** in desktop Settings: create a **`Remote`** sidebar group for **Remote access** (future home of Step 5 `SSH hosts` [#808](https://github.com/yicheng47/runner/issues/808)) and move **Account** into **`System`**, eliminating any single-item `Cloud` group.
 - **Visual restraint (2026-12-11):** Keep **Runner relay** in Runner's neutral monochrome palette (`$raised` / `$text-2`) rather than introducing extra chromatic accents; use emerald `$accent` for the primary/active direct route. Hide default port `41920` in address chips (`mac-studio.tail1a2b.ts.net`, `192.168.1.42`), surfacing `Default port: 41920 · Change` once in the technical strip (showing `:port` only when non-default).
 - **Anonymous route telemetry (2026-12-10):** Count LAN and Tailscale in `remote_enabled` and report allowlisted route-usage enums (`meta.remote_routes_enabled`, `meta.remote_routes_used_7d` over `["lan", "tailscale", "relay"]`) in the existing install heartbeat with zero PII.
-- **No re-pairing on upgrade (2026-12-11):** Computers and phones paired before Step 2 keep connecting with no pairing prompt. Both sides already store pairing keys by host fingerprint (`ClientKeys` on desktop, `computer.<fingerprint>` Keychain items on iPhone), so nothing is re-keyed; the host identity (including any configured `pin`), `remote-trust.json` (including `failed_pins` / `pin_locked`) and the relay wire format stay compatible. The rules, fixtures and upgrade checks are in [No re-pairing on upgrade](../impls/remote-control/phase-2a-lan-direct.md#no-re-pairing-on-upgrade).
-- **Five pull requests (2026-12-13):** the independent host-states fix (`#1041`), then Phase 2a's fingerprint keying (B), link/QR pairing (C), Local network route (D), and relay PIN preservation (E, `#1691`), in [Phase 2a's plan](../impls/remote-control/phase-2a-lan-direct.md#pull-requests).
+- **No re-pairing on upgrade (2026-12-11):** Computers and phones paired before Step 2 keep connecting with no pairing prompt. Both sides already store pairing keys by host fingerprint (`ClientKeys` on desktop, `computer.<fingerprint>` Keychain items on iPhone), so nothing is re-keyed; the host identity (including any configured `pin`), `remote-trust.json` (including `failed_pins` / `pin_locked`) and the relay wire format stay compatible. The rules, fixtures and upgrade checks are in [No re-pairing on upgrade](../../impls/remote-control/phase-2a-lan-direct.md#no-re-pairing-on-upgrade).
+- **Five pull requests (2026-12-13):** the independent host-states fix (`#1041`), then Phase 2a's fingerprint keying (B), link/QR pairing (C), Local network route (D), and relay PIN preservation (E, `#1691`), in [Phase 2a's plan](../../impls/remote-control/phase-2a-lan-direct.md#pull-requests).
 - **Phase 2b single PR to `main` (2026-12-14):** Phase 2a (PRs B–E plus whole-umbrella review `#1696`) landed on `main` in `#1682` (closing `#1640` and `#1691`; PR A closed `#1041` in `#1676`). Because Phase 2b is additive and off by default (`tailscale_enabled: false`), it ships as one pull request (`feat/954-tailscale-remote-access` → `main`, `Fixes #954`) without an umbrella branch.
 - **Fast relay fallback with 500 ms shared direct head-start (2026-12-13, `#954`):** When connecting or reconnecting to a paired computer, enabled LAN and Tailscale routes ranked ahead of an eligible Runner relay are probed concurrently with one shared 500 ms head start before starting the relay dial, preventing sequential `2 s + 3 s = 5 s` waits when direct routes are unreachable.
 - **iPhone ships with desktop (2026-12-11, updated 2026-12-13):** the iPhone app (`runner-ios#111`) implements the same `0x08` (`PairLink` / `runner-pair-link-v1`) opener for QR/link pairing on all routes and keeps `0x03` (`Pair` / `runner-pair-v1`) for relay PIN pairing, so both old 0.21 peers and new peers interoperate over relay PIN.
@@ -167,7 +167,7 @@ Step 2 ships in two phases, both targeting `0.22.0`: Phase 2a landed on `main` v
 
 ### Phase 2a — Direct Core, Local Network (LAN) & Relay PIN (PRs B–E; the umbrella's landing PR closes `#1640` and `#1691`; PR A closed `#1041`)
 
-Detailed plan, per pull request: [docs/impls/remote-control/phase-2a-lan-direct.md](../impls/remote-control/phase-2a-lan-direct.md).
+Detailed plan, per pull request: [docs/impls/remote-control/phase-2a-lan-direct.md](../../impls/remote-control/phase-2a-lan-direct.md).
 
 1. **PR A, host states (`Fixes #1041`, independent):** the `paused` close reason, `HostAvailability`, and the paused, offline and reconnecting banners in EN/`zh-CN`, with the unavailable view and the kept tab. Independent of B–E; can run at any time.
 2. **PR B, fingerprint keying and local computer list (`Refs #1640`):** `RouteKind`, `DirectEndpoint` and `ComputerRoutePolicy`; `Computer.id` as `host_fingerprint` with `relay_host_id`; `remote_*` RPCs, `remote_sidebars`, `Subject::RemoteChat` and `Client::route` keyed by fingerprint; `remote-computers.json` merged with the relay list. No new route or UI.
@@ -183,10 +183,10 @@ Detailed plan, per pull request: [docs/impls/remote-control/phase-2a-lan-direct.
 
 ## Guide & Docs Updates
 
-- [docs/guide/guides/remote-access.md](../guide/guides/remote-access.md) and [docs/guide/zh-CN/guides/remote-access.md](../guide/zh-CN/guides/remote-access.md): document account-free Local network (same Wi-Fi) and Tailscale setup, 3-route Priority chain & per-computer Toggle-and-Order overrides, zero-PIN QR/`runner://pair` pairing, `runner remote pair` for headless SSH hosts, OS firewall prompts on LAN, and `#1041` host-state messages.
-- [docs/guide/guides/privacy.md](../guide/guides/privacy.md) and [docs/guide/zh-CN/guides/privacy.md](../guide/zh-CN/guides/privacy.md): document `meta.remote_routes_enabled` and `meta.remote_routes_used_7d` (`lan`, `tailscale`, `relay`) in the anonymous heartbeat table.
+- [docs/guide/guides/remote-access.md](../../guide/guides/remote-access.md) and [docs/guide/zh-CN/guides/remote-access.md](../../guide/zh-CN/guides/remote-access.md): document account-free Local network (same Wi-Fi) and Tailscale setup, 3-route Priority chain & per-computer Toggle-and-Order overrides, zero-PIN QR/`runner://pair` pairing, `runner remote pair` for headless SSH hosts, OS firewall prompts on LAN, and `#1041` host-state messages.
+- [docs/guide/guides/privacy.md](../../guide/guides/privacy.md) and [docs/guide/zh-CN/guides/privacy.md](../../guide/zh-CN/guides/privacy.md): document `meta.remote_routes_enabled` and `meta.remote_routes_used_7d` (`lan`, `tailscale`, `relay`) in the anonymous heartbeat table.
 - Regenerate the CLI reference with `make guide-cli` after updating `runner remote pair` and `runner remote pin`.
-- Update [docs/tech/remote-control.md](../tech/remote-control.md) (shared direct listener, zero-PIN 5-minute pairing window, multi-route selection) and [docs/arch/arch.md](../arch/arch.md) (`host_fingerprint` keying and local directory).
+- Update [docs/tech/remote-control.md](../../tech/remote-control.md) (shared direct listener, zero-PIN 5-minute pairing window, multi-route selection) and [docs/arch/arch.md](../../arch/arch.md) (`host_fingerprint` keying and local directory).
 
 ## Verification
 
@@ -202,7 +202,7 @@ Detailed plan, per pull request: [docs/impls/remote-control/phase-2a-lan-direct.
 
 ### Required Live Checks (`qa` on the same-Mac two-host fixture + direct LAN/Tailscale routes)
 
-Each Phase 2a pull request's own checks are in [its plan](../impls/remote-control/phase-2a-lan-direct.md#pull-requests).
+Each Phase 2a pull request's own checks are in [its plan](../../impls/remote-control/phase-2a-lan-direct.md#pull-requests).
 
 | Check | Phase | Reason |
 | --- | --- | --- |
