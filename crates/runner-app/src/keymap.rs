@@ -1226,7 +1226,7 @@ fn binding_context(entry: &KeymapEntry, combo: &KeyCombo) -> Option<&'static str
     let modified = combo.meta || (cfg!(any(windows, target_os = "linux")) && combo.ctrl);
     match entry.id {
         // The launcher's search is focused on every Start page.
-        "new-chat" | "command-palette" | "commands" if modified => {
+        "new-chat" | "command-palette" | "commands" | "toggle-sidebar" if modified => {
             Some("!(TextInput && !LauncherSearch) && !Settings")
         }
         "page-previous" | "page-next" if modified => Some("!TextInput && !Settings"),
