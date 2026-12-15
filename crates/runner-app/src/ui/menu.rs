@@ -572,6 +572,11 @@ impl PopoverMenu {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn trigger_icon_name(&self) -> &str {
+        &self.trigger_icon
+    }
+
     /// The labels as of the last render, which is when they follow the language.
     #[cfg(test)]
     pub(crate) fn labels(&self) -> Vec<String> {

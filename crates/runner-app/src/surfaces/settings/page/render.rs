@@ -45,7 +45,7 @@ impl NativeRoot {
         let content = if active == SettingsPane::Sidebar {
             None
         } else {
-            self.render_settings_pane(cx)
+            self.render_settings_pane((available_content_width / zoom).min(content_max_width), cx)
         };
         let sidebar_layout = (active == SettingsPane::Sidebar).then(|| {
             self.render_sidebar_settings_layout(
@@ -451,7 +451,11 @@ impl NativeRoot {
             .into_any_element()
     }
 
-    pub(super) fn render_settings_pane(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_settings_pane(
+        &mut self,
+        content_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         match self.settings_page.pane {
             SettingsPane::General => Some(self.render_general_settings(cx)),
             SettingsPane::Usage => Some(self.render_usage_settings(cx)),
@@ -459,7 +463,7 @@ impl NativeRoot {
             SettingsPane::Appearance => Some(self.render_appearance_settings(cx)),
             SettingsPane::Sidebar => None,
             SettingsPane::Account => Some(self.render_account_settings(cx)),
-            SettingsPane::Remote => Some(self.render_remote_settings(cx)),
+            SettingsPane::Remote => Some(self.render_remote_settings(content_width, cx)),
             SettingsPane::Notifications => Some(self.render_notifications_settings(cx)),
             SettingsPane::Terminal => Some(self.render_terminal_settings(cx)),
             SettingsPane::Shortcuts => Some(self.render_shortcuts_settings(cx)),

@@ -487,7 +487,11 @@ impl RemoteClient {
         }
     }
 
-    fn current_computer_snapshot(&self, computer_id: &str, cx: &App) -> Option<Computer> {
+    pub(super) fn current_computer_snapshot(
+        &self,
+        computer_id: &str,
+        cx: &App,
+    ) -> Option<Computer> {
         state(&self.app_store, cx)
             .read(cx)
             .computers
