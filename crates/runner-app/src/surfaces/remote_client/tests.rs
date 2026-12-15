@@ -19753,6 +19753,8 @@ fn settings_graph_hover_routes_pair_actions_and_narrow_layout_follow_the_same_pe
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
         let node = visual.debug_bounds("REMOTE_TOPOLOGY_PEER").unwrap();
         let row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
+        assert!(visual.debug_bounds("REMOTE_DEVICES_EMPTY").is_none());
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").is_none());
         let trigger = visual.debug_bounds("REMOTE_COMPUTER_MENU_TRIGGER").unwrap();
         window
             .read_with(&cx, |root, cx| {
@@ -19884,6 +19886,7 @@ fn topology_incoming_only_routes_are_read_only_and_overflow_scrolls_to_devices()
     cx.run_until_parked();
     assert!(visual.debug_bounds("REMOTE_TOPOLOGY_PEER").is_none());
     assert!(visual.debug_bounds("REMOTE_TOPOLOGY_OFFLINE").is_some());
+    assert!(visual.debug_bounds("REMOTE_DEVICES_EMPTY").is_none());
     let more = visual.debug_bounds("REMOTE_TOPOLOGY_MORE").unwrap();
     visual.simulate_click(more.center(), Default::default());
     visual.update(|window, cx| window.simulate_next_frame(cx));

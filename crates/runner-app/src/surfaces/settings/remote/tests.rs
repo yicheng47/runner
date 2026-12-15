@@ -104,6 +104,15 @@ fn every_status_renders_in_both_languages_and_themes() {
                     assert!(visual.debug_bounds("REMOTE_STATUS_CARD").is_some());
                     assert!(visual.debug_bounds("REMOTE_ROUTES_CARD").is_some());
                     assert!(visual.debug_bounds("REMOTE_DEVICES").is_some());
+                    let host = visual.debug_bounds("REMOTE_TOPOLOGY_HOST").unwrap();
+                    let pair = visual.debug_bounds("REMOTE_TOPOLOGY_PAIR_SLOT").unwrap();
+                    let add = visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").unwrap();
+                    assert!(pair.right() < host.left() && host.right() < add.left());
+                    assert_eq!(pair.center().y, host.center().y);
+                    assert_eq!(add.center().y, host.center().y);
+                    let guidance = visual.debug_bounds("REMOTE_DEVICES_EMPTY").unwrap();
+                    let order = visual.debug_bounds("REMOTE_PRIORITY_BAR").unwrap();
+                    assert!(guidance.top() >= order.bottom());
                     assert_eq!(
                         visual.debug_bounds("REMOTE_RELAY_SIGNED_OUT").is_some(),
                         !signed_in && !waiting
@@ -206,6 +215,10 @@ fn every_status_renders_in_both_languages_and_themes() {
                 cx.run_until_parked();
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
                 let card = visual.debug_bounds("REMOTE_RELAY_SIGNED_OUT").unwrap();
+                assert!(visual.debug_bounds("REMOTE_TOPOLOGY_SUMMARY").is_some());
+                assert!(visual.debug_bounds("REMOTE_TOPOLOGY_PAIR_SLOT").is_none());
+                assert!(visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").is_none());
+                assert!(visual.debug_bounds("REMOTE_DEVICES_EMPTY").is_some());
                 for selector in ["REMOTE_SIGN_IN", "REMOTE_ACCOUNT_LINK"] {
                     let link = visual.debug_bounds(selector).unwrap();
                     assert!(
@@ -771,18 +784,36 @@ fn this_computer_card_shows_fingerprint_copy_and_pair_a_device_state() {
                     Some("630d cd29 66c4 3366 9112")
                 );
 
-                let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
-                visual.simulate_click(pair_btn.center(), Default::default());
+                let add = visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").unwrap();
+                visual.simulate_click(add.center(), Default::default());
                 cx.run_until_parked();
-                window
-                    .read_with(&cx, |root, _| {
-                        assert_eq!(
-                            root.settings_page.remote.pair_device.is_some(),
-                            can_pair,
-                            "{locale:?}"
-                        );
-                    })
-                    .unwrap();
+                assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+                visual.simulate_keystrokes("escape");
+                cx.run_until_parked();
+                assert!(visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_none());
+                for selector in ["REMOTE_TOPOLOGY_PAIR_SLOT", "REMOTE_PAIR_DEVICE"] {
+                    let pair_btn = visual.debug_bounds(selector).unwrap();
+                    visual.simulate_click(pair_btn.center(), Default::default());
+                    cx.run_until_parked();
+                    window
+                        .read_with(&cx, |root, _| {
+                            assert_eq!(
+                                root.settings_page.remote.pair_device.is_some(),
+                                can_pair,
+                                "{locale:?} {selector}"
+                            );
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_some(),
+                        can_pair
+                    );
+                    if can_pair {
+                        visual.simulate_keystrokes("escape");
+                        cx.run_until_parked();
+                        assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none());
+                    }
+                }
             }
         });
     }

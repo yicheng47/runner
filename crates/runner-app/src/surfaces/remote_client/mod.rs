@@ -1124,7 +1124,29 @@ impl RemoteClient {
             .border_color(theme::border())
             .bg(theme::panel())
             .overflow_hidden()
-            .child(default_order_bar);
+            .child(default_order_bar)
+            .when(peers.is_empty(), |table| {
+                table.child(
+                    div()
+                        .debug_selector(|| "REMOTE_DEVICES_EMPTY".into())
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .px_4()
+                        .py_5()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .text_size(theme::text_meta())
+                        .text_color(theme::muted())
+                        .child(icon("monitor.svg", theme::faint()).size(rems(15. / 16.)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .child(crate::i18n::text("remote.devices_empty")),
+                        ),
+                )
+            });
         for peer in peers {
             let row = &peer.row;
             let link = peer.link;

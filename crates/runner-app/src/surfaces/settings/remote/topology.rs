@@ -57,9 +57,15 @@ struct Node {
 struct Edge {
     from: (f32, f32),
     to: (f32, f32),
-    route: RouteKind,
-    state: LinkState,
+    style: EdgeStyle,
     direction: Option<Access>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeStyle {
+    Link(RouteKind, LinkState),
+    Pair,
+    Add,
 }
 
 struct TopologyLayout {
@@ -68,6 +74,7 @@ struct TopologyLayout {
     height: f32,
     host: Rect,
     relay: Option<Rect>,
+    slots: Option<[Rect; 2]>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     offline: Vec<usize>,
@@ -80,11 +87,17 @@ impl TopologyLayout {
         } else {
             (156., self.host)
         };
-        [
-            Rect::centered(14. + left_width / 2., 19., left_width, 18.),
-            Rect::centered(middle.x + middle.w / 2., 19., 110., 18.),
-            Rect::centered(self.width - 92., 19., 156., 18.),
-        ]
+        let heading = |x, w| Rect {
+            x,
+            y: 10.,
+            w,
+            h: 18.,
+        };
+        let [left, right] = match self.slots {
+            Some(slots) => slots.map(|slot| heading(slot.x, slot.w)),
+            None => [heading(14., left_width), heading(self.width - 170., 156.)],
+        };
+        [left, heading(middle.x + middle.w / 2. - 55., 110.), right]
     }
 }
 
@@ -108,15 +121,14 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
         (true, true) if offline.is_empty() => Mode::Empty,
         _ => Mode::AllOffline,
     };
-    let height = match mode {
-        _ if width < 560. => 32.,
-        Mode::Empty => 112.,
-        Mode::AllOffline => 62.,
-        _ => 248.,
+    let (height, center) = match mode {
+        _ if width < 560. => (32., 16.),
+        Mode::Empty => (172., 94.),
+        Mode::AllOffline => (62., 31.),
+        _ => (248., 132.),
     };
     let compact = width < 720.;
     let margin = if compact { 12. } else { 18. };
-    let center = if height == 248. { 132. } else { height / 2. };
     let host_w = if compact { 126. } else { 146. };
     let host_h = if mode == Mode::AllOffline { 50. } else { 96. };
     let peer_w = (width * 0.2).clamp(116., 160.);
@@ -126,11 +138,31 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
         height,
         host: Rect::centered(width / 2., center, host_w, host_h),
         relay: None,
+        slots: None,
         nodes: Vec::new(),
         edges: Vec::new(),
         offline,
     };
-    if width < 560. || matches!(mode, Mode::Empty | Mode::AllOffline) {
+    if width < 560. || mode == Mode::AllOffline {
+        return layout;
+    }
+    if mode == Mode::Empty {
+        let w = (layout.host.x - 36.).clamp(168., 224.);
+        let left = Rect::centered(margin + w / 2., center, w, 66.);
+        let right = Rect::centered(width - margin - w / 2., center, w, 66.);
+        layout.slots = Some([left, right]);
+        layout.edges.push(Edge {
+            from: (layout.host.x, center),
+            to: (left.right(), center),
+            style: EdgeStyle::Pair,
+            direction: Some(Access::Incoming),
+        });
+        layout.edges.push(Edge {
+            from: (layout.host.right(), center),
+            to: (right.x, center),
+            style: EdgeStyle::Add,
+            direction: Some(Access::Outgoing),
+        });
         return layout;
     }
     if mode == Mode::DirectOnly {
@@ -155,8 +187,7 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
         layout.edges.push(Edge {
             from: (host.right(), center),
             to: (badge.x, center),
-            route: RouteKind::Relay,
-            state: LinkState::Active,
+            style: EdgeStyle::Link(RouteKind::Relay, LinkState::Active),
             direction: None,
         });
     }
@@ -210,8 +241,7 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
                 layout.edges.push(Edge {
                     from,
                     to,
-                    route: link.route,
-                    state: link.state,
+                    style: EdgeStyle::Link(link.route, link.state),
                     direction: Some(link.access),
                 });
             }
@@ -239,7 +269,12 @@ fn tone(route: RouteKind, state: LinkState) -> Hsla {
     }
 }
 
-fn paint_graph(bounds: Bounds<Pixels>, layout: &TopologyLayout, window: &mut Window) {
+fn paint_graph(
+    bounds: Bounds<Pixels>,
+    layout: &TopologyLayout,
+    can_pair: bool,
+    window: &mut Window,
+) {
     let scale = f32::from(window.rem_size()) / 16.;
     let p = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
     let mut dots = PathBuilder::fill();
@@ -257,11 +292,17 @@ fn paint_graph(bounds: Bounds<Pixels>, layout: &TopologyLayout, window: &mut Win
     }
     for edge in &layout.edges {
         let ((x, y), (u, v)) = (edge.from, edge.to);
-        let color = tone(edge.route, edge.state);
+        let color = match edge.style {
+            EdgeStyle::Link(route, state) => tone(route, state),
+            EdgeStyle::Pair if can_pair => theme::accent(),
+            EdgeStyle::Pair | EdgeStyle::Add => theme::muted(),
+        };
         let mut path = PathBuilder::stroke(px(1.55 * scale));
-        path = match edge.state {
-            LinkState::Reconnecting => path.dash_array(&[px(6. * scale), px(4. * scale)]),
-            LinkState::Revoked | LinkState::Unpaired | LinkState::Online => {
+        path = match edge.style {
+            EdgeStyle::Pair | EdgeStyle::Add | EdgeStyle::Link(_, LinkState::Reconnecting) => {
+                path.dash_array(&[px(6. * scale), px(4. * scale)])
+            }
+            EdgeStyle::Link(_, LinkState::Revoked | LinkState::Unpaired | LinkState::Online) => {
                 path.dash_array(&[px(1.8 * scale), px(3.2 * scale)])
             }
             _ => path,
@@ -323,6 +364,119 @@ fn overflow(peer: &SettingsPeer, count: usize, offline: bool) -> gpui::Stateful<
         .on_click(move |_, window, cx| {
             anchor.scroll_to(window, cx);
             window.on_next_frame(|window, _| window.refresh());
+        })
+}
+
+fn empty_slot(pair: bool, can_pair: bool, cx: &Context<NativeRoot>) -> gpui::Stateful<gpui::Div> {
+    let enabled = !pair || can_pair;
+    let accent = pair && can_pair;
+    let (selector, title, subtitle, icon) = if pair {
+        (
+            "REMOTE_TOPOLOGY_PAIR_SLOT",
+            "remote.pair_slot",
+            if enabled {
+                "remote.pair_slot_detail"
+            } else {
+                "remote.pair_slot_off"
+            },
+            "qr-code.svg",
+        )
+    } else {
+        (
+            "REMOTE_TOPOLOGY_ADD_SLOT",
+            "remote.add_slot",
+            "remote.add_slot_detail",
+            "plus.svg",
+        )
+    };
+    div()
+        .id(title)
+        .debug_selector(move || selector.into())
+        .rounded_lg()
+        .border_1()
+        .border_dashed()
+        .border_color(if accent {
+            theme::surface_border(theme::accent())
+        } else {
+            theme::border_strong()
+        })
+        .bg(theme::panel())
+        .flex()
+        .items_center()
+        .px_3()
+        .gap(rems(10. / 16.))
+        .child(
+            div()
+                .size(rems(32. / 16.))
+                .flex_none()
+                .rounded_md()
+                .bg(if accent {
+                    theme::surface_bg(theme::accent())
+                } else {
+                    theme::raised()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(glyph(
+                    icon,
+                    16.,
+                    if accent {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    },
+                )),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(theme::text_ui())
+                        .line_height(rems(15. / 16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if enabled {
+                            theme::text()
+                        } else {
+                            theme::muted()
+                        })
+                        .child(crate::i18n::text(title)),
+                )
+                .child(
+                    div()
+                        .text_size(theme::text_caption())
+                        .line_height(rems(13. / 16.))
+                        .text_color(theme::muted())
+                        .child(crate::i18n::text(subtitle)),
+                ),
+        )
+        .when(!enabled, |el| {
+            el.tooltip(|_, cx| {
+                runner_app::ui::tooltip::tooltip_view(
+                    crate::i18n::text("remote.reachable_off_detail"),
+                    cx,
+                )
+            })
+        })
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .tab_index(0)
+                .hover(move |el| {
+                    el.border_color(if pair { theme::accent() } else { theme::text() })
+                        .bg(theme::surface_selected())
+                })
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    if pair {
+                        root.remote_open_pair_device(window, cx);
+                    } else {
+                        root.remote_client.settings_add_computer(window, cx);
+                    }
+                }))
         })
 }
 
@@ -602,7 +756,7 @@ impl NativeRoot {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| paint_graph(bounds, &paint, window),
+                    move |bounds, _, window, _| paint_graph(bounds, &paint, can_pair, window),
                 )
                 .absolute()
                 .inset_0(),
@@ -612,68 +766,18 @@ impl NativeRoot {
                 &host_display_name(status),
                 mode == Mode::AllOffline,
             )));
-        if mode == Mode::Empty {
-            for (left, label) in [(true, "remote.pair_slot"), (false, "remote.add_slot")] {
-                let enabled = !left || can_pair;
-                graph = graph.child(
-                    Rect::centered(
-                        if left {
-                            layout.host.x / 2.
-                        } else {
-                            w - layout.host.x / 2.
-                        },
-                        56.,
-                        (layout.host.x - 28.).min(188.),
-                        54.,
-                    )
-                    .place(
-                        div()
-                            .id(label)
-                            .debug_selector(move || {
-                                if left {
-                                    "REMOTE_TOPOLOGY_PAIR_SLOT".into()
-                                } else {
-                                    "REMOTE_TOPOLOGY_ADD_SLOT".into()
-                                }
-                            })
-                            .border_1()
-                            .border_dashed()
-                            .border_color(theme::border_strong())
-                            .rounded_lg()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(theme::text_ui())
-                            .text_color(if enabled {
-                                theme::accent()
-                            } else {
-                                theme::muted()
-                            })
-                            .child(crate::i18n::text(label))
-                            .when(!enabled, |el| {
-                                el.tooltip(|_, cx| {
-                                    runner_app::ui::tooltip::tooltip_view(
-                                        crate::i18n::text("remote.reachable_off_detail"),
-                                        cx,
-                                    )
-                                })
-                            })
-                            .when(enabled, |el| {
-                                el.cursor_pointer()
-                                    .hover(|el| el.bg(theme::surface_selected()))
-                                    .on_click(cx.listener(move |root, _, window, cx| {
-                                        if left {
-                                            root.remote_open_pair_device(window, cx);
-                                        } else {
-                                            root.remote_client.settings_add_computer(window, cx);
-                                        }
-                                    }))
-                            }),
-                    ),
-                );
-            }
-        } else if mode != Mode::AllOffline {
+        if let Some([left, right]) = layout.slots {
+            graph = graph
+                .child(left.place(empty_slot(true, can_pair, cx)))
+                .child(right.place(empty_slot(false, can_pair, cx)));
+        }
+        if mode != Mode::AllOffline {
             let labels = match mode {
+                Mode::Empty => [
+                    "remote.incoming_direct",
+                    "remote.host_heading",
+                    "remote.connect_to_another",
+                ],
                 Mode::DirectOnly => [
                     "remote.incoming_direct",
                     "remote.host_heading",
@@ -691,11 +795,12 @@ impl NativeRoot {
                 ],
             };
             for (i, (rect, label)) in layout.headings().into_iter().zip(labels).enumerate() {
-                let color = if i == 0 && mode == Mode::Balanced {
-                    theme::accent()
-                } else {
-                    theme::muted()
-                };
+                let color =
+                    if i == 0 && (mode == Mode::Balanced || (mode == Mode::Empty && can_pair)) {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    };
                 graph = graph.child(
                     rect.place(div())
                         .truncate()
@@ -851,7 +956,16 @@ impl NativeRoot {
         let active = links.iter().filter(|link| link.connected()).count();
         let attention = links.iter().filter(|link| link.attention()).count();
         let (reach, detail, base, _) = status_card_copy(status, &host);
-        let summary = if attention == 1 {
+        let direct_ready = matches!(status.lan, LanListenerStatus::Listening { .. })
+            || matches!(status.tailscale, TailscaleListenerStatus::Listening { .. });
+        let can_pair = !self.settings_page.remote.busy
+            && (direct_ready
+                || (account::signed_in(status) && !matches!(status.state, RemoteState::Paused)));
+        let summary = if links.is_empty()
+            && (direct_ready || matches!(status.state, RemoteState::Connected { .. }))
+        {
+            crate::i18n::text("remote.ready_to_pair").to_owned()
+        } else if attention == 1 {
             crate::i18n::text("remote.one_needs_attention").to_owned()
         } else if attention > 1 {
             tr(
@@ -872,7 +986,9 @@ impl NativeRoot {
         } else {
             base
         };
-        let subtitle = if links.is_empty() || width < 560. {
+        let subtitle = if links.is_empty() && width >= 560. {
+            tr("remote.no_devices_paired", &[("reach", &reach)])
+        } else if width < 560. {
             reach.to_string()
         } else {
             breakdown(&links)
@@ -882,10 +998,6 @@ impl NativeRoot {
         remote.fingerprint_copy.update(cx, |button, cx| {
             button.set_value((!fingerprint.is_empty()).then(|| fingerprint.clone()), cx)
         });
-        let can_pair = !remote.busy
-            && (matches!(status.lan, LanListenerStatus::Listening { .. })
-                || matches!(status.tailscale, TailscaleListenerStatus::Listening { .. })
-                || (account::signed_in(status) && !matches!(status.state, RemoteState::Paused)));
         let root = cx.entity();
         let mut header = div()
             .flex()
@@ -1020,14 +1132,42 @@ mod tests {
     }
 
     #[test]
-    fn empty_offline_and_narrow_graphs_do_not_draw_live_edges() {
+    fn empty_layout_has_only_directional_pair_and_add_slots() {
+        for width in [560., 640., 719., 720., 760., 792.] {
+            let empty = compute_topology_layout(&[], width);
+            assert_eq!(empty.mode, Mode::Empty);
+            assert!(empty.nodes.is_empty() && empty.relay.is_none() && empty.offline.is_empty());
+            assert_eq!(empty.height, 172.);
+            assert_eq!((empty.host.y, empty.host.h), (46., 96.));
+            let [pair, add] = empty.slots.unwrap();
+            assert_eq!(pair.w, add.w);
+            assert!((168. ..=224.).contains(&pair.w));
+            assert_eq!((pair.y, pair.h), (61., 66.));
+            assert_eq!((add.y, add.h), (61., 66.));
+            assert_eq!(empty.edges.len(), 2);
+            let incoming = empty.edges[0];
+            let outgoing = empty.edges[1];
+            assert_eq!(incoming.style, EdgeStyle::Pair);
+            assert_eq!(incoming.direction, Some(Access::Incoming));
+            assert_eq!(incoming.from, (empty.host.x, 94.));
+            assert_eq!(incoming.to, (pair.right(), 94.));
+            assert_eq!(outgoing.style, EdgeStyle::Add);
+            assert_eq!(outgoing.direction, Some(Access::Outgoing));
+            assert_eq!(outgoing.from, (empty.host.right(), 94.));
+            assert_eq!(outgoing.to, (add.x, 94.));
+        }
+        let narrow = compute_topology_layout(&[], 559.);
+        assert_eq!(narrow.height, 32.);
+        assert!(narrow.slots.is_none() && narrow.edges.is_empty());
+    }
+
+    #[test]
+    fn offline_and_narrow_graphs_do_not_draw_live_edges() {
         let mut peer = link(RouteKind::Lan, Access::Incoming, LinkState::Offline);
-        let empty = compute_topology_layout(&[], 760.);
-        assert_eq!(empty.mode, Mode::Empty);
-        assert!(empty.nodes.is_empty() && empty.relay.is_none() && empty.height < 120.);
         let offline = compute_topology_layout(&[peer; 7], 760.);
         assert_eq!(offline.mode, Mode::AllOffline);
         assert_eq!(offline.offline.len(), 7);
+        assert!(offline.slots.is_none());
         assert!(offline.edges.is_empty() && offline.height < 70.);
         peer.state = LinkState::Active;
         let small = compute_topology_layout(&[peer], 559.);
@@ -1062,7 +1202,10 @@ mod tests {
         assert_eq!(mixed.edges[0].to.0, mixed.relay.unwrap().x);
         assert_eq!(mixed.edges[1].from.0, mixed.host.x);
         assert_eq!(mixed.edges[2].from.0, mixed.relay.unwrap().right());
-        assert_eq!(mixed.edges[1].route, RouteKind::Tailscale);
+        assert_eq!(
+            mixed.edges[1].style,
+            EdgeStyle::Link(RouteKind::Tailscale, LinkState::Active)
+        );
     }
 
     #[test]
@@ -1092,10 +1235,18 @@ mod tests {
             assert!(wing[..3].iter().all(|n| links[n.peer].attention()));
         }
         assert_eq!(layout.edges.len(), 7);
-        for edges in layout.edges[1..].as_chunks::<3>().0 {
-            assert_eq!(edges[0].state, LinkState::Degraded);
-            assert_eq!(edges[1].state, LinkState::Reconnecting);
-            assert_eq!(edges[2].state, LinkState::Revoked);
+        for (edges, route) in layout.edges[1..]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip([RouteKind::Lan, RouteKind::Relay])
+        {
+            assert_eq!(edges[0].style, EdgeStyle::Link(route, LinkState::Degraded));
+            assert_eq!(
+                edges[1].style,
+                EdgeStyle::Link(route, LinkState::Reconnecting)
+            );
+            assert_eq!(edges[2].style, EdgeStyle::Link(route, LinkState::Revoked));
         }
     }
 
@@ -1111,9 +1262,8 @@ mod tests {
                         links.extend(vec![link(right, Access::Both, LinkState::Active); b]);
                         let layout = compute_topology_layout(&links, width);
                         let mut boxes = vec![layout.host];
-                        if !layout.nodes.is_empty() {
-                            boxes.extend(layout.headings());
-                        }
+                        boxes.extend(layout.headings());
+                        boxes.extend(layout.slots.into_iter().flatten());
                         if let Some(badge) = layout.relay {
                             assert_eq!(badge.w < 40., width < 720.);
                             boxes.push(badge);

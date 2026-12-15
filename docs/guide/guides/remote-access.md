@@ -10,6 +10,8 @@ Settings places **Remote access** under **Remote**, and **Account** under **Syst
 
 The map at the top of **Settings → Remote access** shows this computer and its connections. Green lines show LAN, cyan lines show Tailscale, and relay connections pass through the cloud. Arrows show which device can open the other. A device with access both ways appears once, on the direct route when both direct and relay links are active. The number in milliseconds is the measured round trip. Click the shortened fingerprint to copy the full value.
 
+When no devices are listed, choose **Pair a phone or Mac** to let another device open this computer with a QR code or five-minute link. If pairing is unavailable, turn on an incoming route first. To open a different computer from here, choose **Add a computer** and paste its pairing link.
+
 Hover over a device to highlight its row in **Computers and phones**. Click the device to see its routes or pair it. Amber indicates a slow connection, a failed direct route or a reconnect attempt. Click the warning to see details. If access was revoked, verify the fingerprint before choosing **Re-pair**. Offline devices sit below the map. Click an overflow count to jump to the remaining devices in the list. In a narrow window, a summary replaces the map.
 
 ## Direct routes (LAN and Tailscale) and route priority
