@@ -1007,7 +1007,9 @@ impl NativeRoot {
             .overflow_hidden()
             .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
             .border(runner_app::ui::work_card::island_hairline(window))
-            .border_color(runner_app::ui::work_card::island_border_color(focused))
+            .border_color(runner_app::ui::work_card::island_border_color(
+                focused, window,
+            ))
             .bg(pane_bg)
             .map(|island| {
                 #[cfg(test)]

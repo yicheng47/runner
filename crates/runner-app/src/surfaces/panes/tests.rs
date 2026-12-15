@@ -9246,7 +9246,11 @@ fn runner_light_session_pane_blends_with_cream_terminal_while_launcher_stays_coo
     );
     assert_eq!(
         crate::theme_snapshot::recorded_border("PANE_ISLAND_FOCUSED"),
-        Some(runner_app::ui::work_card::island_border_color(true))
+        Some(
+            visual.update(|window, _| {
+                runner_app::ui::work_card::island_border_color(true, window)
+            })
+        )
     );
     assert!(visual.debug_bounds("SIDEBAR_NEW_TAB").is_some());
     assert_eq!(
@@ -9288,7 +9292,11 @@ fn runner_light_session_pane_blends_with_cream_terminal_while_launcher_stays_coo
     );
     assert_eq!(
         crate::theme_snapshot::recorded_border("PANE_ISLAND_FOCUSED"),
-        Some(runner_app::ui::work_card::island_border_color(true))
+        Some(
+            visual.update(|window, _| {
+                runner_app::ui::work_card::island_border_color(true, window)
+            })
+        )
     );
     assert_eq!(
         crate::theme_snapshot::recorded_text("SIDEBAR_NEW_TAB_ICON"),

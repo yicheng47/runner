@@ -40,12 +40,20 @@ pub fn island_inner_corner_radius(window: &Window) -> Pixels {
 }
 
 /// Subtle translucent outer rim for workspace islands, brighter on the focused pane.
-pub fn island_border_color(focused: bool) -> Hsla {
+pub fn island_border_color_for_scale(focused: bool, scale_factor: f32) -> Hsla {
+    // The alphas are tuned for Retina's 0.5 pt hairline. A coarser device pixel is a wider
+    // line, so its alpha drops in proportion to keep the rim's visual weight (#1705).
+    let weight = (0.5 / f32::from(island_hairline_for_scale(scale_factor))).min(1.);
     if theme::active_variant().is_light() {
-        theme::with_alpha(theme::text(), if focused { 0.22 } else { 0.10 })
+        theme::with_alpha(theme::text(), weight * if focused { 0.22 } else { 0.10 })
     } else {
-        theme::with_alpha(gpui::white(), if focused { 0.25 } else { 0.10 })
+        theme::with_alpha(gpui::white(), weight * if focused { 0.25 } else { 0.10 })
     }
+}
+
+/// The island rim color on `window`.
+pub fn island_border_color(focused: bool, window: &Window) -> Hsla {
+    island_border_color_for_scale(focused, window.scale_factor())
 }
 
 pub fn work_card(collapsed_sidebar: bool, window: &Window) -> Div {
@@ -64,7 +72,7 @@ pub fn work_card(collapsed_sidebar: bool, window: &Window) -> Div {
         .flex_col()
         .rounded(rems(ISLAND_CORNER_RADIUS / 16.))
         .border(island_hairline(window))
-        .border_color(island_border_color(false))
+        .border_color(island_border_color(false, window))
         .bg(theme::bg())
         .overflow_hidden()
 }
@@ -115,12 +123,12 @@ mod tests {
         ] {
             theme::set_active_variant(dark);
             assert_eq!(
-                island_border_color(true),
+                island_border_color_for_scale(true, 2.0),
                 theme::with_alpha(gpui::white(), 0.25),
                 "{dark:?}"
             );
             assert_eq!(
-                island_border_color(false),
+                island_border_color_for_scale(false, 2.0),
                 theme::with_alpha(gpui::white(), 0.10),
                 "{dark:?}"
             );
@@ -132,15 +140,35 @@ mod tests {
         ] {
             theme::set_active_variant(light);
             assert_eq!(
-                island_border_color(true),
+                island_border_color_for_scale(true, 2.0),
                 theme::with_alpha(theme::text(), 0.22),
                 "{light:?}"
             );
             assert_eq!(
-                island_border_color(false),
+                island_border_color_for_scale(false, 2.0),
                 theme::with_alpha(theme::text(), 0.10),
                 "{light:?}"
             );
+        }
+    }
+
+    #[test]
+    fn island_border_color_keeps_retina_weight_on_coarser_device_pixels() {
+        let _guard = crate::theme_snapshot::ThemeGuard::new();
+
+        for variant in [
+            theme::ThemeVariant::Carbon,
+            theme::ThemeVariant::RunnerLight,
+        ] {
+            theme::set_active_variant(variant);
+            for focused in [true, false] {
+                let retina = island_border_color_for_scale(focused, 2.0).a;
+                let alpha = |scale| island_border_color_for_scale(focused, scale).a;
+                assert_eq!(alpha(1.0), retina * 0.5, "{variant:?} focused={focused}");
+                assert_eq!(alpha(1.5), retina * 0.75, "{variant:?} focused={focused}");
+                assert_eq!(alpha(0.5), retina * 0.5, "{variant:?} focused={focused}");
+                assert_eq!(alpha(3.0), retina, "{variant:?} focused={focused}");
+            }
         }
     }
 }

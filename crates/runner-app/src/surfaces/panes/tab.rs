@@ -427,7 +427,9 @@ impl NativeRoot {
                 .flex_col()
                 .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
                 .border(runner_app::ui::work_card::island_hairline(window))
-                .border_color(runner_app::ui::work_card::island_border_color(false))
+                .border_color(runner_app::ui::work_card::island_border_color(
+                    false, window,
+                ))
                 .bg(theme::bg())
                 .map(|page| {
                     #[cfg(test)]

@@ -1333,7 +1333,9 @@ impl NativeRoot {
                 panel
                     .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
                     .border(hairline)
-                    .border_color(runner_app::ui::work_card::island_border_color(false))
+                    .border_color(runner_app::ui::work_card::island_border_color(
+                        false, window,
+                    ))
                     .bg(theme::bg())
             })
             .when(!chat_card && !sheet && border_on && !maximized, |panel| {
