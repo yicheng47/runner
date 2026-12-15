@@ -3882,35 +3882,489 @@ mod tests {
         }
         assert!(cell_is_chinese('中', None));
         assert!(cell_is_chinese('中', Some(&['\u{e0100}'])));
+        assert!(!cell_is_chinese('中', Some(&['\u{fe0f}'])));
+        assert!(!cell_is_chinese('！', Some(&['\u{fe0f}'])));
         assert!(!cell_is_chinese('〰', Some(&['\u{fe0f}'])));
         assert!(!cell_is_chinese('〰', None));
 
-        let base = text_presentation_font(&gpui::font("Base Mono"));
-        let symbol = text_presentation_font(&base);
-        let cjk = text_presentation_font(&gpui::font("Songti SC"));
+        // Use distinct Font values so base vs symbol vs cjk routing is
+        // verified on every platform regardless of TERMINAL_SYMBOL_FALLBACKS.
+        let base = gpui::font("Base Mono");
+        let symbol = gpui::font("Symbol Mono");
+        let cjk = gpui::font("Songti SC");
         let cjk_cell = |c: char, wide, zerowidth| {
             cell_font_for(c, wide, zerowidth, &base, &symbol, Some(&cjk))
         };
 
-        assert_eq!(cjk_cell('中', true, None), &cjk);
+        for ch in [
+            '中',
+            '漢',
+            '𠀀',
+            '\u{323b0}',
+            '，',
+            '。',
+            '、',
+            '《',
+            '》',
+            '【',
+            '】',
+            '！',
+            '？',
+            '￥',
+            '︐',
+            '︰',
+            '\u{2e80}',
+            '\u{2f00}',
+            '\u{3000}',
+            '〇',
+        ] {
+            assert_eq!(cjk_cell(ch, true, None), &cjk, "{ch:?}");
+        }
         assert_eq!(cjk_cell('中', true, Some(&['\u{e0100}'])), &cjk);
-        assert_eq!(cjk_cell('𠀀', true, None), &cjk);
-        assert_eq!(cjk_cell('\u{323b0}', true, None), &cjk);
+        assert_eq!(cjk_cell('中', true, Some(&['\u{fe0e}'])), &cjk);
+        // Emoji presentation on a Han or Chinese punctuation cell drops back
+        // to base_font so color emoji rendering is preserved.
+        assert_eq!(cjk_cell('中', true, Some(&['\u{fe0f}'])), &base);
+        assert_eq!(cjk_cell('！', true, Some(&['\u{fe0f}'])), &base);
 
-        // Kana, Hangul, emoji, fullwidth Latin, and Latin keep the font chain
-        // they had before the Chinese fallback existed, even when the selected
-        // font covers them.
+        // Kana, Hangul, emoji, fullwidth Latin, Nerd Font icons, and Latin
+        // keep the font chain they had before the Chinese fallback existed,
+        // even when the selected font covers them.
         assert_eq!(cjk_cell('あ', true, None), &base);
+        assert_eq!(cjk_cell('ア', true, None), &base);
         assert_eq!(cjk_cell('ｱ', false, None), &symbol);
         assert_eq!(cjk_cell('가', true, Some(&['\u{302e}'])), &base);
+        assert_eq!(cjk_cell('한', true, None), &base);
         assert_eq!(cjk_cell('🚀', true, None), &base);
         assert_eq!(cjk_cell('Ａ', true, None), &base);
+        assert_eq!(cjk_cell('ｚ', true, None), &base);
         assert_eq!(cjk_cell('〰', true, Some(&['\u{fe0f}'])), &base);
+        assert_eq!(cjk_cell('\u{e0b0}', false, None), &symbol);
+        assert_eq!(cjk_cell('\u{f07c}', false, None), &symbol);
+        assert_eq!(cjk_cell('\u{f418}', false, None), &symbol);
         assert_eq!(cjk_cell('a', false, None), &base);
 
         // Without a selected fallback a Chinese cell still uses the original
         // chain instead of silently dropping its text-presentation font.
         assert_eq!(cell_font_for('中', true, None, &base, &symbol, None), &base);
+        assert_eq!(
+            cell_font_for('\u{302a}', false, None, &base, &symbol, None),
+            &symbol
+        );
+    }
+
+    #[test]
+    fn chinese_fallback_routes_cells_preserves_grid_and_invalidates_cached_viewport() {
+        use std::borrow::Cow;
+        use std::sync::Mutex;
+
+        use gpui::{Bounds, Font, FontFallbacks, FontId, FontStyle, FontWeight, TestAppContext};
+
+        struct RecordingCjkTextSystem {
+            fonts: Mutex<Vec<Font>>,
+            layouts: Mutex<Vec<(String, Vec<Font>)>>,
+        }
+
+        impl RecordingCjkTextSystem {
+            fn new() -> Self {
+                Self {
+                    fonts: Mutex::new(Vec::new()),
+                    layouts: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn take_layouts(&self) -> Vec<(String, Vec<Font>)> {
+                std::mem::take(&mut *self.layouts.lock().unwrap())
+            }
+
+            fn font_for_id(&self, id: FontId) -> Font {
+                self.fonts.lock().unwrap()[id.0 - 1].clone()
+            }
+        }
+
+        impl gpui::PlatformTextSystem for RecordingCjkTextSystem {
+            fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn all_font_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
+                let mut fonts = self.fonts.lock().unwrap();
+                if let Some(index) = fonts.iter().position(|existing| existing == descriptor) {
+                    return Ok(FontId(index + 1));
+                }
+                fonts.push(descriptor.clone());
+                Ok(FontId(fonts.len()))
+            }
+            fn font_metrics(&self, font_id: FontId) -> gpui::FontMetrics {
+                gpui::NoopTextSystem::new().font_metrics(font_id)
+            }
+            fn typographic_bounds(
+                &self,
+                font_id: FontId,
+                glyph_id: gpui::GlyphId,
+            ) -> anyhow::Result<Bounds<f32>> {
+                gpui::NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+            }
+            fn advance(
+                &self,
+                font_id: FontId,
+                glyph_id: gpui::GlyphId,
+            ) -> anyhow::Result<gpui::Size<f32>> {
+                // Give CJK fallback fonts a wider advance than base_font so any
+                // accidental grid measurement against cjk_font would shift the grid.
+                let is_cjk = self
+                    .fonts
+                    .lock()
+                    .unwrap()
+                    .get(font_id.0.saturating_sub(1))
+                    .and_then(|font| font.fallbacks.as_ref())
+                    .is_some_and(|fb| {
+                        fb.fallback_list()
+                            .first()
+                            .is_some_and(|first| first == "Songti SC" || first == "Kaiti SC")
+                    });
+                if is_cjk {
+                    Ok(gpui::size(1500., 0.))
+                } else {
+                    gpui::NoopTextSystem::new().advance(font_id, glyph_id)
+                }
+            }
+            fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<gpui::GlyphId> {
+                gpui::NoopTextSystem::new().glyph_for_char(font_id, ch)
+            }
+            fn glyph_raster_bounds(
+                &self,
+                params: &gpui::RenderGlyphParams,
+            ) -> anyhow::Result<Bounds<gpui::DevicePixels>> {
+                gpui::NoopTextSystem::new().glyph_raster_bounds(params)
+            }
+            fn rasterize_glyph(
+                &self,
+                params: &gpui::RenderGlyphParams,
+                raster_bounds: Bounds<gpui::DevicePixels>,
+            ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+                gpui::NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+            }
+            fn layout_line(
+                &self,
+                text: &str,
+                font_size: gpui::Pixels,
+                runs: &[gpui::FontRun],
+            ) -> gpui::LineLayout {
+                let fonts = self.fonts.lock().unwrap();
+                let resolved = runs
+                    .iter()
+                    .map(|run| fonts[run.font_id.0 - 1].clone())
+                    .collect();
+                self.layouts
+                    .lock()
+                    .unwrap()
+                    .push((text.to_owned(), resolved));
+                let mut layout = gpui::NoopTextSystem::new().layout_line(text, font_size, runs);
+                layout.runs = runs
+                    .iter()
+                    .map(|run| gpui::ShapedRun {
+                        font_id: run.font_id,
+                        glyphs: gpui::ShapedGlyphs::default(),
+                    })
+                    .collect();
+                layout
+            }
+            fn recommended_rendering_mode(
+                &self,
+                font_id: FontId,
+                font_size: gpui::Pixels,
+            ) -> gpui::TextRenderingMode {
+                gpui::NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+            }
+        }
+
+        struct CjkStyleHost {
+            pane: WheelPane,
+            cjk_font: Option<Font>,
+            captured: Arc<Mutex<Option<CapturedPrepaint>>>,
+        }
+
+        impl Render for CjkStyleHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut base = gpui::font(crate::terminal::fonts::BUNDLED_FONT);
+                base.fallbacks = Some(FontFallbacks::from_fonts(vec![
+                    crate::terminal::fonts::BUNDLED_FONT.to_owned(),
+                ]));
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: base,
+                    cjk_font: self.cjk_font.clone(),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    copy_on_select: false,
+                };
+                div()
+                    .size_full()
+                    .child(div().w(px(480.)).h(px(160.)).child(CaptureTerminal {
+                        inner: TerminalElement::new(
+                            Arc::clone(&self.pane.terminal),
+                            self.pane.interaction.clone(),
+                            self.pane.input.clone(),
+                            self.pane.focus.clone(),
+                            true,
+                            true,
+                            style,
+                        ),
+                        out: Arc::clone(&self.captured),
+                    }))
+            }
+        }
+
+        let make_cjk_font = |family: &str| {
+            let mut font = gpui::font(crate::terminal::fonts::BUNDLED_FONT);
+            font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+                family.to_owned(),
+                crate::terminal::fonts::BUNDLED_FONT.to_owned(),
+            ]));
+            font
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
+        let _view_lease = terminal.view();
+        let text_system = Arc::new(RecordingCjkTextSystem::new());
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::clone(&text_system) as Arc<dyn gpui::PlatformTextSystem>,
+        );
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let captured = Arc::new(Mutex::new(None));
+        let window = cx.add_window(|_, _| CjkStyleHost {
+            pane: WheelPane {
+                terminal: Arc::clone(&pane.terminal),
+                interaction: pane.interaction.clone(),
+                input: pane.input.clone(),
+                focus: pane.focus.clone(),
+            },
+            cjk_font: None,
+            captured: Arc::clone(&captured),
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(520.), px(200.)));
+        let target = window
+            .read_with(&visual, |host, cx| host.pane.interaction.read(cx).pane_size)
+            .unwrap()
+            .expect("TerminalElement::prepaint must record measured pane_size");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let snap = terminal.viewport_snapshot();
+            if terminal.size() == (target.cols, target.rows)
+                && snap.cols() == target.cols as usize
+                && snap.rows() == target.rows as usize
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal resize to {target:?} was not published"
+            );
+            std::thread::yield_now();
+        }
+        window
+            .update(&mut visual, |host, window, cx| {
+                host.pane.focus.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+
+        // Row 0: plain, bold, italic Chinese + punctuation + kana + Hangul +
+        // fullwidth Latin + emoji + Nerd Font icon + ASCII, then move the
+        // focused block cursor onto the leading Chinese cell (row 0, col 0).
+        let payload = concat!(
+            "\x1b[2J\x1b[H",
+            "中\x1b[1m文\x1b[22m\x1b[3m字\x1b[23m，あ한Ａ🚀\u{f07c}a",
+            "\x1b[1;1H",
+        );
+        emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
+            snapshot_cell_char(t, 0, 0) == Some('中') && snapshot_cell_char(t, 0, 17) == Some('a')
+        });
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+        let grid_without_cjk = captured.lock().unwrap().clone().unwrap().grid;
+
+        // Enable Songti SC and capture both the layout runs and the grid.
+        text_system.take_layouts();
+        window
+            .update(&mut visual, |host, _, cx| {
+                host.cjk_font = Some(make_cjk_font("Songti SC"));
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let snap_with_cjk = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            snap_with_cjk.grid, grid_without_cjk,
+            "selecting a proportional Chinese fallback must not alter terminal grid metrics"
+        );
+        assert!(
+            snap_with_cjk.cursor_text.is_some(),
+            "focused block cursor over Chinese cell must isolate cursor_text"
+        );
+
+        let uses_songti = |font: &Font| {
+            font.fallbacks
+                .as_ref()
+                .and_then(|fb| fb.fallback_list().first())
+                .is_some_and(|first| first == "Songti SC")
+        };
+        let cell_font_at = |col: usize| -> Font {
+            let cell = snap_with_cjk
+                .non_ascii_cells
+                .iter()
+                .find(|cell| cell.row == 0 && cell.col == col)
+                .unwrap_or_else(|| panic!("expected non-ASCII cell at col {col}"));
+            text_system.font_for_id(cell.layout.runs[0].font_id)
+        };
+
+        // Focused-block-cursor cell (`中` at col 0) and regular/bold/italic/
+        // punctuation Chinese cells all route through Songti SC with weight/style intact.
+        let cursor_cell = snap_with_cjk.cursor_text.as_ref().unwrap();
+        assert_eq!((cursor_cell.row, cursor_cell.col), (0, 0));
+        assert!(uses_songti(
+            &text_system.font_for_id(cursor_cell.layout.runs[0].font_id)
+        ));
+
+        let zhong_font = cell_font_at(0);
+        assert!(uses_songti(&zhong_font), "{zhong_font:?}");
+
+        let wen_font = cell_font_at(2);
+        assert!(
+            uses_songti(&wen_font) && wen_font.weight == FontWeight::BOLD,
+            "{wen_font:?}"
+        );
+
+        let zi_font = cell_font_at(4);
+        assert!(
+            uses_songti(&zi_font) && zi_font.style == FontStyle::Italic,
+            "{zi_font:?}"
+        );
+
+        let comma_font = cell_font_at(6);
+        assert!(uses_songti(&comma_font), "{comma_font:?}");
+
+        // Non-Chinese scripts and icons keep the base/symbol font chain.
+        for (col, label) in [
+            (8, "あ"),
+            (10, "한"),
+            (12, "Ａ"),
+            (14, "🚀"),
+            (16, "\u{f07c}"),
+        ] {
+            let other = cell_font_at(col);
+            assert!(
+                !uses_songti(&other),
+                "{label:?} at col {col} must keep the base/symbol chain: {other:?}"
+            );
+        }
+        let ascii_span = snap_with_cjk
+            .ascii_spans
+            .iter()
+            .find(|span| span.row == 0 && span.col == 17)
+            .expect("expected ASCII span at col 17");
+        assert_eq!(ascii_span.text, "a");
+        assert!(!uses_songti(&ascii_span.runs[0].font));
+
+        // On the Songti SC frame, only Chinese cells needed fresh shaping;
+        // unaffected scripts stayed cached on their original FontId.
+        let layouts = text_system.take_layouts();
+        for chinese in ["中", "文", "字", "，"] {
+            assert!(
+                layouts.iter().any(|(text, _)| text == chinese),
+                "expected fresh shaping for {chinese:?} after enabling Songti SC"
+            );
+        }
+        for other in ["あ", "한", "Ａ", "🚀", "\u{f07c}", "a"] {
+            assert!(
+                !layouts.iter().any(|(text, _)| text == other),
+                "unaffected {other:?} should stay cached on its original FontId"
+            );
+        }
+
+        // TerminalViewportElement::cached() must re-render whenever
+        // TerminalStyle.cjk_font changes (None -> Songti SC -> Kaiti SC -> None).
+        struct CachedViewportHost {
+            pane: WheelPane,
+            cjk_font: Option<Font>,
+        }
+        impl Render for CachedViewportHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: gpui::font(crate::terminal::fonts::BUNDLED_FONT),
+                    cjk_font: self.cjk_font.clone(),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    copy_on_select: false,
+                };
+                div().w(px(300.)).h(px(120.)).child(
+                    TerminalElement::new(
+                        Arc::clone(&self.pane.terminal),
+                        self.pane.interaction.clone(),
+                        self.pane.input.clone(),
+                        self.pane.focus.clone(),
+                        true,
+                        false,
+                        style,
+                    )
+                    .cached(),
+                )
+            }
+        }
+
+        let counts = crate::render_counts::RenderCounts::default();
+        cx.update(|cx| cx.set_global(counts.clone()));
+        let cached_window = cx.add_window(|_, _| CachedViewportHost {
+            pane,
+            cjk_font: None,
+        });
+        let mut cached_visual = VisualTestContext::from_window(cached_window.into(), &cx);
+        cached_visual.simulate_resize(gpui::size(px(320.), px(140.)));
+        cached_visual.run_until_parked();
+        let key = format!("terminal:{}", terminal.session_id());
+        let render_count = || counts.0.borrow().get(&key).copied().unwrap_or(0);
+        let initial = render_count();
+        assert!(initial >= 1);
+
+        // Unchanged notify should reuse the cached TerminalViewport.
+        cached_window
+            .update(&mut cached_visual, |_, _, cx| cx.notify())
+            .unwrap();
+        cached_visual.run_until_parked();
+        assert_eq!(render_count(), initial);
+
+        for next in [
+            Some(make_cjk_font("Songti SC")),
+            Some(make_cjk_font("Kaiti SC")),
+            None,
+        ] {
+            let before = render_count();
+            cached_window
+                .update(&mut cached_visual, |host, _, cx| {
+                    host.cjk_font = next;
+                    cx.notify();
+                })
+                .unwrap();
+            cached_visual.run_until_parked();
+            assert!(
+                render_count() > before,
+                "changing TerminalStyle.cjk_font must invalidate the cached TerminalViewport"
+            );
+        }
     }
 
     #[test]

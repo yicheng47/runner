@@ -95,11 +95,12 @@ impl<'de> Deserialize<'de> for TerminalFontFamily {
     }
 }
 
-/// An explicit PingFang family in a cascade resolves to the reserved
-/// PingFangUI face while CoreText's own cascade uses PingFang.ttc; both share
-/// PostScript names, so GPUI can paint glyphs from the wrong file (#730).
+/// Reserved `.` families and explicit macOS PingFang families are excluded from
+/// cascade lists: CoreText resolves PingFang to the reserved PingFangUI face
+/// while its own cascade uses PingFang.ttc, and both share PostScript names so
+/// GPUI can paint glyphs from the wrong file (#730).
 pub(crate) fn cjk_fallback_is_supported(family: &str) -> bool {
-    !cfg!(target_os = "macos") || !family.starts_with("PingFang")
+    !family.starts_with('.') && (!cfg!(target_os = "macos") || !family.starts_with("PingFang"))
 }
 
 impl TerminalFontFamily {
@@ -128,7 +129,7 @@ impl TerminalFontFamily {
         let families = crate::terminal::fonts::FontFamilyCache::loaded(cx);
         let available = families.is_some_and(|families| families.all.contains(&self.0));
         let fallback = fallback.filter(|family| {
-            families.is_none_or(|families| families.all.iter().any(|name| name == family))
+            families.is_some_and(|families| families.all.iter().any(|name| name == family))
         });
         self.resolved_terminal_cjk_font(fallback, available)
     }
@@ -147,6 +148,7 @@ impl TerminalFontFamily {
         fallbacks.extend(
             runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
                 .iter()
+                .filter(|platform| **platform != fallback)
                 .map(|family| (*family).to_owned()),
         );
         let mut font = font(if available {

@@ -871,14 +871,18 @@ fn settings_content_column(
 }
 
 fn terminal_cjk_font_value(family: Option<&str>) -> String {
-    family.unwrap_or_default().to_owned()
+    family
+        .filter(|family| !family.trim().is_empty())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Every installed family, since a Chinese fallback need not be monospaced;
-/// reserved `.` families are left out because CoreText resolves some of them to
-/// unrelated faces inside a cascade list (#730).
+/// reserved `.` families and macOS PingFang families are left out because
+/// CoreText resolves some of them to unrelated faces inside a cascade list (#730).
 fn terminal_cjk_font_options(family: Option<&str>, cx: &App) -> Vec<SelectOption> {
     use crate::terminal::fonts::{FontFamilyCache, BUNDLED_FONT};
+    let family = family.filter(|family| !family.trim().is_empty());
     let mut options = vec![SelectOption::new("", crate::i18n::message("ui.default"))];
     if let Some(families) = FontFamilyCache::loaded(cx) {
         let mut installed = families
@@ -886,12 +890,17 @@ fn terminal_cjk_font_options(family: Option<&str>, cx: &App) -> Vec<SelectOption
             .iter()
             .filter(|name| {
                 name.as_str() != BUNDLED_FONT
-                    && !name.starts_with('.')
                     && crate::app_settings::cjk_fallback_is_supported(name)
             })
             .map(|name| SelectOption::new(name, name.clone()))
             .collect::<Vec<_>>();
-        installed.sort_by_key(|option| option.label.to_lowercase());
+        installed.sort_by(|a, b| {
+            a.label
+                .to_lowercase()
+                .cmp(&b.label.to_lowercase())
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        installed.dedup_by(|a, b| a.value == b.value);
         if let Some(first) = installed.first_mut() {
             *first = first.clone().section(crate::i18n::message("ui.installed"));
         }
@@ -1302,7 +1311,7 @@ impl NativeRoot {
             ),
             SettingsSelection::TerminalCjkFont => update_if_changed(
                 &mut settings.terminal_cjk_font_family,
-                (!value.is_empty()).then(|| value.to_owned()),
+                (!value.trim().is_empty()).then(|| value.to_owned()),
             ),
             SettingsSelection::TerminalCursor => parse_terminal_cursor(value)
                 .is_some_and(|value| update_if_changed(&mut settings.terminal_cursor_style, value)),

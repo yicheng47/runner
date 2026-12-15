@@ -153,6 +153,28 @@ impl FontFamilyCache {
             .families
             .as_ref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(families: Option<FontFamilies>, cx: &mut App) -> Entity<Self> {
+        if let Some(cache) = cx
+            .try_global::<GlobalFontFamilyCache>()
+            .map(|global| global.0.clone())
+        {
+            cache.update(cx, |cache, cx| {
+                cache.families = families;
+                cache._task = Task::ready(());
+                cx.notify();
+                cx.refresh_windows();
+            });
+            return cache;
+        }
+        let cache = cx.new(|_| Self {
+            families,
+            _task: Task::ready(()),
+        });
+        cx.set_global(GlobalFontFamilyCache(cache.clone()));
+        cache
+    }
 }
 
 /// GPUI loads the bundled faces from memory, but CoreText resolves a font's
@@ -456,6 +478,13 @@ mod fallback_tests {
     fn bundled_cmap_rejects_cjk_emoji_selectors_and_unmapped_pua() {
         assert!(!bundled_cmap_covers("中"));
         assert!(!bundled_cmap_covers("漢"));
+        assert!(!bundled_cmap_covers("，"));
+        assert!(!bundled_cmap_covers("。"));
+        assert!(!bundled_cmap_covers("！"));
+        assert!(!bundled_cmap_covers("《"));
+        assert!(!bundled_cmap_covers("》"));
+        assert!(!bundled_cmap_covers("【"));
+        assert!(!bundled_cmap_covers("】"));
         assert!(!bundled_cmap_covers("⚠\u{fe0f}"));
         assert!(!bundled_cmap_covers("\u{f07c}\u{fe0f}"));
         assert!(!bundled_cmap_covers("🚀"));
@@ -756,6 +785,52 @@ mod windows_fallback_tests {
                 FallbackChoice::Primary
             );
 
+            // Adding an explicit CJK fallback ahead of the bundled font must
+            // preserve Windows bundled icon fallback while keeping Han and
+            // Chinese punctuation on Primary so DirectWrite resolves the CJK
+            // cascade.
+            let mut consolas_cjk = font("Consolas");
+            consolas_cjk.fallbacks = Some(FontFallbacks::from_fonts(
+                std::iter::once("SimSun")
+                    .chain(std::iter::once(BUNDLED_FONT))
+                    .chain(
+                        runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
+                            .iter()
+                            .copied(),
+                    )
+                    .chain(
+                        runner_app::platform_fonts::TERMINAL_SYMBOL_FALLBACKS
+                            .iter()
+                            .copied(),
+                    )
+                    .map(str::to_owned)
+                    .collect(),
+            ));
+            for icon in ["\u{e0b0}", "\u{f07c}", "\u{f418}"] {
+                assert_eq!(
+                    terminal_cell_fallback_choice(
+                        &window_text_system,
+                        &consolas_cjk,
+                        font_size,
+                        icon,
+                    ),
+                    FallbackChoice::Bundled,
+                    "expected {icon:?} with CJK fallback chain to still fall back to bundled font"
+                );
+            }
+            for kept in ["中", "漢", "，", "。"] {
+                assert_eq!(
+                    terminal_cell_fallback_choice(
+                        &window_text_system,
+                        &consolas_cjk,
+                        font_size,
+                        kept,
+                    ),
+                    FallbackChoice::Primary,
+                    "expected {kept:?} with CJK fallback chain to stay Primary"
+                );
+            }
+
             // Variable font check when Cascadia Code is installed on this Windows host.
             if text_system
                 .all_font_names()
@@ -864,5 +939,70 @@ mod tests {
             ))
         };
         assert_eq!(drawn_with.family_name(), BUNDLED_FONT);
+    }
+
+    #[test]
+    fn installed_cjk_fallback_draws_han_while_primary_and_bundled_icons_remain_intact() {
+        use core_foundation::array::CFArray;
+        use core_foundation::base::{CFRange, TCFType};
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::string::{CFString, CFStringRef};
+        use core_text::font::CTFontRef;
+        use core_text::font_descriptor::{
+            kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute, new_from_attributes,
+            CTFontDescriptor,
+        };
+
+        #[link(name = "CoreText", kind = "framework")]
+        unsafe extern "C" {
+            fn CTFontCreateForString(
+                font: CTFontRef,
+                string: CFStringRef,
+                range: CFRange,
+            ) -> CTFontRef;
+        }
+
+        register_bundled_font_for_fallback();
+        let cjk_family = "Songti SC";
+        let probe = core_text::font::new_from_name(cjk_family, 16.);
+        if probe.map(|font| font.family_name()).as_deref() != Ok(cjk_family) {
+            return;
+        }
+
+        let family_key = unsafe { CFString::wrap_under_get_rule(kCTFontFamilyNameAttribute) };
+        let cascade_key = unsafe { CFString::wrap_under_get_rule(kCTFontCascadeListAttribute) };
+        let cjk_desc = new_from_attributes(&CFDictionary::from_CFType_pairs(&[(
+            family_key.clone(),
+            CFString::new(cjk_family).as_CFType(),
+        )]));
+        let bundled_desc = new_from_attributes(&CFDictionary::from_CFType_pairs(&[(
+            family_key.clone(),
+            CFString::new(BUNDLED_FONT).as_CFType(),
+        )]));
+        let menlo = new_from_attributes(&CFDictionary::from_CFType_pairs(&[
+            (family_key, CFString::new("Menlo").as_CFType()),
+            (
+                cascade_key,
+                CFArray::<CTFontDescriptor>::from_CFTypes(&[cjk_desc, bundled_desc]).as_CFType(),
+            ),
+        ]));
+        let menlo = core_text::font::new_from_descriptor(&menlo, 16.);
+        assert_eq!(menlo.family_name(), "Menlo");
+
+        let resolve_for = |sample: &str| {
+            let text = CFString::new(sample);
+            unsafe {
+                core_text::font::CTFont::wrap_under_create_rule(CTFontCreateForString(
+                    menlo.as_concrete_TypeRef(),
+                    text.as_concrete_TypeRef(),
+                    CFRange::init(0, text.char_len()),
+                ))
+            }
+            .family_name()
+        };
+
+        assert_eq!(resolve_for("A"), "Menlo");
+        assert_eq!(resolve_for("中"), cjk_family);
+        assert_eq!(resolve_for("\u{f07c}"), BUNDLED_FONT);
     }
 }

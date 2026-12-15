@@ -911,6 +911,177 @@ fn terminal_chinese_fallback_persists_and_clears_blank_names() {
 }
 
 #[test]
+fn terminal_chinese_fallback_migrates_absent_null_blank_and_preserves_missing_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-settings.json");
+
+    // Absent key defaults to None.
+    fs::write(&path, r#"{"terminalFontFamily":"Menlo"}"#).unwrap();
+    assert_eq!(
+        AppSettings::load(&path).unwrap().terminal_cjk_font_family,
+        None
+    );
+
+    // Explicit null and whitespace-only values normalize to None.
+    for raw in [
+        r#"{"terminalCjkFontFamily":null}"#,
+        r#"{"terminalCjkFontFamily":""}"#,
+        r#"{"terminalCjkFontFamily":"   "}"#,
+    ] {
+        fs::write(&path, raw).unwrap();
+        assert_eq!(
+            AppSettings::load(&path).unwrap().terminal_cjk_font_family,
+            None,
+            "{raw}"
+        );
+    }
+
+    // An unavailable saved family stays preserved across load -> save -> load.
+    fs::write(
+        &path,
+        r#"{"terminalCjkFontFamily":"Runner Missing CJK 1579"}"#,
+    )
+    .unwrap();
+    let loaded = AppSettings::load(&path).unwrap();
+    assert_eq!(
+        loaded.terminal_cjk_font_family.as_deref(),
+        Some("Runner Missing CJK 1579")
+    );
+    loaded.save(&path).unwrap();
+    assert_eq!(
+        AppSettings::load(&path)
+            .unwrap()
+            .terminal_cjk_font_family
+            .as_deref(),
+        Some("Runner Missing CJK 1579")
+    );
+}
+
+#[test]
+fn terminal_chinese_fallback_excludes_reserved_dot_families_and_deduplicates_platform_fallbacks() {
+    let family = TerminalFontFamily::new("SF Mono");
+    for reserved in [".AppleSystemUIFont", ".PingFang SC", ".SF NS"] {
+        assert!(!cjk_fallback_is_supported(reserved), "{reserved}");
+        assert!(
+            family
+                .resolved_terminal_cjk_font(Some(reserved), true)
+                .is_none(),
+            "{reserved}"
+        );
+    }
+
+    let platform = runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS[0];
+    let promoted = family
+        .resolved_terminal_cjk_font(Some(platform), true)
+        .unwrap();
+    let list = promoted.fallbacks.unwrap();
+    let list = list.fallback_list();
+    assert_eq!(list[0], platform);
+    assert_eq!(list[1], crate::terminal::fonts::BUNDLED_FONT);
+    assert_eq!(
+        list.iter().filter(|name| name.as_str() == platform).count(),
+        1,
+        "promoted platform fallback must not be duplicated: {list:?}"
+    );
+}
+
+#[test]
+fn terminal_cjk_font_requires_loaded_installed_family_and_leaves_files_font_unchanged() {
+    use crate::terminal::fonts::{FontFamilies, FontFamilyCache, BUNDLED_FONT};
+
+    let cx = gpui::TestAppContext::single();
+    cx.update(|cx| {
+        let mut settings = AppSettings {
+            terminal_font_family: TerminalFontFamily::new("SF Mono"),
+            terminal_cjk_font_family: Some("Songti SC".to_owned()),
+            ..Default::default()
+        };
+
+        // Before the font cache loads, neither primary nor fallback names an
+        // unverified family.
+        assert_eq!(
+            settings.terminal_font_family.font(cx).family.as_ref(),
+            BUNDLED_FONT
+        );
+        assert_eq!(
+            settings
+                .terminal_font_family
+                .terminal_cjk_font(settings.terminal_cjk_font_family.as_deref(), cx),
+            None
+        );
+
+        FontFamilyCache::set_for_test(
+            Some(FontFamilies {
+                all: vec![
+                    BUNDLED_FONT.to_owned(),
+                    "SF Mono".to_owned(),
+                    "Songti SC".to_owned(),
+                    "PingFang SC".to_owned(),
+                    ".AppleSystemUIFont".to_owned(),
+                ],
+                monospace: vec!["SF Mono".to_owned()],
+            }),
+            cx,
+        );
+
+        // Installed primary + installed CJK fallback.
+        let cjk = settings
+            .terminal_font_family
+            .terminal_cjk_font(settings.terminal_cjk_font_family.as_deref(), cx)
+            .unwrap();
+        assert_eq!(cjk.family.as_ref(), "SF Mono");
+        let list = cjk.fallbacks.unwrap();
+        assert_eq!(list.fallback_list()[0], "Songti SC");
+        assert_eq!(list.fallback_list()[1], BUNDLED_FONT);
+
+        // Files font stays confined to the primary code font chain.
+        let files_font = settings.files_font(cx);
+        assert_eq!(files_font.family.as_ref(), "SF Mono");
+        assert!(!files_font
+            .fallbacks
+            .unwrap()
+            .fallback_list()
+            .iter()
+            .any(|name| name == "Songti SC"));
+
+        // Missing CJK fallback yields None while preserving the saved name.
+        assert_eq!(
+            settings
+                .terminal_font_family
+                .terminal_cjk_font(Some("Gone CJK"), cx),
+            None
+        );
+        // Reserved `.` families never enter the cascade.
+        assert_eq!(
+            settings
+                .terminal_font_family
+                .terminal_cjk_font(Some(".AppleSystemUIFont"), cx),
+            None
+        );
+        // On macOS, explicit PingFang families stay excluded even when installed.
+        assert_eq!(
+            settings
+                .terminal_font_family
+                .terminal_cjk_font(Some("PingFang SC"), cx)
+                .is_some(),
+            !cfg!(target_os = "macos")
+        );
+
+        // Missing primary falls back to BUNDLED_FONT while keeping an installed CJK fallback.
+        settings.terminal_font_family = TerminalFontFamily::new("Gone Mono");
+        let missing_primary = settings
+            .terminal_font_family
+            .terminal_cjk_font(Some("Songti SC"), cx)
+            .unwrap();
+        assert_eq!(missing_primary.family.as_ref(), BUNDLED_FONT);
+        assert_eq!(
+            missing_primary.fallbacks.unwrap().fallback_list()[0],
+            "Songti SC"
+        );
+    });
+}
+
+#[test]
 fn agent_enablement_preserves_shipped_defaults_and_explicit_overrides() {
     let default_enabled = runner_core::protocol::runtime_metadata::runtime_default_enabled;
     let mut settings = AppSettings::default();
