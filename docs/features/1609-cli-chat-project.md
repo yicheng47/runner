@@ -71,7 +71,7 @@ These checks were selected under the AGENTS.md Test Scope. The change moves wher
 
 | Check | Why |
 | :--- | :--- |
-| **L1 Folder-only project inherits.** Make a folder-only project and start a chat in it. Ask its agent to run `runner mission start --title "1609 L1" --cwd /tmp/<fresh> -q --json` without `--project`. The mission appears under that project in the sidebar, grouped with the chat. `mission show <id> --json` shows `linked_chat` = the chat and `reports: true`. | §1, the main bug. |
+| **L1 Folder-only project inherits.** Make a folder-only project and start a chat in it. Ask its agent to run `runner mission start --title "1609 L1" --cwd /tmp/<fresh> --json` without `--project`. The mission appears under that project in the sidebar, grouped with the chat. `mission show <id> --json` shows `linked_chat` = the chat and `reports: true`. | §1, the main bug. |
 | **L2 Recents chat, directory in a bound project.** Bind a project to a `/tmp` folder. From a chat in Recents, start a mission with `--cwd` inside that folder. The mission stays in Recents and is linked. | §1, inheritance beats directory inference. |
 | **L3 Explicit `--project` with `--cwd`.** From the L1 chat, run `--project <bound project> --cwd /tmp/<fresh>`. The command is accepted, and the mission files under the bound project with that `cwd` (`mission show`). It is unlinked, and the agent says Runner will not report back. | §2, and an explicit project still wins. |
 | **L4 Live project after a sidebar move.** In the L1 chat, `runner session show` with no argument prints `PROJECT` as the folder-only project. Move the chat to another project in the sidebar and ask again: `PROJECT` and the JSON `project_name` show the new project. | §3. |

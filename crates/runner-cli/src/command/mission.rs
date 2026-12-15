@@ -94,10 +94,10 @@ pub(super) async fn run_mission(
                 None => None,
             };
             let project_id = resolved_project.as_ref().map(|project| project.id.clone());
-            let cwd = match resolved_project {
-                Some(project) if project.cwd.is_some() => None,
-                Some(_) => Some(absolute_path(Path::new("."))?),
-                None => Some(absolute_path(cwd.as_deref().unwrap_or(Path::new(".")))?),
+            let cwd = match (cwd.as_deref(), resolved_project) {
+                (Some(path), _) => Some(absolute_path(path)?),
+                (None, Some(project)) if project.cwd.is_some() => None,
+                (None, _) => Some(absolute_path(Path::new("."))?),
             };
             let mut body = json!({
                 "crew_id": crew.map(|crew| crew.id),

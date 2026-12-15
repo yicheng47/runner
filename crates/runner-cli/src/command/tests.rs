@@ -3639,6 +3639,8 @@ fn session_list_and_capture_validate_args_and_context_before_connecting() {
 
     // Blank/remote/lines=0 rejected with exit 2.
     for argv in [
+        vec!["runner", "session", "show", ""],
+        vec!["runner", "session", "show", "   "],
         vec!["runner", "session", "capture", ""],
         vec!["runner", "session", "capture", "   "],
         vec!["runner", "session", "capture", "remote:mac-2:01S1"],
@@ -3889,4 +3891,173 @@ fn emit_output_returns_exit_one_with_content_free_diagnostic_on_write_or_flush_e
             assert!(!diag.contains(secret), "stderr leaked content: {diag:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn mission_and_chat_start_combine_project_and_cwd_while_worktree_rejects_pair() {
+    let nested_cwd = absolute_path(Path::new("./x/../y")).unwrap();
+
+    for (argv, expected_tool, expected_project_id) in [
+        (
+            vec![
+                "runner",
+                "mission",
+                "start",
+                "--crew",
+                "Peer",
+                "--title",
+                "Bound override",
+                "--project",
+                "Runner",
+                "--cwd",
+                "./x/../y",
+            ],
+            "mission_start",
+            "project-id",
+        ),
+        (
+            vec![
+                "runner",
+                "mission",
+                "start",
+                "--crew",
+                "Peer",
+                "--title",
+                "Unbound override",
+                "--project",
+                "Research",
+                "--cwd",
+                "./x/../y",
+            ],
+            "mission_start",
+            "unbound-id",
+        ),
+        (
+            vec![
+                "runner",
+                "chat",
+                "start",
+                "coder",
+                "--project",
+                "Runner",
+                "--cwd",
+                "./x/../y",
+            ],
+            "session_start_direct",
+            "project-id",
+        ),
+        (
+            vec![
+                "runner",
+                "chat",
+                "start",
+                "--runtime",
+                "codex",
+                "--project",
+                "Research",
+                "--cwd",
+                "./x/../y",
+            ],
+            "session_start_direct",
+            "unbound-id",
+        ),
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        validate_remote(&cli, &BusContext::OffBus).unwrap();
+        let client = RecordingClient::default();
+        run_connected(&client, &cli, &BusContext::OffBus, None)
+            .await
+            .unwrap();
+        let calls = client.calls.into_inner().unwrap();
+        let (tool, args) = calls.last().unwrap();
+        assert_eq!(tool, expected_tool, "argv={argv:?}");
+        assert_eq!(args["project_id"], expected_project_id, "argv={argv:?}");
+        assert_eq!(args["cwd"], nested_cwd, "argv={argv:?}");
+    }
+
+    for argv in [
+        vec![
+            "runner",
+            "worktree",
+            "create",
+            "feat/x",
+            "--project",
+            "Runner",
+            "--cwd",
+            ".",
+        ],
+        vec![
+            "runner",
+            "worktree",
+            "list",
+            "--project",
+            "Runner",
+            "--cwd",
+            ".",
+        ],
+        vec![
+            "runner",
+            "worktree",
+            "remove",
+            "feat/x",
+            "--project",
+            "Runner",
+            "--cwd",
+            ".",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(&argv).is_err(),
+            "worktree must still reject --project with --cwd: {argv:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_show_defaults_to_caller_session_and_errors_off_bus() {
+    const CHAT: &str = "01S00000000000000000000000";
+    const MEMBER: &str = "01S11111111111111111111111";
+
+    let cli = Cli::try_parse_from(["runner", "session", "show"]).unwrap();
+
+    // Off-bus without RUNNER_SESSION_ID: usage error (code 2) before and inside run_connected.
+    let preflight = validate_remote_with(&cli, &BusContext::OffBus, None, |_| None).unwrap_err();
+    assert_eq!(preflight.code, 2);
+    assert!(preflight.message.contains("session reference"));
+
+    let client = RecordingClient::default();
+    let error = run_connected(&client, &cli, &BusContext::OffBus, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, 2);
+    assert!(client.calls.into_inner().unwrap().is_empty());
+
+    // Inside a direct chat (OffBus + RUNNER_SESSION_ID): resolves directly to session_get.
+    assert!(validate_remote_with(&cli, &BusContext::OffBus, Some(CHAT), |_| None).is_ok());
+    let client = RecordingClient::default();
+    run_connected(&client, &cli, &BusContext::OffBus, Some(CHAT))
+        .await
+        .unwrap();
+    let calls = client.calls.into_inner().unwrap();
+    assert_eq!(
+        calls,
+        vec![("session_get".into(), json!({"session_id": CHAT}))]
+    );
+
+    // Inside a mission (BusContext::Mission + RUNNER_SESSION_ID): resolves directly to session_get.
+    let mission_context = BusContext::Mission(crate::env::MissionEnv {
+        crew_id: None,
+        mission_id: "01M00000000000000000000000".into(),
+        handle: "coder".into(),
+        event_log: PathBuf::from("/tmp/events.ndjson"),
+    });
+    let client = RecordingClient::default();
+    run_connected(&client, &cli, &mission_context, Some(MEMBER))
+        .await
+        .unwrap();
+    let calls = client.calls.into_inner().unwrap();
+    assert_eq!(
+        calls,
+        vec![("session_get".into(), json!({"session_id": MEMBER}))]
+    );
 }

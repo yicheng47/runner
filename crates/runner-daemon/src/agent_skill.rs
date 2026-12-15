@@ -195,7 +195,10 @@ mod tests {
                 "runner"
             };
             for rule in [
-                format!("`{command} mission start` links the new mission to this chat"),
+                format!(
+                    "`{command} mission start` files the new mission under this chat's project and links it to this chat"
+                ),
+                format!("`{command} session show` (with no argument)"),
                 format!("`{command} mission link <mission>` links an existing mission"),
                 format!("`{command} mission show <id> --json`"),
                 format!("`{command} mission show <id>` and `{command} mission feed <id>`"),

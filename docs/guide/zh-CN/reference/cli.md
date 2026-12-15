@@ -160,7 +160,9 @@ OUTPUT AND EXITS
 REFERENCES
   Roles use their unique handle. Crews and projects accept an id or exact name.
   Missions and sessions accept an id or unique nonempty id prefix.
-  A mission or chat started inside a project's directory belongs to it; --project overrides.
+  A mission started from a Runner chat inherits that chat's project; elsewhere, a mission or
+  chat started inside a bound project's directory belongs to it. --project overrides and can
+  be combined with --cwd. Run runner session show (no argument) for the current session's live project.
 
 FINDING AND CAPTURING SESSIONS
   Without filters, runner session list lists recent direct chats. Add --live, --project, --mission,
@@ -217,9 +219,11 @@ EXTERNAL OPERATOR FLOW (A DIFFERENT MISSION)
   runner mission archive "$mission"
 
 AFTER YOU START OR LINK A MISSION
-  Inside a Runner chat, mission start links the new mission to this chat, and Runner reports
-  back to a mission's linked chat when the mission needs the person, fails or settles.
-  --no-report links without reports, and a mission outside this chat's project starts unlinked.
+  Inside a Runner chat, mission start files the new mission under this chat's project and
+  links it to this chat, and Runner reports back to a mission's linked chat when the mission
+  needs the person, fails or settles. --no-report links without reports, and --project naming
+  another project starts the mission unlinked. Run runner session show (with no argument) to
+  read this chat's current project.
   runner mission link <mission> links an existing mission to this chat, or to another chat
   with --chat <session>. runner mission unlink <mission> removes the link. mission add-role
   leaves the link as it is.
@@ -1165,8 +1169,8 @@ Options:
   -q                           Print only result IDs
       --goal-file <GOAL_FILE>  Read the mission goal from a file, or - for stdin
       --title <TITLE>          Mission title
-      --project <PROJECT>      Project ID or exact name whose directory the mission uses
-      --cwd <CWD>              Mission directory; defaults to the current directory
+      --project <PROJECT>      Project ID or exact name to file the mission under
+      --cwd <CWD>              Mission directory; defaults to --project's directory or the current directory
       --worktree <WORKTREE>    Create or reuse a linked git worktree for the mission
       --base <BASE>            Base ref for a new worktree branch; requires --worktree
       --no-report              Link the mission to this chat without typing reports into it
@@ -1472,8 +1476,8 @@ Options:
   -q                         Print only result IDs
       --effort <EFFORT>      Reasoning effort override
       --speed <SPEED>        Codex Speed override: inherit, standard, or fast [possible values: inherit, standard, fast]
-      --project <PROJECT>    Project ID or exact name whose directory the chat uses
-      --cwd <CWD>            Chat directory; defaults to the current directory
+      --project <PROJECT>    Project ID or exact name to file the chat under
+      --cwd <CWD>            Chat directory; defaults to --project's directory or the current directory
       --worktree <WORKTREE>  Create or reuse a linked git worktree for the chat
       --base <BASE>          Base ref for a new worktree branch; requires --worktree
   -h, --help                 Print help
@@ -1547,10 +1551,10 @@ Note: `-q` is rejected for capture. Redirect `--format vt` output to a file or p
 ```text
 Show one session with its live agent status
 
-Usage: runner session show [OPTIONS] <SESSION>
+Usage: runner session show [OPTIONS] [SESSION]
 
 Arguments:
-  <SESSION>
+  [SESSION]  Session ID or unique prefix; defaults to this session
 
 Options:
       --json  Print the tool result as exact JSON

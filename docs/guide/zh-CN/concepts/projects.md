@@ -25,7 +25,7 @@ Windows 上请使用绝对 Windows 路径，例如 `C:\Users\you\src\my-app`。�
 
 ## 目录与分组
 
-在 Shell 中，从已绑定目录的项目内启动聊天、终端或任务，或者从主检出匹配该项目的 Git 链接工作树（包括在项目文件夹之外创建的工作树）中启动时，都会自动关联到该项目（若工作树自身单独注册为项目，则保留其自身项目；无默认目录的项目不会自动匹配）。`--project` 显式选择项目及其目录，或对无默认目录的项目沿用 Shell 当前目录并归入该项目；`--cwd` 则直接指定启动目录。这两个参数不能同时使用。CLI 的目录默认为 Shell 当前目录，因此启动任务前请确认所在位置。工作树命令（`runner worktree create` 与 `runner worktree list`）需要仓库目录，对无默认目录的项目传入 `--project` 会报错并提示改用 `--cwd`。
+在 Runner 聊天中，不传 `--project` 时，`runner mission start` 会沿用该聊天当前所属的项目（聊天不在任何项目中时留在最近），而不受启动目录影响，并将任务关联到该聊天；传入 `--project` 则会改为归入指定项目。在 Shell、终端、任务成员中，或使用 `runner chat start` 时，从已绑定目录的项目内启动会话或任务，或者从主检出匹配该项目的 Git 链接工作树（包括在项目文件夹之外创建的工作树）中启动时，都会自动关联到该项目（若工作树自身单独注册为项目，则保留其自身项目；无默认目录的项目不会自动匹配）。在 `runner mission start` 和 `runner chat start` 上，`--project` 显式指定要归入的项目（默认使用其绑定目录，无默认目录的项目则沿用 Shell 当前目录），`--cwd` 指定启动目录；这两个参数可以组合使用，以便归入任意项目的同时在指定文件夹启动。在智能体聊天或任务成员中，不带参数运行 `runner session show` 可查看该会话当前的实时项目。CLI 的目录默认为 Shell 当前目录，因此启动任务前请确认所在位置。工作树命令（`runner worktree create`、`runner worktree list` 与 `runner worktree remove`）需要仓库目录且仍不允许同时传入 `--project` 和 `--cwd`，对无默认目录的项目传入 `--project` 会报错并提示改用 `--cwd`。
 
 项目只是目录关联，并非沙箱或隔离的 Git 检出。多个会话可以编辑相同文件。若要在隔离的 worktree 中工作，请在 `runner chat start` 或 `runner mission start` 时传入 `--worktree <branch>`（可选 `--base <ref>`），或使用 `runner worktree` 管理 `.worktrees/` 下的工作树。工作树命令见 [CLI 参考](../reference/cli.md#runner-worktree)。
 

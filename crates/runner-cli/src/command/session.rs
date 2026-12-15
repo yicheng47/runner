@@ -68,7 +68,17 @@ pub(super) fn validate_session_command(
             }
             Ok(())
         }
-        SessionCommand::Show { session }
+        SessionCommand::Show { session: None } => {
+            if session.is_none_or(|id| id.trim().is_empty()) {
+                return Err(CliError::usage(
+                    "runner: a session reference is required outside a session",
+                ));
+            }
+            Ok(())
+        }
+        SessionCommand::Show {
+            session: Some(session),
+        }
         | SessionCommand::Stop { session }
         | SessionCommand::Archive { session, .. }
         | SessionCommand::Resume { session }
@@ -168,14 +178,14 @@ pub(super) async fn run_session(
             })?;
             response(value)
         }
-        SessionCommand::Show { session } | SessionCommand::Stop { session } => {
+        SessionCommand::Show { session } => {
+            let session_id =
+                resolve_session_arg(client, session.as_deref(), caller_session).await?;
+            call(client, "session_get", json!({"session_id": session_id})).await
+        }
+        SessionCommand::Stop { session } => {
             let session_id = resolve_session(client, session).await?;
-            let tool = match command {
-                SessionCommand::Show { .. } => "session_get",
-                SessionCommand::Stop { .. } => "session_stop",
-                _ => unreachable!(),
-            };
-            call(client, tool, json!({"session_id": session_id})).await
+            call(client, "session_stop", json!({"session_id": session_id})).await
         }
         SessionCommand::Archive {
             session,

@@ -174,6 +174,7 @@ pub fn start(
 
 struct PreparedMissionInputs {
     title: String,
+    scope: runner_core::protocol::ProjectScope,
     explicit_project_cwd: Option<String>,
     projects: Vec<crate::repo::project::ProjectRow>,
 }
@@ -206,9 +207,21 @@ fn prepare_mission_inputs(
             None
         }
     };
+    let scope = match &input.scope {
+        runner_core::protocol::ProjectScope::Infer => match input
+            .started_by_session_id
+            .as_deref()
+            .and_then(|session_id| link::direct_agent_chat(conn, session_id).ok())
+        {
+            Some(chat) => runner_core::protocol::ProjectScope::or_root(chat.row.project_id),
+            None => runner_core::protocol::ProjectScope::Infer,
+        },
+        scope => scope.clone(),
+    };
     let projects = repo::project::list(conn)?;
     Ok(PreparedMissionInputs {
         title,
+        scope,
         explicit_project_cwd,
         projects,
     })
@@ -231,7 +244,7 @@ fn prepare_mission_fs(
     let resolved = project::resolve_scope_from_projects(
         &prepared.projects,
         Some(files),
-        &input.scope,
+        &prepared.scope,
         input.cwd.take(),
     )?;
     #[cfg(test)]
@@ -310,6 +323,17 @@ fn register_mission_in_db(
         .started_by_session_id
         .as_deref()
         .and_then(|session_id| link::direct_agent_chat(&tx, session_id).ok());
+    // Re-read an inferred chat's project inside the transaction so a sidebar
+    // move while a worktree was being created does not file under the stale
+    // project and drop the link.
+    let project_id = if matches!(input.scope, runner_core::protocol::ProjectScope::Infer) {
+        match &starter {
+            Some(chat) => chat.row.project_id.clone(),
+            None => project_id,
+        }
+    } else {
+        project_id
+    };
     let linked_session_id = starter
         .as_ref()
         .filter(|chat| link::ensure_linkable(chat, project_id.as_deref()).is_ok())

@@ -36,13 +36,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Mission start failed' }
 runner mission feed $mission --watch --json
 ```
 
-将小队名、标题和目录替换为自己的值。`--goal-file -` 从标准输入读取；使用文件路径可避免不同 Shell 的输入重定向差异。如果项目已指定文件夹，可用 `--project "My app"` 替代 `--cwd`。在 `runner mission start` 或 `runner chat start` 时传入 `--worktree <branch>`（可选 `--base <ref>`），可在 `.worktrees/` 下为本次启动创建或复用链接工作树；也可以通过 `runner worktree create|list|remove` 单独管理工作树（见 [CLI 参考](../reference/cli.md#runner-worktree)）。若未在首次引导中取消勾选，引导会创建 **Pair coding** 起步小队；如果尚未存在任何小队，省略 `--crew` 时会提示如何创建。
+将小队名、标题和目录替换为自己的值。`--goal-file -` 从标准输入读取；使用文件路径可避免不同 Shell 的输入重定向差异。使用 `--project "My app"` 可将任务归入指定项目（项目已绑定文件夹时默认使用该文件夹），也可同时加上 `--cwd` 在其他目录启动。在 `runner mission start` 或 `runner chat start` 时传入 `--worktree <branch>`（可选 `--base <ref>`），可在 `.worktrees/` 下为本次启动创建或复用链接工作树；也可以通过 `runner worktree create|list|remove` 单独管理工作树（见 [CLI 参考](../reference/cli.md#runner-worktree)）。若未在首次引导中取消勾选，引导会创建 **Pair coding** 起步小队；如果尚未存在任何小队，省略 `--crew` 时会提示如何创建。
 
 监控命令（`--watch`，也兼容 `--follow`）会显示新事件，直到任务结束或所有会话退出。按 **Ctrl+C** 只结束监控，不会停止任务。可以在一个终端中保持监控，另开终端运行其他命令。如果你只想阻塞等待任务已稳定、需要处理、失败或结束，而不是持续流式查看事件，请使用下方的 `runner mission wait`。
 
 ## 从 Runner 聊天启动
 
-在 Runner 聊天中，`runner mission start` 会把新任务关联到该聊天。任务行显示在左侧边栏中该聊天的下方；任务需要你处理、失败、因 Runner 重启而中断或稳定下来时，Runner 会等聊天空闲且输入框为空，再向聊天输入一行简短的 `[runner]` 汇报。重启后，只要某个成员丢失的回合尚未重新运行，聊天收到的就是任务已中断，而不是已稳定。加上 `--no-report` 可只关联、不汇报。从应用、终端或 Runner 外部智能体启动的任务不会关联。
+在 Runner 聊天中，不带 `--project` 的 `runner mission start` 会将新任务归入该聊天当前所属的项目（未归入项目时留在最近），而不受 `--cwd` 影响，并将其关联到该聊天；传入其他项目的 `--project` 会归入该项目且不建立关联。不带参数运行 `runner session show` 可查看该聊天的实时项目。任务行显示在左侧边栏中该聊天的下方；任务需要你处理、失败、因 Runner 重启而中断或稳定下来时，Runner 会等聊天空闲且输入框为空，再向聊天输入一行简短的 `[runner]` 汇报。重启后，只要某个成员丢失的回合尚未重新运行，聊天收到的就是任务已中断，而不是已稳定。加上 `--no-report` 可只关联、不汇报。从应用、终端或 Runner 外部智能体启动的任务不会关联。
 
 启动任务的智能体会告诉你任务 ID，并说明 Runner 是否会向此聊天汇报：用 `--no-report` 启动、关联到其他聊天或未关联的任务不会汇报到这里；随后它结束当前轮次，而不是监控消息流。收到 `[runner]` 行时，智能体用 `runner mission show` 和 `runner mission feed` 查看任务，告诉你发生了什么，并把待回答的问题转给你。它只按你的决定回答问题。
 
