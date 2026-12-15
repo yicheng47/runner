@@ -65,18 +65,14 @@ https://github.com/user-attachments/assets/13e4d920-a803-47d5-8a99-8078b364bc3e
 
 ## Mobil
 
-**iOS için Runner** herkese açık TestFlight'ta: [TestFlight'ta Katıl →](https://testflight.apple.com/join/CRdfZzmS)
+**iOS için Runner** artık TestFlight üzerinde herkese açık betada: [TestFlight'ta Katıl →](https://testflight.apple.com/join/CRdfZzmS)
 
-Canlı terminalleri takip etmek, sohbet ve görevler başlatmak ve eşleştirilmiş bir bilgisayardaki ekibinize yanıt vermek için iPhone'unuzu kullanın.
+Eşleştirilmiş bir Mac, Windows veya Linux bilgisayarındaki canlı terminalleri takip etmek, sohbet ve görevler başlatmak ve ekibinize yanıt vermek için iPhone'unuzu kullanın. Tek seferlik QR kodu veya bağlantı ile yerel ağınız (LAN) ya da Tailscale üzerinden doğrudan eşleştirin — Runner hesabı veya davetiye gerekmez.
 
-> **Özel beta erişimi gerektirir:** TestFlight uygulamasını tek başına yüklemek henüz kullanım için yeterli değildir—giriş yapmak ve bilgisayarınıza bağlanmak için davetli bir özel beta hesabı gerekir; aktarım sunucusu hâlen özel beta aşamasındadır (şu anda yalnızca Çin anakarasında kullanılabilir; Çin anakarası dışındaki kullanıcılar için Tailscale desteği geliştirilmektedir). [Resmî web sitesinden özel beta bekleme listesine katılın →](https://runnersh.dev/beta/)
+> **Runner aktarım sunucusu isteğe bağlıdır (özel beta):** Yalnızca barındırılan aktarım sunucusu davetiyeli özel beta aşamasında kalmaya devam etmektedir (şu anda yalnızca Çin anakarasında kullanılabilir) ve iOS için Runner'ı ya da masaüstü uzaktan kontrolü kullanmak için gerekli değildir. Bulut keşfi, doğrudan rotalar kullanılamadığında yedek bağlantı ve telefon anlık bildirimleri için isteğe bağlı olarak kullanılabilir. [Aktarım sunucusu bekleme listesine katılın →](https://runnersh.dev/beta/)
 
 <p align="center">
-  <img src="assets/ios-sessions-0.1.0.png" alt="Oturumları ve iç içe bir görevi gösteren iOS için Runner proje genel görünümü" width="250" />
-  &nbsp;&nbsp;
-  <img src="assets/ios-mission-feed-0.1.0.png" alt="Yanıtınızı bekleyen bir ekip sorusunu gösteren iOS için Runner görev akışı" width="250" />
-  &nbsp;&nbsp;
-  <img src="assets/ios-terminal-0.1.0.png" alt="Klavye kontrolleriyle iOS için Runner canlı ajan terminali" width="250" />
+  <img src="assets/ios-showcase-0.22.0.png" alt="iOS için Runner — uzaktan bağlantı topolojisi, etkin oturumlar listesi, ekip sorusunu gösteren görev akışı ve canlı ajan terminali" width="100%" />
 </p>
 
 ## Özellikler
@@ -84,7 +80,7 @@ Canlı terminalleri takip etmek, sohbet ve görevler başlatmak ve eşleştirilm
 - **Yeniden kullanılabilir ekipler** — Kaydedilmiş rolleri bir ekip içinde birleştirin, paylaşılan ekip kurallarını tanımlayın, yuva başına ajan ve model geçersiz kılmalarını ayarlayın ve ihtiyaç duyduğunuz her an aynı takımla bir görev başlatın. Ekipleri (`.crew.toml`) veya bağımsız rolleri (`.role.toml`) **Import…**, sürükle-bırak ya da CLI aracılığıyla çevrimdışı olarak dışa ve içe aktarın.
 - **Görevler ve koordinasyon** — Her görev, her ekip yuvasına canlı bir terminal ve ajanların koordine olup size sorular getirdiği paylaşılan bir akış sunar. Diğerlerine dokunmadan tek bir yuvayı durdurun, devam ettirin veya yeniden başlatın. [Mimari →](./docs/arch/arch.md)
 - **Görevler sohbetlerine rapor verir** — Bir sohbetten başlatılan görev ona bağlanır ve kenar çubuğunda onun altında gruplanır; böylece ajan izlemek yerine kendi sırasını sonlandırabilir. Görev size ihtiyaç duyduğunda, başarısız olduğunda veya tamamlandığında Runner sohbete tek bir satır yazar ve ajan ne olduğunu okur. [Bağlı sohbet ve raporlar →](./docs/guide/concepts/missions.md#linked-chat-and-reports)
-- **Uzaktan kontrol** — Kenar çubuğundan başka bir bilgisayara geçin veya canlı terminallerini kullanmak, sohbet ve görev başlatmak ve ekibinize uçtan uca şifreleme ile yanıt vermek için iPhone'unuzdan bağlanın. Aktarım sunucusu yalnızca Çin anakarası için özel beta aşamasında olduğundan uzaktan kontrol şu anda özel betadadır; Çin anakarası dışı için Tailscale desteği geliştirilmektedir. [Beta bekleme listesine katılın →](https://runnersh.dev/beta/) · [Uzaktan erişim rehberi →](./docs/guide/guides/remote-access.md)
+- **Uzaktan kontrol** — Kenar çubuğundan başka bir bilgisayara geçin veya canlı terminallerini kullanmak, sohbet ve görev başlatmak ve ekibinize uçtan uca şifreleme ile yanıt vermek için iPhone'unuzdan bağlanın. Yerel ağ (LAN) veya Tailscale (ya da Headscale) üzerinden tek seferlik QR kodu veya bağlantı (`runner remote pair`) ile Runner hesabı gerekmeden doğrudan eşleştirin; canlı bağlantı haritası ve kesintisiz rota geçişi dâhildir. Runner'ın barındırılan aktarım sunucusu isteğe bağlıdır ve bulut keşfi ile yedek bağlantı için davetiyeli özel beta aşamasında kalmaya devam etmektedir (yalnızca Çin anakarası). [Uzaktan erişim rehberi →](./docs/guide/guides/remote-access.md) · [Aktarım sunucusu beta bekleme listesi →](https://runnersh.dev/beta/)
 - **Gerçek terminaller** — Her ajan, GPU ile çizilen bir `libghostty-vt` ızgarası üzerinde gerçek bir PTY içinde kendi TUI'sini korur; fare raporlama, IME girişi (Pinyin dâhil), dosya yolu yapıştırma ve tıklayıp açma desteklenir, her görevin altında da bir kabuk çekmecesi bulunur.
 - **Bölünmüş sekmeler ve pencereler** — Bir sekmeyi pencerenin izin verdiği ölçüde bölün, bölmeleri sürükleyerek yeniden sıralayın, sekmeleri klasörler hâlinde gruplayın ve `⇧⌘N` veya `Ctrl+Shift+N` ile yeni pencereler açın.
 - **Ajanlarınızın yanında dosyalar** — Runner'dan ayrılmadan bir ajanın çalıştığı dizini ve git durumunu yan panelde okuyun: vurgulanmış kod, işlenmiş Markdown, `⇧⌘O` ile dosya bulucu ve terminal yollarına `⌘`-tıklama. [Dosyalar rehberi →](./docs/guide/guides/chats-and-windows.md#browse-files-in-the-right-sidebar)

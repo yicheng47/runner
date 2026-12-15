@@ -65,18 +65,14 @@ https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 
 ## 移动端
 
-**Runner iOS 版**已开放公开 TestFlight：[通过 TestFlight 加入 →](https://testflight.apple.com/join/CRdfZzmS)
+**Runner iOS 版**现已开放 TestFlight 公测：[通过 TestFlight 加入 →](https://testflight.apple.com/join/CRdfZzmS)
 
-在 iPhone 上查看已配对电脑的实时终端、发起 chat 和 mission，随时回复你的 crew。
+在 iPhone 上查看已配对的 Mac、Windows 或 Linux 电脑的实时终端、发起 chat 和 mission，随时回复你的 crew。支持通过局域网（LAN）或 Tailscale 扫码或粘贴一次性链接直连配对，无需 Runner 账号或邀请码。
 
-> **需要内测资格：** 仅安装 TestFlight 应用目前还无法直接使用——登录并连接电脑需要已获邀请的内测账号，因为中继服务器仍处于内测阶段（目前仅面向中国大陆，海外地区的 Tailscale 支持正在开发中）。[前往官方网站加入内测候补名单 →](https://runnersh.dev/zh-CN/beta/)
+> **Runner 中继为可选项（内测中）：** 目前仅官方中继服务器仍处于邀请制内测阶段（暂仅面向中国大陆），使用 Runner iOS 版与桌面端远程控制均不依赖它。中继仅作为可选方案，用于同账号设备自动发现、直连不可用时的回退以及手机推送通知。[加入中继内测候补名单 →](https://runnersh.dev/zh-CN/beta/)
 
 <p align="center">
-  <img src="assets/ios-sessions-0.1.0.png" alt="Runner iOS 版的项目概览，展示会话和嵌套的 mission" width="250" />
-  &nbsp;&nbsp;
-  <img src="assets/ios-mission-feed-0.1.0.png" alt="Runner iOS 版的 mission feed，展示等待你回答的 crew 问题" width="250" />
-  &nbsp;&nbsp;
-  <img src="assets/ios-terminal-0.1.0.png" alt="Runner iOS 版的实时 agent 终端与快捷按键" width="250" />
+  <img src="assets/ios-showcase-0.22.0.png" alt="Runner iOS 版界面：远程连接拓扑、Active 会话列表、等待回复的 mission feed 与实时 agent 终端" width="100%" />
 </p>
 
 ## 功能
@@ -84,7 +80,7 @@ https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 - **可复用的 Crew** — 把保存的角色组合成 crew，设定共享的团队约定，按需覆盖各槽位的 agent 和模型配置，随时用同一支团队发起 mission。支持离线导出与导入 crew（`.crew.toml`）和独立 role（`.role.toml`），可通过 **Import…**、拖放文件或 CLI 完成。
 - **Mission 与协作** — 每个 mission 为 crew 的各个槽位提供实时终端和共享 feed，agent 在这里协作，需要你决定的问题也会出现在这里。单个槽位可以单独停止、恢复或重启，不影响其他槽位。[架构 →](./docs/arch/arch.md)
 - **Mission 向 chat 汇报** — 从 chat 启动的 mission 会关联到这个 chat，并在侧边栏归到它下面，agent 可以直接结束这一轮，不用再盯着。mission 需要你处理、失败或进入稳定状态时，Runner 会向 chat 输入一行提示，agent 再去读 mission 发生了什么。[关联聊天与汇报 →](./docs/guide/zh-CN/concepts/missions.md#关联聊天与汇报)
-- **远程控制** — 在侧边栏切换到另一台电脑，或从 iPhone 连接，操作实时终端、发起 chat 和 mission，随时回复 crew，连接采用端到端加密。由于中继服务器目前处于仅面向中国大陆的内测阶段，远程控制整体仍在内测中；海外用户的 Tailscale 支持正在开发中。[加入内测候补名单 →](https://runnersh.dev/zh-CN/beta/) · [远程访问指南 →](./docs/guide/guides/remote-access.md)
+- **远程控制** — 在侧边栏切换到另一台电脑，或从 iPhone 连接，操作实时终端、发起 chat 和 mission，随时回复 crew，全程端到端加密。支持在局域网（LAN）或 Tailscale（含 Headscale）下通过一次性二维码或链接（`runner remote pair`）免账号直连配对，内置实时连接拓扑图并支持多路由无感切换。官方中继服务器为可选项，目前仍处于邀请制内测（暂仅面向中国大陆），用于云端发现与回退。[远程访问指南 →](./docs/guide/zh-CN/guides/remote-access.md) · [中继内测候补名单 →](https://runnersh.dev/zh-CN/beta/)
 - **真实终端** — 每个 agent 都在真实 PTY 里保留自己的 TUI，跑在 GPU 绘制的 `libghostty-vt` 网格上：鼠标上报、输入法（包括拼音）、文件路径粘贴和点击打开，每个 mission 下面还有一个终端抽屉。
 - **分栏与多窗口** — 标签页可以一直分栏到窗口放不下为止，拖动各栏重新排列，把标签页归进文件夹，用 `⇧⌘N` 或 `Ctrl+Shift+N` 打开更多窗口。
 - **在 agent 旁边看文件** — 右侧边栏的 Files 视图显示 agent 所在的 checkout 及其 git 状态，不离开 Runner 就能看清改了什么：代码带语法高亮，Markdown 直接渲染，`⇧⌘O` 按文件名查找，在终端里 `⌘`-点击文件路径即可在对应行打开。[文件指南 →](./docs/guide/zh-CN/guides/chats-and-windows.md#在右侧边栏中浏览文件)

@@ -65,18 +65,14 @@ https://github.com/user-attachments/assets/13e4d920-a803-47d5-8a99-8078b364bc3e
 
 ## Mobile
 
-**Runner for iOS** is on public TestFlight: [Join on TestFlight →](https://testflight.apple.com/join/CRdfZzmS)
+**Runner for iOS** is now in public beta on TestFlight: [Join on TestFlight →](https://testflight.apple.com/join/CRdfZzmS)
 
-Use your iPhone to follow live terminals, start chats and missions, and answer your crew on a paired computer.
+Use your iPhone to follow live terminals, start chats and missions, and answer your crew on a paired Mac, Windows, or Linux computer. Pair directly over your local network (LAN) or Tailscale with a one-time QR code or link — no Runner account or invite required.
 
-> **Requires private beta access:** Installing the TestFlight app alone cannot be used yet—signing in and connecting to your computer requires an invited private-beta account, as the relay server is still in private beta (currently available in mainland China only; Tailscale support for users outside mainland China is under development). [Join the private beta waitlist on the official website →](https://runnersh.dev/beta/)
+> **Runner relay is optional (private beta):** Only the hosted relay server remains in invite-only private beta (currently mainland China only), and it is not required to use Runner for iOS or desktop remote control. Use it optionally for cloud discovery, fallback when direct routes are unavailable, and phone push notifications. [Join the relay waitlist →](https://runnersh.dev/beta/)
 
 <p align="center">
-  <img src="assets/ios-sessions-0.1.0.png" alt="Runner for iOS project overview showing sessions and a nested mission" width="250" />
-  &nbsp;&nbsp;
-  <img src="assets/ios-mission-feed-0.1.0.png" alt="Runner for iOS mission feed with a crew question awaiting your answer" width="250" />
-  &nbsp;&nbsp;
-  <img src="assets/ios-terminal-0.1.0.png" alt="Runner for iOS live agent terminal with keyboard controls" width="250" />
+  <img src="assets/ios-showcase-0.22.0.png" alt="Runner for iOS — remote connection topology, active sessions list, mission feed with a crew question, and a live agent terminal" width="100%" />
 </p>
 
 ## Features
@@ -84,7 +80,7 @@ Use your iPhone to follow live terminals, start chats and missions, and answer y
 - **Reusable crews** — Compose saved roles into a crew, define shared team conventions, adjust per-slot agent and model overrides, and launch a mission with the same team whenever you need it. Export and import crews (`.crew.toml`) or standalone roles (`.role.toml`) offline via **Import…**, drag-and-drop, or the CLI.
 - **Missions and coordination** — Each mission gives every crew slot a live terminal and a shared feed where agents coordinate and bring questions to you. Stop, resume or restart one slot without touching the rest. [Architecture →](./docs/arch/arch.md)
 - **Missions report back to their chat** — A mission started from a chat links to it and groups under it in the sidebar, so the agent can end its turn instead of watching. When the mission needs you, fails or settles, Runner types one line into the chat and the agent reads what happened. [Linked chat and reports →](./docs/guide/concepts/missions.md#linked-chat-and-reports)
-- **Remote control** — Switch to another computer in the sidebar or connect from your iPhone to use its live terminals, start chats and missions, and answer your crew with end-to-end encryption. Remote control is currently in private beta because the relay server is in private beta for mainland China only; Tailscale support for outside mainland China is in development. [Join the beta waitlist →](https://runnersh.dev/beta/) · [Remote access guide →](./docs/guide/guides/remote-access.md)
+- **Remote control** — Switch to another computer in the sidebar or connect from your iPhone to use its live terminals, start chats and missions, and answer your crew with end-to-end encryption. Pair directly over your local network (LAN) or Tailscale (or Headscale) with a one-time QR code or link (`runner remote pair`), with no Runner account required, a live connection map, and seamless route switching. Runner's hosted relay is optional and remains in invite-only private beta (mainland China only) for cloud discovery and fallback. [Remote access guide →](./docs/guide/guides/remote-access.md) · [Relay beta waitlist →](https://runnersh.dev/beta/)
 - **Real terminals** — Each agent keeps its own TUI in a real PTY on a GPU-drawn `libghostty-vt` grid, with mouse reporting, IME input (Pinyin included), file-path paste and click-to-open, and a shell drawer beneath every mission.
 - **Split tabs and windows** — Split a tab as far as the window allows, drag panes to reorder, group tabs into folders, and open more windows with `⇧⌘N` or `Ctrl+Shift+N`.
 - **Files beside your agents** — Read the checkout an agent works in and its git status in the right sidebar without leaving Runner: highlighted code, rendered Markdown, a file finder on `⇧⌘O`, and `⌘`-click on terminal paths. [Files guide →](./docs/guide/guides/chats-and-windows.md#browse-files-in-the-right-sidebar)
