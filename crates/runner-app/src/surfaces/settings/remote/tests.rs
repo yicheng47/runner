@@ -23,7 +23,8 @@ fn every_status_renders_in_both_languages_and_themes() {
                 root.settings_page.pane = SettingsPane::Remote;
                 root
             });
-            cx.simulate_window_resize(window.into(), size(px(1200.), px(900.)));
+            let minimum_three_tiles = size(px(1032.), px(900.));
+            cx.simulate_window_resize(window.into(), minimum_three_tiles);
             cx.run_until_parked();
             for variant in [
                 theme::ThemeVariant::Carbon,
@@ -70,6 +71,7 @@ fn every_status_renders_in_both_languages_and_themes() {
                         None
                     };
                     let enrolling = matches!(state, RemoteState::Enrolling { .. });
+                    let paused = matches!(state, RemoteState::Paused);
                     let off = matches!(state, RemoteState::Off);
                     let signed_in = matches!(
                         state,
@@ -102,16 +104,51 @@ fn every_status_renders_in_both_languages_and_themes() {
                     assert!(visual.debug_bounds("REMOTE_STATUS_CARD").is_some());
                     assert!(visual.debug_bounds("REMOTE_ROUTES_CARD").is_some());
                     assert!(visual.debug_bounds("REMOTE_DEVICES").is_some());
+                    let host = visual.debug_bounds("REMOTE_TOPOLOGY_HOST").unwrap();
+                    let pair = visual.debug_bounds("REMOTE_TOPOLOGY_PAIR_SLOT").unwrap();
+                    let add = visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").unwrap();
+                    assert!(pair.right() < host.left() && host.right() < add.left());
+                    assert_eq!(pair.center().y, host.center().y);
+                    assert_eq!(add.center().y, host.center().y);
+                    let guidance = visual.debug_bounds("REMOTE_DEVICES_EMPTY").unwrap();
+                    let order = visual.debug_bounds("REMOTE_PRIORITY_BAR").unwrap();
+                    assert!(guidance.top() >= order.bottom());
                     assert_eq!(
                         visual.debug_bounds("REMOTE_RELAY_SIGNED_OUT").is_some(),
                         !signed_in && !waiting
                     );
-                    for selector in ["REMOTE_INVITE_DISCORD", "REMOTE_INVITE_WECHAT_README"] {
-                        assert_eq!(
-                            visual.debug_bounds(selector).is_some(),
-                            !signed_in && !waiting
-                        );
-                    }
+                    let relay = visual
+                        .debug_bounds("REMOTE_ROUTE_RELAY")
+                        .or_else(|| visual.debug_bounds("REMOTE_RELAY_SIGNED_OUT"))
+                        .unwrap();
+                    let lan = visual.debug_bounds("REMOTE_ROUTE_LAN").unwrap();
+                    let title = visual.debug_bounds("REMOTE_RELAY_TITLE").unwrap();
+                    let beta = visual.debug_bounds("REMOTE_RELAY_TILE_BETA").unwrap();
+                    let action = visual
+                        .debug_bounds(if paused {
+                            "REMOTE_RELAY_RESUME"
+                        } else if signed_in || waiting {
+                            "REMOTE_RELAY_STATUS"
+                        } else {
+                            "REMOTE_SIGN_IN"
+                        })
+                        .unwrap();
+                    assert!((relay.size.width - px(228.)).abs() <= px(1.), "{relay:?}");
+                    assert_eq!(relay.size.height, lan.size.height);
+                    assert_eq!(beta.top() - title.bottom(), px(1.));
+                    assert_eq!(beta.left(), title.left());
+                    assert_eq!(
+                        visual.debug_bounds("REMOTE_RELAY_USERNAME").is_some(),
+                        signed_in
+                    );
+                    assert!(title.right().max(beta.right()) < action.left());
+                    assert!(
+                        action.right() < relay.right(),
+                        "{title:?} {action:?} {relay:?}"
+                    );
+                    assert!(
+                        beta.bottom() < visual.debug_bounds("REMOTE_ACCOUNT_LINK").unwrap().top()
+                    );
                     assert!(visual.debug_bounds("REMOTE_TAILSCALE_DISABLED").is_none());
                     assert_eq!(
                         visual.debug_bounds("ACCOUNT_APPROVAL_REMINDER").is_some(),
@@ -124,6 +161,12 @@ fn every_status_renders_in_both_languages_and_themes() {
                         })
                         .unwrap();
                     cx.run_until_parked();
+                    for selector in ["REMOTE_INVITE_DISCORD", "REMOTE_INVITE_WECHAT_README"] {
+                        assert_eq!(
+                            visual.debug_bounds(selector).is_some(),
+                            !signed_in && !waiting
+                        );
+                    }
                     let card = visual.debug_bounds("ACCOUNT_STATUS_CARD").unwrap();
                     assert!(card.bottom() < px(900.));
                     assert_eq!(
@@ -172,11 +215,11 @@ fn every_status_renders_in_both_languages_and_themes() {
                 cx.run_until_parked();
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
                 let card = visual.debug_bounds("REMOTE_RELAY_SIGNED_OUT").unwrap();
-                for selector in [
-                    "REMOTE_SIGN_IN",
-                    "REMOTE_INVITE_DISCORD",
-                    "REMOTE_INVITE_WECHAT_README",
-                ] {
+                assert!(visual.debug_bounds("REMOTE_TOPOLOGY_SUMMARY").is_some());
+                assert!(visual.debug_bounds("REMOTE_TOPOLOGY_PAIR_SLOT").is_none());
+                assert!(visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").is_none());
+                assert!(visual.debug_bounds("REMOTE_DEVICES_EMPTY").is_some());
+                for selector in ["REMOTE_SIGN_IN", "REMOTE_ACCOUNT_LINK"] {
                     let link = visual.debug_bounds(selector).unwrap();
                     assert!(
                         link.left() >= card.left() && link.right() <= card.right(),
@@ -207,7 +250,7 @@ fn every_status_renders_in_both_languages_and_themes() {
                         cx.notify();
                     })
                     .unwrap();
-                cx.simulate_window_resize(window.into(), size(px(1200.), px(900.)));
+                cx.simulate_window_resize(window.into(), minimum_three_tiles);
             }
         });
     }
@@ -730,7 +773,9 @@ fn this_computer_card_shows_fingerprint_copy_and_pair_a_device_state() {
                 cx.run_until_parked();
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
                 assert!(visual.debug_bounds("REMOTE_STATUS_CARD").is_some());
-                assert!(visual.debug_bounds("REMOTE_THIS_COMPUTER_ROW").is_some());
+                assert!(visual.debug_bounds("REMOTE_THIS_COMPUTER_ROW").is_none());
+                assert!(visual.debug_bounds("REMOTE_TOPOLOGY_HOST").is_some());
+                assert!(visual.debug_bounds("REMOTE_COMPUTER_ROW").is_none());
                 let copy = visual.debug_bounds("REMOTE_FINGERPRINT_COPY").unwrap();
                 visual.simulate_click(copy.center(), Default::default());
                 cx.run_until_parked();
@@ -739,18 +784,36 @@ fn this_computer_card_shows_fingerprint_copy_and_pair_a_device_state() {
                     Some("630d cd29 66c4 3366 9112")
                 );
 
-                let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
-                visual.simulate_click(pair_btn.center(), Default::default());
+                let add = visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").unwrap();
+                visual.simulate_click(add.center(), Default::default());
                 cx.run_until_parked();
-                window
-                    .read_with(&cx, |root, _| {
-                        assert_eq!(
-                            root.settings_page.remote.pair_device.is_some(),
-                            can_pair,
-                            "{locale:?}"
-                        );
-                    })
-                    .unwrap();
+                assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+                visual.simulate_keystrokes("escape");
+                cx.run_until_parked();
+                assert!(visual.debug_bounds("COMPUTER_PAIR_DIALOG").is_none());
+                for selector in ["REMOTE_TOPOLOGY_PAIR_SLOT", "REMOTE_PAIR_DEVICE"] {
+                    let pair_btn = visual.debug_bounds(selector).unwrap();
+                    visual.simulate_click(pair_btn.center(), Default::default());
+                    cx.run_until_parked();
+                    window
+                        .read_with(&cx, |root, _| {
+                            assert_eq!(
+                                root.settings_page.remote.pair_device.is_some(),
+                                can_pair,
+                                "{locale:?} {selector}"
+                            );
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_some(),
+                        can_pair
+                    );
+                    if can_pair {
+                        visual.simulate_keystrokes("escape");
+                        cx.run_until_parked();
+                        assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none());
+                    }
+                }
             }
         });
     }
@@ -1158,14 +1221,12 @@ fn account_actions_reuse_requests_and_sign_out_and_reset_require_confirmation() 
     let sign_in = visual.debug_bounds("REMOTE_SIGN_IN").unwrap();
     visual.simulate_click(sign_in.center(), Default::default());
     cx.run_until_parked();
-    window
-        .read_with(&cx, |root, _| {
-            assert_eq!(root.settings_page.pane, SettingsPane::Account);
-        })
-        .unwrap();
-    let account_sign_in = visual.debug_bounds("ACCOUNT_SIGN_IN").unwrap();
-    visual.simulate_click(account_sign_in.center(), Default::default());
-    cx.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&cx, |root, _| root.settings_page.pane)
+            .unwrap(),
+        SettingsPane::Remote
+    );
     assert_eq!(requests.calls.lock().unwrap().last(), Some(&"sign in"));
 }
 
@@ -2076,7 +2137,6 @@ fn routes_card_covers_lan_states_priority_reorder_port_dialog_and_light_theme() 
                     })
                     .unwrap();
 
-                // Signed out with LAN listening: Pair a device works without an account, no priority bar.
                 let lan_only_status = RemoteStatus {
                     state: RemoteState::Off,
                     lan: LanListenerStatus::Listening {
@@ -2236,7 +2296,7 @@ fn routes_card_covers_lan_states_priority_reorder_port_dialog_and_light_theme() 
 }
 
 #[test]
-fn computers_table_route_column_routes_popover_and_edit_direct_address() {
+fn computer_list_pencil_routes_popover_and_edit_direct_address() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for variant in [
         theme::ThemeVariant::Carbon,
@@ -2314,11 +2374,11 @@ fn computers_table_route_column_routes_popover_and_edit_direct_address() {
             .unwrap();
         cx.run_until_parked();
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
-        assert!(visual.debug_bounds("REMOTE_ROUTE_COLUMN_HEADER").is_some());
+        assert!(visual.debug_bounds("REMOTE_ROUTE_COLUMN_HEADER").is_none());
         assert!(visual.debug_bounds("REMOTE_COMPUTER_ROUTE").is_some());
-        assert!(visual.debug_bounds("REMOTE_ACCESS_LEGEND").is_some());
+        assert!(visual.debug_bounds("REMOTE_ACCESS_LEGEND").is_none());
 
-        // Open per-computer Routes popover via the real ⋯ menu so anchor bounds are captured with no re-entrancy.
+        // Open per-computer Routes popover via the pencil menu so anchor bounds are captured with no re-entrancy.
         let trigger = visual.debug_bounds("REMOTE_COMPUTER_MENU_TRIGGER").unwrap();
         visual.simulate_click(trigger.center(), Default::default());
         cx.run_until_parked();
@@ -2620,7 +2680,7 @@ fn relay_pin_states_setup_weak_warning_unlock_and_sign_in_prompt_work() {
                 since: chrono::Utc::now(),
             },
             account: Some(runner_core::remote::RemoteAccount {
-                username: "jason".into(),
+                username: "a-long-account-name-at-minimum-width".into(),
                 display_name: "Jason".into(),
             }),
             host_id: Some("42".into()),
@@ -2637,6 +2697,7 @@ fn relay_pin_states_setup_weak_warning_unlock_and_sign_in_prompt_work() {
         };
         let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
         let window = switch_window(&mut cx, &store, temp.path(), "relay-pin");
+        cx.simulate_window_resize(window.into(), size(px(1032.), px(900.)));
         cx.run_until_parked();
         store.update(&mut cx, |store, cx| {
             store.client = DaemonClient::new(requests.clone());
@@ -2654,8 +2715,21 @@ fn relay_pin_states_setup_weak_warning_unlock_and_sign_in_prompt_work() {
         cx.run_until_parked();
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
 
-        // 1. No PIN set -> Finish setup: set a PIN row with Set PIN button.
-        assert!(visual.debug_bounds("REMOTE_PIN_SETUP_ROW").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_SETUP_ROW").is_none());
+        let relay = visual.debug_bounds("REMOTE_ROUTE_RELAY").unwrap();
+        let check_chip = |visual: &mut VisualTestContext, selector| {
+            let chip = visual.debug_bounds(selector).unwrap();
+            let link = visual.debug_bounds("REMOTE_ACCOUNT_LINK").unwrap();
+            let username = visual.debug_bounds("REMOTE_RELAY_USERNAME").unwrap();
+            assert!((px(20.)..=px(22.)).contains(&chip.size.height), "{chip:?}");
+            assert!(chip.right() < link.left() && link.right() < relay.right());
+            assert!(link.contains(&username.center()) && username.right() < link.right());
+            assert!(username.size.width > px(0.));
+        };
+        check_chip(&mut visual, "REMOTE_PIN_SET");
+        assert!(relay.contains(&visual.debug_bounds("REMOTE_PIN_SET").unwrap().center()));
+        assert!(visual.debug_bounds("REMOTE_RELAY_TILE_BETA").is_some());
+        assert!(relay.contains(&visual.debug_bounds("REMOTE_ACCOUNT_LINK").unwrap().center()));
         assert!(visual.debug_bounds("REMOTE_PIN_SET").is_some());
         assert!(visual.debug_bounds("REMOTE_PIN_LOCKED_ROW").is_none());
 
@@ -2693,19 +2767,30 @@ fn relay_pin_states_setup_weak_warning_unlock_and_sign_in_prompt_work() {
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_none());
         assert!(requests.calls.lock().unwrap().contains(&"set pin"));
-        assert!(visual.debug_bounds("REMOTE_PIN_ROW").is_some());
-        assert!(visual.debug_bounds("REMOTE_PIN_CHANGE").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_ROW").is_none());
+        check_chip(&mut visual, "REMOTE_PIN_CHANGE");
 
-        // 3. Locked state shows Unlock warning + Change PIN, and Unlock calls remote_unlock_pin.
         requests.trust.lock().unwrap().pin_locked = true;
         store.update(&mut cx, |store, cx| {
             store.apply_remote_trust(requests.trust.lock().unwrap().clone(), true);
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(visual.debug_bounds("REMOTE_PIN_LOCKED_ROW").is_some());
-        assert!(visual.debug_bounds("REMOTE_PIN_UNLOCK").is_some());
-        assert!(visual.debug_bounds("REMOTE_PIN_CHANGE").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_LOCKED_ROW").is_none());
+        assert!(relay.contains(&visual.debug_bounds("REMOTE_PIN_UNLOCK").unwrap().center()));
+        check_chip(&mut visual, "REMOTE_PIN_UNLOCK");
+        assert!(visual.debug_bounds("REMOTE_RELAY_TILE_BETA").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_CHANGE").is_none());
+        let pill = visual.debug_bounds("REMOTE_RELAY_STATUS").unwrap();
+        visual.simulate_click(pill.center(), Default::default());
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_RELAY_PIN_ACTION").is_some());
+        let popup = visual.debug_bounds("REMOTE_LISTENER_POPOVER").unwrap();
+        let beta = visual.debug_bounds("REMOTE_RELAY_POPOVER_BETA").unwrap();
+        assert!(beta.right() < popup.right(), "{popup:?} {beta:?}");
+        visual.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_LISTENER_POPOVER").is_none());
         assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
         let unlock_btn = visual.debug_bounds("REMOTE_PIN_UNLOCK").unwrap();
         visual.simulate_click(unlock_btn.center(), Default::default());
@@ -2714,7 +2799,6 @@ fn relay_pin_states_setup_weak_warning_unlock_and_sign_in_prompt_work() {
         assert!(visual.debug_bounds("REMOTE_PIN_LOCKED_ROW").is_none());
         assert!(visual.debug_bounds("REMOTE_PIN_CHANGE").is_some());
 
-        // 4. Sign-in without a PIN auto-opens Set PIN; Cancel leaves Finish setup in place.
         requests.trust.lock().unwrap().pin_set = false;
         requests.trust.lock().unwrap().pin_locked = false;
         *requests.status.lock().unwrap() = RemoteStatus::default();
@@ -2742,7 +2826,7 @@ fn relay_pin_states_setup_weak_warning_unlock_and_sign_in_prompt_work() {
         visual.simulate_click(cancel_btn.center(), Default::default());
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_none());
-        assert!(visual.debug_bounds("REMOTE_PIN_SETUP_ROW").is_some());
+        assert!(visual.debug_bounds("REMOTE_PIN_SET").is_some());
     }
 }
 
@@ -3672,14 +3756,13 @@ fn tailscale_route_states_priority_bar_and_address_edit_work_across_locales_and_
                 })
                 .unwrap();
 
-            // 1. Account-free Tailscale-only listening: Pair a device works without account,
-            //    MagicDNS + IPv4 copy chips and technical strip render, no Priority bar.
+            let dns_name = "mac-studio-with-a-long-hostname.tail1a2b.ts.net";
             let ts_only = RemoteStatus {
                 state: RemoteState::Off,
                 lan: LanListenerStatus::Off,
                 tailscale: TailscaleListenerStatus::Listening {
                     interface: "utun4".into(),
-                    magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                    magic_dns: Some(dns_name.into()),
                     ipv4: "100.88.14.2".into(),
                     port: 41920,
                 },
@@ -3698,7 +3781,40 @@ fn tailscale_route_states_priority_bar_and_address_edit_work_across_locales_and_
             assert!(visual.debug_bounds("REMOTE_ROUTE_TAILSCALE").is_some());
             assert!(visual.debug_bounds("REMOTE_TAILSCALE_MAGIC_DNS").is_some());
             assert!(visual.debug_bounds("REMOTE_TAILSCALE_IPV4").is_some());
-            assert!(visual.debug_bounds("REMOTE_TAILSCALE_TECH_STRIP").is_some());
+            let pill = visual.debug_bounds("REMOTE_TAILSCALE_LISTENING").unwrap();
+            visual.simulate_click(pill.center(), Default::default());
+            cx.run_until_parked();
+            let panel = visual.debug_bounds("REMOTE_LISTENER_POPOVER").unwrap();
+            for selector in [
+                "REMOTE_TAILSCALE_COPY_MAGIC_DNS",
+                "REMOTE_TAILSCALE_COPY_IPV4",
+                "REMOTE_LISTENER_PORT",
+                "REMOTE_LISTENER_DISABLE",
+            ] {
+                let item = visual.debug_bounds(selector).unwrap();
+                assert!(panel.contains(&item.center()));
+            }
+            let ip = visual.debug_bounds("REMOTE_TAILSCALE_COPY_IPV4").unwrap();
+            let dns = visual
+                .debug_bounds("REMOTE_TAILSCALE_COPY_MAGIC_DNS")
+                .unwrap();
+            assert_eq!(ip.size, dns.size);
+            assert!(ip.size.width < px(100.));
+            visual.simulate_click(dns.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some(dns_name)
+            );
+            visual.simulate_click(ip.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("100.88.14.2")
+            );
+            visual.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_LISTENER_POPOVER").is_none());
             assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
 
             // 2. All 4 non-active Tailscale states render their expected blocks.
@@ -4117,7 +4233,7 @@ fn route_column_fallback_matrix_quiet_autolearn_and_clickable_pills() {
             .is_none());
         assert!(visual.debug_bounds("REMOTE_COMPUTER_ADD_DIRECT").is_none());
 
-        // Simplified ⋯ menu has no Edit direct address… item (Fingerprint + Routes & addresses + Forget = 3 items).
+        // Pencil menu has no Edit direct address… item (Fingerprint + Routes & addresses + Forget = 3 items).
         let menu_trigger = visual.debug_bounds("REMOTE_COMPUTER_MENU_TRIGGER").unwrap();
         visual.simulate_click(menu_trigger.center(), Default::default());
         cx.run_until_parked();
@@ -4162,16 +4278,16 @@ fn route_column_fallback_matrix_quiet_autolearn_and_clickable_pills() {
             });
         });
         cx.run_until_parked();
-        let warn_pill = visual
-            .debug_bounds("REMOTE_COMPUTER_ROUTE_WARNING")
-            .unwrap();
-        visual.simulate_click(warn_pill.center(), Default::default());
-        cx.run_until_parked();
-        assert!(visual.debug_bounds("REMOTE_ROUTES_POPOVER").is_some());
-        assert!(visual.debug_bounds("REMOTE_ROUTE_DIAGNOSTIC_LAN").is_some());
-        assert!(visual.debug_bounds("REMOTE_ROUTE_RETRY_LAN").is_some());
-        visual.simulate_keystrokes("escape");
-        cx.run_until_parked();
+        for selector in ["REMOTE_TOPOLOGY_WARNING", "REMOTE_COMPUTER_ROUTE_WARNING"] {
+            let warning = visual.debug_bounds(selector).unwrap();
+            visual.simulate_click(warning.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_ROUTES_POPOVER").is_some());
+            assert!(visual.debug_bounds("REMOTE_ROUTE_DIAGNOSTIC_LAN").is_some());
+            assert!(visual.debug_bounds("REMOTE_ROUTE_RETRY_LAN").is_some());
+            visual.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        }
 
         // State 3: Auto-learned LAN unreachable off-LAN -> NO amber row badge, but popover still shows diagnostic.
         let auto_off_lan = runner_core::remote::Computer {
@@ -4909,5 +5025,184 @@ fn reopen_inline_editor_cancel_retry_lock_and_truthful_reachable_copy() {
             !ids_before.contains(&second_win_id),
             "second window's first test must not reuse any attempt_id from window 1: {second_win_id} in {ids_before:?}"
         );
+    }
+}
+
+#[test]
+fn compact_tiles_open_close_copy_and_toggle_the_correct_listener() {
+    assert_eq!(PAIRING_CTA, ButtonVariant::Tinted);
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            for variant in [
+                theme::ThemeVariant::Carbon,
+                theme::ThemeVariant::RunnerLight,
+            ] {
+                theme::set_active_variant(variant);
+                let temp = tempfile::tempdir().unwrap();
+                let mut cx = TestAppContext::single();
+                let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+                let requests = std::sync::Arc::new(RemoteRequests::default());
+                let window = switch_window(&mut cx, &store, temp.path(), "compact-tiles");
+                cx.simulate_window_resize(window.into(), size(px(1120.), px(900.)));
+                cx.run_until_parked();
+                let status = RemoteStatus {
+                    state: RemoteState::Connected {
+                        since: chrono::Utc::now(),
+                    },
+                    account: Some(runner_core::remote::RemoteAccount {
+                        username: "jason".into(),
+                        display_name: "Jason".into(),
+                    }),
+                    ..Default::default()
+                };
+                *requests.status.lock().unwrap() = status.clone();
+                store.update(&mut cx, |store, cx| {
+                    store.client = DaemonClient::new(requests.clone());
+                    store.remote_status = Some(status);
+                    store.remote_trust = Some(RemoteTrust::default());
+                    cx.notify();
+                });
+                window
+                    .update(&mut cx, |root, _, cx| {
+                        root.route = crate::AppRoute::Settings;
+                        root.settings_page.pane = SettingsPane::Remote;
+                        root.settings_page.remote.firewall_hint_platform =
+                            Some(routes::HostFirewallHintPlatform::Linux);
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                let click = |visual: &mut VisualTestContext, selector| {
+                    let item = visual
+                        .debug_bounds(selector)
+                        .unwrap_or_else(|| panic!("missing {selector}"));
+                    visual.simulate_click(item.center(), Default::default());
+                    visual.run_until_parked();
+                };
+                let tiles = [
+                    "REMOTE_ROUTE_LAN",
+                    "REMOTE_ROUTE_TAILSCALE",
+                    "REMOTE_ROUTE_RELAY",
+                ]
+                .map(|s| visual.debug_bounds(s).unwrap());
+                for pair in tiles.windows(2) {
+                    assert_eq!(pair[0].top(), pair[1].top(), "{tiles:?}");
+                    assert!(pair[0].right() < pair[1].left());
+                    assert!((pair[0].size.width - pair[1].size.width).abs() <= px(1.));
+                    assert!(pair[0].size.height <= px(90.));
+                }
+                for selector in [
+                    "REMOTE_LAN_TOGGLE",
+                    "REMOTE_TAILSCALE_TOGGLE",
+                    "REMOTE_RELAY_TOGGLE",
+                    "REMOTE_PIN_SETUP_ROW",
+                ] {
+                    assert!(visual.debug_bounds(selector).is_none());
+                }
+                assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE").is_some());
+                assert!(visual.debug_bounds("REMOTE_PIN_SET").is_some());
+                window
+                    .update(&mut cx, |root, _, cx| {
+                        root.settings_page.remote.busy = true;
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                click(&mut visual, "REMOTE_PIN_SET");
+                assert!(visual.debug_bounds("REMOTE_PIN_DIALOG").is_none());
+                window
+                    .update(&mut cx, |root, _, cx| {
+                        root.settings_page.remote.busy = false;
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                click(&mut visual, "REMOTE_LAN_TURN_ON");
+                assert_eq!(
+                    requests.lan_requests.lock().unwrap().as_slice(),
+                    &[(true, None)]
+                );
+                assert!(visual.debug_bounds("REMOTE_LISTENER_POPOVER").is_none());
+                assert!(visual.debug_bounds("REMOTE_LAN_FIREWALL_HINT").is_some());
+                click(&mut visual, "REMOTE_LAN_LISTENING");
+                let popup = visual.debug_bounds("REMOTE_LISTENER_POPOVER").unwrap();
+                let lan = visual.debug_bounds("REMOTE_ROUTE_LAN").unwrap();
+                assert!(
+                    (popup.left() - lan.left()).abs() <= px(1.),
+                    "{popup:?} {lan:?}"
+                );
+                assert!(popup.top() >= lan.bottom(), "{popup:?} {lan:?}");
+                click(&mut visual, "REMOTE_LAN_COPY");
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                    Some("192.168.1.42")
+                );
+                click(&mut visual, "REMOTE_LISTENER_FIREWALL_COPY");
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                    Some("sudo ufw allow 41920/tcp")
+                );
+                click(&mut visual, "REMOTE_LISTENER_PORT");
+                assert!(visual.debug_bounds("REMOTE_PORT_DIALOG").is_some());
+                assert!(visual.debug_bounds("REMOTE_LISTENER_POPOVER").is_none());
+                visual.simulate_keystrokes("escape");
+                visual.run_until_parked();
+                click(&mut visual, "REMOTE_LAN_LISTENING");
+                click(&mut visual, "REMOTE_LISTENER_DISABLE");
+                assert_eq!(
+                    requests.lan_requests.lock().unwrap().last(),
+                    Some(&(false, None))
+                );
+                assert!(visual.debug_bounds("REMOTE_LAN_FIREWALL_HINT").is_none());
+                assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
+                for width in [1120., 1440.] {
+                    visual.simulate_resize(size(px(width), px(900.)));
+                    visual.run_until_parked();
+                    click(&mut visual, "REMOTE_RELAY_STATUS");
+                    assert!(visual.debug_bounds("REMOTE_RELAY_ACCOUNT_ACTION").is_some());
+                    let popup = visual.debug_bounds("REMOTE_LISTENER_POPOVER").unwrap();
+                    let relay = visual.debug_bounds("REMOTE_ROUTE_RELAY").unwrap();
+                    let beta = visual.debug_bounds("REMOTE_RELAY_POPOVER_BETA").unwrap();
+                    assert!(popup.contains(&beta.center()));
+                    assert!(beta.left() > popup.center().x);
+                    assert!(
+                        beta.bottom()
+                            < visual
+                                .debug_bounds("REMOTE_RELAY_PIN_ACTION")
+                                .unwrap()
+                                .top()
+                    );
+                    assert!(
+                        (popup.right() - relay.right()).abs() <= px(1.),
+                        "{width}: {popup:?} {relay:?}"
+                    );
+                    assert!(popup.top() >= relay.bottom());
+                    click(&mut visual, "REMOTE_LAN_TURN_ON");
+                    assert_eq!(
+                        requests.lan_requests.lock().unwrap().as_slice(),
+                        &[(true, None), (false, None)],
+                        "the dismissing click must not reach the LAN button"
+                    );
+                    assert!(visual.debug_bounds("REMOTE_LISTENER_POPOVER").is_none());
+                    assert!(visual.debug_bounds("REMOTE_RELAY_POPOVER_BETA").is_none());
+                }
+                click(&mut visual, "REMOTE_RELAY_STATUS");
+                click(&mut visual, "REMOTE_LISTENER_DISABLE");
+                assert_eq!(requests.calls.lock().unwrap().last(), Some(&"pause"));
+                click(&mut visual, "REMOTE_RELAY_RESUME");
+                assert_eq!(requests.calls.lock().unwrap().last(), Some(&"resume"));
+                click(&mut visual, "REMOTE_TAILSCALE_TURN_ON");
+                click(&mut visual, "REMOTE_TAILSCALE_LISTENING");
+                click(&mut visual, "REMOTE_LISTENER_DISABLE");
+                assert_eq!(
+                    requests.tailscale_requests.lock().unwrap().as_slice(),
+                    &[(true, None), (false, None)]
+                );
+                click(&mut visual, "REMOTE_RELAY_USERNAME");
+                assert!(visual.debug_bounds("ACCOUNT_SETTINGS").is_some());
+            }
+        });
     }
 }

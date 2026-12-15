@@ -19674,3 +19674,226 @@ fn remote_raw_osc2_titles_isolate_sibling_panes_skip_agent_spinners_and_coalesce
     }
     assert!(visual.debug_bounds("PANE_TITLE:Build logs").is_some());
 }
+
+#[test]
+fn topology_merges_both_directions_and_does_not_borrow_latency_from_another_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (_, _, clients) = fixture(&mut cx, temp.path());
+    let mut computers = computers();
+    let mut trust = RemoteTrust::default();
+    let mut inbound = device("Studio", "inbound");
+    inbound.connected_route = Some(RouteKind::Tailscale);
+    trust.devices.push(inbound);
+    computers[1].active_route = Some(RouteKind::Relay);
+    computers[1].active_rtt_ms = Some(350);
+    let read_link = |computers: &[Computer], cx: &TestAppContext| {
+        clients.read_with(cx, |clients, _| {
+            let peers = settings_peers(
+                computers,
+                &trust,
+                &RemoteStatus::default(),
+                clients,
+                &gpui::ScrollHandle::new(),
+            );
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].link.access, Access::Both);
+            peers[0].link
+        })
+    };
+    let direct = read_link(&computers, &cx);
+    assert_eq!(direct.route, RouteKind::Tailscale);
+    assert_eq!(direct.outgoing, Some(RouteKind::Relay));
+    assert_eq!(direct.graph_rtt(), None);
+    assert_eq!(direct.outgoing_rtt, Some(350));
+    computers[1].active_route = Some(RouteKind::Lan);
+    let slow = read_link(&computers, &cx);
+    assert_eq!(slow.route, RouteKind::Lan);
+    assert_eq!(slow.state, LinkState::Degraded);
+    assert_eq!(slow.graph_rtt(), Some(350));
+    for (conn, state) in [
+        (Connection::Reconnecting, LinkState::Reconnecting),
+        (Connection::Revoked, LinkState::Revoked),
+    ] {
+        clients.update(&mut cx, |clients, _| {
+            clients.connections.insert("host".into(), conn);
+        });
+        let failed = read_link(&computers, &cx);
+        assert_eq!(failed.state, state);
+        assert_eq!(failed.graph_rtt(), None);
+    }
+}
+
+#[test]
+fn settings_graph_hover_routes_pair_actions_and_narrow_layout_follow_the_same_peer() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for variant in [
+        theme::ThemeVariant::Carbon,
+        theme::ThemeVariant::RunnerLight,
+    ] {
+        theme::set_active_variant(variant);
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, _, clients) = fixture(&mut cx, temp.path());
+        let window = add_window(&mut cx, &store, temp.path(), "topology");
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.route = AppRoute::Settings;
+                root.settings_page.pane = crate::surfaces::settings::page::SettingsPane::Remote;
+                cx.notify();
+            })
+            .unwrap();
+        clients.update(&mut cx, |clients, cx| {
+            clients.computers[1].active_route = Some(RouteKind::Tailscale);
+            clients.computers[1].active_rtt_ms = Some(17);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        let node = visual.debug_bounds("REMOTE_TOPOLOGY_PEER").unwrap();
+        let row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
+        assert!(visual.debug_bounds("REMOTE_DEVICES_EMPTY").is_none());
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").is_none());
+        let trigger = visual.debug_bounds("REMOTE_COMPUTER_MENU_TRIGGER").unwrap();
+        window
+            .read_with(&cx, |root, cx| {
+                let menus = root.remote_client.ui.menus.borrow();
+                assert_eq!(menus.len(), 1);
+                assert_eq!(
+                    menus.values().next().unwrap().read(cx).trigger_icon_name(),
+                    "pencil.svg"
+                );
+            })
+            .unwrap();
+        assert_eq!(trigger.size, size(px(26.), px(26.)));
+        assert!(row.contains(&trigger.center()));
+        assert!(node.bottom() < row.top());
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RTT").is_some());
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RELAY").is_none());
+        for target in [node, row] {
+            visual.simulate_mouse_move(target.center(), None, Default::default());
+            visual.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    assert_eq!(root.remote_client.ui.hovered_peer.as_deref(), Some("host"))
+                })
+                .unwrap();
+            visual.simulate_mouse_move(point(px(0.), px(0.)), None, Default::default());
+            visual.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    assert!(root.remote_client.ui.hovered_peer.is_none())
+                })
+                .unwrap();
+        }
+        visual.simulate_click(node.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_ROUTES_POPOVER").is_some());
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_ROUTES_POPOVER").is_none());
+        clients.update(&mut cx, |clients, cx| {
+            let host = &mut clients.computers[1];
+            host.active_route = None;
+            host.active_rtt_ms = None;
+            host.paired = false;
+            cx.notify();
+        });
+        cx.simulate_window_resize(window.into(), size(px(980.), px(900.)));
+        cx.run_until_parked();
+        let relay = visual.debug_bounds("REMOTE_TOPOLOGY_RELAY").unwrap();
+        assert!(relay.size.width < px(40.));
+        let node = visual.debug_bounds("REMOTE_TOPOLOGY_PEER").unwrap();
+        let host = visual.debug_bounds("REMOTE_TOPOLOGY_HOST").unwrap();
+        assert!(host.right() < relay.left() && relay.right() < node.left());
+        let details = visual.debug_bounds("REMOTE_TOPOLOGY_DETAILS").unwrap();
+        clients.update(&mut cx, |clients, cx| {
+            clients.computers[1].name = "Long relay computer name ".repeat(6);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            visual.debug_bounds("REMOTE_TOPOLOGY_DETAILS"),
+            Some(details)
+        );
+        visual.simulate_click(node.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("COMPUTER_PAIR_PIN_INPUT").is_some());
+        visual.simulate_keystrokes("escape");
+        cx.simulate_window_resize(window.into(), size(px(780.), px(900.)));
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_SUMMARY").is_some());
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_PEER").is_none());
+        assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
+    }
+}
+
+#[test]
+fn topology_incoming_only_routes_are_read_only_and_overflow_scrolls_to_devices() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, _, clients) = fixture(&mut cx, temp.path());
+    let window = add_window(&mut cx, &store, temp.path(), "incoming-graph");
+    cx.simulate_window_resize(window.into(), size(px(1120.), px(720.)));
+    cx.run_until_parked();
+    clients.update(&mut cx, |clients, cx| {
+        clients.computers.retain(|c| c.is_self);
+        cx.notify();
+    });
+    let mut phone = device("Phone", "incoming-phone");
+    phone.kind = DeviceKind::Phone;
+    phone.connected_route = Some(RouteKind::Lan);
+    store.update(&mut cx, |store, cx| {
+        store.remote_trust = Some(RemoteTrust {
+            devices: vec![phone.clone()],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.route = AppRoute::Settings;
+            root.settings_page.pane = crate::surfaces::settings::page::SettingsPane::Remote;
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    let incoming = visual.debug_bounds("REMOTE_TOPOLOGY_PEER").unwrap();
+    visual.simulate_click(incoming.center(), Default::default());
+    visual.run_until_parked();
+    let popup = visual.debug_bounds("REMOTE_ROUTES_POPOVER").unwrap();
+    assert!(popup.left() >= incoming.left());
+    assert!(visual.debug_bounds("REMOTE_ROUTE_EDIT_LAN").is_none());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    phone.connected = false;
+    phone.connected_route = None;
+    store.update(&mut cx, |store, cx| {
+        store.remote_trust = Some(RemoteTrust {
+            devices: (0..12)
+                .map(|i| PairedDevice {
+                    fingerprint: format!("key-{i}"),
+                    ..phone.clone()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(visual.debug_bounds("REMOTE_TOPOLOGY_PEER").is_none());
+    assert!(visual.debug_bounds("REMOTE_TOPOLOGY_OFFLINE").is_some());
+    assert!(visual.debug_bounds("REMOTE_DEVICES_EMPTY").is_none());
+    let more = visual.debug_bounds("REMOTE_TOPOLOGY_MORE").unwrap();
+    visual.simulate_click(more.center(), Default::default());
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    visual.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root.settings_page.content_scroll.offset().y < px(-100.))
+        })
+        .unwrap();
+}

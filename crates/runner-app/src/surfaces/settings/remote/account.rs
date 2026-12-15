@@ -1,4 +1,5 @@
 use super::*;
+use crate::surfaces::settings::about::{DISCORD_URL, WECHAT_README_URL};
 
 pub(crate) fn signed_in(status: &RemoteStatus) -> bool {
     matches!(
@@ -63,7 +64,7 @@ pub(super) fn divider() -> gpui::Div {
     div().border_t_1().border_color(theme::border())
 }
 
-pub(super) fn badge(key: &'static str, beta: bool) -> AnyElement {
+pub(super) fn badge(key: &'static str, beta: bool) -> gpui::Div {
     div()
         .flex_none()
         .rounded_full()
@@ -81,7 +82,6 @@ pub(super) fn badge(key: &'static str, beta: bool) -> AnyElement {
         })
         .text_size(theme::text_micro())
         .child(crate::i18n::text(key))
-        .into_any_element()
 }
 
 pub(super) fn footer(key: &'static str) -> AnyElement {
@@ -139,6 +139,45 @@ impl NativeRoot {
             .child(self.account_status_card(&status, &trust, cx));
         if matches!(status.state, RemoteState::Enrolling { .. }) {
             body = body.child(approval_reminder());
+        }
+        if !signed_in
+            && !matches!(
+                status.state,
+                RemoteState::Enrolling { .. } | RemoteState::Confirming { .. }
+            )
+        {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(theme::text_ui())
+                            .text_color(theme::muted())
+                            .child(crate::i18n::text("community.invite_guidance")),
+                    )
+                    .child(
+                        Button::new("remote-invite-discord", "Discord")
+                            .debug_selector("REMOTE_INVITE_DISCORD")
+                            .icon("discord.svg")
+                            .size(ButtonSize::Sm)
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|_, cx| cx.open_url(DISCORD_URL)),
+                    )
+                    .child(
+                        Button::new(
+                            "remote-invite-wechat-readme",
+                            crate::i18n::text("community.wechat_readme"),
+                        )
+                        .debug_selector("REMOTE_INVITE_WECHAT_README")
+                        .icon("wechat.svg")
+                        .size(ButtonSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|_, cx| cx.open_url(WECHAT_README_URL)),
+                    ),
+            );
         }
         if signed_in {
             body = body.child(
