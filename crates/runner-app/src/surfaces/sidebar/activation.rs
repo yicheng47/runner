@@ -227,8 +227,7 @@ impl NativeRoot {
             if let Some(layout) = self.front_page_layout_mut() {
                 layout.focus_session(session_id);
             }
-            self.remote_client
-                .focus_remote_terminal(session_id, window, cx);
+            self.focus_active_terminal(window, cx);
             return;
         }
 

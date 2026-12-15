@@ -6082,6 +6082,102 @@ fn two_tab_overview() -> Overview {
 }
 
 #[test]
+fn remote_tab_shortcuts_keep_keyboard_focus_across_first_attach_and_repeat_visits() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        )
+    });
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    fake.set_overview(two_tab_overview());
+    let window = add_window(&mut cx, &store, temp.path(), "remote-shortcut-focus");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    let wait_focused = |visual: &mut VisualTestContext, id: &str| {
+        wait_until(visual, &format!("remote terminal {id} focused"), |visual| {
+            window
+                .update(visual, |root, window, _| {
+                    root.active_focused_session_id().as_deref() == Some(id)
+                        && root
+                            .remote_client
+                            .remote_terminal_focus(id)
+                            .is_some_and(|focus| focus.is_focused(window))
+                })
+                .unwrap()
+        });
+    };
+    wait_focused(&mut visual, "s");
+
+    visual.simulate_keystrokes(&crate::keymap::platform_default("shift-cmd-p"));
+    for shortcut in ["cmd-2", "cmd-3"] {
+        visual.simulate_keystrokes(&crate::keymap::platform_default(shortcut));
+        wait_until(
+            &mut visual,
+            "palette keeps focus on the original chat",
+            |visual| {
+                window
+                    .update(visual, |root, window, cx| {
+                        let palette = root.command_palette.read(cx);
+                        palette.is_open()
+                            && palette.input_focused_for_test(window, cx)
+                            && root.active_focused_session_id().as_deref() == Some("s")
+                    })
+                    .unwrap()
+            },
+        );
+    }
+    visual.simulate_keystrokes("escape");
+    wait_focused(&mut visual, "s");
+
+    fake.fail_attach.store(true, Ordering::SeqCst);
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-2"));
+    wait_until(&mut visual, "focus without a terminal", |visual| {
+        window
+            .update(visual, |root, window, _| {
+                root.remote_client.remote_terminal_failed("b") && root.chat_focus.is_focused(window)
+            })
+            .unwrap()
+    });
+    fake.fail_attach.store(false, Ordering::SeqCst);
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_focused(&mut visual, "s");
+
+    for _ in 0..2 {
+        visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-2"));
+        wait_focused(&mut visual, "b");
+        visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+        wait_until(&mut visual, "remote mission feed focused", |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    root.remote_client
+                        .remote_mission_workspace()
+                        .is_some_and(|workspace| {
+                            workspace
+                                .read(cx)
+                                .has_neutral_remote_focus(window.focused(cx).as_ref())
+                        })
+                })
+                .unwrap()
+        });
+        visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+        wait_focused(&mut visual, "s");
+    }
+    visual.simulate_keystrokes("x");
+    wait_until(
+        &mut visual,
+        "keystroke delivered to the selected tab",
+        |_| fake.input.lock().unwrap().as_slice() == [("remote:host:s".into(), b"x".to_vec())],
+    );
+}
+
+#[test]
 fn switching_remote_tabs_keeps_hidden_chats_attached_until_they_close_stop_or_disconnect() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
