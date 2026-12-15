@@ -167,6 +167,7 @@ impl MissionWorkspace {
             .border(island_hairline)
             .border_color(runner_app::ui::work_card::island_border_color(
                 !drawer_focused,
+                window,
             ))
             .bg(theme::bg())
             .map(|element| {
@@ -230,6 +231,7 @@ impl MissionWorkspace {
                             .border(island_hairline)
                             .border_color(runner_app::ui::work_card::island_border_color(
                                 drawer_focused,
+                                window,
                             ))
                             .bg(theme::bg())
                             .map(|element| {

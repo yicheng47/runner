@@ -142,8 +142,12 @@ fn mission_drawer_island_stacks_below_mission_with_full_height_rail() {
                     crate::theme_snapshot::recorded_bottom_corners("MISSION_DRAWER_TERMINAL_BODY"),
                     Some((Some(inner_radius.into()), Some(inner_radius.into())))
                 );
-                let focus_border = runner_app::ui::work_card::island_border_color(true);
-                let rest_border = runner_app::ui::work_card::island_border_color(false);
+                let (focus_border, rest_border) = visual.update(|window, _| {
+                    (
+                        runner_app::ui::work_card::island_border_color(true, window),
+                        runner_app::ui::work_card::island_border_color(false, window),
+                    )
+                });
                 crate::theme_snapshot::assert_border(
                     &mut visual,
                     "MISSION_DRAWER_ISLAND",
