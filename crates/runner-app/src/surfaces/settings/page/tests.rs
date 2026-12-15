@@ -2072,21 +2072,23 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
         font.top() >= pane.top() && font.bottom() <= pane.bottom(),
         "{pane:?} {font:?}"
     );
-    let cjk = window.debug_bounds("SETTINGS_TERMINAL_CJK_FONT").unwrap();
+    let fallback = window
+        .debug_bounds("SETTINGS_TERMINAL_FALLBACK_FONT")
+        .unwrap();
     assert!(
-        cjk.top() >= font.bottom(),
-        "the Chinese fallback sits below the code font: {font:?} {cjk:?}"
+        fallback.top() >= font.bottom(),
+        "the fallback font sits below the primary font: {font:?} {fallback:?}"
     );
 }
 
 #[test]
-fn terminal_chinese_fallback_select_applies_and_clears() {
+fn terminal_fallback_font_select_applies_and_clears() {
     let temp = tempfile::tempdir().unwrap();
     let mut cx = gpui::TestAppContext::single();
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     let host = cx.add_window(|window, cx| {
         NativeRoot::new(
-            "terminal-cjk-font".into(),
+            "terminal-fallback-font".into(),
             temp.path().join("logs"),
             None,
             None,
@@ -2099,7 +2101,12 @@ fn terminal_chinese_fallback_select_applies_and_clears() {
     visual.simulate_resize(size(px(1440.), px(900.)));
     host.update(&mut visual, |root, window, cx| {
         root.enter_settings_pane(SettingsPane::Terminal, window, cx);
-        root.apply_settings_selection(SettingsSelection::TerminalCjkFont, "Songti SC", window, cx);
+        root.apply_settings_selection(
+            SettingsSelection::TerminalFallbackFont,
+            "Songti SC",
+            window,
+            cx,
+        );
     })
     .unwrap();
     visual.run_until_parked();
@@ -2107,9 +2114,9 @@ fn terminal_chinese_fallback_select_applies_and_clears() {
     let read = |host: &gpui::WindowHandle<NativeRoot>, visual: &gpui::VisualTestContext| {
         host.read_with(visual, |root, cx| {
             (
-                root.settings(cx).terminal_cjk_font_family.clone(),
+                root.settings(cx).terminal_fallback_font_family.clone(),
                 root.settings_page
-                    .terminal_cjk_font
+                    .terminal_fallback_font
                     .read(cx)
                     .value()
                     .to_owned(),
@@ -2121,10 +2128,12 @@ fn terminal_chinese_fallback_select_applies_and_clears() {
         read(&host, &visual),
         (Some("Songti SC".to_owned()), "Songti SC".to_owned())
     );
-    assert!(visual.debug_bounds("SETTINGS_TERMINAL_CJK_FONT").is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_TERMINAL_FALLBACK_FONT")
+        .is_some());
 
     host.update(&mut visual, |root, window, cx| {
-        root.apply_settings_selection(SettingsSelection::TerminalCjkFont, "", window, cx);
+        root.apply_settings_selection(SettingsSelection::TerminalFallbackFont, "", window, cx);
     })
     .unwrap();
     visual.run_until_parked();
@@ -2132,24 +2141,24 @@ fn terminal_chinese_fallback_select_applies_and_clears() {
 }
 
 #[test]
-fn terminal_cjk_font_options_sort_filter_and_mark_missing_families() {
+fn terminal_fallback_font_options_sort_filter_and_mark_missing_families() {
     use crate::terminal::fonts::{FontFamilies, FontFamilyCache, BUNDLED_FONT};
 
     crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
         let cx = gpui::TestAppContext::single();
         cx.update(|cx| {
-            // Before the font cache loads, Default sits first and a saved
+            // Before the font cache loads, System default sits first and a saved
             // family stays selectable so the picker never snaps away.
-            let preloaded = terminal_cjk_font_options(Some("Songti SC"), cx);
+            let preloaded = terminal_fallback_font_options(Some("Songti SC"), cx);
             assert_eq!(
                 preloaded
                     .iter()
                     .map(|option| (option.value.as_str(), option.label.as_ref()))
                     .collect::<Vec<_>>(),
-                vec![("", "Default"), ("Songti SC", "Songti SC")]
+                vec![("", "System default"), ("Songti SC", "Songti SC")]
             );
             assert_eq!(
-                terminal_cjk_font_options(Some("   "), cx)
+                terminal_fallback_font_options(Some("   "), cx)
                     .iter()
                     .map(|option| option.value.as_str())
                     .collect::<Vec<_>>(),
@@ -2160,6 +2169,7 @@ fn terminal_cjk_font_options_sort_filter_and_mark_missing_families() {
                 Some(FontFamilies {
                     all: vec![
                         BUNDLED_FONT.to_owned(),
+                        crate::terminal::fonts::BUNDLED_UI_FONT.to_owned(),
                         ".AppleSystemUIFont".to_owned(),
                         ".PingFang SC".to_owned(),
                         "PingFang SC".to_owned(),
@@ -2175,12 +2185,16 @@ fn terminal_cjk_font_options_sort_filter_and_mark_missing_families() {
                 cx,
             );
 
-            let options = terminal_cjk_font_options(Some("Missing CJK"), cx);
-            let mut expected = vec!["", "Alpha Serif", "Kaiti SC"];
+            let options = terminal_fallback_font_options(Some("Missing Fallback"), cx);
+            let mut expected = vec!["", "Alpha Serif"];
+            if !cfg!(any(target_os = "macos", windows)) {
+                expected.push(crate::terminal::fonts::BUNDLED_UI_FONT);
+            }
+            expected.push("Kaiti SC");
             if !cfg!(target_os = "macos") {
                 expected.extend(["PingFang HK", "PingFang SC"]);
             }
-            expected.extend(["Songti SC", "zebra Sans", "Missing CJK"]);
+            expected.extend(["Songti SC", "zebra Sans", "Missing Fallback"]);
             assert_eq!(
                 options
                     .iter()
@@ -2188,17 +2202,25 @@ fn terminal_cjk_font_options_sort_filter_and_mark_missing_families() {
                     .collect::<Vec<_>>(),
                 expected
             );
-            assert_eq!(options[0].label.as_ref(), "Default");
+            assert_eq!(options[0].label.as_ref(), "System default");
             assert_eq!(options[0].description, None);
             assert_eq!(
                 options.last().unwrap().description.as_deref(),
                 Some("Not installed")
             );
 
-            // Clearing to Default drops the unavailable saved entry.
-            let cleared = terminal_cjk_font_options(None, cx);
-            assert!(!cleared.iter().any(|option| option.value == "Missing CJK"));
+            // Clearing to System default drops the unavailable saved entry.
+            let cleared = terminal_fallback_font_options(None, cx);
+            assert!(!cleared
+                .iter()
+                .any(|option| option.value == "Missing Fallback"));
             assert!(!cleared.iter().any(|option| option.value == BUNDLED_FONT));
+            assert_eq!(
+                cleared
+                    .iter()
+                    .any(|option| option.value == crate::terminal::fonts::BUNDLED_UI_FONT),
+                !cfg!(any(target_os = "macos", windows))
+            );
             assert!(!cleared.iter().any(|option| option.value.starts_with('.')));
             assert_eq!(
                 cleared
@@ -2211,7 +2233,7 @@ fn terminal_cjk_font_options_sort_filter_and_mark_missing_families() {
 }
 
 #[test]
-fn terminal_cjk_font_syncs_across_windows_and_tracks_font_cache_and_missing_saved_families() {
+fn terminal_fallback_font_syncs_across_windows_and_tracks_font_cache_and_missing_saved_families() {
     use crate::terminal::fonts::{FontFamilies, FontFamilyCache, BUNDLED_FONT};
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
@@ -2224,7 +2246,7 @@ fn terminal_cjk_font_syncs_across_windows_and_tracks_font_cache_and_missing_save
         let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
         store.update(&mut cx, |store, _| {
             store.settings.terminal_font_family = TerminalFontFamily::new("Menlo");
-            store.settings.terminal_cjk_font_family = Some("Gone CJK".to_owned());
+            store.settings.terminal_fallback_font_family = Some("Gone Fallback".to_owned());
         });
         let open_window = |label: &'static str, cx: &mut gpui::TestAppContext| {
             let store = store.clone();
@@ -2237,8 +2259,8 @@ fn terminal_cjk_font_syncs_across_windows_and_tracks_font_cache_and_missing_save
             visual.run_until_parked();
             (host, visual)
         };
-        let (here, mut here_visual) = open_window("cjk-here", &mut cx);
-        let (there, mut there_visual) = open_window("cjk-there", &mut cx);
+        let (here, mut here_visual) = open_window("fallback-here", &mut cx);
+        let (there, mut there_visual) = open_window("fallback-there", &mut cx);
         for (host, visual) in [(&here, &mut here_visual), (&there, &mut there_visual)] {
             host.update(visual, |root, window, cx| {
                 root.enter_settings_pane(SettingsPane::Terminal, window, cx);
@@ -2248,26 +2270,28 @@ fn terminal_cjk_font_syncs_across_windows_and_tracks_font_cache_and_missing_save
         }
 
         // Before the font cache loads, the saved name stays selected and
-        // terminals avoid passing an unverified family.
+        // terminals fall back to BUNDLED_FONT without unverified families.
         for (host, visual) in [(&here, &here_visual), (&there, &there_visual)] {
-            let (value, cjk_style) = host
+            let (value, style) = host
                 .read_with(visual, |root, cx| {
                     (
                         root.settings_page
-                            .terminal_cjk_font
+                            .terminal_fallback_font
                             .read(cx)
                             .value()
                             .to_owned(),
-                        root.terminal_style(cx).cjk_font,
+                        root.terminal_style(cx),
                     )
                 })
                 .unwrap();
-            assert_eq!(value, "Gone CJK");
-            assert!(cjk_style.is_none());
+            assert_eq!(value, "Gone Fallback");
+            assert_eq!(style.font.family.as_ref(), BUNDLED_FONT);
+            assert!(style.icon_font.is_none());
         }
 
-        // Loading the font cache marks Gone CJK Not installed in both windows
-        // while keeping normal terminal fallback active.
+        // Loading the font cache marks Gone Fallback Not installed in both
+        // windows, resolves Menlo without BUNDLED_FONT in ordinary text, and
+        // activates icon_font for missing Nerd Font icons.
         cx.update(|cx| {
             FontFamilyCache::set_for_test(
                 Some(FontFamilies {
@@ -2288,28 +2312,38 @@ fn terminal_cjk_font_syncs_across_windows_and_tracks_font_cache_and_missing_save
         there_visual.run_until_parked();
 
         for (host, visual) in [(&here, &here_visual), (&there, &there_visual)] {
-            let (value, desc, cjk_style) = host
+            let (value, desc, style) = host
                 .read_with(visual, |root, cx| {
-                    let select = root.settings_page.terminal_cjk_font.read(cx);
+                    let select = root.settings_page.terminal_fallback_font.read(cx);
                     (
                         select.value().to_owned(),
                         select
                             .selected()
                             .and_then(|option| option.description.clone()),
-                        root.terminal_style(cx).cjk_font,
+                        root.terminal_style(cx),
                     )
                 })
                 .unwrap();
-            assert_eq!(value, "Gone CJK");
+            assert_eq!(value, "Gone Fallback");
             assert_eq!(desc.as_deref(), Some("Not installed"));
-            assert!(cjk_style.is_none());
+            assert_eq!(style.font.family.as_ref(), "Menlo");
+            let text_fallbacks = style.font.fallbacks.unwrap();
+            assert!(!text_fallbacks
+                .fallback_list()
+                .iter()
+                .any(|name| name == "Gone Fallback" || name == BUNDLED_FONT));
+            let icon = style
+                .icon_font
+                .expect("custom primary must provide icon_font");
+            assert_eq!(icon.family.as_ref(), "Menlo");
+            assert_eq!(icon.fallbacks.unwrap().fallback_list()[0], BUNDLED_FONT);
         }
 
-        // Selecting an installed Chinese fallback in window 1 propagates to
-        // window 2's picker and live terminal style, leaving Files untouched.
+        // Selecting an installed fallback in window 1 propagates to window 2's
+        // picker and live terminal style, leaving Files untouched.
         here.update(&mut here_visual, |root, window, cx| {
             root.apply_settings_selection(
-                SettingsSelection::TerminalCjkFont,
+                SettingsSelection::TerminalFallbackFont,
                 "Songti SC",
                 window,
                 cx,
@@ -2319,22 +2353,33 @@ fn terminal_cjk_font_syncs_across_windows_and_tracks_font_cache_and_missing_save
         here_visual.run_until_parked();
         there_visual.run_until_parked();
 
-        let (there_val, there_has_gone, there_cjk, there_files) = there
+        let (there_val, there_has_gone, there_style, there_files) = there
             .read_with(&there_visual, |root, cx| {
-                let select = root.settings_page.terminal_cjk_font.read(cx);
+                let select = root.settings_page.terminal_fallback_font.read(cx);
                 (
                     select.value().to_owned(),
-                    select.options().iter().any(|o| o.value == "Gone CJK"),
-                    root.terminal_style(cx).cjk_font,
+                    select.options().iter().any(|o| o.value == "Gone Fallback"),
+                    root.terminal_style(cx),
                     root.settings(cx).files_font(cx),
                 )
             })
             .unwrap();
         assert_eq!(there_val, "Songti SC");
         assert!(!there_has_gone);
-        let there_cjk = there_cjk.expect("window 2 must update its terminal CJK style live");
-        assert_eq!(there_cjk.family.as_ref(), "Menlo");
-        assert_eq!(there_cjk.fallbacks.unwrap().fallback_list()[0], "Songti SC");
+        assert_eq!(there_style.font.family.as_ref(), "Menlo");
+        let there_text_fb = there_style.font.fallbacks.unwrap();
+        assert_eq!(there_text_fb.fallback_list()[0], "Songti SC");
+        assert!(!there_text_fb
+            .fallback_list()
+            .iter()
+            .any(|name| name == BUNDLED_FONT));
+        let there_icon = there_style
+            .icon_font
+            .expect("window 2 must keep icon_font for custom primary");
+        assert_eq!(there_icon.family.as_ref(), "Menlo");
+        let there_icon_fb = there_icon.fallbacks.unwrap();
+        assert_eq!(there_icon_fb.fallback_list()[0], BUNDLED_FONT);
+        assert_eq!(there_icon_fb.fallback_list()[1], "Songti SC");
         assert!(!there_files
             .fallbacks
             .unwrap()
@@ -2342,23 +2387,30 @@ fn terminal_cjk_font_syncs_across_windows_and_tracks_font_cache_and_missing_save
             .iter()
             .any(|name| name == "Songti SC"));
 
-        // Changing primary font in window 1 updates window 2's CJK style primary.
+        // Changing primary font in window 1 updates window 2's text and icon primaries.
         here.update(&mut here_visual, |root, window, cx| {
             root.apply_settings_selection(SettingsSelection::TerminalFont, "SF Mono", window, cx);
         })
         .unwrap();
         here_visual.run_until_parked();
         there_visual.run_until_parked();
-        let there_cjk = there
-            .read_with(&there_visual, |root, cx| root.terminal_style(cx).cjk_font)
-            .unwrap()
+        let there_style = there
+            .read_with(&there_visual, |root, cx| root.terminal_style(cx))
             .unwrap();
-        assert_eq!(there_cjk.family.as_ref(), "SF Mono");
-        assert_eq!(there_cjk.fallbacks.unwrap().fallback_list()[0], "Songti SC");
+        assert_eq!(there_style.font.family.as_ref(), "SF Mono");
+        assert_eq!(
+            there_style.font.fallbacks.unwrap().fallback_list()[0],
+            "Songti SC"
+        );
+        assert_eq!(
+            there_style.icon_font.as_ref().unwrap().family.as_ref(),
+            "SF Mono"
+        );
 
-        // Clearing back to Default in window 1 clears both windows.
+        // Clearing back to System default in window 1 clears both windows while
+        // keeping SF Mono's icon_font active and omitting BUNDLED_FONT from text.
         here.update(&mut here_visual, |root, window, cx| {
-            root.apply_settings_selection(SettingsSelection::TerminalCjkFont, "", window, cx);
+            root.apply_settings_selection(SettingsSelection::TerminalFallbackFont, "", window, cx);
         })
         .unwrap();
         here_visual.run_until_parked();
@@ -2368,19 +2420,27 @@ fn terminal_cjk_font_syncs_across_windows_and_tracks_font_cache_and_missing_save
             let (saved, picker, style) = host
                 .read_with(visual, |root, cx| {
                     (
-                        root.settings(cx).terminal_cjk_font_family.clone(),
+                        root.settings(cx).terminal_fallback_font_family.clone(),
                         root.settings_page
-                            .terminal_cjk_font
+                            .terminal_fallback_font
                             .read(cx)
                             .value()
                             .to_owned(),
-                        root.terminal_style(cx).cjk_font,
+                        root.terminal_style(cx),
                     )
                 })
                 .unwrap();
             assert_eq!(saved, None);
             assert_eq!(picker, "");
-            assert!(style.is_none());
+            assert_eq!(style.font.family.as_ref(), "SF Mono");
+            let text_fb = style.font.fallbacks.unwrap();
+            assert!(!text_fb
+                .fallback_list()
+                .iter()
+                .any(|name| name == "Songti SC" || name == BUNDLED_FONT));
+            let icon = style.icon_font.unwrap();
+            assert_eq!(icon.family.as_ref(), "SF Mono");
+            assert_eq!(icon.fallbacks.unwrap().fallback_list()[0], BUNDLED_FONT);
         }
     });
 }
@@ -2525,9 +2585,8 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
             "scrollback",
             "copy on select",
             "blink",
-            "chinese",
             "fallback",
-            "chinese fallback font",
+            "fallback font",
         ] {
             assert_eq!(
                 filtered_nav_groups(row),
@@ -2582,7 +2641,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
                 "{row}"
             );
         }
-        for row in ["中文", "回退", "中文回退字体"] {
+        for row in ["回退", "回退字体"] {
             assert_eq!(
                 filtered_nav_groups(row),
                 vec![("应用", vec![SettingsPane::Terminal])],

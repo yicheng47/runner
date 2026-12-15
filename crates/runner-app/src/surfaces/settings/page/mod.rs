@@ -200,7 +200,7 @@ impl SettingsPane {
             ],
             Self::Terminal => &[
                 "ui.font_family",
-                "terminal.chinese_fallback_font",
+                "terminal.fallback_font",
                 "ui.font_size",
                 "terminal.line_height",
                 "ui.cursor_style",
@@ -341,7 +341,7 @@ enum SettingsSelection {
     FileLinkEditor,
     DefaultCrew,
     TerminalFont,
-    TerminalCjkFont,
+    TerminalFallbackFont,
     TerminalCursor,
     TerminalScrollback,
     #[cfg(target_os = "macos")]
@@ -369,7 +369,7 @@ pub(crate) struct SettingsState {
     default_working_dir: Entity<TextField>,
     working_dir_browse_focus: FocusHandle,
     terminal_font: Entity<StyledSelect>,
-    terminal_cjk_font: Entity<StyledSelect>,
+    terminal_fallback_font: Entity<StyledSelect>,
     terminal_cursor: Entity<StyledSelect>,
     terminal_scrollback: Entity<StyledSelect>,
     #[cfg(target_os = "macos")]
@@ -515,12 +515,12 @@ impl SettingsState {
             SettingsSelection::TerminalFont,
             cx,
         );
-        let terminal_cjk_font = settings_select(
+        let terminal_fallback_font = settings_select(
             &root,
-            "settings-terminal-cjk-font",
-            terminal_cjk_font_value(settings.terminal_cjk_font_family.as_deref()),
-            terminal_cjk_font_options(settings.terminal_cjk_font_family.as_deref(), cx),
-            SettingsSelection::TerminalCjkFont,
+            "settings-terminal-fallback-font",
+            terminal_fallback_font_value(settings.terminal_fallback_font_family.as_deref()),
+            terminal_fallback_font_options(settings.terminal_fallback_font_family.as_deref(), cx),
+            SettingsSelection::TerminalFallbackFont,
             cx,
         );
         let font_subscription = cx.observe(&font_cache, |this, _, cx| {
@@ -722,7 +722,7 @@ impl SettingsState {
             default_working_dir,
             working_dir_browse_focus: cx.focus_handle(),
             terminal_font,
-            terminal_cjk_font,
+            terminal_fallback_font,
             terminal_cursor,
             terminal_scrollback,
             #[cfg(target_os = "macos")]
@@ -771,7 +771,7 @@ impl SettingsState {
             SettingsPane::Notifications => select_open(&self.usage_threshold),
             SettingsPane::Terminal => {
                 select_open(&self.terminal_font)
-                    || select_open(&self.terminal_cjk_font)
+                    || select_open(&self.terminal_fallback_font)
                     || select_open(&self.terminal_cursor)
                     || select_open(&self.terminal_scrollback)
                     || {
@@ -870,28 +870,29 @@ fn settings_content_column(
         )
 }
 
-fn terminal_cjk_font_value(family: Option<&str>) -> String {
+fn terminal_fallback_font_value(family: Option<&str>) -> String {
     family
         .filter(|family| !family.trim().is_empty())
         .unwrap_or_default()
         .to_owned()
 }
 
-/// Every installed family, since a Chinese fallback need not be monospaced;
-/// reserved `.` families and macOS PingFang families are left out because
-/// CoreText resolves some of them to unrelated faces inside a cascade list (#730).
-fn terminal_cjk_font_options(family: Option<&str>, cx: &App) -> Vec<SelectOption> {
-    use crate::terminal::fonts::{FontFamilyCache, BUNDLED_FONT};
+/// Every supported installed family, since a terminal fallback need not be
+/// monospaced; reserved `.` families and macOS PingFang families are left out
+/// because CoreText resolves some of them to unrelated faces inside a cascade
+/// list (#730).
+fn terminal_fallback_font_options(family: Option<&str>, cx: &App) -> Vec<SelectOption> {
+    use crate::terminal::fonts::FontFamilyCache;
     let family = family.filter(|family| !family.trim().is_empty());
-    let mut options = vec![SelectOption::new("", crate::i18n::message("ui.default"))];
+    let mut options = vec![SelectOption::new(
+        "",
+        crate::i18n::message("ui.system_default"),
+    )];
     if let Some(families) = FontFamilyCache::loaded(cx) {
         let mut installed = families
             .all
             .iter()
-            .filter(|name| {
-                name.as_str() != BUNDLED_FONT
-                    && crate::app_settings::cjk_fallback_is_supported(name)
-            })
+            .filter(|name| crate::app_settings::terminal_fallback_is_supported(name))
             .map(|name| SelectOption::new(name, name.clone()))
             .collect::<Vec<_>>();
         installed.sort_by(|a, b| {
@@ -973,7 +974,7 @@ fn settings_select(
         SettingsSelection::FileLinkEditor
         | SettingsSelection::DefaultCrew
         | SettingsSelection::TerminalFont
-        | SettingsSelection::TerminalCjkFont
+        | SettingsSelection::TerminalFallbackFont
         | SettingsSelection::TerminalCursor
         | SettingsSelection::TerminalScrollback
         | SettingsSelection::QuitBehavior
@@ -995,7 +996,7 @@ fn settings_select(
         let select = if matches!(
             selection,
             SettingsSelection::TerminalFont
-                | SettingsSelection::TerminalCjkFont
+                | SettingsSelection::TerminalFallbackFont
                 | SettingsSelection::FilesFont
         ) {
             select
@@ -1309,8 +1310,8 @@ impl NativeRoot {
                 &mut settings.terminal_font_family,
                 TerminalFontFamily::new(value),
             ),
-            SettingsSelection::TerminalCjkFont => update_if_changed(
-                &mut settings.terminal_cjk_font_family,
+            SettingsSelection::TerminalFallbackFont => update_if_changed(
+                &mut settings.terminal_fallback_font_family,
                 (!value.trim().is_empty()).then(|| value.to_owned()),
             ),
             SettingsSelection::TerminalCursor => parse_terminal_cursor(value)
@@ -1358,17 +1359,17 @@ impl NativeRoot {
         let settings = self.settings(cx);
         let family = settings.terminal_font_family.clone();
         let options = terminal_font_options(&family, cx);
-        let cjk_family = settings.terminal_cjk_font_family.clone();
-        let cjk_options = terminal_cjk_font_options(cjk_family.as_deref(), cx);
+        let fallback_family = settings.terminal_fallback_font_family.clone();
+        let fallback_options = terminal_fallback_font_options(fallback_family.as_deref(), cx);
         self.settings_page.terminal_font.update(cx, |select, cx| {
             select.set_value(family.family(), cx);
             select.set_options(options, cx);
         });
         self.settings_page
-            .terminal_cjk_font
+            .terminal_fallback_font
             .update(cx, |select, cx| {
-                select.set_value(terminal_cjk_font_value(cjk_family.as_deref()), cx);
-                select.set_options(cjk_options, cx);
+                select.set_value(terminal_fallback_font_value(fallback_family.as_deref()), cx);
+                select.set_options(fallback_options, cx);
             });
         self.sync_files_font_options(cx);
     }

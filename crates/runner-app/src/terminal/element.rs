@@ -1194,55 +1194,18 @@ fn cell_text(c: char, zerowidth: Option<&[char]>) -> Option<String> {
     Some(text)
 }
 
-/// Han ideographs, Han radicals, and Chinese punctuation. Fullwidth Latin,
-/// kana, Hangul, and the Japanese-only marks in the same blocks stay out so a
-/// selected Chinese font never draws them.
-fn is_chinese_glyph(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x2E80..=0x2EFF
-            | 0x2F00..=0x2FDF
-            | 0x2FF0..=0x2FFF
-            | 0x3000..=0x3003
-            | 0x3005
-            | 0x3007
-            | 0x3008..=0x3011
-            | 0x3014..=0x301B
-            | 0x301D..=0x301F
-            | 0x3021..=0x3029
-            | 0x302A..=0x302D
-            | 0x3038..=0x303B
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE4F
-            | 0xFF01..=0xFF20
-            | 0xFF3B..=0xFF40
-            | 0xFF5B..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x20000..=0x2FA1F
-            | 0x30000..=0x323AF
-            | 0x323B0..=0x33479
-    )
-}
-
-fn cell_is_chinese(c: char, zerowidth: Option<&[char]>) -> bool {
-    is_chinese_glyph(c) && !zerowidth.is_some_and(|zerowidth| zerowidth.contains(&'\u{fe0f}'))
-}
-
 fn cell_font_for<'a>(
     c: char,
     wide: bool,
     zerowidth: Option<&[char]>,
     base_font: &'a Font,
     symbol_font: &'a Font,
-    cjk_font: Option<&'a Font>,
+    icon_font: Option<&'a Font>,
 ) -> &'a Font {
-    if cell_is_chinese(c, zerowidth) {
-        if let Some(cjk_font) = cjk_font {
-            return cjk_font;
-        }
+    if let Some(icon_font) = icon_font
+        && super::fonts::bundled_icon_covers_cell(c, zerowidth)
+    {
+        return icon_font;
     }
     if wants_text_presentation(c, wide, zerowidth) {
         symbol_font
@@ -1251,19 +1214,36 @@ fn cell_font_for<'a>(
     }
 }
 
-fn text_presentation_font(base: &Font) -> Font {
+fn is_color_emoji_fallback(family: &str) -> bool {
+    family.eq_ignore_ascii_case("Segoe UI Emoji")
+        || family.to_ascii_lowercase().contains("color emoji")
+}
+
+pub(crate) fn text_presentation_font(base: &Font) -> Font {
     let symbols = runner_app::platform_fonts::TERMINAL_SYMBOL_FALLBACKS;
-    if symbols.is_empty() {
-        return base.clone();
-    }
-    let mut families = base
+    let existing = base
         .fallbacks
         .as_ref()
-        .map(|fallbacks| fallbacks.fallback_list().to_vec())
-        .unwrap_or_default();
-    families.extend(symbols.iter().map(|family| (*family).to_owned()));
+        .map(|fallbacks| fallbacks.fallback_list())
+        .unwrap_or(&[]);
+    let has_color_emoji = existing
+        .iter()
+        .any(|family| is_color_emoji_fallback(family));
+    if symbols.is_empty() && !has_color_emoji {
+        return base.clone();
+    }
+    let mut families = existing
+        .iter()
+        .filter(|family| !is_color_emoji_fallback(family))
+        .cloned()
+        .collect::<Vec<_>>();
+    for &family in symbols {
+        if !families.iter().any(|existing| existing == family) {
+            families.push(family.to_owned());
+        }
+    }
     let mut font = base.clone();
-    font.fallbacks = Some(FontFallbacks::from_fonts(families));
+    font.fallbacks = (!families.is_empty()).then(|| FontFallbacks::from_fonts(families));
     font
 }
 
@@ -1294,7 +1274,7 @@ pub struct TerminalStyle {
     pub font_size: f32,
     pub app_zoom: f32,
     pub line_height_factor: f32,
-    pub cjk_font: Option<Font>,
+    pub icon_font: Option<Font>,
     pub copy_on_select: bool,
 }
 
@@ -1828,7 +1808,7 @@ impl Element for TerminalElement {
         let text_system = window.text_system();
         let base_font = self.style.font.clone();
         let symbol_font = text_presentation_font(&base_font);
-        let cjk_font = self.style.cjk_font.as_ref().map(text_presentation_font);
+        let icon_font = self.style.icon_font.as_ref().map(text_presentation_font);
         let font_size = px(self.style.font_size);
         let font_id = text_system.resolve_font(&base_font);
         let cell_width = text_system
@@ -2398,7 +2378,7 @@ impl Element for TerminalElement {
                 cell_zerowidth,
                 &base_font,
                 &symbol_font,
-                cjk_font.as_ref(),
+                icon_font.as_ref(),
             )
             .clone();
             if flags.contains(Flags::BOLD) || in_current {
@@ -2408,7 +2388,9 @@ impl Element for TerminalElement {
                 cell_font = cell_font.italic();
             }
             #[cfg(windows)]
-            if !wide && !text.is_ascii() && base_font.family.as_ref() != super::fonts::BUNDLED_FONT
+            if icon_font.is_some()
+                && base_font.family.as_ref() != super::fonts::BUNDLED_FONT
+                && super::fonts::bundled_icon_covers_cell(cell_c, cell_zerowidth)
             {
                 cell_font = super::fonts::resolve_terminal_cell_font(
                     window.text_system(),
@@ -2959,11 +2941,11 @@ mod tests {
         measure_pane_grid, measure_terminal_grid, round_half_toward_zero, DeviceGrid,
     };
     use super::{
-        accumulate_scroll, ascii_span_glyph_positions, autoscroll_amount, cell_font_for,
-        cell_is_chinese, cell_text, coalesce_resolved_decorations, is_chinese_glyph, link_modifier,
-        point_for_viewport, push_match_cell, push_pending_decoration_cell, text_presentation_font,
-        viewport_cell, wants_text_presentation, AsciiSpan, DecorationMetricSource, DecorationRun,
-        GridPrepaint, PendingDecorationRun, TerminalElement, TerminalGeometry, TerminalInput,
+        accumulate_scroll, ascii_span_glyph_positions, autoscroll_amount, cell_font_for, cell_text,
+        coalesce_resolved_decorations, link_modifier, point_for_viewport, push_match_cell,
+        push_pending_decoration_cell, text_presentation_font, viewport_cell,
+        wants_text_presentation, AsciiSpan, DecorationMetricSource, DecorationRun, GridPrepaint,
+        PendingDecorationRun, TerminalElement, TerminalGeometry, TerminalInput,
         TerminalInteraction, TerminalStyle,
     };
     use runner_terminal::mappings::encode_scroll;
@@ -3221,7 +3203,7 @@ mod tests {
                 font_size: self.font_size,
                 app_zoom: 1.,
                 line_height_factor: self.line_height_factor,
-                cjk_font: None,
+                icon_font: None,
                 copy_on_select: self.copy_on_select,
             };
             div()
@@ -3873,99 +3855,101 @@ mod tests {
     }
 
     #[test]
-    fn chinese_cells_use_the_cjk_chain_and_other_scripts_keep_the_original_chain() {
-        for c in ['中', '𠀀', '\u{323b0}', '，', '\u{3000}', '！', '〇'] {
-            assert!(is_chinese_glyph(c), "{c:?}");
-        }
-        for c in ['Ａ', '〱', 'あ', 'ｱ', '가', '🚀', 'A', '〰'] {
-            assert!(!is_chinese_glyph(c), "{c:?}");
-        }
-        assert!(cell_is_chinese('中', None));
-        assert!(cell_is_chinese('中', Some(&['\u{e0100}'])));
-        assert!(!cell_is_chinese('中', Some(&['\u{fe0f}'])));
-        assert!(!cell_is_chinese('！', Some(&['\u{fe0f}'])));
-        assert!(!cell_is_chinese('〰', Some(&['\u{fe0f}'])));
-        assert!(!cell_is_chinese('〰', None));
-
-        // Use distinct Font values so base vs symbol vs cjk routing is
+    fn ordinary_text_uses_base_or_symbol_font_and_only_bundled_icons_use_icon_font() {
+        // Use distinct Font values so base vs symbol vs icon routing is
         // verified on every platform regardless of TERMINAL_SYMBOL_FALLBACKS.
         let base = gpui::font("Base Mono");
         let symbol = gpui::font("Symbol Mono");
-        let cjk = gpui::font("Songti SC");
-        let cjk_cell = |c: char, wide, zerowidth| {
-            cell_font_for(c, wide, zerowidth, &base, &symbol, Some(&cjk))
+        let icon = gpui::font("Icon Mono");
+        let routed = |c: char, wide, zerowidth| {
+            cell_font_for(c, wide, zerowidth, &base, &symbol, Some(&icon))
         };
 
-        for ch in [
-            '中',
-            '漢',
-            '𠀀',
-            '\u{323b0}',
-            '，',
-            '。',
-            '、',
-            '《',
-            '》',
-            '【',
-            '】',
-            '！',
-            '？',
-            '￥',
-            '︐',
-            '︰',
-            '\u{2e80}',
-            '\u{2f00}',
-            '\u{3000}',
-            '〇',
+        // Ordinary wide scripts, punctuation, emoji, and ASCII stay on base_font
+        // so all scripts follow the same primary -> user fallback -> platform chain.
+        for (ch, wide, zerowidth) in [
+            ('中', true, None),
+            ('漢', true, None),
+            ('𠀀', true, None),
+            ('\u{323b0}', true, None),
+            ('，', true, None),
+            ('。', true, None),
+            ('！', true, None),
+            ('〇', true, None),
+            ('あ', true, None),
+            ('ア', true, None),
+            ('한', true, None),
+            ('가', true, Some(&['\u{302e}'][..])),
+            ('Ａ', true, None),
+            ('ｚ', true, None),
+            ('🚀', true, None),
+            ('⚠', false, Some(&['\u{fe0f}'][..])),
+            ('中', true, Some(&['\u{fe0f}'][..])),
+            ('\u{f07c}', false, Some(&['\u{fe0f}'][..])),
+            ('a', false, None),
         ] {
-            assert_eq!(cjk_cell(ch, true, None), &cjk, "{ch:?}");
+            assert_eq!(routed(ch, wide, zerowidth), &base, "{ch:?} {zerowidth:?}");
         }
-        assert_eq!(cjk_cell('中', true, Some(&['\u{e0100}'])), &cjk);
-        assert_eq!(cjk_cell('中', true, Some(&['\u{fe0e}'])), &cjk);
-        // Emoji presentation on a Han or Chinese punctuation cell drops back
-        // to base_font so color emoji rendering is preserved.
-        assert_eq!(cjk_cell('中', true, Some(&['\u{fe0f}'])), &base);
-        assert_eq!(cjk_cell('！', true, Some(&['\u{fe0f}'])), &base);
 
-        // Kana, Hangul, emoji, fullwidth Latin, Nerd Font icons, and Latin
-        // keep the font chain they had before the Chinese fallback existed,
-        // even when the selected font covers them.
-        assert_eq!(cjk_cell('あ', true, None), &base);
-        assert_eq!(cjk_cell('ア', true, None), &base);
-        assert_eq!(cjk_cell('ｱ', false, None), &symbol);
-        assert_eq!(cjk_cell('가', true, Some(&['\u{302e}'])), &base);
-        assert_eq!(cjk_cell('한', true, None), &base);
-        assert_eq!(cjk_cell('🚀', true, None), &base);
-        assert_eq!(cjk_cell('Ａ', true, None), &base);
-        assert_eq!(cjk_cell('ｚ', true, None), &base);
-        assert_eq!(cjk_cell('〰', true, Some(&['\u{fe0f}'])), &base);
-        assert_eq!(cjk_cell('\u{e0b0}', false, None), &symbol);
-        assert_eq!(cjk_cell('\u{f07c}', false, None), &symbol);
-        assert_eq!(cjk_cell('\u{f418}', false, None), &symbol);
-        assert_eq!(cjk_cell('a', false, None), &base);
+        // Narrow non-icon non-ASCII characters — including ones covered by the
+        // bundled JetBrains Mono font — route to symbol_font (never icon_font).
+        for (ch, zerowidth) in [
+            ('ｱ', None),
+            ('λ', None),
+            ('Ж', None),
+            ('→', None),
+            ('é', None),
+            ('✓', None),
+            ('✗', None),
+            ('❯', None),
+            ('⚠', Some(&['\u{fe0e}'][..])),
+            ('\u{23fa}', None),
+            ('\u{302a}', None),
+            ('\u{f8ff}', None),
+            ('\u{f07c}', Some(&['\u{0301}'][..])),
+        ] {
+            assert_eq!(
+                routed(ch, false, zerowidth),
+                &symbol,
+                "{ch:?} {zerowidth:?}"
+            );
+        }
 
-        // Without a selected fallback a Chinese cell still uses the original
-        // chain instead of silently dropping its text-presentation font.
-        assert_eq!(cell_font_for('中', true, None, &base, &symbol, None), &base);
+        // Only Nerd Font and Powerline icons mapped by the bundled face route
+        // to icon_font when a custom primary font is active.
+        for (ch, wide, zerowidth) in [
+            ('\u{e0b0}', false, None),
+            ('\u{f07c}', false, None),
+            ('\u{f418}', false, None),
+            ('\u{f0001}', false, None),
+            ('\u{23fb}', false, None),
+            ('\u{2b58}', false, None),
+            ('\u{f07c}', false, Some(&['\u{fe0e}'][..])),
+        ] {
+            assert_eq!(routed(ch, wide, zerowidth), &icon, "{ch:?} {zerowidth:?}");
+        }
+
+        // When icon_font is None (bundled primary), even icons stay on symbol_font/base_font.
         assert_eq!(
-            cell_font_for('\u{302a}', false, None, &base, &symbol, None),
+            cell_font_for('\u{f07c}', false, None, &base, &symbol, None),
             &symbol
         );
+        assert_eq!(cell_font_for('中', true, None, &base, &symbol, None), &base);
     }
 
     #[test]
-    fn chinese_fallback_routes_cells_preserves_grid_and_invalidates_cached_viewport() {
+    fn terminal_fallback_routes_text_and_icons_preserves_grid_and_invalidates_cached_viewport() {
         use std::borrow::Cow;
         use std::sync::Mutex;
 
         use gpui::{Bounds, Font, FontFallbacks, FontId, FontStyle, FontWeight, TestAppContext};
 
-        struct RecordingCjkTextSystem {
+        struct RecordingFallbackTextSystem {
             fonts: Mutex<Vec<Font>>,
             layouts: Mutex<Vec<(String, Vec<Font>)>>,
         }
 
-        impl RecordingCjkTextSystem {
+        impl RecordingFallbackTextSystem {
             fn new() -> Self {
                 Self {
                     fonts: Mutex::new(Vec::new()),
@@ -3973,16 +3957,12 @@ mod tests {
                 }
             }
 
-            fn take_layouts(&self) -> Vec<(String, Vec<Font>)> {
-                std::mem::take(&mut *self.layouts.lock().unwrap())
-            }
-
             fn font_for_id(&self, id: FontId) -> Font {
                 self.fonts.lock().unwrap()[id.0 - 1].clone()
             }
         }
 
-        impl gpui::PlatformTextSystem for RecordingCjkTextSystem {
+        impl gpui::PlatformTextSystem for RecordingFallbackTextSystem {
             fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
                 Ok(())
             }
@@ -4012,20 +3992,18 @@ mod tests {
                 font_id: FontId,
                 glyph_id: gpui::GlyphId,
             ) -> anyhow::Result<gpui::Size<f32>> {
-                // Give CJK fallback fonts a wider advance than base_font so any
-                // accidental grid measurement against cjk_font would shift the grid.
-                let is_cjk = self
+                // Give proportional fallback families a wider advance if ever
+                // mistakenly used as the primary face measuring the grid;
+                // changing `fallbacks` on `"Base Mono"` keeps monospace advance.
+                let is_proportional_primary = self
                     .fonts
                     .lock()
                     .unwrap()
                     .get(font_id.0.saturating_sub(1))
-                    .and_then(|font| font.fallbacks.as_ref())
-                    .is_some_and(|fb| {
-                        fb.fallback_list()
-                            .first()
-                            .is_some_and(|first| first == "Songti SC" || first == "Kaiti SC")
+                    .is_some_and(|font| {
+                        font.family.as_ref() == "Songti SC" || font.family.as_ref() == "Kaiti SC"
                     });
-                if is_cjk {
+                if is_proportional_primary {
                     Ok(gpui::size(1500., 0.))
                 } else {
                     gpui::NoopTextSystem::new().advance(font_id, glyph_id)
@@ -4081,22 +4059,40 @@ mod tests {
             }
         }
 
-        struct CjkStyleHost {
+        let make_text_font = |fallback: Option<&str>| {
+            let mut families = Vec::new();
+            if let Some(fallback) = fallback {
+                families.push(fallback.to_owned());
+            }
+            families.push("Platform Fallback".to_owned());
+            let mut font = gpui::font("Base Mono");
+            font.fallbacks = Some(FontFallbacks::from_fonts(families));
+            font
+        };
+        let make_icon_font = |fallback: Option<&str>| {
+            let mut families = vec![crate::terminal::fonts::BUNDLED_FONT.to_owned()];
+            if let Some(fallback) = fallback {
+                families.push(fallback.to_owned());
+            }
+            families.push("Platform Fallback".to_owned());
+            let mut font = gpui::font("Base Mono");
+            font.fallbacks = Some(FontFallbacks::from_fonts(families));
+            font
+        };
+
+        struct FallbackStyleHost {
             pane: WheelPane,
-            cjk_font: Option<Font>,
+            font: Font,
+            icon_font: Option<Font>,
             captured: Arc<Mutex<Option<CapturedPrepaint>>>,
         }
 
-        impl Render for CjkStyleHost {
+        impl Render for FallbackStyleHost {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let mut base = gpui::font(crate::terminal::fonts::BUNDLED_FONT);
-                base.fallbacks = Some(FontFallbacks::from_fonts(vec![
-                    crate::terminal::fonts::BUNDLED_FONT.to_owned(),
-                ]));
                 let style = TerminalStyle {
                     palette: runner_terminal::palette::RUNNER,
-                    font: base,
-                    cjk_font: self.cjk_font.clone(),
+                    font: self.font.clone(),
+                    icon_font: self.icon_font.clone(),
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
@@ -4119,21 +4115,12 @@ mod tests {
             }
         }
 
-        let make_cjk_font = |family: &str| {
-            let mut font = gpui::font(crate::terminal::fonts::BUNDLED_FONT);
-            font.fallbacks = Some(FontFallbacks::from_fonts(vec![
-                family.to_owned(),
-                crate::terminal::fonts::BUNDLED_FONT.to_owned(),
-            ]));
-            font
-        };
-
         let temp = tempfile::tempdir().unwrap();
         let runtime = Arc::new(RecordingRuntime::default());
         let core = test_core(temp.path(), Arc::clone(&runtime));
         let terminal = spawn_terminal(&core, &runtime, &probe_role(&core), temp.path());
         let _view_lease = terminal.view();
-        let text_system = Arc::new(RecordingCjkTextSystem::new());
+        let text_system = Arc::new(RecordingFallbackTextSystem::new());
         let mut cx = TestAppContext::build_with_text_system(
             gpui::TestDispatcher::new(0),
             None,
@@ -4142,14 +4129,15 @@ mod tests {
         cx.background_executor.allow_parking();
         let pane = wheel_pane(&mut cx, &terminal);
         let captured = Arc::new(Mutex::new(None));
-        let window = cx.add_window(|_, _| CjkStyleHost {
+        let window = cx.add_window(|_, _| FallbackStyleHost {
             pane: WheelPane {
                 terminal: Arc::clone(&pane.terminal),
                 interaction: pane.interaction.clone(),
                 input: pane.input.clone(),
                 focus: pane.focus.clone(),
             },
-            cjk_font: None,
+            font: make_text_font(None),
+            icon_font: Some(make_icon_font(None)),
             captured: Arc::clone(&captured),
         });
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
@@ -4181,48 +4169,52 @@ mod tests {
             .unwrap();
         visual.refresh().unwrap();
 
-        // Row 0: plain, bold, italic Chinese + punctuation + kana + Hangul +
-        // fullwidth Latin + emoji + Nerd Font icon + ASCII, then move the
-        // focused block cursor onto the leading Chinese cell (row 0, col 0).
+        // Row 0: plain/bold/italic Han + punctuation + kana + Hangul + Cyrillic
+        // + Greek + narrow non-icon glyphs covered by the bundled font (✓, ❯) +
+        // monochrome symbol + emoji + ASCII; place focused block cursor on italic `字` (col 4).
         let payload = concat!(
             "\x1b[2J\x1b[H",
-            "中\x1b[1m文\x1b[22m\x1b[3m字\x1b[23m，あ한Ａ🚀\u{f07c}a",
-            "\x1b[1;1H",
+            "中\x1b[1m文\x1b[22m\x1b[3m字\x1b[23m，あ한Жλ✓❯\u{23fa}🚀a",
+            "\x1b[1;5H",
         );
         emit_output(&runtime, &terminal, payload.as_bytes(), |t| {
-            snapshot_cell_char(t, 0, 0) == Some('中') && snapshot_cell_char(t, 0, 17) == Some('a')
+            snapshot_cell_char(t, 0, 0) == Some('中') && snapshot_cell_char(t, 0, 19) == Some('a')
         });
         window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
         visual.refresh().unwrap();
-        let grid_without_cjk = captured.lock().unwrap().clone().unwrap().grid;
+        let grid_without_fallback = captured.lock().unwrap().clone().unwrap().grid;
 
         // Enable Songti SC and capture both the layout runs and the grid.
-        text_system.take_layouts();
         window
             .update(&mut visual, |host, _, cx| {
-                host.cjk_font = Some(make_cjk_font("Songti SC"));
+                host.font = make_text_font(Some("Songti SC"));
+                host.icon_font = Some(make_icon_font(Some("Songti SC")));
                 cx.notify();
             })
             .unwrap();
         visual.refresh().unwrap();
-        let snap_with_cjk = captured.lock().unwrap().clone().unwrap();
+        let snap_with_fallback = captured.lock().unwrap().clone().unwrap();
         assert_eq!(
-            snap_with_cjk.grid, grid_without_cjk,
-            "selecting a proportional Chinese fallback must not alter terminal grid metrics"
-        );
-        assert!(
-            snap_with_cjk.cursor_text.is_some(),
-            "focused block cursor over Chinese cell must isolate cursor_text"
+            snap_with_fallback.grid, grid_without_fallback,
+            "selecting a proportional fallback must not alter terminal grid metrics"
         );
 
-        let uses_songti = |font: &Font| {
+        let fallback_list = |font: &Font| -> Vec<String> {
             font.fallbacks
                 .as_ref()
-                .and_then(|fb| fb.fallback_list().first())
-                .is_some_and(|first| first == "Songti SC")
+                .map(|fb| fb.fallback_list().to_vec())
+                .unwrap_or_default()
         };
-        let cell_font_at = |col: usize| -> Font {
-            let cell = snap_with_cjk
+        let uses_text_fallback = |font: &Font| {
+            let list = fallback_list(font);
+            font.family.as_ref() == "Base Mono"
+                && list.first().is_some_and(|first| first == "Songti SC")
+                && !list
+                    .iter()
+                    .any(|name| name == crate::terminal::fonts::BUNDLED_FONT)
+        };
+        let cell_font_at = |snap: &CapturedPrepaint, col: usize| -> Font {
+            let cell = snap
                 .non_ascii_cells
                 .iter()
                 .find(|cell| cell.row == 0 && cell.col == col)
@@ -4230,82 +4222,121 @@ mod tests {
             text_system.font_for_id(cell.layout.runs[0].font_id)
         };
 
-        // Focused-block-cursor cell (`中` at col 0) and regular/bold/italic/
-        // punctuation Chinese cells all route through Songti SC with weight/style intact.
-        let cursor_cell = snap_with_cjk.cursor_text.as_ref().unwrap();
-        assert_eq!((cursor_cell.row, cursor_cell.col), (0, 0));
-        assert!(uses_songti(
-            &text_system.font_for_id(cursor_cell.layout.runs[0].font_id)
-        ));
-
-        let zhong_font = cell_font_at(0);
-        assert!(uses_songti(&zhong_font), "{zhong_font:?}");
-
-        let wen_font = cell_font_at(2);
+        // Focused block cursor on italic `字` (col 4) uses the exact same text
+        // fallback chain and italic style as the cell underneath.
+        let cursor_cell = snap_with_fallback
+            .cursor_text
+            .as_ref()
+            .expect("focused block cursor over italic cell must isolate cursor_text");
+        assert_eq!((cursor_cell.row, cursor_cell.col), (0, 4));
+        let cursor_font = text_system.font_for_id(cursor_cell.layout.runs[0].font_id);
         assert!(
-            uses_songti(&wen_font) && wen_font.weight == FontWeight::BOLD,
-            "{wen_font:?}"
+            uses_text_fallback(&cursor_font) && cursor_font.style == FontStyle::Italic,
+            "{cursor_font:?}"
         );
 
-        let zi_font = cell_font_at(4);
-        assert!(
-            uses_songti(&zi_font) && zi_font.style == FontStyle::Italic,
-            "{zi_font:?}"
-        );
-
-        let comma_font = cell_font_at(6);
-        assert!(uses_songti(&comma_font), "{comma_font:?}");
-
-        // Non-Chinese scripts and icons keep the base/symbol font chain.
+        // Every ordinary script and narrow non-icon cell uses the unified text
+        // fallback chain (never icon_font / BUNDLED_FONT), preserving bold/italic.
         for (col, label) in [
+            (0, "中"),
+            (2, "文"),
+            (4, "字"),
+            (6, "，"),
             (8, "あ"),
             (10, "한"),
-            (12, "Ａ"),
-            (14, "🚀"),
-            (16, "\u{f07c}"),
+            (12, "Ж"),
+            (13, "λ"),
+            (14, "✓"),
+            (15, "❯"),
+            (16, "\u{23fa}"),
+            (17, "🚀"),
         ] {
-            let other = cell_font_at(col);
+            let font = cell_font_at(&snap_with_fallback, col);
             assert!(
-                !uses_songti(&other),
-                "{label:?} at col {col} must keep the base/symbol chain: {other:?}"
+                uses_text_fallback(&font),
+                "{label:?} at col {col} must use unified text fallback without bundled font: {font:?}"
             );
         }
-        let ascii_span = snap_with_cjk
+        assert_eq!(
+            cell_font_at(&snap_with_fallback, 2).weight,
+            FontWeight::BOLD
+        );
+        assert_eq!(
+            cell_font_at(&snap_with_fallback, 4).style,
+            FontStyle::Italic
+        );
+        let ascii_span = snap_with_fallback
             .ascii_spans
             .iter()
-            .find(|span| span.row == 0 && span.col == 17)
-            .expect("expected ASCII span at col 17");
+            .find(|span| span.row == 0 && span.col == 19)
+            .expect("expected ASCII span at col 19");
         assert_eq!(ascii_span.text, "a");
-        assert!(!uses_songti(&ascii_span.runs[0].font));
+        assert!(uses_text_fallback(&ascii_span.runs[0].font));
 
-        // On the Songti SC frame, only Chinese cells needed fresh shaping;
-        // unaffected scripts stayed cached on their original FontId.
-        let layouts = text_system.take_layouts();
-        for chinese in ["中", "文", "字", "，"] {
+        // On non-Windows hosts, verify bundled Nerd Font / Powerline icons and
+        // a focused block cursor over an italic icon route through `icon_font`.
+        // (Windows custom-primary icon probing writes to the process-wide
+        // DirectWrite decision cache and is covered against real DirectWrite in
+        // `terminal::fonts::windows_fallback_tests`.)
+        #[cfg(not(windows))]
+        {
+            let icon_payload =
+                "\x1b[2J\x1b[H\u{e615}\x1b[3m\u{f07c}\x1b[23m\u{f418}\u{f0001}\x1b[1;2H";
+            emit_output(&runtime, &terminal, icon_payload.as_bytes(), |t| {
+                snapshot_cell_char(t, 0, 0) == Some('\u{e615}')
+                    && snapshot_cell_char(t, 0, 1) == Some('\u{f07c}')
+                    && snapshot_cell_char(t, 0, 2) == Some('\u{f418}')
+                    && snapshot_cell_char(t, 0, 3) == Some('\u{f0001}')
+            });
+            window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+            visual.refresh().unwrap();
+            let snap_icons = captured.lock().unwrap().clone().unwrap();
+            let uses_icon_fallback = |font: &Font| {
+                let list = fallback_list(font);
+                font.family.as_ref() == "Base Mono"
+                    && list
+                        .first()
+                        .is_some_and(|f| f == crate::terminal::fonts::BUNDLED_FONT)
+                    && list.get(1).is_some_and(|f| f == "Songti SC")
+            };
+            for (col, label) in [
+                (0, "\u{e615}"),
+                (1, "\u{f07c}"),
+                (2, "\u{f418}"),
+                (3, "\u{f0001}"),
+            ] {
+                let font = cell_font_at(&snap_icons, col);
+                assert!(
+                    uses_icon_fallback(&font),
+                    "icon {label:?} at col {col} must route through icon_font: {font:?}"
+                );
+            }
+            let icon_cursor = snap_icons
+                .cursor_text
+                .as_ref()
+                .expect("focused block cursor over italic icon must isolate cursor_text");
+            assert_eq!((icon_cursor.row, icon_cursor.col), (0, 1));
+            let icon_cursor_font = text_system.font_for_id(icon_cursor.layout.runs[0].font_id);
             assert!(
-                layouts.iter().any(|(text, _)| text == chinese),
-                "expected fresh shaping for {chinese:?} after enabling Songti SC"
+                uses_icon_fallback(&icon_cursor_font)
+                    && icon_cursor_font.style == FontStyle::Italic,
+                "{icon_cursor_font:?}"
             );
         }
-        for other in ["あ", "한", "Ａ", "🚀", "\u{f07c}", "a"] {
-            assert!(
-                !layouts.iter().any(|(text, _)| text == other),
-                "unaffected {other:?} should stay cached on its original FontId"
-            );
-        }
 
-        // TerminalViewportElement::cached() must re-render whenever
-        // TerminalStyle.cjk_font changes (None -> Songti SC -> Kaiti SC -> None).
+        // TerminalViewportElement::cached() must re-render whenever either
+        // TerminalStyle.font or TerminalStyle.icon_font changes.
         struct CachedViewportHost {
             pane: WheelPane,
-            cjk_font: Option<Font>,
+            font: Font,
+            icon_font: Option<Font>,
         }
         impl Render for CachedViewportHost {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let style = TerminalStyle {
                     palette: runner_terminal::palette::RUNNER,
-                    font: gpui::font(crate::terminal::fonts::BUNDLED_FONT),
-                    cjk_font: self.cjk_font.clone(),
+                    font: self.font.clone(),
+                    icon_font: self.icon_font.clone(),
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
@@ -4326,11 +4357,73 @@ mod tests {
             }
         }
 
+        // Selecting a color emoji fallback (such as Segoe UI Emoji) must keep
+        // 1-cell U+23FA (⏺) monochrome by omitting the color face from the
+        // text-presentation path, while ⏺ + U+FE0F retains the color face on
+        // the base path, and the focused block cursor stays consistent with ⏺.
+        window
+            .update(&mut visual, |host, _, cx| {
+                host.font = make_text_font(Some("Segoe UI Emoji"));
+                host.icon_font = Some(make_icon_font(Some("Segoe UI Emoji")));
+                cx.notify();
+            })
+            .unwrap();
+        emit_output(
+            &runtime,
+            &terminal,
+            "\x1b[2J\x1b[H\u{23fa}\u{23fa}\u{fe0f}\x1b[1;1H".as_bytes(),
+            |t| {
+                snapshot_cell_char(t, 0, 0) == Some('\u{23fa}')
+                    && snapshot_cell_char(t, 0, 1) == Some('\u{23fa}')
+            },
+        );
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.refresh().unwrap();
+        let snap_symbol_vs_emoji = captured.lock().unwrap().clone().unwrap();
+        let mono_cell_font = cell_font_at(&snap_symbol_vs_emoji, 0);
+        let mono_fb = fallback_list(&mono_cell_font);
+        assert!(
+            !mono_fb.iter().any(|name| name == "Segoe UI Emoji"),
+            "1-cell U+23FA must exclude color emoji fallback: {mono_fb:?}"
+        );
+        assert!(
+            mono_fb.iter().any(|name| name == "Platform Fallback"),
+            "1-cell U+23FA must keep ordinary platform fallbacks: {mono_fb:?}"
+        );
+        #[cfg(windows)]
+        assert!(
+            mono_fb.iter().any(|name| name == "Segoe UI Symbol"),
+            "1-cell U+23FA must include Segoe UI Symbol on Windows: {mono_fb:?}"
+        );
+        let mono_cursor = snap_symbol_vs_emoji
+            .cursor_text
+            .as_ref()
+            .expect("focused block cursor over 1-cell U+23FA must isolate cursor_text");
+        assert_eq!((mono_cursor.row, mono_cursor.col), (0, 0));
+        assert_eq!(
+            text_system.font_for_id(mono_cursor.layout.runs[0].font_id),
+            mono_cell_font
+        );
+        let vs16_cell_font = cell_font_at(&snap_symbol_vs_emoji, 1);
+        let vs16_fb = fallback_list(&vs16_cell_font);
+        assert_eq!(
+            vs16_fb.first().map(String::as_str),
+            Some("Segoe UI Emoji"),
+            "U+23FA + U+FE0F must retain color emoji fallback: {vs16_fb:?}"
+        );
+
+        // Reset terminal content to ordinary text so cached viewport repaints
+        // never touch the process-wide Windows DirectWrite fallback cache.
+        emit_output(&runtime, &terminal, b"\x1b[2J\x1b[Hhello", |t| {
+            snapshot_cell_char(t, 0, 0) == Some('h')
+        });
+
         let counts = crate::render_counts::RenderCounts::default();
         cx.update(|cx| cx.set_global(counts.clone()));
         let cached_window = cx.add_window(|_, _| CachedViewportHost {
             pane,
-            cjk_font: None,
+            font: make_text_font(None),
+            icon_font: None,
         });
         let mut cached_visual = VisualTestContext::from_window(cached_window.into(), &cx);
         cached_visual.simulate_resize(gpui::size(px(320.), px(140.)));
@@ -4347,22 +4440,30 @@ mod tests {
         cached_visual.run_until_parked();
         assert_eq!(render_count(), initial);
 
-        for next in [
-            Some(make_cjk_font("Songti SC")),
-            Some(make_cjk_font("Kaiti SC")),
-            None,
+        for (next_font, next_icon) in [
+            (
+                make_text_font(Some("Songti SC")),
+                Some(make_icon_font(Some("Songti SC"))),
+            ),
+            (
+                make_text_font(Some("Kaiti SC")),
+                Some(make_icon_font(Some("Kaiti SC"))),
+            ),
+            (make_text_font(Some("Kaiti SC")), None),
+            (make_text_font(None), None),
         ] {
             let before = render_count();
             cached_window
                 .update(&mut cached_visual, |host, _, cx| {
-                    host.cjk_font = next;
+                    host.font = next_font;
+                    host.icon_font = next_icon;
                     cx.notify();
                 })
                 .unwrap();
             cached_visual.run_until_parked();
             assert!(
                 render_count() > before,
-                "changing TerminalStyle.cjk_font must invalidate the cached TerminalViewport"
+                "changing TerminalStyle.font or icon_font must invalidate the cached TerminalViewport"
             );
         }
     }
@@ -4516,6 +4617,60 @@ mod tests {
         }
         #[cfg(not(windows))]
         assert_eq!(font, base);
+    }
+
+    #[test]
+    fn text_presentation_font_strips_color_emoji_fallbacks_for_monochrome_symbols() {
+        for emoji_family in ["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"] {
+            let mut base = gpui::font("JetBrainsMono Nerd Font Mono");
+            base.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+                emoji_family.to_owned(),
+                "Microsoft YaHei".to_owned(),
+                "Segoe UI".to_owned(),
+            ]));
+            let symbol = text_presentation_font(&base);
+            let symbol_fb = symbol
+                .fallbacks
+                .as_ref()
+                .map(|fb| fb.fallback_list().to_vec())
+                .unwrap_or_default();
+            assert!(
+                !symbol_fb.iter().any(|name| name == emoji_family),
+                "color emoji {emoji_family} must stay out of text_presentation_font: {symbol_fb:?}"
+            );
+            assert_eq!(symbol_fb[0], "Microsoft YaHei");
+            assert_eq!(symbol_fb[1], "Segoe UI");
+            #[cfg(windows)]
+            assert_eq!(symbol_fb[2], "Segoe UI Symbol");
+
+            // 1-cell ⏺ gets monochrome symbol_font; ⏺ + FE0F and wide 🚀 keep base_font.
+            assert_eq!(
+                cell_font_for('\u{23fa}', false, None, &base, &symbol, None),
+                &symbol
+            );
+            assert_eq!(
+                cell_font_for('\u{23fa}', false, Some(&['\u{fe0f}']), &base, &symbol, None),
+                &base
+            );
+            assert_eq!(cell_font_for('🚀', true, None, &base, &symbol, None), &base);
+        }
+
+        // Ordinary fallback order stays ahead of platform and symbol fallbacks.
+        let mut ordinary = gpui::font("Consolas");
+        ordinary.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+            "SimSun".to_owned(),
+            "Microsoft YaHei".to_owned(),
+            "Segoe UI".to_owned(),
+        ]));
+        let symbol = text_presentation_font(&ordinary);
+        let symbol_fb = symbol.fallbacks.unwrap();
+        assert_eq!(symbol_fb.fallback_list()[0], "SimSun");
+        assert_eq!(symbol_fb.fallback_list()[1], "Microsoft YaHei");
+        #[cfg(windows)]
+        assert_eq!(
+            symbol_fb.fallback_list().last().map(String::as_str),
+            Some("Segoe UI Symbol")
+        );
     }
 
     #[test]
@@ -5114,7 +5269,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
-                    cjk_font: None,
+                    icon_font: None,
                     copy_on_select: false,
                 };
                 div().w(px(300.)).h(px(200.)).child(
@@ -5481,7 +5636,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
-                    cjk_font: None,
+                    icon_font: None,
                     copy_on_select: false,
                 };
                 div().w(px(300.)).h(px(200.)).child(TerminalElement::new(
@@ -5930,7 +6085,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
-                    cjk_font: None,
+                    icon_font: None,
                     copy_on_select: false,
                 };
                 div().w(px(300.)).h(px(200.)).child(TerminalElement::new(
@@ -6366,7 +6521,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
-                    cjk_font: None,
+                    icon_font: None,
                     copy_on_select: false,
                 };
                 div().w(px(300.)).h(px(200.)).child(TerminalElement::new(
@@ -7027,7 +7182,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
-                    cjk_font: None,
+                    icon_font: None,
                     copy_on_select: false,
                 };
                 div()
@@ -7568,7 +7723,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
-                    cjk_font: None,
+                    icon_font: None,
                     copy_on_select: false,
                 };
                 div()
@@ -8401,7 +8556,7 @@ mod tests {
                 font_size: self.font_size,
                 app_zoom: 1.,
                 line_height_factor: self.line_height_factor,
-                cjk_font: None,
+                icon_font: None,
                 copy_on_select: false,
             };
             let mut el = TerminalElement::new(
@@ -9362,7 +9517,7 @@ mod tests {
                 font_size: 13. * 1.25,
                 app_zoom: 1.25,
                 line_height_factor: 1.4,
-                cjk_font: None,
+                icon_font: None,
                 copy_on_select: false,
             };
             let pane_grid = measure_pane_grid(gpui::size(px(513.), px(277.)), &style, window)
@@ -9764,7 +9919,7 @@ mod tests {
                     font_size: 14.,
                     app_zoom: 1.,
                     line_height_factor: 1.4,
-                    cjk_font: None,
+                    icon_font: None,
                     copy_on_select: false,
                 };
                 div().size_full().child(
@@ -10315,7 +10470,7 @@ mod tests {
                     font_size: 13.,
                     app_zoom: 1.,
                     line_height_factor: 1.2,
-                    cjk_font: None,
+                    icon_font: None,
                     copy_on_select: false,
                 };
                 let el = TerminalElement::new(
@@ -10575,7 +10730,7 @@ mod tests {
                 font_size: 14.,
                 app_zoom: 1.,
                 line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
-                cjk_font: None,
+                icon_font: None,
                 copy_on_select: false,
             };
             let started = Instant::now();

@@ -831,25 +831,32 @@ fn terminal_fonts_use_bundled_icons_and_platform_fallbacks() {
 }
 
 #[test]
-fn terminal_chinese_fallback_follows_the_code_font() {
+fn terminal_text_fallback_follows_primary_without_automatic_bundled_step() {
     let family = TerminalFontFamily::new("SF Mono");
-    let font = family
-        .resolved_terminal_cjk_font(Some("Songti SC"), true)
-        .unwrap();
-    assert_eq!(font.family.as_ref(), "SF Mono");
+
+    // System default with a custom primary uses platform fallbacks only (no BUNDLED_FONT).
+    let system_default = family.resolved_terminal_text_font(None, true);
+    assert_eq!(system_default.family.as_ref(), "SF Mono");
+    let platform_only: Vec<&str> = runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS.to_vec();
+    assert_eq!(
+        system_default.fallbacks.unwrap().fallback_list(),
+        platform_only
+    );
+
+    // Explicit fallback goes ahead of platform fallbacks and still omits BUNDLED_FONT.
+    let with_fallback = family.resolved_terminal_text_font(Some("Songti SC"), true);
+    assert_eq!(with_fallback.family.as_ref(), "SF Mono");
     let expected = std::iter::once("Songti SC")
-        .chain(std::iter::once(crate::terminal::fonts::BUNDLED_FONT))
         .chain(
             runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
                 .iter()
                 .copied(),
         )
         .collect::<Vec<_>>();
-    assert_eq!(font.fallbacks.unwrap().fallback_list(), expected);
+    assert_eq!(with_fallback.fallbacks.unwrap().fallback_list(), expected);
 
-    let missing = family
-        .resolved_terminal_cjk_font(Some("Songti SC"), false)
-        .unwrap();
+    // Unavailable primary substitutes BUNDLED_FONT while keeping the chosen fallback.
+    let missing = family.resolved_terminal_text_font(Some("Songti SC"), false);
     assert_eq!(
         missing.family.as_ref(),
         crate::terminal::fonts::BUNDLED_FONT
@@ -858,79 +865,156 @@ fn terminal_chinese_fallback_follows_the_code_font() {
 }
 
 #[test]
-fn terminal_chinese_fallback_ignores_empty_same_and_bundled_choices() {
+fn terminal_icon_font_uses_bundled_fallback_only_for_installed_custom_primary() {
+    let bundled = TerminalFontFamily::new(crate::terminal::fonts::BUNDLED_FONT);
+    assert!(bundled.resolved_terminal_icon_font(None, true).is_none());
+    assert!(bundled
+        .resolved_terminal_icon_font(Some("Songti SC"), true)
+        .is_none());
+
+    let custom = TerminalFontFamily::new("SF Mono");
+    assert!(custom.resolved_terminal_icon_font(None, false).is_none());
+    assert!(custom
+        .resolved_terminal_icon_font(Some("Songti SC"), false)
+        .is_none());
+
+    // Custom primary without fallback: [BUNDLED_FONT, ...TERMINAL_FONT_FALLBACKS].
+    let icon_default = custom.resolved_terminal_icon_font(None, true).unwrap();
+    assert_eq!(icon_default.family.as_ref(), "SF Mono");
+    let expected_default = std::iter::once(crate::terminal::fonts::BUNDLED_FONT)
+        .chain(
+            runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
+                .iter()
+                .copied(),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(
+        icon_default.fallbacks.unwrap().fallback_list(),
+        expected_default
+    );
+
+    // Custom primary with fallback: [BUNDLED_FONT, fallback, ...TERMINAL_FONT_FALLBACKS].
+    let icon_with_fallback = custom
+        .resolved_terminal_icon_font(Some("Songti SC"), true)
+        .unwrap();
+    assert_eq!(icon_with_fallback.family.as_ref(), "SF Mono");
+    let expected_with_fallback = std::iter::once(crate::terminal::fonts::BUNDLED_FONT)
+        .chain(std::iter::once("Songti SC"))
+        .chain(
+            runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
+                .iter()
+                .copied(),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(
+        icon_with_fallback.fallbacks.unwrap().fallback_list(),
+        expected_with_fallback
+    );
+}
+
+#[test]
+fn terminal_fallback_ignores_empty_same_and_bundled_choices() {
     let family = TerminalFontFamily::new("SF Mono");
-    for cjk in ["", "   ", "SF Mono", crate::terminal::fonts::BUNDLED_FONT] {
-        assert!(
-            family.resolved_terminal_cjk_font(Some(cjk), true).is_none(),
-            "{cjk}"
+    let baseline = family.resolved_terminal_text_font(None, true);
+    for choice in ["", "   ", "SF Mono", crate::terminal::fonts::BUNDLED_FONT] {
+        assert_eq!(
+            family.resolved_terminal_text_font(Some(choice), true),
+            baseline,
+            "{choice}"
         );
     }
-    assert!(family.resolved_terminal_cjk_font(None, true).is_none());
+}
+
+#[test]
+fn terminal_fallback_excludes_bundled_in_memory_inter_on_macos_and_windows() {
+    use crate::terminal::fonts::BUNDLED_UI_FONT;
+
+    assert_eq!(
+        terminal_fallback_is_supported(BUNDLED_UI_FONT),
+        !cfg!(any(target_os = "macos", windows))
+    );
+    let family = TerminalFontFamily::new("SF Mono");
+    let resolved = family.resolved_terminal_text_font(Some(BUNDLED_UI_FONT), true);
+    assert_eq!(
+        resolved
+            .fallbacks
+            .unwrap()
+            .fallback_list()
+            .first()
+            .map(String::as_str)
+            == Some(BUNDLED_UI_FONT),
+        !cfg!(any(target_os = "macos", windows))
+    );
 }
 
 #[test]
 #[cfg(target_os = "macos")]
 fn pingfang_is_not_used_as_an_explicit_cascade_family() {
-    assert!(!cjk_fallback_is_supported("PingFang SC"));
-    assert!(!cjk_fallback_is_supported("PingFang HK"));
-    assert!(cjk_fallback_is_supported("Songti SC"));
+    assert!(!terminal_fallback_is_supported("PingFang SC"));
+    assert!(!terminal_fallback_is_supported("PingFang HK"));
+    assert!(terminal_fallback_is_supported("Songti SC"));
     let family = TerminalFontFamily::new("SF Mono");
-    assert!(family
-        .resolved_terminal_cjk_font(Some("PingFang SC"), true)
-        .is_none());
+    assert_eq!(
+        family.resolved_terminal_text_font(Some("PingFang SC"), true),
+        family.resolved_terminal_text_font(None, true)
+    );
 }
 
 #[test]
-fn terminal_chinese_fallback_persists_and_clears_blank_names() {
+fn terminal_fallback_persists_and_clears_blank_names() {
     let mut settings = AppSettings {
-        terminal_cjk_font_family: Some("Songti SC".to_owned()),
+        terminal_fallback_font_family: Some("Songti SC".to_owned()),
         ..Default::default()
     };
     let saved = serde_json::to_value(&settings).unwrap();
-    assert_eq!(saved["terminalCjkFontFamily"], "Songti SC");
+    assert_eq!(saved["terminalFallbackFontFamily"], "Songti SC");
     let loaded: AppSettings = serde_json::from_value(saved).unwrap();
     assert_eq!(
-        loaded.terminal_cjk_font_family.as_deref(),
+        loaded.terminal_fallback_font_family.as_deref(),
         Some("Songti SC")
     );
 
-    // The CJK picker stores the raw family name: the primary font's legacy
+    // The fallback picker stores the raw family name: the primary font's legacy
     // migrations must not rewrite a selectable family to the bundled face.
-    let legacy: AppSettings =
-        serde_json::from_value(serde_json::json!({ "terminalCjkFontFamily": "JetBrains Mono" }))
-            .unwrap();
+    let raw_family: AppSettings = serde_json::from_value(
+        serde_json::json!({ "terminalFallbackFontFamily": "JetBrains Mono" }),
+    )
+    .unwrap();
     assert_eq!(
-        legacy.terminal_cjk_font_family.as_deref(),
+        raw_family.terminal_fallback_font_family.as_deref(),
         Some("JetBrains Mono")
     );
 
-    settings.terminal_cjk_font_family = Some("  ".to_owned());
+    settings.terminal_fallback_font_family = Some("  ".to_owned());
     settings.normalize();
-    assert_eq!(settings.terminal_cjk_font_family, None);
+    assert_eq!(settings.terminal_fallback_font_family, None);
 }
 
 #[test]
-fn terminal_chinese_fallback_migrates_absent_null_blank_and_preserves_missing_on_disk() {
+fn terminal_fallback_handles_absent_null_blank_and_preserves_missing_on_disk() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ui-settings.json");
 
     // Absent key defaults to None.
     fs::write(&path, r#"{"terminalFontFamily":"Menlo"}"#).unwrap();
     assert_eq!(
-        AppSettings::load(&path).unwrap().terminal_cjk_font_family,
+        AppSettings::load(&path)
+            .unwrap()
+            .terminal_fallback_font_family,
         None
     );
 
     // Explicit null and whitespace-only values normalize to None.
     for raw in [
-        r#"{"terminalCjkFontFamily":null}"#,
-        r#"{"terminalCjkFontFamily":""}"#,
-        r#"{"terminalCjkFontFamily":"   "}"#,
+        r#"{"terminalFallbackFontFamily":null}"#,
+        r#"{"terminalFallbackFontFamily":""}"#,
+        r#"{"terminalFallbackFontFamily":"   "}"#,
     ] {
         fs::write(&path, raw).unwrap();
         assert_eq!(
-            AppSettings::load(&path).unwrap().terminal_cjk_font_family,
+            AppSettings::load(&path)
+                .unwrap()
+                .terminal_fallback_font_family,
             None,
             "{raw}"
         );
@@ -939,45 +1023,45 @@ fn terminal_chinese_fallback_migrates_absent_null_blank_and_preserves_missing_on
     // An unavailable saved family stays preserved across load -> save -> load.
     fs::write(
         &path,
-        r#"{"terminalCjkFontFamily":"Runner Missing CJK 1579"}"#,
+        r#"{"terminalFallbackFontFamily":"Runner Missing Fallback 1579"}"#,
     )
     .unwrap();
     let loaded = AppSettings::load(&path).unwrap();
     assert_eq!(
-        loaded.terminal_cjk_font_family.as_deref(),
-        Some("Runner Missing CJK 1579")
+        loaded.terminal_fallback_font_family.as_deref(),
+        Some("Runner Missing Fallback 1579")
     );
     loaded.save(&path).unwrap();
     assert_eq!(
         AppSettings::load(&path)
             .unwrap()
-            .terminal_cjk_font_family
+            .terminal_fallback_font_family
             .as_deref(),
-        Some("Runner Missing CJK 1579")
+        Some("Runner Missing Fallback 1579")
     );
 }
 
 #[test]
-fn terminal_chinese_fallback_excludes_reserved_dot_families_and_deduplicates_platform_fallbacks() {
+fn terminal_fallback_excludes_reserved_dot_families_and_deduplicates_platform_fallbacks() {
     let family = TerminalFontFamily::new("SF Mono");
+    let baseline = family.resolved_terminal_text_font(None, true);
     for reserved in [".AppleSystemUIFont", ".PingFang SC", ".SF NS"] {
-        assert!(!cjk_fallback_is_supported(reserved), "{reserved}");
-        assert!(
-            family
-                .resolved_terminal_cjk_font(Some(reserved), true)
-                .is_none(),
+        assert!(!terminal_fallback_is_supported(reserved), "{reserved}");
+        assert_eq!(
+            family.resolved_terminal_text_font(Some(reserved), true),
+            baseline,
             "{reserved}"
         );
     }
 
     let platform = runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS[0];
-    let promoted = family
-        .resolved_terminal_cjk_font(Some(platform), true)
-        .unwrap();
+    let promoted = family.resolved_terminal_text_font(Some(platform), true);
     let list = promoted.fallbacks.unwrap();
     let list = list.fallback_list();
     assert_eq!(list[0], platform);
-    assert_eq!(list[1], crate::terminal::fonts::BUNDLED_FONT);
+    assert!(!list
+        .iter()
+        .any(|name| name == crate::terminal::fonts::BUNDLED_FONT));
     assert_eq!(
         list.iter().filter(|name| name.as_str() == platform).count(),
         1,
@@ -986,27 +1070,33 @@ fn terminal_chinese_fallback_excludes_reserved_dot_families_and_deduplicates_pla
 }
 
 #[test]
-fn terminal_cjk_font_requires_loaded_installed_family_and_leaves_files_font_unchanged() {
+fn terminal_fallback_requires_loaded_installed_family_and_leaves_files_font_unchanged() {
     use crate::terminal::fonts::{FontFamilies, FontFamilyCache, BUNDLED_FONT};
 
     let cx = gpui::TestAppContext::single();
     cx.update(|cx| {
         let mut settings = AppSettings {
             terminal_font_family: TerminalFontFamily::new("SF Mono"),
-            terminal_cjk_font_family: Some("Songti SC".to_owned()),
+            terminal_fallback_font_family: Some("Songti SC".to_owned()),
             ..Default::default()
         };
 
         // Before the font cache loads, neither primary nor fallback names an
-        // unverified family.
-        assert_eq!(
-            settings.terminal_font_family.font(cx).family.as_ref(),
-            BUNDLED_FONT
-        );
+        // unverified family, and icon_font is None because primary resolves to BUNDLED_FONT.
+        let preloaded = settings
+            .terminal_font_family
+            .terminal_text_font(settings.terminal_fallback_font_family.as_deref(), cx);
+        assert_eq!(preloaded.family.as_ref(), BUNDLED_FONT);
+        assert!(!preloaded
+            .fallbacks
+            .unwrap()
+            .fallback_list()
+            .iter()
+            .any(|name| name == "Songti SC"));
         assert_eq!(
             settings
                 .terminal_font_family
-                .terminal_cjk_font(settings.terminal_cjk_font_family.as_deref(), cx),
+                .terminal_icon_font(settings.terminal_fallback_font_family.as_deref(), cx),
             None
         );
 
@@ -1014,6 +1104,7 @@ fn terminal_cjk_font_requires_loaded_installed_family_and_leaves_files_font_unch
             Some(FontFamilies {
                 all: vec![
                     BUNDLED_FONT.to_owned(),
+                    crate::terminal::fonts::BUNDLED_UI_FONT.to_owned(),
                     "SF Mono".to_owned(),
                     "Songti SC".to_owned(),
                     "PingFang SC".to_owned(),
@@ -1024,59 +1115,99 @@ fn terminal_cjk_font_requires_loaded_installed_family_and_leaves_files_font_unch
             cx,
         );
 
-        // Installed primary + installed CJK fallback.
-        let cjk = settings
+        // Installed primary + installed fallback: text chain omits BUNDLED_FONT,
+        // icon chain places BUNDLED_FONT ahead of the user fallback.
+        let text = settings
             .terminal_font_family
-            .terminal_cjk_font(settings.terminal_cjk_font_family.as_deref(), cx)
-            .unwrap();
-        assert_eq!(cjk.family.as_ref(), "SF Mono");
-        let list = cjk.fallbacks.unwrap();
-        assert_eq!(list.fallback_list()[0], "Songti SC");
-        assert_eq!(list.fallback_list()[1], BUNDLED_FONT);
+            .terminal_text_font(settings.terminal_fallback_font_family.as_deref(), cx);
+        assert_eq!(text.family.as_ref(), "SF Mono");
+        let text_fallbacks = text.fallbacks.unwrap();
+        assert_eq!(text_fallbacks.fallback_list()[0], "Songti SC");
+        assert!(!text_fallbacks
+            .fallback_list()
+            .iter()
+            .any(|name| name == BUNDLED_FONT));
 
-        // Files font stays confined to the primary code font chain.
+        let icon = settings
+            .terminal_font_family
+            .terminal_icon_font(settings.terminal_fallback_font_family.as_deref(), cx)
+            .unwrap();
+        assert_eq!(icon.family.as_ref(), "SF Mono");
+        let icon_fallbacks = icon.fallbacks.unwrap();
+        assert_eq!(icon_fallbacks.fallback_list()[0], BUNDLED_FONT);
+        assert_eq!(icon_fallbacks.fallback_list()[1], "Songti SC");
+
+        // Files font stays confined to the primary code font chain (unchanged).
         let files_font = settings.files_font(cx);
         assert_eq!(files_font.family.as_ref(), "SF Mono");
-        assert!(!files_font
-            .fallbacks
-            .unwrap()
+        let files_fallbacks = files_font.fallbacks.unwrap();
+        assert_eq!(files_fallbacks.fallback_list()[0], BUNDLED_FONT);
+        assert!(!files_fallbacks
             .fallback_list()
             .iter()
             .any(|name| name == "Songti SC"));
 
-        // Missing CJK fallback yields None while preserving the saved name.
+        // Missing fallback is skipped while preserving System default platform order.
+        let baseline = settings.terminal_font_family.terminal_text_font(None, cx);
         assert_eq!(
             settings
                 .terminal_font_family
-                .terminal_cjk_font(Some("Gone CJK"), cx),
-            None
+                .terminal_text_font(Some("Gone Fallback"), cx),
+            baseline
         );
         // Reserved `.` families never enter the cascade.
         assert_eq!(
             settings
                 .terminal_font_family
-                .terminal_cjk_font(Some(".AppleSystemUIFont"), cx),
-            None
+                .terminal_text_font(Some(".AppleSystemUIFont"), cx),
+            baseline
         );
         // On macOS, explicit PingFang families stay excluded even when installed.
+        let pingfang = settings
+            .terminal_font_family
+            .terminal_text_font(Some("PingFang SC"), cx);
         assert_eq!(
-            settings
-                .terminal_font_family
-                .terminal_cjk_font(Some("PingFang SC"), cx)
-                .is_some(),
+            pingfang
+                .fallbacks
+                .unwrap()
+                .fallback_list()
+                .first()
+                .map(String::as_str)
+                == Some("PingFang SC"),
             !cfg!(target_os = "macos")
         );
+        // Bundled in-memory Inter stays excluded on macOS and Windows where
+        // platform fallback cascades only resolve system/registered faces.
+        let inter = settings
+            .terminal_font_family
+            .terminal_text_font(Some(crate::terminal::fonts::BUNDLED_UI_FONT), cx);
+        assert_eq!(
+            inter
+                .fallbacks
+                .unwrap()
+                .fallback_list()
+                .first()
+                .map(String::as_str)
+                == Some(crate::terminal::fonts::BUNDLED_UI_FONT),
+            !cfg!(any(target_os = "macos", windows))
+        );
 
-        // Missing primary falls back to BUNDLED_FONT while keeping an installed CJK fallback.
+        // Missing primary falls back to BUNDLED_FONT while keeping an installed fallback;
+        // icon_font returns None because the resolved primary is already BUNDLED_FONT.
         settings.terminal_font_family = TerminalFontFamily::new("Gone Mono");
         let missing_primary = settings
             .terminal_font_family
-            .terminal_cjk_font(Some("Songti SC"), cx)
-            .unwrap();
+            .terminal_text_font(Some("Songti SC"), cx);
         assert_eq!(missing_primary.family.as_ref(), BUNDLED_FONT);
         assert_eq!(
             missing_primary.fallbacks.unwrap().fallback_list()[0],
             "Songti SC"
+        );
+        assert_eq!(
+            settings
+                .terminal_font_family
+                .terminal_icon_font(Some("Songti SC"), cx),
+            None
         );
     });
 }

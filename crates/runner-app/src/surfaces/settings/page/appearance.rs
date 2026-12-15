@@ -345,14 +345,12 @@ impl NativeRoot {
                 ))
                 .into_any_element(),
                 SettingsRow::new(
-                    crate::i18n::text("terminal.chinese_fallback_font"),
+                    crate::i18n::text("terminal.fallback_font"),
                     div()
-                        .debug_selector(|| "SETTINGS_TERMINAL_CJK_FONT".into())
-                        .child(self.settings_page.terminal_cjk_font.clone()),
+                        .debug_selector(|| "SETTINGS_TERMINAL_FALLBACK_FONT".into())
+                        .child(self.settings_page.terminal_fallback_font.clone()),
                 )
-                .subtitle(crate::i18n::text(
-                    "terminal.chinese_fallback_font_description",
-                ))
+                .subtitle(crate::i18n::text("terminal.fallback_font_description"))
                 .into_any_element(),
                 SettingsRow::new(
                     crate::i18n::text("ui.font_size"),

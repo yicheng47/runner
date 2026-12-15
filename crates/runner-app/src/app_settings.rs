@@ -64,7 +64,7 @@ pub fn configure_terminal(
 /// The UI typeface is pinned to the bundled Inter (`assets/fonts/Inter-*.ttf`);
 /// a legacy `appFontFamily` key in `ui-settings.json` is ignored on load.
 pub fn app_font() -> Font {
-    let mut font = font("Inter");
+    let mut font = font(crate::terminal::fonts::BUNDLED_UI_FONT);
     font.fallbacks = Some(FontFallbacks::from_fonts(
         runner_app::platform_fonts::APP_FONT_FALLBACKS
             .iter()
@@ -95,12 +95,17 @@ impl<'de> Deserialize<'de> for TerminalFontFamily {
     }
 }
 
-/// Reserved `.` families and explicit macOS PingFang families are excluded from
-/// cascade lists: CoreText resolves PingFang to the reserved PingFangUI face
-/// while its own cascade uses PingFang.ttc, and both share PostScript names so
-/// GPUI can paint glyphs from the wrong file (#730).
-pub(crate) fn cjk_fallback_is_supported(family: &str) -> bool {
-    !family.starts_with('.') && (!cfg!(target_os = "macos") || !family.starts_with("PingFang"))
+/// Reserved `.` families, macOS PingFang families (#730), and bundled
+/// in-memory-only families (`JetBrainsMono Nerd Font Mono`, plus `Inter` on
+/// macOS and Windows where `add_fonts` adds it to `all_font_names()` without
+/// making it resolvable in platform fallback cascades, #1154) are excluded
+/// consistently from both the fallback picker and the resolver.
+pub(crate) fn terminal_fallback_is_supported(family: &str) -> bool {
+    !family.starts_with('.')
+        && family != crate::terminal::fonts::BUNDLED_FONT
+        && (!cfg!(target_os = "macos") || !family.starts_with("PingFang"))
+        && (!cfg!(any(target_os = "macos", windows))
+            || family != crate::terminal::fonts::BUNDLED_UI_FONT)
 }
 
 impl TerminalFontFamily {
@@ -118,37 +123,60 @@ impl TerminalFontFamily {
         self.resolved_font(available)
     }
 
-    /// The terminal's code font chain with `fallback`, a separately chosen
-    /// Chinese font, ahead of the platform's fallbacks. The terminal uses this
-    /// chain only for cells holding Chinese glyphs; every other cell keeps
-    /// [`Self::font`]. Shaping still serves each glyph the code font contains
-    /// from the code font itself, so the fallback only draws characters it
-    /// lacks. A fallback that is not installed is left out instead of naming a
-    /// family the platform cannot resolve.
-    pub fn terminal_cjk_font(&self, fallback: Option<&str>, cx: &gpui::App) -> Option<Font> {
+    /// The terminal's ordinary text font chain: primary font first (or bundled
+    /// JetBrains Mono when unavailable), then the optional user-chosen fallback
+    /// family if installed and supported, then the existing platform fallbacks.
+    /// Does not insert bundled JetBrains Mono as an automatic fallback step for
+    /// custom primary fonts; missing Nerd Font / Powerline icons use
+    /// [`Self::terminal_icon_font`] instead.
+    pub fn terminal_text_font(&self, fallback: Option<&str>, cx: &gpui::App) -> Font {
         let families = crate::terminal::fonts::FontFamilyCache::loaded(cx);
         let available = families.is_some_and(|families| families.all.contains(&self.0));
         let fallback = fallback.filter(|family| {
             families.is_some_and(|families| families.all.iter().any(|name| name == family))
         });
-        self.resolved_terminal_cjk_font(fallback, available)
+        self.resolved_terminal_text_font(fallback, available)
     }
 
-    fn resolved_terminal_cjk_font(&self, fallback: Option<&str>, available: bool) -> Option<Font> {
+    /// The terminal's icon fallback chain for missing Nerd Font and Powerline
+    /// icons when a custom installed primary font is active. Returns `None`
+    /// when the resolved primary is already the bundled face.
+    pub fn terminal_icon_font(&self, fallback: Option<&str>, cx: &gpui::App) -> Option<Font> {
+        let families = crate::terminal::fonts::FontFamilyCache::loaded(cx);
+        let available = families.is_some_and(|families| families.all.contains(&self.0));
         let fallback = fallback.filter(|family| {
+            families.is_some_and(|families| families.all.iter().any(|name| name == family))
+        });
+        self.resolved_terminal_icon_font(fallback, available)
+    }
+
+    fn normalized_terminal_fallback<'a>(
+        &self,
+        fallback: Option<&'a str>,
+        available: bool,
+    ) -> Option<&'a str> {
+        let primary = if available {
+            self.0.as_str()
+        } else {
+            crate::terminal::fonts::BUNDLED_FONT
+        };
+        fallback.filter(|family| {
             !family.trim().is_empty()
-                && *family != self.0
-                && *family != crate::terminal::fonts::BUNDLED_FONT
-                && cjk_fallback_is_supported(family)
-        })?;
-        let mut fallbacks = vec![
-            fallback.to_owned(),
-            crate::terminal::fonts::BUNDLED_FONT.to_owned(),
-        ];
+                && *family != primary
+                && terminal_fallback_is_supported(family)
+        })
+    }
+
+    fn resolved_terminal_text_font(&self, fallback: Option<&str>, available: bool) -> Font {
+        let fallback = self.normalized_terminal_fallback(fallback, available);
+        let mut fallbacks = Vec::new();
+        if let Some(fallback) = fallback {
+            fallbacks.push(fallback.to_owned());
+        }
         fallbacks.extend(
             runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
                 .iter()
-                .filter(|platform| **platform != fallback)
+                .filter(|platform| Some(**platform) != fallback)
                 .map(|family| (*family).to_owned()),
         );
         let mut font = font(if available {
@@ -156,6 +184,26 @@ impl TerminalFontFamily {
         } else {
             crate::terminal::fonts::BUNDLED_FONT.to_owned()
         });
+        font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+        font
+    }
+
+    fn resolved_terminal_icon_font(&self, fallback: Option<&str>, available: bool) -> Option<Font> {
+        if !available || self.0 == crate::terminal::fonts::BUNDLED_FONT {
+            return None;
+        }
+        let fallback = self.normalized_terminal_fallback(fallback, available);
+        let mut fallbacks = vec![crate::terminal::fonts::BUNDLED_FONT.to_owned()];
+        if let Some(fallback) = fallback {
+            fallbacks.push(fallback.to_owned());
+        }
+        fallbacks.extend(
+            runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
+                .iter()
+                .filter(|platform| Some(**platform) != fallback)
+                .map(|family| (*family).to_owned()),
+        );
+        let mut font = font(self.0.clone());
         font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
         Some(font)
     }
@@ -911,10 +959,11 @@ pub struct AppSettings {
     pub dark_app_theme: DarkTheme,
     pub app_zoom: f32,
     pub terminal_font_family: TerminalFontFamily,
-    /// A Chinese font the terminal draws with only where the code font has no
-    /// glyph; `None` keeps the platform's fallbacks alone. Stored as the plain
-    /// family name so the code font's legacy-name migration cannot rewrite it.
-    pub terminal_cjk_font_family: Option<String>,
+    /// An optional fallback font the terminal uses for characters missing from
+    /// the primary font; `None` uses the platform's fallbacks alone. Stored as
+    /// the plain family name so the primary font's legacy-name migration cannot
+    /// rewrite it.
+    pub terminal_fallback_font_family: Option<String>,
     pub terminal_font_size: u16,
     pub terminal_line_height: f32,
     pub terminal_cursor_style: TerminalCursorStyle,
@@ -998,7 +1047,7 @@ impl Default for AppSettings {
             dark_app_theme: DarkTheme::Runner,
             app_zoom: 1.,
             terminal_font_family: TerminalFontFamily::default(),
-            terminal_cjk_font_family: None,
+            terminal_fallback_font_family: None,
             terminal_font_size: TERMINAL_FONT_SIZE_DEFAULT,
             terminal_line_height: TERMINAL_LINE_HEIGHT_DEFAULT,
             terminal_cursor_style: TerminalCursorStyle::Block,
@@ -1117,8 +1166,8 @@ impl AppSettings {
         self.mission_rail_width = normalize_mission_rail_width(self.mission_rail_width);
         self.file_viewer_width = normalize_file_viewer_width(self.file_viewer_width);
         self.file_tree_width = normalize_file_tree_width(self.file_tree_width);
-        self.terminal_cjk_font_family = self
-            .terminal_cjk_font_family
+        self.terminal_fallback_font_family = self
+            .terminal_fallback_font_family
             .take()
             .filter(|family| !family.trim().is_empty());
         self.files_font_family = self
