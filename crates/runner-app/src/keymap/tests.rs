@@ -1134,22 +1134,24 @@ fn default_navigation_reaches_terminals_and_user_overrides_keep_their_modifiers(
             Some("!TextInput && !Settings && !Terminal")
         );
     }
-    let palette = entry("command-palette").unwrap();
-    let predicate = gpui::KeyBindingContextPredicate::parse(
-        binding_context(palette, default_of(palette)).unwrap(),
-    )
-    .unwrap();
-    for (stack, opens) in [
-        (&["Root"][..], true),
-        (&["Root", "LauncherSearch", "TextInput"][..], true),
-        (&["Root", "TextInput"][..], false),
-        (&["Root", "Settings", "TextInput"][..], false),
-    ] {
-        let contexts = stack
-            .iter()
-            .map(|context| gpui::KeyContext::parse(context).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(predicate.eval(&contexts), opens, "{stack:?}");
+    for id in ["command-palette", "toggle-sidebar"] {
+        let entry = entry(id).unwrap();
+        let predicate = gpui::KeyBindingContextPredicate::parse(
+            binding_context(entry, default_of(entry)).unwrap(),
+        )
+        .unwrap();
+        for (stack, fires) in [
+            (&["Root"][..], true),
+            (&["Root", "LauncherSearch", "TextInput"][..], true),
+            (&["Root", "TextInput"][..], false),
+            (&["Root", "Settings", "TextInput"][..], false),
+        ] {
+            let contexts = stack
+                .iter()
+                .map(|context| gpui::KeyContext::parse(context).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(predicate.eval(&contexts), fires, "{id} {stack:?}");
+        }
     }
 }
 
