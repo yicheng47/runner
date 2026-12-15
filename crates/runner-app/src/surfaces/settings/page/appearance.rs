@@ -1,48 +1,6 @@
 use super::*;
 
-pub(super) fn missions_settings_pane(default_crew: Entity<StyledSelect>) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_5()
-        .debug_selector(|| "SETTINGS_MISSIONS_PANE".into())
-        .child(PaneHeader::new(crate::i18n::text("ui.missions"), ""))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(rems(14. / 16.))
-                .child(
-                    div()
-                        .debug_selector(|| "SETTINGS_MISSIONS_DEFAULTS_HEADING".into())
-                        .text_size(theme::text_heading())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(crate::i18n::text("ui.defaults")),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "SETTINGS_MISSIONS_CARD".into())
-                        .child(SettingsCard::new(vec![SettingsRow::new(
-                            crate::i18n::text("ui.default_crew"),
-                            div()
-                                .debug_selector(|| "SETTINGS_DEFAULT_CREW".into())
-                                .child(default_crew),
-                        )
-                        .subtitle(crate::i18n::text(
-                            "ui.pre_selected_when_starting_a_new_mission",
-                        ))
-                        .into_any_element()])),
-                ),
-        )
-        .into_any_element()
-}
-
 impl NativeRoot {
-    pub(super) fn render_missions_settings(&self, _cx: &mut Context<Self>) -> AnyElement {
-        missions_settings_pane(self.settings_page.default_crew.clone())
-    }
-
     pub(super) fn render_appearance_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let (light_app_theme, dark_app_theme, zoom) = {
             let settings = self.settings(cx);

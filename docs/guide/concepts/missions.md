@@ -1,6 +1,6 @@
 # Missions
 
-A mission holds agents working on one goal, their terminals, and a shared record of messages and questions. Start from a saved crew, or create an empty mission and add members as needed.
+A mission holds agents working on one goal, their terminals, and a shared record of messages and questions. Choose a crew for each mission in the launcher, or start with an empty mission and add members later. The launcher lists recently used crews first.
 
 Start a mission from the launcher page: **⇧⌘M** / **Ctrl+Shift+M**, the launcher's **Mission** row, **New mission** in the command palette and **Start mission** on a crew's page all lead there. Pick a crew, or **Empty mission** with **⇧Enter** / **Shift+Enter**, then type the goal and press **Enter**. The mission uses the launcher's project and start folder, and creates its tab only when it starts. Its title is the goal's first non-empty line, up to 60 characters, else the crew's name and the date, else “Mission” and the date; rename it from the mission's menu. Typing a crew's name on the launcher's default page also finds it, listed after agents and roles. A split pane's launcher has no Mission row, because a mission takes a whole tab; **⇧⌘M** from a split shows the launcher page without creating a tab.
 

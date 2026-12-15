@@ -620,7 +620,7 @@ fn persisted_settings_use_the_current_contract() {
         value["terminalFontFamily"],
         crate::terminal::fonts::BUNDLED_FONT
     );
-    assert_eq!(value["defaultCrewId"], "");
+    assert!(value.get("defaultCrewId").is_none());
     assert_eq!(value["defaultWorkingDir"], "");
     assert_eq!(value["resumeOnLaunch"], true);
     assert_eq!(value["automaticallyCheckForUpdates"], true);
@@ -629,6 +629,24 @@ fn persisted_settings_use_the_current_contract() {
     assert_eq!(value["initializedCommandInstall"], false);
     assert_eq!(value["runnerSkillEnabled"], true);
     assert_eq!(value["keymapOverrides"], serde_json::json!({}));
+}
+
+#[test]
+fn legacy_default_crew_is_ignored_and_dropped_on_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ui-settings.json");
+    fs::write(
+        &path,
+        r#"{"defaultCrewId":"old-crew","resumeOnLaunch":false}"#,
+    )
+    .unwrap();
+
+    let settings = AppSettings::load(&path).unwrap();
+    assert!(!settings.resume_on_launch);
+    settings.save(&path).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["resumeOnLaunch"], false);
+    assert!(saved.get("defaultCrewId").is_none());
 }
 
 #[test]

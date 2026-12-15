@@ -1046,14 +1046,14 @@ fn switch_theme_catalog_lists_all_twelve_themes_grouped_dark_then_light() {
 }
 
 #[test]
-fn settings_catalog_lists_all_seventeen_pages_in_nav_groups_order() {
+fn settings_catalog_lists_all_pages_in_nav_groups_order() {
     let items = settings_items(Some("0.21.1"));
     let expected_panes: Vec<SettingsPane> = NAV_GROUPS
         .iter()
         .flat_map(|(_, panes)| panes.iter().copied())
         .collect();
-    assert_eq!(expected_panes.len(), 17);
-    assert_eq!(items.len(), 17);
+    assert_eq!(items.len(), 16);
+    assert!(items.iter().all(|item| item.id != "settings-missions"));
     let actual_panes: Vec<SettingsPane> = items
         .iter()
         .map(|item| match item.destination {
@@ -1573,7 +1573,7 @@ fn switch_theme_pill_previews_live_reverts_on_esc_and_backspace_and_persists_on_
 }
 
 #[test]
-fn settings_pill_opens_every_one_of_the_seventeen_settings_pages() {
+fn settings_pill_opens_every_settings_page() {
     use crate::surfaces::start_chat::tests::modal_harness;
     use crate::surfaces::start_chat::ChatMode;
 
@@ -1585,7 +1585,7 @@ fn settings_pill_opens_every_one_of_the_seventeen_settings_pages() {
         .iter()
         .flat_map(|(_, panes)| panes.iter().copied())
         .collect();
-    assert_eq!(all_panes.len(), 17);
+    assert_eq!(all_panes.len(), 16);
 
     for (index, expected_pane) in all_panes.into_iter().enumerate() {
         harness.act(|root, window, cx| {
