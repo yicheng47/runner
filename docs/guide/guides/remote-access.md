@@ -46,7 +46,7 @@ If Runner cannot reach the service, it tries for up to 30 seconds, then returns 
 
 ## Through Runner’s relay
 
-The **Runner relay** tile lets you sign in for cloud discovery and phone push notifications. Choose **Account →** to manage your account or find the invite links while signed out. Local network, Tailscale and locally paired computers work without signing in.
+The **Runner relay** tile shows **Private beta** below its title. Sign in for cloud discovery and phone push notifications. Click **@username →** beside the PIN control to manage your account. When signed out, choose **Account →** to find invite links. Local network, Tailscale and locally paired computers work without signing in.
 
 Click **Connected** to see when the relay came online, manage the PIN or choose **Pause Runner relay**. Click **Resume** on the tile to reconnect. **Reset remote access** at the bottom of the page creates a new identity, clears the PIN, unpairs every device, closes the active pairing window and signs out.
 

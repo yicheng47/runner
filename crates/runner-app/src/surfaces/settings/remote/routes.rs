@@ -447,6 +447,12 @@ impl NativeRoot {
             .flex()
             .items_center()
             .gap_1()
+            .when(route == RouteKind::Relay && active, |el| {
+                el.px_1().gap_0p5()
+            })
+            .when(matches!(state, Connecting | Reconnecting), |el| {
+                el.text_size(theme::text_micro())
+            })
             .when(matches!(state, Listening | Connected), |el| {
                 el.child(
                     div()
@@ -643,39 +649,70 @@ impl NativeRoot {
                     .debug_selector("REMOTE_TAILSCALE_CHECK_AGAIN")
                     .variant(ButtonVariant::Ghost),
                 ),
-            _ => bottom
-                .when(account::signed_in(status), |el| {
-                    el.child(self.pin_shortcut(trust, cx))
-                        .when(!trust.pin_locked, |el| {
-                            el.child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .child(format!("@{}", account::username(status))),
-                            )
-                        })
-                })
-                .when(!account::signed_in(status), |el| {
-                    el.child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(crate::i18n::text("remote.discovery_push")),
+            _ => {
+                let signed_in = account::signed_in(status);
+                let link = div()
+                    .id("remote-account")
+                    .debug_selector(|| "REMOTE_ACCOUNT_LINK".into())
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .hover(|el| el.text_color(theme::text()))
+                    .on_click(cx.listener(|root, _, window, cx| {
+                        root.enter_settings_pane(SettingsPane::Account, window, cx)
+                    }));
+                if signed_in {
+                    bottom.child(self.pin_shortcut(trust, cx)).child(
+                        link.child(
+                            div()
+                                .debug_selector(|| "REMOTE_RELAY_USERNAME".into())
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("@{}", account::username(status))),
+                        )
+                        .child(div().flex_none().child("→")),
                     )
-                })
+                } else {
+                    bottom
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(crate::i18n::text("remote.discovery_push")),
+                        )
+                        .child(
+                            link.flex_none()
+                                .child(crate::i18n::text("remote.account_link")),
+                        )
+                }
+            }
+        };
+        let title = div()
+            .text_size(theme::text_ui())
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(route_display_name(route));
+        let title = if route == RouteKind::Relay {
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(rems(1. / 16.))
+                .whitespace_nowrap()
+                .child(title.debug_selector(|| "REMOTE_RELAY_TITLE".into()))
                 .child(
                     div()
-                        .id("remote-account")
-                        .debug_selector(|| "REMOTE_ACCOUNT_LINK".into())
-                        .flex_none()
-                        .cursor_pointer()
-                        .hover(|el| el.text_color(theme::text()))
-                        .on_click(cx.listener(|root, _, window, cx| {
-                            root.enter_settings_pane(SettingsPane::Account, window, cx)
-                        }))
-                        .child(crate::i18n::text("remote.account_link")),
-                ),
+                        .debug_selector(|| "REMOTE_RELAY_TILE_BETA".into())
+                        .text_size(theme::text_micro())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::warning())
+                        .child(crate::i18n::text("remote.private_beta")),
+                )
+        } else {
+            title.flex_1().min_w_0().truncate()
         };
         let tile = div()
             .debug_selector(move || {
@@ -690,16 +727,17 @@ impl NativeRoot {
                 el.debug_selector(|| "REMOTE_RELAY_SIGNED_OUT".into())
             })
             .w_full()
-            .min_h(rems(86. / 16.))
+            .min_h(rems(88. / 16.))
             .flex()
             .flex_col()
             .justify_between()
-            .gap_2()
+            .gap(rems(6. / 16.))
             .border_1()
             .border_color(rim)
             .rounded_lg()
             .bg(theme::panel())
-            .p(rems(10. / 16.))
+            .px_3()
+            .py(rems(10. / 16.))
             .child(
                 div()
                     .flex()
@@ -721,16 +759,8 @@ impl NativeRoot {
                                     .text_color(color),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(theme::text_ui())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(route_display_name(route)),
-                    )
-                    .child(pill.flex_none()),
+                    .child(title)
+                    .child(pill.flex_none().ml_auto()),
             )
             .child(bottom);
         div()
@@ -742,59 +772,64 @@ impl NativeRoot {
     }
 
     fn pin_shortcut(&self, trust: &RemoteTrust, cx: &Context<Self>) -> AnyElement {
-        if trust.pin_locked {
-            return div()
-                .id("unlock-pin")
-                .debug_selector(|| "REMOTE_PIN_UNLOCK".into())
-                .flex()
-                .items_center()
-                .gap_1()
-                .rounded_md()
-                .px_1()
-                .py(rems(3. / 16.))
-                .border_1()
-                .border_color(theme::surface_border(theme::warning()))
-                .bg(theme::surface_bg(theme::warning()))
-                .text_color(theme::warning())
-                .cursor_pointer()
-                .hover(|el| el.border_color(theme::warning()))
-                .on_click(cx.listener(|root, _, _, cx| root.remote_unlock_pin(cx)))
-                .child(
-                    svg()
-                        .path("lock.svg")
-                        .size(rems(12. / 16.))
-                        .text_color(theme::warning()),
-                )
-                .child(crate::i18n::text("remote.unlock_short"))
-                .into_any_element();
-        }
-        let root = cx.entity();
-        Button::new(
-            "remote-pin-action",
-            crate::i18n::text(if trust.pin_set {
-                "remote.change_pin"
+        let locked = trust.pin_locked;
+        let (selector, label, tint) = if locked {
+            (
+                "REMOTE_PIN_UNLOCK",
+                "remote.unlock_short",
+                Some(theme::warning()),
+            )
+        } else if trust.pin_set {
+            ("REMOTE_PIN_CHANGE", "remote.change_pin", None)
+        } else {
+            ("REMOTE_PIN_SET", "remote.set_pin", Some(theme::accent()))
+        };
+        let busy = self.settings_page.remote.busy;
+        div()
+            .id("remote-pin-action")
+            .debug_selector(move || selector.into())
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px(rems(7. / 16.))
+            .py(rems(2. / 16.))
+            .rounded_md()
+            .border_1()
+            .border_color(tint.map_or_else(theme::border_strong, theme::surface_border))
+            .bg(tint.map_or_else(theme::raised, theme::surface_bg))
+            .text_color(tint.unwrap_or_else(theme::text))
+            .font_weight(if tint.is_some() {
+                FontWeight::SEMIBOLD
             } else {
-                "remote.set_pin"
-            }),
-        )
-        .debug_selector(if trust.pin_set {
-            "REMOTE_PIN_CHANGE"
-        } else {
-            "REMOTE_PIN_SET"
-        })
-        .size(ButtonSize::Sm)
-        .variant(if trust.pin_set {
-            ButtonVariant::Secondary
-        } else {
-            super::PAIRING_CTA
-        })
-        .icon("key-round.svg")
-        .disabled(self.settings_page.remote.busy)
-        .on_press(move |window, cx| {
-            root.update(cx, |root, cx| root.remote_open_pin_focused(window, cx))
-        })
-        .into_any_element()
+                FontWeight::MEDIUM
+            })
+            .text_size(theme::text_meta())
+            .line_height(rems(15. / 16.))
+            .whitespace_nowrap()
+            .when(busy, |el| el.opacity(0.5))
+            .when(!busy, |el| {
+                el.cursor_pointer()
+                    .tab_index(0)
+                    .hover(move |el| el.border_color(tint.unwrap_or_else(theme::muted)))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        if locked {
+                            root.remote_unlock_pin(cx);
+                        } else {
+                            root.remote_open_pin_focused(window, cx);
+                        }
+                    }))
+            })
+            .child(
+                svg()
+                    .path(if locked { "lock.svg" } else { "key-round.svg" })
+                    .size(rems(12. / 16.))
+                    .text_color(tint.unwrap_or_else(theme::muted)),
+            )
+            .child(crate::i18n::text(label))
+            .into_any_element()
     }
+
     pub(super) fn render_outbound_default_order_bar(
         &self,
         status: &RemoteStatus,
@@ -1312,7 +1347,39 @@ impl NativeRoot {
                 _ => tr("remote.relay_connecting_inline", &[("account", username)]),
             };
             body = body
-                .child(super::detail("remote.account", line, false))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(theme::text_caption())
+                                        .text_color(theme::muted())
+                                        .child(crate::i18n::text("remote.account")),
+                                )
+                                .child(
+                                    div()
+                                        .id("relay-account-status")
+                                        .truncate()
+                                        .child(line.clone())
+                                        .tooltip(move |_, cx| {
+                                            runner_app::ui::tooltip::tooltip_view(line.clone(), cx)
+                                        }),
+                                ),
+                        )
+                        .child(
+                            account::badge("remote.private_beta", true)
+                                .debug_selector(|| "REMOTE_RELAY_POPOVER_BETA".into()),
+                        ),
+                )
                 .child(
                     div()
                         .border_t_1()

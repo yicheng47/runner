@@ -64,7 +64,7 @@ pub(super) fn divider() -> gpui::Div {
     div().border_t_1().border_color(theme::border())
 }
 
-pub(super) fn badge(key: &'static str, beta: bool) -> AnyElement {
+pub(super) fn badge(key: &'static str, beta: bool) -> gpui::Div {
     div()
         .flex_none()
         .rounded_full()
@@ -82,7 +82,6 @@ pub(super) fn badge(key: &'static str, beta: bool) -> AnyElement {
         })
         .text_size(theme::text_micro())
         .child(crate::i18n::text(key))
-        .into_any_element()
 }
 
 pub(super) fn footer(key: &'static str) -> AnyElement {
