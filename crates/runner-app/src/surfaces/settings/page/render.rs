@@ -459,7 +459,6 @@ impl NativeRoot {
         match self.settings_page.pane {
             SettingsPane::General => Some(self.render_general_settings(cx)),
             SettingsPane::Usage => Some(self.render_usage_settings(cx)),
-            SettingsPane::Missions => Some(self.render_missions_settings(cx)),
             SettingsPane::Appearance => Some(self.render_appearance_settings(cx)),
             SettingsPane::Sidebar => None,
             SettingsPane::Account => Some(self.render_account_settings(cx)),

@@ -2099,7 +2099,7 @@ fn settings_routes_fall_back_to_general() {
     );
     assert_eq!(
         SettingsPane::from_route(Some("missions")),
-        SettingsPane::Missions
+        SettingsPane::General
     );
     assert_eq!(
         SettingsPane::from_route(Some("notifications")),
@@ -2107,9 +2107,6 @@ fn settings_routes_fall_back_to_general() {
     );
     assert_eq!(SettingsPane::Notifications.key(), "notifications");
     assert_eq!(SettingsPane::Notifications.icon(), "bell.svg");
-    assert_eq!(SettingsPane::Missions.key(), "missions");
-    assert_eq!(SettingsPane::Missions.label(), "Missions");
-    assert_eq!(SettingsPane::Missions.icon(), "rocket.svg");
 }
 
 #[test]
@@ -2120,7 +2117,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
             all.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
             ["App", "Right sidebar", "Integrations", "Remote", "System"]
         );
-        assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 17);
+        assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 16);
         assert_eq!(
             all[0],
             (
@@ -2130,7 +2127,6 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
                     SettingsPane::Appearance,
                     SettingsPane::Sidebar,
                     SettingsPane::Notifications,
-                    SettingsPane::Missions,
                     SettingsPane::Terminal,
                     SettingsPane::Shortcuts,
                     SettingsPane::Archived,
@@ -2230,6 +2226,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
                 "{row}"
             );
         }
+        assert!(filtered_nav_groups("missions").is_empty());
         assert!(filtered_nav_groups("palette").is_empty());
         assert_eq!(
             filtered_nav_groups("option as meta").is_empty(),
@@ -2267,68 +2264,6 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
 }
 
 #[test]
-fn missions_pane_renders_default_crew_at_two_rem_sizes() {
-    use gpui::{size, Render, TestAppContext, VisualTestContext};
-
-    struct PaneHost {
-        default_crew: Entity<StyledSelect>,
-    }
-    impl Render for PaneHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .p_6()
-                .child(missions_settings_pane(self.default_crew.clone()))
-        }
-    }
-
-    let mut cx = TestAppContext::single();
-    let host = cx.add_window(|window, cx| {
-        window.resize(size(px(1200.), px(900.)));
-        let noop: SelectHandler = Rc::new(|_, _, _| {});
-        let default_crew = cx.new(|cx| {
-            StyledSelect::new(
-                "settings-default-crew",
-                cx.focus_handle(),
-                "",
-                vec![SelectOption::new("", "No default")],
-                noop.clone(),
-                cx,
-            )
-        });
-        PaneHost { default_crew }
-    });
-    cx.run_until_parked();
-    let mut window = VisualTestContext::from_window(host.into(), &cx);
-    for rem in [16., 20.8] {
-        host.update(&mut window, |_, window, _| window.set_rem_size(px(rem)))
-            .unwrap();
-        window.run_until_parked();
-        let pane = window.debug_bounds("SETTINGS_MISSIONS_PANE").unwrap();
-        let heading = window
-            .debug_bounds("SETTINGS_MISSIONS_DEFAULTS_HEADING")
-            .unwrap();
-        let card = window.debug_bounds("SETTINGS_MISSIONS_CARD").unwrap();
-        let crew = window.debug_bounds("SETTINGS_DEFAULT_CREW").unwrap();
-        assert!(window
-            .debug_bounds("SETTINGS_MISSION_PERMISSIONS")
-            .is_none());
-        assert!(
-            heading.size.height >= px(rem) && heading.bottom() <= card.top(),
-            "{rem}: {heading:?} {card:?}"
-        );
-        assert!(
-            card.size.width > px(0.) && card.size.width <= pane.size.width,
-            "{rem}: {card:?} {pane:?}"
-        );
-        assert!(
-            crew.bottom() <= card.bottom() && crew.right() <= card.right(),
-            "{rem}: {crew:?} {card:?}"
-        );
-    }
-}
-
-#[test]
 fn content_scrollbar_starts_below_the_drag_strip_at_the_window_edge() {
     use gpui::{point, size, Modifiers, Pixels, Point, Render, TestAppContext, VisualTestContext};
 
@@ -2339,7 +2274,6 @@ fn content_scrollbar_starts_below_the_drag_strip_at_the_window_edge() {
     const GUTTER: f32 = 10.;
 
     struct ColumnHost {
-        default_crew: Entity<StyledSelect>,
         content_scroll: ScrollHandle,
         content_scrollbar: Entity<Scrollbar>,
     }
@@ -2361,10 +2295,8 @@ fn content_scrollbar_starts_below_the_drag_strip_at_the_window_edge() {
                     }),
                     Some(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(missions_settings_pane(self.default_crew.clone()))
-                            .child(div().h(px(400. * zoom)))
+                            .debug_selector(|| "TEST_SETTINGS_PANE".into())
+                            .h(px(600. * zoom))
                             .into_any_element(),
                     ),
                     &self.content_scroll,
@@ -2378,22 +2310,10 @@ fn content_scrollbar_starts_below_the_drag_strip_at_the_window_edge() {
 
     let mut cx = TestAppContext::single();
     let host = cx.add_window(|_, cx| {
-        let noop: SelectHandler = Rc::new(|_, _, _| {});
-        let default_crew = cx.new(|cx| {
-            StyledSelect::new(
-                "settings-default-crew",
-                cx.focus_handle(),
-                "",
-                vec![SelectOption::new("", "No default")],
-                noop.clone(),
-                cx,
-            )
-        });
         let content_scroll = ScrollHandle::new();
         let owner = cx.entity_id();
         let content_scrollbar = cx.new(|_| Scrollbar::app(content_scroll.clone(), owner));
         ColumnHost {
-            default_crew,
             content_scroll,
             content_scrollbar,
         }
@@ -2431,7 +2351,7 @@ fn content_scrollbar_starts_below_the_drag_strip_at_the_window_edge() {
                 near(track.bottom(), px(HEIGHT - TITLEBAR_DRAG_HEIGHT * zoom)),
                 "{label}"
             );
-            let pane = window.debug_bounds("SETTINGS_MISSIONS_PANE").unwrap();
+            let pane = window.debug_bounds("TEST_SETTINGS_PANE").unwrap();
             assert!(
                 near(pane.top(), content_top),
                 "{label}: pane {pane:?} content {content_top:?}"

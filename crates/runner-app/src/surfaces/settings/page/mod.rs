@@ -74,7 +74,6 @@ pub(crate) enum SettingsPane {
     Account,
     #[default]
     General,
-    Missions,
     Appearance,
     Sidebar,
     Notifications,
@@ -97,7 +96,6 @@ impl SettingsPane {
     fn from_route(value: Option<&str>) -> Self {
         match value {
             Some("account") => Self::Account,
-            Some("missions") => Self::Missions,
             Some("appearance") => Self::Appearance,
             Some("sidebar") => Self::Sidebar,
             Some("remote") => Self::Remote,
@@ -122,7 +120,6 @@ impl SettingsPane {
         match self {
             Self::Account => "account",
             Self::General => "general",
-            Self::Missions => "missions",
             Self::Appearance => "appearance",
             Self::Sidebar => "sidebar",
             Self::Remote => "remote",
@@ -146,7 +143,6 @@ impl SettingsPane {
         Some(match self {
             Self::Account => "account.title",
             Self::General => "ui.general",
-            Self::Missions => "ui.missions",
             Self::Appearance => "ui.appearance",
             Self::Sidebar => "ui.sidebar",
             Self::Remote => "ui.remote_access",
@@ -246,7 +242,6 @@ impl SettingsPane {
         match self {
             Self::Account => "user-round.svg",
             Self::General => "settings.svg",
-            Self::Missions => "rocket.svg",
             Self::Appearance => "sun.svg",
             Self::Sidebar => "panel-left-open.svg",
             Self::Remote => "globe.svg",
@@ -272,7 +267,6 @@ const APP_PANES: &[SettingsPane] = &[
     SettingsPane::Appearance,
     SettingsPane::Sidebar,
     SettingsPane::Notifications,
-    SettingsPane::Missions,
     SettingsPane::Terminal,
     SettingsPane::Shortcuts,
     SettingsPane::Archived,
@@ -338,7 +332,6 @@ fn launch_dims_for(
 enum SettingsSelection {
     Language,
     FileLinkEditor,
-    DefaultCrew,
     TerminalFont,
     TerminalCursor,
     TerminalScrollback,
@@ -363,7 +356,6 @@ pub(crate) struct SettingsState {
     shortcut_recording: Option<&'static str>,
     shortcut_conflict: Option<ShortcutConflict>,
     shortcut_recording_focus: FocusHandle,
-    default_crew: Entity<StyledSelect>,
     default_working_dir: Entity<TextField>,
     working_dir_browse_focus: FocusHandle,
     terminal_font: Entity<StyledSelect>,
@@ -495,14 +487,6 @@ impl SettingsState {
             )
             .width(px(140.))
         });
-        let default_crew = settings_select(
-            &root,
-            "settings-default-crew",
-            settings.default_crew_id.clone(),
-            vec![SelectOption::new("", crate::i18n::message("ui.no_default"))],
-            SettingsSelection::DefaultCrew,
-            cx,
-        );
         let font_cache = crate::terminal::fonts::FontFamilyCache::global(cx);
         let terminal_font = settings_select(
             &root,
@@ -707,7 +691,6 @@ impl SettingsState {
             shortcut_recording: None,
             shortcut_conflict: None,
             shortcut_recording_focus: cx.focus_handle(),
-            default_crew,
             default_working_dir,
             working_dir_browse_focus: cx.focus_handle(),
             terminal_font,
@@ -754,7 +737,6 @@ impl SettingsState {
                     || select_open(&self.file_link_editor)
                     || select_open(&self.quit_behavior)
             }
-            SettingsPane::Missions => select_open(&self.default_crew),
             SettingsPane::Sidebar => self.sidebar.status_menu_open,
             SettingsPane::Notifications => select_open(&self.usage_threshold),
             SettingsPane::Terminal => {
@@ -908,7 +890,6 @@ fn settings_select(
         SettingsSelection::FileIcons => Some(FILE_ICONS_SELECT_WIDTH),
         SettingsSelection::Language => Some(SETTINGS_SELECT_WIDTH),
         SettingsSelection::FileLinkEditor
-        | SettingsSelection::DefaultCrew
         | SettingsSelection::TerminalFont
         | SettingsSelection::TerminalCursor
         | SettingsSelection::TerminalScrollback
@@ -974,44 +955,6 @@ impl NativeRoot {
 
     pub(crate) fn shortcut_recording_active(&self) -> bool {
         self.settings_page.shortcut_recording.is_some()
-    }
-
-    fn refresh_settings_crews(&self, cx: &mut Context<Self>) {
-        let core = self.core(cx).clone();
-        let task = cx.background_spawn(async move {
-            core.crew_list_all()
-                .map(|crews| {
-                    crews
-                        .into_iter()
-                        .map(|item| (item.crew.id, item.crew.name))
-                        .collect::<Vec<_>>()
-                })
-                .map_err(|error| error.to_string())
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.route != AppRoute::Settings
-                    || this.settings_page.pane != SettingsPane::Missions
-                {
-                    return;
-                }
-                let Ok(crews) = result else { return };
-                let mut options =
-                    vec![SelectOption::new("", crate::i18n::message("ui.no_default"))];
-                options.extend(
-                    crews
-                        .into_iter()
-                        .map(|(id, name)| SelectOption::new(id, name)),
-                );
-                this.settings_page
-                    .default_crew
-                    .update(cx, |select, select_cx| {
-                        select.set_options(options, select_cx)
-                    });
-            });
-        })
-        .detach();
     }
 
     fn schedule_settings_save(&mut self, cx: &mut Context<Self>) {
@@ -1104,7 +1047,6 @@ impl NativeRoot {
         self.settings_page.pane = pane;
         match pane {
             SettingsPane::Account | SettingsPane::Remote => self.enter_remote_settings(cx),
-            SettingsPane::Missions => self.refresh_settings_crews(cx),
             SettingsPane::Usage => {
                 let _ = self
                     .core(cx)
@@ -1236,9 +1178,6 @@ impl NativeRoot {
                 .is_some_and(|language| update_if_changed(&mut settings.language, language)),
             SettingsSelection::FileLinkEditor => crate::app_settings::FileLinkEditor::parse(value)
                 .is_some_and(|editor| update_if_changed(&mut settings.file_link_editor, editor)),
-            SettingsSelection::DefaultCrew => {
-                update_if_changed(&mut settings.default_crew_id, value.to_owned())
-            }
             SettingsSelection::TerminalFont => update_if_changed(
                 &mut settings.terminal_font_family,
                 TerminalFontFamily::new(value),

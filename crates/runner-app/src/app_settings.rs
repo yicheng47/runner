@@ -903,7 +903,6 @@ pub struct AppSettings {
     pub files_font_size: Option<u16>,
     pub markdown_open_as: MarkdownOpenAs,
     pub last_mission_terminal_ids: BTreeMap<String, String>,
-    pub default_crew_id: String,
     pub default_working_dir: String,
     pub file_link_open_in: FileLinkOpenIn,
     pub file_link_editor: FileLinkEditor,
@@ -977,7 +976,6 @@ impl Default for AppSettings {
             files_font_size: None,
             markdown_open_as: MarkdownOpenAs::Rendered,
             last_mission_terminal_ids: BTreeMap::new(),
-            default_crew_id: String::new(),
             default_working_dir: String::new(),
             file_link_open_in: FileLinkOpenIn::Preview,
             file_link_editor: FileLinkEditor::DefaultApp,
@@ -1082,7 +1080,6 @@ impl AppSettings {
                 )
             })
             .collect();
-        self.default_crew_id = self.default_crew_id.trim().to_owned();
         self.default_working_dir = self.default_working_dir.trim().to_owned();
         self.default_runtime = self.default_runtime.trim().to_owned();
         self.sidebar.normalize();
