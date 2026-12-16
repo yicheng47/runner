@@ -891,8 +891,9 @@ fn resume_mission_session_stamps_slot_handle_env() {
 }
 
 #[test]
-fn codex_mission_resume_grants_event_log_dir_to_sandbox() {
+fn codex_mission_resume_uses_bypass_without_adding_a_workspace_root() {
     let pool = pool_with_schema();
+    let prior_key = uuid::Uuid::new_v4().to_string();
     let cwd_root = tempfile::tempdir().unwrap();
     let mission_cwd = cwd_root.path().join("mission-cwd");
     std::fs::create_dir(&mission_cwd).unwrap();
@@ -946,15 +947,11 @@ fn codex_mission_resume_grants_event_log_dir_to_sandbox() {
         row.role_id = Some(role_id.clone());
         row.slot_id = Some(slot_id.clone());
         row.cwd = Some(mission_cwd.to_string_lossy().into_owned());
+        row.agent_session_key = Some(prior_key.clone());
         crate::test_support::insert_session_row(&conn, &row).unwrap();
     }
 
     let app_data = tempfile::tempdir().unwrap();
-    let mission_dir = runner_core::event_log::path::mission_dir(
-        app_data.path(),
-        Some("c-codex-resume"),
-        &mission_id,
-    );
     let fake = fake_runtime();
     let mgr = mgr_with_fake(None, Arc::clone(&fake));
     let spawned = mgr
@@ -972,12 +969,14 @@ fn codex_mission_resume_grants_event_log_dir_to_sandbox() {
         .last_spawn_spec()
         .expect("resume should have called spawn");
     assert_eq!(spec.cwd.as_deref(), Some(mission_cwd.as_path()));
-    let mission_dir_arg = mission_dir.to_string_lossy().to_string();
-    assert!(
-        has_arg_pair(&spec.args, "--add-dir", &mission_dir_arg),
-        "codex mission resume must grant mission dir with --add-dir; args = {:?}",
-        spec.args,
-    );
+    assert_eq!(spec.args[..2], ["resume", &prior_key]);
+    assert!(!spec.args.iter().any(|arg| arg == "--add-dir"));
+    assert!(has_arg_pair(&spec.args, "--ask-for-approval", "never"));
+    assert!(has_arg_pair(&spec.args, "--sandbox", "danger-full-access"));
+    assert!(!spec
+        .args
+        .iter()
+        .any(|arg| arg == "workspace-write" || arg == "on-request"));
 
     mgr.kill(&spawned.id).unwrap();
 }

@@ -207,9 +207,7 @@ fn mission_spawn_worker_preamble_lands_as_trailing_positional_argv_with_brief() 
 }
 
 #[test]
-fn codex_mission_spawn_grants_event_log_dir_to_sandbox() {
-    // Codex's workspace-write sandbox cannot append to Role's
-    // app-data mission log unless we grant the mission directory.
+fn codex_mission_spawn_uses_bypass_without_adding_a_workspace_root() {
     let pool = pool_with_schema();
     let mission_base = Mission {
         crew_id: Some("c".into()),
@@ -240,11 +238,6 @@ fn codex_mission_spawn_grants_event_log_dir_to_sandbox() {
     slot.id = slot_id;
 
     let app_data = tempfile::tempdir().unwrap();
-    let mission_dir = runner_core::event_log::path::mission_dir(
-        app_data.path(),
-        mission.crew_id.as_deref(),
-        &mission.id,
-    );
     let events_log_path = runner_core::event_log::path::events_path(
         app_data.path(),
         mission.crew_id.as_deref(),
@@ -268,13 +261,10 @@ fn codex_mission_spawn_grants_event_log_dir_to_sandbox() {
         .unwrap();
 
     let spec = fake.last_spawn_spec().expect("spawn was called");
-    let mission_dir_arg = mission_dir.to_string_lossy().to_string();
     let marker = crate::runtimes::codex::capture::prompt_marker(&spawned.id);
-    assert!(
-        has_arg_pair(&spec.args, "--add-dir", &mission_dir_arg),
-        "codex mission spawn must grant mission dir with --add-dir; args = {:?}",
-        spec.args,
-    );
+    assert!(!spec.args.iter().any(|arg| arg == "--add-dir"));
+    assert!(has_arg_pair(&spec.args, "--ask-for-approval", "never"));
+    assert!(has_arg_pair(&spec.args, "--sandbox", "danger-full-access"));
     assert!(
         spec.args
             .iter()

@@ -365,9 +365,6 @@ impl RuntimeAdapter for Codex {
             source_key: source_key.to_string(),
         })
     }
-    fn mission_dir_args(&self, dir: Option<&Path>) -> Vec<String> {
-        add_dir(dir)
-    }
     fn probe_uses_shell_env(&self) -> bool {
         true
     }

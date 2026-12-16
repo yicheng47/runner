@@ -1717,6 +1717,10 @@ mod launch_preview_tests {
             root.path(),
             BTreeMap::new(),
         );
+        assert!(mission
+            .lines
+            .iter()
+            .all(|line| !line.command.contains("--add-dir")));
         let defaults = core.sessions.command_preview(
             Runtime::Codex,
             "codex",

@@ -25,6 +25,8 @@ Every agent page has a **Launch** card and a read-only **Command** preview, incl
 
 Bypass lets a chat run without asking for permission; Codex also runs outside its sandbox. Enable it only for trusted folders. The Bypass switch applies to every Codex, Claude Code and Antigravity CLI chat, including role-backed chats. Chat starts, resumes and forks strip stored role permission flags; with Bypass off, the agent’s own configuration governs approvals. Missions always use their broad-access permissions and status hooks (where supported), regardless of the chat switches.
 
+Codex mission members already have access to the mission folder through Bypass. Runner omits the mission folder from `--add-dir` on start and resume. Codex 0.178.0 rejects `--add-dir` when resuming with Bypass, even for a saved workspace folder. If you added `--add-dir` under **Custom flags**, remove it before resuming.
+
 Turn **Remote plugin catalog** off to skip Codex’s catalog download on each launch. Catalog plugins then do not load. Runner adds `-c features.remote_plugin=false` for that process and leaves Codex’s config file untouched.
 
 Leave **TUI workspace** off so Codex renders local Markdown file paths instead of opening its built-in TUI sidebar viewer, letting Runner open clicked file links in its right sidebar. Runner adds `-c features.tui_workspace=false` to interactive Codex launches (chats, resumes and missions) and leaves Codex’s config file and headless `codex exec fork` untouched. Turn it on to use Codex’s built-in file previews and side panes.

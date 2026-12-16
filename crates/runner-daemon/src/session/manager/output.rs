@@ -56,6 +56,32 @@ pub(super) fn warn_missing_conversation(session_id: &str, key: &str, folder: Opt
     MISSING_CONVERSATION_WARNINGS.with_borrow_mut(|warnings| warnings.push(message));
 }
 
+pub(super) fn early_resume_exit_warning(
+    session_id: &str,
+    runtime: &str,
+    elapsed: Duration,
+    exit_code: Option<i32>,
+    conversation: Option<bool>,
+    startup_tail: &[u8],
+) -> String {
+    const MAX_LOG_BYTES: usize = 1024;
+    let output = crate::runtimes::custom_flags::strip_ansi(&String::from_utf8_lossy(startup_tail));
+    let output = output.replace(char::is_control, " ");
+    let output = output.trim();
+    let start = output.ceil_char_boundary(output.len().saturating_sub(MAX_LOG_BYTES));
+    let conversation = match conversation {
+        Some(false) => "missing, clearing its key",
+        Some(true) => "present, keeping its key",
+        None => "unverified, keeping its key",
+    };
+    format!(
+        "resume of {session_id} ({runtime}) exited after {} ms with exit code {}; conversation {conversation}; output tail={}",
+        elapsed.as_millis(),
+        exit_code.map_or_else(|| "unavailable".to_owned(), |code| code.to_string()),
+        &output[start..],
+    )
+}
+
 pub(crate) fn classify_local_input(bytes: &[u8]) -> Option<LocalInputClass> {
     if bytes.is_empty() {
         return None;
@@ -415,15 +441,15 @@ impl SessionManager {
             let resume_failed = early_resume_exit && conversation == Some(false);
             if early_resume_exit {
                 log::warn!(
-                    "resume of {session_id} ({}) exited after {} ms with exit code {}; conversation {}",
-                    role.runtime,
-                    elapsed.as_millis(),
-                    exit_code.map_or_else(|| "unavailable".to_owned(), |code| code.to_string()),
-                    match conversation {
-                        Some(false) => "missing, clearing its key",
-                        Some(true) => "present, keeping its key",
-                        None => "unverified, keeping its key",
-                    },
+                    "{}",
+                    early_resume_exit_warning(
+                        &session_id,
+                        &role.runtime,
+                        elapsed,
+                        exit_code,
+                        conversation,
+                        &startup_tail,
+                    )
                 );
             }
             let final_status = if success || was_killed {
