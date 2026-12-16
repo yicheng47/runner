@@ -312,6 +312,7 @@ fn reconcile_routes_after_account_change(
         route.relay_host_id = None;
         route.relay_host_aliases.clear();
         route.relay_origin = None;
+        route.notify_policy_changed();
     }
 }
 
@@ -346,7 +347,6 @@ struct Inner {
     trust: watch::Receiver<RemoteTrust>,
     route_priority: watch::Receiver<Vec<RouteKind>>,
     network_signal: watch::Receiver<u64>,
-    policy_epoch_tx: watch::Sender<u64>,
     route_usage_recorder: Arc<std::sync::OnceLock<super::channels::RouteUsageRecorder>>,
     has_paired: AtomicBool,
     http: transport::HttpClient,
@@ -422,7 +422,6 @@ impl Client {
     ) -> Self {
         let initial_local = directory::LocalDirectory::load(&root).unwrap_or_default();
         let initial_has_paired = !initial_local.is_empty();
-        let (policy_epoch_tx, _) = watch::channel(0u64);
         let client = Self(Arc::new(Inner {
             root,
             store,
@@ -430,7 +429,6 @@ impl Client {
             trust,
             route_priority,
             network_signal,
-            policy_epoch_tx,
             route_usage_recorder,
             has_paired: AtomicBool::new(initial_has_paired),
             http,
@@ -478,9 +476,6 @@ impl Client {
                     }
                     drop(cached);
                     *inner.directory.lock().await = None;
-                    inner
-                        .policy_epoch_tx
-                        .send_modify(|n| *n = n.wrapping_add(1));
                 }
             }
         });
@@ -505,8 +500,11 @@ impl Client {
         self.0.network_signal.clone()
     }
 
-    pub(super) fn subscribe_policy_epoch(&self) -> watch::Receiver<u64> {
-        self.0.policy_epoch_tx.subscribe()
+    fn notify_policy_changed(&self, fingerprint: &str) {
+        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(route) = routes.get(fingerprint) {
+            route.notify_policy_changed();
+        }
     }
 
     pub(super) async fn learn_welcome_endpoints(&self, fingerprint: &str, welcome: &c::Welcome) {
@@ -552,9 +550,7 @@ impl Client {
             self.clear_direct_diagnostic(fingerprint, RouteKind::Tailscale);
         }
         if outcome.endpoints_changed {
-            self.0
-                .policy_epoch_tx
-                .send_modify(|n| *n = n.wrapping_add(1));
+            self.notify_policy_changed(fingerprint);
         }
     }
 
@@ -1313,13 +1309,8 @@ impl Client {
         let mut cached = self.0.cached.lock().await;
         let current = self.0.status.borrow().clone();
         if cached.synchronize(&current) {
-            {
-                let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
-                reconcile_routes_after_account_change(&mut routes, &cached.local);
-            }
-            self.0
-                .policy_epoch_tx
-                .send_modify(|n| *n = n.wrapping_add(1));
+            let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+            reconcile_routes_after_account_change(&mut routes, &cached.local);
         }
         cached
     }
@@ -1635,7 +1626,6 @@ impl Client {
                     let keys = self.load_keys(&mut cached).await?;
                     self.sync_directory(&mut cached, &list).await;
                     cached.local.merge(Some(&context.origin), &mut list, &keys);
-                    let mut relay_id_changed = false;
                     {
                         let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
                         for computer in &list {
@@ -1660,7 +1650,7 @@ impl Client {
                                     route.cancel.cancel();
                                     continue;
                                 }
-                                relay_id_changed = true;
+                                route.notify_policy_changed();
                             }
                             route.relay_host_aliases = if computer.relay_host_id.is_some() {
                                 computer.relay_host_aliases.clone()
@@ -1674,11 +1664,6 @@ impl Client {
                                 route.mark_offline();
                             }
                         }
-                    }
-                    if relay_id_changed {
-                        self.0
-                            .policy_epoch_tx
-                            .send_modify(|n| *n = n.wrapping_add(1));
                     }
                     list
                 }
@@ -1846,9 +1831,7 @@ impl Client {
                 self.clear_direct_diagnostic(&computer.fingerprint, route);
             }
         }
-        self.0
-            .policy_epoch_tx
-            .send_modify(|n| *n = n.wrapping_add(1));
+        self.notify_policy_changed(&computer.fingerprint);
         self.computer(&computer.fingerprint).await
     }
 
@@ -1930,9 +1913,7 @@ impl Client {
                 self.clear_direct_diagnostic(&computer.fingerprint, route);
             }
         }
-        self.0
-            .policy_epoch_tx
-            .send_modify(|n| *n = n.wrapping_add(1));
+        self.notify_policy_changed(&computer.fingerprint);
         self.computer(&computer.fingerprint).await
     }
 
@@ -2056,9 +2037,7 @@ impl Client {
         match &result {
             DirectEndpointTestResult::Reachable { .. } => {
                 self.clear_direct_diagnostic_for_endpoint(&computer.fingerprint, route, &endpoint);
-                self.0
-                    .policy_epoch_tx
-                    .send_modify(|n| *n = n.wrapping_add(1));
+                self.notify_policy_changed(&computer.fingerprint);
             }
             DirectEndpointTestResult::Failed { kind, .. } => {
                 self.record_direct_failure(
