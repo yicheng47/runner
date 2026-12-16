@@ -2073,97 +2073,24 @@ fn appearance_theme_galleries_update_app_and_terminal_together_and_fit_six_cards
         "{pane:?} {font:?}"
     );
     let fallback = window
-        .debug_bounds("SETTINGS_TERMINAL_FALLBACK_FONT")
+        .debug_bounds("SETTINGS_TERMINAL_FALLBACK_FONTS")
         .unwrap();
     assert!(
         fallback.top() >= font.bottom(),
-        "the fallback font sits below the primary font: {font:?} {fallback:?}"
+        "the fallback fonts row sits below the primary font: {font:?} {fallback:?}"
     );
 }
 
 #[test]
-fn terminal_fallback_font_select_applies_and_clears() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut cx = gpui::TestAppContext::single();
-    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
-    let host = cx.add_window(|window, cx| {
-        NativeRoot::new(
-            "terminal-fallback-font".into(),
-            temp.path().join("logs"),
-            None,
-            None,
-            store.clone(),
-            window,
-            cx,
-        )
-    });
-    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
-    visual.simulate_resize(size(px(1440.), px(900.)));
-    host.update(&mut visual, |root, window, cx| {
-        root.enter_settings_pane(SettingsPane::Terminal, window, cx);
-        root.apply_settings_selection(
-            SettingsSelection::TerminalFallbackFont,
-            "Songti SC",
-            window,
-            cx,
-        );
-    })
-    .unwrap();
-    visual.run_until_parked();
-
-    let read = |host: &gpui::WindowHandle<NativeRoot>, visual: &gpui::VisualTestContext| {
-        host.read_with(visual, |root, cx| {
-            (
-                root.settings(cx).terminal_fallback_font_family.clone(),
-                root.settings_page
-                    .terminal_fallback_font
-                    .read(cx)
-                    .value()
-                    .to_owned(),
-            )
-        })
-        .unwrap()
-    };
-    assert_eq!(
-        read(&host, &visual),
-        (Some("Songti SC".to_owned()), "Songti SC".to_owned())
-    );
-    assert!(visual
-        .debug_bounds("SETTINGS_TERMINAL_FALLBACK_FONT")
-        .is_some());
-
-    host.update(&mut visual, |root, window, cx| {
-        root.apply_settings_selection(SettingsSelection::TerminalFallbackFont, "", window, cx);
-    })
-    .unwrap();
-    visual.run_until_parked();
-    assert_eq!(read(&host, &visual), (None, String::new()));
-}
-
-#[test]
-fn terminal_fallback_font_options_sort_filter_and_mark_missing_families() {
+fn terminal_fallback_add_options_sort_filter_and_exclude_primary_and_selected() {
     use crate::terminal::fonts::{FontFamilies, FontFamilyCache, BUNDLED_FONT};
 
     crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
         let cx = gpui::TestAppContext::single();
         cx.update(|cx| {
-            // Before the font cache loads, System default sits first and a saved
-            // family stays selectable so the picker never snaps away.
-            let preloaded = terminal_fallback_font_options(Some("Songti SC"), cx);
-            assert_eq!(
-                preloaded
-                    .iter()
-                    .map(|option| (option.value.as_str(), option.label.as_ref()))
-                    .collect::<Vec<_>>(),
-                vec![("", "System default"), ("Songti SC", "Songti SC")]
-            );
-            assert_eq!(
-                terminal_fallback_font_options(Some("   "), cx)
-                    .iter()
-                    .map(|option| option.value.as_str())
-                    .collect::<Vec<_>>(),
-                vec![""]
-            );
+            let primary = TerminalFontFamily::new("Menlo");
+            // Before the font cache loads, no unverified families are offered.
+            assert!(terminal_fallback_add_options(&primary, &[], cx).is_empty());
 
             FontFamilyCache::set_for_test(
                 Some(FontFamilies {
@@ -2174,19 +2101,21 @@ fn terminal_fallback_font_options_sort_filter_and_mark_missing_families() {
                         ".PingFang SC".to_owned(),
                         "PingFang SC".to_owned(),
                         "PingFang HK".to_owned(),
+                        "Menlo".to_owned(),
+                        "SF Mono".to_owned(),
                         "zebra Sans".to_owned(),
                         "Songti SC".to_owned(),
                         "Songti SC".to_owned(),
                         "Alpha Serif".to_owned(),
                         "Kaiti SC".to_owned(),
                     ],
-                    monospace: vec!["Menlo".to_owned()],
+                    monospace: vec!["Menlo".to_owned(), "SF Mono".to_owned()],
                 }),
                 cx,
             );
 
-            let options = terminal_fallback_font_options(Some("Missing Fallback"), cx);
-            let mut expected = vec!["", "Alpha Serif"];
+            let options = terminal_fallback_add_options(&primary, &["Songti SC".to_owned()], cx);
+            let mut expected = vec!["Alpha Serif"];
             if !cfg!(any(target_os = "macos", windows)) {
                 expected.push(crate::terminal::fonts::BUNDLED_UI_FONT);
             }
@@ -2194,7 +2123,7 @@ fn terminal_fallback_font_options_sort_filter_and_mark_missing_families() {
             if !cfg!(target_os = "macos") {
                 expected.extend(["PingFang HK", "PingFang SC"]);
             }
-            expected.extend(["Songti SC", "zebra Sans", "Missing Fallback"]);
+            expected.extend(["SF Mono", "zebra Sans"]);
             assert_eq!(
                 options
                     .iter()
@@ -2202,38 +2131,594 @@ fn terminal_fallback_font_options_sort_filter_and_mark_missing_families() {
                     .collect::<Vec<_>>(),
                 expected
             );
-            assert_eq!(options[0].label.as_ref(), "System default");
-            assert_eq!(options[0].description, None);
-            assert_eq!(
-                options.last().unwrap().description.as_deref(),
-                Some("Not installed")
-            );
+            assert_eq!(options[0].section_text().as_deref(), Some("Installed"));
+            assert!(!options.iter().any(|o| o.value == "Menlo"));
+            assert!(!options.iter().any(|o| o.value == "Songti SC"));
+            assert!(!options.iter().any(|o| o.value == BUNDLED_FONT));
+            assert!(!options.iter().any(|o| o.value.starts_with('.')));
 
-            // Clearing to System default drops the unavailable saved entry.
-            let cleared = terminal_fallback_font_options(None, cx);
-            assert!(!cleared
-                .iter()
-                .any(|option| option.value == "Missing Fallback"));
-            assert!(!cleared.iter().any(|option| option.value == BUNDLED_FONT));
-            assert_eq!(
-                cleared
-                    .iter()
-                    .any(|option| option.value == crate::terminal::fonts::BUNDLED_UI_FONT),
-                !cfg!(any(target_os = "macos", windows))
-            );
-            assert!(!cleared.iter().any(|option| option.value.starts_with('.')));
-            assert_eq!(
-                cleared
-                    .iter()
-                    .any(|option| option.value.starts_with("PingFang")),
-                !cfg!(target_os = "macos")
+            // Changing primary excludes the new primary and makes the old primary available.
+            let next_primary = TerminalFontFamily::new("SF Mono");
+            let updated = terminal_fallback_add_options(&next_primary, &[], cx);
+            assert!(updated.iter().any(|o| o.value == "Menlo"));
+            assert!(!updated.iter().any(|o| o.value == "SF Mono"));
+            assert!(updated.iter().any(|o| o.value == "Songti SC"));
+        });
+    });
+
+    // Drop target index calculation rejects self and adjacent no-ops and resolves moves.
+    let order: Vec<String> = ["A", "B", "C", "D"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(terminal_fallback_drop_index(&order, "B", "B", false), None);
+    assert_eq!(terminal_fallback_drop_index(&order, "B", "A", true), None);
+    assert_eq!(terminal_fallback_drop_index(&order, "B", "C", false), None);
+    assert_eq!(
+        terminal_fallback_drop_index(&order, "B", "A", false),
+        Some(0)
+    );
+    assert_eq!(
+        terminal_fallback_drop_index(&order, "B", "C", true),
+        Some(2)
+    );
+    assert_eq!(
+        terminal_fallback_drop_index(&order, "B", "D", true),
+        Some(3)
+    );
+    assert_eq!(
+        terminal_fallback_drop_index(&order, "D", "A", false),
+        Some(0)
+    );
+}
+
+#[test]
+fn terminal_fallback_fonts_popover_add_remove_collapse_cap_and_themes() {
+    use crate::terminal::fonts::{FontFamilies, FontFamilyCache, BUNDLED_FONT};
+    use crate::theme::ThemeVariant;
+    use crate::theme_snapshot::{assert_fill_color, ThemeGuard};
+
+    let _theme = ThemeGuard::new();
+    crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let long_family = "Very Long Custom Fallback Font Family Name That Must Truncate Cleanly";
+        cx.update(|cx| {
+            FontFamilyCache::set_for_test(
+                Some(FontFamilies {
+                    all: vec![
+                        BUNDLED_FONT.to_owned(),
+                        "Menlo".to_owned(),
+                        "Songti SC".to_owned(),
+                        "Kaiti SC".to_owned(),
+                        "Hiragino Sans".to_owned(),
+                        "Apple SD Gothic Neo".to_owned(),
+                        "Noto Serif".to_owned(),
+                        "Georgia".to_owned(),
+                        "Helvetica Neue".to_owned(),
+                        "STHeiti".to_owned(),
+                        long_family.to_owned(),
+                    ],
+                    monospace: vec!["Menlo".to_owned()],
+                }),
+                cx,
             );
         });
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let host = cx.add_window(|window, cx| {
+            NativeRoot::new(
+                "terminal-fallback-fonts".into(),
+                temp.path().join("logs"),
+                None,
+                None,
+                store.clone(),
+                window,
+                cx,
+            )
+        });
+        let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        host.update(&mut visual, |root, window, cx| {
+            root.enter_settings_pane(SettingsPane::Terminal, window, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        // Empty state: + Add font visible, no chips container or count badge.
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_FONTS")
+            .is_some());
+        let add_bounds = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_ADD")
+            .unwrap();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIPS")
+            .is_none());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_COUNT")
+            .is_none());
+
+        // Clicking + Add font opens the searchable popover; Escape closes it
+        // without leaving Settings or mutating the list.
+        visual.simulate_click(add_bounds.center(), Default::default());
+        visual.run_until_parked();
+        host.read_with(&visual, |root, cx| {
+            assert!(root.settings_page.terminal_fallback_add.read(cx).is_open());
+        })
+        .unwrap();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        host.read_with(&visual, |root, cx| {
+            assert_eq!(root.route, AppRoute::Settings);
+            assert!(!root.settings_page.terminal_fallback_add.read(cx).is_open());
+            assert!(root.settings(cx).terminal_fallback_font_families.is_empty());
+        })
+        .unwrap();
+
+        // Opening + Add font, filtering via search, and pressing Enter appends
+        // the family cleanly with no re-entrancy panic and excludes it from options.
+        visual.simulate_click(add_bounds.center(), Default::default());
+        visual.run_until_parked();
+        visual.simulate_input("Songti");
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        host.read_with(&visual, |root, cx| {
+            assert_eq!(
+                root.settings(cx).terminal_fallback_font_families,
+                vec!["Songti SC"]
+            );
+            let add = root.settings_page.terminal_fallback_add.read(cx);
+            assert!(!add.is_open());
+            assert!(!add.options().iter().any(|o| o.value == "Songti SC"));
+        })
+        .unwrap();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:0")
+            .is_some());
+
+        // Verify chip surface fill in both dark (Carbon) and light (RunnerLight) themes.
+        for variant in [ThemeVariant::Carbon, ThemeVariant::RunnerLight] {
+            theme::set_active_variant(variant);
+            host.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+            visual.run_until_parked();
+            assert_fill_color(
+                &mut visual,
+                "SETTINGS_TERMINAL_FALLBACK_CHIP:0",
+                Some(theme::raised()),
+            );
+        }
+        theme::set_active_variant(ThemeVariant::Carbon);
+
+        // Long family name truncates at max-w 220px, and missing saved families
+        // display the `Not installed` tag while staying removable via ×.
+        store.update(&mut visual, |store, cx| {
+            store.update_settings(
+                |s| {
+                    s.terminal_fallback_font_families =
+                        vec![long_family.to_owned(), "Gone Saved Fallback".to_owned()];
+                    true
+                },
+                true,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        let long_name_bounds = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_NAME:0")
+            .unwrap();
+        assert!(
+            long_name_bounds.size.width <= px(221.),
+            "long family name must truncate at 220px: {long_name_bounds:?}"
+        );
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MISSING:0")
+            .is_none());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MISSING:1")
+            .is_some());
+
+        // Clicking the chip remove button removes only that entry; removing the
+        // last entry restores the empty state.
+        let remove_missing = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_REMOVE:1")
+            .unwrap();
+        visual.simulate_click(remove_missing.center(), Default::default());
+        visual.run_until_parked();
+        host.read_with(&visual, |root, cx| {
+            assert_eq!(
+                root.settings(cx).terminal_fallback_font_families,
+                vec![long_family]
+            );
+        })
+        .unwrap();
+        let remove_last = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_REMOVE:0")
+            .unwrap();
+        visual.simulate_click(remove_last.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIPS")
+            .is_none());
+
+        // A2 collapse/expand + 8-font cap lifecycle.
+        let six = [
+            "Songti SC",
+            "Kaiti SC",
+            "Hiragino Sans",
+            "Apple SD Gothic Neo",
+            "Noto Serif",
+            "Georgia",
+        ];
+        host.update(&mut visual, |root, window, cx| {
+            for font in six {
+                root.apply_settings_selection(
+                    SettingsSelection::TerminalFallbackAdd,
+                    font,
+                    window,
+                    cx,
+                );
+            }
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:5")
+            .is_some());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_COUNT")
+            .is_none());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MORE")
+            .is_none());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_LESS")
+            .is_none());
+        host.read_with(&visual, |root, cx| {
+            assert!(!root
+                .settings_page
+                .terminal_fallback_add
+                .read(cx)
+                .is_disabled());
+        })
+        .unwrap();
+
+        // Adding 7th auto-expands, shows count badge and Show less.
+        host.update(&mut visual, |root, window, cx| {
+            root.apply_settings_selection(
+                SettingsSelection::TerminalFallbackAdd,
+                "Helvetica Neue",
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_COUNT")
+            .is_some());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:6")
+            .is_some());
+        let less = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_LESS")
+            .unwrap();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MORE")
+            .is_none());
+
+        // Clicking Show less folds 7th behind +1 more.
+        visual.simulate_click(less.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:5")
+            .is_some());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:6")
+            .is_none());
+        let more = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MORE")
+            .unwrap();
+        visual.simulate_click(more.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:6")
+            .is_some());
+        let less = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_LESS")
+            .unwrap();
+        visual.simulate_click(less.center(), Default::default());
+        visual.run_until_parked();
+
+        // Adding 8th while collapsed auto-expands, disables + Add font, and shows localized tooltip.
+        host.update(&mut visual, |root, window, cx| {
+            root.apply_settings_selection(
+                SettingsSelection::TerminalFallbackAdd,
+                "STHeiti",
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:7")
+            .is_some());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_LESS")
+            .is_some());
+        host.read_with(&visual, |root, cx| {
+            let add = root.settings_page.terminal_fallback_add.read(cx);
+            assert!(add.is_disabled());
+            assert_eq!(
+                add.disabled_tooltip_text().as_deref(),
+                Some("Up to 8 fallback fonts")
+            );
+        })
+        .unwrap();
+        crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            host.read_with(&visual, |root, cx| {
+                assert_eq!(
+                    root.settings_page
+                        .terminal_fallback_add
+                        .read(cx)
+                        .disabled_tooltip_text()
+                        .as_deref(),
+                    Some("最多添加 8 个回退字体")
+                );
+            })
+            .unwrap();
+        });
+
+        // Removing back down to 6 resets expanded state, hides count/toggle, and re-enables + Add font.
+        for _ in 0..2 {
+            let remove = visual
+                .debug_bounds("SETTINGS_TERMINAL_FALLBACK_REMOVE:0")
+                .unwrap();
+            visual.simulate_click(remove.center(), Default::default());
+            visual.run_until_parked();
+        }
+        host.read_with(&visual, |root, cx| {
+            assert_eq!(root.settings(cx).terminal_fallback_font_families.len(), 6);
+            assert!(!root.settings_page.terminal_fallback_fonts.expanded);
+            assert!(!root
+                .settings_page
+                .terminal_fallback_add
+                .read(cx)
+                .is_disabled());
+        })
+        .unwrap();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_COUNT")
+            .is_none());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MORE")
+            .is_none());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_LESS")
+            .is_none());
     });
 }
 
 #[test]
-fn terminal_fallback_font_syncs_across_windows_and_tracks_font_cache_and_missing_saved_families() {
+fn terminal_fallback_fonts_drag_reorder_wraps_auto_expands_and_cancels() {
+    use crate::terminal::fonts::{FontFamilies, FontFamilyCache, BUNDLED_FONT};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let initial = vec![
+            "Songti SC".to_owned(),
+            "Kaiti SC".to_owned(),
+            "Hiragino Sans".to_owned(),
+            "Apple SD Gothic Neo".to_owned(),
+            "Noto Serif".to_owned(),
+            "Georgia".to_owned(),
+            "Helvetica Neue".to_owned(),
+        ];
+        cx.update(|cx| {
+            let mut all = vec![BUNDLED_FONT.to_owned(), "Menlo".to_owned()];
+            all.extend(initial.clone());
+            FontFamilyCache::set_for_test(
+                Some(FontFamilies {
+                    all,
+                    monospace: vec!["Menlo".to_owned()],
+                }),
+                cx,
+            );
+        });
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        store.update(&mut cx, |store, _| {
+            store.settings.terminal_fallback_font_families = initial.clone();
+        });
+        let host = cx.add_window(|window, cx| {
+            NativeRoot::new(
+                "terminal-fallback-drag".into(),
+                temp.path().join("logs"),
+                None,
+                None,
+                store.clone(),
+                window,
+                cx,
+            )
+        });
+        let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+        // Narrow viewport forces the 6–7 chips to wrap across multiple rows.
+        visual.simulate_resize(size(px(680.), px(900.)));
+        host.update(&mut visual, |root, window, cx| {
+            root.enter_settings_pane(SettingsPane::Terminal, window, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        // Starts collapsed with 6 visible chips wrapping across multiple rows + `+1 more`.
+        let chip0 = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:0")
+            .unwrap();
+        let chip5 = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:5")
+            .unwrap();
+        assert!(
+            chip5.top() > chip0.top(),
+            "narrow viewport must wrap chips onto multiple rows: {chip0:?} {chip5:?}"
+        );
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:6")
+            .is_none());
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MORE")
+            .is_some());
+
+        // Starting a drag on a collapsed 7-font list auto-expands all 7 chips,
+        // then dropping onto the right half of chip 6 moves Songti SC to the end.
+        let start = chip0.center();
+        let moved = gpui::point(start.x + px(10.), start.y);
+        visual.simulate_mouse_move(start, None, Default::default());
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_move(moved, Some(gpui::MouseButton::Left), Default::default());
+        visual.run_until_parked();
+        host.read_with(&visual, |root, cx| {
+            assert!(cx.has_active_drag(), "dragging chip 0 must start GPUI drag");
+            assert!(root.settings_page.terminal_fallback_fonts.expanded);
+            assert_eq!(
+                root.settings_page
+                    .terminal_fallback_fonts
+                    .dragged
+                    .as_deref(),
+                Some("Songti SC")
+            );
+        })
+        .unwrap();
+        let chip6 = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:6")
+            .expect("starting drag must auto-expand hidden 7th chip");
+        let after_chip6 = gpui::point(chip6.right() - px(8.), chip6.center().y);
+        visual.simulate_mouse_move(
+            after_chip6,
+            Some(gpui::MouseButton::Left),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_DROP_AFTER")
+            .is_some());
+        visual.simulate_mouse_up(after_chip6, gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        let after_forward = store.read_with(&visual, |store, _| {
+            store.settings.terminal_fallback_font_families.clone()
+        });
+        assert_eq!(
+            after_forward,
+            vec![
+                "Kaiti SC",
+                "Hiragino Sans",
+                "Apple SD Gothic Neo",
+                "Noto Serif",
+                "Georgia",
+                "Helvetica Neue",
+                "Songti SC",
+            ]
+        );
+
+        // Reverse drag across wrapped rows: drag Songti SC (now chip 6) back
+        // onto the left half of chip 0 (Kaiti SC) -> returns to index 0.
+        let chip6_now = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:6")
+            .unwrap();
+        let chip0_now = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:0")
+            .unwrap();
+        let rev_start = chip6_now.center();
+        let rev_moved = gpui::point(rev_start.x - px(10.), rev_start.y);
+        let before_chip0 = gpui::point(chip0_now.left() + px(8.), chip0_now.center().y);
+        visual.simulate_mouse_down(rev_start, gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_move(rev_moved, Some(gpui::MouseButton::Left), Default::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_move(
+            before_chip0,
+            Some(gpui::MouseButton::Left),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_DROP_BEFORE")
+            .is_some());
+        visual.simulate_mouse_up(before_chip0, gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert_eq!(
+            store.read_with(&visual, |store, _| {
+                store.settings.terminal_fallback_font_families.clone()
+            }),
+            initial
+        );
+
+        // Dragging outside the chips container clears drop_target and cancels on mouse-up.
+        let chips_box = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIPS")
+            .unwrap();
+        let c0 = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:0")
+            .unwrap();
+        let c2 = visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:2")
+            .unwrap();
+        let outside = gpui::point(chips_box.center().x, chips_box.bottom() + px(80.));
+        visual.simulate_mouse_down(c0.center(), gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_move(
+            gpui::point(c0.center().x + px(10.), c0.center().y),
+            Some(gpui::MouseButton::Left),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.simulate_mouse_move(
+            gpui::point(c2.right() - px(8.), c2.center().y),
+            Some(gpui::MouseButton::Left),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_DROP_AFTER")
+            .is_some());
+        visual.simulate_mouse_move(outside, Some(gpui::MouseButton::Left), Default::default());
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_DROP_AFTER")
+            .is_none());
+        visual.simulate_mouse_up(outside, gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        host.read_with(&visual, |root, cx| {
+            assert_eq!(root.settings(cx).terminal_fallback_font_families, initial);
+            assert!(root.settings_page.terminal_fallback_fonts.dragged.is_none());
+        })
+        .unwrap();
+
+        // Pressing Escape mid-drag cancels the drag without leaving Settings or reordering.
+        visual.simulate_mouse_down(c0.center(), gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_move(
+            gpui::point(c2.right() - px(8.), c2.center().y),
+            Some(gpui::MouseButton::Left),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        host.read_with(&visual, |root, cx| {
+            assert_eq!(root.route, AppRoute::Settings);
+            assert!(!cx.has_active_drag());
+            assert!(root.settings_page.terminal_fallback_fonts.dragged.is_none());
+            assert_eq!(root.settings(cx).terminal_fallback_font_families, initial);
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn terminal_fallback_fonts_sync_across_windows_and_track_font_cache_and_missing_families() {
     use crate::terminal::fonts::{FontFamilies, FontFamilyCache, BUNDLED_FONT};
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
@@ -2246,7 +2731,11 @@ fn terminal_fallback_font_syncs_across_windows_and_tracks_font_cache_and_missing
         let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
         store.update(&mut cx, |store, _| {
             store.settings.terminal_font_family = TerminalFontFamily::new("Menlo");
-            store.settings.terminal_fallback_font_family = Some("Gone Fallback".to_owned());
+            store.settings.terminal_fallback_font_families = vec![
+                "Gone Fallback".to_owned(),
+                "Menlo".to_owned(),
+                "Songti SC".to_owned(),
+            ];
         });
         let open_window = |label: &'static str, cx: &mut gpui::TestAppContext| {
             let store = store.clone();
@@ -2269,29 +2758,25 @@ fn terminal_fallback_font_syncs_across_windows_and_tracks_font_cache_and_missing
             visual.run_until_parked();
         }
 
-        // Before the font cache loads, the saved name stays selected and
-        // terminals fall back to BUNDLED_FONT without unverified families.
-        for (host, visual) in [(&here, &here_visual), (&there, &there_visual)] {
-            let (value, style) = host
-                .read_with(visual, |root, cx| {
-                    (
-                        root.settings_page
-                            .terminal_fallback_font
-                            .read(cx)
-                            .value()
-                            .to_owned(),
-                        root.terminal_style(cx),
-                    )
-                })
+        // Before the font cache loads, chips stay rendered without false Not installed
+        // tags and terminals resolve to BUNDLED_FONT without unverified fallbacks.
+        for (host, visual) in [(&here, &mut here_visual), (&there, &mut there_visual)] {
+            assert!(visual
+                .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:0")
+                .is_some());
+            assert!(visual
+                .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MISSING:0")
+                .is_none());
+            let style = host
+                .read_with(visual, |root, cx| root.terminal_style(cx))
                 .unwrap();
-            assert_eq!(value, "Gone Fallback");
             assert_eq!(style.font.family.as_ref(), BUNDLED_FONT);
             assert!(style.icon_font.is_none());
         }
 
-        // Loading the font cache marks Gone Fallback Not installed in both
-        // windows, resolves Menlo without BUNDLED_FONT in ordinary text, and
-        // activates icon_font for missing Nerd Font icons.
+        // Loading the font cache marks Gone Fallback Not installed in both windows,
+        // skips Gone Fallback and Menlo (primary) without stopping Songti SC,
+        // omits BUNDLED_FONT in ordinary text, and activates icon_font.
         cx.update(|cx| {
             FontFamilyCache::set_for_test(
                 Some(FontFamilies {
@@ -2311,40 +2796,38 @@ fn terminal_fallback_font_syncs_across_windows_and_tracks_font_cache_and_missing
         here_visual.run_until_parked();
         there_visual.run_until_parked();
 
-        for (host, visual) in [(&here, &here_visual), (&there, &there_visual)] {
-            let (value, desc, style) = host
-                .read_with(visual, |root, cx| {
-                    let select = root.settings_page.terminal_fallback_font.read(cx);
-                    (
-                        select.value().to_owned(),
-                        select
-                            .selected()
-                            .and_then(|option| option.description.clone()),
-                        root.terminal_style(cx),
-                    )
-                })
+        for (host, visual) in [(&here, &mut here_visual), (&there, &mut there_visual)] {
+            assert!(visual
+                .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MISSING:0")
+                .is_some());
+            assert!(visual
+                .debug_bounds("SETTINGS_TERMINAL_FALLBACK_MISSING:2")
+                .is_none());
+            let style = host
+                .read_with(visual, |root, cx| root.terminal_style(cx))
                 .unwrap();
-            assert_eq!(value, "Gone Fallback");
-            assert_eq!(desc.as_deref(), Some("Not installed"));
             assert_eq!(style.font.family.as_ref(), "Menlo");
             let text_fallbacks = style.font.fallbacks.unwrap();
+            assert_eq!(text_fallbacks.fallback_list()[0], "Songti SC");
             assert!(!text_fallbacks
                 .fallback_list()
                 .iter()
-                .any(|name| name == "Gone Fallback" || name == BUNDLED_FONT));
+                .any(|name| name == "Gone Fallback" || name == "Menlo" || name == BUNDLED_FONT));
             let icon = style
                 .icon_font
                 .expect("custom primary must provide icon_font");
             assert_eq!(icon.family.as_ref(), "Menlo");
-            assert_eq!(icon.fallbacks.unwrap().fallback_list()[0], BUNDLED_FONT);
+            let icon_fb = icon.fallbacks.unwrap();
+            assert_eq!(icon_fb.fallback_list()[0], BUNDLED_FONT);
+            assert_eq!(icon_fb.fallback_list()[1], "Songti SC");
         }
 
-        // Selecting an installed fallback in window 1 propagates to window 2's
-        // picker and live terminal style, leaving Files untouched.
+        // Adding Kaiti SC in window 1 propagates to window 2's chips, add options,
+        // and live terminal style while leaving Files untouched.
         here.update(&mut here_visual, |root, window, cx| {
             root.apply_settings_selection(
-                SettingsSelection::TerminalFallbackFont,
-                "Songti SC",
+                SettingsSelection::TerminalFallbackAdd,
+                "Kaiti SC",
                 window,
                 cx,
             );
@@ -2353,41 +2836,74 @@ fn terminal_fallback_font_syncs_across_windows_and_tracks_font_cache_and_missing
         here_visual.run_until_parked();
         there_visual.run_until_parked();
 
-        let (there_val, there_has_gone, there_style, there_files) = there
+        let (there_add_has_kaiti, there_style, there_files) = there
             .read_with(&there_visual, |root, cx| {
-                let select = root.settings_page.terminal_fallback_font.read(cx);
                 (
-                    select.value().to_owned(),
-                    select.options().iter().any(|o| o.value == "Gone Fallback"),
+                    root.settings_page
+                        .terminal_fallback_add
+                        .read(cx)
+                        .options()
+                        .iter()
+                        .any(|o| o.value == "Kaiti SC"),
                     root.terminal_style(cx),
                     root.settings(cx).files_font(cx),
                 )
             })
             .unwrap();
-        assert_eq!(there_val, "Songti SC");
-        assert!(!there_has_gone);
-        assert_eq!(there_style.font.family.as_ref(), "Menlo");
-        let there_text_fb = there_style.font.fallbacks.unwrap();
-        assert_eq!(there_text_fb.fallback_list()[0], "Songti SC");
-        assert!(!there_text_fb
-            .fallback_list()
-            .iter()
-            .any(|name| name == BUNDLED_FONT));
-        let there_icon = there_style
-            .icon_font
-            .expect("window 2 must keep icon_font for custom primary");
-        assert_eq!(there_icon.family.as_ref(), "Menlo");
-        let there_icon_fb = there_icon.fallbacks.unwrap();
-        assert_eq!(there_icon_fb.fallback_list()[0], BUNDLED_FONT);
-        assert_eq!(there_icon_fb.fallback_list()[1], "Songti SC");
+        assert!(!there_add_has_kaiti);
+        assert!(there_visual
+            .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIP:3")
+            .is_some());
+        assert_eq!(
+            there_style.font.fallbacks.unwrap().fallback_list()[..2],
+            ["Songti SC", "Kaiti SC"]
+        );
+        assert_eq!(
+            there_style
+                .icon_font
+                .unwrap()
+                .fallbacks
+                .unwrap()
+                .fallback_list()[..3],
+            [BUNDLED_FONT, "Songti SC", "Kaiti SC"]
+        );
         assert!(!there_files
             .fallbacks
             .unwrap()
             .fallback_list()
             .iter()
-            .any(|name| name == "Songti SC"));
+            .any(|name| name == "Songti SC" || name == "Kaiti SC"));
 
-        // Changing primary font in window 1 updates window 2's text and icon primaries.
+        // Reordering Kaiti SC ahead of Songti SC in window 1 updates window 2's
+        // resolved text and icon fallback chains immediately.
+        here.update(&mut here_visual, |root, _, cx| {
+            root.update_app_settings(cx, true, |settings| {
+                settings.move_terminal_fallback_font("Kaiti SC", 0)
+            });
+        })
+        .unwrap();
+        here_visual.run_until_parked();
+        there_visual.run_until_parked();
+
+        let there_style = there
+            .read_with(&there_visual, |root, cx| root.terminal_style(cx))
+            .unwrap();
+        assert_eq!(
+            there_style.font.fallbacks.unwrap().fallback_list()[..2],
+            ["Kaiti SC", "Songti SC"]
+        );
+        assert_eq!(
+            there_style
+                .icon_font
+                .unwrap()
+                .fallbacks
+                .unwrap()
+                .fallback_list()[..3],
+            [BUNDLED_FONT, "Kaiti SC", "Songti SC"]
+        );
+
+        // Switching primary to SF Mono preserves the existing "Menlo" fallback chip
+        // on disk and now activates Menlo in the fallback chain of both windows.
         here.update(&mut here_visual, |root, window, cx| {
             root.apply_settings_selection(SettingsSelection::TerminalFont, "SF Mono", window, cx);
         })
@@ -2399,45 +2915,40 @@ fn terminal_fallback_font_syncs_across_windows_and_tracks_font_cache_and_missing
             .unwrap();
         assert_eq!(there_style.font.family.as_ref(), "SF Mono");
         assert_eq!(
-            there_style.font.fallbacks.unwrap().fallback_list()[0],
-            "Songti SC"
-        );
-        assert_eq!(
-            there_style.icon_font.as_ref().unwrap().family.as_ref(),
-            "SF Mono"
+            there_style.font.fallbacks.unwrap().fallback_list()[..3],
+            ["Kaiti SC", "Menlo", "Songti SC"]
         );
 
-        // Clearing back to System default in window 1 clears both windows while
-        // keeping SF Mono's icon_font active and omitting BUNDLED_FONT from text.
-        here.update(&mut here_visual, |root, window, cx| {
-            root.apply_settings_selection(SettingsSelection::TerminalFallbackFont, "", window, cx);
-        })
-        .unwrap();
+        // Removing all entries in window 1 clears both windows while keeping SF Mono's
+        // icon_font active and omitting BUNDLED_FONT from ordinary text.
+        for family in ["Kaiti SC", "Gone Fallback", "Menlo", "Songti SC"] {
+            here.update(&mut here_visual, |root, _, cx| {
+                root.remove_terminal_fallback_font(family, cx);
+            })
+            .unwrap();
+        }
         here_visual.run_until_parked();
         there_visual.run_until_parked();
 
-        for (host, visual) in [(&here, &here_visual), (&there, &there_visual)] {
-            let (saved, picker, style) = host
+        for (host, visual) in [(&here, &mut here_visual), (&there, &mut there_visual)] {
+            assert!(visual
+                .debug_bounds("SETTINGS_TERMINAL_FALLBACK_CHIPS")
+                .is_none());
+            let (saved, style) = host
                 .read_with(visual, |root, cx| {
                     (
-                        root.settings(cx).terminal_fallback_font_family.clone(),
-                        root.settings_page
-                            .terminal_fallback_font
-                            .read(cx)
-                            .value()
-                            .to_owned(),
+                        root.settings(cx).terminal_fallback_font_families.clone(),
                         root.terminal_style(cx),
                     )
                 })
                 .unwrap();
-            assert_eq!(saved, None);
-            assert_eq!(picker, "");
+            assert!(saved.is_empty());
             assert_eq!(style.font.family.as_ref(), "SF Mono");
             let text_fb = style.font.fallbacks.unwrap();
             assert!(!text_fb
                 .fallback_list()
                 .iter()
-                .any(|name| name == "Songti SC" || name == BUNDLED_FONT));
+                .any(|name| name == "Songti SC" || name == "Kaiti SC" || name == BUNDLED_FONT));
             let icon = style.icon_font.unwrap();
             assert_eq!(icon.family.as_ref(), "SF Mono");
             assert_eq!(icon.fallbacks.unwrap().fallback_list()[0], BUNDLED_FONT);
@@ -2586,7 +3097,8 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
             "copy on select",
             "blink",
             "fallback",
-            "fallback font",
+            "fallback fonts",
+            "add font",
         ] {
             assert_eq!(
                 filtered_nav_groups(row),
@@ -2641,7 +3153,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
                 "{row}"
             );
         }
-        for row in ["回退", "回退字体"] {
+        for row in ["回退", "回退字体", "添加字体"] {
             assert_eq!(
                 filtered_nav_groups(row),
                 vec![("应用", vec![SettingsPane::Terminal])],

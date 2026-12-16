@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, px, rems, rgb, svg, AlignSelf, AnyElement, App, Bounds, Context, ElementId,
-    Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, ScrollHandle, SharedString,
-    Window,
+    canvas, div, px, rems, rgb, svg, AlignSelf, AnyElement, App, Bounds, Context, CursorStyle,
+    ElementId, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, Render, ScrollHandle,
+    SharedString, Window,
 };
 use runner_core::protocol::runtime::RuntimeCatalogEntry;
 
@@ -108,6 +108,11 @@ impl SelectOption {
     pub fn section(mut self, section: impl Into<crate::i18n::Text>) -> Self {
         self.section = Some(section.into());
         self
+    }
+
+    #[cfg(test)]
+    pub fn section_text(&self) -> Option<SharedString> {
+        self.section.as_ref().map(crate::i18n::Text::resolve)
     }
 
     pub fn with_label(mut self, label: impl Into<crate::i18n::Text>) -> Self {
@@ -291,6 +296,8 @@ pub struct StyledSelect {
     picker: bool,
     full_width: bool,
     inline_trigger: bool,
+    action_trigger: Option<(SharedString, crate::i18n::Text)>,
+    disabled_tooltip: Option<crate::i18n::Text>,
     runtime_style: bool,
     monospace: bool,
     mono_descriptions: bool,
@@ -341,6 +348,8 @@ impl StyledSelect {
             picker: false,
             full_width: false,
             inline_trigger: false,
+            action_trigger: None,
+            disabled_tooltip: None,
             runtime_style: false,
             monospace: false,
             mono_descriptions: false,
@@ -562,6 +571,30 @@ impl StyledSelect {
         }
     }
 
+    /// Renders the trigger as an auto-sized raised action button (`+ Add font`)
+    /// opening a right-aligned menu; selecting an option invokes `on_change`
+    /// without storing a sticky selected value.
+    pub fn action_trigger(
+        mut self,
+        icon: impl Into<SharedString>,
+        label: impl Into<crate::i18n::Text>,
+    ) -> Self {
+        self.action_trigger = Some((icon.into(), label.into()));
+        self
+    }
+
+    pub fn disabled_tooltip(mut self, tooltip: impl Into<crate::i18n::Text>) -> Self {
+        self.disabled_tooltip = Some(tooltip.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub fn disabled_tooltip_text(&self) -> Option<SharedString> {
+        self.disabled_tooltip
+            .as_ref()
+            .map(crate::i18n::Text::resolve)
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.disabled
     }
@@ -723,10 +756,13 @@ impl StyledSelect {
         if option.disabled {
             return;
         }
-        self.value = option.value.clone();
+        let chosen = option.value.clone();
+        if self.action_trigger.is_none() {
+            self.value = chosen.clone();
+        }
         self.state.close();
         self.focus_handle.focus(window, cx);
-        (self.on_change)(self.value.clone(), window, cx);
+        (self.on_change)(chosen, window, cx);
         if let Some(on_close) = &self.on_close {
             on_close(window, cx);
         }
@@ -996,239 +1032,313 @@ impl Render for StyledSelect {
         } else {
             34.
         };
+        let action_trigger = self
+            .action_trigger
+            .as_ref()
+            .map(|(icon, label)| (icon.clone(), label.resolve()));
+        let disabled_tooltip = self
+            .disabled
+            .then(|| {
+                self.disabled_tooltip
+                    .as_ref()
+                    .map(crate::i18n::Text::resolve)
+            })
+            .flatten();
         let debug_id = self.id.clone();
         let debug_value_id = self.id.clone();
+        let trigger_element = if let Some((icon, action_label)) = action_trigger {
+            div()
+                .id("styled-select-trigger")
+                .debug_selector(|| "STYLED_SELECT_TRIGGER".into())
+                .track_focus(&self.focus_handle.clone().tab_stop(!self.disabled))
+                .tab_index(0)
+                .tab_stop(!self.disabled)
+                .h(rems(32. / 16.))
+                .px(rems(13. / 16.))
+                .flex()
+                .items_center()
+                .gap(rems(7. / 16.))
+                .rounded(rems(8. / 16.))
+                .bg(theme::raised())
+                .border_1()
+                .border_color(if open {
+                    theme::muted()
+                } else {
+                    gpui::transparent_black()
+                })
+                .opacity(if self.disabled { 0.45 } else { 1. })
+                .cursor(if self.disabled {
+                    CursorStyle::OperationNotAllowed
+                } else {
+                    CursorStyle::PointingHand
+                })
+                .when_some(disabled_tooltip, |trigger, tip| {
+                    trigger.tooltip(move |_, cx| crate::ui::tooltip::tooltip_view(tip.clone(), cx))
+                })
+                .when(!self.disabled, |trigger| {
+                    trigger
+                        .hover(|trigger| trigger.bg(theme::surface_selected()))
+                        .focus_visible(|trigger| trigger.border_color(theme::muted()))
+                        .on_click(move |event, window, cx| {
+                            if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                                return;
+                            }
+                            click_focus.focus(window, cx);
+                            click_entity.update(cx, |select, cx| select.toggle(window, cx));
+                        })
+                })
+                .child(
+                    svg()
+                        .path(icon)
+                        .size(rems(15. / 16.))
+                        .flex_none()
+                        .text_color(theme::text()),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("STYLED_SELECT_VALUE_{debug_value_id}"))
+                        .text_size(theme::text_body())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child(action_label),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("styled-select-trigger")
+                .debug_selector(|| "STYLED_SELECT_TRIGGER".into())
+                .track_focus(&self.focus_handle.clone().tab_stop(!self.disabled))
+                .tab_index(0)
+                .tab_stop(!self.disabled)
+                .when(!trigger_compact, |trigger| trigger.w_full())
+                .h(rems(height / 16.))
+                .px(rems(if trigger_compact {
+                    6. / 16.
+                } else if stacked {
+                    12. / 16.
+                } else {
+                    10. / 16.
+                }))
+                .flex()
+                .items_center()
+                .gap(rems(if trigger_compact {
+                    4. / 16.
+                } else if picker {
+                    12. / 16.
+                } else {
+                    8. / 16.
+                }))
+                .when(picker, |trigger| {
+                    trigger
+                        .rounded_tl(rems(7. / 16.))
+                        .rounded_tr(rems(7. / 16.))
+                })
+                .when(inline, |trigger| {
+                    trigger
+                        .group("inline-select-trigger")
+                        .line_height(rems(20. / 16.))
+                        .rounded(rems(6. / 16.))
+                        .border_1()
+                        .border_color(if inline_active {
+                            theme::accent()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .when(inline_active, |trigger| trigger.bg(inline_focus_wash))
+                        .text_color(if inline_active {
+                            theme::text()
+                        } else {
+                            theme::muted()
+                        })
+                })
+                .when(trigger_compact && !inline, |trigger| {
+                    trigger
+                        .line_height(rems(18. / 16.))
+                        .rounded(rems(4. / 16.))
+                        .when(open, |trigger| trigger.bg(theme::raised()))
+                })
+                .when(!picker && !trigger_compact, |trigger| {
+                    trigger
+                        .rounded(rems(if self.detailed { 6. / 16. } else { 4. / 16. }))
+                        .border_1()
+                        .border_color(if self.error.is_some() {
+                            theme::danger()
+                        } else if open {
+                            theme::faint()
+                        } else if self.detailed {
+                            theme::border()
+                        } else {
+                            theme::border_strong()
+                        })
+                        .bg(theme::bg())
+                })
+                .opacity(if self.disabled { 0.6 } else { 1. })
+                .when(!self.disabled, |trigger| {
+                    trigger
+                        .cursor_pointer()
+                        .hover(move |trigger| {
+                            if inline {
+                                if inline_active {
+                                    trigger.bg(theme::with_alpha(theme::accent(), 0.2))
+                                } else {
+                                    trigger.text_color(theme::text())
+                                }
+                            } else if picker || trigger_compact {
+                                trigger.bg(theme::raised())
+                            } else {
+                                trigger.border_color(theme::faint())
+                            }
+                        })
+                        .on_click(move |event, window, cx| {
+                            // Key-down already handles activation; GPUI emits another click on key-up.
+                            if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                                return;
+                            }
+                            click_focus.focus(window, cx);
+                            click_entity.update(cx, |select, cx| select.toggle(window, cx));
+                        })
+                })
+                .when(!inline, |trigger| {
+                    trigger.focus_visible(move |style| {
+                        if picker || trigger_compact {
+                            style.bg(theme::raised())
+                        } else {
+                            style.border_color(theme::faint())
+                        }
+                    })
+                })
+                .children(swatch.map(|color| {
+                    div()
+                        .size(rems(12. / 16.))
+                        .flex_none()
+                        .rounded(rems(2. / 16.))
+                        .bg(rgb(color))
+                }))
+                .children(leading.map(|leading| {
+                    let icon = leading.draw(if picker { 40. } else { 13. });
+                    #[cfg(test)]
+                    let icon = div()
+                        .debug_selector(|| "STYLED_SELECT_TRIGGER_LEADING".into())
+                        .flex_none()
+                        .child(icon)
+                        .into_any_element();
+                    icon
+                }))
+                .child(
+                    div()
+                        .debug_selector(|| "STYLED_SELECT_TEXT".into())
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("STYLED_SELECT_VALUE_{debug_value_id}")
+                                })
+                                .truncate()
+                                .text_size(if inline {
+                                    rems(12. / 16.)
+                                } else if trigger_compact {
+                                    theme::text_ui()
+                                } else if picker {
+                                    theme::text_lead()
+                                } else if self.detailed {
+                                    theme::text_body()
+                                } else {
+                                    theme::text_title()
+                                })
+                                .font_weight(if inline || stacked {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .when(!inline, |label| {
+                                    label.text_color(if trigger_compact {
+                                        theme::muted()
+                                    } else {
+                                        theme::text()
+                                    })
+                                })
+                                .when(self.monospace, |label| {
+                                    label.font_family(theme::UI_MONOSPACE_FONT)
+                                })
+                                .child(label),
+                        )
+                        .children(description.map(|description| {
+                            div()
+                                .truncate()
+                                .when(picker, |line| {
+                                    line.font_family(theme::UI_MONOSPACE_FONT)
+                                        .text_size(theme::text_ui())
+                                })
+                                .when(!picker, |line| line.text_size(theme::text_meta()))
+                                .text_color(theme::muted())
+                                .child(description)
+                        })),
+                )
+                .children(marked.then(|| {
+                    // Its own slot in the row: the label ends before it.
+                    div()
+                        .debug_selector(|| "STYLED_SELECT_MARK".into())
+                        .flex_none()
+                        .size(rems(6. / 16.))
+                        .rounded_full()
+                        .bg(theme::warning())
+                }))
+                .child(
+                    svg()
+                        .path(if inline {
+                            "chevron-down.svg"
+                        } else if picker {
+                            "chevrons-up-down.svg"
+                        } else if open {
+                            "chevron-up.svg"
+                        } else {
+                            "chevron-down.svg"
+                        })
+                        .size(rems(if trigger_compact {
+                            12. / 16.
+                        } else if picker {
+                            1.
+                        } else {
+                            14. / 16.
+                        }))
+                        .flex_none()
+                        .text_color(if inline_active {
+                            theme::accent()
+                        } else {
+                            theme::faint()
+                        })
+                        .when(inline && !inline_active, |chevron| {
+                            chevron.group_hover("inline-select-trigger", |chevron| {
+                                chevron.text_color(theme::text())
+                            })
+                        }),
+                )
+                .into_any_element()
+        };
+        let is_action = self.action_trigger.is_some();
         let mut root = div()
             .debug_selector(move || format!("STYLED_SELECT_{debug_id}"))
             .id(self.id.clone())
             .relative()
-            .when((self.picker || self.full_width) && !inline, |root| {
-                root.w_full()
-            })
-            .when(inline, |root| root.min_w(px(0.)))
-            .when(trigger_compact, |root| {
+            .when(is_action, |root| root.flex_none())
+            .when(
+                !is_action && (self.picker || self.full_width) && !inline,
+                |root| root.w_full(),
+            )
+            .when(!is_action && inline, |root| root.min_w(px(0.)))
+            .when(!is_action && trigger_compact, |root| {
                 root.flex_none().max_w(rems(f32::from(self.width) / 16.))
             })
             .when(
-                !(self.picker || self.full_width || trigger_compact),
+                !(is_action || self.picker || self.full_width || trigger_compact),
                 |root| root.w(rems(f32::from(self.width) / 16.)),
             )
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(
-                div()
-                    .id("styled-select-trigger")
-                    .debug_selector(|| "STYLED_SELECT_TRIGGER".into())
-                    .track_focus(&self.focus_handle.clone().tab_stop(!self.disabled))
-                    .tab_index(0)
-                    .tab_stop(!self.disabled)
-                    .when(!trigger_compact, |trigger| trigger.w_full())
-                    .h(rems(height / 16.))
-                    .px(rems(if trigger_compact {
-                        6. / 16.
-                    } else if stacked {
-                        12. / 16.
-                    } else {
-                        10. / 16.
-                    }))
-                    .flex()
-                    .items_center()
-                    .gap(rems(if trigger_compact {
-                        4. / 16.
-                    } else if picker {
-                        12. / 16.
-                    } else {
-                        8. / 16.
-                    }))
-                    .when(picker, |trigger| {
-                        trigger
-                            .rounded_tl(rems(7. / 16.))
-                            .rounded_tr(rems(7. / 16.))
-                    })
-                    .when(inline, |trigger| {
-                        trigger
-                            .group("inline-select-trigger")
-                            .line_height(rems(20. / 16.))
-                            .rounded(rems(6. / 16.))
-                            .border_1()
-                            .border_color(if inline_active {
-                                theme::accent()
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .when(inline_active, |trigger| trigger.bg(inline_focus_wash))
-                            .text_color(if inline_active {
-                                theme::text()
-                            } else {
-                                theme::muted()
-                            })
-                    })
-                    .when(trigger_compact && !inline, |trigger| {
-                        trigger
-                            .line_height(rems(18. / 16.))
-                            .rounded(rems(4. / 16.))
-                            .when(open, |trigger| trigger.bg(theme::raised()))
-                    })
-                    .when(!picker && !trigger_compact, |trigger| {
-                        trigger
-                            .rounded(rems(if self.detailed { 6. / 16. } else { 4. / 16. }))
-                            .border_1()
-                            .border_color(if self.error.is_some() {
-                                theme::danger()
-                            } else if open {
-                                theme::faint()
-                            } else if self.detailed {
-                                theme::border()
-                            } else {
-                                theme::border_strong()
-                            })
-                            .bg(theme::bg())
-                    })
-                    .opacity(if self.disabled { 0.6 } else { 1. })
-                    .when(!self.disabled, |trigger| {
-                        trigger
-                            .cursor_pointer()
-                            .hover(move |trigger| {
-                                if inline {
-                                    if inline_active {
-                                        trigger.bg(theme::with_alpha(theme::accent(), 0.2))
-                                    } else {
-                                        trigger.text_color(theme::text())
-                                    }
-                                } else if picker || trigger_compact {
-                                    trigger.bg(theme::raised())
-                                } else {
-                                    trigger.border_color(theme::faint())
-                                }
-                            })
-                            .on_click(move |event, window, cx| {
-                                // Key-down already handles activation; GPUI emits another click on key-up.
-                                if matches!(event, gpui::ClickEvent::Keyboard(_)) {
-                                    return;
-                                }
-                                click_focus.focus(window, cx);
-                                click_entity.update(cx, |select, cx| select.toggle(window, cx));
-                            })
-                    })
-                    .when(!inline, |trigger| {
-                        trigger.focus_visible(move |style| {
-                            if picker || trigger_compact {
-                                style.bg(theme::raised())
-                            } else {
-                                style.border_color(theme::faint())
-                            }
-                        })
-                    })
-                    .children(swatch.map(|color| {
-                        div()
-                            .size(rems(12. / 16.))
-                            .flex_none()
-                            .rounded(rems(2. / 16.))
-                            .bg(rgb(color))
-                    }))
-                    .children(leading.map(|leading| {
-                        let icon = leading.draw(if picker { 40. } else { 13. });
-                        #[cfg(test)]
-                        let icon = div()
-                            .debug_selector(|| "STYLED_SELECT_TRIGGER_LEADING".into())
-                            .flex_none()
-                            .child(icon)
-                            .into_any_element();
-                        icon
-                    }))
-                    .child(
-                        div()
-                            .debug_selector(|| "STYLED_SELECT_TEXT".into())
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .debug_selector(move || {
-                                        format!("STYLED_SELECT_VALUE_{debug_value_id}")
-                                    })
-                                    .truncate()
-                                    .text_size(if inline {
-                                        rems(12. / 16.)
-                                    } else if trigger_compact {
-                                        theme::text_ui()
-                                    } else if picker {
-                                        theme::text_lead()
-                                    } else if self.detailed {
-                                        theme::text_body()
-                                    } else {
-                                        theme::text_title()
-                                    })
-                                    .font_weight(if inline || stacked {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .when(!inline, |label| {
-                                        label.text_color(if trigger_compact {
-                                            theme::muted()
-                                        } else {
-                                            theme::text()
-                                        })
-                                    })
-                                    .when(self.monospace, |label| {
-                                        label.font_family(theme::UI_MONOSPACE_FONT)
-                                    })
-                                    .child(label),
-                            )
-                            .children(description.map(|description| {
-                                div()
-                                    .truncate()
-                                    .when(picker, |line| {
-                                        line.font_family(theme::UI_MONOSPACE_FONT)
-                                            .text_size(theme::text_ui())
-                                    })
-                                    .when(!picker, |line| line.text_size(theme::text_meta()))
-                                    .text_color(theme::muted())
-                                    .child(description)
-                            })),
-                    )
-                    .children(marked.then(|| {
-                        // Its own slot in the row: the label ends before it.
-                        div()
-                            .debug_selector(|| "STYLED_SELECT_MARK".into())
-                            .flex_none()
-                            .size(rems(6. / 16.))
-                            .rounded_full()
-                            .bg(theme::warning())
-                    }))
-                    .child(
-                        svg()
-                            .path(if inline {
-                                "chevron-down.svg"
-                            } else if picker {
-                                "chevrons-up-down.svg"
-                            } else if open {
-                                "chevron-up.svg"
-                            } else {
-                                "chevron-down.svg"
-                            })
-                            .size(rems(if trigger_compact {
-                                12. / 16.
-                            } else if picker {
-                                1.
-                            } else {
-                                14. / 16.
-                            }))
-                            .flex_none()
-                            .text_color(if inline_active {
-                                theme::accent()
-                            } else {
-                                theme::faint()
-                            })
-                            .when(inline && !inline_active, |chevron| {
-                                chevron.group_hover("inline-select-trigger", |chevron| {
-                                    chevron.text_color(theme::text())
-                                })
-                            }),
-                    ),
-            )
+            .child(trigger_element)
             .child(
                 canvas(
                     |_, _, _| {},
@@ -1260,17 +1370,19 @@ impl Render for StyledSelect {
                     zoom,
                 )
             };
-            root = root.child(if self.compact || self.wrapped_menu_width.is_some() {
-                crate::ui::menu::popup_layer_right_aligned(
-                    anchor,
-                    window,
-                    self.wrapped_menu_width.unwrap_or(self.min_menu_width) * zoom,
-                    menu,
-                    dismiss,
-                )
-            } else {
-                crate::ui::menu::popup_layer_sized(anchor, window, width, menu, dismiss)
-            });
+            root = root.child(
+                if self.compact || self.wrapped_menu_width.is_some() || is_action {
+                    crate::ui::menu::popup_layer_right_aligned(
+                        anchor,
+                        window,
+                        self.wrapped_menu_width.unwrap_or(self.min_menu_width) * zoom,
+                        menu,
+                        dismiss,
+                    )
+                } else {
+                    crate::ui::menu::popup_layer_sized(anchor, window, width, menu, dismiss)
+                },
+            );
         }
         root
     }

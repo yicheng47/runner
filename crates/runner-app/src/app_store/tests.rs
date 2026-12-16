@@ -618,19 +618,26 @@ fn font_family_names_invalidate_terminal_and_shell_settings() {
 
     let terminal = TerminalSettingsSnapshot::from(&settings);
     let shell = ShellSettingsSnapshot::from(&settings);
-    settings.terminal_fallback_font_family = Some("Songti SC".to_owned());
+    settings.terminal_fallback_font_families = vec!["Songti SC".to_owned()];
     assert_ne!(terminal, TerminalSettingsSnapshot::from(&settings));
     assert_ne!(shell, ShellSettingsSnapshot::from(&settings));
 
     let terminal = TerminalSettingsSnapshot::from(&settings);
     let shell = ShellSettingsSnapshot::from(&settings);
-    settings.terminal_fallback_font_family = Some("Kaiti SC".to_owned());
+    settings.terminal_fallback_font_families = vec!["Songti SC".to_owned(), "Kaiti SC".to_owned()];
+    assert_ne!(terminal, TerminalSettingsSnapshot::from(&settings));
+    assert_ne!(shell, ShellSettingsSnapshot::from(&settings));
+
+    // Reordering the same entries must invalidate both terminal and shell snapshots.
+    let terminal = TerminalSettingsSnapshot::from(&settings);
+    let shell = ShellSettingsSnapshot::from(&settings);
+    settings.terminal_fallback_font_families = vec!["Kaiti SC".to_owned(), "Songti SC".to_owned()];
     assert_ne!(terminal, TerminalSettingsSnapshot::from(&settings));
     assert_ne!(shell, ShellSettingsSnapshot::from(&settings));
 
     let terminal = TerminalSettingsSnapshot::from(&settings);
     let shell = ShellSettingsSnapshot::from(&settings);
-    settings.terminal_fallback_font_family = None;
+    settings.terminal_fallback_font_families.clear();
     assert_ne!(terminal, TerminalSettingsSnapshot::from(&settings));
     assert_ne!(shell, ShellSettingsSnapshot::from(&settings));
 }

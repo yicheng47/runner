@@ -4059,21 +4059,17 @@ mod tests {
             }
         }
 
-        let make_text_font = |fallback: Option<&str>| {
-            let mut families = Vec::new();
-            if let Some(fallback) = fallback {
-                families.push(fallback.to_owned());
-            }
+        let make_text_font = |fallbacks: &[&str]| {
+            let mut families: Vec<String> =
+                fallbacks.iter().map(|name| (*name).to_owned()).collect();
             families.push("Platform Fallback".to_owned());
             let mut font = gpui::font("Base Mono");
             font.fallbacks = Some(FontFallbacks::from_fonts(families));
             font
         };
-        let make_icon_font = |fallback: Option<&str>| {
+        let make_icon_font = |fallbacks: &[&str]| {
             let mut families = vec![crate::terminal::fonts::BUNDLED_FONT.to_owned()];
-            if let Some(fallback) = fallback {
-                families.push(fallback.to_owned());
-            }
+            families.extend(fallbacks.iter().map(|name| (*name).to_owned()));
             families.push("Platform Fallback".to_owned());
             let mut font = gpui::font("Base Mono");
             font.fallbacks = Some(FontFallbacks::from_fonts(families));
@@ -4136,8 +4132,8 @@ mod tests {
                 input: pane.input.clone(),
                 focus: pane.focus.clone(),
             },
-            font: make_text_font(None),
-            icon_font: Some(make_icon_font(None)),
+            font: make_text_font(&[]),
+            icon_font: Some(make_icon_font(&[])),
             captured: Arc::clone(&captured),
         });
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
@@ -4184,11 +4180,11 @@ mod tests {
         visual.refresh().unwrap();
         let grid_without_fallback = captured.lock().unwrap().clone().unwrap().grid;
 
-        // Enable Songti SC and capture both the layout runs and the grid.
+        // Enable ordered fallbacks [Songti SC, Kaiti SC] and capture both the layout runs and the grid.
         window
             .update(&mut visual, |host, _, cx| {
-                host.font = make_text_font(Some("Songti SC"));
-                host.icon_font = Some(make_icon_font(Some("Songti SC")));
+                host.font = make_text_font(&["Songti SC", "Kaiti SC"]);
+                host.icon_font = Some(make_icon_font(&["Songti SC", "Kaiti SC"]));
                 cx.notify();
             })
             .unwrap();
@@ -4196,7 +4192,7 @@ mod tests {
         let snap_with_fallback = captured.lock().unwrap().clone().unwrap();
         assert_eq!(
             snap_with_fallback.grid, grid_without_fallback,
-            "selecting a proportional fallback must not alter terminal grid metrics"
+            "selecting proportional fallbacks must not alter terminal grid metrics"
         );
 
         let fallback_list = |font: &Font| -> Vec<String> {
@@ -4208,7 +4204,9 @@ mod tests {
         let uses_text_fallback = |font: &Font| {
             let list = fallback_list(font);
             font.family.as_ref() == "Base Mono"
-                && list.first().is_some_and(|first| first == "Songti SC")
+                && list.len() >= 2
+                && list[0] == "Songti SC"
+                && list[1] == "Kaiti SC"
                 && !list
                     .iter()
                     .any(|name| name == crate::terminal::fonts::BUNDLED_FONT)
@@ -4298,6 +4296,7 @@ mod tests {
                         .first()
                         .is_some_and(|f| f == crate::terminal::fonts::BUNDLED_FONT)
                     && list.get(1).is_some_and(|f| f == "Songti SC")
+                    && list.get(2).is_some_and(|f| f == "Kaiti SC")
             };
             for (col, label) in [
                 (0, "\u{e615}"),
@@ -4357,14 +4356,15 @@ mod tests {
             }
         }
 
-        // Selecting a color emoji fallback (such as Segoe UI Emoji) must keep
-        // 1-cell U+23FA (⏺) monochrome by omitting the color face from the
-        // text-presentation path, while ⏺ + U+FE0F retains the color face on
-        // the base path, and the focused block cursor stays consistent with ⏺.
+        // Selecting a color emoji fallback anywhere in an ordered list (such as
+        // [Songti SC, Segoe UI Emoji, Kaiti SC]) must keep 1-cell U+23FA (⏺)
+        // monochrome by omitting the color face from the text-presentation path,
+        // while ⏺ + U+FE0F retains the color face in order on the base path,
+        // and the focused block cursor stays consistent with ⏺.
         window
             .update(&mut visual, |host, _, cx| {
-                host.font = make_text_font(Some("Segoe UI Emoji"));
-                host.icon_font = Some(make_icon_font(Some("Segoe UI Emoji")));
+                host.font = make_text_font(&["Songti SC", "Segoe UI Emoji", "Kaiti SC"]);
+                host.icon_font = Some(make_icon_font(&["Songti SC", "Segoe UI Emoji", "Kaiti SC"]));
                 cx.notify();
             })
             .unwrap();
@@ -4386,9 +4386,10 @@ mod tests {
             !mono_fb.iter().any(|name| name == "Segoe UI Emoji"),
             "1-cell U+23FA must exclude color emoji fallback: {mono_fb:?}"
         );
-        assert!(
-            mono_fb.iter().any(|name| name == "Platform Fallback"),
-            "1-cell U+23FA must keep ordinary platform fallbacks: {mono_fb:?}"
+        assert_eq!(
+            &mono_fb[..3],
+            ["Songti SC", "Kaiti SC", "Platform Fallback"],
+            "1-cell U+23FA must preserve surrounding user and platform fallbacks: {mono_fb:?}"
         );
         #[cfg(windows)]
         assert!(
@@ -4407,9 +4408,9 @@ mod tests {
         let vs16_cell_font = cell_font_at(&snap_symbol_vs_emoji, 1);
         let vs16_fb = fallback_list(&vs16_cell_font);
         assert_eq!(
-            vs16_fb.first().map(String::as_str),
-            Some("Segoe UI Emoji"),
-            "U+23FA + U+FE0F must retain color emoji fallback: {vs16_fb:?}"
+            &vs16_fb[..3],
+            ["Songti SC", "Segoe UI Emoji", "Kaiti SC"],
+            "U+23FA + U+FE0F must retain color emoji fallback in order: {vs16_fb:?}"
         );
 
         // Reset terminal content to ordinary text so cached viewport repaints
@@ -4422,7 +4423,7 @@ mod tests {
         cx.update(|cx| cx.set_global(counts.clone()));
         let cached_window = cx.add_window(|_, _| CachedViewportHost {
             pane,
-            font: make_text_font(None),
+            font: make_text_font(&[]),
             icon_font: None,
         });
         let mut cached_visual = VisualTestContext::from_window(cached_window.into(), &cx);
@@ -4440,17 +4441,19 @@ mod tests {
         cached_visual.run_until_parked();
         assert_eq!(render_count(), initial);
 
+        // Adding, swapping order of the same entries, changing icon_font, and clearing
+        // must each invalidate TerminalViewportElement::cached() with no new PTY output.
         for (next_font, next_icon) in [
             (
-                make_text_font(Some("Songti SC")),
-                Some(make_icon_font(Some("Songti SC"))),
+                make_text_font(&["Songti SC", "Kaiti SC"]),
+                Some(make_icon_font(&["Songti SC", "Kaiti SC"])),
             ),
             (
-                make_text_font(Some("Kaiti SC")),
-                Some(make_icon_font(Some("Kaiti SC"))),
+                make_text_font(&["Kaiti SC", "Songti SC"]),
+                Some(make_icon_font(&["Kaiti SC", "Songti SC"])),
             ),
-            (make_text_font(Some("Kaiti SC")), None),
-            (make_text_font(None), None),
+            (make_text_font(&["Kaiti SC", "Songti SC"]), None),
+            (make_text_font(&[]), None),
         ] {
             let before = render_count();
             cached_window
@@ -4463,7 +4466,7 @@ mod tests {
             cached_visual.run_until_parked();
             assert!(
                 render_count() > before,
-                "changing TerminalStyle.font or icon_font must invalidate the cached TerminalViewport"
+                "changing or reordering TerminalStyle.font or icon_font must invalidate the cached TerminalViewport"
             );
         }
     }
@@ -4621,51 +4624,60 @@ mod tests {
 
     #[test]
     fn text_presentation_font_strips_color_emoji_fallbacks_for_monochrome_symbols() {
+        // Strip color-emoji entries at first, middle, and last positions (including
+        // multiple emoji faces mixed with ordinary fallbacks) while preserving order.
         for emoji_family in ["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"] {
-            let mut base = gpui::font("JetBrainsMono Nerd Font Mono");
-            base.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
-                emoji_family.to_owned(),
-                "Microsoft YaHei".to_owned(),
-                "Segoe UI".to_owned(),
-            ]));
-            let symbol = text_presentation_font(&base);
-            let symbol_fb = symbol
-                .fallbacks
-                .as_ref()
-                .map(|fb| fb.fallback_list().to_vec())
-                .unwrap_or_default();
-            assert!(
-                !symbol_fb.iter().any(|name| name == emoji_family),
-                "color emoji {emoji_family} must stay out of text_presentation_font: {symbol_fb:?}"
-            );
-            assert_eq!(symbol_fb[0], "Microsoft YaHei");
-            assert_eq!(symbol_fb[1], "Segoe UI");
-            #[cfg(windows)]
-            assert_eq!(symbol_fb[2], "Segoe UI Symbol");
+            for fallbacks in [
+                vec![emoji_family, "Songti SC", "Microsoft YaHei", "Segoe UI"],
+                vec!["Songti SC", emoji_family, "Microsoft YaHei", "Segoe UI"],
+                vec!["Songti SC", "Microsoft YaHei", "Segoe UI", emoji_family],
+            ] {
+                let mut base = gpui::font("JetBrainsMono Nerd Font Mono");
+                base.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+                    fallbacks.iter().map(|s| (*s).to_owned()).collect(),
+                ));
+                let symbol = text_presentation_font(&base);
+                let symbol_fb = symbol
+                    .fallbacks
+                    .as_ref()
+                    .map(|fb| fb.fallback_list().to_vec())
+                    .unwrap_or_default();
+                assert!(
+                    !symbol_fb.iter().any(|name| name == emoji_family),
+                    "color emoji {emoji_family} must stay out of text_presentation_font: {symbol_fb:?}"
+                );
+                assert_eq!(symbol_fb[0], "Songti SC");
+                assert_eq!(symbol_fb[1], "Microsoft YaHei");
+                assert_eq!(symbol_fb[2], "Segoe UI");
+                #[cfg(windows)]
+                assert_eq!(symbol_fb[3], "Segoe UI Symbol");
 
-            // 1-cell ⏺ gets monochrome symbol_font; ⏺ + FE0F and wide 🚀 keep base_font.
-            assert_eq!(
-                cell_font_for('\u{23fa}', false, None, &base, &symbol, None),
-                &symbol
-            );
-            assert_eq!(
-                cell_font_for('\u{23fa}', false, Some(&['\u{fe0f}']), &base, &symbol, None),
-                &base
-            );
-            assert_eq!(cell_font_for('🚀', true, None, &base, &symbol, None), &base);
+                // 1-cell ⏺ gets monochrome symbol_font; ⏺ + FE0F and wide 🚀 keep base_font.
+                assert_eq!(
+                    cell_font_for('\u{23fa}', false, None, &base, &symbol, None),
+                    &symbol
+                );
+                assert_eq!(
+                    cell_font_for('\u{23fa}', false, Some(&['\u{fe0f}']), &base, &symbol, None),
+                    &base
+                );
+                assert_eq!(cell_font_for('🚀', true, None, &base, &symbol, None), &base);
+            }
         }
 
-        // Ordinary fallback order stays ahead of platform and symbol fallbacks.
+        // Ordinary multi-entry fallback order stays ahead of platform and symbol fallbacks.
         let mut ordinary = gpui::font("Consolas");
         ordinary.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
             "SimSun".to_owned(),
+            "Kaiti SC".to_owned(),
             "Microsoft YaHei".to_owned(),
             "Segoe UI".to_owned(),
         ]));
         let symbol = text_presentation_font(&ordinary);
         let symbol_fb = symbol.fallbacks.unwrap();
         assert_eq!(symbol_fb.fallback_list()[0], "SimSun");
-        assert_eq!(symbol_fb.fallback_list()[1], "Microsoft YaHei");
+        assert_eq!(symbol_fb.fallback_list()[1], "Kaiti SC");
+        assert_eq!(symbol_fb.fallback_list()[2], "Microsoft YaHei");
         #[cfg(windows)]
         assert_eq!(
             symbol_fb.fallback_list().last().map(String::as_str),

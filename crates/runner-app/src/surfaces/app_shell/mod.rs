@@ -96,15 +96,15 @@ pub(crate) fn terminal_style_for(
     settings: &app_settings::AppSettings,
     cx: &App,
 ) -> crate::terminal::element::TerminalStyle {
-    let fallback = settings.terminal_fallback_font_family.as_deref();
+    let fallbacks = settings.terminal_fallback_font_families.as_slice();
     crate::terminal::element::TerminalStyle {
         palette: app_settings::terminal_palette(settings, theme::active_variant()),
         font: settings
             .terminal_font_family
-            .terminal_text_font(fallback, cx),
+            .terminal_text_font(fallbacks, cx),
         icon_font: settings
             .terminal_font_family
-            .terminal_icon_font(fallback, cx),
+            .terminal_icon_font(fallbacks, cx),
         font_size: settings.terminal_font_size as f32 * settings.app_zoom,
         app_zoom: settings.app_zoom,
         line_height_factor: settings.terminal_line_height,

@@ -95,6 +95,36 @@ impl<'de> Deserialize<'de> for TerminalFontFamily {
     }
 }
 
+pub const TERMINAL_FALLBACK_FONTS_MAX: usize = 8;
+
+/// Trims family names, drops blanks, keeps the first occurrence of each family,
+/// and caps the ordered list at [`TERMINAL_FALLBACK_FONTS_MAX`]. Normalization
+/// runs before the cap so dropped blanks or duplicates never push valid entries
+/// out of range.
+pub fn normalize_terminal_fallback_font_families(
+    families: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for family in families {
+        let trimmed = family.trim();
+        if trimmed.is_empty() || normalized.iter().any(|existing| existing == trimmed) {
+            continue;
+        }
+        normalized.push(trimmed.to_owned());
+        if normalized.len() == TERMINAL_FALLBACK_FONTS_MAX {
+            break;
+        }
+    }
+    normalized
+}
+
+fn deserialize_null_default_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Reserved `.` families, macOS PingFang families (#730), and bundled
 /// in-memory-only families (`JetBrainsMono Nerd Font Mono`, plus `Inter` on
 /// macOS and Windows where `add_fonts` adds it to `all_font_names()` without
@@ -124,87 +154,107 @@ impl TerminalFontFamily {
     }
 
     /// The terminal's ordinary text font chain: primary font first (or bundled
-    /// JetBrains Mono when unavailable), then the optional user-chosen fallback
-    /// family if installed and supported, then the existing platform fallbacks.
+    /// JetBrains Mono when unavailable), then installed supported user fallback
+    /// families in configured order, then the existing platform fallbacks.
     /// Does not insert bundled JetBrains Mono as an automatic fallback step for
     /// custom primary fonts; missing Nerd Font / Powerline icons use
     /// [`Self::terminal_icon_font`] instead.
-    pub fn terminal_text_font(&self, fallback: Option<&str>, cx: &gpui::App) -> Font {
+    pub fn terminal_text_font(&self, fallbacks: &[String], cx: &gpui::App) -> Font {
         let families = crate::terminal::fonts::FontFamilyCache::loaded(cx);
         let available = families.is_some_and(|families| families.all.contains(&self.0));
-        let fallback = fallback.filter(|family| {
-            families.is_some_and(|families| families.all.iter().any(|name| name == family))
-        });
-        self.resolved_terminal_text_font(fallback, available)
+        let installed: Vec<&str> = match families {
+            Some(loaded) => fallbacks
+                .iter()
+                .map(String::as_str)
+                .filter(|family| loaded.all.iter().any(|name| name == family))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.resolved_terminal_text_font(&installed, available)
     }
 
     /// The terminal's icon fallback chain for missing Nerd Font and Powerline
     /// icons when a custom installed primary font is active. Returns `None`
     /// when the resolved primary is already the bundled face.
-    pub fn terminal_icon_font(&self, fallback: Option<&str>, cx: &gpui::App) -> Option<Font> {
+    pub fn terminal_icon_font(&self, fallbacks: &[String], cx: &gpui::App) -> Option<Font> {
         let families = crate::terminal::fonts::FontFamilyCache::loaded(cx);
         let available = families.is_some_and(|families| families.all.contains(&self.0));
-        let fallback = fallback.filter(|family| {
-            families.is_some_and(|families| families.all.iter().any(|name| name == family))
-        });
-        self.resolved_terminal_icon_font(fallback, available)
+        let installed: Vec<&str> = match families {
+            Some(loaded) => fallbacks
+                .iter()
+                .map(String::as_str)
+                .filter(|family| loaded.all.iter().any(|name| name == family))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.resolved_terminal_icon_font(&installed, available)
     }
 
-    fn normalized_terminal_fallback<'a>(
+    fn normalized_terminal_fallbacks<'a>(
         &self,
-        fallback: Option<&'a str>,
+        fallbacks: &[&'a str],
         available: bool,
-    ) -> Option<&'a str> {
+    ) -> Vec<&'a str> {
         let primary = if available {
             self.0.as_str()
         } else {
             crate::terminal::fonts::BUNDLED_FONT
         };
-        fallback.filter(|family| {
-            !family.trim().is_empty()
-                && *family != primary
-                && terminal_fallback_is_supported(family)
-        })
+        let mut normalized = Vec::new();
+        for family in fallbacks {
+            let trimmed = family.trim();
+            if trimmed.is_empty()
+                || trimmed == primary
+                || !terminal_fallback_is_supported(trimmed)
+                || normalized.contains(&trimmed)
+            {
+                continue;
+            }
+            normalized.push(trimmed);
+            if normalized.len() == TERMINAL_FALLBACK_FONTS_MAX {
+                break;
+            }
+        }
+        normalized
     }
 
-    fn resolved_terminal_text_font(&self, fallback: Option<&str>, available: bool) -> Font {
-        let fallback = self.normalized_terminal_fallback(fallback, available);
-        let mut fallbacks = Vec::new();
-        if let Some(fallback) = fallback {
-            fallbacks.push(fallback.to_owned());
-        }
-        fallbacks.extend(
+    fn resolved_terminal_text_font(&self, fallbacks: &[&str], available: bool) -> Font {
+        let primary = if available {
+            self.0.as_str()
+        } else {
+            crate::terminal::fonts::BUNDLED_FONT
+        };
+        let user_fallbacks = self.normalized_terminal_fallbacks(fallbacks, available);
+        let mut chain: Vec<String> = user_fallbacks
+            .iter()
+            .map(|family| (*family).to_owned())
+            .collect();
+        chain.extend(
             runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
                 .iter()
-                .filter(|platform| Some(**platform) != fallback)
+                .filter(|platform| **platform != primary && !user_fallbacks.contains(*platform))
                 .map(|family| (*family).to_owned()),
         );
-        let mut font = font(if available {
-            self.0.clone()
-        } else {
-            crate::terminal::fonts::BUNDLED_FONT.to_owned()
-        });
-        font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+        let mut font = font(primary.to_owned());
+        font.fallbacks = Some(FontFallbacks::from_fonts(chain));
         font
     }
 
-    fn resolved_terminal_icon_font(&self, fallback: Option<&str>, available: bool) -> Option<Font> {
+    fn resolved_terminal_icon_font(&self, fallbacks: &[&str], available: bool) -> Option<Font> {
         if !available || self.0 == crate::terminal::fonts::BUNDLED_FONT {
             return None;
         }
-        let fallback = self.normalized_terminal_fallback(fallback, available);
-        let mut fallbacks = vec![crate::terminal::fonts::BUNDLED_FONT.to_owned()];
-        if let Some(fallback) = fallback {
-            fallbacks.push(fallback.to_owned());
-        }
-        fallbacks.extend(
+        let user_fallbacks = self.normalized_terminal_fallbacks(fallbacks, available);
+        let mut chain = vec![crate::terminal::fonts::BUNDLED_FONT.to_owned()];
+        chain.extend(user_fallbacks.iter().map(|family| (*family).to_owned()));
+        chain.extend(
             runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
                 .iter()
-                .filter(|platform| Some(**platform) != fallback)
+                .filter(|platform| **platform != self.0 && !user_fallbacks.contains(*platform))
                 .map(|family| (*family).to_owned()),
         );
         let mut font = font(self.0.clone());
-        font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+        font.fallbacks = Some(FontFallbacks::from_fonts(chain));
         Some(font)
     }
 
@@ -959,11 +1009,12 @@ pub struct AppSettings {
     pub dark_app_theme: DarkTheme,
     pub app_zoom: f32,
     pub terminal_font_family: TerminalFontFamily,
-    /// An optional fallback font the terminal uses for characters missing from
-    /// the primary font; `None` uses the platform's fallbacks alone. Stored as
-    /// the plain family name so the primary font's legacy-name migration cannot
-    /// rewrite it.
-    pub terminal_fallback_font_family: Option<String>,
+    /// Ordered fallback font families tried for characters missing from the
+    /// primary font before platform defaults. Empty uses platform defaults
+    /// alone. Stored as plain family names so primary font legacy migrations
+    /// cannot rewrite them.
+    #[serde(default, deserialize_with = "deserialize_null_default_vec")]
+    pub terminal_fallback_font_families: Vec<String>,
     pub terminal_font_size: u16,
     pub terminal_line_height: f32,
     pub terminal_cursor_style: TerminalCursorStyle,
@@ -1047,7 +1098,7 @@ impl Default for AppSettings {
             dark_app_theme: DarkTheme::Runner,
             app_zoom: 1.,
             terminal_font_family: TerminalFontFamily::default(),
-            terminal_fallback_font_family: None,
+            terminal_fallback_font_families: Vec::new(),
             terminal_font_size: TERMINAL_FONT_SIZE_DEFAULT,
             terminal_line_height: TERMINAL_LINE_HEIGHT_DEFAULT,
             terminal_cursor_style: TerminalCursorStyle::Block,
@@ -1137,11 +1188,21 @@ impl AppSettings {
             .get("sidebarActiveOnly")
             .or_else(|| raw.get("sidebar_active_only"))
             .and_then(serde_json::Value::as_bool);
+        let has_fallback_families = raw.get("terminalFallbackFontFamilies").is_some();
+        let legacy_fallback_family = raw
+            .get("terminalFallbackFontFamily")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         let mut settings: Self =
             serde_json::from_value(raw).with_context(|| format!("parse {}", path.display()))?;
         if !has_sidebar {
             if let Some(active_only) = legacy_active_only {
                 settings.sidebar.migrate_active_only(active_only);
+            }
+        }
+        if !has_fallback_families {
+            if let Some(family) = legacy_fallback_family {
+                settings.terminal_fallback_font_families = vec![family];
             }
         }
         settings.normalize();
@@ -1166,10 +1227,9 @@ impl AppSettings {
         self.mission_rail_width = normalize_mission_rail_width(self.mission_rail_width);
         self.file_viewer_width = normalize_file_viewer_width(self.file_viewer_width);
         self.file_tree_width = normalize_file_tree_width(self.file_tree_width);
-        self.terminal_fallback_font_family = self
-            .terminal_fallback_font_family
-            .take()
-            .filter(|family| !family.trim().is_empty());
+        self.terminal_fallback_font_families = normalize_terminal_fallback_font_families(
+            std::mem::take(&mut self.terminal_fallback_font_families),
+        );
         self.files_font_family = self
             .files_font_family
             .take()
@@ -1265,6 +1325,50 @@ impl AppSettings {
                 .unwrap_or(&[]),
             None => &self.palette_recent_places,
         }
+    }
+
+    pub fn add_terminal_fallback_font(&mut self, family: &str) -> bool {
+        let mut next =
+            normalize_terminal_fallback_font_families(self.terminal_fallback_font_families.clone());
+        let trimmed = family.trim();
+        if trimmed.is_empty()
+            || next.len() >= TERMINAL_FALLBACK_FONTS_MAX
+            || next.iter().any(|existing| existing == trimmed)
+        {
+            return false;
+        }
+        next.push(trimmed.to_owned());
+        self.terminal_fallback_font_families = next;
+        true
+    }
+
+    pub fn remove_terminal_fallback_font(&mut self, family: &str) -> bool {
+        let before = self.terminal_fallback_font_families.len();
+        self.terminal_fallback_font_families
+            .retain(|existing| existing != family);
+        let removed = self.terminal_fallback_font_families.len() != before;
+        if removed {
+            self.terminal_fallback_font_families = normalize_terminal_fallback_font_families(
+                std::mem::take(&mut self.terminal_fallback_font_families),
+            );
+        }
+        removed
+    }
+
+    pub fn move_terminal_fallback_font(&mut self, family: &str, to_index: usize) -> bool {
+        let mut next =
+            normalize_terminal_fallback_font_families(self.terminal_fallback_font_families.clone());
+        let Some(from_index) = next.iter().position(|existing| existing == family) else {
+            return false;
+        };
+        let to_index = to_index.min(next.len().saturating_sub(1));
+        if from_index == to_index {
+            return false;
+        }
+        let item = next.remove(from_index);
+        next.insert(to_index, item);
+        self.terminal_fallback_font_families = next;
+        true
     }
 
     /// The file viewer's code font: its own pick, or the terminal's; a font

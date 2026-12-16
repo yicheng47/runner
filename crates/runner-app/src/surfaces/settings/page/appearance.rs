@@ -271,7 +271,7 @@ impl NativeRoot {
         .into_any_element()
     }
 
-    pub(super) fn render_terminal_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_terminal_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let settings = self.settings(cx);
         let size = settings
             .terminal_font_size
@@ -344,14 +344,7 @@ impl NativeRoot {
                     "ui.typeface_used_by_the_embedded_terminal",
                 ))
                 .into_any_element(),
-                SettingsRow::new(
-                    crate::i18n::text("terminal.fallback_font"),
-                    div()
-                        .debug_selector(|| "SETTINGS_TERMINAL_FALLBACK_FONT".into())
-                        .child(self.settings_page.terminal_fallback_font.clone()),
-                )
-                .subtitle(crate::i18n::text("terminal.fallback_font_description"))
-                .into_any_element(),
+                self.render_terminal_fallback_row(cx),
                 SettingsRow::new(
                     crate::i18n::text("ui.font_size"),
                     ranged_stepper(

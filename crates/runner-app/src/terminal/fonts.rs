@@ -742,7 +742,7 @@ mod windows_fallback_tests {
 
     fn terminal_font(
         family: &str,
-        user_fallback: Option<&str>,
+        user_fallbacks: &[&str],
         include_bundled: bool,
         with_symbol_fallback: bool,
     ) -> gpui::Font {
@@ -750,13 +750,13 @@ mod windows_fallback_tests {
         if include_bundled {
             families.push(BUNDLED_FONT.to_owned());
         }
-        if let Some(user_fallback) = user_fallback {
-            families.push(user_fallback.to_owned());
+        for user_fallback in user_fallbacks {
+            families.push((*user_fallback).to_owned());
         }
         families.extend(
             runner_app::platform_fonts::TERMINAL_FONT_FALLBACKS
                 .iter()
-                .filter(|platform| Some(**platform) != user_fallback)
+                .filter(|platform| !user_fallbacks.contains(platform))
                 .map(|family| (*family).to_owned()),
         );
         if with_symbol_fallback {
@@ -793,8 +793,8 @@ mod windows_fallback_tests {
             let window_text_system = WindowTextSystem::new(Arc::clone(&text_system));
             let font_size = px(14.);
 
-            let consolas = terminal_font("Consolas", None, true, false);
-            let consolas_symbol = terminal_font("Consolas", None, true, true);
+            let consolas = terminal_font("Consolas", &[], true, false);
+            let consolas_symbol = terminal_font("Consolas", &[], true, true);
             let consolas_bold = consolas_symbol.clone().bold();
             let consolas_italic = consolas_symbol.clone().italic();
 
@@ -882,7 +882,7 @@ mod windows_fallback_tests {
             }
 
             // Bundled primary font never triggers fallback overrides.
-            let bundled = terminal_font(BUNDLED_FONT, None, false, true);
+            let bundled = terminal_font(BUNDLED_FONT, &[], false, true);
             assert_eq!(
                 terminal_cell_fallback_choice(
                     &window_text_system,
@@ -893,12 +893,15 @@ mod windows_fallback_tests {
                 FallbackChoice::Primary
             );
 
-            // Adding a user fallback family (e.g. SimSun) keeps bundled icon
-            // fallback intact while ordinary text — including narrow non-icon
-            // glyphs missing from Consolas — stays on Primary so DirectWrite
-            // resolves the user/platform fallback chain instead of BUNDLED_FONT.
-            let consolas_text_fallback = terminal_font("Consolas", Some("SimSun"), false, true);
-            let consolas_icon_fallback = terminal_font("Consolas", Some("SimSun"), true, true);
+            // Ordered user fallback families (e.g. [SimSun, Microsoft YaHei])
+            // keep bundled icon fallback intact while ordinary text — including
+            // narrow non-icon glyphs missing from Consolas — stays on Primary
+            // so DirectWrite resolves the ordered user/platform fallback chain
+            // instead of BUNDLED_FONT.
+            let consolas_text_fallback =
+                terminal_font("Consolas", &["SimSun", "Microsoft YaHei"], false, true);
+            let consolas_icon_fallback =
+                terminal_font("Consolas", &["SimSun", "Microsoft YaHei"], true, true);
             for icon in ["\u{e0b0}", "\u{f07c}", "\u{f418}"] {
                 assert_eq!(
                     terminal_cell_fallback_choice(
@@ -908,7 +911,7 @@ mod windows_fallback_tests {
                         icon,
                     ),
                     FallbackChoice::Bundled,
-                    "expected {icon:?} with user fallback to still fall back to bundled font"
+                    "expected {icon:?} with user fallbacks to still fall back to bundled font"
                 );
             }
             for kept in ["中", "漢", "あ", "，", "。", "✓", "❯", "⚠\u{fe0e}", "λ", "→"] {
@@ -920,7 +923,7 @@ mod windows_fallback_tests {
                         kept,
                     ),
                     FallbackChoice::Primary,
-                    "expected {kept:?} with user fallback to stay Primary"
+                    "expected {kept:?} with user fallbacks to stay Primary"
                 );
             }
 
@@ -930,7 +933,7 @@ mod windows_fallback_tests {
                 .iter()
                 .any(|name| name == "Cascadia Code")
             {
-                let cascadia = terminal_font("Cascadia Code", None, true, true);
+                let cascadia = terminal_font("Cascadia Code", &[], true, true);
                 for icon in ["\u{e0b0}", "\u{f07c}", "\u{f418}"] {
                     assert_eq!(
                         terminal_cell_fallback_choice(
@@ -959,41 +962,45 @@ mod windows_fallback_tests {
                 }
             }
 
-            // Selecting Segoe UI Emoji as the terminal fallback with the bundled
-            // primary must still keep 1-cell U+23FA (⏺) monochrome via Segoe UI
-            // Symbol (#1064), while preserving color emoji for ⏺ + U+FE0F.
-            let bundled_with_emoji =
-                terminal_font(BUNDLED_FONT, Some("Segoe UI Emoji"), false, false);
-            let bundled_symbol =
-                crate::terminal::element::text_presentation_font(&bundled_with_emoji);
-            let monochrome = probe_layout(
-                &window_text_system,
-                &bundled_symbol,
-                font_size,
-                "M\u{23fa}".into(),
-            );
-            assert!(
-                monochrome
-                    .runs
-                    .iter()
-                    .flat_map(|run| &run.glyphs)
-                    .any(|glyph| glyph.index == 1 && glyph.id != GlyphId(0) && !glyph.is_emoji),
-                "expected 1-cell U+23FA to remain monochrome even when Segoe UI Emoji is selected"
-            );
-            let color_emoji = probe_layout(
-                &window_text_system,
-                &bundled_with_emoji,
-                font_size,
-                "M\u{23fa}\u{fe0f}".into(),
-            );
-            assert!(
-                color_emoji
-                    .runs
-                    .iter()
-                    .flat_map(|run| &run.glyphs)
-                    .any(|glyph| glyph.index == 1 && glyph.id != GlyphId(0) && glyph.is_emoji),
-                "expected U+23FA + U+FE0F to retain color emoji presentation"
-            );
+            // Selecting Segoe UI Emoji anywhere in an ordered fallback list with
+            // the bundled primary must still keep 1-cell U+23FA (⏺) monochrome
+            // via Segoe UI Symbol (#1064), while preserving color emoji for ⏺ + U+FE0F.
+            for fallbacks in [
+                &["Segoe UI Emoji", "SimSun"][..],
+                &["SimSun", "Segoe UI Emoji"][..],
+            ] {
+                let bundled_with_emoji = terminal_font(BUNDLED_FONT, fallbacks, false, false);
+                let bundled_symbol =
+                    crate::terminal::element::text_presentation_font(&bundled_with_emoji);
+                let monochrome = probe_layout(
+                    &window_text_system,
+                    &bundled_symbol,
+                    font_size,
+                    "M\u{23fa}".into(),
+                );
+                assert!(
+                    monochrome
+                        .runs
+                        .iter()
+                        .flat_map(|run| &run.glyphs)
+                        .any(|glyph| glyph.index == 1 && glyph.id != GlyphId(0) && !glyph.is_emoji),
+                    "expected 1-cell U+23FA to remain monochrome even with {fallbacks:?}"
+                );
+                let color_emoji = probe_layout(
+                    &window_text_system,
+                    &bundled_with_emoji,
+                    font_size,
+                    "M\u{23fa}\u{fe0f}".into(),
+                );
+                assert!(
+                    color_emoji
+                        .runs
+                        .iter()
+                        .flat_map(|run| &run.glyphs)
+                        .any(|glyph| glyph.index == 1 && glyph.id != GlyphId(0) && glyph.is_emoji),
+                    "expected U+23FA + U+FE0F to retain color emoji with {fallbacks:?}"
+                );
+            }
         })
         .join()
         .expect("DirectWrite fallback test thread panicked");
@@ -1162,20 +1169,59 @@ mod tests {
         // Icon chain keeps bundled JetBrains Mono ahead of the user fallback for missing icons.
         assert_eq!(resolve_for(&icon_menlo, "\u{f07c}"), BUNDLED_FONT);
 
-        // Selecting Apple Color Emoji as explicit fallback must not turn 1-cell
-        // U+23FA (⏺) into a color emoji on the monochrome text-presentation path,
-        // while ⏺ + U+FE0F keeps color emoji on the base chain. Mirror GPUI's
-        // CoreText cascade construction by prepending explicit fallbacks ahead
-        // of CoreText's default cascade list.
-        let mut bundled_with_emoji = gpui::font(BUNDLED_FONT);
-        bundled_with_emoji.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
-            "Apple Color Emoji".to_owned(),
-            "Microsoft YaHei".to_owned(),
-            "sans-serif".to_owned(),
-        ]));
-        let monochrome_font = crate::terminal::element::text_presentation_font(&bundled_with_emoji);
+        // Ordered multi-entry fallbacks: swapping two installed families covering
+        // '中' switches the resolved family, and a glyph missing from entry 1
+        // falls through to entry 2 (e.g. Hangul '한' via Apple SD Gothic Neo).
         let family_key = unsafe { CFString::wrap_under_get_rule(kCTFontFamilyNameAttribute) };
         let cascade_key = unsafe { CFString::wrap_under_get_rule(kCTFontCascadeListAttribute) };
+        let build_menlo = |explicit: &[&str]| {
+            let descs: Vec<CTFontDescriptor> = explicit
+                .iter()
+                .map(|name| {
+                    new_from_attributes(&CFDictionary::from_CFType_pairs(&[(
+                        family_key.clone(),
+                        CFString::new(name).as_CFType(),
+                    )]))
+                })
+                .collect();
+            core_text::font::new_from_descriptor(
+                &new_from_attributes(&CFDictionary::from_CFType_pairs(&[
+                    (family_key.clone(), CFString::new("Menlo").as_CFType()),
+                    (
+                        cascade_key.clone(),
+                        CFArray::<CTFontDescriptor>::from_CFTypes(&descs).as_CFType(),
+                    ),
+                ])),
+                16.,
+            )
+        };
+        let second_cjk = "Kaiti SC";
+        if core_text::font::new_from_name(second_cjk, 16.)
+            .map(|font| font.family_name())
+            .as_deref()
+            == Ok(second_cjk)
+        {
+            let songti_first = build_menlo(&[fallback_family, second_cjk]);
+            let kaiti_first = build_menlo(&[second_cjk, fallback_family]);
+            assert_eq!(resolve_for(&songti_first, "中"), fallback_family);
+            assert_eq!(resolve_for(&kaiti_first, "中"), second_cjk);
+        }
+        let hangul_font = "Apple SD Gothic Neo";
+        if core_text::font::new_from_name(hangul_font, 16.)
+            .map(|font| font.family_name())
+            .as_deref()
+            == Ok(hangul_font)
+        {
+            let ordered = build_menlo(&[fallback_family, hangul_font]);
+            assert_eq!(resolve_for(&ordered, "中"), fallback_family);
+            assert_eq!(resolve_for(&ordered, "한"), hangul_font);
+        }
+
+        // Selecting Apple Color Emoji anywhere in an ordered fallback list must
+        // not turn 1-cell U+23FA (⏺) into a color emoji on the monochrome
+        // text-presentation path, while ⏺ + U+FE0F keeps color emoji on the base
+        // chain. Mirror GPUI's CoreText cascade construction by prepending
+        // explicit fallbacks ahead of CoreText's default cascade list.
         let base_ct = core_text::font::new_from_name(BUNDLED_FONT, 16.)
             .expect("registered bundled font must resolve in CoreText");
         let default_cascade = core_text::font::cascade_list_for_languages(
@@ -1204,20 +1250,36 @@ mod tests {
                 16.,
             )
         };
-        let mono_ct =
-            build_cascade_font(monochrome_font.fallbacks.as_ref().unwrap().fallback_list());
-        let color_ct = build_cascade_font(
-            bundled_with_emoji
-                .fallbacks
-                .as_ref()
-                .unwrap()
-                .fallback_list(),
-        );
-        assert_eq!(resolve_for(&color_ct, "\u{23fa}"), "Apple Color Emoji");
-        assert_ne!(resolve_for(&mono_ct, "\u{23fa}"), "Apple Color Emoji");
-        assert_eq!(
-            resolve_for(&color_ct, "\u{23fa}\u{fe0f}"),
-            "Apple Color Emoji"
-        );
+        for fallbacks in [
+            vec!["Apple Color Emoji", "Microsoft YaHei", "sans-serif"],
+            vec![
+                fallback_family,
+                "Apple Color Emoji",
+                "Microsoft YaHei",
+                "sans-serif",
+            ],
+        ] {
+            let mut bundled_with_emoji = gpui::font(BUNDLED_FONT);
+            bundled_with_emoji.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+                fallbacks.iter().map(|s| (*s).to_owned()).collect(),
+            ));
+            let monochrome_font =
+                crate::terminal::element::text_presentation_font(&bundled_with_emoji);
+            let mono_ct =
+                build_cascade_font(monochrome_font.fallbacks.as_ref().unwrap().fallback_list());
+            let color_ct = build_cascade_font(
+                bundled_with_emoji
+                    .fallbacks
+                    .as_ref()
+                    .unwrap()
+                    .fallback_list(),
+            );
+            assert_eq!(resolve_for(&color_ct, "\u{23fa}"), "Apple Color Emoji");
+            assert_ne!(resolve_for(&mono_ct, "\u{23fa}"), "Apple Color Emoji");
+            assert_eq!(
+                resolve_for(&color_ct, "\u{23fa}\u{fe0f}"),
+                "Apple Color Emoji"
+            );
+        }
     }
 }
