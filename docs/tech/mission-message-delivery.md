@@ -1,6 +1,6 @@
 # Mission message delivery: from the log to an agent's inbox
 
-Updated for #1216 on 2026-12-14. This note follows the implemented delivery path for mission members: message storage, inbox projection, terminal notification, reading and recovery. The broader [sessions and routing walkthrough](./sessions-and-routing.md) explains daemon and session ownership; [architecture §8.5](../arch/arch.md#85-delivery-model) defines the delivery model. [#1046](https://github.com/yicheng47/runner/issues/1046) adds idle-only notices, a ten-minute cap on screen-observed draft holds and cleanup of orphaned input-method compositions.
+Updated for #1604 on 2026-12-16. This note follows the implemented delivery path for mission members: message storage, inbox projection, terminal notification, reading and recovery. The broader [sessions and routing walkthrough](./sessions-and-routing.md) explains daemon and session ownership; [architecture §8.5](../arch/arch.md#85-delivery-model) defines the delivery model. [#1046](https://github.com/yicheng47/runner/issues/1046) adds idle-only notices, a ten-minute cap on screen-observed draft holds and cleanup of orphaned input-method compositions.
 
 ## 1. What delivery means
 
@@ -18,7 +18,7 @@ The notice contains a count and an instruction, not the message bodies. The agen
 | Notice submission confirmed | Terminal/runtime evidence indicates the typed notice was submitted. | The agent has read the inbox. |
 | Inbox read acknowledged | An unfiltered read printed and flushed a captured batch, then appended an acknowledgment. | The agent understood or completed the requested work. |
 
-Messages and read acknowledgments survive session stops and daemon restarts in the log. Notification attempts are temporary bookkeeping reconstructed from the remaining unread backlog. Duplicate notices are possible; exactly-once execution of the work is outside this protocol.
+Messages and read acknowledgments survive session stops and daemon restarts in the log. The dispatcher remembers which messages a confirmed notice covered for the lifetime of the receiving agent process. If A remains unread, that process gets no further reminder for A alone. A new message B can trigger one notice with a count of two. An unfiltered read then returns A and B in order.
 
 Typing into the composer is the only channel today. Native channels that avoid the composer (`PostToolUse` and `Stop` hooks while working, Claude Code's `asyncRewake` and a Codex app-server connection while idle) are not built; #1046's deleted spec records that direction at a [fixed revision](https://github.com/yicheng47/runner/blob/a23d578f1b6a07312df580f658de3a46f3f14248/docs/features/1046-hook-inbox-delivery.md#later-native-channels).
 
@@ -41,13 +41,14 @@ sequenceDiagram
     participant Reader as Reviewer's runner CLI
     Sender->>Log: Append addressed message
     Log-->>Bus: Directory watcher or fallback tail
-    Bus->>Router: New-message nudge and staged inbox count
-    Bus->>Router: caught_up publishes final batch counts
+    Bus->>Router: Stage unread count and latest addressed ID
+    Bus->>Router: caught_up publishes count and ID together
     Router->>Session: Check readiness and reserve input
     Session->>Agent: Write inbox notice
     Router->>Session: Submit Enter after delay
     Session->>Agent: Enter
     Router->>Session: Check submission evidence
+    Router->>Router: On confirmation remember the captured ID
     Agent->>Reader: runner msg read
     Reader->>Log: Capture inbox messages and prior acknowledgments
     Reader-->>Agent: Print messages and flush output
@@ -87,11 +88,11 @@ Three event surfaces have different jobs:
 
 ### Publishing a complete batch
 
-[`RouterSubscriber`](../../crates/runner-daemon/src/router/mod.rs) receives every appended event plus inbox and watermark updates. Inbox counts are staged in `projecting_unread`; only the bus's `caught_up` callback publishes the completed batch to the dispatcher. A message and its acknowledgment in the same replay batch therefore produce the final unread count before a notice is considered.
+[`RouterSubscriber`](../../crates/runner-daemon/src/router/mod.rs) receives every appended event plus inbox and watermark updates. The router stages the unread count and latest addressed message ID in `projecting_backlogs`. A watermark update keeps the latest ID from the current batch or the previous published backlog. Only the bus's `caught_up` callback publishes the pair to the dispatcher. A message and its acknowledgment in the same replay batch therefore produce the final unread count before a notice is considered.
 
 Counts are not the only trigger. For each new live message, [`message_nudge`](../../crates/runner-daemon/src/router/handlers.rs) marks its recipients in `changed_backlogs`. The batch callback dispatches those handles even if the final unread count equals its previous value. Reading message A and receiving message B in one batch can leave the count unchanged without losing B's notification trigger.
 
-The router currently retains published unread counts rather than a notified-through message watermark. The bus's `last_id` and read watermark serve the inbox/read-cursor projection; there is no implemented hook-delivery cursor.
+Message IDs increase in log order and reads are cumulative. Whenever any messages remain unread, the latest addressed ID is itself unread. A notice is due if the count is positive and that ID is newer than the subscriber's `notified_through`, which starts empty. Reading only A after a confirmed notice covered A and B leaves B unread and quiet. The backlog revision still changes on reads so an old **Deliver now** action cannot target a different batch.
 
 ## 5. Deciding whether a terminal can receive a notice
 
@@ -119,7 +120,7 @@ Draft holds come from [`SessionModel::draft_hold`](../../crates/runner-daemon/sr
 
 Every new attempt requires `Ready { idle: true }` or `Working`, checked by the dispatcher and again at reservation. `Working` is a Busy member of a runtime whose composer accepts input submitted during a turn without cancelling, restarting or corrupting that turn. Claude Code, Codex, pi, Antigravity and OpenCode qualify: Claude Code queues the notice for its next tool call, Codex and pi steer it into the running turn, and Antigravity and OpenCode consume their queued notices while the current turn continues. Older Codex versions without steer accept it for the next turn instead. Other runtimes qualify only after a live probe shows submission with the turn undisturbed; a runtime that leaves the text in its composer stays idle-only. In the 2026-11-17 probe ([run](../tests/runs/1369-mid-turn-delivery-mac.md)), Grok and Cursor did not qualify, because they processed the queued notice only after the original turn's final reply; Copilot could not be probed, since policy and authentication blocked its startup; and Trae was not tested. All four stay idle-only. A message posted during a turn to any other runtime stays queued; the existing Idle transition requests delivery when the turn ends. Every hold above still applies to a `Working` member, and redelivery of an old backlog stays idle-only. The dispatcher logs the wait as a hold, as it does the others, and posts the feed warning after two minutes only for `Unconfirmed`. A long turn is not a stall.
 
-A Return pressed in an idle member's pane marks it Busy before its agent has said anything. If no turn shows within ten seconds, `SessionModel` returns it to the state its hooks last reported and publishes Idle with source `input-timeout`, which requests delivery of the queued notice. The same applies to a confirmed delivery whose turn never reports. A turn that starts after that publishes Busy again.
+A Return pressed in an idle member's pane marks it Busy before its agent has said anything. If no turn shows within ten seconds, `SessionModel` returns it to the state its hooks last reported and publishes Idle with source `input-timeout`, which requests delivery of the queued notice. The same busy timeout applies to a confirmed delivery whose turn never reports. Returning to Idle leaves the confirmed notice covered. A turn that starts after that publishes Busy again.
 
 ## 6. Typing, submitting and confirming
 
@@ -127,8 +128,8 @@ The human and router share the PTY input path. A reservation prevents queued loc
 
 An attempt proceeds as follows:
 
-1. Reserve the delivery gate and reread the published unread count. If it is now zero, release the reservation without typing.
-2. Capture the terminal input rows, delivery generation, input revision and turn-start counter. Write the notice using `inject_reserved`.
+1. Reserve the delivery gate and capture the terminal input rows, delivery generation, input revision and turn-start counter.
+2. Recheck whether a notice is due. If so, capture the full unread count and latest addressed ID together and write the notice using `inject_reserved`. Otherwise release the reservation without typing.
 3. After the submit delay, counted from when the write returns, locate the notice in the changed input rows and send Enter through the same reservation. Release the gate immediately after this submission stage.
 4. At the confirmation deadline, compare the current snapshot with the captured one. The dispatcher continues servicing other members while this window runs.
 
@@ -139,8 +140,8 @@ The timing constants are defined in [`router/mod.rs`](../../crates/runner-daemon
 | `SUBMIT_DELAY` | 300 ms | Separate notice text from Enter, past Codex's 120 ms paste-burst window that turns an early Enter into a newline (#753, #1651). |
 | `CONFIRM_WINDOW` | 1.5 s | Wait for evidence that the notice was submitted. |
 | `INPUT_CLEAR_GRACE` | 500 ms | Recheck readiness after input-clear or readiness-change events. |
-| `REDELIVERY_INTERVAL` | 30 s | Reconcile unread backlogs. |
-| `REDELIVERY_BACKOFF` | 120 s | Space periodic retries of an unacknowledged backlog. |
+| `REDELIVERY_INTERVAL` | 30 s | Check for notices still due. |
+| `REDELIVERY_BACKOFF` | 120 s | Space idle retries of an unconfirmed notice. |
 
 ### Submission outcomes
 
@@ -148,15 +149,15 @@ The timing constants are defined in [`router/mod.rs`](../../crates/runner-daemon
 
 | Outcome | Evidence and behavior |
 | --- | --- |
-| `Confirmed` | Generation and input revision are unchanged, and a new runtime turn started or the captured notice cleared without still being tracked as unsent. The manager can publish a synthetic busy transition. |
+| `Confirmed` | The runtime reported the exact notice as its prompt, or a successful Enter was followed by a turn start or cleared input under the generation and input guards. Advance `notified_through` to the captured ID. The manager can publish a synthetic busy transition. |
 | `Unsubmitted` | Positive evidence still places the notice in input. One immediate second Enter is permitted under unchanged generation/input and human-interaction guards. If it still remains, preserve the leftover and pause new typing. |
 | `Unverified` | Evidence is ambiguous, unavailable, or local input/generation changed. This does not justify an immediate extra Enter. Preserve the unread backlog and any possible leftover for later reconciliation. |
 
-The confirmation window is evidence collection after submission, not an added delay before the agent can see the notice. Even `Confirmed` does not acknowledge any messages. Mid-turn delivery uses this existing attempt unchanged and is best-effort; it adds no confirmation requirement or retry loop. Any unconfirmed notice falls back to the tracked leftover and confirmed idle-delivery paths.
+The same rules apply at idle, mid-turn and after **Deliver now**. If B arrives during A's confirmation window, confirming A leaves B due unless a read has already covered B. Failed writes and unconfirmed attempts leave notification progress unchanged. If the runtime later reports the exact notice as its prompt, the dispatcher credits the original ID before retrying.
 
 ### A notice left in the composer
 
-A positively seen leftover prevents a second notice from being typed on top of it. Later eligible Idle/readiness events or reconciliation after backoff can try submitting that same notice again, provided the unchanged-input checks pass. These retries send only Enter. Ownership follows the composer text matching its recorded `submitted_form`, so moving the cursor keeps the notice labelled **Message not submitted**. Any person input changes the revision and prevents automatic Return. A key that changes the text turns it into the person’s draft. The pause on a positively seen leftover takes priority over the draft cap.
+A positively seen leftover prevents a second notice from being typed on top of it. Later eligible Idle/readiness events or reconciliation after backoff can try submitting that same notice again, provided the unchanged-input checks pass. These retries send only Enter and keep the ID captured when the line was typed. Ownership follows the composer text matching its recorded `submitted_form`, so moving the cursor keeps the notice labelled **Message not submitted**. Any person input changes the revision and prevents automatic Return. A key that changes the text turns it into the person’s draft. The pause on a positively seen leftover takes priority over the draft cap.
 
 A resize or redraw can make the original probe unknown. The dispatcher can release a previously seen leftover on input-clear evidence only when readiness is also `Ready`; a probe that still positively sees the text retains the pause. `ReadinessChanged` is not itself proof that input cleared. The special `SilenceIdle` handling prevents the redraw after an ignored Enter from creating a rapid retry loop.
 
@@ -176,13 +177,13 @@ The bus validates that `up_to` names a message in the sender's inbox and advance
 
 An optional `MissionReadCursor` from the already-running daemon lets the CLI start from its membership/acknowledged offset instead of rereading the whole log. Its acknowledgment offset is immediately after the acknowledged message, not after the later acknowledgment signal. The CLI folds valid newer acknowledgments in the captured batch; an unavailable cursor falls back to reading/folding the log. The cursor query does not start a daemon.
 
-Keep these positions distinct: the bus tail offset tracks projected bytes; the router replay cursor suppresses historical signal-handler effects; the member's read watermark tracks consumed inbox messages. Notification attempts advance none of the read watermarks.
+The bus tail offset tracks projected bytes. The router replay cursor suppresses historical signal-handler effects. Each member's durable read watermark records consumed messages independently of the process's in-memory notification progress.
 
 ## 8. Retry, human interaction and recovery
 
-Backlog changes request delivery without waiting for the periodic reconciliation tick. New messages may be attempted during a turn on qualifying runtimes; every other runtime waits for idle. Screen-observed drafts expire ten minutes after the last local keystroke, with the next reconciliation or eligible session event retrying delivery; a real abandoned draft can then receive the notice and be submitted with it. Pi’s native drafts and Runner’s own leftover notices never expire through this cap. Periodic redelivery reconciles every 30 seconds and on Idle, requires an idle recipient and observes the two-minute backoff since its last attempt. Readiness changes and respawn have their own retry paths; the backoff is not a universal delay on new messages. An acknowledgment that clears the backlog cancels a notice still waiting behind a readiness hold.
+Backlog changes request delivery without waiting for the periodic reconciliation tick. New messages may be attempted during a turn on qualifying runtimes; every other runtime waits for idle. Screen-observed drafts expire ten minutes after the last local keystroke, with the next reconciliation or eligible session event retrying delivery; a real abandoned draft can then receive the notice and be submitted with it. Pi’s native drafts and Runner’s own leftover notices never expire through this cap. The dispatcher checks every 30 seconds and on Idle. Periodic retries require a notice that is still due, an idle recipient and two minutes since the last attempt. Readiness changes and respawn have their own retry paths; the backoff is not a universal delay on new messages. An acknowledgment that clears the backlog cancels a notice still waiting behind a readiness hold.
 
-The receiving terminal gets its current hold from `TerminalMetadata.delivery` when it attaches or reconnects. A `router/delivery-blocked` event signals a change or clear for that session. The hold carries a count and a reason. In a mission pane, **Inbox waiting** counts unread messages. In a linked chat, **Report waiting** counts missions with applicable reports. A notice still in the composer shows **Message not submitted** with no delivery action.
+The receiving terminal gets its current hold from `TerminalMetadata.delivery` when it attaches or reconnects. A `router/delivery-blocked` event signals a change or clear for that session. The hold carries a count and a reason. In a mission pane, **Inbox waiting** shows the full unread count only while a due notice is blocked. A confirmed but unread batch alone produces no hold, warning or **Deliver now** action. In a linked chat, **Report waiting** counts missions with applicable reports. A notice still in the composer shows **Message not submitted** with no delivery action.
 
 Only an inferred draft can offer **Deliver now**. The dispatcher checks the displayed action against the current report or inbox revision. At reservation the session manager checks the session generation, terminal control, input revision, active composition, typing grace and turn policy. Native drafts, questions and approvals still block the attempt. The exception expires with the attempt, including on refusal or write failure. Normal submission may send a real draft along with the notice. Confirmation and acknowledgment follow their usual paths.
 
@@ -196,14 +197,14 @@ Human traffic joins the same inbox path through [`router/handlers.rs`](../../cra
 - `ask_human` creates a `human_question` card. The router records the original asker against the card ID.
 - `human_response` becomes a message to that recorded asker, with the question excerpt, `question_id` and `source_event`. The card's `on_behalf_of` context does not change the return address.
 
-Fresh start and reopen share [`mount_mission_router`](../../crates/runner-daemon/src/ops/mission.rs). Reopen restores the session mapping and pending questions, and sets the router's replay cursor before mounting the bus. The bus still replays the log to reconstruct inboxes and acknowledgments. Already-read history stays quiet; unread history remains eligible for notification after session readiness permits it.
+Fresh start and reopen share [`mount_mission_router`](../../crates/runner-daemon/src/ops/mission.rs). Reopen restores the session mapping and pending questions, and sets the router's replay cursor before mounting the bus. The bus still replays the log to reconstruct inboxes and acknowledgments. Already-read history stays quiet. A replacement agent process starts with no confirmed notices and gets a fresh notice for remaining unread mail once ready.
 
 There is a targeted crash repair for person signals marked `delivery: "inbox"`: if no derived message with the matching `source_event` exists, reconstruction appends the missing message. Legacy unmarked signals do not replay their side effects. This is not a transaction covering every router handler.
 
 | Boundary | Retained | Recreated or retried |
 | --- | --- | --- |
-| Desktop disconnect/reconnect | Daemon-owned sessions, bus, router and attempts. | Client snapshots and subscriptions. |
-| Session exit/respawn | Log, membership and read watermark. | Live process, startup hold and delivery-attempt state. |
+| Desktop disconnect/reconnect | Daemon-owned sessions, bus, router, attempts and notification progress. | Client snapshots and subscriptions. |
+| Session exit/respawn | Log, membership and read watermark. | Live process, startup hold, delivery attempts and notification progress. |
 | Daemon restart | Persisted mission/session data, event log and read acknowledgments. | Bus projections, router state and dispatch deadlines; session processes follow the normal resume lifecycle. |
 | Failed notification | Message bodies and unread state. | Guarded submission or later notification. |
 
@@ -222,4 +223,4 @@ Follow the path in this order:
 | [`session/state/mod.rs`](../../crates/runner-daemon/src/session/state/mod.rs), [`input_state.rs`](../../crates/runner-terminal/src/input_state.rs), [`delivery_probe.rs`](../../crates/runner-terminal/src/delivery_probe.rs) | Draft evidence, injected-input tracking and submission confirmation. |
 | [`router/tests/mod.rs`](../../crates/runner-daemon/src/router/tests/mod.rs) | Manual-clock examples of readiness holds, confirmation, retry, replay and human replies. |
 
-For a delayed message, first check that the log contains a message addressing the intended member and whether a valid `inbox_read` already covers it. Then follow the published backlog and readiness hold. Daemon lines containing `router delivery held`, `router attempt outcome=` and `router resubmitted unsent notice` distinguish a draft/approval hold, an attempted submission and recovery of a leftover. A repeated notice with no new message can be expected redelivery of an unread backlog; a confirmed notice with no read acknowledgment means attention was attempted but the inbox remains unconsumed.
+For a delayed message, first check that the log contains a message addressing the intended member and whether a valid `inbox_read` already covers it. Then follow the published backlog and readiness hold. Daemon lines containing `router delivery held`, `router attempt outcome=` and `router resubmitted unsent notice` distinguish a draft/approval hold, an attempted submission and recovery of a leftover. For a repeated notice, check for a new addressed ID, an unconfirmed attempt or a replacement process. A confirmed notice with no read acknowledgment leaves the inbox unread and quiet.

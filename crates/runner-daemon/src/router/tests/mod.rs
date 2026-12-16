@@ -27,7 +27,7 @@ struct FakeState {
     turn_started: u64,
     prompted: bool,
     extra_rows: usize,
-    ack_on_reserve: Option<Weak<Router>>,
+    on_reserve: Option<(Weak<Router>, InboxUpdate)>,
     confirmed: usize,
     rechecks: usize,
     recheck_releases: bool,
@@ -39,14 +39,22 @@ struct Fake(Mutex<FakeState>);
 impl StdinInjector for Fake {
     fn delivery_readiness(&self, session: &str) -> DeliveryReadiness {
         let state = self.0.lock().unwrap();
+        let readiness = state
+            .readiness
+            .get(session)
+            .copied()
+            .unwrap_or(DeliveryReadiness::Ready { idle: true });
         if state.reserved.contains_key(session) {
             DeliveryReadiness::InFlight
+        } else if state.unsent
+            && matches!(
+                readiness,
+                DeliveryReadiness::Ready { .. } | DeliveryReadiness::Working
+            )
+        {
+            DeliveryReadiness::Unsent
         } else {
-            state
-                .readiness
-                .get(session)
-                .copied()
-                .unwrap_or(DeliveryReadiness::Ready { idle: true })
+            readiness
         }
     }
     fn reserve_delivery(&self, session: &str) -> Result<DeliveryReservation> {
@@ -54,19 +62,7 @@ impl StdinInjector for Fake {
             self.delivery_readiness(session),
             DeliveryReadiness::Ready { .. } | DeliveryReadiness::Working
         ) {
-            let ack = {
-                let mut state = self.0.lock().unwrap();
-                state.reserved.insert(session.into(), 1);
-                state.ack_on_reserve.take()
-            };
-            if let Some(router) = ack.and_then(|router| router.upgrade()) {
-                router
-                    .state
-                    .lock()
-                    .unwrap()
-                    .unread_by_handle
-                    .insert("worker".into(), 0);
-            }
+            self.reserve(session);
             Ok(DeliveryReservation::Ready(1))
         } else {
             Ok(DeliveryReservation::Unavailable)
@@ -143,8 +139,12 @@ impl StdinInjector for Fake {
         self.0.lock().unwrap().busy += 1;
         Ok(())
     }
-    fn confirm_delivery(&self, _: &str, _: &DeliverySnapshot) {
-        self.0.lock().unwrap().confirmed += 1;
+    fn confirm_delivery(&self, _: &str, snapshot: &DeliverySnapshot) {
+        let mut state = self.0.lock().unwrap();
+        state.confirmed += 1;
+        if snapshot.input_revision == (state.revision, 0) {
+            state.unsent = false;
+        }
     }
     fn recheck_composer(&self, session: &str) {
         let mut state = self.0.lock().unwrap();
@@ -203,25 +203,25 @@ impl StdinInjector for Fake {
         {
             return None;
         }
-        let mut state = self.0.lock().unwrap();
-        state.reserved.insert(id.to_owned(), 1);
-        if let Some(router) = state
-            .ack_on_reserve
-            .take()
-            .and_then(|router| router.upgrade())
-        {
-            router
-                .state
-                .lock()
-                .unwrap()
-                .unread_by_handle
-                .insert("worker".into(), 0);
-        }
+        self.reserve(id);
         Some((1, false))
     }
 }
 
 impl Fake {
+    fn reserve(&self, session: &str) {
+        let change = {
+            let mut state = self.0.lock().unwrap();
+            state.reserved.insert(session.into(), 1);
+            state.on_reserve.take()
+        };
+        if let Some((router, update)) = change {
+            let router = router.upgrade().unwrap();
+            router.update_inbox(&update);
+            router.backlogs_projected();
+        }
+    }
+
     fn action(&self) -> String {
         let DeliveryReason::InferredDraft { action } = self.hold().unwrap().reason else {
             panic!("expected an actionable draft")
@@ -238,6 +238,7 @@ struct Fixture {
     router: Arc<Router>,
     port: Arc<Fake>,
     dispatcher: Dispatcher,
+    latest: u128,
     now: Instant,
     _dir: tempfile::TempDir,
 }
@@ -266,6 +267,7 @@ impl Fixture {
             router,
             port,
             dispatcher: Dispatcher::new(now),
+            latest: 0,
             now,
             _dir: dir,
         }
@@ -274,26 +276,60 @@ impl Fixture {
         self.dispatcher.advance(&self.router, input, self.now)
     }
     fn backlog(&mut self, count: usize) {
-        self.router
-            .state
-            .lock()
-            .unwrap()
-            .unread_by_handle
-            .insert("worker".into(), count);
+        self.latest += u128::from(count > 0);
+        self.router.state.lock().unwrap().backlogs.insert(
+            "worker".into(),
+            Backlog {
+                unread: count,
+                last_id: ulid::Ulid::from(self.latest).to_string(),
+            },
+        );
         self.tick(Some(Input::Backlog {
             handle: "worker".into(),
             initial_backlog: false,
         }));
     }
-    fn project_backlog(&self, count: usize) {
-        self.router.update_inbox(&InboxUpdate {
-            mission_id: "mission".into(),
-            role_handle: "worker".into(),
-            last_id: None,
-            watermark: None,
-            unread_count: count,
-        });
+    fn project_backlog(&mut self, count: usize) {
+        self.latest += u128::from(count > 0);
+        self.stage("worker", self.latest, count);
         self.router.backlogs_projected();
+    }
+    fn inbox_update(handle: &str, last: u128, unread_count: usize) -> InboxUpdate {
+        InboxUpdate {
+            mission_id: "mission".into(),
+            role_handle: handle.into(),
+            last_id: Some(ulid::Ulid::from(last).to_string()),
+            watermark: None,
+            unread_count,
+        }
+    }
+    fn stage(&self, handle: &str, last: u128, count: usize) {
+        self.router
+            .update_inbox(&Self::inbox_update(handle, last, count));
+    }
+    fn change_on_reserve(&self, last: u128, count: usize) {
+        self.port.0.lock().unwrap().on_reserve = Some((
+            Arc::downgrade(&self.router),
+            Self::inbox_update("worker", last, count),
+        ));
+    }
+    fn read_through(&self, handle: &str, id: u128, unread_count: usize) {
+        self.router.update_watermark(&WatermarkUpdate {
+            mission_id: "mission".into(),
+            role_handle: handle.into(),
+            watermark: ulid::Ulid::from(id).to_string(),
+            unread_count,
+        });
+    }
+    fn caught_up(&mut self) {
+        self.router.backlogs_projected();
+        self.router.dispatch_at(&mut self.dispatcher, self.now);
+    }
+    fn assert_through(&self, handle: &str, id: Option<u128>) {
+        assert_eq!(
+            self.dispatcher.notified_through(handle),
+            id.map(|n| ulid::Ulid::from(n).to_string()).as_deref()
+        );
     }
     fn session(&mut self, event: SessionDeliveryEvent) {
         self.tick(Some(Input::Session {
@@ -764,7 +800,7 @@ fn deliver_now_attempts_one_inbox_notice_without_acknowledging_the_backlog() {
     assert!(f.port.hold().is_none());
     f.after(SUBMIT_DELAY);
     assert_eq!(f.writes(), [line, "\r"]);
-    assert_eq!(f.router.state.lock().unwrap().unread_by_handle["worker"], 2);
+    assert_eq!(f.router.state.lock().unwrap().backlogs["worker"].unread, 2);
     assert_eq!(f.port.0.lock().unwrap().confirmed, 0);
     f.after(dispatch::CONFIRM_WINDOW);
     assert_eq!(f.port.0.lock().unwrap().confirmed, 1);
@@ -811,6 +847,7 @@ fn a_prompt_after_reading_the_inbox_keeps_only_the_unsubmitted_warning() {
 fn deliver_now_rejects_a_replaced_projected_or_acknowledged_inbox_and_new_input() {
     for race in [
         "replaced",
+        "replaced_on_reserve",
         "projecting",
         "ack",
         "input",
@@ -834,7 +871,8 @@ fn deliver_now_rejects_a_replaced_projected_or_acknowledged_inbox_and_new_input(
                 last_id: None,
                 watermark: None,
             }),
-            "ack" => f.port.0.lock().unwrap().ack_on_reserve = Some(Arc::downgrade(&f.router)),
+            "replaced_on_reserve" => f.change_on_reserve(2, 1),
+            "ack" => f.change_on_reserve(1, 0),
             "input" => f.port.0.lock().unwrap().revision += 1,
             "failed" => f.port.0.lock().unwrap().fail_write = true,
             "prompt" => f.readiness(DeliveryReadiness::NeedsYou),
@@ -866,20 +904,305 @@ fn input_clear_grace_is_rechecked_when_the_person_types_again() {
 }
 
 #[test]
-fn redelivery_is_idle_only_and_obeys_backoff_even_on_idle_events() {
+fn confirmed_unread_mail_stays_quiet_for_a_day_until_a_new_message_arrives() {
+    for readiness in [
+        DeliveryReadiness::Ready { idle: true },
+        DeliveryReadiness::Working,
+        DeliveryReadiness::Drafting,
+    ] {
+        let mut f = Fixture::new();
+        f.readiness(readiness);
+        f.backlog(1);
+        if readiness == DeliveryReadiness::Drafting {
+            f.click(&f.port.action());
+        }
+        f.after(SUBMIT_DELAY);
+        f.after(dispatch::CONFIRM_WINDOW);
+        f.assert_through("worker", Some(1));
+        f.readiness(DeliveryReadiness::Ready { idle: true });
+        for _ in 0..24 * 60 * 2 {
+            f.after(Duration::from_secs(30));
+            f.session(SessionDeliveryEvent::Idle);
+        }
+        f.readiness(DeliveryReadiness::Drafting);
+        f.after(Duration::from_secs(120));
+        f.after(Duration::from_secs(120));
+        assert_eq!(f.notices(), 1);
+        assert_eq!(f.writes()[1..], ["\r"]);
+        assert_eq!(f.port.0.lock().unwrap().busy, 1);
+        assert_eq!(f.router.state.lock().unwrap().backlogs["worker"].unread, 1);
+        assert_eq!(f.dispatcher.hold_reason("worker"), None);
+        assert_eq!(f.port.hold(), None);
+        assert!(f.warnings().is_empty());
+
+        f.readiness(DeliveryReadiness::Ready { idle: true });
+        f.backlog(2);
+        f.after(SUBMIT_DELAY);
+        f.after(dispatch::CONFIRM_WINDOW);
+        f.after(Duration::from_secs(120));
+        assert!(f.writes()[2].contains("2 new messages"));
+        assert_eq!(f.writes()[3..], ["\r"]);
+        f.assert_through("worker", Some(2));
+    }
+}
+
+#[test]
+fn confirming_a_covers_only_a_even_if_b_arrived_before_confirmation() {
+    for read_b in [false, true] {
+        let mut f = Fixture::new();
+        f.backlog(1);
+        f.after(SUBMIT_DELAY);
+        f.backlog(2);
+        if read_b {
+            f.read_through("worker", 2, 0);
+            f.caught_up();
+        }
+        f.after(dispatch::CONFIRM_WINDOW);
+        f.assert_through("worker", Some(1));
+        assert_eq!(f.writes().len(), 2);
+        f.after(SUBMIT_DELAY);
+        if !read_b {
+            assert!(f.writes()[2].contains("2 new messages"));
+            f.after(SUBMIT_DELAY);
+            f.after(dispatch::CONFIRM_WINDOW);
+            f.assert_through("worker", Some(2));
+            f.read_through("worker", 1, 1);
+            f.caught_up();
+            let state = f.router.state.lock().unwrap();
+            assert_eq!(state.backlogs["worker"].unread, 1);
+            assert_eq!(
+                state.backlogs["worker"].last_id,
+                ulid::Ulid::from(2u128).to_string()
+            );
+        }
+        f.after(Duration::from_secs(300));
+        f.session(SessionDeliveryEvent::Idle);
+        let expected = if read_b { 1 } else { 2 };
+        assert_eq!(f.notices(), expected);
+        assert_eq!(f.writes().len(), expected * 2);
+        assert_eq!(f.port.0.lock().unwrap().busy, expected);
+    }
+}
+
+#[test]
+fn a_batch_can_replace_a_with_b_at_the_same_count_in_either_order() {
+    for read_first in [true, false] {
+        let mut f = Fixture::new();
+        f.backlog(1);
+        f.after(SUBMIT_DELAY);
+        f.after(dispatch::CONFIRM_WINDOW);
+        f.after(SUBMIT_DELAY);
+        if read_first {
+            f.read_through("worker", 1, 0);
+            f.stage("worker", 2, 1);
+        } else {
+            f.stage("worker", 2, 2);
+            f.read_through("worker", 1, 1);
+        }
+        f.after(Duration::from_secs(120));
+        assert_eq!(f.writes().len(), 2);
+        f.caught_up();
+        assert!(f.writes()[2].contains("1 new messages"));
+        f.after(SUBMIT_DELAY);
+        f.after(dispatch::CONFIRM_WINDOW);
+        f.assert_through("worker", Some(2));
+        f.after(Duration::from_secs(120));
+        assert_eq!(f.writes()[3..], ["\r"]);
+    }
+}
+
+#[test]
+fn a_broadcast_has_independent_read_and_notification_progress() {
+    let mut f = Fixture::new();
+    f.readiness(DeliveryReadiness::Drafting);
+    f.stage("worker", 1, 1);
+    f.stage("lead", 1, 1);
+    f.caught_up();
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("lead", Some(1));
+    f.assert_through("worker", None);
+    f.read_through("lead", 1, 0);
+    f.caught_up();
+    f.readiness(DeliveryReadiness::Ready { idle: true });
+    f.session(SessionDeliveryEvent::Idle);
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.after(Duration::from_secs(300));
+    f.assert_through("worker", Some(1));
+    let state = f.router.state.lock().unwrap();
+    assert_eq!(state.backlogs["lead"].unread, 0);
+    assert_eq!(state.backlogs["worker"].unread, 1);
+    let port = f.port.0.lock().unwrap();
+    assert_eq!(
+        port.pushes
+            .iter()
+            .map(|(session, _)| session.as_str())
+            .collect::<Vec<_>>(),
+        ["L", "L", "W", "W"]
+    );
+    assert_eq!(port.confirmed, 2);
+}
+
+#[test]
+fn a_failed_notice_write_leaves_the_batch_due() {
+    let mut f = Fixture::new();
+    f.port.0.lock().unwrap().fail_write = true;
+    f.backlog(1);
+    f.assert_through("worker", None);
+    assert!(f.writes().is_empty());
+    f.port.0.lock().unwrap().fail_write = false;
+    f.after(Duration::from_secs(30));
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", Some(1));
+    f.after(Duration::from_secs(120));
+    assert_eq!(f.writes()[1..], ["\r"]);
+}
+
+#[test]
+fn clearing_a_notice_after_a_failed_enter_is_not_confirmation() {
+    let mut f = Fixture::new();
+    f.backlog(1);
+    f.port.0.lock().unwrap().fail_write = true;
+    f.after(SUBMIT_DELAY);
+    {
+        let mut state = f.port.0.lock().unwrap();
+        state.fail_write = false;
+        state.input.clear();
+    }
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", None);
+    assert_eq!(f.port.0.lock().unwrap().busy, 0);
+    f.after(Duration::from_secs(120));
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", Some(1));
+    assert_eq!(f.notices(), 2);
+    assert_eq!(f.writes()[2..], ["\r"]);
+}
+
+#[test]
+fn a_late_prompt_after_a_clear_credits_the_original_notice_before_retry() {
+    for prompted in [true, false] {
+        let mut f = Fixture::new();
+        f.backlog(1);
+        f.after(SUBMIT_DELAY);
+        f.port.0.lock().unwrap().revision += 1;
+        f.after(dispatch::CONFIRM_WINDOW);
+        f.assert_through("worker", None);
+        assert_eq!(f.port.hold(), None);
+        {
+            let mut state = f.port.0.lock().unwrap();
+            state.turn_started += 1;
+            state.prompted = prompted;
+        }
+        f.after(Duration::from_secs(120));
+        f.session(SessionDeliveryEvent::Idle);
+        f.assert_through("worker", prompted.then_some(1));
+        assert_eq!(f.writes().len(), if prompted { 2 } else { 3 });
+    }
+}
+
+#[test]
+fn a_read_before_the_guarded_retry_leaves_the_line_but_stops_enter() {
+    let mut f = Fixture::new();
+    f.port.0.lock().unwrap().sticky = true;
+    f.backlog(1);
+    f.after(SUBMIT_DELAY);
+    f.read_through("worker", 1, 0);
+    f.caught_up();
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.after(Duration::from_secs(120));
+    f.session(SessionDeliveryEvent::Idle);
+    assert_eq!(f.writes()[1..], ["\r"]);
+    assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
+    assert_eq!(f.port.hold().unwrap().count, 0);
+    assert!(f.warnings().is_empty());
+    f.assert_through("worker", None);
+}
+
+#[test]
+fn only_a_new_process_gets_a_fresh_notice_for_confirmed_unread_mail() {
+    for replace_session in [false, true] {
+        let mut f = Fixture::new();
+        f.backlog(1);
+        f.after(SUBMIT_DELAY);
+        f.after(dispatch::CONFIRM_WINDOW);
+        f.router.register_sessions(&[("worker".into(), "W".into())]);
+        f.router.dispatch_at(&mut f.dispatcher, f.now);
+        f.after(Duration::from_secs(120));
+        f.assert_through("worker", Some(1));
+        assert_eq!(f.writes().len(), 2);
+
+        if replace_session {
+            f.router
+                .register_sessions(&[("worker".into(), "W2".into())]);
+            f.router.dispatch_at(&mut f.dispatcher, f.now);
+        } else {
+            f.readiness(DeliveryReadiness::Unavailable);
+            f.session(SessionDeliveryEvent::Exited);
+            f.assert_through("worker", None);
+            f.readiness(DeliveryReadiness::Ready { idle: true });
+            f.session(SessionDeliveryEvent::Respawned);
+        }
+        f.assert_through("worker", None);
+        f.after(SUBMIT_DELAY);
+        f.after(dispatch::CONFIRM_WINDOW);
+        f.assert_through("worker", Some(1));
+        f.after(Duration::from_secs(300));
+        assert_eq!(f.notices(), 2);
+        assert_eq!(f.writes().len(), 4);
+        assert_eq!(f.port.0.lock().unwrap().confirmed, 2);
+    }
+}
+
+#[test]
+fn a_late_prompt_from_an_exited_process_cannot_cover_its_replacements_mail() {
     let mut f = Fixture::new();
     f.backlog(1);
     f.after(SUBMIT_DELAY);
+    f.readiness(DeliveryReadiness::Unavailable);
+    f.session(SessionDeliveryEvent::Exited);
+    {
+        let mut state = f.port.0.lock().unwrap();
+        state.turn_started += 1;
+        state.prompted = true;
+    }
     f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", None);
+    assert_eq!(f.port.0.lock().unwrap().busy, 0);
+    f.readiness(DeliveryReadiness::Ready { idle: true });
+    f.session(SessionDeliveryEvent::Respawned);
     f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", Some(1));
+    assert_eq!(f.writes().len(), 4);
+    assert_eq!(f.port.0.lock().unwrap().busy, 1);
+}
+
+#[test]
+fn unverified_redelivery_is_idle_only_and_obeys_backoff_even_on_idle_events() {
+    let mut f = Fixture::new();
+    f.backlog(1);
+    f.after(SUBMIT_DELAY);
+    f.port.0.lock().unwrap().unknown = true;
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", None);
+    f.after(SUBMIT_DELAY);
+    f.session(SessionDeliveryEvent::Idle);
+    assert_eq!(f.writes().len(), 2);
     f.readiness(DeliveryReadiness::Ready { idle: false });
     f.after(Duration::from_secs(120));
     assert_eq!(f.writes().len(), 2);
+    f.port.0.lock().unwrap().unknown = false;
     f.readiness(DeliveryReadiness::Ready { idle: true });
     f.session(SessionDeliveryEvent::Idle);
     assert_eq!(f.writes().len(), 3);
     f.after(SUBMIT_DELAY);
     f.session(SessionDeliveryEvent::Idle);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", Some(1));
     assert_eq!(f.writes().len(), 4);
 }
 
@@ -889,7 +1212,7 @@ fn exit_keeps_backlog_and_respawn_attempts_again_and_removal_clears_backoff() {
     f.backlog(1);
     f.readiness(DeliveryReadiness::Unavailable);
     f.session(SessionDeliveryEvent::Exited);
-    assert_eq!(f.router.state.lock().unwrap().unread_by_handle["worker"], 1);
+    assert_eq!(f.router.state.lock().unwrap().backlogs["worker"].unread, 1);
     f.readiness(DeliveryReadiness::Ready { idle: true });
     f.session(SessionDeliveryEvent::Respawned);
     assert_eq!(f.writes().len(), 2);
@@ -1300,8 +1623,15 @@ fn unsubmitted_gets_one_more_enter_then_only_enters_until_the_rows_clear() {
     f.session(SessionDeliveryEvent::InputCleared);
     f.after(dispatch::CONFIRM_WINDOW);
     assert_eq!(f.port.0.lock().unwrap().busy, 1);
+    f.assert_through("worker", Some(1));
     f.after(SUBMIT_DELAY);
     assert!(f.writes().last().unwrap().contains("2 new messages"));
+    f.port.0.lock().unwrap().sticky = false;
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", Some(2));
+    f.after(Duration::from_secs(120));
+    assert_eq!(f.writes()[5..], ["\r"]);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1658,6 +1988,32 @@ fn a_turn_reporting_the_notice_as_its_prompt_confirms_it_despite_a_key() {
 }
 
 #[test]
+fn a_late_prompt_releases_the_tracked_notice_for_the_next_mid_turn_delivery() {
+    let mut f = Fixture::new();
+    leave_unsent_notice(&mut f, Leftover::UnverifiedThenVisible);
+    f.readiness(DeliveryReadiness::Working);
+    {
+        let mut state = f.port.0.lock().unwrap();
+        state.unsent = true;
+        state.turn_started += 1;
+        state.prompted = true;
+        state.sticky = false;
+    }
+    assert_eq!(f.port.delivery_readiness("W"), DeliveryReadiness::Unsent);
+    f.backlog(2);
+    f.assert_through("worker", Some(1));
+    assert_eq!(f.port.0.lock().unwrap().confirmed, 1);
+    assert_eq!(f.port.0.lock().unwrap().busy, 0);
+    assert_eq!(f.block_reason(), None);
+    assert!(f.writes()[2].contains("2 new messages"));
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", Some(2));
+    assert_eq!(f.writes()[3..], ["\r"]);
+    assert_eq!(f.port.0.lock().unwrap().confirmed, 2);
+}
+
+#[test]
 fn a_prompt_reported_after_the_check_releases_a_notice_the_tracker_never_held() {
     let mut f = Fixture::new();
     f.port.0.lock().unwrap().sticky = true;
@@ -1666,6 +2022,8 @@ fn a_prompt_reported_after_the_check_releases_a_notice_the_tracker_never_held() 
     f.port.0.lock().unwrap().revision += 1;
     f.after(dispatch::CONFIRM_WINDOW);
     assert_eq!(f.port.0.lock().unwrap().confirmed, 0, "unverified");
+    f.assert_through("worker", None);
+    f.backlog(2);
     f.tick(None);
     assert_eq!(f.block_reason(), Some(DeliveryReason::Unsubmitted));
     {
@@ -1674,6 +2032,16 @@ fn a_prompt_reported_after_the_check_releases_a_notice_the_tracker_never_held() 
         state.prompted = true;
     }
     f.session(SessionDeliveryEvent::Idle);
+    assert_eq!(f.block_reason(), None);
+    f.assert_through("worker", Some(1));
+    f.after(SUBMIT_DELAY);
+    assert!(f.writes()[2].contains("2 new messages"));
+    f.port.0.lock().unwrap().sticky = false;
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", Some(2));
+    f.after(Duration::from_secs(120));
+    assert_eq!(f.writes()[3..], ["\r"]);
     assert_eq!(f.block_reason(), None);
 }
 
@@ -1783,23 +2151,11 @@ fn live_and_reconstructed_pending_counts_include_orphaned_cards() {
 #[test]
 fn a_replayed_ack_is_projected_before_any_notification_can_start() {
     let mut f = Fixture::new();
-    f.router.update_inbox(&InboxUpdate {
-        mission_id: "mission".into(),
-        role_handle: "worker".into(),
-        last_id: None,
-        watermark: None,
-        unread_count: 1,
-    });
+    f.stage("worker", 1, 1);
     f.session(SessionDeliveryEvent::Idle);
     assert!(f.writes().is_empty());
-    f.router.update_watermark(&WatermarkUpdate {
-        mission_id: "mission".into(),
-        role_handle: "worker".into(),
-        watermark: "ack".into(),
-        unread_count: 0,
-    });
-    f.router.backlogs_projected();
-    f.router.dispatch_at(&mut f.dispatcher, f.now);
+    f.read_through("worker", 1, 0);
+    f.caught_up();
     f.after(Duration::from_secs(120));
     assert!(f.writes().is_empty());
 }
@@ -2076,9 +2432,23 @@ fn legacy_typed_answer_and_human_said_logs_replay_without_new_messages() {
 }
 
 #[test]
+fn a_notice_captures_both_the_count_and_id_after_reservation() {
+    let mut f = Fixture::new();
+    f.change_on_reserve(2, 2);
+    f.backlog(1);
+    assert!(f.writes()[0].contains("2 new messages"));
+    f.router.dispatch_at(&mut f.dispatcher, f.now);
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.assert_through("worker", Some(2));
+    f.after(Duration::from_secs(120));
+    assert_eq!(f.writes()[1..], ["\r"]);
+}
+
+#[test]
 fn an_ack_during_reservation_cancels_the_attempt_before_typing() {
     let mut f = Fixture::new();
-    f.port.0.lock().unwrap().ack_on_reserve = Some(Arc::downgrade(&f.router));
+    f.change_on_reserve(1, 0);
     f.backlog(1);
     assert!(f.writes().is_empty());
     assert!(f.port.0.lock().unwrap().reserved.is_empty());
@@ -2198,23 +2568,17 @@ fn addressed_members_alone_receive_notifications_on_the_manual_clock() {
         let now = Instant::now();
         let mut dispatcher = Dispatcher::new(now);
         for handle in &expected {
-            router
-                .state
-                .lock()
-                .unwrap()
-                .unread_by_handle
-                .insert((*handle).into(), 1);
+            router.update_inbox(&InboxUpdate {
+                mission_id: "mission".into(),
+                role_handle: (*handle).into(),
+                last_id: Some(event.id.clone()),
+                watermark: None,
+                unread_count: 1,
+            });
         }
-        for handle in notified {
-            dispatcher.advance(
-                &router,
-                Some(Input::Backlog {
-                    handle,
-                    initial_backlog: false,
-                }),
-                now,
-            );
-        }
+        router.backlogs_projected();
+        port.0.lock().unwrap().clock = Some(now);
+        router.dispatch_at(&mut dispatcher, now);
         dispatcher.advance(&router, None, now + SUBMIT_DELAY);
         let state = port.0.lock().unwrap();
         let notifications = state

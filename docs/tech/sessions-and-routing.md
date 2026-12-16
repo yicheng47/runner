@@ -346,7 +346,7 @@ sequenceDiagram
 
 **Projecting.** A member's inbox contains messages from other senders addressed to that member, including broadcasts. Signals themselves are excluded. `RoleInbox` stores matching IDs and offsets, a read index, a watermark, and a membership start offset. Unread is the matched tail after the read index. Join/remove signals change broadcast membership in log order; a newly added member's subscription starts after its join. The mission-local roster and those log boundaries are what matter, not a later crew edit.
 
-**Batch boundary.** `RouterSubscriber` stages inbox counts in `projecting_unread`. Only `BusEmitter::caught_up` publishes the completed batch to the dispatcher. If a message and its acknowledgment are both in an initial replay batch, the router sees the final unread count before deciding to type a notice. It does not act on a transient count between those entries.
+**Batch boundary.** `RouterSubscriber` stages each member's unread count and latest addressed ID together in `projecting_backlogs`. A watermark update retains the latest known ID. Only `BusEmitter::caught_up` publishes the completed batch to the dispatcher. If a message and its acknowledgment are both in an initial replay batch, the router sees the final unread count before deciding to type a notice. It does not act on a transient count between those entries.
 
 ### Reading is the acknowledgment
 
@@ -362,11 +362,11 @@ The bus accepts an ack only when `up_to` is a valid message ID in that member's 
 
 The CLI can fetch an optional `MissionReadCursor` from the already-running daemon to avoid rereading the whole log. That snapshot contains the membership start offset, acknowledged message ID, and offset immediately **after the acknowledged message**. It does not point after the later acknowledgment signal. The CLI folds newer valid acks from its captured batch; an unavailable cursor falls back to a log fold with the same semantics. This query cannot auto-start the daemon.
 
-Keep the three cursors separate when reading the code: the bus's tail offset says which bytes it projected; the router's replay cursor suppresses historical handler effects; a member's watermark says which inbox messages it read. A notification attempt advances none of those read watermarks.
+The bus's tail offset tracks projected bytes. The router's replay cursor suppresses historical handler effects. A member's read watermark records which inbox messages it read. Only the dispatcher tracks how far a confirmed notice reached for the current agent process.
 
 ## 5. What the router actually delivers
 
-[`Router`](../../crates/runner-daemon/src/router/mod.rs) owns the handle-to-session map, pending human questions, replay cursor and published unread counts. [`Dispatcher`](../../crates/runner-daemon/src/router/dispatch.rs) owns per-recipient notification attempts, deadlines, backoff and blocked state. Its single driver thread receives backlog changes and session readiness events, or wakes at the next deadline. It copies router state before calling the session-manager port, so it does not hold the router mutex through a manager operation.
+[`Router`](../../crates/runner-daemon/src/router/mod.rs) owns the handle-to-session map, pending human questions, replay cursor and published inbox counts and IDs. [`Dispatcher`](../../crates/runner-daemon/src/router/dispatch.rs) owns per-recipient notification attempts, deadlines, backoff and blocked state. Its single driver thread receives backlog changes and session readiness events, or wakes at the next deadline. It copies router state before calling the session-manager port, so it does not hold the router mutex through a manager operation.
 
 The message body stays in the log. The injected text is just:
 
@@ -374,7 +374,7 @@ The message body stays in the log. The injected text is just:
 [inbox] 3 new messages — run `runner msg read` to view.
 ```
 
-One notice can cover several messages. There is no in-memory queue of message bodies that must be transferred exactly once into the agent's prompt. Pending notices are derived from unread backlog and can be recreated.
+One notice can cover several messages. A notice is due whenever the member has unread mail beyond the latest confirmed notice for this agent process. Because reads are cumulative, the dispatcher needs only a positive unread count and a latest addressed ID past `notified_through`. Reconnecting the client preserves this position.
 
 ### The readiness gate
 
@@ -395,19 +395,19 @@ The router asks `StdinInjector`, implemented by `SessionManager`. Readiness is c
 
 Startup is its own gate in [`manager/startup.rs`](../../crates/runner-daemon/src/session/manager/startup.rs). Hook-backed startup waits for suitable ready/idle evidence, including an outcome when an initial turn is pending. Output fallback requires output to have begun, a startup grace, and a quiet interval. Brief startup silence alone must not insert a message into an agent that is still initializing.
 
-An initial notification can be attempted while the agent is busy if the other gates permit it. Periodic **redelivery** of an unacknowledged backlog is idle-only: the dispatcher reconciles every 30 seconds and on Idle, with a two-minute backoff since its last attempt. Readiness changes and respawn have their own wake paths; the backoff is not a blanket delay on newly arrived messages.
+An initial notification can be attempted while the agent is busy if the other gates permit it. Periodic retries of unconfirmed notices are idle-only. The dispatcher reconciles every 30 seconds and on Idle, with a two-minute backoff since its last attempt. Readiness changes and respawn have their own wake paths; the backoff is not a blanket delay on newly arrived messages.
 
 ### Submit, confirm, and retry
 
-1. Reserve the session's delivery generation, recheck that unread messages remain, and capture terminal rows, input revision and turn-start counter.
-2. Write the notice. Keep the reservation until the scheduled Enter, 300 ms later in this revision.
+1. Reserve the session's delivery generation and capture terminal rows, input revision and turn-start counter.
+2. Recheck that a notice is due and capture its full unread count and latest addressed ID together. Write the notice and retain the reservation until the scheduled Enter 300 ms later.
 3. Send Enter through the same reservation and release the gate. Wait a 1.5-second confirmation window without holding up user input or other members.
 4. Compare the terminal probe and runtime evidence. An unchanged generation/input revision plus a new turn-start counter or a cleared notice is `Confirmed`. The manager can publish a synthetic busy transition for that wake.
 5. If the notice is positively still in the input, attempt one more Enter only under the unchanged-input guards. If it remains, mark `Unsubmitted`, pause, and wait for the input to clear. Unknown evidence or intervening local input is `Unverified` and does not justify another Enter.
 
-These outcomes describe terminal submission, not message consumption. Even `Confirmed` leaves the inbox unread until `runner msg read` acknowledges it. An agent can ignore a notice, or successfully read a message and then fail to act on it. The protocol records read progress; it does not claim exactly-once task execution.
+`Confirmed` advances notification progress through the captured ID, including after mid-turn delivery or **Deliver now**. A guarded Enter retry or a late runtime report identifying the exact notice as its prompt still covers only that original ID. The inbox stays unread until `runner msg read` acknowledges it. If B arrives while A is being confirmed, B can still trigger a notice counting both messages.
 
-Blocked notices surface through `router/delivery-blocked` for drafts, human interaction, or an unsubmitted notice. A stopped subscriber retains its backlog and gets a queued-until-resume warning once in the live stop cycle; initial reconstruction avoids repeating that warning for already-stopped sessions. A respawn clears the old attempt state and asks the new process to receive its backlog after startup readiness.
+A due notice blocked by a draft or human interaction surfaces through `router/delivery-blocked`. An unsubmitted line in the composer keeps its warning. Confirmed unread mail alone produces no warning, pill or action. A stopped subscriber retains its backlog and gets a queued-until-resume warning once in the live stop cycle; initial reconstruction avoids repeating that warning for already-stopped sessions. A respawn discards old attempts and notification progress. Once ready, the new process gets a fresh notice for remaining unread mail.
 
 ### Human messages and questions join the same path
 
@@ -454,7 +454,7 @@ The existing tests make useful executable explanations:
 | Does one member exiting stop the whole mission? What if other members are still spawning? | [`manager/tests/mission_lifecycle.rs`](../../crates/runner-daemon/src/session/manager/tests/mission_lifecycle.rs) |
 | Which launch inputs survive a role edit, and how does Restart differ? | [`manager/tests/launch_definition.rs`](../../crates/runner-daemon/src/session/manager/tests/launch_definition.rs), [`manager/tests/resume.rs`](../../crates/runner-daemon/src/session/manager/tests/resume.rs) |
 | Can a message plus ack in the same replay batch cause a stale notice? | `a_replayed_ack_is_projected_before_any_notification_can_start` in [`router/tests/mod.rs`](../../crates/runner-daemon/src/router/tests/mod.rs) |
-| Can delayed Enter affect a human draft, or get repeated indefinitely? | `unsubmitted_gets_exactly_one_more_enter_then_pauses_until_the_rows_clear` and `an_unknown_probe_or_local_input_is_unverified_and_never_gets_a_second_enter` in the router tests. |
+| Can delayed Enter affect a human draft, or get repeated indefinitely? | `unsubmitted_gets_one_more_enter_then_only_enters_until_the_rows_clear` and `an_unknown_probe_or_local_input_is_unverified_and_never_gets_a_second_enter` in the router tests. |
 | Does a message arriving between read capture and ack disappear? | `captured_batch_does_not_ack_messages_arriving_before_its_ack` in [`runner-cli/src/msg.rs`](../../crates/runner-cli/src/msg.rs) |
 | Are replayed inboxes and optimized read cursors equivalent to live projection? | Membership/cursor cases in [`event_bus/mod.rs`](../../crates/runner-daemon/src/event_bus/mod.rs), and `stale_cursor_and_log_fallback_match_with_join_and_stale_acks` in the CLI message tests. |
 | What if the daemon exits between a human response and its message? | `restart_repairs_the_gap_between_a_person_signal_and_its_message_once` in the router tests. |

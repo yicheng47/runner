@@ -7,8 +7,8 @@ use runner_core::model::{EventDraft, SignalType};
 use runner_terminal::delivery_probe::{InputProbe, ProbeState};
 
 use super::{
-    DeliveryPolicy, DeliveryReadiness, DeliveryReservation, DeliverySnapshot, Indicator, Router,
-    SessionDeliveryEvent, SUBMIT_DELAY,
+    Backlog, DeliveryPolicy, DeliveryReadiness, DeliveryReservation, DeliverySnapshot, Indicator,
+    Router, SessionDeliveryEvent, SUBMIT_DELAY,
 };
 
 const REDELIVERY_INTERVAL: Duration = Duration::from_secs(30);
@@ -34,21 +34,32 @@ pub(crate) enum Input {
 }
 
 struct Attempt {
+    through: String,
     token: u64,
     deadline: Instant,
     snapshot: Option<DeliverySnapshot>,
     probe: InputProbe,
-    submitted: bool,
-    second_enter: bool,
+    enter: Enter,
+}
+
+#[derive(PartialEq, Eq)]
+enum Enter {
+    Pending,
+    Failed,
+    Sent,
+    Retried,
 }
 
 /// A notice whose attempt ended without confirmation and may still sit in the composer;
 /// `seen` once the probe has found it there, `tracked` once the input tracker has.
 struct Unsent {
+    through: String,
     snapshot: DeliverySnapshot,
     probe: InputProbe,
     seen: bool,
     tracked: bool,
+    // A clear can precede the runtime's prompt report. Keep the ID without holding the composer.
+    released: bool,
 }
 
 struct Hold {
@@ -57,8 +68,10 @@ struct Hold {
     warned: bool,
 }
 
+#[derive(Default)]
 struct Subscriber {
     session_id: String,
+    notified_through: Option<String>,
     wanted: bool,
     attempt: Option<Attempt>,
     retry: Option<Instant>,
@@ -89,6 +102,11 @@ impl Dispatcher {
     }
 
     #[cfg(test)]
+    pub(super) fn notified_through(&self, handle: &str) -> Option<&str> {
+        self.subscribers.get(handle)?.notified_through.as_deref()
+    }
+
+    #[cfg(test)]
     pub(crate) fn hold_reason(&self, handle: &str) -> Option<DeliveryReadiness> {
         self.subscribers
             .get(handle)?
@@ -108,35 +126,32 @@ impl Dispatcher {
             let state = router.state.lock().unwrap();
             (
                 state.session_by_handle.clone(),
-                state.unread_by_handle.clone(),
+                state.backlogs.clone(),
                 state.backlog_revision.clone(),
             )
         };
         self.subscribers.retain(|handle, subscriber| {
-            if sessions.get(handle) == Some(&subscriber.session_id) {
-                return true;
+            let Some(session_id) = sessions.get(handle) else {
+                Self::clear(router, handle, subscriber);
+                return false;
+            };
+            if session_id != &subscriber.session_id {
+                Self::clear(router, handle, subscriber);
+                *subscriber = Subscriber {
+                    session_id: session_id.clone(),
+                    wanted: true,
+                    ..Default::default()
+                };
             }
-            Self::clear(router, handle, subscriber);
-            false
+            true
         });
         for (handle, session_id) in sessions {
+            // Wait for the backlog input so initial replay can seed the warning state.
             self.subscribers
-                .entry(handle.clone())
+                .entry(handle)
                 .or_insert_with(|| Subscriber {
                     session_id,
-                    // Wait for the backlog input so initial replay can seed the warning state.
-                    wanted: false,
-                    attempt: None,
-                    retry: None,
-                    last_attempt: None,
-                    warned: false,
-                    indicator: Indicator::default(),
-                    unsent: None,
-                    pause_check: None,
-                    input_cleared: false,
-                    nudged: false,
-                    hold: None,
-                    mid_turn: false,
+                    ..Default::default()
                 });
         }
         let mut reconcile = now >= self.redelivery;
@@ -160,7 +175,7 @@ impl Dispatcher {
                 initial_backlog,
             }) => {
                 if let Some(subscriber) = self.subscribers.get_mut(&handle) {
-                    subscriber.wanted = backlogs.get(&handle).copied().unwrap_or(0) > 0;
+                    subscriber.wanted = subscriber.due(backlogs.get(&handle)).is_some();
                     if initial_backlog
                         && subscriber.wanted
                         && router.injector.delivery_readiness(&subscriber.session_id)
@@ -217,14 +232,11 @@ impl Dispatcher {
                                 log::info!("router attempt outcome=Unverified mission={} session={session_id} runtime={} reason={event:?}", router.mission_id, attempt.snapshot.as_ref().map(|s| s.runtime.as_str()).unwrap_or("unknown"));
                                 router.injector.finish_delivery(&session_id, attempt.token);
                             }
-                            subscriber.unsent = None;
-                            subscriber.mid_turn = false;
-                            subscriber.pause_check = None;
-                            subscriber.input_cleared = false;
-                            subscriber.nudged = false;
-                            subscriber.wanted = true;
-                            subscriber.retry = None;
-                            subscriber.warned = false;
+                            *subscriber = Subscriber {
+                                session_id: session_id.clone(),
+                                wanted: true,
+                                ..Default::default()
+                            };
                         }
                         SessionDeliveryEvent::ReadinessChanged => {
                             subscriber.retry = Some(now + INPUT_CLEAR_GRACE);
@@ -243,39 +255,15 @@ impl Dispatcher {
             return None;
         }
         for (handle, subscriber) in &mut self.subscribers {
-            if let Some((_, action)) = requested
-                .as_ref()
-                .filter(|(id, _)| id == &subscriber.session_id)
-            {
-                let revision = revisions.get(handle).copied().unwrap_or_default();
-                if let Some(input) = subscriber.indicator.take(action, revision) {
-                    let policy = subscriber.policy();
-                    if let Some((token, mid_turn)) =
-                        router
-                            .injector
-                            .reserve_now(&subscriber.session_id, policy, input)
-                    {
-                        Self::start_notice(
-                            router,
-                            handle,
-                            subscriber,
-                            token,
-                            mid_turn,
-                            Some(revision),
-                            now,
-                        );
-                    }
-                }
-                continue;
-            }
-            let unread = backlogs.get(handle).copied().unwrap_or(0);
+            let backlog = backlogs.get(handle);
+            let unread = backlog.map_or(0, |b| b.unread);
             if subscriber.retry.is_some_and(|deadline| now >= deadline) {
                 subscriber.retry = None;
             }
             if let Some(mut attempt) = subscriber.attempt.take() {
                 if now < attempt.deadline {
                     subscriber.attempt = Some(attempt);
-                } else if !attempt.submitted {
+                } else if attempt.enter == Enter::Pending {
                     if let Some(current) = router.injector.delivery_snapshot(&subscriber.session_id)
                     {
                         attempt.probe.locate(&current.rows);
@@ -288,7 +276,11 @@ impl Dispatcher {
                     router
                         .injector
                         .finish_delivery(&subscriber.session_id, attempt.token);
-                    attempt.submitted = true;
+                    attempt.enter = if matches!(submitted, Ok(true)) {
+                        Enter::Sent
+                    } else {
+                        Enter::Failed
+                    };
                     attempt.deadline = now + CONFIRM_WINDOW;
                     if let Err(error) = submitted {
                         log::warn!(
@@ -323,9 +315,14 @@ impl Dispatcher {
                         "Confirmed"
                     } else if !unchanged {
                         "Unverified"
-                    } else if turn_started || (state == ProbeState::Cleared && !unsent) {
+                    } else if attempt.enter != Enter::Failed
+                        && (turn_started || (state == ProbeState::Cleared && !unsent))
+                    {
                         "Confirmed"
-                    } else if (state == ProbeState::Present || unsent) && !attempt.second_enter {
+                    } else if (state == ProbeState::Present || unsent)
+                        && attempt.enter != Enter::Retried
+                        && subscriber.due(backlog).is_some()
+                    {
                         let retried = attempt.snapshot.as_ref().is_some_and(|snapshot| {
                             matches!(
                                 router.injector.resubmit(
@@ -337,7 +334,7 @@ impl Dispatcher {
                             )
                         });
                         if retried {
-                            attempt.second_enter = true;
+                            attempt.enter = Enter::Retried;
                             attempt.deadline = now + CONFIRM_WINDOW;
                             subscriber.attempt = Some(attempt);
                             continue;
@@ -375,6 +372,7 @@ impl Dispatcher {
                         .unwrap_or("unknown");
                     log::info!("router attempt outcome={outcome} mission={} session={} handle=@{handle} runtime={runtime}", router.mission_id, subscriber.session_id);
                     if outcome == "Confirmed" {
+                        subscriber.notified_through = Some(attempt.through);
                         if let Some(snapshot) = &attempt.snapshot {
                             router
                                 .injector
@@ -396,9 +394,11 @@ impl Dispatcher {
                         Self::hold(router, handle, subscriber, None, unread, now);
                     } else if let Some(snapshot) = attempt.snapshot {
                         subscriber.unsent = Some(Unsent {
+                            through: attempt.through,
                             snapshot,
                             probe: attempt.probe,
                             seen: false,
+                            released: false,
                             tracked: unsent || current.as_ref().is_some_and(|current| current.held),
                         });
                         subscriber.pause_check = Some(now + CONFIRM_WINDOW);
@@ -425,7 +425,7 @@ impl Dispatcher {
                     current.generation == unsent.snapshot.generation
                         && current.turn_started != unsent.snapshot.turn_started
                 });
-                if state == ProbeState::Present {
+                if !unsent.released && state == ProbeState::Present {
                     unsent.seen = true;
                     subscriber.input_cleared = false;
                 }
@@ -434,7 +434,7 @@ impl Dispatcher {
                 // As for reports, a turn that reported the notice as its prompt, or whose notice
                 // the tracker let go of, took it (#1225).
                 let prompted = current.as_ref().is_some_and(|current| current.prompted);
-                let gone = (started && (prompted || (unsent.tracked && !tracked)))
+                unsent.released |= (started && (prompted || (unsent.tracked && !tracked)))
                     || (state == ProbeState::Cleared && !tracked)
                     || (state == ProbeState::Unknown
                         && unsent.seen
@@ -445,14 +445,14 @@ impl Dispatcher {
                                 | DeliveryReadiness::Working
                                 | DeliveryReadiness::Unconfirmed
                         ));
-                if !gone && (unsent.seen || tracked) {
+                if !unsent.released && (unsent.seen || tracked) {
                     // Typing again would stack a second notice on this one (#753).
                     let opportunity = subscriber.retry.is_none()
                         && (std::mem::take(&mut subscriber.nudged)
                             || (reconcile && backoff_passed));
                     if opportunity
                         && own
-                        && unread > 0
+                        && subscriber.due(backlog).is_some()
                         && matches!(
                             readiness,
                             DeliveryReadiness::Ready { .. }
@@ -473,12 +473,12 @@ impl Dispatcher {
                                     subscriber.last_attempt = Some(now);
                                     subscriber.pause_check = None;
                                     subscriber.attempt = Some(Attempt {
+                                        through: unsent.through,
                                         token: current.generation,
                                         deadline: now + CONFIRM_WINDOW,
                                         snapshot: Some(current),
                                         probe: unsent.probe,
-                                        submitted: true,
-                                        second_enter: true,
+                                        enter: Enter::Retried,
                                     });
                                     continue;
                                 }
@@ -496,28 +496,62 @@ impl Dispatcher {
                         router,
                         handle,
                         subscriber,
-                        (unread > 0).then_some(DeliveryReadiness::Unsent),
+                        subscriber.due(backlog).map(|_| DeliveryReadiness::Unsent),
                         unread,
                         now,
                     );
                     continue;
                 }
-                if !gone {
+                if started && prompted {
+                    log::info!(
+                        "router attempt outcome=ConfirmedLate mission={} session={} handle=@{handle} runtime={}",
+                        router.mission_id, subscriber.session_id, unsent.snapshot.runtime
+                    );
+                    router
+                        .injector
+                        .confirm_delivery(&subscriber.session_id, &unsent.snapshot);
+                    subscriber.notified_through = Some(unsent.through);
+                } else if !unsent.released || unread > 0 {
                     subscriber.unsent = Some(unsent);
                 }
-                subscriber.pause_check = None;
-                if subscriber
-                    .hold
-                    .as_ref()
-                    .is_some_and(|hold| hold.reason == DeliveryReadiness::Unsent)
+                if subscriber.pause_check.take().is_some()
+                    && subscriber
+                        .hold
+                        .as_ref()
+                        .is_some_and(|hold| hold.reason == DeliveryReadiness::Unsent)
                 {
                     Self::hold(router, handle, subscriber, None, unread, now);
                 }
             }
             subscriber.nudged = false;
-            if unread == 0 {
+            if subscriber.due(backlog).is_none() {
                 subscriber.wanted = false;
                 Self::hold(router, handle, subscriber, None, 0, now);
+                continue;
+            }
+            if let Some((_, action)) = requested
+                .as_ref()
+                .filter(|(id, _)| id == &subscriber.session_id)
+            {
+                let revision = revisions.get(handle).copied().unwrap_or_default();
+                if let Some(input) = subscriber.indicator.take(action, revision) {
+                    let policy = subscriber.policy();
+                    if let Some((token, mid_turn)) =
+                        router
+                            .injector
+                            .reserve_now(&subscriber.session_id, policy, input)
+                    {
+                        Self::start_notice(
+                            router,
+                            handle,
+                            subscriber,
+                            token,
+                            mid_turn,
+                            Some(revision),
+                            now,
+                        );
+                    }
+                }
                 continue;
             }
             if reconcile && subscriber.attempt.is_none() && !subscriber.wanted && backoff_passed {
@@ -593,13 +627,13 @@ impl Dispatcher {
         }
         let mut deadline = self.redelivery;
         for (handle, subscriber) in &mut self.subscribers {
-            let unread = backlogs.get(handle).copied().unwrap_or_default();
+            let unread = subscriber.due(backlogs.get(handle)).map_or(0, |b| b.unread);
             let port = router.injector.as_ref();
             let id = &subscriber.session_id;
             let resubmitting = subscriber
                 .attempt
                 .as_ref()
-                .is_some_and(|attempt| attempt.second_enter)
+                .is_some_and(|attempt| attempt.enter == Enter::Retried)
                 && subscriber
                     .indicator
                     .published
@@ -661,41 +695,39 @@ impl Dispatcher {
         requested_revision: Option<u64>,
         now: Instant,
     ) {
-        let (unread, stale) = {
+        let snapshot = router.injector.delivery_snapshot(&subscriber.session_id);
+        let due = {
             let state = router.state.lock().unwrap();
-            let unread = state
-                .unread_by_handle
-                .get(handle)
-                .copied()
-                .unwrap_or_default();
-            let stale = requested_revision.is_some_and(|revision| {
-                state
-                    .backlog_revision
-                    .get(handle)
-                    .copied()
-                    .unwrap_or_default()
-                    != revision
-                    || state.projecting_unread.contains_key(handle)
-                    || state.changed_backlogs.contains(handle)
-                    || state.session_by_handle.get(handle) != Some(&subscriber.session_id)
-                    || subscriber
-                        .indicator
-                        .published
-                        .as_ref()
-                        .is_none_or(|hold| hold.count != unread)
-            });
-            (unread, stale)
+            let due = subscriber.due(state.backlogs.get(handle));
+            if due.is_none() {
+                subscriber.wanted = false;
+            }
+            due.filter(|backlog| {
+                state.session_by_handle.get(handle) == Some(&subscriber.session_id)
+                    && requested_revision.is_none_or(|revision| {
+                        state
+                            .backlog_revision
+                            .get(handle)
+                            .copied()
+                            .unwrap_or_default()
+                            == revision
+                            && !state.projecting_backlogs.contains_key(handle)
+                            && !state.changed_backlogs.contains(handle)
+                            && subscriber
+                                .indicator
+                                .published
+                                .as_ref()
+                                .is_some_and(|hold| hold.count == backlog.unread)
+                    })
+            })
+            .cloned()
         };
-        if unread == 0 || stale {
+        let Some(Backlog { unread, last_id }) = due else {
             router
                 .injector
                 .finish_delivery(&subscriber.session_id, token);
-            if unread == 0 {
-                subscriber.wanted = false;
-            }
             return;
-        }
-        let snapshot = router.injector.delivery_snapshot(&subscriber.session_id);
+        };
         let body = format!("[inbox] {unread} new messages — run `runner msg read` to view.");
         match router
             .injector
@@ -707,6 +739,7 @@ impl Dispatcher {
                 subscriber.last_attempt = Some(now);
                 subscriber.mid_turn = mid_turn;
                 subscriber.attempt = Some(Attempt {
+                    through: last_id,
                     token,
                     deadline: router.injector.now() + SUBMIT_DELAY,
                     probe: InputProbe::new(
@@ -717,8 +750,7 @@ impl Dispatcher {
                         &body,
                     ),
                     snapshot,
-                    submitted: false,
-                    second_enter: false,
+                    enter: Enter::Pending,
                 });
             }
             _ => {
@@ -738,7 +770,7 @@ impl Dispatcher {
             readiness,
             DeliveryReadiness::Unsent | DeliveryReadiness::Drafting
         ) || unread == 0
-            || subscriber.unsent.is_some()
+            || subscriber.unsent.as_ref().is_some_and(|u| !u.released)
             || subscriber.attempt.is_some()
         {
             return readiness;
@@ -825,6 +857,16 @@ impl Dispatcher {
 }
 
 impl Subscriber {
+    fn due<'a>(&self, backlog: Option<&'a Backlog>) -> Option<&'a Backlog> {
+        backlog.filter(|b| {
+            b.unread > 0
+                && self
+                    .notified_through
+                    .as_ref()
+                    .is_none_or(|id| b.last_id > *id)
+        })
+    }
+
     fn policy(&self) -> DeliveryPolicy {
         if self.wanted {
             DeliveryPolicy::NewInbox

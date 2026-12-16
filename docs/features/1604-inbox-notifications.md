@@ -1,6 +1,6 @@
 # 1604 — Stop repeating confirmed inbox notices
 
-Draft for review · 2026-12-16 · [#1604](https://github.com/yicheng47/runner/issues/1604) · Mission delivery on all platforms
+Approved for implementation · 2026-12-16 · [#1604](https://github.com/yicheng47/runner/issues/1604) · Mission delivery on all platforms
 
 ## Decision
 
@@ -44,7 +44,7 @@ Capture the count and last addressed message ID together immediately before typi
 
 ### Restart and recovery
 
-This draft proposes keeping notification progress in memory for the member's current agent process. Reopening a pane, reconnecting the app or switching tabs preserves it while that process continues. A replacement process, including one resumed after a daemon restart, gets a fresh notice for any remaining unread mail once ready. Replay the full inbox batch first so already acknowledged mail stays quiet. Discard late confirmations from the previous process.
+Notification progress lives in memory for the member's current agent process. Reopening a pane, reconnecting the app or switching tabs preserves it while that process continues. A replacement process, including one resumed after a daemon restart, gets a fresh notice for any remaining unread mail once ready. Replay the full inbox batch first so already acknowledged mail stays quiet. Discard late confirmations from the previous process.
 
 ## Implementation scope
 

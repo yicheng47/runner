@@ -358,15 +358,22 @@ pub(crate) struct RosterRow {
 // Codex reads Enter within 120 ms of rapid input as a pasted newline, on every platform
 // since 0.174. Let its paste-burst window expire before submitting (#753, #1651).
 const SUBMIT_DELAY: Duration = Duration::from_millis(300);
+
+#[derive(Clone, PartialEq, Eq)]
+struct Backlog {
+    unread: usize,
+    last_id: String,
+}
+
 #[derive(Default)]
 struct RouterState {
     session_by_handle: HashMap<String, String>,
     pending_asks: HashMap<String, PendingAsk>,
     interrupted: Interruptions,
     cursor: u64,
-    unread_by_handle: HashMap<String, usize>,
+    backlogs: HashMap<String, Backlog>,
     backlog_revision: HashMap<String, u64>,
-    projecting_unread: HashMap<String, usize>,
+    projecting_backlogs: HashMap<String, Backlog>,
     changed_backlogs: HashSet<String>,
     backlogs_initialized: bool,
 }
@@ -556,8 +563,8 @@ impl Router {
         {
             let mut state = self.state.lock().unwrap();
             state.session_by_handle.remove(handle);
-            state.unread_by_handle.remove(handle);
-            state.projecting_unread.remove(handle);
+            state.backlogs.remove(handle);
+            state.projecting_backlogs.remove(handle);
             state.changed_backlogs.remove(handle);
         }
         self.dispatch(dispatch::Input::RosterChanged);
@@ -698,13 +705,24 @@ impl Router {
 
     fn update_inbox(&self, update: &InboxUpdate) {
         let mut state = self.state.lock().unwrap();
-        *state
-            .backlog_revision
-            .entry(update.role_handle.clone())
-            .or_default() += 1;
-        state
-            .projecting_unread
-            .insert(update.role_handle.clone(), update.unread_count);
+        let handle = &update.role_handle;
+        *state.backlog_revision.entry(handle.clone()).or_default() += 1;
+        let last_id = update.last_id.clone().or_else(|| {
+            state
+                .projecting_backlogs
+                .get(handle)
+                .or_else(|| state.backlogs.get(handle))
+                .map(|backlog| backlog.last_id.clone())
+        });
+        if let Some(last_id) = last_id {
+            state.projecting_backlogs.insert(
+                handle.clone(),
+                Backlog {
+                    unread: update.unread_count,
+                    last_id,
+                },
+            );
+        }
     }
 
     fn update_watermark(&self, update: &WatermarkUpdate) {
@@ -722,8 +740,9 @@ impl Router {
             let mut state = self.state.lock().unwrap();
             let initial = !state.backlogs_initialized;
             state.backlogs_initialized = true;
-            for (handle, count) in std::mem::take(&mut state.projecting_unread) {
-                if state.unread_by_handle.insert(handle.clone(), count) != Some(count) {
+            for (handle, backlog) in std::mem::take(&mut state.projecting_backlogs) {
+                if state.backlogs.get(&handle) != Some(&backlog) {
+                    state.backlogs.insert(handle.clone(), backlog);
                     state.changed_backlogs.insert(handle);
                 }
             }
@@ -731,7 +750,7 @@ impl Router {
                 .into_iter()
                 .map(|handle| {
                     let initial_backlog =
-                        initial && state.unread_by_handle.get(&handle).copied().unwrap_or(0) > 0;
+                        initial && state.backlogs.get(&handle).is_some_and(|b| b.unread > 0);
                     (handle, initial_backlog)
                 })
                 .collect::<Vec<_>>()
