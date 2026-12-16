@@ -1322,6 +1322,12 @@ pub(crate) fn install_bindings(
         #[cfg(any(windows, target_os = "linux"))]
         KeyBinding::new("ctrl-c", Copy, Some("MissionFeed")),
         load_binding(&platform_default("cmd-v"), Paste, Some("Terminal"), cx),
+        load_binding(
+            &platform_default("cmd-v"),
+            Paste,
+            Some("MissionComposer > TextInput"),
+            cx,
+        ),
     ]);
     if shortcuts_suspended {
         install_modal_bindings(cx);

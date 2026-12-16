@@ -26,6 +26,7 @@ fn entry(event: Event) -> Result<Option<(FeedEntry, usize)>> {
     }
     let content = match event.kind {
         EventKind::Message => FeedContent::Message {
+            attachment_count: event.payload["attachments"].as_array().map_or(0, Vec::len),
             text: event
                 .payload
                 .get("text")
@@ -197,6 +198,7 @@ impl DaemonCore {
         crate::daemon::block_on(crate::ops::mission::mission_post_impl(
             &core,
             p::PostMessageInput {
+                attachments: vec![],
                 mission_id: request.mission,
                 from: None,
                 text: request.text,
@@ -211,6 +213,32 @@ impl DaemonCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn message_projection_contains_only_text_and_an_optional_count() {
+        let mut event = Event {
+            id: "id".into(),
+            ts: chrono::Utc::now(),
+            crew_id: None,
+            mission_id: "m".into(),
+            kind: EventKind::Message,
+            from: "qa".into(),
+            to: Default::default(),
+            signal_type: None,
+            payload: serde_json::json!({"text":""}),
+        };
+        let old = entry(event.clone()).unwrap().unwrap().0.content;
+        let wire = serde_json::to_value(&old).unwrap();
+        assert_eq!(wire, serde_json::json!({"kind":"message", "text":""}));
+        assert_eq!(serde_json::from_value::<FeedContent>(wire).unwrap(), old);
+        event.payload["attachments"] =
+            serde_json::json!([{"path":"/host/foo","name":"foo"},{"path":"attachments/a.png"}]);
+        let wire = serde_json::to_value(entry(event).unwrap().unwrap().0.content).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"kind":"message","text":"","attachmentCount":2})
+        );
+    }
+
     #[test]
     fn long_feed_pages_visit_each_event_once_and_stop_at_the_older_cursor() {
         let visited = std::cell::Cell::new(0);

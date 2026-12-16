@@ -24,6 +24,7 @@ test-support = []
 schemars = { version = "1", optional = true }
 chrono = { workspace = true }
 fs2 = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

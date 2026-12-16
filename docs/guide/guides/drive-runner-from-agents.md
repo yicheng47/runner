@@ -80,6 +80,18 @@ Add `--note <text>`, or `--note-file <path>` (`-` reads stdin), when an answer n
 
 Inside a mission, members can use `runner msg post --to reviewer "Ready for review"` and `runner msg read` without supplying a mission ID. Inside a mission, `msg post`, `signal`, and `ask` apply only to the caller's own mission; passing `--mission` for another mission is refused. Outside a mission, writes need `--mission`. An outside caller without `--as` speaks as the person; do not use `--as` to impersonate another member.
 
+To share evidence with a local mission, repeat `--image` and `--file` in the order you want the items to appear. These examples run inside the mission.
+
+```sh
+runner msg post --to coder --image "./dark mode.png" --file ./window.log "Check the drawer."
+runner msg post --image ./before.png --image ./after.png
+runner msg read
+```
+
+`--image` requires a PNG, JPEG, GIF or WebP file. `--file` saves a copy of a supported image and links other regular files by absolute path. Relative paths start in the caller’s working directory. The limit is eight items and 10 MiB per image. If any item fails validation, nothing posts.
+
+A full `runner msg read` prints each absolute path before the event ID, with image dimensions and a marker for missing items. Use your own reader to inspect the files. The other-traffic digest and `runner mission feed` summarize attachments by count. Feed JSON includes the metadata, with image paths relative to the mission directory. Recipient selection controls notifications. Everyone with local Feed access can see the paths.
+
 Runner pushes inbox notifications to every mission member. When waiting for a teammate and no independent work remains, finish your turn. Do not start a feed watcher, poll, or sleep-loop to wait for messages. Iterate with teammates across turns. Bounded diagnostic inspection, independent work and watching CI for an authorized PR remain valid.
 
 Address several members with `runner msg post --to coder --to reviewer "Please check the parser."`, or use leading mentions: `runner msg post "@coder @reviewer Please check the parser."`. Explicit `--to` recipients take precedence. A leading address token is `@handle`, optionally followed by one `:` or `,`, so `@coder, @reviewer: Please check.` addresses both members. Handles use lowercase letters, digits, `_` and `-`, starting with a letter or digit. Any other token ends the leading run: `@reviewer's audit` and a bare `@` stay text and do not address anyone. Mentions inside the message do not address it. Unknown handles and `@human` are refused; `mission show` lists valid members. Omit recipients to broadcast when everyone needs to act, and reply to the sender for ordinary follow-ups.

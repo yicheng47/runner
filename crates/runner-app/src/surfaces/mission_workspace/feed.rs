@@ -624,7 +624,7 @@ impl MissionWorkspace {
         self.feed_selecting = false;
     }
 
-    fn remeasure_feed_doc(&self, event_id: &str) {
+    pub(super) fn remeasure_feed_doc(&self, event_id: &str) {
         let mut start = None;
         let mut end = 0;
         for (index, row) in self.feed_rows.iter().enumerate() {
@@ -996,6 +996,9 @@ impl MissionWorkspace {
                                         cx,
                                     ))
                                 }
+                            })
+                            .when(part + 1 == markdown.row_count(), |body| {
+                                body.children(self.render_feed_attachments(event, cx))
                             }),
                     ),
             )

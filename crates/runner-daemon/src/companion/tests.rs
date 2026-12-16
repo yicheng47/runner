@@ -1109,6 +1109,7 @@ async fn follow_catches_an_append_during_cursor_work_without_another_event() {
         from: "coder".into(),
         to: vec![],
         content: FeedContent::Message {
+            attachment_count: 0,
             text: "during Follow".into(),
         },
     };
@@ -1542,6 +1543,7 @@ async fn a_held_stream_does_not_hold_back_other_streams_or_feeds() {
         from: "coder".into(),
         to: vec![],
         content: FeedContent::Message {
+            attachment_count: 0,
             text: "during a hold".into(),
         },
     });
@@ -2065,7 +2067,10 @@ fn feed_entry(id: &str) -> FeedEntry {
         ts: "2026-11-09T00:00:00Z".into(),
         from: "human".into(),
         to: vec![],
-        content: FeedContent::Message { text: id.into() },
+        content: FeedContent::Message {
+            attachment_count: 0,
+            text: id.into(),
+        },
     }
 }
 /// A followed mission whose first feed read has started and is held by the returned gate.

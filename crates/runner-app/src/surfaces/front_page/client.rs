@@ -1393,17 +1393,27 @@ impl FrontPageClient {
         )
     }
 
-    pub(crate) fn post(&self, mission: String, to: Vec<String>, text: String) -> ClientResult<()> {
+    pub(crate) fn post(
+        &self,
+        mission: String,
+        to: Vec<String>,
+        text: String,
+        attachments: Vec<runner_core::attachments::AttachmentSource>,
+    ) -> ClientResult<()> {
         if !self.is_remote() {
             return self
                 .daemon
-                .mission_post_impl(runner_core::protocol::mission::PostMessageInput {
+                .post_message(runner_core::protocol::mission::PostMessageInput {
+                    attachments,
                     mission_id: mission,
                     from: None,
                     to: runner_core::model::Recipients::new(to),
                     text,
                 })
                 .map(drop);
+        }
+        if !attachments.is_empty() {
+            return Err(ClientError::msg(crate::i18n::text("mission.attach_local")));
         }
         self.message(
             "post",

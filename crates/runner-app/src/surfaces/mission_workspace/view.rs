@@ -176,7 +176,8 @@ impl MissionWorkspace {
                 element
             })
             .overflow_hidden()
-            .child(center);
+            .child(center)
+            .children(self.render_attachment_viewer(cx));
         let center = div()
             .debug_selector(|| "MISSION_COLUMN".into())
             .relative()
@@ -1409,14 +1410,16 @@ impl MissionWorkspace {
             && !self.archived()
             && !self.secondary
             && self.remote_supports(&["post"]);
+        let has_members = !self.mission_composer_roster().is_empty();
         let paused = self.remote_supports(&["resumeMission", "archive"])
             && mission_running
-            && !self.mission_composer_roster().is_empty()
+            && has_members
             && !self.any_session_live()
             && self.slot_actions.is_empty()
             && !self.resuming
             && !self.archiving
             && !self.secondary;
+        let can_drop = can_compose && !paused && !self.composer.posting && has_members;
         div()
             .debug_selector(|| "MISSION_FEED".into())
             .absolute()
@@ -1429,6 +1432,52 @@ impl MissionWorkspace {
             .bg(theme::bg())
             .child(self.render_mission_feed(cx))
             .children(can_compose.then(|| self.render_mission_composer(window, cx)))
+            .children(can_drop.then(|| {
+                div()
+                    .debug_selector(|| "MISSION_ATTACHMENT_DROP".into())
+                    .absolute()
+                    .inset_0()
+                    .opacity(0.)
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .drag_over::<gpui::ExternalPaths>(|style, _, window, _| {
+                        style
+                            .rounded_b(runner_app::ui::work_card::island_inner_corner_radius(
+                                window,
+                            ))
+                            .opacity(1.)
+                            .bg(theme::with_alpha(theme::accent(), 0.12))
+                            .border_2()
+                            .border_color(theme::accent())
+                    })
+                    .on_drop(cx.listener(Self::drop_attachments))
+                    .child(
+                        div()
+                            .px_5()
+                            .py_4()
+                            .rounded_lg()
+                            .bg(theme::panel())
+                            .border_1()
+                            .border_color(theme::accent())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_1()
+                            .text_color(theme::text())
+                            .child(crate::i18n::text(if self.client.is_remote() {
+                                "mission.attach_local"
+                            } else {
+                                "mission.attach_drop"
+                            }))
+                            .children((!self.client.is_remote()).then(|| {
+                                div()
+                                    .text_size(theme::text_meta())
+                                    .text_color(theme::muted())
+                                    .child(crate::i18n::text("mission.attach_review"))
+                            })),
+                    )
+            }))
             .children(paused.then(|| self.render_mission_paused_overlay(cx)))
             .into_any_element()
     }

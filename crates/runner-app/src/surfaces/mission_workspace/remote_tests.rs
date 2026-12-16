@@ -4493,3 +4493,124 @@ fn seamless_route_switch_refollows_open_mission_feed_and_catches_up_missed_entri
     );
     assert_eq!(fake.request_count("feed"), feeds_after_initial + 2);
 }
+
+#[test]
+fn mission_attachment_remote_count_and_local_input_rejection() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, mut cx, window, _, fake) = setup();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(cx, &Default::default(), Default::default(), false)
+    });
+    let ws = workspace(window, &cx);
+    let feed = ws.read_with(&cx, |workspace, _| {
+        workspace
+            .presentation
+            .remote_for_test()
+            .unwrap()
+            .feed
+            .clone()
+            .unwrap()
+    });
+    let shot = entry(
+        "shot",
+        serde_json::json!({"kind":"message","text":"","attachmentCount":2}),
+    );
+    fake.queue_result("feed", Ok(serde_json::json!({"entries":[shot]})));
+    feed.update(&mut cx, |feed, cx| feed.refresh(cx));
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |_, window, cx| {
+            ws.update(cx, |workspace, cx| {
+                let post = workspace
+                    .events
+                    .iter()
+                    .find(|event| event.id == "shot")
+                    .unwrap();
+                assert_eq!(
+                    post.payload,
+                    serde_json::json!({"text":"","attachment_count":2})
+                );
+                assert!(workspace.render_feed_attachments(post, cx).is_some());
+                workspace
+                    .composer_input
+                    .update(cx, |input, cx| input.reset("keep", cx));
+                workspace
+                    .composer_input
+                    .read(cx)
+                    .focus_handle()
+                    .focus(window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    crate::theme_snapshot::assert_text(&mut visual, "MISSION_HOST_PAPERCLIP", theme::muted());
+    visual.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        runner_core::attachments::test_png(),
+    )));
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    let assert_rejected = |visual: &VisualTestContext| {
+        ws.read_with(visual, |workspace, cx| {
+            assert_eq!(workspace.composer_input.read(cx).text(), "keep");
+            assert!(workspace.composer.items.is_empty());
+            assert_eq!(
+                workspace.composer.errors,
+                [crate::i18n::text("mission.attach_local")]
+            );
+        });
+    };
+    assert_rejected(&visual);
+    ws.read_with(&visual, |workspace, _| {
+        assert!(workspace
+            .client
+            .post(
+                "remote-mission".into(),
+                vec![],
+                "do not send".into(),
+                vec![runner_core::attachments::AttachmentSource::new(
+                    "local.log".into(),
+                    false
+                )]
+            )
+            .is_err());
+    });
+    ws.update(&mut visual, |workspace, _| {
+        workspace.composer.errors.clear()
+    });
+    let mut clipboard = gpui::ClipboardItem::new_string("local.log".into());
+    clipboard
+        .entries
+        .push(gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+            [temp.path().join("local.log")].into_iter().collect(),
+        )));
+    visual.write_to_clipboard(clipboard);
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-v"));
+    visual.run_until_parked();
+    assert_rejected(&visual);
+    ws.update(&mut visual, |workspace, cx| {
+        workspace.composer.errors.clear();
+        workspace.composer.posting = true;
+        cx.notify();
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("MISSION_ATTACHMENT_DROP").is_none());
+    ws.update(&mut visual, |workspace, cx| {
+        workspace.composer.posting = false;
+        cx.notify();
+    });
+    visual.run_until_parked();
+    let feed = visual.debug_bounds("MISSION_FEED").unwrap();
+    assert_eq!(visual.debug_bounds("MISSION_ATTACHMENT_DROP"), Some(feed));
+    let position = feed.center();
+    visual.simulate_mouse_move(position, None, gpui::Modifiers::default());
+    visual.simulate_event(gpui::FileDropEvent::Entered {
+        position,
+        paths: gpui::ExternalPaths([temp.path().join("local.log")].into_iter().collect()),
+    });
+    visual.simulate_event(gpui::FileDropEvent::Submit { position });
+    visual.run_until_parked();
+    assert_rejected(&visual);
+    assert!(remote_test::action_trace(&fake, "post").is_empty());
+}

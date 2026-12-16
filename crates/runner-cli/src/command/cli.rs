@@ -592,11 +592,71 @@ pub(super) enum SessionCommand {
     Restart { session: String },
 }
 
+#[derive(Debug)]
+pub(super) struct AttachmentArgs(pub Vec<runner_core::attachments::AttachmentSource>);
+
+impl clap::Args for AttachmentArgs {
+    fn augment_args(mut cmd: clap::Command) -> clap::Command {
+        for (name, help) in [
+            (
+                "image",
+                "Save a PNG, JPEG, GIF or WebP image with the mission. Repeat to add more.",
+            ),
+            (
+                "file",
+                "Link a local file or save a supported image. Repeat to add more.",
+            ),
+        ] {
+            cmd = cmd.arg(
+                clap::Arg::new(name)
+                    .long(name)
+                    .value_name("PATH")
+                    .value_parser(clap::value_parser!(PathBuf))
+                    .action(clap::ArgAction::Append)
+                    .help(help),
+            );
+        }
+        cmd
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl clap::FromArgMatches for AttachmentArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut items = Vec::new();
+        for flag in ["image", "file"] {
+            let indices = matches.indices_of(flag).into_iter().flatten();
+            let paths = matches.get_many::<PathBuf>(flag).into_iter().flatten();
+            for (index, path) in indices.zip(paths) {
+                let path = std::path::absolute(path)
+                    .map_err(|e| clap::Error::raw(clap::error::ErrorKind::Io, e))?;
+                items.push((
+                    index,
+                    runner_core::attachments::AttachmentSource::new(path, flag == "image"),
+                ));
+            }
+        }
+        items.sort_by_key(|(index, _)| *index);
+        Ok(Self(items.into_iter().map(|(_, source)| source).collect()))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub(super) enum MsgCommand {
     /// Post a mission message.
     Post {
-        text: String,
+        #[arg(required_unless_present_any = ["file", "image"])]
+        text: Option<String>,
+        #[command(flatten)]
+        attachments: AttachmentArgs,
         /// Address a roster handle; repeat for several recipients.
         #[arg(long)]
         to: Vec<String>,

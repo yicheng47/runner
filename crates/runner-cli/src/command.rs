@@ -123,6 +123,7 @@ fn run_local(cli: &Cli, context: &BusContext) -> Option<i32> {
         Command::Msg {
             command:
                 MsgCommand::Post {
+                    attachments,
                     text,
                     to,
                     mission: target,
@@ -133,7 +134,12 @@ fn run_local(cli: &Cli, context: &BusContext) -> Option<i32> {
                 eprintln!("runner msg post: --as is only valid outside the caller's mission");
                 Some(2)
             } else {
-                Some(bus::post(mission, text, to))
+                Some(bus::post(
+                    mission,
+                    text.as_deref().unwrap_or_default(),
+                    to,
+                    &attachments.0,
+                ))
             }
         }
         Command::Msg {

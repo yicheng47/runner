@@ -1,5 +1,7 @@
 mod actions;
 mod attach;
+mod attachment_view;
+mod attachments;
 mod composer;
 mod composer_model;
 mod drawer;
@@ -439,7 +441,10 @@ pub(crate) struct MissionWorkspace {
     roster: Vec<SlotWithRole>,
     composer: ComposerState,
     composer_input: Entity<TextField>,
-    composer_posting: bool,
+    drafts: HashMap<String, ComposerState>,
+    remove_attachment_focus: [FocusHandle; runner_core::attachments::MAX_ATTACHMENTS],
+    attachment_tray_scroll: gpui::ScrollHandle,
+    feed_attachments: attachment_view::FeedAttachments,
     composer_anchor: Option<Bounds<Pixels>>,
     _composer_subscription: Subscription,
     pub(crate) loading: bool,

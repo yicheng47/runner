@@ -334,7 +334,10 @@ impl MissionWorkspace {
             roster: Vec::new(),
             composer: ComposerState::default(),
             composer_input,
-            composer_posting: false,
+            drafts: HashMap::new(),
+            remove_attachment_focus: std::array::from_fn(|_| cx.focus_handle()),
+            attachment_tray_scroll: gpui::ScrollHandle::new(),
+            feed_attachments: Default::default(),
             composer_anchor: None,
             _composer_subscription: composer_subscription,
             loading: false,
@@ -433,6 +436,8 @@ impl MissionWorkspace {
         }
         self.rail_return_focus = None;
         self.rail_pending_show_changes = self.rail_pending_show_changes.wrapping_add(1);
+        self.switch_draft(Some(&mission_id));
+        self.feed_attachments = Default::default();
         self.mission_id = Some(mission_id);
         self.pending_mark_viewed_session = None;
         self.attached.clear();
@@ -468,8 +473,6 @@ impl MissionWorkspace {
         self.feed_has_new_messages = false;
         self.remote_feed_history_loaded = false;
         self.roster.clear();
-        self.composer = ComposerState::default();
-        self.composer_posting = false;
         self.composer_anchor = None;
         self.loading = true;
         self.loading_overlay_visible = false;

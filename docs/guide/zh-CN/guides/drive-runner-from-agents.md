@@ -80,6 +80,18 @@ runner mission archive <mission-id>
 
 在任务内，成员可以使用 `runner msg post --to reviewer "Ready for review"` 和 `runner msg read`，无需任务 ID。在任务内，`msg post`、`signal` 和 `ask` 只作用于调用者所在的任务；传入其他任务的 `--mission` 会被拒绝。任务外的写操作需要 `--mission`。外部调用者未使用 `--as` 时以操作者身份发言；不要用 `--as` 冒充其他成员。
 
+向本机任务分享证据时，可按所需顺序重复使用 `--image` 和 `--file`。以下命令在任务内运行。
+
+```sh
+runner msg post --to coder --image "./dark mode.png" --file ./window.log "Check the drawer."
+runner msg post --image ./before.png --image ./after.png
+runner msg read
+```
+
+`--image` 要求文件为 PNG、JPEG、GIF 或 WebP 图片。`--file` 会保存受支持图片的副本，其他普通文件则通过绝对路径引用。相对路径以调用方的工作目录为准。每条消息最多 8 项，每张图片最大 10 MiB。任何一项未通过验证，整条消息都不会发出。
+
+`runner msg read` 显示完整消息时，会在事件 ID 前逐行列出绝对路径、图片尺寸及缺失标记。请用自己的工具查看文件。其他成员的消息摘要和 `runner mission feed` 仅显示附件数量。消息流 JSON 包含附件元数据，其中图片路径相对于任务目录。收件人设置决定谁收到通知。所有能访问本机消息流的人都能看到路径。
+
 Runner 向每个成员推送收件箱通知。等待队友且没有独立工作时，请结束当前轮次。不要启动消息流监控、轮询或睡眠循环来等待消息。团队协作通过后续轮次迭代。有限诊断检查、独立工作，以及为已授权 PR 等待 CI 仍可进行。
 
 使用 `runner msg post --to coder --to reviewer "Please check the parser."` 给多人发消息，或使用开头提及：`runner msg post "@coder @reviewer Please check the parser."`。显式 `--to` 优先。开头收件人标记为 `@handle`，可紧跟一个 `:` 或 `,`，因此 `@coder, @reviewer: Please check.` 会发送给两位成员。代号由小写字母、数字、`_` 和 `-` 组成，以字母或数字开头。任何其他标记都会结束开头提及序列：`@reviewer's audit` 与单独的 `@` 仍是文本，不指定收件人。正文中的提及不指定收件人。未知代号和 `@human` 会被拒绝；有效成员见 `mission show`。所有人都需要行动时才省略收件人以广播；普通跟进请回复发送者。

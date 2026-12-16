@@ -695,6 +695,7 @@ pub fn spinner(_id: impl Into<ElementId>, size: f32, color: gpui::Hsla) -> AnyEl
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum IconButtonSize {
     Xs,
+    Compact,
     Sm,
     #[default]
     Md,
@@ -705,6 +706,7 @@ impl IconButtonSize {
     pub fn button_size(self) -> f32 {
         match self {
             Self::Xs => 16.,
+            Self::Compact => 20.,
             Self::Sm => 24.,
             Self::Md => 28.,
             Self::Lg => 32.,
@@ -714,6 +716,7 @@ impl IconButtonSize {
     fn icon_size(self) -> f32 {
         match self {
             Self::Xs => 12.,
+            Self::Compact => 13.,
             Self::Sm | Self::Md => 14.,
             Self::Lg => 16.,
         }
@@ -726,12 +729,14 @@ pub struct IconButton {
     icon: SharedString,
     variant: ButtonVariant,
     size: IconButtonSize,
+    icon_color: Option<gpui::Hsla>,
     disabled: bool,
     loading: bool,
     keyboard_activation: bool,
     stop_click_propagation: bool,
     reveal_on_group_hover: Option<SharedString>,
     focus_handle: Option<FocusHandle>,
+    aria_label: Option<SharedString>,
     tooltip: Option<SharedString>,
     tooltip_shortcut: Option<SharedString>,
     on_press: Option<PressHandler>,
@@ -744,12 +749,14 @@ impl IconButton {
             icon: icon.into(),
             variant: ButtonVariant::Ghost,
             size: IconButtonSize::Md,
+            icon_color: None,
             disabled: false,
             loading: false,
             keyboard_activation: true,
             stop_click_propagation: false,
             reveal_on_group_hover: None,
             focus_handle: None,
+            aria_label: None,
             tooltip: None,
             tooltip_shortcut: None,
             on_press: None,
@@ -763,6 +770,11 @@ impl IconButton {
 
     pub fn size(mut self, size: IconButtonSize) -> Self {
         self.size = size;
+        self
+    }
+
+    pub fn icon_color(mut self, color: gpui::Hsla) -> Self {
+        self.icon_color = Some(color);
         self
     }
 
@@ -793,6 +805,11 @@ impl IconButton {
 
     pub fn focus_handle(mut self, focus_handle: FocusHandle) -> Self {
         self.focus_handle = Some(focus_handle);
+        self
+    }
+
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
         self
     }
 
@@ -843,6 +860,9 @@ impl RenderOnce for IconButton {
         };
         let mut button = div()
             .id(self.id)
+            .when_some(self.aria_label, |button, label| {
+                button.role(gpui::Role::Button).aria_label(label)
+            })
             .when_some(self.focus_handle, |button, handle| {
                 button.track_focus(&handle.tab_stop(!inactive))
             })
@@ -853,6 +873,9 @@ impl RenderOnce for IconButton {
             .justify_center()
             .size(rems(button_size / 16.))
             .rounded(rems(4. / 16.))
+            .when(self.size == IconButtonSize::Compact, |button| {
+                button.rounded_full()
+            })
             .bg(background)
             .text_color(foreground)
             .opacity(if reveal_on_group_hover.is_some() {
@@ -924,7 +947,7 @@ impl RenderOnce for IconButton {
                     .flex_none()
                     .path(self.icon)
                     .size(rems(icon_size / 16.))
-                    .text_color(foreground),
+                    .text_color(self.icon_color.unwrap_or(foreground)),
             )
         };
         if let Some(content) = self.tooltip {

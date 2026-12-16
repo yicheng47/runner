@@ -465,7 +465,7 @@ pub fn call_daemon(
             &argument::<String>(&args, "mission_id")?,
             &argument::<String>(&args, "handle")?,
         )),
-        "mission_post" => response(client.mission_post_impl(parse(args)?)),
+        "mission_post" => response(client.post_message(parse(args)?)),
         "mission_signal" => response(client.mission_signal_impl(parse(args)?)),
         "session_resume" => {
             let restore_in_main = args
