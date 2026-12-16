@@ -668,7 +668,7 @@ impl NativeRoot {
                 session_id,
                 tab_id,
             } => {
-                self.retry_staged_remote_shell(&computer_id, &session_id, &tab_id, cx);
+                self.retry_staged_remote_shell(&computer_id, &session_id, &tab_id, window, cx);
             }
             crate::toast::ToastActionKind::RetryMissionShell {
                 computer_id,

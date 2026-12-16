@@ -6081,6 +6081,438 @@ fn two_tab_overview() -> Overview {
     data
 }
 
+fn wait_for_remote_window(
+    visual: &mut VisualTestContext,
+    window: gpui::WindowHandle<NativeRoot>,
+    label: &str,
+    check: impl Fn(&NativeRoot, &Window, &App) -> bool,
+) {
+    wait_until(visual, label, |visual| {
+        window
+            .update(visual, |root, window, cx| check(root, window, cx))
+            .unwrap()
+    });
+}
+
+fn wait_for_remote_focus(
+    visual: &mut VisualTestContext,
+    window: gpui::WindowHandle<NativeRoot>,
+    id: &str,
+) {
+    wait_for_remote_window(
+        visual,
+        window,
+        &format!("remote terminal {id} focused"),
+        |root, window, _| {
+            root.active_focused_session_id().as_deref() == Some(id)
+                && root
+                    .remote_client
+                    .remote_terminal_focus(id)
+                    .is_some_and(|focus| focus.is_focused(window))
+        },
+    );
+}
+
+fn remote_shell_window(
+    cx: &mut TestAppContext,
+    path: &std::path::Path,
+    mut data: Overview,
+) -> (gpui::WindowHandle<NativeRoot>, VisualTestContext, Arc<Fake>) {
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        )
+    });
+    let (store, fake, _) = fixture(cx, path);
+    enable_front_page(&fake);
+    let shell = data.sessions.get_mut("s").unwrap();
+    shell.kind = runner_core::companion::SessionKind::Shell;
+    shell.runtime = Some("shell".into());
+    fake.set_overview(data);
+    let window = add_window(cx, &store, path, "new-remote-terminal");
+    window.update(cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    wait_for_remote_focus(&mut visual, window, "s");
+    (window, visual, fake)
+}
+
+fn shell_placement_overview(fake: &Fake) -> Overview {
+    let mut data = fake.overview.lock().unwrap().clone();
+    let layout = &action_trace(fake, "layout")[0];
+    let id = layout["target"]["id"].as_str().unwrap();
+    let panes = serde_json::from_value(layout["panes"].clone()).unwrap();
+    if let Some(tab) = data.tabs.iter_mut().find(|tab| tab.id == id) {
+        tab.panes = panes;
+    } else {
+        let mut tab = data.tabs[0].clone();
+        tab.id = id.into();
+        tab.project = None;
+        tab.pinned = false;
+        tab.panes = panes;
+        data.tabs.push(tab);
+    }
+    data.sessions
+        .insert("started-session".into(), data.sessions["s"].clone());
+    data
+}
+
+fn wait_for_shell_activation(
+    visual: &mut VisualTestContext,
+    window: gpui::WindowHandle<NativeRoot>,
+) {
+    wait_for_remote_window(visual, window, "shell placement accepted", |root, _, _| {
+        root.remote_client
+            .workspace()
+            .unwrap()
+            .activate_session
+            .as_deref()
+            == Some("started-session")
+    });
+}
+
+fn type_into_remote_shell(visual: &mut VisualTestContext, fake: &Fake, id: &str) {
+    visual.simulate_keystrokes("x");
+    wait_until(
+        visual,
+        "one keystroke delivered only to the focused shell",
+        |_| fake.input.lock().unwrap().as_slice() == [(format!("remote:host:{id}"), b"x".to_vec())],
+    );
+}
+
+fn remote_empty_split() -> Overview {
+    let mut data = overview();
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split":"column", "sizes":[0.5,0.5], "a":{"session":"s"}, "b":{"session":null}
+    }))
+    .unwrap();
+    data
+}
+
+#[test]
+fn new_remote_terminal_focuses_a_controlled_split_when_overview_precedes_reply() {
+    use crate::surfaces::front_page::actions::{ShellStart, WorkspaceAction};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for controlled in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+
+        let data = if controlled {
+            overview()
+        } else {
+            remote_empty_split()
+        };
+        let (window, mut visual, fake) = remote_shell_window(&mut cx, temp.path(), data);
+        if !controlled {
+            *fake.controller.lock().unwrap() = TerminalController::None;
+            fake.fail_claim.store(true, Ordering::SeqCst);
+        }
+        let (action, reply) = window
+            .update(&mut visual, |root, window, cx| {
+                let mut draft = root.front_page_layout().unwrap().clone();
+                let pane = if controlled {
+                    draft
+                        .split(&draft.focused_pane_id.clone(), SplitOrientation::Column)
+                        .unwrap()
+                } else {
+                    let pane = draft.root.leaves()[1].id.clone();
+                    root.focus_pane(&pane, cx);
+                    root.chat_focus.focus(window, cx);
+                    pane
+                };
+                let input = ShellStart {
+                    draft,
+                    pane: Some(pane),
+                    project: None,
+                    cwd: None,
+                    worktree: None,
+                    size: (80, 24),
+                };
+                let (action, operation) =
+                    WorkspaceAction::shell(root, input, Some(window), cx).unwrap();
+                (action, operation())
+            })
+            .unwrap();
+        fake.set_overview(shell_placement_overview(&fake));
+        wait_for_remote_window(
+            &mut visual,
+            window,
+            "split already attached before action reply",
+            |root, _, _| {
+                root.remote_client
+                    .workspace()
+                    .unwrap()
+                    .terminals
+                    .get("started-session")
+                    .is_some_and(|pane| {
+                        if controlled {
+                            pane.attachment.terminal.control().desktop()
+                        } else {
+                            pane.control_failed
+                        }
+                    })
+            },
+        );
+        wait_for_remote_focus(
+            &mut visual,
+            window,
+            if controlled { "s" } else { "started-session" },
+        );
+        *fake.controller.lock().unwrap() = TerminalController::Desktop;
+        let first_focus = window
+            .update(&mut visual, |root, _, cx| {
+                let first_focus = root
+                    .remote_client
+                    .remote_terminal_focus("started-session")
+                    .unwrap();
+                WorkspaceAction::complete(root, action, reply, |done| done, cx);
+                first_focus
+            })
+            .unwrap();
+        wait_for_remote_focus(&mut visual, window, "started-session");
+        let attaches: Vec<_> = fake
+            .attaches
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|config| config.session == "started-session")
+            .map(|config| config.take_control)
+            .collect();
+        let expected: &[bool] = if controlled { &[false] } else { &[false, true] };
+        assert_eq!(attaches, expected);
+        assert_eq!(
+            visual.update(|window, _| first_focus.is_focused(window)),
+            controlled
+        );
+        type_into_remote_shell(&mut visual, &fake, "started-session");
+    }
+}
+
+#[test]
+fn new_remote_terminal_from_launcher_respects_a_later_sibling_selection() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for switch in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (window, mut visual, fake) =
+            remote_shell_window(&mut cx, temp.path(), remote_empty_split());
+        window
+            .update(&mut visual, |root, window, cx| {
+                let empty = root.front_page_layout().unwrap().root.leaves()[1]
+                    .id
+                    .clone();
+                root.open_pane_chat_modal(&empty, window, cx);
+                root.test_start_launcher_terminal(window, cx);
+            })
+            .unwrap();
+        wait_for_shell_activation(&mut visual, window);
+        if switch {
+            window
+                .update(&mut visual, |root, window, cx| {
+                    let sibling = root.front_page_layout().unwrap().root.leaves()[0]
+                        .id
+                        .clone();
+                    root.focus_terminal(&sibling, "s", window, cx);
+                })
+                .unwrap();
+        }
+        fake.set_overview(shell_placement_overview(&fake));
+        wait_for_remote_window(&mut visual, window, "split attached", |root, _, _| {
+            root.remote_client
+                .remote_terminal_focus("started-session")
+                .is_some()
+        });
+        let expected = if switch { "s" } else { "started-session" };
+        wait_for_remote_focus(&mut visual, window, expected);
+        type_into_remote_shell(&mut visual, &fake, expected);
+    }
+}
+
+#[test]
+fn new_remote_terminal_receives_first_key_while_previous_shell_stays_attached() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for palette in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (window, mut visual, fake) = remote_shell_window(&mut cx, temp.path(), overview());
+        if palette {
+            visual.simulate_keystrokes(&crate::keymap::platform_default("shift-cmd-p"));
+            visual.simulate_keystrokes("n e w space t e r m i n a l enter");
+        } else {
+            visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-t"));
+        }
+        wait_for_shell_activation(&mut visual, window);
+        let data = shell_placement_overview(&fake);
+        let mut temporary = data.clone();
+        temporary.tabs.last_mut().unwrap().id = "temporary-start-tab".into();
+        fake.set_overview(temporary);
+        wait_for_remote_window(
+            &mut visual,
+            window,
+            "temporary tab visible without activation",
+            |root, _, _| {
+                root.remote_client
+                    .tab_layout("temporary-start-tab")
+                    .is_some()
+            },
+        );
+        wait_for_remote_focus(&mut visual, window, "s");
+        fake.set_overview(data);
+        wait_for_remote_focus(&mut visual, window, "started-session");
+        window
+            .update(&mut visual, |root, window, _| {
+                let previous = root.remote_client.remote_terminal_focus("s").unwrap();
+                assert!(!previous.is_focused(window));
+            })
+            .unwrap();
+        type_into_remote_shell(&mut visual, &fake, "started-session");
+    }
+}
+
+#[test]
+fn new_remote_terminal_drops_activation_after_navigation_or_conflicting_placement() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for navigate in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (window, mut visual, fake) =
+            remote_shell_window(&mut cx, temp.path(), two_tab_overview());
+        visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-t"));
+        wait_for_shell_activation(&mut visual, window);
+        let data = shell_placement_overview(&fake);
+        let expected = if navigate {
+            visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-2"));
+            wait_for_remote_focus(&mut visual, window, "b");
+            "b"
+        } else {
+            let mut conflict = data.clone();
+            let tab = conflict.tabs.last_mut().unwrap();
+            tab.panes = runner_core::companion::Pane::Leaf { session: None };
+            let id = tab.id.clone();
+            fake.set_overview(conflict);
+            wait_for_remote_window(
+                &mut visual,
+                window,
+                "conflicting placement settled",
+                |root, _, _| {
+                    root.remote_client.tab_layout(&id).is_some()
+                        && !root.remote_client.layout_pending(&id)
+                },
+            );
+            "s"
+        };
+        fake.set_overview(data);
+        wait_for_remote_window(
+            &mut visual,
+            window,
+            "new tab arrived in background",
+            |root, _, _| {
+                root.remote_client
+                    .session_tab_layout("started-session")
+                    .is_some()
+            },
+        );
+        wait_for_remote_focus(&mut visual, window, expected);
+        type_into_remote_shell(&mut visual, &fake, expected);
+    }
+}
+
+#[test]
+fn new_remote_terminal_leaves_the_palette_focused_before_placement_or_attachment() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for placed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (window, mut visual, fake) = remote_shell_window(&mut cx, temp.path(), overview());
+        visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-t"));
+        wait_for_shell_activation(&mut visual, window);
+        let data = shell_placement_overview(&fake);
+        if placed {
+            let mut pending = data.clone();
+            pending
+                .sessions
+                .get_mut("started-session")
+                .unwrap()
+                .status
+                .status = Status::Stopped;
+            fake.set_overview(pending);
+            wait_for_remote_window(
+                &mut visual,
+                window,
+                "chat owns focus before attachment",
+                |root, window, _| {
+                    root.active_focused_session_id().as_deref() == Some("started-session")
+                        && root.chat_focus.is_focused(window)
+                },
+            );
+        }
+        visual.simulate_keystrokes(&crate::keymap::platform_default("shift-cmd-p"));
+        fake.set_overview(data);
+        wait_for_remote_window(
+            &mut visual,
+            window,
+            "palette still focused after attachment",
+            |root, window, cx| {
+                root.remote_client
+                    .remote_terminal_focus("started-session")
+                    .is_some()
+                    && root
+                        .command_palette
+                        .read(cx)
+                        .input_focused_for_test(window, cx)
+            },
+        );
+        visual.simulate_keystrokes("x");
+        wait_for_remote_window(
+            &mut visual,
+            window,
+            "marker entered in palette",
+            |root, _, cx| root.command_palette.read(cx).query_for_test() == "x",
+        );
+        assert!(fake.input.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn new_remote_terminal_retries_placement_once_and_keeps_shortcuts_after_attachment_failure() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (window, mut visual, fake) = remote_shell_window(&mut cx, temp.path(), overview());
+    fake.queue_result("layout", Err(ClientError::msg("Placement refused")));
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-t"));
+    wait_until(&mut visual, "placement retry available", |visual| {
+        visual.debug_bounds("TOAST_ACTION").is_some()
+    });
+    wait_for_remote_focus(&mut visual, window, "s");
+    let retry = visual.debug_bounds("TOAST_ACTION").unwrap();
+    visual.simulate_click(retry.center(), gpui::Modifiers::default());
+    wait_for_shell_activation(&mut visual, window);
+    assert_eq!(fake.request_count("startShell"), 1);
+    assert_eq!(fake.request_count("layout"), 2);
+    fake.fail_attach.store(true, Ordering::SeqCst);
+    fake.set_overview(shell_placement_overview(&fake));
+    wait_for_remote_window(
+        &mut visual,
+        window,
+        "attachment failed with chat focus",
+        |root, window, _| {
+            root.remote_client.remote_terminal_failed("started-session")
+                && root.chat_focus.is_focused(window)
+        },
+    );
+    fake.fail_attach.store(false, Ordering::SeqCst);
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-2"));
+    wait_for_remote_focus(&mut visual, window, "started-session");
+    type_into_remote_shell(&mut visual, &fake, "started-session");
+}
+
 #[test]
 fn remote_tab_shortcuts_keep_keyboard_focus_across_first_attach_and_repeat_visits() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
@@ -6100,20 +6532,7 @@ fn remote_tab_shortcuts_keep_keyboard_focus_across_first_attach_and_repeat_visit
     window.update(&mut cx, choose_host).unwrap();
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
     visual.update(|window, _| window.activate_window());
-    let wait_focused = |visual: &mut VisualTestContext, id: &str| {
-        wait_until(visual, &format!("remote terminal {id} focused"), |visual| {
-            window
-                .update(visual, |root, window, _| {
-                    root.active_focused_session_id().as_deref() == Some(id)
-                        && root
-                            .remote_client
-                            .remote_terminal_focus(id)
-                            .is_some_and(|focus| focus.is_focused(window))
-                })
-                .unwrap()
-        });
-    };
-    wait_focused(&mut visual, "s");
+    wait_for_remote_focus(&mut visual, window, "s");
 
     visual.simulate_keystrokes(&crate::keymap::platform_default("shift-cmd-p"));
     for shortcut in ["cmd-2", "cmd-3"] {
@@ -6134,7 +6553,7 @@ fn remote_tab_shortcuts_keep_keyboard_focus_across_first_attach_and_repeat_visit
         );
     }
     visual.simulate_keystrokes("escape");
-    wait_focused(&mut visual, "s");
+    wait_for_remote_focus(&mut visual, window, "s");
 
     fake.fail_attach.store(true, Ordering::SeqCst);
     visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-2"));
@@ -6147,11 +6566,11 @@ fn remote_tab_shortcuts_keep_keyboard_focus_across_first_attach_and_repeat_visit
     });
     fake.fail_attach.store(false, Ordering::SeqCst);
     visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
-    wait_focused(&mut visual, "s");
+    wait_for_remote_focus(&mut visual, window, "s");
 
     for _ in 0..2 {
         visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-2"));
-        wait_focused(&mut visual, "b");
+        wait_for_remote_focus(&mut visual, window, "b");
         visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
         wait_until(&mut visual, "remote mission feed focused", |visual| {
             window
@@ -6167,7 +6586,7 @@ fn remote_tab_shortcuts_keep_keyboard_focus_across_first_attach_and_repeat_visit
                 .unwrap()
         });
         visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
-        wait_focused(&mut visual, "s");
+        wait_for_remote_focus(&mut visual, window, "s");
     }
     visual.simulate_keystrokes("x");
     wait_until(

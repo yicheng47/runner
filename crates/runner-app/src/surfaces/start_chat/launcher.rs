@@ -3727,7 +3727,9 @@ impl NativeRoot {
                 size,
             );
             use crate::surfaces::front_page::actions::WorkspaceAction;
-            let Some((action, operation)) = WorkspaceAction::shell(self, input, cx) else {
+            let Some((action, operation)) =
+                WorkspaceAction::shell(self, input, (!background).then_some(window), cx)
+            else {
                 launcher.update(cx, |launcher, cx| launcher.clear_pending(cx));
                 return;
             };

@@ -61,6 +61,7 @@ impl RemoteClient {
             },
             &action.before,
             action.navigation,
+            None,
             cx,
         );
     }

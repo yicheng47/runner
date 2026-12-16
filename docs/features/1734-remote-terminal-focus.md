@@ -1,6 +1,6 @@
 # Focus a newly opened remote terminal
 
-[Bug #1734](https://github.com/yicheng47/runner/issues/1734) · Draft based on `main` at `04041d50` (2026-12-16)
+[Bug #1734](https://github.com/yicheng47/runner/issues/1734) · Approved for implementation · 2026-12-16 · based on `main` at `04041d50`
 
 ## Expected behavior
 
