@@ -300,6 +300,7 @@ impl Render for ControlView {
             font_size: 14.,
             app_zoom: 1.,
             line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+            icon_font: None,
             copy_on_select: false,
         };
         let panes = self
@@ -479,6 +480,7 @@ fn hidden_mission_slots_use_the_slot_pane_and_closed_drawers_keep_the_grid() {
                 font_size: 14.,
                 app_zoom: 1.,
                 line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                icon_font: None,
                 copy_on_select: false,
             };
             let chats = self.chats.iter().collect::<Vec<_>>();
@@ -912,6 +914,7 @@ fn mission_drawer_take_back_measures_trimmed_padding_while_member_slots_keep_py_
             font_size: 13.,
             app_zoom: 1.,
             line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+            icon_font: None,
             copy_on_select: false,
         };
         BoundaryHarness {

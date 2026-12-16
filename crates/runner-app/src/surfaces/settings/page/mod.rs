@@ -4,6 +4,7 @@ mod render;
 mod shortcuts;
 mod side_panel;
 mod sidebar;
+mod terminal_fallback;
 
 use appearance::*;
 pub(crate) use general::*;
@@ -11,6 +12,7 @@ pub(crate) use general::*;
 use shortcuts::*;
 use side_panel::*;
 pub(crate) use sidebar::SidebarSettingsState;
+use terminal_fallback::*;
 
 use std::path::{Path, PathBuf};
 
@@ -196,6 +198,8 @@ impl SettingsPane {
             ],
             Self::Terminal => &[
                 "ui.font_family",
+                "terminal.fallback_fonts",
+                "terminal.add_font",
                 "ui.font_size",
                 "terminal.line_height",
                 "ui.cursor_style",
@@ -333,6 +337,7 @@ enum SettingsSelection {
     Language,
     FileLinkEditor,
     TerminalFont,
+    TerminalFallbackAdd,
     TerminalCursor,
     TerminalScrollback,
     #[cfg(target_os = "macos")]
@@ -359,6 +364,8 @@ pub(crate) struct SettingsState {
     default_working_dir: Entity<TextField>,
     working_dir_browse_focus: FocusHandle,
     terminal_font: Entity<StyledSelect>,
+    terminal_fallback_add: Entity<StyledSelect>,
+    pub(crate) terminal_fallback_fonts: TerminalFallbackFontsState,
     terminal_cursor: Entity<StyledSelect>,
     terminal_scrollback: Entity<StyledSelect>,
     #[cfg(target_os = "macos")]
@@ -496,6 +503,25 @@ impl SettingsState {
             SettingsSelection::TerminalFont,
             cx,
         );
+        let terminal_fallback_add = settings_select(
+            &root,
+            "settings-terminal-fallback-add",
+            "",
+            terminal_fallback_add_options(
+                &settings.terminal_font_family,
+                &settings.terminal_fallback_font_families,
+                cx,
+            ),
+            SettingsSelection::TerminalFallbackAdd,
+            cx,
+        );
+        terminal_fallback_add.update(cx, |select, cx| {
+            select.set_disabled(
+                settings.terminal_fallback_font_families.len()
+                    >= crate::app_settings::TERMINAL_FALLBACK_FONTS_MAX,
+                cx,
+            );
+        });
         let font_subscription = cx.observe(&font_cache, |this, _, cx| {
             this.sync_terminal_font_options(cx);
             cx.notify();
@@ -694,6 +720,8 @@ impl SettingsState {
             default_working_dir,
             working_dir_browse_focus: cx.focus_handle(),
             terminal_font,
+            terminal_fallback_add,
+            terminal_fallback_fonts: TerminalFallbackFontsState::default(),
             terminal_cursor,
             terminal_scrollback,
             #[cfg(target_os = "macos")]
@@ -741,6 +769,7 @@ impl SettingsState {
             SettingsPane::Notifications => select_open(&self.usage_threshold),
             SettingsPane::Terminal => {
                 select_open(&self.terminal_font)
+                    || select_open(&self.terminal_fallback_add)
                     || select_open(&self.terminal_cursor)
                     || select_open(&self.terminal_scrollback)
                     || {
@@ -891,6 +920,7 @@ fn settings_select(
         SettingsSelection::Language => Some(SETTINGS_SELECT_WIDTH),
         SettingsSelection::FileLinkEditor
         | SettingsSelection::TerminalFont
+        | SettingsSelection::TerminalFallbackAdd
         | SettingsSelection::TerminalCursor
         | SettingsSelection::TerminalScrollback
         | SettingsSelection::QuitBehavior
@@ -916,6 +946,14 @@ fn settings_select(
             select
                 .searchable(crate::i18n::message("ui.search_fonts"), select_cx)
                 .width(px(220.))
+        } else if matches!(selection, SettingsSelection::TerminalFallbackAdd) {
+            select
+                .searchable(crate::i18n::message("ui.search_fonts"), select_cx)
+                .action_trigger("plus.svg", crate::i18n::message("terminal.add_font"))
+                .disabled_tooltip(crate::i18n::message(
+                    "terminal.fallback_fonts_limit_tooltip",
+                ))
+                .min_menu_width(px(270.))
         } else {
             select
         };
@@ -1145,8 +1183,10 @@ impl NativeRoot {
                     .set(light_index);
                 self.settings_page.dark_theme_pending_scroll.set(dark_index);
             }
-            SettingsPane::Terminal
-            | SettingsPane::Shortcuts
+            SettingsPane::Terminal => {
+                self.settings_page.terminal_fallback_fonts.clear_drag();
+            }
+            SettingsPane::Shortcuts
             | SettingsPane::SidePanel
             | SettingsPane::Files
             | SettingsPane::Notifications => {}
@@ -1171,6 +1211,10 @@ impl NativeRoot {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(selection, SettingsSelection::TerminalFallbackAdd) {
+            self.add_terminal_fallback_font(value, cx);
+            return;
+        }
         let changed = self.update_app_settings(cx, true, |settings| match selection {
             SettingsSelection::Language => i18n::Language::ALL
                 .into_iter()
@@ -1182,6 +1226,7 @@ impl NativeRoot {
                 &mut settings.terminal_font_family,
                 TerminalFontFamily::new(value),
             ),
+            SettingsSelection::TerminalFallbackAdd => false,
             SettingsSelection::TerminalCursor => parse_terminal_cursor(value)
                 .is_some_and(|value| update_if_changed(&mut settings.terminal_cursor_style, value)),
             SettingsSelection::TerminalScrollback => value
@@ -1223,13 +1268,26 @@ impl NativeRoot {
         cx.notify();
     }
 
-    fn sync_terminal_font_options(&self, cx: &mut Context<Self>) {
-        let family = self.settings(cx).terminal_font_family.clone();
+    fn sync_terminal_font_options(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings(cx);
+        let family = settings.terminal_font_family.clone();
         let options = terminal_font_options(&family, cx);
+        let fallback_families = settings.terminal_fallback_font_families.clone();
+        let fallback_add_options = terminal_fallback_add_options(&family, &fallback_families, cx);
+        let at_cap = fallback_families.len() >= crate::app_settings::TERMINAL_FALLBACK_FONTS_MAX;
+        self.settings_page
+            .terminal_fallback_fonts
+            .sync_count(fallback_families.len());
         self.settings_page.terminal_font.update(cx, |select, cx| {
             select.set_value(family.family(), cx);
             select.set_options(options, cx);
         });
+        self.settings_page
+            .terminal_fallback_add
+            .update(cx, |select, cx| {
+                select.set_options(fallback_add_options, cx);
+                select.set_disabled(at_cap, cx);
+            });
         self.sync_files_font_options(cx);
     }
 
@@ -1495,7 +1553,7 @@ impl NativeRoot {
         cx.notify();
     }
 
-    pub(crate) fn apply_terminal_settings(&self, cx: &mut Context<Self>) {
+    pub(crate) fn apply_terminal_settings(&mut self, cx: &mut Context<Self>) {
         self.sync_terminal_font_options(cx);
         self.apply_terminal_palette(cx);
         for chat in self.attached.values() {
@@ -1700,6 +1758,24 @@ impl NativeRoot {
         if self.settings_page.pane == SettingsPane::Sidebar
             && self.settings_page.sidebar.close_status_menu()
         {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.settings_page.pane == SettingsPane::Terminal
+            && self.settings_page.terminal_fallback_fonts.clear_drag()
+        {
+            cx.stop_active_drag(window);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.settings_page.pane == SettingsPane::Terminal
+            && self.settings_page.terminal_fallback_add.read(cx).is_open()
+        {
+            self.settings_page
+                .terminal_fallback_add
+                .update(cx, |select, cx| select.close(cx));
             cx.stop_propagation();
             cx.notify();
             return;

@@ -11,6 +11,7 @@ struct TerminalViewport {
     element: TerminalElement,
     last_link_root: Option<PathBuf>,
     last_scale_factor: f32,
+    cache_generation: u64,
     _subscriptions: Vec<Subscription>,
     _release_subscription: Subscription,
 }
@@ -64,7 +65,7 @@ impl TerminalViewportElement {
 }
 
 impl Element for TerminalViewportElement {
-    type RequestLayoutState = AnyElement;
+    type RequestLayoutState = (AnyElement, u64);
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -81,14 +82,14 @@ impl Element for TerminalViewportElement {
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (LayoutId, AnyElement) {
+    ) -> (LayoutId, (AnyElement, u64)) {
         let next_link_root = self
             .element
             .file_links
             .as_ref()
             .and_then(|route| route.link_context(cx).extra_root);
         let scale_factor = window.scale_factor();
-        let view =
+        let (view, generation) =
             window.with_element_state::<Entity<TerminalViewport>, _>(id.unwrap(), |view, _| {
                 let view = view.unwrap_or_else(|| {
                     let element = self.element.clone();
@@ -107,12 +108,13 @@ impl Element for TerminalViewportElement {
                             element,
                             last_link_root,
                             last_scale_factor: scale_factor,
+                            cache_generation: 0,
                             _subscriptions: subscriptions,
                             _release_subscription: release_subscription,
                         }
                     })
                 });
-                view.update(cx, |view, cx| {
+                let generation = view.update(cx, |view, cx| {
                     let old = &view.element;
                     let new = &self.element;
                     let link_root_changed = view.last_link_root != next_link_root;
@@ -137,17 +139,24 @@ impl Element for TerminalViewportElement {
                     view.element = new.clone();
                     view.last_link_root = next_link_root;
                     view.last_scale_factor = scale_factor;
+                    // `cx.notify()` during prepaint does not dirty this view
+                    // for the current frame in GPUI 0.3.0, so rotate the cached
+                    // view's element id to invalidate its prepaint in place.
                     if changed {
-                        cx.notify();
+                        view.cache_generation = view.cache_generation.wrapping_add(1);
                     }
+                    view.cache_generation
                 });
-                (view.clone(), view)
+                ((view.clone(), generation), view)
             });
         let mut child = view
             .cached(StyleRefinement::default().size_full())
             .into_any_element();
-        let layout = child.request_layout(window, cx);
-        (layout, child)
+        let layout = window.with_id(
+            ElementId::from(("terminal-viewport-cache", generation)),
+            |window| child.request_layout(window, cx),
+        );
+        (layout, (child, generation))
     }
 
     fn prepaint(
@@ -155,11 +164,14 @@ impl Element for TerminalViewportElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        child: &mut AnyElement,
+        (child, generation): &mut (AnyElement, u64),
         window: &mut Window,
         cx: &mut App,
     ) {
-        child.prepaint(window, cx);
+        window.with_id(
+            ElementId::from(("terminal-viewport-cache", *generation)),
+            |window| child.prepaint(window, cx),
+        );
     }
 
     fn paint(
@@ -167,11 +179,14 @@ impl Element for TerminalViewportElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        child: &mut AnyElement,
+        (child, generation): &mut (AnyElement, u64),
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        child.paint(window, cx);
+        window.with_id(
+            ElementId::from(("terminal-viewport-cache", *generation)),
+            |window| child.paint(window, cx),
+        );
     }
 }

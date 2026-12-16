@@ -229,7 +229,7 @@ impl NativeRoot {
         .into_any_element()
     }
 
-    pub(super) fn render_terminal_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_terminal_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let settings = self.settings(cx);
         let size = settings
             .terminal_font_size
@@ -302,6 +302,7 @@ impl NativeRoot {
                     "ui.typeface_used_by_the_embedded_terminal",
                 ))
                 .into_any_element(),
+                self.render_terminal_fallback_row(cx),
                 SettingsRow::new(
                     crate::i18n::text("ui.font_size"),
                     ranged_stepper(
