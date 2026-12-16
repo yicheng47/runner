@@ -11,7 +11,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/yicheng47/runner?style=flat-square&cacheSeconds=86400" alt="Lisans" /></a>
   <a href="https://discord.gg/6BrfZdHKNf"><img src="https://img.shields.io/badge/Discord-join%20community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Runner Discord topluluğuna katıl" /></a>
   <a href="#topluluk"><img src="https://img.shields.io/badge/WeChat-user%20group-07C160?style=flat-square&logo=wechat&logoColor=white" alt="WeChat kullanıcı grubu" /></a>
-  <a href="https://runnersh.dev/downloads/"><img src="https://img.shields.io/badge/macOS%20%7C%20Windows-native-2ea44f?style=flat-square" alt="macOS ve Windows" /></a>
+  <a href="https://runnersh.dev/downloads/"><img src="https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux%20%28beta%29-2ea44f?style=flat-square" alt="macOS, Windows ve Linux (beta)" /></a>
   <a href="https://ko-fi.com/yichengwang"><img src="https://img.shields.io/badge/Sponsor-Ko--fi-FF5E5B?style=flat-square" alt="Ko-fi üzerinden Runner'a sponsor ol" /></a>
 </p>
 
@@ -22,81 +22,118 @@
 <p align="center">
   <strong>Terminal ajanlarının birlikte çalıştığı yer.</strong>
   <br />
-  Claude Code, Codex, Antigravity CLI ve pi aynı iş üzerinde, tek bir görevde (mission). Her ajan gerçek bir terminalde kendi TUI'sini korur; Runner ise aralarında köprü kurar.
+  Runner, kodlama ajanları için modern bir terminal çoklayıcısıdır.
 </p>
 
 <p align="center">
-  <a href="https://runnersh.dev/"><strong>Resmî web sitesi</strong></a>
+  <a href="https://runnersh.dev/downloads/"><strong>Runner’ı indirin</strong></a>
   ·
-  <a href="https://runnersh.dev/downloads/"><strong>Runner'ı İndir</strong></a>
+  <a href="https://runnersh.dev/">Web sitesi</a>
+  ·
+  <a href="./docs/guide/README.md">Kullanım kılavuzu</a>
 </p>
 
 <p align="center">
-  <img src="assets/mission_feed.png" alt="Runner görev çalışma alanı — canlı ekip oturum kartlarıyla birlikte @coder'ın @reviewer'a devrettiği paylaşılan görev akışı" width="100%" />
+  <img src="assets/hero.png" alt="Masaüstünde Claude Code terminali beş testin de geçtiğini gösteriyor. Antigravity CLI kodu inceliyor, Codex test sonuçlarını doğruluyor. İki iPhone ekranında proje listesi ve ekibin sorusu yer alıyor." width="100%" />
 </p>
 
 <p align="center">
+  <a href="#hızlı-başlangıç">Hızlı başlangıç</a>
+  ·
   <a href="#demo">Demo</a>
-  ·
-  <a href="#mobil">Mobil</a>
   ·
   <a href="#özellikler">Özellikler</a>
   ·
-  <a href="#desteklenen-ajanlar">Ajanlar</a>
-  ·
   <a href="#runner-cli">CLI</a>
   ·
+  <a href="#desteklenen-ajanlar">Ajanlar</a>
+  ·
   <a href="#örnek-ekip">Örnek ekip</a>
+  ·
+  <a href="#mobil">Mobil</a>
   ·
   <a href="#topluluk">Topluluk</a>
   ·
   <a href="./CONTRIBUTING.md">Katkıda bulunma</a>
 </p>
 
-> Yerel macOS (Apple Silicon ve Intel) ve Windows (x64); Linux (ARM64, x86_64) beta aşamasındadır.
+## Hızlı başlangıç
 
-Runner; CLI kodlama ajanlarını gerçek terminaller ve paylaşılan bir görev akışıyla (mission feed) yeniden kullanılabilir ekipler (crews) hâlinde bir araya getirir. Oturumlarınız ve geçmişiniz kendi makinenizde kalır.
+1. macOS (Apple Silicon veya Intel), Windows (x64) ya da Linux (beta, ARM64 veya x86_64) için **[Runner’ı indirin](https://runnersh.dev/downloads/)**.
+2. **Bir ajan ayarlayın.** Runner ilk açılışta yüklü komut satırı araçlarını algılar. Gerekirse [bir ajan yükleyin veya oturum açın](./docs/guide/getting-started/install.md#set-up-an-agent).
+3. **[Start your first chat](./docs/guide/getting-started/first-chat.md) düğmesine tıklayın.** Ajanı seçmeden önce klasörü kontrol edin ve örnek istemi düzenleyin veya silin. Runner sohbet başlarken istemi otomatik olarak gönderir.
+
+Bir ekiple başlamak için kurulum sırasında başlangıç ekibi seçeneğini açık bırakın. Başlatıcıda **Mission → Pair coding** seçeneğini belirleyin ve [ekibe bir hedef verin](./docs/guide/getting-started/first-mission.md).
 
 ## Demo
 
-İlk açılıştan itibaren bir tur: kurulum ajanlarınızı bulur ve bir başlangıç ekibi oluşturur, bir görev gerçek terminallerde çalışır ve size bir soru sorar, değişikliği yan panelde incelersiniz, ardından telefonunuzdan takip edersiniz.
+Bir ekibin gerçek terminallerde nasıl çalıştığını ve size nasıl soru sorduğunu izleyin. Ardından değişiklikleri inceleyin ve çalışmayı telefonunuzdan takip edin.
 
 https://github.com/user-attachments/assets/13e4d920-a803-47d5-8a99-8078b364bc3e
 
-## Mobil
-
-**iOS için Runner** artık TestFlight üzerinde herkese açık betada: [TestFlight'ta Katıl →](https://testflight.apple.com/join/CRdfZzmS)
-
-Eşleştirilmiş bir Mac, Windows veya Linux bilgisayarındaki canlı terminalleri takip etmek, sohbet ve görevler başlatmak ve ekibinize yanıt vermek için iPhone'unuzu kullanın. Tek seferlik QR kodu veya bağlantı ile yerel ağınız (LAN) ya da Tailscale üzerinden doğrudan eşleştirin — Runner hesabı veya davetiye gerekmez.
-
-> **Runner aktarım sunucusu isteğe bağlıdır (özel beta):** Yalnızca barındırılan aktarım sunucusu davetiyeli özel beta aşamasında kalmaya devam etmektedir (şu anda yalnızca Çin anakarasında kullanılabilir) ve iOS için Runner'ı ya da masaüstü uzaktan kontrolü kullanmak için gerekli değildir. Bulut keşfi, doğrudan rotalar kullanılamadığında yedek bağlantı ve telefon anlık bildirimleri için isteğe bağlı olarak kullanılabilir. [Aktarım sunucusu bekleme listesine katılın →](https://runnersh.dev/beta/)
-
-<p align="center">
-  <img src="assets/ios-showcase-0.22.0.png" alt="iOS için Runner — uzaktan bağlantı topolojisi, etkin oturumlar listesi, ekip sorusunu gösteren görev akışı ve canlı ajan terminali" width="100%" />
-</p>
-
 ## Özellikler
 
-- **Yeniden kullanılabilir ekipler** — Kaydedilmiş rolleri bir ekip içinde birleştirin, paylaşılan ekip kurallarını tanımlayın, yuva başına ajan ve model geçersiz kılmalarını ayarlayın ve ihtiyaç duyduğunuz her an aynı takımla bir görev başlatın. Ekipleri (`.crew.toml`) veya bağımsız rolleri (`.role.toml`) **Import…**, sürükle-bırak ya da CLI aracılığıyla çevrimdışı olarak dışa ve içe aktarın.
-- **Görevler ve koordinasyon** — Her görev, her ekip yuvasına canlı bir terminal ve ajanların koordine olup size sorular getirdiği paylaşılan bir akış sunar. Diğerlerine dokunmadan tek bir yuvayı durdurun, devam ettirin veya yeniden başlatın. [Mimari →](./docs/arch/arch.md)
-- **Görevler sohbetlerine rapor verir** — Bir sohbetten başlatılan görev ona bağlanır ve kenar çubuğunda onun altında gruplanır; böylece ajan izlemek yerine kendi sırasını sonlandırabilir. Görev size ihtiyaç duyduğunda, başarısız olduğunda veya tamamlandığında Runner sohbete tek bir satır yazar ve ajan ne olduğunu okur. [Bağlı sohbet ve raporlar →](./docs/guide/concepts/missions.md#linked-chat-and-reports)
-- **Uzaktan kontrol** — Kenar çubuğundan başka bir bilgisayara geçin veya canlı terminallerini kullanmak, sohbet ve görev başlatmak ve ekibinize uçtan uca şifreleme ile yanıt vermek için iPhone'unuzdan bağlanın. Yerel ağ (LAN) veya Tailscale (ya da Headscale) üzerinden tek seferlik QR kodu veya bağlantı (`runner remote pair`) ile Runner hesabı gerekmeden doğrudan eşleştirin; canlı bağlantı haritası ve kesintisiz rota geçişi dâhildir. Runner'ın barındırılan aktarım sunucusu isteğe bağlıdır ve bulut keşfi ile yedek bağlantı için davetiyeli özel beta aşamasında kalmaya devam etmektedir (yalnızca Çin anakarası). [Uzaktan erişim rehberi →](./docs/guide/guides/remote-access.md) · [Aktarım sunucusu beta bekleme listesi →](https://runnersh.dev/beta/)
-- **Gerçek terminaller** — Her ajan, GPU ile çizilen bir `libghostty-vt` ızgarası üzerinde gerçek bir PTY içinde kendi TUI'sini korur; fare raporlama, IME girişi (Pinyin dâhil), dosya yolu yapıştırma ve tıklayıp açma desteklenir, her görevin altında da bir kabuk çekmecesi bulunur.
-- **Bölünmüş sekmeler ve pencereler** — Bir sekmeyi pencerenin izin verdiği ölçüde bölün, bölmeleri sürükleyerek yeniden sıralayın, sekmeleri klasörler hâlinde gruplayın ve `⇧⌘N` veya `Ctrl+Shift+N` ile yeni pencereler açın.
-- **Ajanlarınızın yanında dosyalar** — Runner'dan ayrılmadan bir ajanın çalıştığı dizini ve git durumunu yan panelde okuyun: vurgulanmış kod, işlenmiş Markdown, `⇧⌘O` ile dosya bulucu ve terminal yollarına `⌘`-tıklama. [Dosyalar rehberi →](./docs/guide/guides/chats-and-windows.md#browse-files-in-the-right-sidebar)
-- <a id="runner-cli"></a>**`runner` CLI** — Ajanlarınız, betikleriniz ve terminaliniz, uygulama kapalıyken bile `runner` komutuyla sohbet başlatabilir, ekip çalıştırabilir ve görevleri takip edebilir (`--json` desteklenir). Runner, algılanan ajanların da kendisini sürebilmesi için onlar için bir beceri (skill) yükler. [CLI rehberi →](./docs/guide/guides/drive-runner-from-agents.md)
-- **Runner kapalıyken ajanlar çalışmaya devam eder** — Oturumlar Runner'ın arka plan hizmeti `runnerd` içinde yaşar. Uygulamadan çıkın veya çökmesine izin verin, yeniden açtığınızda aynı canlı terminalleri bulursunuz; durdurulan ajanlar bir sonraki başlatmada kendi konuşmalarına devam eder.
-- **MCP sunucuları ve beceriler tek yerde** — **Settings → MCP** ve **Settings → Skills**, her ajanın kendi yapılandırmasını listeler ve yalnızca dokunduğunuz girdiyi değiştirerek ajan bazında girdileri kapatıp açar.
-- **Masaüstü bildirimleri** — Bir ajan girdi beklediğinde, bir turu tamamladığında veya başarısız olduğunda bildirim alın ve sohbetini veya görevini açmak için tıklayın. Olayları **Settings → Notifications** bölümünden seçin.
-- **Projeler** — Bir çalışma dizinini bir kez bağlayın; içinde başlatılan sohbetler ve görevler çalışma dizinini (cwd) devralır ve kenar çubuğunda gruplanır.
-- **Açık ve koyu tema** — Runner Light ve Runner'ın yanı sıra Catppuccin, Rosé Pine, Tokyo Night, Gruvbox ve Solarized; uygulama ve terminal renklerini birlikte ayarlayan her mod için bir tema seçin. Claude Code bu değişikliği canlı olarak takip eder.
+Yerel masaüstü uygulaması Rust, GPUI ve libghostty-vt ile geliştirildi. Oturum geçmişiniz bilgisayarınızda kalır.
 
-## Runner'ı Destekleyin
+### Ekiple çalışma
 
-Runner işinize yarıyorsa, devam eden geliştirme ve bakımını desteklemeyi düşünebilirsiniz.
+- **Yeniden kullanılabilir ekipler.** Her rol için istem, ajan ve model seçiminizi kaydedin, ardından ortak talimatlarla [bir ekip oluşturun](./docs/guide/guides/build-a-crew.md).
+- **Görevler.** Ekibe tek bir hedef verin. Ajanlar [ortak akışta](./assets/mission_feed.png) işi birbirine devreder ve size soru sorar. Çalıştırılan komutları ve çıktılarını görmek için [bir ajanın terminalini](./assets/mission_terminal.png) açın.
+- **Bağlı sohbetler.** Bir sohbetten görev başlattığınızda ekip size ihtiyaç duyarsa, görev başarısız olursa veya tüm ajanlar beklemeye geçerse Runner [aynı sohbete haber verir](./docs/guide/concepts/missions.md#linked-chat-and-reports).
 
-- [![Sponsor Runner on Ko-fi](https://img.shields.io/badge/Sponsor%20Runner-Ko--fi-FF5E5B?style=for-the-badge)](https://ko-fi.com/yichengwang) — PayPal kullanan uluslararası destekçiler için önerilir.
-- [![Sponsor Runner on Afdian](https://img.shields.io/badge/Sponsor%20Runner-Afdian-946BE7?style=for-the-badge)](https://afdian.com/a/runnersh) — WeChat Pay veya Alipay kullanan Çin anakarasındaki destekçiler için önerilir.
+### Terminaller ve kod inceleme
+
+- **Yerel terminaller.** Her ajan kendi komut satırı arayüzünü ve kısayollarını kullanır. Ajanlarla kabuğu yan yana çalıştırmak için [sekmeyi bölün](./assets/chat_split.png).
+- **Projeler.** Sohbetleri ve görevleri klasöre göre gruplandırın, bölmeleri yeniden düzenleyin ve yeni pencereler açın. Açık ve koyu temalar hem uygulamaya hem de terminallere uygulanır.
+- **Dosyalar ve değişiklikler.** Ajanın terminalinin yanında [dosyalara göz atın](./docs/guide/guides/chats-and-windows.md#browse-files-in-the-right-sidebar), Markdown önizlemesini açın ve [Git değişikliklerini inceleyin](./docs/guide/guides/chats-and-windows.md#review-changes-in-the-right-sidebar). [Örnek fark görünümü →](./assets/changes-diff-0.21.3.png)
+
+### Arka planda çalışma ve uzaktan erişim
+
+- **Arka plan oturumları.** Çıkarken **Keep running** seçeneğini belirleyin. Arka plan hizmeti (`runnerd`) terminalleri açık tutar, böylece daha sonra yeniden bağlanabilirsiniz.
+- **Bildirimler.** İlgili sohbeti veya görevi açmak için masaüstü bildirimine tıklayın.
+- **Uzaktan erişim.** Kenar çubuğundan başka bir bilgisayara geçin veya [iPhone’unuzdan bağlanın](#mobil). Oturumlar uçtan uca şifrelenir.
+
+### Araçlar ve otomasyon
+
+- <a id="runner-cli"></a>**[Runner CLI](./docs/guide/guides/drive-runner-from-agents.md).** Masaüstü uygulaması kapalıyken bile ajanlar ve betikler `runner` komutuyla sohbet başlatabilir, ekip çalıştırabilir ve görevleri takip edebilir. Yapılandırılmış çıktı için `--json` kullanın.
+- **MCP ve beceriler.** Ayarlardan her ajan için [MCP sunucularını ve becerileri yönetin](./docs/guide/guides/mcp-and-skills.md).
+
+## Desteklenen ajanlar
+
+| Destek düzeyi | Ajanlar | Kapsam |
+| --- | --- | --- |
+| Birinci düzey | Claude Code, Codex, Antigravity CLI, pi | Runner ekibi bu entegrasyonları test eder ve CLI değişikliklerini takip eder. |
+| Topluluk | Grok Build, GitHub Copilot CLI, Cursor, OpenCode v2, TRAE CLI (isteğe bağlı) | Bakım büyük ölçüde topluluğun bildirimlerine ve katkılarına dayanır. |
+| Temel | oh-my-pi | Genel bağdaştırıcı üzerinden sohbet ve görev desteği sunulur. Ek özellikler sınırlıdır. |
+
+[Ajanların özelliklerini ve platform desteğini karşılaştırın →](./docs/guide/reference/supported-agents.md)
+
+## Örnek ekip
+
+Kurulum sırasında Runner size **Pair coding** ekibini oluşturmayı önerir. Mümkünse iki farklı ajan seçer. Yalnızca bir uygun ajan varsa onu iki ayrı terminalde farklı rollerle çalıştırır.
+
+- **`@coder`** değişikliği yapar ve incelemesi için `@reviewer` rolündeki ajana gönderir.
+- **`@reviewer`** değişiklikleri inceler ve bulduğu sorunları bildirir. Sorun kalmayana kadar bu adımlar tekrarlanır.
+
+Ajanların dosyaları düzenleyip komut çalıştırabileceği bir test deposunda şu hedefi deneyin.
+
+> README.md dosyasındaki bozuk bağlantıları düzeltin. İncelemeyi yapan ajan her bağlantının hedefini doğrulasın. Değişiklikleri inceleyebilmem için commit oluşturmayın.
+
+Yazılım geliştirme, yazı ve video üretimi için [örnek ekiplere göz atın](./examples/). `.crew.toml` dosyasını **Crews → + → Import template…** ile içe aktarın veya önizleme için `runner crew import <file> --dry-run` komutunu çalıştırın. [Ekipleri ve rolleri içe aktarma →](./docs/guide/guides/build-a-crew.md#share-or-import-a-template)
+
+## Mobil
+
+**[TestFlight üzerinden iOS için Runner’ın herkese açık betasına katılın →](https://testflight.apple.com/join/CRdfZzmS)**
+
+iPhone’unuzdan eşleştirdiğiniz Mac, Windows veya Linux bilgisayarındaki canlı terminalleri izleyin, sohbet ve görev başlatın ve ekibinize yanıt verin.
+
+Tek kullanımlık QR kodu veya bağlantıyla [yerel ağınız ya da Tailscale üzerinden eşleştirin](./docs/guide/guides/remote-access.md). Doğrudan bağlantı için Runner hesabı veya davetiye gerekmez.
+
+> **İsteğe bağlı aktarım hizmeti.** Runner’ın aktarım sunucusu bulut üzerinden cihaz keşfi, doğrudan bağlantı kurulamadığında yedek bağlantı ve iPhone’a anlık bildirim sağlar. Hizmet şu anda yalnızca Çin anakarasında davetle erişilen özel beta aşamasındadır. [Bekleme listesine katılın →](https://runnersh.dev/beta/)
+
+<p align="center">
+  <img src="assets/ios-showcase-0.22.0.png" alt="iOS için Runner’da bağlantı haritası, etkin oturumlar, ekipten gelen bir soru ve canlı terminal" width="100%" />
+</p>
 
 ## Topluluk
 
@@ -107,27 +144,16 @@ Runner işinize yarıyorsa, devam eden geliştirme ve bakımını desteklemeyi d
 
 <img src="assets/wechat_group_qr.png" alt="Runner 微信用户群二维码" width="200" />
 
-## Desteklenen ajanlar
+## Runner'ı Destekleyin
 
-**Birinci sınıf:** Claude Code, Codex, Antigravity CLI ve pi. Bu dört çalışma zamanı Runner'ın birinci sınıf vatandaşlarıdır — üst akış CLI değişikliklerine karşı aktif olarak geliştirilir, test edilir ve bakımı yapılır.
+Runner işinize yarıyorsa, devam eden geliştirme ve bakımını desteklemeyi düşünebilirsiniz.
 
-**Topluluk destekli:** Grok Build, GitHub Copilot CLI, Cursor, OpenCode v2 ve TRAE CLI (isteğe bağlı). Sohbetleri ve görevleri en iyi çaba temelinde çalıştırırlar ve Runner gerilemeleri yakalamak ve adaptörlerini güncel tutmak için ağırlıklı olarak topluluk [issue](https://github.com/yicheng47/runner/issues/new)'larına ve pull request'lerine güvenir.
-
-Özellikler ve platform desteği ajana göre değişiklik gösterir.
-
-[Ajan kurulumu, yetenekler ve platform notları →](./docs/guide/reference/supported-agents.md)
-
-## Örnek ekip
-
-Yeni kurulumlar **Pair coding crew** ile birlikte gelir: bir kodlayıcı geliştirir ve bir inceleyici inceleme temiz olana kadar diff'i kontrol eder. Her ikisi de varsayılan olarak Codex kullanır; her iki rol için de farklı bir ajan seçebilirsiniz.
-
-İçe aktarılmaya hazır `.crew.toml` şablonları [`examples/`](./examples/) dizininde yer alır: Geliştirme (`neon-trio`, `claude-duo`, `brainstorm-crew`, `review-panel`, `pair-coding`), Sosyal Medya (`x-promotion`), Video (`release-video`) ve Eğlence (`tic-tac-toe`). Herhangi bir `.crew.toml` dosyasını **Crews → Import…** bölümüne bırakarak istemlerini önizleyebilir ve oluşturmadan önce eksik çalışma zamanlarını değiştirebilirsiniz; ya da CLI'dan `runner crew import <file>` komutuyla içe aktarabilirsiniz (yazmadan önce planı incelemek için önce `--dry-run` ekleyin). Bağımsız `.role.toml` dosyaları da aynı şekilde **Roles → Import…** veya `runner role import <file>` ile içe aktarılır.
-
-[Bir ekip oluşturun ve örnek şablonları keşfedin →](./docs/guide/guides/build-a-crew.md)
+- [![Sponsor Runner on Ko-fi](https://img.shields.io/badge/Sponsor%20Runner-Ko--fi-FF5E5B?style=for-the-badge)](https://ko-fi.com/yichengwang) — PayPal kullanan uluslararası destekçiler için önerilir.
+- [![Sponsor Runner on Afdian](https://img.shields.io/badge/Sponsor%20Runner-Afdian-946BE7?style=for-the-badge)](https://afdian.com/a/runnersh) — WeChat Pay veya Alipay kullanan Çin anakarasındaki destekçiler için önerilir.
 
 ## Teşekkürler
 
-- **[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)** ve **[gpui-pre](https://github.com/longbridge/gpui-kit)** — kullanıcı arayüzü Zed'in GPU hızlandırmalı UI çerçevesinin crates.io anlık görüntüsünü kullanır. GPUI'yi geliştirip açık kaynak yaptığı için Zed ekibine ve gpui-pre'yi yayınladıkları için gpui-kit ile Jason Lee'ye (huacnlee) teşekkürler; Runner'ın terminal bölünmesi için Zed'in terminal crate'leri mimari referans oldu.
+- **[GPUI](https://github.com/zed-industries/gpui)** — Zed’in GPU hızlandırmalı Rust arayüz çatısı. GPUI’yi geliştirip açık kaynak olarak yayımlayan Zed ekibine teşekkürler. Runner’ın terminal mimarisinde Zed’in terminal kütüphanelerinden yararlandık.
 - **[Ghostty / libghostty-vt](https://github.com/ghostty-org/ghostty)** (MIT) — her bölmenin altındaki terminal emülasyon motoru, VT ayrıştırıcısı, geri kaydırma geçmişi, seçim, arama ve girdi kodlayıcıları.
 - **[xterm.js](https://github.com/xtermjs/xterm.js)** — prosedürel kutu çizim glif tablosu MIT bildirimi altında WebGL eklentisinden uyarlanmıştır (`crates/runner-app/LICENSE.xterm`).
 - **[Windows Terminal ConPTY](https://github.com/microsoft/terminal)** — Windows derlemeleri Microsoft'un `conpty.dll` ve `OpenConsole.exe` dosyalarını MIT bildirimi altında içerir (`crates/runner-app/LICENSE.conpty`).
