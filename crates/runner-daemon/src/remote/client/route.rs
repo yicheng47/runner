@@ -363,6 +363,7 @@ pub(super) struct Handle {
     directory_offline_notify: Arc<tokio::sync::Notify>,
     pub features: Arc<std::sync::Mutex<Vec<String>>>,
     pub handoff: Arc<StdMutex<RouteHandoff>>,
+    policy_epoch_tx: watch::Sender<u64>,
     parked_tx: Arc<watch::Sender<u64>>,
     power_rx: watch::Receiver<liveness::PowerSnapshot>,
     wake_released_rx: watch::Receiver<u64>,
@@ -410,6 +411,16 @@ impl Handle {
 
     fn set_active_rtt_ms(&self, rtt: Option<u32>) {
         *self.active_rtt_ms.lock().unwrap_or_else(|e| e.into_inner()) = rtt;
+    }
+
+    pub(super) fn subscribe_policy_epoch(&self) -> watch::Receiver<u64> {
+        self.policy_epoch_tx.subscribe()
+    }
+
+    pub(super) fn notify_policy_changed(&self) {
+        if !self.cancel.is_cancelled() {
+            self.policy_epoch_tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
 
     pub(super) fn parked_rx(&self) -> watch::Receiver<u64> {
@@ -845,6 +856,7 @@ pub(super) fn spawn(
             close_outcome: None,
             snapshotted_gen: None,
         })),
+        policy_epoch_tx: watch::channel(0).0,
         parked_tx: Arc::new(parked_tx),
         power_rx: client.subscribe_power(),
         wake_released_rx: client.subscribe_wake_released(),
@@ -3003,7 +3015,7 @@ async fn run(
     let mut network = client.0.http.subscribe_refresh();
     let mut liveness_net = client.subscribe_network_signal();
     let mut route_priority = client.subscribe_route_priority();
-    let mut policy_epoch = client.subscribe_policy_epoch();
+    let mut policy_epoch = handle.subscribe_policy_epoch();
     let mut power_rx = client.subscribe_power();
     let mut wake_released_rx = client.subscribe_wake_released();
     let mut applied_sleep_gen = initial.as_ref().map_or_else(
@@ -4824,6 +4836,7 @@ mod tests {
                 close_outcome: None,
                 snapshotted_gen: None,
             })),
+            policy_epoch_tx: watch::channel(0).0,
             parked_tx: Arc::new(parked_tx),
             power_rx,
             wake_released_rx,
