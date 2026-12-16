@@ -22,13 +22,7 @@
 <p align="center">
   <strong>Terminal ajanlarının birlikte çalıştığı yer.</strong>
   <br />
-  Bir hatayı Claude Code’a düzelttirin, değişikliği Codex’e inceletin. Her biri kendi terminalinde çalışır.
-  <br />
-  Konuşmalarını takip edin ve sorularını bilgisayarınızdan veya iPhone’unuzdan yanıtlayın.
-</p>
-
-<p align="center">
-  Runner, Rust, GPUI ve libghostty-vt ile geliştirilmiş yerel bir masaüstü uygulamasıdır. Oturum geçmişiniz bilgisayarınızda kalır.
+  Runner, kodlama ajanları için modern bir terminal çoklayıcısıdır.
 </p>
 
 <p align="center">
@@ -78,6 +72,8 @@ Bir ekibin gerçek terminallerde nasıl çalıştığını ve size nasıl soru s
 https://github.com/user-attachments/assets/13e4d920-a803-47d5-8a99-8078b364bc3e
 
 ## Özellikler
+
+Yerel masaüstü uygulaması Rust, GPUI ve libghostty-vt ile geliştirildi. Oturum geçmişiniz bilgisayarınızda kalır.
 
 ### Ekiple çalışma
 

@@ -22,13 +22,7 @@
 <p align="center">
   <strong>让终端 agent 协同工作。</strong>
   <br />
-  让 Claude Code 修复一个 bug，再让 Codex 审查改动。两个 agent 各自在独立的终端里工作。
-  <br />
-  你可以在电脑或 iPhone 上跟进它们的对话，随时回答问题。
-</p>
-
-<p align="center">
-  Runner 是用 Rust、GPUI 和 libghostty-vt 构建的原生桌面应用。会话历史保存在本机。
+  Runner 是一款为编程 agent 打造的现代终端复用器。
 </p>
 
 <p align="center">
@@ -78,6 +72,8 @@
 https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 
 ## 功能
+
+原生桌面应用采用 Rust、GPUI 和 libghostty-vt 构建。会话历史保存在本机。
 
 ### 团队协作
 

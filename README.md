@@ -22,13 +22,7 @@
 <p align="center">
   <strong>Where terminal agents work together.</strong>
   <br />
-  Have Claude Code write a fix and Codex review it. Each runs in its own terminal.
-  <br />
-  Follow their conversation and answer questions from your desktop or iPhone.
-</p>
-
-<p align="center">
-  Runner is a native desktop app built with Rust, GPUI and libghostty-vt. Your session history stays on your machine.
+  Runner is a modern terminal multiplexer for coding agents.
 </p>
 
 <p align="center">
@@ -78,6 +72,8 @@ Watch a crew work in real terminals and ask you a question. Review the diff in t
 https://github.com/user-attachments/assets/13e4d920-a803-47d5-8a99-8078b364bc3e
 
 ## Features
+
+The native desktop app is built with Rust, GPUI and libghostty-vt. Your session history stays on your machine.
 
 ### Work with a crew
 
