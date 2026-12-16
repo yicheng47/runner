@@ -25,6 +25,8 @@ Runner 将智能体分为三级支持。**一级支持**的智能体是 Claude C
 
 Bypass 让聊天无需权限确认即可运行；Codex 还会跳过沙盒。仅对信任的文件夹开启。Bypass 开关适用于所有 Codex、Claude Code 和 Antigravity CLI 聊天，包括使用角色的聊天。聊天启动、恢复和分叉都会去除角色已保存的权限参数；关闭 Bypass 时，由智能体自身配置决定审批行为。任务始终使用宽松权限与（受支持运行时的）状态钩子，不受聊天开关影响。
 
+Codex 任务成员在 Bypass 模式下已有访问任务文件夹的权限。Runner 在启动和恢复时都不会通过 `--add-dir` 添加任务文件夹。Codex 0.178.0 在 Bypass 模式下恢复对话时会拒绝 `--add-dir`，即使该文件夹已保存在工作区中。如果你在**自定义参数**中添加了 `--add-dir`，请先移除该参数再恢复对话。
+
 关闭 **远程插件目录** 可跳过 Codex 每次启动时的目录下载，但目录中的插件也将不再加载。Runner 仅为该进程添加 `-c features.remote_plugin=false`，不修改 Codex 配置文件。
 
 保持 **TUI 工作区** 关闭时，Codex 会显示本地 Markdown 文件路径而非打开内置 TUI 侧栏预览，便于在 Runner 的右侧边栏中打开点击的文件链接。Runner 仅为交互式 Codex 启动（聊天、恢复和任务）添加 `-c features.tui_workspace=false`，不修改 Codex 配置文件，也不影响无界面 `codex exec fork`。开启后可使用 Codex 内置的文件预览和侧边窗格。

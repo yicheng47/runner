@@ -55,6 +55,8 @@ Check **Settings → General → Resume running agents on launch**. Only agents 
 
 Read the session's error and terminal output. Resume needs a saved conversation identity and the runtime's own history. If the agent changed conversations using its native commands, whether Runner tracks that change depends on the [runtime](../reference/supported-agents.md). A new chat cannot reconstruct missing provider history.
 
+If the agent exits with an error in the first three seconds of a resume, search `runnerd.log` for `resume of` and the session ID. The warning includes up to 1,024 bytes from the end of the terminal output. Remove private text before sharing the log.
+
 For a mission slot, **Restart** intentionally starts a fresh conversation. Use **Resume** when you want continuity. Restore archived work from **Settings → Archived** before trying to resume it.
 
 ## The mission looks idle or the feed watch ended

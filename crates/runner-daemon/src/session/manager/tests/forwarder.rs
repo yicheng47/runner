@@ -438,6 +438,29 @@ fn rejected_key_cleanup_preserves_attachment_and_measurement_during_persistence(
 }
 
 #[test]
+fn early_resume_exit_warning_includes_a_bounded_single_line_output_tail() {
+    let mut output = format!("discard me{}", "界".repeat(500)).into_bytes();
+    output.extend_from_slice(b"\xff\r\n\x1b[31mError: Cannot confirm --add-dir\x1b[0m\r\n");
+    let warning = output::early_resume_exit_warning(
+        "sid",
+        "codex",
+        Duration::from_millis(42),
+        Some(1),
+        Some(true),
+        &output,
+    );
+    let (message, tail) = warning.split_once("; output tail=").unwrap();
+    assert_eq!(
+        message,
+        "resume of sid (codex) exited after 42 ms with exit code 1; conversation present, keeping its key"
+    );
+    assert!(tail.len() <= 1024);
+    assert!(tail.starts_with('界'));
+    assert!(!tail.contains(char::is_control));
+    assert!(tail.ends_with("Error: Cannot confirm --add-dir"));
+}
+
+#[test]
 fn early_resume_exit_clears_the_key_only_for_a_confirmed_missing_conversation() {
     for (conversation, kept, kind) in [
         (Some(true), true, "resume_exited"),

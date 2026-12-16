@@ -336,12 +336,9 @@ fn codex_lowercases_mixed_case_effort() {
 }
 
 #[test]
-fn codex_mission_bus_sandbox_args_grants_only_mission_dir() {
+fn codex_missions_need_no_extra_workspace_root() {
     let dir = std::path::PathBuf::from("/tmp/runner/crews/c/missions/m");
-    assert_eq!(
-        mission_bus_sandbox_args(Runtime::Codex.key(), Some(&dir)),
-        vec!["--add-dir".to_string(), dir.to_string_lossy().to_string()],
-    );
+    assert!(mission_bus_sandbox_args(Runtime::Codex.key(), Some(&dir)).is_empty());
     assert!(mission_bus_sandbox_args(Runtime::Codex.key(), None).is_empty());
     assert!(mission_bus_sandbox_args(Runtime::ClaudeCode.key(), Some(&dir)).is_empty());
     assert!(mission_bus_sandbox_args(Runtime::Shell.key(), Some(&dir)).is_empty());

@@ -319,11 +319,11 @@
         "RUNNER_EVENT_LOG": "<TMP>/events.ndjson",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
-        "RUNNER_HOOK_GENERATION": "<ID3>",
-        "RUNNER_HOOK_SESSION": "<ID2>",
-        "RUNNER_MISSION_ID": "<ID1>",
-        "RUNNER_SESSION_CLI": "<TMP>/missions/<ID1>/shims/tester/bin/runner",
-        "RUNNER_SESSION_ID": "<ID2>",
+        "RUNNER_HOOK_GENERATION": "<ID2>",
+        "RUNNER_HOOK_SESSION": "<ID1>",
+        "RUNNER_MISSION_ID": "<ID3>",
+        "RUNNER_SESSION_CLI": "<TMP>/missions/<ID3>/shims/tester/bin/runner",
+        "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "TERM_PROGRAM": "ghostty"
       },
@@ -336,7 +336,7 @@
       },
       "rollout": {
         "sessions_root": "<HOME>/custom-codex/sessions",
-        "prompt_marker": "<!-- runner-codex-session-key-capture:<ID2> -->"
+        "prompt_marker": "<!-- runner-codex-session-key-capture:<ID1> -->"
       }
     }
   },
@@ -355,11 +355,11 @@
         "RUNNER_EVENT_LOG": "<TMP>/events.ndjson",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
-        "RUNNER_HOOK_GENERATION": "<ID3>",
-        "RUNNER_HOOK_SESSION": "<ID2>",
-        "RUNNER_MISSION_ID": "<ID1>",
-        "RUNNER_SESSION_CLI": "<TMP>/missions/<ID1>/shims/tester/bin/runner",
-        "RUNNER_SESSION_ID": "<ID2>",
+        "RUNNER_HOOK_GENERATION": "<ID2>",
+        "RUNNER_HOOK_SESSION": "<ID1>",
+        "RUNNER_MISSION_ID": "<ID3>",
+        "RUNNER_SESSION_CLI": "<TMP>/missions/<ID3>/shims/tester/bin/runner",
+        "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "TERM_PROGRAM": "ghostty"
       },
@@ -372,7 +372,7 @@
       },
       "rollout": {
         "sessions_root": "<HOME>/custom-codex/sessions",
-        "prompt_marker": "<!-- runner-codex-session-key-capture:<ID2> -->"
+        "prompt_marker": "<!-- runner-codex-session-key-capture:<ID1> -->"
       }
     }
   },
