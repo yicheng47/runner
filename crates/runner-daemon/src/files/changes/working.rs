@@ -421,3 +421,47 @@ pub(crate) fn git_blob_hash(data: &[u8]) -> String {
     hasher.update(data);
     hasher.hex()
 }
+
+/// Replaces each `\r\n` pair with `\n` in a single pass, leaving lone `\r` and all other bytes intact.
+pub(super) fn normalize_crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            out.extend_from_slice(&bytes[start..i]);
+            start = i + 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out
+}
+
+/// Returns true when the working-tree regular file at `abs_path` hashes to `git_oid` after
+/// single-pass `\r\n` -> `\n` normalization within `MAX_READ_BYTES`.
+pub(super) fn working_file_matches_crlf_git_oid(abs_path: &Path, git_oid: &str) -> bool {
+    if git_oid.len() != 40 || !git_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(abs_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_READ_BYTES {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(abs_path) else {
+        return false;
+    };
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let Ok(read) = file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes) else {
+        return false;
+    };
+    if read as u64 > MAX_READ_BYTES {
+        return false;
+    }
+    let normalized = normalize_crlf_to_lf(&bytes);
+    git_blob_hash(&normalized).eq_ignore_ascii_case(git_oid)
+}

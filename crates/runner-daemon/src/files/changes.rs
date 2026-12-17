@@ -354,7 +354,7 @@ pub fn changes_files(
     base: Option<&str>,
 ) -> Result<ChangesFiles> {
     let (git, repo) = resolve_checkout(core, root)?;
-    let (_, entries) = collect_changed_entries(&git, &repo, root, target, base)?;
+    let (_, entries) = collect_changed_entries(&git, &repo, root, target, base, None)?;
 
     let tracks_changes = target_tracks_changes(target);
     let flags = core.files.changes_viewed.flags_for(
@@ -410,7 +410,7 @@ pub fn changes_diff(
 ) -> Result<ChangesDiff> {
     let (git, repo) = resolve_checkout(core, root)?;
     let (norm_rel, abs_path) = validate_relative_path(root, path)?;
-    let (ctx, entries) = collect_changed_entries(&git, &repo, root, target, base)?;
+    let (ctx, entries) = collect_changed_entries(&git, &repo, root, target, base, Some(&norm_rel))?;
     let entry = entries
         .into_iter()
         .find(|entry| entry.root_rel_path == norm_rel)
@@ -571,17 +571,22 @@ pub fn changes_diff(
             let mut args = vec![
                 "diff",
                 "-U3",
-                "-M",
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-relative",
                 "--ignore-submodules=dirty",
-                base_tree.as_str(),
-                "--",
             ];
             if let Some(old_path) = entry.checkout_old_path.as_deref() {
-                args.push(old_path);
+                args.extend(["-M", "--diff-filter=R", base_tree.as_str(), "--", old_path]);
+            } else {
+                args.push("--no-renames");
+                match entry.status {
+                    FileStatus::Added if !entry.conflicted => args.push("--diff-filter=A"),
+                    FileStatus::Deleted if !entry.conflicted => args.push("--diff-filter=D"),
+                    _ => {}
+                }
+                args.extend([base_tree.as_str(), "--"]);
             }
             args.push(&entry.checkout_rel_path);
             let raw = run_git(&git, &repo.top, &args)?;
