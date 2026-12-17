@@ -61,3 +61,49 @@ The macOS log records a 20-second marker timeout after 24.171 s overall. It does
 The test now uses the live viewer's wake notification and checks the output sequence before looking for the marker. It encodes inline data directly into the command and releases the command after submission, avoiding a duplicate base64 string and retaining less memory while decoding. Failure output includes the missing marker and sequence. The 20-second upload and five-second over-limit bounds, payloads, chunk boundaries, pixel checks and original-image checks are unchanged. The trace identifies avoidable work under load, but cannot establish the exact source of delay on that hosted machine.
 
 The upload case passed 20/20 filtered nextest stress iterations in 177.883 s total, with no retries.
+
+## Narrow side panel
+
+The Windows run timed out after 300.087 s. Its last message was Git's line-ending warning for `lib.rs`. A passing macOS trace printed the same two window-layout messages before setup and no further layout messages. The hosted log cannot distinguish a blocked Git command from a later stall.
+
+The trace did show the old tab predicate passing at 465 ms while the file read was still pending and there was no code view. The old wait checked its deadline only between full GPUI scheduler drains. A drain could keep consuming new work from the live services, and the action dispatcher also performed an unbounded drain.
+
+The fixture now bounds each Git command and checks its exit status. It waits for the dirty repository and loaded code view before resizing. It dispatches through the same window action path and advances GPUI one task at a time while checking the layout, selection, visible bounds, tabs and focus. The original 15-second wait budget remains in place.
+
+An exploratory extra check for a specific virtualized file row at 500 px timed out in 16.34 s. The passing original trace also lacked that row selector in the narrow layout. The final fixture checks the row in the initial wide layout and keeps all original narrow-tree bounds and focus assertions. A temporary Git shim stalled the fixture commit. The test failed at the expected command in 15.81 s and the child process exited. The unmodified Git run passed in 1.40 s.
+
+The narrow-sheet test passed 20/20 filtered nextest stress iterations in 29.111 s, with no retries.
+
+## Combined validation
+
+The first two counts below summarize the December 17 CI audit by workflow attempt and platform. The last count is local macOS arm64 stress passes after each fix. All 250 affected-test executions passed on the first try. The same runs also exercised the other Feed gate user 100 times and the other 20 telemetry tests 20 times each.
+
+| Test | Prior CI incidents that passed on retry | Prior CI incidents that failed twice | Local passes |
+| --- | ---: | ---: | ---: |
+| `overlapping_writes_block_upgrade_until_last_settles_while_reads_allow_upgrade` | 3 | 0 | 100 |
+| `kitty_socket_owner_hidden_media_and_fresh_reattach` | 8 | 1 | 20 |
+| `an_open_update_terminal_follows_terminal_settings_changes` | 6 | 1 | 20 |
+| `deferred_upgrade_rechecks_policy_cooldown_backoff_isolation_and_future_deadline` | 6 | 0 | 30 |
+| `shell_titles_keep_braille_without_persistence` | 3 | 1 | 20 |
+| `scheduler_retries_after_failure_cooldown_without_relaunch` | 2 | 0 | 20 |
+| `kitty_socket_large_inline_and_chunked_uploads_keep_prior_images` | 1 | 0 | 20 |
+| `narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs` | 1 | 0 | 20 |
+
+```sh
+cargo nextest run --locked -p runner-daemon --lib --stress-count 20 -E 'test(kitty_socket_owner_hidden_media_and_fresh_reattach) | test(shell_titles_keep_braille_without_persistence)'
+cargo nextest run --locked -p runner-app --lib --stress-count 20 -E 'test(an_open_update_terminal_follows_terminal_settings_changes)'
+cargo nextest run --locked -p runner-daemon --lib --stress-count 30 -E 'test(deferred_upgrade_rechecks_policy_cooldown_backoff_isolation_and_future_deadline)'
+cargo nextest run --locked -p runner-daemon --lib --stress-count 20 -E 'test(telemetry::tests::)'
+cargo nextest run --locked -p runner-daemon --lib --stress-count 20 -E 'test(kitty_socket_large_inline_and_chunked_uploads_keep_prior_images)'
+cargo nextest run --locked -p runner-app --lib --stress-count 20 -E 'test(narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs)'
+```
+
+The 100-iteration command appears in the overlapping writes section. The final combined run passed 79 daemon tests and both affected app tests. It covered the entire LAN route and telemetry modules, every changed helper's callers and both socket fixtures. Local suites ran sequentially. Scoped Clippy with warnings denied, formatting and the diff check all passed. See the PR for hosted platform results on the reviewed head. The two Unix socket tests compile only on Unix.
+
+```sh
+cargo test --locked -p runner-daemon --lib -- remote::client::tests::lan_route_tests:: unfollow_under_feed_saturation_releases_the_client_route_for_idle_close a_request_timeout_fails_alone_and_late_or_unmatched_overviews_are_dropped pending_write_classification_and_enqueue_rules_guard_route_upgrades telemetry::tests:: kitty_socket_owner_hidden_media_and_fresh_reattach shell_titles_keep_braille_without_persistence kitty_socket_large_inline_and_chunked_uploads_keep_prior_images
+cargo test --locked -p runner-app --lib -- an_open_update_terminal_follows_terminal_settings_changes narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs
+cargo clippy --locked -p runner-daemon -p runner-app --all-targets -- -D warnings
+cargo fmt --all --check
+git diff --check 924e433d
+```

@@ -6964,46 +6964,53 @@ fn right_sidebar_and_pin_shortcuts_do_not_fire_behind_open_command_palette() {
 fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs() {
     use crate::surfaces::side_panel::{PanelSubject, PanelViewId};
     use runner_core::protocol::files::FilesSubject;
+    use std::time::{Duration, Instant};
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let wait = |visual: &mut gpui::VisualTestContext,
                 what: &str,
                 pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !pred(visual) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for {what}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            visual.run_until_parked();
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            // A live watcher can queue more work while GPUI drains the previous frame.
+            if !visual.background_executor.tick() {
+                std::thread::yield_now();
+            }
         }
     };
 
     let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
     let repo = temp.path().join("narrow-repo");
     std::fs::create_dir_all(&repo).unwrap();
-    for args in [
-        &["init", "-q", "-b", "main"][..],
-        &["config", "user.email", "t@example.com"],
-        &["config", "user.name", "Test"],
-    ] {
-        assert!(std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success());
-    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let git = |args: &[&str]| {
+        let status = runtime.block_on(async {
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.current_dir(&repo)
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=Test"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            tokio::time::timeout(Duration::from_secs(15), cmd.status())
+                .await
+                .unwrap_or_else(|_| panic!("git {args:?} timed out"))
+                .unwrap()
+        });
+        assert!(status.success(), "git {args:?} failed with {status}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "core.autocrlf", "false"]);
     std::fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
-    for args in [&["add", "lib.rs"][..], &["commit", "-q", "-m", "init"]] {
-        assert!(std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success());
-    }
+    git(&["add", "lib.rs"]);
+    git(&["commit", "-q", "-m", "init"]);
     std::fs::write(repo.join("lib.rs"), "fn main() { println!(\"narrow\"); }\n").unwrap();
 
     let client = store.read_with(&visual, |store, _| store.client.clone());
@@ -7012,9 +7019,15 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
         .unwrap();
     let subject = PanelSubject::Session("direct-agent".into());
 
-    open_chat_panel(&host, &mut visual);
+    host.update(&mut visual, |root, _, cx| {
+        root.set_chat_panel_open(true, cx);
+        root.side_panel.visibility = crate::surfaces::root::SidebarVisibilityTransition::new(true);
+    })
+    .unwrap();
     wait(&mut visual, "Files view and git root load", &|v| {
         v.debug_bounds("PANEL_ACTIVITY Files active").is_some()
+            && v.debug_bounds("FILES_ROW lib.rs").is_some()
+            && v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
             && v.debug_bounds("PANEL_ACTIVITY Changes pending").is_none()
             && v.debug_bounds("PANEL_ACTIVITY Changes disabled").is_none()
             && host
@@ -7026,9 +7039,14 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
         view.update(cx, |view, cx| view.open_file("lib.rs".into(), cx));
     })
     .unwrap();
-    wait(&mut visual, "lib.rs tab opens", &|v| {
+    wait(&mut visual, "lib.rs tab finishes loading", &|v| {
         host.read_with(v, |root, cx| {
+            let view = root.side_panel.files.view(&subject).unwrap();
+            let view = view.read(cx);
             root.side_panel.files.viewer_has_tabs(&subject, cx)
+                && view.active_tab(cx).as_deref() == Some("lib.rs")
+                && view.code_view(cx).is_some()
+                && !view.reading("lib.rs", cx)
         })
         .unwrap()
     });
@@ -7040,7 +7058,12 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
     })
     .unwrap();
     visual.simulate_resize(size(px(500.), px(800.)));
-    visual.run_until_parked();
+    wait(&mut visual, "500 px layout hides the tree", &|v| {
+        v.debug_bounds("FILES_TREE").is_none()
+            && host
+                .read_with(v, |root, _| root.side_panel.files.available_width() <= 500.)
+                .unwrap()
+    });
 
     assert!(host
         .read_with(&visual, |root, cx| {
@@ -7058,15 +7081,24 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
     assert!(visual.debug_bounds("FILES_TREE").is_none());
     assert!(visual.debug_bounds("CHANGES_LIST_COLUMN").is_none());
 
+    // VisualTestContext::dispatch_action also drains the entire executor.
+    let dispatch = |v: &mut gpui::VisualTestContext, action: Box<dyn gpui::Action>| {
+        v.update(|window, cx| window.dispatch_action(action, cx));
+    };
+    let chat_focused = |v: &mut gpui::VisualTestContext| {
+        host.update(v, |root, window, _| root.chat_focus.is_focused(window))
+            .unwrap()
+    };
+
     // 1. Focus chat pane, invoke ShowChanges -> Changes renders with visible non-zero bounds
     //    and focus while preserving the open file tab; second press returns focus to chat_focus.
     host.update(&mut visual, |root, window, cx| {
         root.chat_focus.focus(window, cx);
     })
     .unwrap();
-    visual.run_until_parked();
+    wait(&mut visual, "chat focus", &chat_focused);
 
-    visual.dispatch_action(crate::ShowChanges);
+    dispatch(&mut visual, Box::new(crate::ShowChanges));
     wait(
         &mut visual,
         "narrow sheet renders visible Changes tool",
@@ -7074,6 +7106,7 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
             v.debug_bounds("CHANGES_LIST_COLUMN")
                 .is_some_and(|b| b.size.width > px(0.) && b.size.height > px(0.))
                 && v.debug_bounds("PANEL_ACTIVITY Changes active").is_some()
+                && v.debug_bounds("CHANGES_ROW lib.rs").is_some()
         },
     );
     assert!(host
@@ -7090,8 +7123,8 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
         })
         .unwrap());
 
-    visual.dispatch_action(crate::ShowChanges);
-    visual.run_until_parked();
+    dispatch(&mut visual, Box::new(crate::ShowChanges));
+    wait(&mut visual, "chat focus", &chat_focused);
     assert!(host
         .update(&mut visual, |root, window, cx| {
             root.chat_panel_is_open(cx)
@@ -7102,7 +7135,7 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
 
     // 2. Invoke ShowFiles at 500 px -> Files tree renders with visible non-zero bounds and focus
     //    while preserving the open file tab; second press returns focus to chat_focus.
-    visual.dispatch_action(crate::ShowFiles);
+    dispatch(&mut visual, Box::new(crate::ShowFiles));
     wait(
         &mut visual,
         "narrow sheet renders visible Files tree",
@@ -7126,8 +7159,8 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
         })
         .unwrap());
 
-    visual.dispatch_action(crate::ShowFiles);
-    visual.run_until_parked();
+    dispatch(&mut visual, Box::new(crate::ShowFiles));
+    wait(&mut visual, "chat focus", &chat_focused);
     assert!(host
         .update(&mut visual, |root, window, cx| {
             root.chat_panel_is_open(cx)
@@ -7138,11 +7171,11 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
 
     // 3. Widening back to 1600 px clears narrow_rail_override so both viewer and Files tree show.
     visual.simulate_resize(size(px(1600.), px(900.)));
+    visual.refresh().unwrap();
     wait(
         &mut visual,
         "widening to 1600 px clears narrow_rail_override and shows viewer + tree",
         &|v| {
-            let _ = v.refresh();
             v.debug_bounds("FILES_TREE")
                 .is_some_and(|b| b.size.width > px(0.) && b.size.height > px(0.))
                 && host
