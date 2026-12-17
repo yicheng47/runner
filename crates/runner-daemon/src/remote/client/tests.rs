@@ -12231,8 +12231,11 @@ mod lan_route_tests {
             lan_b0 + 2,
             "failed deferred probe must preserve the 120 s backoff slot"
         );
-        advance_both(&wall, 8).await;
+        // Let the timer drive the last two seconds. Jumping past the due probe
+        // can consume its entire LAN handshake budget while the host initializes.
+        advance_both(&wall, 4).await;
         fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert!(after_fail_at.elapsed() >= Duration::from_secs(120));
         assert_eq!(
             fixture.service.lan_opens.load(Ordering::Relaxed),
             lan_b0 + 3

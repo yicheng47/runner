@@ -41,3 +41,9 @@ The Kitty owner test saw `inner-title` after image delivery and output on a seco
 The owner now waits for its restored title alongside the image and second socket text. The shell test waits for the bridge title and wake before checking the exact count and persistence. The dialog flushes the mirror's command queue before each cursor check. All three passed 20/20 filtered nextest iterations each. The macOS linker warned about compact unwind table size when building the app tests.
 
 Windows and Linux were not run locally. The pull request checks cover those platforms.
+
+## Deferred upgrade backoff
+
+A controlled run held the direct dial open after the 120-second backoff expired. The third dial had started at 120 seconds. Advancing to 122 before releasing the dial consumed the entire handshake budget and reproduced the connection timeout in 0.094 s. The hosted failure did not identify the subcase.
+
+The test now advances to 118 seconds and lets the paused timer reach the probe naturally during the existing connection wait. It checks that the full 120 seconds elapsed and retains the exact dial counts before and after the upgrade. The deferred-upgrade test passed 30/30 filtered nextest stress iterations without a retry.
