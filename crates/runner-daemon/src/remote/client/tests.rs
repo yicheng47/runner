@@ -536,16 +536,23 @@ struct TestCore {
     stopped: AtomicBool,
     closed: tokio::sync::Notify,
     action_gate: StdMutex<Option<ActionGate>>,
+    scripted_actions: StdMutex<std::collections::VecDeque<ScriptedAction>>,
     feed_gate: StdMutex<Option<ActionGate>>,
     attach_gate: StdMutex<Option<ActionGate>>,
     reattach_gate: StdMutex<Option<ActionGate>>,
     resume_notify: tokio::sync::Notify,
+    input_notify: tokio::sync::Notify,
     fork_calls: AtomicU32,
 }
 struct ActionGate {
     fork_only: bool,
     entered: tokio::sync::mpsc::UnboundedSender<()>,
     release: std::sync::mpsc::Receiver<()>,
+}
+struct ScriptedAction {
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+    outcome: crate::companion::core::Result<serde_json::Value>,
 }
 struct TestFrames(
     StdMutex<std::sync::mpsc::Receiver<TerminalFrame>>,
@@ -606,6 +613,12 @@ impl crate::companion::core::Core for TestCore {
         let fork = matches!(request, c::ActionRequest::Fork { .. });
         if fork {
             self.fork_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        let scripted = self.scripted_actions.lock().unwrap().pop_front();
+        if let Some(scripted) = scripted {
+            let _ = scripted.entered.send(());
+            let _ = scripted.release.recv();
+            return scripted.outcome;
         }
         let gate = {
             let mut gate = self.action_gate.lock().unwrap();
@@ -759,10 +772,13 @@ impl crate::companion::core::Core for TestCore {
         channel: u64,
         bytes: &[u8],
     ) -> crate::companion::core::Result<()> {
-        if let Some(core) = self.backend.get() {
-            return core.input(target, channel, bytes);
-        }
-        self.fake.input(target, channel, bytes)
+        let res = if let Some(core) = self.backend.get() {
+            core.input(target, channel, bytes)
+        } else {
+            self.fake.input(target, channel, bytes)
+        };
+        self.input_notify.notify_waiters();
+        res
     }
     fn detach(&self, session: &str, subscriber: u64, channel: u64, release: bool) {
         if let Some(core) = self.backend.get() {
@@ -6189,6 +6205,43 @@ mod lan_route_tests {
             };
             link.encode().unwrap()
         }
+
+        async fn start_held_fork(
+            &self,
+            id: u64,
+        ) -> (
+            std::sync::mpsc::Sender<()>,
+            tokio::task::JoinHandle<runner_core::protocol::ClientResult<remote::RemoteResult>>,
+        ) {
+            let (entered, mut ready) = mpsc::unbounded_channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            *self.core.action_gate.lock().unwrap() = Some(ActionGate {
+                fork_only: true,
+                entered,
+                release: gate,
+            });
+            let client = self.client.clone();
+            let fp = self.host_fp.clone();
+            let fork = tokio::spawn(async move {
+                client
+                    .request(
+                        fp,
+                        c::ClientMessage::Action(Box::new(c::ActionRequest::Fork {
+                            id,
+                            session: "session".into(),
+                            title: None,
+                            cols: 80,
+                            rows: 24,
+                        })),
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), ready.recv())
+                .await
+                .expect("host must accept fork")
+                .unwrap();
+            (release, fork)
+        }
     }
 
     #[tokio::test]
@@ -11122,5 +11175,1473 @@ mod lan_route_tests {
             "unsaved Reachable must clear explicit log dedup so later failure logs again: {entries:?}"
         );
         assert!(entries[1].contains("reason=connection_refused"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_fork_on_relay_waits_for_reply_before_upgrading_to_lan() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        let handle = fixture.follow_on_relay().await;
+        let term = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+            })
+            .await
+            .unwrap();
+        let generation = handle.generation();
+        let lan_opens_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let mut events = fixture.client.0.events.subscribe();
+
+        let (release, fork) = fixture.start_held_fork(1).await;
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        advance_live(32).await;
+        if fork.is_finished() {
+            let _ = release.send(());
+            let dropped = fork.await.unwrap();
+            panic!(
+                "fork settled early across 30s LAN probe (active_route={:?}, generation={} vs {}, fork_calls={}): {dropped:?}",
+                handle.active_route(),
+                handle.generation(),
+                generation,
+                fixture.core.fork_calls.load(Ordering::Relaxed),
+            );
+        }
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_opens_before,
+            "scheduled 30s LAN probe must wait while fork is pending"
+        );
+        assert_eq!(handle.generation(), generation);
+
+        // Retry now returns promptly while fork stays held without disrupting the active route.
+        let retry = fixture
+            .client
+            .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan)
+            .await
+            .unwrap();
+        assert!(matches!(
+            retry,
+            runner_core::remote::DirectEndpointTestResult::Reachable { .. }
+        ));
+        advance_live(2).await;
+        let lan_opens_after_retry = fixture.service.lan_opens.load(Ordering::Relaxed);
+        assert_eq!(
+            lan_opens_after_retry,
+            lan_opens_before + 1,
+            "only Retry now's standalone endpoint test may dial LAN while fork is pending"
+        );
+        assert_eq!(handle.generation(), generation);
+        assert!(!fork.is_finished());
+
+        // Terminal traffic continues smoothly on Relay while the fork is held.
+        fixture
+            .core
+            .streams
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .send(TerminalFrame::Output {
+                seq: 1,
+                bytes: b"during-fork".to_vec().into(),
+            })
+            .unwrap();
+        let (term, frame) = receive_terminal(term).await;
+        assert!(
+            matches!(frame, TerminalFrame::Output { ref bytes, .. } if bytes == b"during-fork"),
+            "terminal output must keep flowing during held fork, got {frame:?}"
+        );
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // Pause at the exact post-reply select boundary while the 30 s LAN probe is overdue, then
+        // deliver both refresh signals together. Ready refresh arms must run before launching the
+        // due LAN probe so the overdue check and refreshes coalesce into one dial.
+        let boundary_gate = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .route_before_power_gate
+            .lock()
+            .unwrap() = Some(boundary_gate.clone());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), boundary_gate.entered())
+            .await
+            .expect("route must reach the next select boundary right after fork reply");
+        let fork_result = tokio::time::timeout(Duration::from_secs(5), fork)
+            .await
+            .expect("fork must finish once released")
+            .unwrap()
+            .expect("fork must succeed without being dropped by a voluntary route upgrade");
+        assert_eq!(fork_result.result["session"], "forked");
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+
+        let refreshes_before = *handle.refreshes_handled_tx.borrow();
+        let dial_entered = Arc::new(tokio::sync::Notify::new());
+        let dial_release = Arc::new(tokio::sync::Notify::new());
+        *fixture.service.direct_open_gate.lock().unwrap() =
+            Some((dial_entered.clone(), dial_release.clone()));
+        fixture.network_tx.send_modify(|n| *n += 1);
+        fixture.client.0.http.refresh();
+        let release_at = Instant::now();
+        boundary_gate.release();
+
+        tokio::time::timeout(Duration::from_secs(5), dial_entered.notified())
+            .await
+            .expect("deferred LAN upgrade must start promptly after ready refreshes run");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            *handle.refreshes_handled_tx.borrow(),
+            refreshes_before + 1,
+            "HTTP network refresh arm must run before launching the due LAN probe"
+        );
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_opens_after_retry + 1,
+            "ready refresh arms and overdue timer must coalesce into one LAN dial"
+        );
+        assert_eq!(
+            fixture.service.in_flight_dials.load(Ordering::Acquire),
+            1,
+            "ready refresh arms must not cancel and re-dial the launched LAN probe"
+        );
+        dial_release.notify_one();
+
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert!(
+            release_at.elapsed() < Duration::from_secs(5),
+            "deferred LAN upgrade must run promptly after fork settles, took {:?}",
+            release_at.elapsed()
+        );
+        assert!(handle.generation() > generation);
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_opens_after_retry + 1,
+            "coalesced upgrade triggers must run one LAN upgrade dial after release"
+        );
+        drop(term);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_cancels_in_flight_initial_race_and_scheduled_higher_probes_without_stale_socket()
+    {
+        let fixture = DualFixture::new(true).await;
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::EnableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        let link = fixture.open_link_tri(true, true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        let mut events = fixture.client.0.events.subscribe();
+
+        // Part 1: Relay wins the initial 500 ms race while slower preferred Tailscale is still
+        // dialing. Admitting a write before Tailscale finishes cancels that dial immediately,
+        // holds across 20 s (> 15 s direct heartbeat window), and upgrades via a fresh dial once
+        // the write settles.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(1_500));
+        *fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::DelayedLive(Duration::from_millis(20));
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_before + 1
+        );
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(30)).await;
+        fixture.wait_connected(&mut events, RouteKind::Relay).await;
+
+        let handle = fixture.client.active_route(&fixture.host_fp).unwrap();
+        let generation = handle.generation();
+        let ts_after_initial = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let ts_notified = Arc::new(AtomicBool::new(false));
+        let ts_ready = Arc::new(tokio::sync::Notify::new());
+        *fixture
+            .client
+            .0
+            .hooks
+            .tailscale_connected_notify
+            .lock()
+            .unwrap() = Some(ts_ready.clone());
+        let ts_notified_bg = ts_notified.clone();
+        let ts_watch = tokio::spawn(async move {
+            ts_ready.notified().await;
+            ts_notified_bg.store(true, Ordering::Release);
+        });
+
+        let (release, fork) = fixture.start_held_fork(1).await;
+
+        // Bound wait strictly below the ~970 ms remaining on the 1,500 ms delayed Tailscale dial.
+        for _ in 0..20 {
+            if fixture.service.in_flight_dials.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fixture.service.in_flight_dials.load(Ordering::Acquire),
+            0,
+            "accepting fork must cancel in-flight initial-race higher dial"
+        );
+
+        // Hold across 20 s (past the 10 s idle + 5 s pong direct heartbeat window).
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
+        advance_live(20).await;
+        assert!(
+            !ts_notified.load(Ordering::Acquire),
+            "cancelled initial-race Tailscale dial must not complete while fork is pending"
+        );
+        assert_eq!(handle.generation(), generation);
+        assert_eq!(handle.active_route(), Some(RouteKind::Relay));
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_after_initial
+        );
+        assert!(!fork.is_finished());
+
+        release.send(()).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), fork)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("fork must succeed before fresh upgrade");
+        assert_eq!(res.result["session"], "forked");
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+
+        fixture
+            .wait_connected(&mut events, RouteKind::Tailscale)
+            .await;
+        assert!(handle.generation() > generation);
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_after_initial + 1,
+            "release must dial a fresh Tailscale socket rather than activating a stale one"
+        );
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .expect("fresh Tailscale route must serve traffic cleanly");
+        ts_watch.abort();
+
+        // Part 2: An already-completed speculative higher candidate sitting unread during a
+        // pending attach is discarded immediately when a write arrives, never parked unread for
+        // 20 s, and replaced by a fresh dial after both attach and write finish.
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(650));
+        *fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::DelayedLive(Duration::from_millis(20));
+        let ts_before2 = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before2 = fixture.service.relay_opens.load(Ordering::Relaxed);
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 2, true)
+            .await
+            .unwrap();
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before2 {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before2 {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(30)).await;
+        fixture.wait_connected(&mut events, RouteKind::Relay).await;
+        let handle2 = fixture.client.active_route(&fixture.host_fp).unwrap();
+        let gen2 = handle2.generation();
+
+        let (att_in, mut att_ready) = mpsc::unbounded_channel();
+        let (att_rel, att_gate) = std::sync::mpsc::channel();
+        *fixture.core.attach_gate.lock().unwrap() = Some(ActionGate {
+            fork_only: false,
+            entered: att_in,
+            release: att_gate,
+        });
+        let attach_client = fixture.client.clone();
+        let attach_fp = fixture.host_fp.clone();
+        let attach_task = tokio::spawn(async move {
+            attach_client
+                .attach(RemoteTerminal {
+                    computer: attach_fp,
+                    session: "session".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: true,
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), att_ready.recv())
+            .await
+            .expect("attach must reach host")
+            .unwrap();
+
+        let ts_ready2 = Arc::new(tokio::sync::Notify::new());
+        *fixture
+            .client
+            .0
+            .hooks
+            .tailscale_connected_notify
+            .lock()
+            .unwrap() = Some(ts_ready2.clone());
+        let ts_ready2_wait = ts_ready2.notified();
+        tokio::time::advance(Duration::from_millis(160)).await;
+        tokio::time::timeout(Duration::from_secs(5), ts_ready2_wait)
+            .await
+            .expect("Tailscale candidate must complete while attach defers switching");
+        let ts_after_completed = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        assert_eq!(handle2.active_route(), Some(RouteKind::Relay));
+
+        // Now admit a write while that completed candidate sits unread in the watcher task.
+        let (fork2_rel, fork2) = fixture.start_held_fork(2).await;
+
+        // Release attach while fork stays held past 20 s: attach succeeds, no switch occurs,
+        // and the stale candidate must never become active.
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
+        att_rel.send(()).unwrap();
+        let attached = tokio::time::timeout(Duration::from_secs(5), attach_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("attach must complete cleanly while fork holds the route");
+        advance_live(20).await;
+        assert_eq!(handle2.generation(), gen2);
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_after_completed
+        );
+
+        fork2_rel.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), fork2)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .result["session"],
+            "forked"
+        );
+        fixture
+            .wait_connected(&mut events, RouteKind::Tailscale)
+            .await;
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_after_completed + 1,
+            "completed speculative candidate must be discarded and replaced by a fresh dial"
+        );
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .expect("fresh Tailscale route must be healthy");
+        drop(attached);
+
+        // Part 3: Scheduled 30 s LAN probe already in flight when a write arrives.
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Down;
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        let handle3 = fixture.follow_on_relay().await;
+        let gen3 = handle3.generation();
+        let lan_before3 = fixture.service.lan_opens.load(Ordering::Relaxed);
+
+        let dial_entered = Arc::new(tokio::sync::Notify::new());
+        let dial_release = Arc::new(tokio::sync::Notify::new());
+        *fixture.service.direct_open_gate.lock().unwrap() =
+            Some((dial_entered.clone(), dial_release.clone()));
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+
+        advance_live(30).await;
+        tokio::time::timeout(Duration::from_secs(5), dial_entered.notified())
+            .await
+            .expect("scheduled 30 s LAN probe must enter direct_open_gate");
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before3 + 1
+        );
+        assert!(fixture.service.in_flight_dials.load(Ordering::Acquire) >= 1);
+
+        let (fork3_rel, fork3) = fixture.start_held_fork(3).await;
+
+        for _ in 0..20 {
+            if fixture.service.in_flight_dials.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fixture.service.in_flight_dials.load(Ordering::Acquire),
+            0,
+            "in-flight scheduled LAN probe must be cancelled when write is accepted"
+        );
+
+        advance_live(20).await;
+        assert_eq!(handle3.generation(), gen3);
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before3 + 1
+        );
+
+        fork3_rel.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), fork3)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .result["session"],
+            "forked"
+        );
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert!(handle3.generation() > gen3);
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before3 + 2,
+            "fresh LAN probe must dial and win after fork settles"
+        );
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .expect("fresh LAN route must serve requests cleanly");
+        drop(dial_release);
+
+        // Part 4: If a write finishes while a terminal attach is still pending and an upgrade is
+        // due, the deferred upgrade still observes the attach guard and resumes cleanly via #1263.
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Down;
+        let handle4 = fixture.follow_on_relay().await;
+        let gen4 = handle4.generation();
+        let lan_before4 = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let attaches_before4 = fixture.core.attaches.load(Ordering::Relaxed);
+        let resumes_before4 = fixture.core.resumes.load(Ordering::Relaxed);
+
+        let (att4_in, mut att4_ready) = mpsc::unbounded_channel();
+        let (att4_rel, att4_gate) = std::sync::mpsc::channel();
+        *fixture.core.attach_gate.lock().unwrap() = Some(ActionGate {
+            fork_only: false,
+            entered: att4_in,
+            release: att4_gate,
+        });
+        let attach_client4 = fixture.client.clone();
+        let attach_fp4 = fixture.host_fp.clone();
+        let attach4 = tokio::spawn(async move {
+            attach_client4
+                .attach(RemoteTerminal {
+                    computer: attach_fp4,
+                    session: "session".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: true,
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), att4_ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (fork4_rel, fork4) = fixture.start_held_fork(4).await;
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        advance_live(2).await;
+
+        // Release Fork FIRST while attach is still held: Fork completes, but the due LAN upgrade
+        // must still wait for the pending attach.
+        fork4_rel.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), fork4)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .result["session"],
+            "forked"
+        );
+        advance_live(2).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before4,
+            "due upgrade must still wait for pending attach after last write finishes"
+        );
+        assert_eq!(handle4.generation(), gen4);
+        assert!(!attach4.is_finished());
+
+        // Now release attach: caller receives attachment, LAN upgrades, and terminal resumes via #1263.
+        att4_rel.send(()).unwrap();
+        let term4 = tokio::time::timeout(Duration::from_secs(5), attach4)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("attach must succeed before deferred LAN upgrade");
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = fixture.core.resume_notify.notified();
+                if fixture.core.resumes.load(Ordering::Relaxed) > resumes_before4 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("LAN upgrade after write+attach must resume via #1263");
+        assert_eq!(
+            fixture.core.attaches.load(Ordering::Relaxed),
+            attaches_before4 + 1
+        );
+        drop(term4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_writes_block_upgrade_until_last_settles_while_reads_allow_upgrade() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        let mut events = fixture.client.0.events.subscribe();
+
+        // Part 1: Two overlapping writes where the first fails with a host refusal and the second
+        // succeeds. Upgrade waits until both entries leave session.pending.
+        let handle = fixture.follow_on_relay().await;
+        let gen1 = handle.generation();
+        let lan0 = fixture.service.lan_opens.load(Ordering::Relaxed);
+
+        let (refuse_in, mut refuse_ready) = mpsc::unbounded_channel();
+        let (refuse_rel, refuse_gate) = std::sync::mpsc::channel();
+        let (viewed_in, mut viewed_ready) = mpsc::unbounded_channel();
+        let (viewed_rel, viewed_gate) = std::sync::mpsc::channel();
+        {
+            let mut q = fixture.core.scripted_actions.lock().unwrap();
+            q.push_back(ScriptedAction {
+                entered: refuse_in,
+                release: refuse_gate,
+                outcome: Err(crate::companion::core::Failure(
+                    c::ErrorCode::Failed,
+                    "The project has running chats or missions.",
+                    None,
+                )),
+            });
+            q.push_back(ScriptedAction {
+                entered: viewed_in,
+                release: viewed_gate,
+                outcome: Ok(serde_json::json!({"ok": true})),
+            });
+        }
+
+        let client_a = fixture.client.clone();
+        let fp_a = fixture.host_fp.clone();
+        let rename_task = tokio::spawn(async move {
+            client_a
+                .request(
+                    fp_a,
+                    c::ClientMessage::Action(Box::new(c::ActionRequest::DeleteProject {
+                        id: 1,
+                        project: "p1".into(),
+                        force: false,
+                        keep_members: false,
+                    })),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), refuse_ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let client_b = fixture.client.clone();
+        let fp_b = fixture.host_fp.clone();
+        let viewed_task = tokio::spawn(async move {
+            client_b
+                .request(
+                    fp_b,
+                    c::ClientMessage::Action(Box::new(c::ActionRequest::Fork {
+                        id: 2,
+                        session: "session".into(),
+                        title: None,
+                        cols: 80,
+                        rows: 24,
+                    })),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), viewed_ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        advance_live(2).await;
+        assert_eq!(fixture.service.lan_opens.load(Ordering::Relaxed), lan0);
+        assert_eq!(handle.generation(), gen1);
+
+        // Release first write (host refusal): caller gets exact error, second write still holds route.
+        refuse_rel.send(()).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), rename_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.message, "The project has running chats or missions.");
+        advance_live(2).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan0,
+            "second overlapping write must still delay upgrade after first write refused"
+        );
+        assert_eq!(handle.generation(), gen1);
+
+        // Release second write: caller gets Ok and deferred LAN upgrade runs promptly.
+        viewed_rel.send(()).unwrap();
+        let viewed_ok = tokio::time::timeout(Duration::from_secs(5), viewed_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(viewed_ok.result["ok"], true);
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert!(handle.generation() > gen1);
+
+        // Part 2: Overlapping writes where one times out at 30 s, its late reply is ignored, and
+        // upgrade waits for the remaining Fork; then a single write timing out releases the upgrade.
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        let handle2 = fixture.follow_on_relay().await;
+        let gen2 = handle2.generation();
+        let lan2 = fixture.service.lan_opens.load(Ordering::Relaxed);
+
+        let (t1_in, mut t1_ready) = mpsc::unbounded_channel();
+        let (t1_rel, t1_gate) = std::sync::mpsc::channel();
+        let (t2_in, mut t2_ready) = mpsc::unbounded_channel();
+        let (t2_rel, t2_gate) = std::sync::mpsc::channel();
+        {
+            let mut q = fixture.core.scripted_actions.lock().unwrap();
+            q.push_back(ScriptedAction {
+                entered: t1_in,
+                release: t1_gate,
+                outcome: Ok(serde_json::json!({"started": true})),
+            });
+            q.push_back(ScriptedAction {
+                entered: t2_in,
+                release: t2_gate,
+                outcome: Ok(serde_json::json!({"session": "forked-2"})),
+            });
+        }
+
+        let client_c = fixture.client.clone();
+        let fp_c = fixture.host_fp.clone();
+        let task_start = tokio::spawn(async move {
+            client_c
+                .request(
+                    fp_c,
+                    c::ClientMessage::Action(Box::new(c::ActionRequest::RuntimeTaskStart {
+                        id: 3,
+                        runtime: "codex".into(),
+                    })),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), t1_ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let client_d = fixture.client.clone();
+        let fp_d = fixture.host_fp.clone();
+        let fork_task = tokio::spawn(async move {
+            client_d
+                .request(
+                    fp_d,
+                    c::ClientMessage::Action(Box::new(c::ActionRequest::Fork {
+                        id: 4,
+                        session: "session".into(),
+                        title: None,
+                        cols: 80,
+                        rows: 24,
+                    })),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), t2_ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        advance_live(32).await;
+        let timed_out = tokio::time::timeout(Duration::from_secs(5), task_start)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(timed_out.message, "Remote request timed out");
+
+        // Send the late host reply for the already-timed-out write while Fork stays pending.
+        t1_rel.send(()).unwrap();
+        advance_live(2).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan2,
+            "late reply for timed-out write must be ignored while Fork still blocks upgrade"
+        );
+        assert_eq!(handle2.generation(), gen2);
+
+        t2_rel.send(()).unwrap();
+        let fork_res = tokio::time::timeout(Duration::from_secs(5), fork_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fork_res.result["session"], "forked-2");
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert!(handle2.generation() > gen2);
+
+        // Single write timing out as the last removal also releases a due upgrade promptly.
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        let handle3 = fixture.follow_on_relay().await;
+        let gen3 = handle3.generation();
+        let (to_in, mut to_ready) = mpsc::unbounded_channel();
+        let (to_rel, to_gate) = std::sync::mpsc::channel();
+        fixture
+            .core
+            .scripted_actions
+            .lock()
+            .unwrap()
+            .push_back(ScriptedAction {
+                entered: to_in,
+                release: to_gate,
+                outcome: Ok(serde_json::json!({"late": true})),
+            });
+        let client_e = fixture.client.clone();
+        let fp_e = fixture.host_fp.clone();
+        let expiring = tokio::spawn(async move {
+            client_e
+                .request(
+                    fp_e,
+                    c::ClientMessage::Action(Box::new(c::ActionRequest::RuntimeTaskStart {
+                        id: 5,
+                        runtime: "codex".into(),
+                    })),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), to_ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        advance_live(28).await;
+        assert_eq!(handle3.generation(), gen3);
+        advance_live(4).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), expiring)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .message,
+            "Remote request timed out"
+        );
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert!(handle3.generation() > gen3);
+        let _ = to_rel.send(());
+
+        // Part 3: Read-only traffic alone (Catalog action + Feed) does not block a voluntary upgrade.
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        let handle4 = fixture.follow_on_relay().await;
+        let gen4 = handle4.generation();
+        let (cat_in, mut cat_ready) = mpsc::unbounded_channel();
+        let (cat_rel, cat_gate) = std::sync::mpsc::channel();
+        fixture
+            .core
+            .scripted_actions
+            .lock()
+            .unwrap()
+            .push_back(ScriptedAction {
+                entered: cat_in,
+                release: cat_gate,
+                outcome: Ok(serde_json::json!({"ok": true})),
+            });
+        let (feed_in, mut feed_ready) = mpsc::unbounded_channel();
+        let (feed_rel, feed_gate) = std::sync::mpsc::channel();
+        *fixture.core.feed_gate.lock().unwrap() = Some(ActionGate {
+            fork_only: false,
+            entered: feed_in,
+            release: feed_gate,
+        });
+        let client_f = fixture.client.clone();
+        let fp_f = fixture.host_fp.clone();
+        let catalog_task = tokio::spawn(async move {
+            client_f
+                .request(
+                    fp_f,
+                    c::ClientMessage::Action(Box::new(c::ActionRequest::Catalog { id: 6 })),
+                )
+                .await
+        });
+        let client_g = fixture.client.clone();
+        let fp_g = fixture.host_fp.clone();
+        let feed_task = tokio::spawn(async move {
+            client_g
+                .request(
+                    fp_g,
+                    c::ClientMessage::Feed(c::FeedRequest {
+                        id: 7,
+                        mission: "m1".into(),
+                        before: None,
+                        limit: 10,
+                    }),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), cat_ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), feed_ready.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let upgrade_started = Instant::now();
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert!(
+            upgrade_started.elapsed() < Duration::from_secs(5),
+            "read-only requests alone must allow immediate LAN upgrade well before 30 s read timeout, took {:?}",
+            upgrade_started.elapsed()
+        );
+        assert!(
+            handle4.generation() > gen4,
+            "read-only requests alone must allow preferred LAN upgrade"
+        );
+        let catalog_err = tokio::time::timeout(Duration::from_secs(5), catalog_task)
+            .await
+            .expect("pending Catalog read must fail on voluntary route switch")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            catalog_err.message,
+            "Remote route dropped; request was not replayed."
+        );
+        let feed_err = tokio::time::timeout(Duration::from_secs(5), feed_task)
+            .await
+            .expect("pending Feed read must fail on voluntary route switch")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            feed_err.message,
+            "Remote route dropped; request was not replayed."
+        );
+        let _ = cat_rel.send(());
+        let _ = feed_rel.send(());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_upgrade_rechecks_policy_cooldown_backoff_isolation_and_future_deadline() {
+        let advance_both = |wall: &Arc<StdMutex<chrono::DateTime<chrono::Utc>>>, secs: u64| {
+            let wall = wall.clone();
+            async move {
+                let mut remaining = secs;
+                while remaining > 0 {
+                    let step = remaining.min(2);
+                    *wall.lock().unwrap() += chrono::Duration::seconds(step as i64);
+                    tokio::time::advance(Duration::from_secs(step)).await;
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    remaining -= step;
+                }
+            }
+        };
+
+        let wall = Arc::new(StdMutex::new(chrono::Utc::now()));
+        let fixture = DualFixture::new_with_wall(true, Some(wall.clone())).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        let other = fixture.add_paired_computer("3").await;
+        fixture.drop_client_routes();
+
+        let mut events = fixture.client.0.events.subscribe();
+
+        // Subcase A: With no due check, completing a write leaves the future 30 s deadline intact.
+        let _handle = fixture.follow_on_relay().await;
+        let connected = Instant::now();
+        let lan0 = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let (rel_a, fork_a) = fixture.start_held_fork(1).await;
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        advance_both(&wall, 10).await;
+        rel_a.send(()).unwrap();
+        assert_eq!(fork_a.await.unwrap().unwrap().result["session"], "forked");
+
+        // Still 20 s before the 30 s deadline: no early probe runs at t=10 s or t=28 s.
+        advance_both(&wall, 18).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan0,
+            "completing a write with no due check must leave the future 30 s deadline unchanged"
+        );
+        let probe_in = Arc::new(tokio::sync::Notify::new());
+        let probe_rel = Arc::new(tokio::sync::Notify::new());
+        *fixture.service.direct_open_gate.lock().unwrap() =
+            Some((probe_in.clone(), probe_rel.clone()));
+        tokio::time::timeout(Duration::from_secs(3), probe_in.notified())
+            .await
+            .expect("original 30 s deadline must fire on time");
+        assert_eq!(connected.elapsed().as_secs(), 30);
+        probe_rel.notify_one();
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+
+        // Subcase B: Failed deferred probe preserves backoff position (30 s -> 60 s -> 120 s).
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        let _handle_b = fixture.follow_on_relay().await;
+        let lan_b0 = fixture.service.lan_opens.load(Ordering::Relaxed);
+        // Let the 30 s probe fail -> schedules 60 s probe at t=90 s.
+        advance_both(&wall, 32).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_b0 + 1
+        );
+
+        // Hold a fork across the t=90 s (60 s backoff) deadline while LAN stays down.
+        let (rel_b, fork_b) = fixture.start_held_fork(2).await;
+        advance_both(&wall, 64).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_b0 + 1,
+            "60 s probe must not run while fork is held"
+        );
+        let probe_b_in = Arc::new(tokio::sync::Notify::new());
+        let probe_b_rel = Arc::new(tokio::sync::Notify::new());
+        *fixture.service.direct_open_gate.lock().unwrap() =
+            Some((probe_b_in.clone(), probe_b_rel.clone()));
+        rel_b.send(()).unwrap();
+        assert_eq!(fork_b.await.unwrap().unwrap().result["session"], "forked");
+        let after_fail_at = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), probe_b_in.notified())
+            .await
+            .expect("deferred 60 s probe must run promptly after fork release");
+        assert!(after_fail_at.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_b0 + 2
+        );
+        probe_b_rel.notify_one();
+        for _ in 0..20 {
+            if fixture.service.in_flight_dials.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fixture.service.in_flight_dials.load(Ordering::Acquire),
+            0,
+            "deferred 60 s failed probe must finish before restoring LAN"
+        );
+
+        // Now restore LAN: the next backoff must be 120 s (not reset to 30 s or 60 s).
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        advance_both(&wall, 114).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_b0 + 2,
+            "failed deferred probe must preserve the 120 s backoff slot"
+        );
+        advance_both(&wall, 8).await;
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_b0 + 3
+        );
+
+        // Subcase C: Priority flip, disabled candidate, and replaced endpoint while waiting —
+        // including before policy_epoch runs — dial no obsolete target and never wake computer B.
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        let (other_route, _other_gate) = fixture.gated_route(&other).await;
+        let other_epoch = other_route.subscribe_policy_epoch();
+        let handle_c = fixture.follow_on_relay().await;
+        let gen_c = handle_c.generation();
+        let lan_c0 = fixture.service.lan_opens.load(Ordering::Relaxed);
+
+        let (rel_c, fork_c) = fixture.start_held_fork(3).await;
+        advance_both(&wall, 32).await;
+
+        // Disable LAN on A right as Fork releases.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    disabled: vec![RouteKind::Lan],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        rel_c.send(()).unwrap();
+        assert_eq!(fork_c.await.unwrap().unwrap().result["session"], "forked");
+        advance_both(&wall, 4).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_c0,
+            "disabled candidate must never be dialed after deferred release"
+        );
+        assert_eq!(handle_c.active_route(), Some(RouteKind::Relay));
+        assert_eq!(handle_c.generation(), gen_c);
+        assert!(
+            !other_epoch.has_changed().unwrap(),
+            "computer A policy changes must never wake unrelated computer B"
+        );
+
+        // Re-enable LAN (down), hold a fork across 30 s, and flip global priority to [Relay, Lan]:
+        // LAN must not be dialed.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        fixture
+            .client
+            .set_computer_routes(fixture.host_fp.clone(), ComputerRoutePolicy::default())
+            .await
+            .unwrap();
+        advance_both(&wall, 2).await;
+        let lan_before_flip = fixture.service.lan_opens.load(Ordering::Relaxed);
+
+        let (rel_p, fork_p) = fixture.start_held_fork(30).await;
+        advance_both(&wall, 32).await;
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let _ = fixture
+            .priority_tx
+            .send(vec![RouteKind::Relay, RouteKind::Lan]);
+        rel_p.send(()).unwrap();
+        assert_eq!(fork_p.await.unwrap().unwrap().result["session"], "forked");
+        advance_both(&wall, 4).await;
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before_flip,
+            "priority flip to [Relay, Lan] while waiting must drop obsolete LAN check"
+        );
+        assert_eq!(handle_c.active_route(), Some(RouteKind::Relay));
+        assert_eq!(handle_c.generation(), gen_c);
+
+        // Restore [Lan, Relay] (LAN down), hold another fork across 30 s, and replace the cached
+        // LAN endpoint directly WITHOUT publishing policy_epoch: higher_probe_sleep must recheck
+        // the current plan itself and dial only the replacement endpoint before policy_epoch runs.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        let _ = fixture
+            .priority_tx
+            .send(vec![RouteKind::Lan, RouteKind::Relay]);
+        advance_both(&wall, 2).await;
+        fixture.service.lan_opened_endpoints.lock().unwrap().clear();
+
+        let (rel_d, fork_d) = fixture.start_held_fork(4).await;
+        advance_both(&wall, 32).await;
+
+        let a_epoch = handle_c.subscribe_policy_epoch();
+        {
+            let mut cached = fixture.client.cached().await;
+            cached
+                .local
+                .set_manual_endpoint(
+                    &fixture.host_fp,
+                    RouteKind::Lan,
+                    Some("192.168.1.99".into()),
+                    Some(41925),
+                    true,
+                )
+                .unwrap();
+        }
+        assert!(
+            !a_epoch.has_changed().unwrap(),
+            "policy_epoch must stay withheld until after the due timer dial is observed"
+        );
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let ep_dial_in = Arc::new(tokio::sync::Notify::new());
+        let ep_dial_rel = Arc::new(tokio::sync::Notify::new());
+        *fixture.service.direct_open_gate.lock().unwrap() =
+            Some((ep_dial_in.clone(), ep_dial_rel.clone()));
+        rel_d.send(()).unwrap();
+        assert_eq!(fork_d.await.unwrap().unwrap().result["session"], "forked");
+        tokio::time::timeout(Duration::from_secs(5), ep_dial_in.notified())
+            .await
+            .expect("overdue timer must launch the due dial without waiting for policy_epoch");
+        assert!(
+            !a_epoch.has_changed().unwrap(),
+            "due timer must recheck the current plan before any policy_epoch watch runs"
+        );
+        assert_eq!(
+            fixture.service.lan_opened_endpoints.lock().unwrap().clone(),
+            vec![DirectEndpoint {
+                address: "192.168.1.99".into(),
+                port: 41925,
+            }],
+            "deferred upgrade must dial only the replacement endpoint, never the obsolete one"
+        );
+        ep_dial_rel.notify_one();
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert_eq!(
+            fixture.service.lan_opened_endpoints.lock().unwrap().clone(),
+            vec![DirectEndpoint {
+                address: "192.168.1.99".into(),
+                port: 41925,
+            }]
+        );
+        assert!(!other_epoch.has_changed().unwrap());
+
+        // Subcase D: Relay cooldown while waiting suppresses any early Relay dial until expiry.
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan],
+                    disabled: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::RateLimited(60);
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 5, true)
+            .await
+            .unwrap();
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        let relay_after_429 = fixture.service.relay_opens.load(Ordering::Relaxed);
+        assert!(relay_after_429 >= 1);
+
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+        let (rel_e, fork_e) = fixture.start_held_fork(5).await;
+        advance_both(&wall, 10).await;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        advance_both(&wall, 10).await;
+        rel_e.send(()).unwrap();
+        assert_eq!(fork_e.await.unwrap().unwrap().result["session"], "forked");
+
+        // 40 s remain on Relay cooldown: no early Relay dial may occur before t=60 s.
+        advance_both(&wall, 34).await;
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_after_429,
+            "deferred upgrade must respect active Relay Retry-After cooldown"
+        );
+        advance_both(&wall, 10).await;
+        fixture.wait_connected(&mut events, RouteKind::Relay).await;
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_after_429 + 1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_route_drop_or_disable_recovers_immediately_during_held_fork() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        let mut events = fixture.client.0.events.subscribe();
+
+        // Part 1: Client disables the active Relay route while Fork is held -> immediate recovery
+        // to LAN without waiting for Fork, caller fails once, host count stays 1, old input
+        // rejected and fresh input arrives once.
+        let handle = fixture.follow_on_relay().await;
+        let _term = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+            })
+            .await
+            .unwrap();
+        let gen_relay = handle.generation();
+        fixture.core.fake.input.lock().unwrap().clear();
+
+        let (rel1, fork1) = fixture.start_held_fork(1).await;
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    disabled: vec![RouteKind::Relay],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let err1 = tokio::time::timeout(Duration::from_secs(5), fork1)
+            .await
+            .expect("disabling active route must not wait for held fork")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err1.message,
+            "Remote route dropped; request was not replayed."
+        );
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        let gen_lan = handle.generation();
+        assert!(gen_lan > gen_relay);
+
+        assert!(handle
+            .input(gen_relay, "session".into(), b"stale-relay-input".to_vec())
+            .await
+            .is_err());
+        handle
+            .input(gen_lan, "session".into(), b"fresh-lan-input".to_vec())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = fixture.core.input_notify.notified();
+                if fixture
+                    .core
+                    .fake
+                    .input
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, b, _)| b == b"fresh-lan-input")
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("fresh input after disable recovery must reach host");
+        let _ = rel1.send(());
+        advance_live(2).await;
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+        {
+            let inputs = fixture.core.fake.input.lock().unwrap();
+            assert!(!inputs.iter().any(|(_, b, _)| b == b"stale-relay-input"));
+            assert_eq!(
+                inputs
+                    .iter()
+                    .filter(|(_, b, _)| b == b"fresh-lan-input")
+                    .count(),
+                1
+            );
+        }
+
+        // Part 2: Real transport drop on active LAN while Fork is held -> immediate recovery to
+        // Relay without waiting for Fork, no replay, old input absent, fresh input arrives once.
+        fixture
+            .client
+            .set_computer_routes(fixture.host_fp.clone(), ComputerRoutePolicy::default())
+            .await
+            .unwrap();
+        fixture.drop_client_routes();
+        while events.try_recv().is_ok() {}
+        let (corrupt_tx, corrupt_rx) = oneshot::channel();
+        *fixture.service.direct_corrupt_rx.lock().unwrap() = Some(corrupt_rx);
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 2, true)
+            .await
+            .unwrap();
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        let handle2 = fixture.client.active_route(&fixture.host_fp).unwrap();
+        let _term2 = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+            })
+            .await
+            .unwrap();
+        let gen_lan2 = handle2.generation();
+        fixture.core.fake.input.lock().unwrap().clear();
+
+        let (rel2, fork2) = fixture.start_held_fork(2).await;
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 2);
+
+        // Drop LAN transport while LAN is now down and Relay is healthy.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+        corrupt_tx.send(()).unwrap();
+        let err2 = tokio::time::timeout(Duration::from_secs(5), fork2)
+            .await
+            .expect("transport drop must fail held fork immediately")
+            .unwrap()
+            .unwrap_err();
+        assert!(!err2.message.is_empty());
+
+        // Wait for reconnect backoff to arm, advance past the 0.5-1 s first-attempt delay, then
+        // wait asynchronously for Relay to connect while the abandoned host Fork thread stays held.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["computer"] == fixture.host_fp
+                    && ev.payload["state"] == "reconnecting"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("LAN drop must enter reconnecting immediately");
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        fixture.wait_connected(&mut events, RouteKind::Relay).await;
+        let gen_relay2 = handle2.generation();
+        assert!(gen_relay2 > gen_lan2);
+
+        assert!(handle2
+            .input(gen_lan2, "session".into(), b"stale-lan-input".to_vec())
+            .await
+            .is_err());
+        handle2
+            .input(gen_relay2, "session".into(), b"fresh-relay-input".to_vec())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = fixture.core.input_notify.notified();
+                if fixture
+                    .core
+                    .fake
+                    .input
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, b, _)| b == b"fresh-relay-input")
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("fresh input after drop recovery must reach host");
+        let _ = rel2.send(());
+        advance_live(2).await;
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 2);
+        {
+            let inputs = fixture.core.fake.input.lock().unwrap();
+            assert!(!inputs.iter().any(|(_, b, _)| b == b"stale-lan-input"));
+            assert_eq!(
+                inputs
+                    .iter()
+                    .filter(|(_, b, _)| b == b"fresh-relay-input")
+                    .count(),
+                1
+            );
+        }
+
+        // Part 3: Host disables active LAN (ClosingReason::RouteDisabled) during held Fork ->
+        // immediate failover to Relay without waiting for Fork.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        fixture.network_tx.send_modify(|n| *n += 1);
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        let (rel3, fork3) = fixture.start_held_fork(3).await;
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 3);
+
+        let (dis_tx, dis_rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::DisableLan(dis_tx))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dis_rx)
+            .await
+            .expect("DisableLan must complete")
+            .unwrap();
+        let err3 = tokio::time::timeout(Duration::from_secs(5), fork3)
+            .await
+            .expect("host routeDisabled must recover immediately without waiting for fork")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err3.message,
+            "Remote route dropped; request was not replayed."
+        );
+        fixture.wait_connected(&mut events, RouteKind::Relay).await;
+        let _ = rel3.send(());
+        advance_live(2).await;
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 3);
     }
 }

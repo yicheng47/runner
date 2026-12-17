@@ -378,7 +378,7 @@ pub(super) struct Handle {
     #[cfg(test)]
     writer_full_tx: watch::Sender<bool>,
     #[cfg(test)]
-    refreshes_handled_tx: watch::Sender<u32>,
+    pub(super) refreshes_handled_tx: watch::Sender<u32>,
     #[cfg(test)]
     pongs_handled_tx: watch::Sender<u32>,
 }
@@ -2207,6 +2207,34 @@ struct Pending {
     subscription: Option<(String, bool)>,
     reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
     deadline: Instant,
+    delays_upgrade: bool,
+}
+fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
+    match message {
+        c::ClientMessage::Answer(_) | c::ClientMessage::Post(_) | c::ClientMessage::Unknown(_) => {
+            true
+        }
+        c::ClientMessage::Action(action) => !matches!(
+            action.as_ref(),
+            c::ActionRequest::Role { .. }
+                | c::ActionRequest::Crew { .. }
+                | c::ActionRequest::Catalog { .. }
+                | c::ActionRequest::Folders { .. }
+                | c::ActionRequest::Usage { .. }
+                | c::ActionRequest::RuntimeTask { .. }
+        ),
+        c::ClientMessage::Hello(_)
+        | c::ClientMessage::Overview(_)
+        | c::ClientMessage::Feed(_)
+        | c::ClientMessage::Follow(_)
+        | c::ClientMessage::Unfollow(_)
+        | c::ClientMessage::Attach(_)
+        | c::ClientMessage::Input(_)
+        | c::ClientMessage::TakeControl(_)
+        | c::ClientMessage::Viewport(_)
+        | c::ClientMessage::Detach(_)
+        | c::ClientMessage::Ping(_) => false,
+    }
 }
 pub(super) struct Session {
     writer: Writer,
@@ -2358,11 +2386,12 @@ impl Session {
         &mut self,
         message: c::ClientMessage,
         reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
-    ) {
+    ) -> bool {
         let Some(id) = message.id() else {
             let _ = reply.send(Err("Unsupported remote request".into()));
-            return;
+            return false;
         };
+        let delays_upgrade = delays_route_upgrade(&message);
         let subscription = match &message {
             c::ClientMessage::Follow(request) => Some((request.mission.clone(), true)),
             c::ClientMessage::Unfollow(request) => Some((request.mission.clone(), false)),
@@ -2377,17 +2406,24 @@ impl Session {
                         subscription,
                         reply,
                         deadline: Instant::now() + timeout,
+                        delays_upgrade,
                     },
                 );
+                delays_upgrade
             }
             Err(e) => {
                 let _ = reply.send(Err(e.into()));
+                false
             }
         }
     }
 
     pub(super) fn has_pending(&self, id: u64) -> bool {
         self.pending.contains_key(&id)
+    }
+
+    pub(super) fn has_pending_write(&self) -> bool {
+        self.pending.values().any(|p| p.delays_upgrade)
     }
 }
 impl Drop for Session {
@@ -3688,6 +3724,18 @@ async fn run(
             &'a mut CancellationToken,
             &'a mut Option<tokio::task::JoinHandle<Option<Box<InitialRoute>>>>,
         );
+        impl ProbeAbortGuard<'_> {
+            fn cancel_and_reset(&mut self, parent: &CancellationToken) -> bool {
+                if let Some(task) = self.1.take() {
+                    self.0.cancel();
+                    task.abort();
+                    *self.0 = parent.child_token();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
         impl Drop for ProbeAbortGuard<'_> {
             fn drop(&mut self) {
                 self.0.cancel();
@@ -3765,8 +3813,19 @@ async fn run(
         let mut probe = Probe::default();
         let mut relay_ping = Instant::now();
         let mut next_log = Instant::now() + Duration::from_secs(60);
+        let relay_account_lost = |current: &RemoteStatus| -> bool {
+            let active_ctx = relay_context.as_ref().or(context.as_ref());
+            match active_ctx {
+                Some(ctx) => {
+                    !signed_in(current)
+                        || current.origin != ctx.origin
+                        || current.host_id.as_ref() != Some(&ctx.host_id)
+                }
+                None => !signed_in(current),
+            }
+        };
         let outcome: SessionOutcome = async {
-            let probe_guard = ProbeAbortGuard(&mut probe_cancel, &mut higher_probe);
+            let mut probe_guard = ProbeAbortGuard(&mut probe_cancel, &mut higher_probe);
             loop {
                 #[cfg(test)]
                 {
@@ -3851,8 +3910,11 @@ async fn run(
                     }
                 };
                 let has_probe_task = probe_guard.1.is_some();
-                let defer_higher_switch =
-                    !session.attachments.is_empty() || terminals.has_pending_attach();
+                let defer_higher_switch = !session.attachments.is_empty()
+                    || terminals.has_pending_attach()
+                    || session.has_pending_write();
+                let pending_refresh = liveness_net.has_changed().unwrap_or(false)
+                    || network.has_changed().unwrap_or(false);
                 tokio::select! {
                     _ = handle.cancel.cancelled() => return SessionOutcome::Lost(RouteError::protocol("Remote channel closed")),
                     _ = wait_for_power_change(&mut power_rx), if !defer_power => {
@@ -3867,16 +3929,7 @@ async fn run(
                             return SessionOutcome::Lost(RouteError::protocol("Remote account changed"));
                         }
                         if active_route_kind == RouteKind::Relay {
-                            let active_ctx = relay_context.as_ref().or(context.as_ref());
-                            let relay_lost = match active_ctx {
-                                Some(ctx) => {
-                                    !signed_in(&current)
-                                        || current.origin != ctx.origin
-                                        || current.host_id.as_ref() != Some(&ctx.host_id)
-                                }
-                                None => !signed_in(&current),
-                            };
-                            if relay_lost {
+                            if relay_account_lost(&current) {
                                 let (_, higher) = client
                                     .higher_route_targets(
                                         &computer.fingerprint,
@@ -3907,11 +3960,7 @@ async fn run(
                                     .any(|(a, b)| !a.same_target(b))
                             {
                                 higher_targets = next_higher;
-                                probe_guard.0.cancel();
-                                if let Some(task) = probe_guard.1.take() {
-                                    task.abort();
-                                }
-                                *probe_guard.0 = handle.cancel.child_token();
+                                probe_guard.cancel_and_reset(&handle.cancel);
                                 if higher_targets.is_empty() {
                                     next_higher_probe = None;
                                 } else {
@@ -3934,11 +3983,7 @@ async fn run(
                             return SessionOutcome::RouteDisabled;
                         }
                         higher_targets = next_higher;
-                        probe_guard.0.cancel();
-                        if let Some(task) = probe_guard.1.take() {
-                            task.abort();
-                        }
-                        *probe_guard.0 = handle.cancel.child_token();
+                        probe_guard.cancel_and_reset(&handle.cancel);
                         if higher_targets.is_empty() {
                             next_higher_probe = None;
                         } else {
@@ -3959,11 +4004,7 @@ async fn run(
                             return SessionOutcome::RouteDisabled;
                         }
                         higher_targets = next_higher;
-                        probe_guard.0.cancel();
-                        if let Some(task) = probe_guard.1.take() {
-                            task.abort();
-                        }
-                        *probe_guard.0 = handle.cancel.child_token();
+                        probe_guard.cancel_and_reset(&handle.cancel);
                         if higher_targets.is_empty() {
                             next_higher_probe = None;
                         } else {
@@ -3973,17 +4014,57 @@ async fn run(
                     }
                     _ = wait_for_refresh(&mut liveness_net) => {
                         if !higher_targets.is_empty() {
-                            probe_guard.0.cancel();
-                            if let Some(task) = probe_guard.1.take() {
-                                task.abort();
-                            }
-                            *probe_guard.0 = handle.cancel.child_token();
+                            probe_guard.cancel_and_reset(&handle.cancel);
                             next_probe_backoff_idx = 0;
                             next_higher_probe = Some(Instant::now());
                         }
                     }
-                    _ = higher_probe_sleep, if !has_probe_task && next_higher_probe.is_some() => {
+                    _ = higher_probe_sleep, if !has_probe_task && next_higher_probe.is_some() && !defer_higher_switch && !pending_refresh => {
                         next_higher_probe = None;
+                        // Recheck current route policy even if its watch arm has not run yet.
+                        let policy_changed = route_priority.has_changed().unwrap_or(false)
+                            || policy_epoch.has_changed().unwrap_or(false);
+                        let _ = route_priority.borrow_and_update();
+                        let _ = policy_epoch.borrow_and_update();
+                        let (active_allowed, fresh_higher) = client
+                            .higher_route_targets(
+                                &computer.fingerprint,
+                                relay_fallback,
+                                &active_target,
+                            )
+                            .await;
+                        if handle.cancel.is_cancelled() {
+                            return SessionOutcome::Lost(RouteError::protocol("Remote channel closed"));
+                        }
+                        if !defer_power {
+                            let snap = *power_rx.borrow_and_update();
+                            if snap.sleeping || snap.last_sleep_gen > applied_sleep_gen {
+                                return SessionOutcome::Power(snap);
+                            }
+                        }
+                        if !active_allowed {
+                            if active_route_kind == RouteKind::Relay
+                                && fresh_higher.is_empty()
+                                && relay_account_lost(&status.borrow())
+                            {
+                                return SessionOutcome::Lost(RouteError::protocol("Remote account changed"));
+                            }
+                            return SessionOutcome::RouteDisabled;
+                        }
+                        higher_targets = fresh_higher;
+                        if policy_changed {
+                            next_probe_backoff_idx = 0;
+                        }
+                        if liveness_net.has_changed().unwrap_or(false)
+                            || network.has_changed().unwrap_or(false)
+                            || route_priority.has_changed().unwrap_or(false)
+                            || policy_epoch.has_changed().unwrap_or(false)
+                        {
+                            if !higher_targets.is_empty() {
+                                next_higher_probe = Some(Instant::now());
+                            }
+                            continue;
+                        }
                         if !higher_targets.is_empty() {
                             let relay_cd = relay_cooldown.remaining(client.0.clock.now());
                             let probe_targets: Vec<DialTarget> = higher_targets
@@ -4118,11 +4199,7 @@ async fn run(
                             return SessionOutcome::Lost(err);
                         }
                         if !higher_targets.is_empty() {
-                            probe_guard.0.cancel();
-                            if let Some(task) = probe_guard.1.take() {
-                                task.abort();
-                            }
-                            *probe_guard.0 = handle.cancel.child_token();
+                            probe_guard.cancel_and_reset(&handle.cancel);
                             next_probe_backoff_idx = 0;
                             next_higher_probe = Some(Instant::now());
                         }
@@ -4250,8 +4327,11 @@ async fn run(
                                 terminals.viewport(&message);
                                 if stale_sleep {
                                     let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                                } else {
-                                    session.request(message, reply);
+                                } else if session.request(message, reply)
+                                    && probe_guard.cancel_and_reset(&handle.cancel)
+                                {
+                                    // Never park an in-flight or unread speculative candidate across a pending write.
+                                    next_higher_probe = Some(Instant::now());
                                 }
                             }
                             Command::Claim {
@@ -6958,5 +7038,229 @@ mod tests {
         RouteHarness::wait_connection_state(&mut events, "connected").await;
         harness.client.overview("2".into()).await.unwrap();
         assert_eq!(harness.service.opens.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn pending_write_classification_and_enqueue_rules_guard_route_upgrades() {
+        let protected = [
+            c::ClientMessage::Answer(c::AnswerRequest {
+                id: 1,
+                mission: "m1".into(),
+                question: "q1".into(),
+                text: "yes".into(),
+            }),
+            c::ClientMessage::Post(c::PostRequest {
+                id: 2,
+                mission: "m1".into(),
+                to: vec![],
+                text: "hi".into(),
+            }),
+            c::ClientMessage::Unknown(c::UnknownRequest {
+                request_type: "futureMutation".into(),
+                id: 3,
+                extensions: Default::default(),
+            }),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Fork {
+                id: 4,
+                session: "s1".into(),
+                title: None,
+                cols: 80,
+                rows: 24,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::MarkViewed {
+                id: 5,
+                session: "s1".into(),
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::RuntimeTaskStart {
+                id: 6,
+                runtime: "codex".into(),
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Rename {
+                id: 7,
+                target: c::ActionTarget {
+                    kind: c::ActionKind::Session,
+                    id: "s1".into(),
+                },
+                name: "renamed".into(),
+            })),
+        ];
+        for msg in &protected {
+            assert!(
+                delays_route_upgrade(msg),
+                "write/opaque request {msg:?} must delay voluntary route upgrades"
+            );
+        }
+
+        let exempt = [
+            c::ClientMessage::Hello(c::Hello {
+                versions: vec![1],
+                client: "runner".into(),
+                build: "test".into(),
+            }),
+            c::ClientMessage::Overview(c::OverviewRequest { id: 10 }),
+            c::ClientMessage::Feed(c::FeedRequest {
+                id: 11,
+                mission: "m1".into(),
+                before: None,
+                limit: 10,
+            }),
+            c::ClientMessage::Follow(c::MissionRequest {
+                id: 12,
+                mission: "m1".into(),
+            }),
+            c::ClientMessage::Unfollow(c::MissionRequest {
+                id: 13,
+                mission: "m1".into(),
+            }),
+            c::ClientMessage::Attach(c::AttachRequest {
+                id: 14,
+                session: "s1".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: None,
+                cell_height: None,
+                control: c::ControlMode::Take,
+                history: None,
+                resume: None,
+            }),
+            c::ClientMessage::Input(c::InputRequest {
+                id: 15,
+                session: "s1".into(),
+                data: c::TerminalBytes(b"x".to_vec()),
+            }),
+            c::ClientMessage::TakeControl(c::ViewportRequest {
+                id: 16,
+                session: "s1".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: None,
+                cell_height: None,
+            }),
+            c::ClientMessage::Viewport(c::ViewportRequest {
+                id: 17,
+                session: "s1".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: None,
+                cell_height: None,
+            }),
+            c::ClientMessage::Detach(c::SessionRequest {
+                id: 18,
+                session: "s1".into(),
+            }),
+            c::ClientMessage::Ping(c::PingRequest { id: 19 }),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Role {
+                id: 20,
+                role: "r1".into(),
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Crew {
+                id: 21,
+                crew: "c1".into(),
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Catalog { id: 22 })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Folders { id: 23, path: None })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Usage {
+                id: 24,
+                popover: false,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::RuntimeTask {
+                id: 25,
+                runtime: "codex".into(),
+            })),
+        ];
+        for msg in &exempt {
+            assert!(
+                !delays_route_upgrade(msg),
+                "read/control request {msg:?} must not block voluntary route upgrades"
+            );
+        }
+
+        let (mut session, _) = session().await;
+        assert!(!session.has_pending_write());
+
+        // Read requests never set the write guard.
+        let (reply, _rx) = oneshot::channel();
+        assert!(!session.request(
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Catalog { id: 100 })),
+            reply,
+        ));
+        assert!(!session.has_pending_write());
+
+        // An unsuccessful enqueue (oversized write) adds no blocker.
+        let (reply, rx) = oneshot::channel();
+        assert!(!session.request(
+            c::ClientMessage::Post(c::PostRequest {
+                id: 101,
+                mission: "m1".into(),
+                to: vec![],
+                text: "x".repeat(c::MAX_MESSAGE_SIZE + 1),
+            }),
+            reply,
+        ));
+        assert!(!session.has_pending_write());
+        assert!(!session.has_pending(101));
+        assert_eq!(
+            rx.await.unwrap().unwrap_err().message,
+            "Remote request queue is full"
+        );
+
+        // Two overlapping writes stay guarded even if the first caller abandons its reply.
+        let (reply1, rx1) = oneshot::channel();
+        assert!(session.request(
+            c::ClientMessage::Action(Box::new(c::ActionRequest::MarkViewed {
+                id: 102,
+                session: "s1".into(),
+            })),
+            reply1,
+        ));
+        drop(rx1);
+        assert!(session.has_pending_write());
+
+        let (reply2, rx2) = oneshot::channel();
+        assert!(session.request(
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Fork {
+                id: 103,
+                session: "s1".into(),
+                title: None,
+                cols: 80,
+                rows: 24,
+            })),
+            reply2,
+        ));
+        assert!(session.has_pending_write());
+
+        // First write settles by result; guard stays active until the second write also settles.
+        let mut feeds = HashSet::new();
+        assert!(session
+            .result(
+                c::ResultMessage {
+                    id: 102,
+                    result: serde_json::json!({"ok": true}),
+                },
+                &mut feeds,
+            )
+            .is_none());
+        assert!(session.has_pending_write());
+
+        // Second write settles by timeout; guard clears and late result is ignored.
+        session.expire(
+            &mut terminal::Terminals::default(),
+            Instant::now() + Duration::from_secs(200),
+        );
+        assert!(!session.has_pending_write());
+        assert_eq!(
+            rx2.await.unwrap().unwrap_err().message,
+            "Remote request timed out"
+        );
+        assert!(session
+            .result(
+                c::ResultMessage {
+                    id: 103,
+                    result: serde_json::json!({"session": "late"}),
+                },
+                &mut feeds,
+            )
+            .is_none());
+        assert!(!session.has_pending_write());
     }
 }
