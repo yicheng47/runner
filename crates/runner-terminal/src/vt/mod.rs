@@ -26,12 +26,12 @@ pub(crate) use encode::{
 pub(crate) use render::{RenderColors, RenderCursorInfo, RenderDirty, RenderRow, RenderState};
 pub use render::{RenderImagePlacement, RenderKittyPlacementKind};
 pub(crate) use terminal::{
-    ActiveScreen, CellContentTag, CellInfo, CellWide, ClipboardLocation, ColorScheme, FormatKind,
-    FormatOptions, GridPointTag, GridRef, KittyImageInfo, ProgramStatusKind, ProgramStatusState,
-    PromptKind, RawProgramStatus, RowInfo, ScrollViewport, Scrollbar, Selection, SelectionAdjust,
-    SelectionOrder, SelectionSpan, SemanticPromptEvent, SemanticPromptKind, SnapshotDecodeOptions,
-    Style, StyleColor, Terminal, TerminalConfig, TerminalEffect, TrackedGridRef,
-    DEFAULT_CONTINUATION_MAX_BYTES, DEFAULT_SCROLLBACK_LINES,
+    ActiveScreen, CellContentTag, CellInfo, CellWide, ClipboardLocation, ColorScheme,
+    FormatBoundedError, FormatKind, FormatOptions, GridPointTag, GridRef, KittyImageInfo,
+    ProgramStatusKind, ProgramStatusState, PromptKind, RawProgramStatus, RowInfo, ScrollViewport,
+    Scrollbar, Selection, SelectionAdjust, SelectionOrder, SelectionSpan, SemanticPromptEvent,
+    SemanticPromptKind, SnapshotDecodeOptions, Style, StyleColor, Terminal, TerminalConfig,
+    TerminalEffect, TrackedGridRef, DEFAULT_CONTINUATION_MAX_BYTES, DEFAULT_SCROLLBACK_LINES,
 };
 pub use terminal::{KittyImageFormat, KittyImagePixels};
 

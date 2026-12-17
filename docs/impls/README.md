@@ -6,6 +6,8 @@ A plan is written on its feature's branch and lands in the pull request with the
 
 ## Active
 
+[Terminal capture and input from the CLI](1530-pane-io.md) ([#1530](https://github.com/yicheng47/runner/issues/1530)) covers shared targeting and access checks, followed by capture, checked writes and named keys, delivered in a read-only pull request and then a write-path pull request.
+
 [Remote control's 0.22 program](remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)): terminal resume, direct connections over Tailscale, instant typing, remote polish and SSH hosts, in that order. Its [plan](remote-control/plan.md) has each step's detail.
 
 File preview ([#634](https://github.com/yicheng47/runner/issues/634)) landed from its umbrella branch in [#1157](https://github.com/yicheng47/runner/pull/1157) and shipped in 0.19.5; its [program record](archive/634-file-preview/README.md), [plan](archive/634-file-preview/plan.md) and [log](archive/634-file-preview/impl_log.md) are archived.

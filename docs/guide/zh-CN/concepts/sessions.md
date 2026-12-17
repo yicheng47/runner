@@ -12,6 +12,8 @@
 
 点击聊天窗格的 **标题 ▾**——或按 **⌘I** / **Ctrl+Shift+I**——即可在不占用工作区宽度的情况下查看会话元数据：角色或运行时、模型与思考强度、**工作树**（分支、`来自 <base>` 与路径复制）或 **工作目录**、非默认启动命令、配置、可复制的 `session_key`，以及角色对话中可展开滚动查看的 **系统提示词**。
 
+在 Shell 或其他智能体中，可以使用 `runner session list` 过滤参数（`--live`、`--project`、`--mission`、`--tab`、`--search`）定位可见会话，并用 `runner session capture <session>` 读取活动本机终端的当前屏幕与可选历史，而无需切到窗口前台，也不会影响滚动位置或选区——即使 Runner 以 **保持运行（Keep running）** 关闭窗口也同样可用。参见[查找并抓取活动会话](../guides/drive-runner-from-agents.md#查找并抓取活动会话)。
+
 ## 打开终端链接
 
 将指针悬停在 URL 或文件路径上可高亮链接，然后在 macOS 上按住 ⌘ 或 Ctrl 点击，在 Windows 和 Linux 上按住 Ctrl 点击。Web URL（`http://` 与 `https://`）会在浏览器中打开。本地 `file://` URL（纯文本或终端超链接，指向本机或 `localhost`，例如 Windows 上的 `file:///C:/...`）和文件路径——包括 Windows 盘符路径（`C:\...` 与 `C:/...`）、UNC 路径（`\\server\share\...`）以及 `:line[:column]`、`(line,column)` 或 `#Lline` 后缀——遵循 [设置 → 通用 → 文件链接](../guides/appearance.md#文件链接) 的配置：**Runner 预览**（默认）会在右侧边栏的标签页中打开本机文本、代码、Markdown（不超过 10 MB）与图片并定位到该行（无论文件在“文件”根目录内还是根目录外），HTML 在默认浏览器中打开，其他二进制文件用 **默认应用** 打开，超过 10 MB 的文本在 **编辑器** 中打开。选择 **编辑器**、关闭右侧边栏或“文件”，或在远程会话中点击时，会改为使用所选 **编辑器** 打开；见[在右侧边栏中阅读文件](../guides/chats-and-windows.md#在右侧边栏中阅读文件)。

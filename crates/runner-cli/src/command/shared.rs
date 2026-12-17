@@ -14,6 +14,13 @@ impl CliError {
             message: message.into(),
         }
     }
+
+    pub(super) fn from_session_op(error: runner_core::protocol::SessionOpError) -> Self {
+        match error {
+            runner_core::protocol::SessionOpError::Usage(message) => Self::usage(message),
+            runner_core::protocol::SessionOpError::Refused(message) => Self { code: 1, message },
+        }
+    }
 }
 
 impl From<ClientError> for CliError {
@@ -35,6 +42,35 @@ pub(super) trait Caller {
         Box::new(ClosedSubscription)
     }
     async fn call(&self, name: &str, arguments: Value) -> Result<ToolResponse, CliError>;
+    async fn session_list_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _filter: runner_core::protocol::SessionListFilter,
+    ) -> Result<Vec<runner_core::protocol::ScopedSessionEntry>, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_list_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_resolve_live(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: &str,
+    ) -> Result<runner_core::protocol::SessionTarget, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_resolve_live is not implemented for this caller".into(),
+        })
+    }
+    async fn session_capture(
+        &self,
+        _args: runner_core::protocol::SessionCaptureArgs,
+    ) -> Result<runner_core::protocol::SessionCaptureOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_capture is not implemented for this caller".into(),
+        })
+    }
 }
 
 pub(super) struct ClosedSubscription;
@@ -56,6 +92,35 @@ impl Caller for SocketClient {
         SocketClient::call(self, name, arguments)
             .await
             .map_err(Into::into)
+    }
+    async fn session_list_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        filter: runner_core::protocol::SessionListFilter,
+    ) -> Result<Vec<runner_core::protocol::ScopedSessionEntry>, CliError> {
+        SocketClient::session_list_scoped(self, caller, filter)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_resolve_live(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+    ) -> Result<runner_core::protocol::SessionTarget, CliError> {
+        SocketClient::session_resolve_live(self, caller, reference.to_owned())
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_capture(
+        &self,
+        args: runner_core::protocol::SessionCaptureArgs,
+    ) -> Result<runner_core::protocol::SessionCaptureOutput, CliError> {
+        SocketClient::session_capture(self, args)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
     }
 }
 
@@ -125,7 +190,14 @@ pub(super) fn output_view(command: &Command) -> output::View {
         },
         Command::Chat { .. } => View::Confirmation("Started session"),
         Command::Session { command } => match command {
-            SessionCommand::List => View::SessionList,
+            SessionCommand::List { .. } => {
+                if command.list_filter().is_some() {
+                    View::FilteredSessionList
+                } else {
+                    View::SessionList
+                }
+            }
+            SessionCommand::Capture { .. } => View::SessionCapture,
             SessionCommand::Show { .. } => View::SessionShow,
             SessionCommand::Stop { .. } => View::Confirmation("Stopped session"),
             SessionCommand::Archive { .. } => View::SessionArchive,
@@ -358,6 +430,11 @@ pub(super) fn resolve_prefix_rows(
     kind: &str,
     target: &str,
 ) -> Result<String, CliError> {
+    if target.trim().is_empty() {
+        return Err(CliError::usage(format!(
+            "{kind} reference must not be empty"
+        )));
+    }
     if rows.iter().any(|row| reference_id(row) == Some(target)) {
         return Ok(target.to_owned());
     }

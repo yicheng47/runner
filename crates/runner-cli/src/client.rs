@@ -235,9 +235,55 @@ impl SocketClient {
         self.daemon.subscribe()
     }
     pub async fn call(&self, name: &str, arguments: Value) -> Result<ToolResponse, ClientError> {
-        let daemon = self.daemon.clone();
         let name = name.to_owned();
-        let result = tokio::task::spawn_blocking(move || call_daemon(&daemon, &name, arguments))
+        self.invoke(move |daemon| call_daemon(&daemon, &name, arguments))
+            .await
+    }
+
+    pub async fn session_list_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        filter: runner_core::protocol::SessionListFilter,
+    ) -> Result<
+        Result<
+            Vec<runner_core::protocol::ScopedSessionEntry>,
+            runner_core::protocol::SessionOpError,
+        >,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_list_scoped(caller, filter))
+            .await
+    }
+
+    pub async fn session_resolve_live(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: String,
+    ) -> Result<
+        Result<runner_core::protocol::SessionTarget, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_resolve_live(caller, &reference))
+            .await
+    }
+
+    pub async fn session_capture(
+        &self,
+        args: runner_core::protocol::SessionCaptureArgs,
+    ) -> Result<
+        Result<runner_core::protocol::SessionCaptureOutput, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_capture(args))
+            .await
+    }
+
+    async fn invoke<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(DaemonClient) -> Result<T, ClientError> + Send + 'static,
+    ) -> Result<T, ClientError> {
+        let daemon = self.daemon.clone();
+        let result = tokio::task::spawn_blocking(move || call(daemon))
             .await
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
         match result {
@@ -247,6 +293,16 @@ impl SocketClient {
             Err(_) if self.transport.is_closed() => Err(ClientError::NotRunning),
             result => result,
         }
+    }
+
+    async fn invoke_protocol<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(DaemonClient) -> Result<T, runner_core::protocol::ClientError>
+            + Send
+            + 'static,
+    ) -> Result<T, ClientError> {
+        self.invoke(move |daemon| call(daemon).map_err(|error| ClientError::Refused(error.message)))
+            .await
     }
 }
 fn argument<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, ClientError> {
@@ -441,7 +497,14 @@ pub fn call_daemon(
         "mission_rename" => {
             response(client.mission_rename_impl(argument(&args, "id")?, argument(&args, "title")?))
         }
-        "session_list" => response(client.session_list_with_activity()),
+        "session_list" => {
+            if args.get("caller").is_some() {
+                return Err(ClientError::Refused(
+                    "caller fields are not accepted by runner call".into(),
+                ));
+            }
+            response(client.session_list_with_activity())
+        }
         "session_get" => {
             response(client.session_get_with_status(&argument::<String>(&args, "session_id")?))
         }
@@ -795,5 +858,35 @@ mod remote_tests {
                 matches!(call_daemon(&client, name, json!({})), Err(ClientError::Refused(message)) if message == "tool not found")
             );
         }
+    }
+
+    #[test]
+    fn generic_call_rejects_scoped_session_ops_and_forged_caller_fields() {
+        let client = DaemonClient::new(std::sync::Arc::new(NoCalls));
+        for name in [
+            "session_list_scoped",
+            "session_resolve_live",
+            "session_capture",
+            "session_send",
+            "session_send_key",
+        ] {
+            let err = call_daemon(
+                &client,
+                name,
+                json!({
+                    "caller": { "kind": "operator" },
+                    "session_id": "01S1",
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err, ClientError::Refused("tool not found".into()), "{name}");
+        }
+        let forged = call_daemon(
+            &client,
+            "session_list",
+            json!({ "caller": { "kind": "operator" } }),
+        )
+        .unwrap_err();
+        assert!(matches!(forged, ClientError::Refused(msg) if msg.contains("caller")));
     }
 }

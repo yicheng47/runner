@@ -463,7 +463,7 @@ fn cross_mission_writes_are_refused_inside_a_mission() {
     for &(argv, command, action) in cross_cases {
         let cli = Cli::try_parse_from(argv).unwrap();
         assert_eq!(run_local(&cli, &context), None, "{argv:?}");
-        let with_title = validate_remote_with(&cli, &context, |id| {
+        let with_title = validate_remote_with(&cli, &context, None, |id| {
             assert_eq!(id, OWN_ID);
             Some("3D优化".into())
         })
@@ -475,7 +475,7 @@ fn cross_mission_writes_are_refused_inside_a_mission() {
             "{argv:?}"
         );
         for fallback_title in [None, Some("   ".to_owned())] {
-            let fallback = validate_remote_with(&cli, &context, |id| {
+            let fallback = validate_remote_with(&cli, &context, None, |id| {
                 assert_eq!(id, OWN_ID);
                 fallback_title
             })
@@ -2472,6 +2472,7 @@ fn every_command_leaf_parses_without_a_socket() {
         &["chat", "start", "coder"],
         &["chat", "start", "--runtime", "codex"],
         &["session", "list"],
+        &["session", "capture", "01S"],
         &["session", "show", "01S"],
         &["session", "stop", "01S"],
         &["session", "archive", "01S"],
@@ -3597,4 +3598,295 @@ async fn wait_mission_unresponsive_daemon_returns_exit_one() {
         .unwrap_err();
     assert_eq!(error.code, 1);
     assert!(error.message.contains("timed out"));
+}
+
+#[test]
+fn resolve_prefix_rows_rejects_empty_and_blank_targets() {
+    let rows = vec![json!({"id": "01M00000000000000000000001"})];
+    for blank in ["", "   ", "\t"] {
+        let err = resolve_prefix_rows(&rows, "mission", blank).unwrap_err();
+        assert_eq!(err.code, 2, "blank={blank:?}");
+    }
+}
+
+#[test]
+fn session_list_and_capture_validate_args_and_context_before_connecting() {
+    let mission_ctx = BusContext::Mission(MissionEnv {
+        crew_id: None,
+        mission_id: "01M1".into(),
+        handle: "coder".into(),
+        event_log: PathBuf::from("/tmp/events.ndjson"),
+    });
+    let partial_ctx = BusContext::Partial {
+        missing: vec!["RUNNER_HANDLE", "RUNNER_EVENT_LOG"],
+    };
+
+    // Partial BusContext is refused with exit 2.
+    for argv in [
+        vec!["runner", "session", "list", "--live"],
+        vec!["runner", "session", "capture", "01S1"],
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let err = validate_remote_with(&cli, &partial_ctx, None, |_| None).unwrap_err();
+        assert_eq!(err.code, 2);
+    }
+
+    // -q on capture is refused with exit 2.
+    let cli = Cli::try_parse_from(["runner", "-q", "session", "capture", "01S1"]).unwrap();
+    let err = validate_remote_with(&cli, &BusContext::OffBus, None, |_| None).unwrap_err();
+    assert_eq!(err.code, 2);
+    assert!(err.message.contains("-q"));
+
+    // Blank/remote/lines=0 rejected with exit 2.
+    for argv in [
+        vec!["runner", "session", "capture", ""],
+        vec!["runner", "session", "capture", "   "],
+        vec!["runner", "session", "capture", "remote:mac-2:01S1"],
+        vec!["runner", "session", "capture", "01S1", "--lines", "0"],
+        vec!["runner", "session", "list", "--mission", ""],
+        vec!["runner", "session", "list", "--mission", "  "],
+        vec!["runner", "session", "list", "--project", ""],
+        vec!["runner", "session", "list", "--tab", ""],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        let err = validate_remote_with(&cli, &BusContext::OffBus, None, |_| None).unwrap_err();
+        assert_eq!(err.code, 2, "argv={argv:?}");
+    }
+
+    // --tab here rejected without RUNNER_SESSION_ID and inside a mission, accepted with chat session ID.
+    let here = Cli::try_parse_from(["runner", "session", "list", "--tab", "here"]).unwrap();
+    assert_eq!(
+        validate_remote_with(&here, &BusContext::OffBus, None, |_| None)
+            .unwrap_err()
+            .code,
+        2
+    );
+    assert_eq!(
+        validate_remote_with(&here, &mission_ctx, Some("01S1"), |_| None)
+            .unwrap_err()
+            .code,
+        2
+    );
+    assert!(validate_remote_with(&here, &BusContext::OffBus, Some("01S1"), |_| None).is_ok());
+}
+
+#[tokio::test]
+async fn filtered_session_list_and_capture_use_typed_scoped_requests_not_generic_call() {
+    use runner_core::protocol::{
+        ScopedSessionEntry, SessionCaller, SessionCaptureArgs, SessionCaptureFormat,
+        SessionCaptureOutput, SessionCaptureScreen, SessionKind, SessionListFilter, SessionStatus,
+        SessionTarget,
+    };
+
+    #[derive(Default)]
+    struct TypedSessionClient {
+        list_calls: Mutex<Vec<(SessionCaller, SessionListFilter)>>,
+        resolve_calls: Mutex<Vec<(SessionCaller, String)>>,
+        capture_calls: Mutex<Vec<SessionCaptureArgs>>,
+        started_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    impl Caller for TypedSessionClient {
+        async fn call(&self, name: &str, _arguments: Value) -> Result<ToolResponse, CliError> {
+            panic!("typed scoped session op unexpectedly hit generic call: {name}");
+        }
+        async fn session_list_scoped(
+            &self,
+            caller: SessionCaller,
+            filter: SessionListFilter,
+        ) -> Result<Vec<ScopedSessionEntry>, CliError> {
+            self.list_calls.lock().unwrap().push((caller, filter));
+            Ok(vec![ScopedSessionEntry {
+                session_id: "01S_FULL_ID_00000000000001".into(),
+                status: SessionStatus::Running,
+                kind: SessionKind::Member,
+                title: None,
+                runtime: "codex".into(),
+                project_id: Some("p1".into()),
+                tab_id: None,
+                pane_id: None,
+                mission_id: Some("01M1".into()),
+                handle: Some("reviewer".into()),
+            }])
+        }
+        async fn session_resolve_live(
+            &self,
+            caller: SessionCaller,
+            reference: &str,
+        ) -> Result<SessionTarget, CliError> {
+            self.resolve_calls
+                .lock()
+                .unwrap()
+                .push((caller, reference.to_owned()));
+            Ok(SessionTarget {
+                session_id: "01S_FULL_ID_00000000000001".into(),
+                started_at: self.started_at,
+            })
+        }
+        async fn session_capture(
+            &self,
+            args: SessionCaptureArgs,
+        ) -> Result<SessionCaptureOutput, CliError> {
+            self.capture_calls.lock().unwrap().push(args.clone());
+            Ok(SessionCaptureOutput {
+                session_id: args.session_id,
+                screen: SessionCaptureScreen::Primary,
+                cols: 80,
+                rows: 24,
+                history_rows: 5,
+                format: args.format,
+                content: "captured text".into(),
+            })
+        }
+    }
+
+    let ts: chrono::DateTime<chrono::Utc> = "2026-12-17T08:00:00Z".parse().unwrap();
+    let client = TypedSessionClient {
+        started_at: ts,
+        ..Default::default()
+    };
+    let mission_ctx = BusContext::Mission(MissionEnv {
+        crew_id: None,
+        mission_id: "01M1".into(),
+        handle: "coder".into(),
+        event_log: PathBuf::from("/tmp/events.ndjson"),
+    });
+
+    // Filtered list uses View::FilteredSessionList and typed session_list_scoped.
+    let list_cli = Cli::try_parse_from([
+        "runner",
+        "session",
+        "list",
+        "--live",
+        "--project",
+        "Runner",
+        "--mission",
+        "01M1",
+        "--search",
+        "reviewer",
+    ])
+    .unwrap();
+    assert_eq!(
+        output_view(&list_cli.command),
+        output::View::FilteredSessionList
+    );
+    let list_resp = run_connected(&client, &list_cli, &mission_ctx, Some("01S_CALLER"))
+        .await
+        .unwrap();
+    assert_eq!(
+        list_resp.value[0]["session_id"],
+        "01S_FULL_ID_00000000000001"
+    );
+    {
+        let list_calls = client.list_calls.lock().unwrap();
+        assert_eq!(list_calls.len(), 1);
+        assert_eq!(
+            list_calls[0].0,
+            SessionCaller::Mission {
+                mission_id: "01M1".into(),
+                handle: "coder".into(),
+                session_id: Some("01S_CALLER".into()),
+            }
+        );
+        assert!(list_calls[0].1.live);
+        assert_eq!(list_calls[0].1.project.as_deref(), Some("Runner"));
+        assert_eq!(list_calls[0].1.mission.as_deref(), Some("01M1"));
+        assert_eq!(list_calls[0].1.search.as_deref(), Some("reviewer"));
+    }
+
+    // Unfiltered list keeps View::SessionList.
+    let unfiltered = Cli::try_parse_from(["runner", "session", "list"]).unwrap();
+    assert_eq!(output_view(&unfiltered.command), output::View::SessionList);
+
+    // Capture resolves prefix once, then sends full session_id + started_at to session_capture.
+    let cap_cli = Cli::try_parse_from([
+        "runner",
+        "session",
+        "capture",
+        "01S_FULL",
+        "--history",
+        "40",
+        "--lines",
+        "20",
+        "--format",
+        "vt",
+        "--trim",
+        "--unwrap",
+    ])
+    .unwrap();
+    assert_eq!(output_view(&cap_cli.command), output::View::SessionCapture);
+    let cap_resp = run_connected(&client, &cap_cli, &BusContext::OffBus, None)
+        .await
+        .unwrap();
+    assert_eq!(cap_resp.value["content"], "captured text");
+    assert_eq!(
+        client.resolve_calls.lock().unwrap().as_slice(),
+        &[(
+            SessionCaller::Operator { session_id: None },
+            "01S_FULL".to_owned()
+        )]
+    );
+    let cap_calls = client.capture_calls.lock().unwrap();
+    assert_eq!(cap_calls.len(), 1);
+    assert_eq!(cap_calls[0].session_id, "01S_FULL_ID_00000000000001");
+    assert_eq!(cap_calls[0].started_at, ts);
+    assert_eq!(cap_calls[0].history, 40);
+    assert_eq!(cap_calls[0].lines, Some(20));
+    assert_eq!(cap_calls[0].format, SessionCaptureFormat::Vt);
+    assert!(cap_calls[0].trim);
+    assert!(cap_calls[0].unwrap);
+}
+
+#[test]
+fn emit_output_returns_exit_one_with_content_free_diagnostic_on_write_or_flush_error() {
+    struct FailOut {
+        fail_flush: bool,
+    }
+    impl std::io::Write for FailOut {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_flush {
+                Ok(buf.len())
+            } else {
+                Err(std::io::Error::other("no space left on device"))
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                Err(std::io::Error::other("broken pipe"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let secret = "SECRET_TERMINAL_CONTENT_DO_NOT_ECHO";
+    let cap_val = json!({
+        "session_id": "01S1",
+        "screen": "primary",
+        "cols": 80,
+        "rows": 24,
+        "history_rows": 0,
+        "format": "plain",
+        "content": secret
+    });
+    let resp = ToolResponse {
+        raw_json: cap_val.to_string(),
+        value: cap_val,
+    };
+
+    for argv in [
+        vec!["runner", "session", "capture", "01S1"],
+        vec!["runner", "session", "capture", "01S1", "--json"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        for fail_flush in [false, true] {
+            let mut out = FailOut { fail_flush };
+            let mut err = Vec::new();
+            let code = emit_output(&cli, resp.clone(), 0, &mut out, &mut err);
+            assert_eq!(code, 1, "argv={argv:?} fail_flush={fail_flush}");
+            let diag = String::from_utf8(err).unwrap();
+            assert!(diag.contains("failed to write output"), "{diag:?}");
+            assert!(!diag.contains(secret), "stderr leaked content: {diag:?}");
+        }
+    }
 }

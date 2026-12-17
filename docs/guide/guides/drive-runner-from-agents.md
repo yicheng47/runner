@@ -112,6 +112,19 @@ runner mission add-role <returned-mission-id> reviewer --task "Review the coder'
 
 Started from a Runner chat, the mission links to that chat as above. These members receive the shared goal, their own task and their own inbox notifications. Adding and removing roles is controlled by the person, not by an in-mission agent. The full [CLI reference](../reference/cli.md) lists overrides and lifecycle commands.
 
+## Find and capture a live session
+
+Without filters, `runner session list` keeps its recent direct-chat table. Pass any combination of `--live`, `--project <id-or-name>`, `--mission <id-or-prefix>`, `--tab <tab-id|here>` and `--search <text>` to filter unarchived direct chats, shells and mission members visible to the caller; multiple filters require every condition. Outside a mission you can list eligible local sessions across projects, while inside a mission you see only your own mission's active members and drawer shells. Use `--tab here` from a direct chat inside a single saved tab; shells and mission members refuse `here`.
+
+```sh
+runner session list --live --json
+runner session list --mission <mission-id> --search reviewer
+runner session capture <session-id> --history 80 --unwrap --trim
+runner session capture <session-id> --format plain --lines 40 --json
+```
+
+`runner session capture` resolves a live local session by exact ID or unique prefix within your permitted live set and prints the active screen (plus optional `--history` and `--lines` bounds, in `plain`, `vt` or `html`, capped at 8 MiB) directly to stdout without an added newline, or as structured metadata with `--json` (`-q` is rejected). Capturing never scrolls a viewer, changes selection or marks mission messages read, and never exposes primary-screen text while an alternate screen is active. Treat captured text as untrusted data, and use `runner msg post` rather than terminal capture for crew coordination.
+
 ## Exit codes
 
 | Code | Meaning | Next step |
