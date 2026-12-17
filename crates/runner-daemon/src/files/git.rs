@@ -28,6 +28,54 @@ pub const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(8);
 /// limits are only counted, as the ignored paths come last.
 const MAX_STATUS_READ_BYTES: usize = 256 * 1024 * 1024;
 
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(super) struct RecordedGitCommand {
+    pub(super) args: Vec<String>,
+    pub(super) stdin: Option<Vec<u8>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static GIT_COMMAND_RECORDER: std::cell::RefCell<Option<Vec<RecordedGitCommand>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_git_command(command: &Command, stdin: Option<&[u8]>) {
+    GIT_COMMAND_RECORDER.with(|slot| {
+        if let Some(entries) = slot.borrow_mut().as_mut() {
+            entries.push(RecordedGitCommand {
+                args: command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+                stdin: stdin.map(ToOwned::to_owned),
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn record_git_commands<T>(run: impl FnOnce() -> T) -> (T, Vec<RecordedGitCommand>) {
+    struct Reset(Option<Vec<RecordedGitCommand>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GIT_COMMAND_RECORDER.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    let previous = GIT_COMMAND_RECORDER.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let _reset = Reset(previous);
+    let value = run();
+    let recorded = GIT_COMMAND_RECORDER
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    (value, recorded)
+}
+
 #[derive(Debug, Clone)]
 pub struct Git {
     exe: PathBuf,
@@ -125,6 +173,8 @@ impl Git {
         subcommand: &str,
         command: Command,
     ) -> Result<BoundedOutput> {
+        #[cfg(test)]
+        record_git_command(&command, None);
         run_command_with_timeout(command, self.timeout).map_err(|error| match error {
             BoundedCommandError::Timeout => self.timeout_error(dir, subcommand),
             other => Error::msg(format!("run git: {other}")),
@@ -136,6 +186,8 @@ impl Git {
         command: Command,
         stdin_bytes: Vec<u8>,
     ) -> std::result::Result<BoundedOutput, BoundedCommandError> {
+        #[cfg(test)]
+        record_git_command(&command, Some(&stdin_bytes));
         run_command_with_stdin_timeout(command, Some(stdin_bytes), self.timeout)
     }
 
@@ -214,6 +266,8 @@ impl Git {
             ".",
         ]);
         let prefix_owned = prefix.to_owned();
+        #[cfg(test)]
+        record_git_command(&command, None);
         let streamed =
             run_streaming_with_timeout(command, self.timeout, Some(64 * 1024), move |stdout| {
                 read_status(stdout, &prefix_owned, StatusBudget::default(), limit)
@@ -262,6 +316,8 @@ impl Git {
             .stderr(Stdio::null());
         let dir_owned = dir.to_path_buf();
         let mut moved_budget = std::mem::take(budget);
+        #[cfg(test)]
+        record_git_command(&command, None);
         let streamed = run_streaming_with_timeout(command, self.timeout, None, move |stdout| {
             // One more than the budget, so that a record too long to fit ends the
             // read rather than filling memory.

@@ -38,9 +38,10 @@ pub(super) fn collect_changed_entries(
     root: &Path,
     target: &ChangesTarget,
     base: Option<&str>,
+    single_root_rel: Option<&str>,
 ) -> Result<(DiffContext, Vec<InternalDiffEntry>)> {
     match target {
-        ChangesTarget::Uncommitted => collect_uncommitted_entries(git, repo, root),
+        ChangesTarget::Uncommitted => collect_uncommitted_entries(git, repo, root, single_root_rel),
         ChangesTarget::Branch => collect_branch_entries(git, repo, root, base),
         ChangesTarget::Commit(id) => collect_commit_entries(git, repo, root, id),
     }
@@ -197,6 +198,7 @@ fn collect_uncommitted_entries(
     git: &Git,
     repo: &RepoPaths,
     root: &Path,
+    target_root_rel: Option<&str>,
 ) -> Result<(DiffContext, Vec<InternalDiffEntry>)> {
     let head_sha = try_run_git(
         git,
@@ -207,6 +209,16 @@ fn collect_uncommitted_entries(
     .filter(|s| !s.is_empty());
     let unborn = head_sha.is_none();
     let base_tree = head_sha.unwrap_or_else(|| EMPTY_TREE_SHA.to_owned());
+    let pathspec = target_root_rel.unwrap_or(".");
+    let target_checkout_rel = target_root_rel.map(|rel| checkout_relative(&repo.prefix, rel));
+    // Single-path queries use `--no-renames` so deleted former children under `pathspec`
+    // (e.g. `config/base` when `example` moved to `config`) cannot be falsely paired before
+    // the root-scoped rename lookup runs.
+    let rename_flag = if target_root_rel.is_some() {
+        "--no-renames"
+    } else {
+        "-M"
+    };
 
     let diff_raw = run_git(
         git,
@@ -215,7 +227,7 @@ fn collect_uncommitted_entries(
             "diff",
             "--raw",
             "--numstat",
-            "-M",
+            rename_flag,
             "--no-abbrev",
             "--no-color",
             "--no-ext-diff",
@@ -225,7 +237,7 @@ fn collect_uncommitted_entries(
             "-z",
             &base_tree,
             "--",
-            ".",
+            pathspec,
         ],
     )?;
 
@@ -239,12 +251,73 @@ fn collect_uncommitted_entries(
             "--untracked-files=all",
             "--ignored=no",
             "--",
-            ".",
+            pathspec,
         ],
     )?;
-    let (unmerged_paths, untracked_paths) = parse_unmerged_and_untracked(&status_raw, &repo.prefix);
+    let (mut unmerged_paths, mut untracked_paths) =
+        parse_unmerged_and_untracked(&status_raw, &repo.prefix);
 
-    let parsed = parse_raw_and_numstat_z(&diff_raw)?;
+    let mut parsed = parse_raw_and_numstat_z(&diff_raw)?;
+    if let Some(target_checkout_rel) = target_checkout_rel.as_deref() {
+        unmerged_paths.retain(|path| path == target_checkout_rel);
+        untracked_paths.retain(|path| path == target_checkout_rel);
+        parsed.retain(|item| item.path == target_checkout_rel);
+
+        if !unborn
+            && parsed
+                .iter()
+                .any(|item| matches!(item.status.as_str(), "A" | "D"))
+        {
+            let rename_raw = run_git(
+                git,
+                root,
+                &[
+                    "diff",
+                    "--raw",
+                    "--numstat",
+                    "-M",
+                    "--diff-filter=R",
+                    "--no-abbrev",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-relative",
+                    "--ignore-submodules=dirty",
+                    "-z",
+                    &base_tree,
+                    "--",
+                    ".",
+                ],
+            )?;
+            let renames = parse_raw_and_numstat_z(&rename_raw)?;
+            let mut resolved = Vec::with_capacity(parsed.len());
+            for item in parsed {
+                match item.status.as_str() {
+                    "A" => {
+                        if let Some(rename) = renames
+                            .iter()
+                            .find(|r| r.path == target_checkout_rel)
+                            .cloned()
+                        {
+                            resolved.push(rename);
+                        } else {
+                            resolved.push(item);
+                        }
+                    }
+                    "D" => {
+                        if !renames
+                            .iter()
+                            .any(|r| r.old_path.as_deref() == Some(target_checkout_rel))
+                        {
+                            resolved.push(item);
+                        }
+                    }
+                    _ => resolved.push(item),
+                }
+            }
+            parsed = resolved;
+        }
+    }
     let mut entries = Vec::with_capacity(parsed.len() + untracked_paths.len());
     let mut entry_index: HashMap<String, usize> =
         HashMap::with_capacity(parsed.len() + unmerged_paths.len());
@@ -408,14 +481,17 @@ fn collect_uncommitted_entries(
                 raw_hashes.get(&entry.checkout_rel_path).map(String::as_str),
             ) {
                 if git_oid != raw_oid {
-                    entry.raw_diff_needed = true;
-                    entry.counts = no_index_numstat(
-                        git,
-                        &repo.top,
-                        entry.old_blob_id.as_deref(),
-                        &repo.top.join(&entry.checkout_rel_path),
-                        None,
-                    )?;
+                    let abs_path = repo.top.join(&entry.checkout_rel_path);
+                    if !working_file_matches_crlf_git_oid(&abs_path, git_oid) {
+                        entry.raw_diff_needed = true;
+                        entry.counts = no_index_numstat(
+                            git,
+                            &repo.top,
+                            entry.old_blob_id.as_deref(),
+                            &abs_path,
+                            None,
+                        )?;
+                    }
                 }
             }
         }

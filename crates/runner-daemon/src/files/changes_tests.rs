@@ -2506,3 +2506,1119 @@ fn image_diff_bytes_travel_only_when_asked_for_images_within_limit_across_target
         }
     );
 }
+
+use crate::files::git::{record_git_commands, RecordedGitCommand};
+
+fn git_subcommand(cmd: &RecordedGitCommand) -> Option<&str> {
+    let mut i = 0;
+    while i < cmd.args.len() {
+        let arg = cmd.args[i].as_str();
+        if arg == "-c" || arg == "-C" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+fn git_pathspecs(cmd: &RecordedGitCommand) -> Vec<&str> {
+    let Some(pos) = cmd.args.iter().position(|arg| arg == "--") else {
+        return Vec::new();
+    };
+    cmd.args[pos + 1..].iter().map(String::as_str).collect()
+}
+
+fn no_index_count(cmds: &[RecordedGitCommand]) -> usize {
+    cmds.iter()
+        .filter(|cmd| cmd.args.iter().any(|arg| arg == "--no-index"))
+        .count()
+}
+
+fn hash_stdin_lines(cmd: &RecordedGitCommand) -> Vec<String> {
+    let Some(stdin) = cmd.stdin.as_deref() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(stdin)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn uncommitted_crlf_list_and_preview_launch_counts_stay_constant_from_1_to_20_edits() {
+    let core = test_core();
+
+    for staged in [false, true] {
+        let mode = if staged { "staged" } else { "unstaged" };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        for i in 0..20 {
+            std::fs::write(
+                root.join(format!("file_{i:02}.txt")),
+                b"l1\nl2\nl3\nl4\nl5\n",
+            )
+            .unwrap();
+        }
+        commit_all(root, "initial lf files");
+
+        git(root, &["config", "core.autocrlf", "true"]);
+        std::fs::write(root.join("untracked_sibling.txt"), b"u1\r\nu2\r\n").unwrap();
+
+        // 1 tracked CRLF edit + 1 untracked sibling.
+        std::fs::write(
+            root.join("file_00.txt"),
+            b"l1\r\nl2\r\nEDITED 0\r\nl4\r\nl5\r\n",
+        )
+        .unwrap();
+        if staged {
+            git(root, &["add", "file_00.txt"]);
+        }
+
+        let (list_1, list_1_cmds) =
+            record_git_commands(|| changes_files(&core, root, &ChangesTarget::Uncommitted));
+        let list_1 = list_1.unwrap();
+        let (diff_1, diff_1_cmds) = record_git_commands(|| {
+            changes_diff(&core, root, &ChangesTarget::Uncommitted, "file_00.txt")
+        });
+        let diff_1 = diff_1.unwrap();
+
+        // 20 tracked CRLF edits + 1 untracked sibling.
+        for i in 1..20 {
+            let name = format!("file_{i:02}.txt");
+            std::fs::write(
+                root.join(&name),
+                format!("l1\r\nl2\r\nEDITED {i}\r\nl4\r\nl5\r\n"),
+            )
+            .unwrap();
+            if staged {
+                git(root, &["add", &name]);
+            }
+        }
+
+        let (list_20, list_20_cmds) =
+            record_git_commands(|| changes_files(&core, root, &ChangesTarget::Uncommitted));
+        let list_20 = list_20.unwrap();
+        let (diff_20, diff_20_cmds) = record_git_commands(|| {
+            changes_diff(&core, root, &ChangesTarget::Uncommitted, "file_00.txt")
+        });
+        let diff_20 = diff_20.unwrap();
+
+        assert_eq!(list_1.files.len(), 2, "{mode} list_1 len");
+        assert_eq!(list_20.files.len(), 21, "{mode} list_20 len");
+        let entry_1 = list_1
+            .files
+            .iter()
+            .find(|f| f.path == "file_00.txt")
+            .unwrap();
+        let entry_20 = list_20
+            .files
+            .iter()
+            .find(|f| f.path == "file_00.txt")
+            .unwrap();
+        assert_diff_consistent_with_eol(Some(entry_1), &diff_1, true);
+        assert_diff_consistent_with_eol(Some(entry_20), &diff_20, true);
+
+        assert_eq!(
+            no_index_count(&list_1_cmds),
+            0,
+            "{mode} list_1 ran --no-index (total launches={})",
+            list_1_cmds.len()
+        );
+        assert_eq!(
+            no_index_count(&list_20_cmds),
+            0,
+            "{mode} list_20 ran --no-index (total launches={})",
+            list_20_cmds.len()
+        );
+        assert_eq!(
+            no_index_count(&diff_1_cmds),
+            0,
+            "{mode} diff_1 ran --no-index (total launches={})",
+            diff_1_cmds.len()
+        );
+        assert_eq!(
+            no_index_count(&diff_20_cmds),
+            0,
+            "{mode} diff_20 ran --no-index (total launches={})",
+            diff_20_cmds.len()
+        );
+        assert_eq!(
+            list_1_cmds.len(),
+            list_20_cmds.len(),
+            "{mode} list launches grew with edit count"
+        );
+        assert_eq!(
+            diff_1_cmds.len(),
+            diff_20_cmds.len(),
+            "{mode} preview launches grew with edit count"
+        );
+
+        for (label, cmds) in [("diff_1", &diff_1_cmds), ("diff_20", &diff_20_cmds)] {
+            let mut saw_diff = false;
+            let mut saw_status = false;
+            let mut saw_hash_batch = false;
+            for cmd in cmds {
+                match git_subcommand(cmd) {
+                    Some("diff") => {
+                        saw_diff = true;
+                        assert_eq!(
+                            git_pathspecs(cmd),
+                            vec!["file_00.txt"],
+                            "{mode} {label} git diff pathspecs: {:?}",
+                            cmd.args
+                        );
+                    }
+                    Some("status") => {
+                        saw_status = true;
+                        assert_eq!(
+                            git_pathspecs(cmd),
+                            vec!["file_00.txt"],
+                            "{mode} {label} git status pathspecs: {:?}",
+                            cmd.args
+                        );
+                    }
+                    Some("hash-object") if cmd.args.iter().any(|a| a == "--stdin-paths") => {
+                        saw_hash_batch = true;
+                        assert_eq!(
+                            hash_stdin_lines(cmd),
+                            vec!["file_00.txt".to_owned()],
+                            "{mode} {label} hash-object batch input: {:?}",
+                            cmd.args
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_diff, "{mode} {label} should invoke git diff");
+            assert!(saw_status, "{mode} {label} should invoke git status");
+            assert!(
+                saw_hash_batch,
+                "{mode} {label} should invoke hash-object --stdin-paths"
+            );
+        }
+    }
+}
+
+#[test]
+fn crlf_five_line_edit_autocrlf_and_gitattributes_and_byte_normalization_edges() {
+    let core = test_core();
+
+    // Part 1: Five-line edit under both `core.autocrlf=true` and `.gitattributes` `text eol=crlf`
+    // (with `core.autocrlf=false`).
+    for use_gitattributes in [false, true] {
+        let mode = if use_gitattributes {
+            "text eol=crlf"
+        } else {
+            "autocrlf=true"
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        if use_gitattributes {
+            std::fs::write(root.join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+        }
+        std::fs::write(root.join("five.txt"), b"l1\nl2\nl3\nl4\nl5\n").unwrap();
+        commit_all(root, "initial five lines");
+
+        if !use_gitattributes {
+            git(root, &["config", "core.autocrlf", "true"]);
+        }
+        let working = b"l1\r\nl2\r\nTHREE\r\nl4\r\nl5\r\n";
+        std::fs::write(root.join("five.txt"), working).unwrap();
+
+        let (list, list_cmds) =
+            record_git_commands(|| changes_files(&core, root, &ChangesTarget::Uncommitted));
+        let list = list.unwrap();
+        let (diff, diff_cmds) = record_git_commands(|| {
+            changes_diff(&core, root, &ChangesTarget::Uncommitted, "five.txt")
+        });
+        let diff = diff.unwrap();
+
+        assert_eq!(no_index_count(&list_cmds), 0, "{mode} list used --no-index");
+        assert_eq!(
+            no_index_count(&diff_cmds),
+            0,
+            "{mode} preview used --no-index"
+        );
+
+        let entry = list.files.iter().find(|f| f.path == "five.txt").unwrap();
+        assert_eq!(
+            entry.counts,
+            DiffCounts::Lines {
+                added: 1,
+                removed: 1,
+            },
+            "{mode} list counts"
+        );
+        assert_eq!(diff.counts, entry.counts, "{mode} preview counts");
+        assert_diff_consistent_with_eol(Some(entry), &diff, true);
+
+        let expected_hunks =
+            parse_hunks(git(root, &["diff", "-U3", "HEAD", "--", "five.txt"]).as_bytes()).unwrap();
+        let DiffBody::Text { old, new, hunks } = diff.body else {
+            panic!("expected Text for five.txt ({mode})");
+        };
+        assert_eq!(old.0, b"l1\nl2\nl3\nl4\nl5\n");
+        assert_eq!(new.0, working, "{mode} must preserve working CRLF bytes");
+        assert_eq!(hunks, expected_hunks, "{mode} hunks must agree with git");
+
+        changes_set_viewed(
+            &core,
+            root,
+            &ChangesTarget::Uncommitted,
+            "five.txt",
+            entry.old_blob_id.as_deref(),
+            entry.new_blob_id.as_deref(),
+            true,
+        )
+        .unwrap();
+        let commit_sha = commit_all(root, "commit five lines");
+        let committed = changes_files(&core, root, &ChangesTarget::Commit(commit_sha)).unwrap();
+        assert_eq!(committed.files.len(), 1);
+        assert!(
+            committed.files[0].viewed,
+            "{mode} viewed mark must carry through commit"
+        );
+    }
+
+    // Part 2: Byte normalization edge cases (unit + Git `text` attribute parity).
+    let edge_cases: [(&str, &[u8], &[u8]); 5] = [
+        ("mixed.txt", b"a\r\nb\nc\r\n", b"a\nb\nc\n"),
+        ("lone_cr.txt", b"a\rb\r\nc\n", b"a\rb\nc\n"),
+        ("double_cr.txt", b"a\r\r\nb\r\n", b"a\r\nb\n"),
+        ("no_final_nl.txt", b"a\r\nb", b"a\nb"),
+        ("trailing_cr.txt", b"a\r\nb\r", b"a\nb\r"),
+    ];
+    for (name, raw, expected) in edge_cases {
+        let normalized = normalize_crlf_to_lf(raw);
+        assert_eq!(
+            normalized, expected,
+            "normalize_crlf_to_lf failed for {name}"
+        );
+    }
+    assert_ne!(
+        normalize_crlf_to_lf(b"a\r\r\nb\r\n"),
+        b"a\nb\n",
+        "\\r\\r\\n must collapse only once to \\r\\n"
+    );
+
+    let edge_dir = tempfile::tempdir().unwrap();
+    let eroot = edge_dir.path();
+    git(eroot, &["init", "-q", "-b", "main"]);
+    git(eroot, &["config", "core.autocrlf", "false"]);
+    std::fs::write(eroot.join(".gitattributes"), "*.txt text\n").unwrap();
+    for (name, _, _) in edge_cases {
+        std::fs::write(eroot.join(name), b"seed\n").unwrap();
+    }
+    commit_all(eroot, "seed edge cases");
+
+    let git_bin = core.files.git().unwrap();
+    for (name, raw, expected) in edge_cases {
+        let path = eroot.join(name);
+        std::fs::write(&path, raw).unwrap();
+        let filtered_oid = hash_single_working_path(&git_bin, eroot, name, false)
+            .unwrap()
+            .unwrap();
+        let raw_oid = hash_single_working_path(&git_bin, eroot, name, true)
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            filtered_oid, raw_oid,
+            "{name} raw vs filtered should differ"
+        );
+        assert_eq!(
+            filtered_oid,
+            git_blob_hash(expected),
+            "{name} git filtered oid must match normalized blob hash"
+        );
+        assert!(
+            working_file_matches_crlf_git_oid(&path, &filtered_oid),
+            "{name} should match after CRLF normalization"
+        );
+    }
+
+    // Non-40-hex-digit OIDs must be rejected before reading the file.
+    let sample_path = eroot.join("mixed.txt");
+    assert!(!working_file_matches_crlf_git_oid(
+        &sample_path,
+        &"a".repeat(64)
+    ));
+    assert!(!working_file_matches_crlf_git_oid(
+        &sample_path,
+        &"a".repeat(39)
+    ));
+    assert!(!working_file_matches_crlf_git_oid(
+        &sample_path,
+        &format!("{}g", "a".repeat(39))
+    ));
+
+    let (edge_list, edge_list_cmds) =
+        record_git_commands(|| changes_files(&core, eroot, &ChangesTarget::Uncommitted));
+    let edge_list = edge_list.unwrap();
+    assert_eq!(no_index_count(&edge_list_cmds), 0);
+    for (name, raw, _) in edge_cases {
+        let entry = edge_list.files.iter().find(|f| f.path == name).unwrap();
+        let (diff, diff_cmds) =
+            record_git_commands(|| changes_diff(&core, eroot, &ChangesTarget::Uncommitted, name));
+        let diff = diff.unwrap();
+        assert_eq!(
+            no_index_count(&diff_cmds),
+            0,
+            "{name} preview used --no-index"
+        );
+        assert_diff_consistent_with_eol(Some(entry), &diff, true);
+        let DiffBody::Text { new, .. } = &diff.body else {
+            panic!("expected Text for {name}");
+        };
+        assert_eq!(new.0, raw);
+    }
+}
+
+#[test]
+fn clean_filter_falls_back_while_unrelated_crlf_preview_never_invokes_filter() {
+    let core = test_core();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    git(
+        root,
+        &[
+            "config",
+            "filter.countprefix.clean",
+            "printf 'x\\n' >> .git/filter-count.log; printf 'header\\n'; cat",
+        ],
+    );
+    std::fs::write(
+        root.join(".gitattributes"),
+        "*.filtered filter=countprefix\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("secret.filtered"),
+        b"line1\nline2\nline3\nline4\nold\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("plain.txt"), b"l1\nl2\nl3\nl4\nl5\n").unwrap();
+    commit_all(root, "initial filtered and plain");
+
+    let counter_file = root.join(".git/filter-count.log");
+    let read_filter_count = || -> usize {
+        std::fs::read_to_string(&counter_file)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    let clear_filter_count = || {
+        let _ = std::fs::remove_file(&counter_file);
+    };
+
+    git(root, &["config", "core.autocrlf", "true"]);
+    std::fs::write(
+        root.join("secret.filtered"),
+        b"line1\r\nline2\r\nline3\r\nline4\r\nnew\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("plain.txt"),
+        b"l1\r\nl2\r\nEDITED\r\nl4\r\nl5\r\n",
+    )
+    .unwrap();
+
+    clear_filter_count();
+    let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+    let filtered_entry = list
+        .files
+        .iter()
+        .find(|f| f.path == "secret.filtered")
+        .unwrap();
+    let plain_entry = list.files.iter().find(|f| f.path == "plain.txt").unwrap();
+
+    clear_filter_count();
+    let (filtered_diff, filtered_cmds) = record_git_commands(|| {
+        changes_diff(&core, root, &ChangesTarget::Uncommitted, "secret.filtered")
+    });
+    let filtered_diff = filtered_diff.unwrap();
+    assert!(
+        read_filter_count() > 0,
+        "clean filter must run when previewing secret.filtered"
+    );
+    assert!(
+        no_index_count(&filtered_cmds) > 0,
+        "clean-filtered preview must keep the neutral raw comparison fallback"
+    );
+    assert_eq!(
+        filtered_entry.counts,
+        DiffCounts::Lines {
+            added: 1,
+            removed: 2,
+        }
+    );
+    assert_diff_consistent_with_eol(Some(filtered_entry), &filtered_diff, true);
+    let DiffBody::Text {
+        old: f_old,
+        new: f_new,
+        ..
+    } = filtered_diff.body
+    else {
+        panic!("expected Text for secret.filtered");
+    };
+    assert_eq!(f_old.0, b"header\nline1\nline2\nline3\nline4\nold\n");
+    assert_eq!(f_new.0, b"line1\r\nline2\r\nline3\r\nline4\r\nnew\r\n");
+
+    // Clear the invocation counter, then preview the ordinary CRLF edit.
+    clear_filter_count();
+    let (plain_diff, plain_cmds) =
+        record_git_commands(|| changes_diff(&core, root, &ChangesTarget::Uncommitted, "plain.txt"));
+    let plain_diff = plain_diff.unwrap();
+
+    assert_eq!(
+        read_filter_count(),
+        0,
+        "previewing plain.txt must never invoke the unrelated clean filter"
+    );
+    assert_eq!(
+        no_index_count(&plain_cmds),
+        0,
+        "previewing plain.txt must not run --no-index"
+    );
+    for cmd in &plain_cmds {
+        assert!(
+            cmd.args.iter().all(|a| !a.contains("secret.filtered")),
+            "filtered path appeared in git args: {:?}",
+            cmd.args
+        );
+        if let Some(stdin) = cmd.stdin.as_deref() {
+            let stdin_text = String::from_utf8_lossy(stdin);
+            assert!(
+                !stdin_text.contains("secret.filtered"),
+                "filtered path appeared in git stdin: {stdin_text:?}"
+            );
+        }
+    }
+    assert_eq!(
+        plain_diff.counts,
+        DiffCounts::Lines {
+            added: 1,
+            removed: 1,
+        }
+    );
+    assert_diff_consistent_with_eol(Some(plain_entry), &plain_diff, true);
+}
+
+#[test]
+fn oversized_crlf_edit_falls_back_without_failing_list_and_returns_too_large() {
+    use runner_core::protocol::files::MAX_READ_BYTES;
+
+    let core = test_core();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    std::fs::write(root.join("big.txt"), b"seed1\nseed2\n").unwrap();
+    commit_all(root, "seed small lf");
+
+    git(root, &["config", "core.autocrlf", "true"]);
+    let line = format!("{}\r\n", "x".repeat(254));
+    let line_count = (MAX_READ_BYTES as usize / line.len()) + 8;
+    let mut big = Vec::with_capacity(line_count * line.len() + 16);
+    big.extend_from_slice(b"seed1\r\n");
+    for _ in 0..line_count {
+        big.extend_from_slice(line.as_bytes());
+    }
+    assert!(big.len() as u64 > MAX_READ_BYTES);
+    std::fs::write(root.join("big.txt"), &big).unwrap();
+
+    let git_bin = core.files.git().unwrap();
+    let filtered_oid = hash_single_working_path(&git_bin, root, "big.txt", false)
+        .unwrap()
+        .unwrap();
+    let raw_oid = hash_single_working_path(&git_bin, root, "big.txt", true)
+        .unwrap()
+        .unwrap();
+    assert_ne!(filtered_oid, raw_oid);
+    assert!(!working_file_matches_crlf_git_oid(
+        &root.join("big.txt"),
+        &filtered_oid
+    ));
+
+    let (list, list_cmds) =
+        record_git_commands(|| changes_files(&core, root, &ChangesTarget::Uncommitted));
+    let list = list.unwrap();
+    assert_eq!(
+        no_index_count(&list_cmds),
+        1,
+        "oversized CRLF edit should fall back to neutral raw comparison"
+    );
+    let entry = list.files.iter().find(|f| f.path == "big.txt").unwrap();
+    assert_eq!(entry.status, FileStatus::Modified);
+    assert_eq!(
+        entry.counts,
+        DiffCounts::Lines {
+            added: line_count as u64,
+            removed: 1,
+        }
+    );
+
+    let diff = changes_diff(&core, root, &ChangesTarget::Uncommitted, "big.txt").unwrap();
+    assert_eq!(diff.status, entry.status);
+    assert_eq!(diff.old_blob_id, entry.old_blob_id);
+    assert_eq!(diff.new_blob_id, entry.new_blob_id);
+    assert_eq!(diff.counts, entry.counts);
+    assert_eq!(
+        diff.body,
+        DiffBody::TooLarge {
+            old_size: Some(12),
+            new_size: Some(big.len() as u64),
+        }
+    );
+}
+
+fn assert_preview_matches_list(
+    core: &AppCore,
+    root: &Path,
+    list: &ChangesFiles,
+    path: &str,
+) -> Option<ChangesDiff> {
+    match list.files.iter().find(|f| f.path == path) {
+        Some(entry) => {
+            let diff = changes_diff(core, root, &ChangesTarget::Uncommitted, path)
+                .unwrap_or_else(|e| panic!("expected preview for listed {path:?}: {e}"));
+            assert_eq!(diff.path, entry.path, "path mismatch for {path:?}");
+            assert_eq!(diff.status, entry.status, "status mismatch for {path:?}");
+            assert_eq!(
+                diff.old_blob_id, entry.old_blob_id,
+                "old_blob_id mismatch for {path:?}"
+            );
+            assert_eq!(
+                diff.new_blob_id, entry.new_blob_id,
+                "new_blob_id mismatch for {path:?}"
+            );
+            assert_eq!(diff.counts, entry.counts, "counts mismatch for {path:?}");
+            Some(diff)
+        }
+        None => {
+            let err = changes_diff(core, root, &ChangesTarget::Uncommitted, path)
+                .expect_err(&format!("expected no-changes error for unlisted {path:?}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("{path:?} has no changes in target")),
+                "unexpected error for {path:?}: {msg}"
+            );
+            None
+        }
+    }
+}
+
+#[test]
+fn uncommitted_preview_matches_list_across_renames_deletions_conflicts_subfolders_and_literals() {
+    let core = test_core();
+
+    // 1. Verbatim rename, edited rename, and recreating the rename source as untracked.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        let original = (1..=20).map(|i| format!("line {i}\n")).collect::<String>();
+        std::fs::write(root.join("a.txt"), &original).unwrap();
+        std::fs::write(root.join("unchanged.txt"), "still same\n").unwrap();
+        commit_all(root, "initial");
+
+        // Verbatim rename: a.txt -> b.txt.
+        git(root, &["mv", "a.txt", "b.txt"]);
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+        let dest = assert_preview_matches_list(&core, root, &list, "b.txt").unwrap();
+        assert_eq!(
+            dest.status,
+            FileStatus::Renamed {
+                from: "a.txt".into()
+            }
+        );
+        assert_eq!(
+            dest.counts,
+            DiffCounts::Lines {
+                added: 0,
+                removed: 0
+            }
+        );
+        assert_diff_consistent(None, &dest);
+        let DiffBody::Text { hunks, .. } = &dest.body else {
+            panic!("expected Text for verbatim rename");
+        };
+        assert!(hunks.is_empty());
+        assert!(assert_preview_matches_list(&core, root, &list, "a.txt").is_none());
+        assert!(assert_preview_matches_list(&core, root, &list, "unchanged.txt").is_none());
+        assert!(assert_preview_matches_list(&core, root, &list, "missing.txt").is_none());
+
+        // Edited rename that retains rename detection.
+        let edited = original.replace("line 10\n", "line TEN\n");
+        std::fs::write(root.join("b.txt"), &edited).unwrap();
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+        let dest = assert_preview_matches_list(&core, root, &list, "b.txt").unwrap();
+        assert_eq!(
+            dest.status,
+            FileStatus::Renamed {
+                from: "a.txt".into()
+            }
+        );
+        assert_eq!(
+            dest.counts,
+            DiffCounts::Lines {
+                added: 1,
+                removed: 1
+            }
+        );
+        assert_diff_consistent(None, &dest);
+        let DiffBody::Text { hunks, .. } = &dest.body else {
+            panic!("expected Text for edited rename");
+        };
+        assert_eq!(hunks.len(), 1);
+        assert!(assert_preview_matches_list(&core, root, &list, "a.txt").is_none());
+
+        // Recreate source a.txt as untracked with different bytes.
+        std::fs::write(root.join("a.txt"), "brand new\ncontent\n").unwrap();
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+        let src = assert_preview_matches_list(&core, root, &list, "a.txt").unwrap();
+        assert_eq!(src.status, FileStatus::Untracked);
+        assert_eq!(src.old_blob_id, None);
+        assert!(src.new_blob_id.is_some());
+        assert_diff_consistent(None, &src);
+        let dest = assert_preview_matches_list(&core, root, &list, "b.txt").unwrap();
+        assert_eq!(
+            dest.status,
+            FileStatus::Renamed {
+                from: "a.txt".into()
+            }
+        );
+
+        // Recreate source a.txt as untracked with the original contents.
+        std::fs::write(root.join("a.txt"), &original).unwrap();
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+        let src = assert_preview_matches_list(&core, root, &list, "a.txt").unwrap();
+        assert_eq!(src.status, FileStatus::Untracked);
+        assert_eq!(src.old_blob_id, None);
+        assert!(src.new_blob_id.is_some());
+        assert_diff_consistent(None, &src);
+    }
+
+    // 2. Staged deletion + edited replacement; `git rm --cached` with CRLF content matching HEAD.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join("gone.txt"), b"old1\nold2\n").unwrap();
+        std::fs::write(root.join("cached_crlf.txt"), b"same1\nsame2\n").unwrap();
+        commit_all(root, "initial");
+
+        git(root, &["config", "core.autocrlf", "true"]);
+        git(root, &["rm", "-q", "gone.txt"]);
+        std::fs::write(root.join("gone.txt"), b"old1\r\nnew2\r\nnew3\r\n").unwrap();
+
+        std::fs::write(root.join("cached_crlf.txt"), b"same1\r\nsame2\r\n").unwrap();
+        git(root, &["rm", "--cached", "-q", "cached_crlf.txt"]);
+
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+        let gone = assert_preview_matches_list(&core, root, &list, "gone.txt").unwrap();
+        assert_eq!(gone.status, FileStatus::Modified);
+        assert_eq!(
+            gone.counts,
+            DiffCounts::Lines {
+                added: 2,
+                removed: 1
+            }
+        );
+        assert_diff_consistent_with_eol(None, &gone, true);
+        assert!(assert_preview_matches_list(&core, root, &list, "cached_crlf.txt").is_none());
+    }
+
+    // 3. Subfolder `sub/` as root: move in, move out (+ recreate with edits), move within.
+    {
+        let body = (1..=16).map(|i| format!("row {i}\n")).collect::<String>();
+
+        // 3a. Move into `sub/`.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("outside.txt"), &body).unwrap();
+        std::fs::write(root.join("sub/keep.txt"), "keep\n").unwrap();
+        commit_all(root, "init");
+
+        git(root, &["mv", "outside.txt", "sub/moved_in.txt"]);
+        let sub = root.join("sub");
+        let list = changes_files(&core, &sub, &ChangesTarget::Uncommitted).unwrap();
+        let moved_in = assert_preview_matches_list(&core, &sub, &list, "moved_in.txt").unwrap();
+        assert_eq!(moved_in.status, FileStatus::Added);
+        assert_diff_consistent(None, &moved_in);
+
+        // 3b. Move out of `sub/`, then recreate with edits.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/leaving.txt"), &body).unwrap();
+        std::fs::write(root.join("sub/keep.txt"), "keep\n").unwrap();
+        commit_all(root, "init");
+
+        git(root, &["mv", "sub/leaving.txt", "outside_dest.txt"]);
+        let sub = root.join("sub");
+        let list = changes_files(&core, &sub, &ChangesTarget::Uncommitted).unwrap();
+        let leaving = assert_preview_matches_list(&core, &sub, &list, "leaving.txt").unwrap();
+        assert_eq!(leaving.status, FileStatus::Deleted);
+        assert_eq!(leaving.new_blob_id, None);
+
+        std::fs::write(
+            root.join("sub/leaving.txt"),
+            body.replace("row 8\n", "row EIGHT\n"),
+        )
+        .unwrap();
+        let list = changes_files(&core, &sub, &ChangesTarget::Uncommitted).unwrap();
+        let recreated = assert_preview_matches_list(&core, &sub, &list, "leaving.txt").unwrap();
+        assert_eq!(recreated.status, FileStatus::Modified);
+        assert_eq!(
+            recreated.counts,
+            DiffCounts::Lines {
+                added: 1,
+                removed: 1
+            }
+        );
+        assert_diff_consistent(None, &recreated);
+
+        // 3c. Move within `sub/` (`sub/a.txt` -> `sub/b.txt`), plus scoped preview check from `sub/`.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a.txt"), &body).unwrap();
+        std::fs::write(root.join("sub/plain.txt"), "p1\np2\n").unwrap();
+        commit_all(root, "init");
+
+        git(root, &["mv", "sub/a.txt", "sub/b.txt"]);
+        std::fs::write(
+            root.join("sub/b.txt"),
+            body.replace("row 5\n", "row FIVE\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("sub/plain.txt"), "p1\np2-edit\n").unwrap();
+
+        let sub = root.join("sub");
+        let list = changes_files(&core, &sub, &ChangesTarget::Uncommitted).unwrap();
+        let renamed = assert_preview_matches_list(&core, &sub, &list, "b.txt").unwrap();
+        assert_eq!(
+            renamed.status,
+            FileStatus::Renamed {
+                from: "a.txt".into()
+            }
+        );
+        assert_eq!(
+            renamed.counts,
+            DiffCounts::Lines {
+                added: 1,
+                removed: 1
+            }
+        );
+        assert_diff_consistent(None, &renamed);
+        assert!(assert_preview_matches_list(&core, &sub, &list, "a.txt").is_none());
+
+        let (plain_diff, plain_cmds) = record_git_commands(|| {
+            changes_diff(&core, &sub, &ChangesTarget::Uncommitted, "plain.txt")
+        });
+        let plain_diff = plain_diff.unwrap();
+        assert_eq!(plain_diff.status, FileStatus::Modified);
+        for cmd in &plain_cmds {
+            if git_subcommand(cmd) == Some("hash-object")
+                && cmd.args.iter().any(|a| a == "--stdin-paths")
+            {
+                assert_eq!(hash_stdin_lines(cmd), vec!["sub/plain.txt".to_owned()]);
+            }
+            if git_subcommand(cmd) == Some("status") {
+                assert_eq!(git_pathspecs(cmd), vec!["plain.txt"]);
+            }
+        }
+    }
+
+    // 4. Untracked, conflicted (unmerged), literal `[a].txt` alongside `a.txt`, and directory name.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("conflict.txt"), "base\n").unwrap();
+        std::fs::write(root.join("a.txt"), "a-old\n").unwrap();
+        std::fs::write(root.join("[a].txt"), "lit-old\n").unwrap();
+        std::fs::write(root.join("sub/nested.txt"), "n1\n").unwrap();
+        commit_all(root, "base");
+
+        git(root, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(root.join("conflict.txt"), "theirs\n").unwrap();
+        let side_sha = commit_all(root, "side");
+        git(root, &["checkout", "-q", "main"]);
+        std::fs::write(root.join("conflict.txt"), "ours\n").unwrap();
+        commit_all(root, "ours");
+        let merge = std::process::Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Runner",
+                "-c",
+                "user.email=runner@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-edit",
+                &side_sha,
+            ])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(!merge.status.success());
+
+        std::fs::write(root.join("a.txt"), "a-new-1\na-new-2\n").unwrap();
+        std::fs::write(root.join("[a].txt"), "lit-new\n").unwrap();
+        std::fs::write(root.join("sub/nested.txt"), "n1\nn2\n").unwrap();
+        std::fs::create_dir_all(root.join("newdir")).unwrap();
+        std::fs::write(root.join("newdir/untracked.txt"), "u1\nu2\n").unwrap();
+
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+
+        let conflict = assert_preview_matches_list(&core, root, &list, "conflict.txt").unwrap();
+        assert_eq!(conflict.status, FileStatus::Unmerged);
+        assert!(conflict.conflicted);
+        assert_diff_consistent(None, &conflict);
+
+        let untracked =
+            assert_preview_matches_list(&core, root, &list, "newdir/untracked.txt").unwrap();
+        assert_eq!(untracked.status, FileStatus::Untracked);
+        assert_eq!(untracked.old_blob_id, None);
+        assert_diff_consistent(None, &untracked);
+
+        let (literal, literal_cmds) = record_git_commands(|| {
+            changes_diff(&core, root, &ChangesTarget::Uncommitted, "[a].txt")
+        });
+        let literal = literal.unwrap();
+        let literal_entry = list.files.iter().find(|f| f.path == "[a].txt").unwrap();
+        assert_eq!(literal.status, literal_entry.status);
+        assert_eq!(literal.old_blob_id, literal_entry.old_blob_id);
+        assert_eq!(literal.new_blob_id, literal_entry.new_blob_id);
+        assert_eq!(literal.counts, literal_entry.counts);
+        assert_diff_consistent(Some(literal_entry), &literal);
+        let DiffBody::Text { old, new, .. } = literal.body else {
+            panic!("expected Text for [a].txt");
+        };
+        assert_eq!(old.0, b"lit-old\n");
+        assert_eq!(new.0, b"lit-new\n");
+        for cmd in &literal_cmds {
+            match git_subcommand(cmd) {
+                Some("diff") | Some("status") => {
+                    assert_eq!(git_pathspecs(cmd), vec!["[a].txt"]);
+                }
+                Some("hash-object") if cmd.args.iter().any(|a| a == "--stdin-paths") => {
+                    assert_eq!(hash_stdin_lines(cmd), vec!["[a].txt".to_owned()]);
+                }
+                _ => {}
+            }
+        }
+
+        // Passing a directory path that has modified children inside must still return no-changes.
+        assert!(assert_preview_matches_list(&core, root, &list, "sub").is_none());
+        assert!(assert_preview_matches_list(&core, root, &list, "newdir").is_none());
+    }
+
+    // 5. Unborn repository: staged Added and untracked files match list with zero rename lookups.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join("staged.txt"), "s1\ns2\n").unwrap();
+        git(root, &["add", "staged.txt"]);
+        std::fs::write(root.join("untracked.txt"), "u1\n").unwrap();
+
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+        let (staged_diff, staged_cmds) = record_git_commands(|| {
+            changes_diff(&core, root, &ChangesTarget::Uncommitted, "staged.txt")
+        });
+        let staged_diff = staged_diff.unwrap();
+        let staged_entry = list.files.iter().find(|f| f.path == "staged.txt").unwrap();
+        assert_eq!(staged_diff.status, FileStatus::Added);
+        assert_eq!(staged_diff.old_blob_id, staged_entry.old_blob_id);
+        assert_eq!(staged_diff.new_blob_id, staged_entry.new_blob_id);
+        assert_eq!(staged_diff.counts, staged_entry.counts);
+        assert_diff_consistent(Some(staged_entry), &staged_diff);
+        assert!(
+            staged_cmds
+                .iter()
+                .all(|cmd| !cmd.args.iter().any(|a| a == "--diff-filter=R")),
+            "unborn repo must not run rename lookup"
+        );
+
+        let untracked_diff =
+            assert_preview_matches_list(&core, root, &list, "untracked.txt").unwrap();
+        assert_eq!(untracked_diff.status, FileStatus::Added);
+        assert_diff_consistent(None, &untracked_diff);
+    }
+}
+
+#[test]
+fn uncommitted_preview_rename_over_deleted_directory_matches_list_and_hunks() {
+    let core = test_core();
+    let lines: Vec<String> = (0..50).map(|i| format!("line {i}\n")).collect();
+    let example_body: String = lines.concat();
+    let mut base_lines = lines.clone();
+    base_lines[1] = "different\n".to_owned();
+    let config_base_body: String = base_lines.concat();
+
+    // 1. Verbatim and edited rename of `example` -> `config` while `config/base` (97% similar) is deleted.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("example"), &example_body).unwrap();
+        std::fs::write(root.join("config/base"), &config_base_body).unwrap();
+        commit_all(root, "initial");
+
+        git(root, &["rm", "-q", "config/base"]);
+        git(root, &["mv", "example", "config"]);
+
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+        let config_entry = list.files.iter().find(|f| f.path == "config").unwrap();
+        assert_eq!(
+            config_entry.status,
+            FileStatus::Renamed {
+                from: "example".into()
+            }
+        );
+        assert_eq!(
+            config_entry.counts,
+            DiffCounts::Lines {
+                added: 0,
+                removed: 0
+            }
+        );
+
+        let config_diff = assert_preview_matches_list(&core, root, &list, "config").unwrap();
+        assert_diff_consistent(Some(config_entry), &config_diff);
+        let DiffBody::Text { hunks, .. } = &config_diff.body else {
+            panic!("expected Text for renamed config");
+        };
+        assert!(
+            hunks.is_empty(),
+            "verbatim rename hunks must exclude deleted child config/base: {hunks:?}"
+        );
+
+        let deleted_child = assert_preview_matches_list(&core, root, &list, "config/base").unwrap();
+        assert_eq!(deleted_child.status, FileStatus::Deleted);
+        assert_eq!(
+            deleted_child.counts,
+            DiffCounts::Lines {
+                added: 0,
+                removed: 50
+            }
+        );
+        assert_diff_consistent(None, &deleted_child);
+        assert!(assert_preview_matches_list(&core, root, &list, "example").is_none());
+
+        // Edit line 33 in `config`: list and preview must both report +1/-1 against `example`
+        // with a single edit hunk (not +2/-2 against `config/base` and no 50-line deletion hunk).
+        let mut edited_lines = lines.clone();
+        edited_lines[33] = "line 33 edited\n".to_owned();
+        std::fs::write(root.join("config"), edited_lines.concat()).unwrap();
+
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+        let config_entry = list.files.iter().find(|f| f.path == "config").unwrap();
+        assert_eq!(
+            config_entry.status,
+            FileStatus::Renamed {
+                from: "example".into()
+            }
+        );
+        assert_eq!(
+            config_entry.counts,
+            DiffCounts::Lines {
+                added: 1,
+                removed: 1
+            }
+        );
+
+        let config_diff = assert_preview_matches_list(&core, root, &list, "config").unwrap();
+        assert_diff_consistent(Some(config_entry), &config_diff);
+        let DiffBody::Text { old, new, hunks } = &config_diff.body else {
+            panic!("expected Text for edited renamed config");
+        };
+        assert_eq!(old.0, example_body.as_bytes());
+        assert_eq!(new.0, edited_lines.concat().as_bytes());
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            hunks[0].ops,
+            vec![
+                DiffOp::Context { count: 3 },
+                DiffOp::Removed { count: 1 },
+                DiffOp::Added { count: 1 },
+                DiffOp::Context { count: 3 },
+            ]
+        );
+    }
+
+    // 2. Non-rename file replacing deleted directory (`Added config` + `Deleted config/base`),
+    // and directory replacing deleted file (`Deleted example` + `Added example/bar`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("config/base"), &config_base_body).unwrap();
+        std::fs::write(root.join("example"), &example_body).unwrap();
+        commit_all(root, "initial");
+
+        git(root, &["rm", "-q", "config/base"]);
+        std::fs::write(root.join("config"), "brand new\nfile\n").unwrap();
+        git(root, &["add", "config"]);
+
+        git(root, &["rm", "-q", "example"]);
+        std::fs::create_dir_all(root.join("example")).unwrap();
+        std::fs::write(root.join("example/bar"), "new child\n").unwrap();
+        git(root, &["add", "example/bar"]);
+
+        let list = changes_files(&core, root, &ChangesTarget::Uncommitted).unwrap();
+
+        let added = assert_preview_matches_list(&core, root, &list, "config").unwrap();
+        assert_eq!(added.status, FileStatus::Added);
+        assert_eq!(
+            added.counts,
+            DiffCounts::Lines {
+                added: 2,
+                removed: 0
+            }
+        );
+        assert_diff_consistent(None, &added);
+
+        let deleted = assert_preview_matches_list(&core, root, &list, "example").unwrap();
+        assert_eq!(deleted.status, FileStatus::Deleted);
+        assert_eq!(
+            deleted.counts,
+            DiffCounts::Lines {
+                added: 0,
+                removed: 50
+            }
+        );
+        assert_diff_consistent(None, &deleted);
+    }
+}
