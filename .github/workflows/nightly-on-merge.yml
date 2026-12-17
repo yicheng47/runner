@@ -14,16 +14,49 @@ permissions:
 
 jobs:
   dispatch:
+    if: github.run_attempt == 1
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Dispatch an all-platform nightly for a merged pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check for a merge and retire older timers
+        id: merge
         run: |
-          # Pull requests land as merge commits; direct pushes (docs, version bumps, quick fixes) have one parent.
           parents=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents | length')
           if [[ "$parents" -lt 2 ]]; then
             echo "Direct push to main; no nightly."
+            exit 0
+          fi
+
+          # Jobs can start out of order. Only a newer merge may cancel an older timer.
+          for status in queued in_progress; do
+            older=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-on-merge.yml/runs?branch=main&event=push&status=$status&per_page=100" \
+              --jq ".workflow_runs[] | select(.run_number < $GITHUB_RUN_NUMBER) | .id")
+            for run in $older; do
+              gh run cancel "$run" --repo "$GITHUB_REPOSITORY" || echo "::warning::Could not cancel run $run. The final merge check still applies."
+            done
+          done
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for 20 quiet minutes
+        if: steps.merge.outputs.eligible == 'true'
+        run: sleep 1200
+
+      - name: Read the latest main history
+        if: steps.merge.outputs.eligible == 'true'
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          sparse-checkout: .github/workflows
+
+      - name: Dispatch only for the latest eligible merge
+        if: steps.merge.outputs.eligible == 'true'
+        run: |
+          latest=$(git log -1 --format=%H --first-parent --merges -- . ':(exclude)docs/**' ':(exclude,glob)**/*.md')
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo "Superseded by merge $latest."
             exit 0
           fi
           gh workflow run nightly.yml --repo "$GITHUB_REPOSITORY" --ref main -f platform=all
