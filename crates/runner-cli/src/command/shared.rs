@@ -282,6 +282,22 @@ pub(super) async fn resolve_mission_arg(
     }
 }
 
+pub(super) async fn resolve_session_arg(
+    client: &impl Caller,
+    target: Option<&str>,
+    session: Option<&str>,
+) -> Result<String, CliError> {
+    match target {
+        Some(target) => resolve_session(client, target).await,
+        None => match session {
+            Some(session) => Ok(session.to_owned()),
+            None => Err(CliError::usage(
+                "runner: a session reference is required outside a session",
+            )),
+        },
+    }
+}
+
 pub(super) async fn resolve_mission(
     client: &impl Caller,
     target: &str,

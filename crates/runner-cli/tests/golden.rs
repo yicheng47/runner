@@ -2218,3 +2218,57 @@ fn mission_attachments_match_direct_and_daemon_posts() {
         2
     );
 }
+
+#[test]
+fn session_show_without_argument_uses_session_env_and_refuses_off_bus() {
+    let mut fixture = Fixture::new();
+
+    // Off-bus without RUNNER_SESSION_ID: exit 2 before contacting the daemon.
+    let offline = fixture
+        .command(false)
+        .args(["session", "show"])
+        .output()
+        .unwrap();
+    assert_eq!(offline.status.code(), Some(2));
+    assert!(
+        String::from_utf8(offline.stderr)
+            .unwrap()
+            .contains("session reference"),
+        "expected usage error"
+    );
+
+    // Inside a session: resolves RUNNER_SESSION_ID and reports the live project.
+    fixture.start();
+    let human = fixture
+        .command(false)
+        .env("RUNNER_SESSION_ID", SESSION)
+        .args(["session", "show"])
+        .output()
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| line == "PROJECT       Runner"),
+        "missing PROJECT line in:\n{stdout}"
+    );
+
+    let json_out = fixture
+        .command(false)
+        .env("RUNNER_SESSION_ID", SESSION)
+        .args(["session", "show", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["session_id"], SESSION);
+    assert_eq!(parsed["project_id"], "project-fixture");
+    assert_eq!(parsed["project_name"], "Runner");
+}

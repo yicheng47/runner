@@ -447,21 +447,35 @@ pub fn session_get(state: &AppCore, session_id: &str) -> Result<Option<DirectSes
 }
 
 pub fn session_get_with_status(state: &AppCore, session_id: &str) -> Result<serde_json::Value> {
-    let mut row = if let Some(direct) = session_get(state, session_id)? {
-        serde_json::to_value(direct)?
-    } else {
+    let (mut row, session, project_id, project_name) = {
         let conn = state.db.get()?;
-        let row = repo::session::get_row(&conn, session_id)?
+        let session = repo::session::get_row(&conn, session_id)?
             .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
-        serde_json::to_value(row)?
+        let row = if let Some(direct) = get_direct(&conn, session_id)? {
+            serde_json::to_value(direct)?
+        } else {
+            serde_json::to_value(&session)?
+        };
+        let raw_project_id = match session.mission_id.as_deref() {
+            Some(mission_id) => {
+                repo::mission::get(&conn, mission_id)?.and_then(|mission| mission.project_id)
+            }
+            None => session.project_id.clone(),
+        };
+        let project_name = match raw_project_id.as_deref() {
+            Some(id) => repo::project::get(&conn, id)?.map(|project| project.name),
+            None => None,
+        };
+        let project_id = project_name.as_ref().and(raw_project_id);
+        (row, session, project_id, project_name)
     };
     let object = row
         .as_object_mut()
         .ok_or_else(|| Error::msg("session row did not serialize as an object"))?;
     object.remove("launch_definition_json");
-    let session = repo::session::get_row(&*state.db.get()?, session_id)?
-        .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
     let definition = session.launch_definition.as_ref();
+    object.insert("project_id".into(), serde_json::to_value(project_id)?);
+    object.insert("project_name".into(), serde_json::to_value(project_name)?);
     object.insert(
         "agent_model".into(),
         serde_json::to_value(definition.and_then(|definition| definition.model.as_ref()))?,

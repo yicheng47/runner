@@ -868,6 +868,7 @@ $ runner session show session-fixture
 exit 0
 ID            session-fixture
 MISSION       -
+PROJECT       Runner
 RUNTIME       codex
 ROLE          coder
 COMMAND       missing-fixture-agent
@@ -886,7 +887,7 @@ CWD           <ROOT>/not-a-directory
 
 $ runner session show session-fixture --json
 exit 0
-{"session_id":"session-fixture","project_id":"project-fixture","role_id":"role-coder","handle":"coder","agent_runtime":"codex","agent_command":"missing-fixture-agent","agent_model":"fixture-model","agent_effort":"high","display_name":"Coder","status":"stopped","title":"Fixture chat","live_title":null,"cwd":"<ROOT>/not-a-directory","started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","resumable":false,"native_fork":true,"forkable":false,"agent_session_key":null,"pinned":false,"archived_at":null,"agent_speed":"fast","agent_status":{"lifecycle":"starting","observation":{"activity":"unavailable","source":"unavailable","outcome":null,"interactions":[],"detail":null},"exit_code":null,"error_since":null,"failed_since":null,"unread_since":null},"activity":null}
+{"session_id":"session-fixture","project_id":"project-fixture","role_id":"role-coder","handle":"coder","agent_runtime":"codex","agent_command":"missing-fixture-agent","agent_model":"fixture-model","agent_effort":"high","display_name":"Coder","status":"stopped","title":"Fixture chat","live_title":null,"cwd":"<ROOT>/not-a-directory","started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","resumable":false,"native_fork":true,"forkable":false,"agent_session_key":null,"pinned":false,"archived_at":null,"project_name":"Runner","agent_speed":"fast","agent_status":{"lifecycle":"starting","observation":{"activity":"unavailable","source":"unavailable","outcome":null,"interactions":[],"detail":null},"exit_code":null,"error_since":null,"failed_since":null,"unread_since":null},"activity":null}
 
 $ runner session stop session-fixture
 exit 0
@@ -1410,7 +1411,9 @@ OUTPUT AND EXITS
 REFERENCES
   Roles use their unique handle. Crews and projects accept an id or exact name.
   Missions and sessions accept an id or unique nonempty id prefix.
-  A mission or chat started inside a project's directory belongs to it; --project overrides.
+  A mission started from a Runner chat inherits that chat's project; elsewhere, a mission or
+  chat started inside a bound project's directory belongs to it. --project overrides and can
+  be combined with --cwd. Run runner session show (no argument) for the current session's live project.
 
 FINDING AND CAPTURING SESSIONS
   Without filters, runner session list lists recent direct chats. Add --live, --project, --mission,
@@ -1467,9 +1470,11 @@ EXTERNAL OPERATOR FLOW (A DIFFERENT MISSION)
   runner mission archive "$mission"
 
 AFTER YOU START OR LINK A MISSION
-  Inside a Runner chat, mission start links the new mission to this chat, and Runner reports
-  back to a mission's linked chat when the mission needs the person, fails or settles.
-  --no-report links without reports, and a mission outside this chat's project starts unlinked.
+  Inside a Runner chat, mission start files the new mission under this chat's project and
+  links it to this chat, and Runner reports back to a mission's linked chat when the mission
+  needs the person, fails or settles. --no-report links without reports, and --project naming
+  another project starts the mission unlinked. Run runner session show (with no argument) to
+  read this chat's current project.
   runner mission link <mission> links an existing mission to this chat, or to another chat
   with --chat <session>. runner mission unlink <mission> removes the link. mission add-role
   leaves the link as it is.
@@ -2485,8 +2490,8 @@ Options:
   -q                           Print only result IDs
       --goal-file <GOAL_FILE>  Read the mission goal from a file, or - for stdin
       --title <TITLE>          Mission title
-      --project <PROJECT>      Project ID or exact name whose directory the mission uses
-      --cwd <CWD>              Mission directory; defaults to the current directory
+      --project <PROJECT>      Project ID or exact name to file the mission under
+      --cwd <CWD>              Mission directory; defaults to --project's directory or the current directory
       --worktree <WORKTREE>    Create or reuse a linked git worktree for the mission
       --base <BASE>            Base ref for a new worktree branch; requires --worktree
       --no-report              Link the mission to this chat without typing reports into it
@@ -2721,8 +2726,8 @@ Options:
   -q                         Print only result IDs
       --effort <EFFORT>      Reasoning effort override
       --speed <SPEED>        Codex Speed override: inherit, standard, or fast [possible values: inherit, standard, fast]
-      --project <PROJECT>    Project ID or exact name whose directory the chat uses
-      --cwd <CWD>            Chat directory; defaults to the current directory
+      --project <PROJECT>    Project ID or exact name to file the chat under
+      --cwd <CWD>            Chat directory; defaults to --project's directory or the current directory
       --worktree <WORKTREE>  Create or reuse a linked git worktree for the chat
       --base <BASE>          Base ref for a new worktree branch; requires --worktree
   -h, --help                 Print help
@@ -2771,10 +2776,10 @@ $ runner session show --help
 exit 0
 Show one session with its live agent status
 
-Usage: runner session show [OPTIONS] <SESSION>
+Usage: runner session show [OPTIONS] [SESSION]
 
 Arguments:
-  <SESSION>  
+  [SESSION]  Session ID or unique prefix; defaults to this session
 
 Options:
       --json  Print the tool result as exact JSON

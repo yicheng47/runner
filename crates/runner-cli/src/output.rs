@@ -927,6 +927,7 @@ fn render_session_show(value: &Value) -> Vec<String> {
     let mut fields = vec![
         ("ID", value.get("session_id").or_else(|| value.get("id"))),
         ("MISSION", value.get("mission_id")),
+        ("PROJECT", value.get("project_name")),
         ("RUNTIME", value.get("agent_runtime")),
         ("ROLE", value.get("handle").or_else(|| value.get("role_id"))),
         ("COMMAND", value.get("agent_command")),
@@ -1346,10 +1347,14 @@ mod tests {
         assert!(lines.contains("standard (slot)"));
         assert!(lines.contains("inherit (Codex config)"));
 
-        let session = json!({"session_id": "s1", "agent_runtime": "codex", "agent_speed": "fast", "role_id": "role"});
-        assert!(render_session_show(&session).contains(&"SPEED         fast".to_owned()));
-        let inherited = json!({"id": "s2", "mission_id": "mission", "agent_runtime": "codex", "agent_speed": null, "role_id": "role"});
-        assert!(render_session_show(&inherited)
+        let session = json!({"session_id": "s1", "agent_runtime": "codex", "agent_speed": "fast", "role_id": "role", "project_name": "Research"});
+        let rendered = render_session_show(&session);
+        assert!(rendered.contains(&"PROJECT       Research".to_owned()));
+        assert!(rendered.contains(&"SPEED         fast".to_owned()));
+        let inherited = json!({"id": "s2", "mission_id": "mission", "agent_runtime": "codex", "agent_speed": null, "role_id": "role", "project_name": null});
+        let rendered_inherited = render_session_show(&inherited);
+        assert!(rendered_inherited.contains(&"PROJECT       -".to_owned()));
+        assert!(rendered_inherited
             .iter()
             .any(|line| line.contains("default (Codex config)")));
         let response = ToolResponse {

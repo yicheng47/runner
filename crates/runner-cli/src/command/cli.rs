@@ -419,11 +419,11 @@ pub(super) enum MissionCommand {
         /// Mission title.
         #[arg(long)]
         title: String,
-        /// Project ID or exact name whose directory the mission uses.
-        #[arg(long, conflicts_with = "cwd")]
+        /// Project ID or exact name to file the mission under.
+        #[arg(long)]
         project: Option<String>,
-        /// Mission directory; defaults to the current directory.
-        #[arg(long, conflicts_with = "project")]
+        /// Mission directory; defaults to --project's directory or the current directory.
+        #[arg(long)]
         cwd: Option<PathBuf>,
         /// Create or reuse a linked git worktree for the mission.
         #[arg(long)]
@@ -556,11 +556,11 @@ pub(super) enum ChatCommand {
         /// Codex Speed override: inherit, standard, or fast.
         #[arg(long)]
         speed: Option<SpeedArg>,
-        /// Project ID or exact name whose directory the chat uses.
-        #[arg(long, conflicts_with = "cwd")]
+        /// Project ID or exact name to file the chat under.
+        #[arg(long)]
         project: Option<String>,
-        /// Chat directory; defaults to the current directory.
-        #[arg(long, conflicts_with = "project")]
+        /// Chat directory; defaults to --project's directory or the current directory.
+        #[arg(long)]
         cwd: Option<PathBuf>,
         /// Create or reuse a linked git worktree for the chat.
         #[arg(long)]
@@ -632,7 +632,10 @@ pub(super) enum SessionCommand {
         unwrap: bool,
     },
     /// Show one session with its live agent status.
-    Show { session: String },
+    Show {
+        /// Session ID or unique prefix; defaults to this session.
+        session: Option<String>,
+    },
     /// Stop a session and leave it resumable.
     Stop { session: String },
     /// Stop and archive a direct chat.

@@ -78,7 +78,9 @@ OUTPUT AND EXITS
 REFERENCES
   Roles use their unique handle. Crews and projects accept an id or exact name.
   Missions and sessions accept an id or unique nonempty id prefix.
-  A mission or chat started inside a project's directory belongs to it; --project overrides.
+  A mission started from a Runner chat inherits that chat's project; elsewhere, a mission or
+  chat started inside a bound project's directory belongs to it. --project overrides and can
+  be combined with --cwd. Run runner session show (no argument) for the current session's live project.
 
 FINDING AND CAPTURING SESSIONS
   Without filters, runner session list lists recent direct chats. Add --live, --project, --mission,
@@ -135,9 +137,11 @@ EXTERNAL OPERATOR FLOW (A DIFFERENT MISSION)
   runner mission archive "$mission"
 
 AFTER YOU START OR LINK A MISSION
-  Inside a Runner chat, mission start links the new mission to this chat, and Runner reports
-  back to a mission's linked chat when the mission needs the person, fails or settles.
-  --no-report links without reports, and a mission outside this chat's project starts unlinked.
+  Inside a Runner chat, mission start files the new mission under this chat's project and
+  links it to this chat, and Runner reports back to a mission's linked chat when the mission
+  needs the person, fails or settles. --no-report links without reports, and --project naming
+  another project starts the mission unlinked. Run runner session show (with no argument) to
+  read this chat's current project.
   runner mission link <mission> links an existing mission to this chat, or to another chat
   with --chat <session>. runner mission unlink <mission> removes the link. mission add-role
   leaves the link as it is.
@@ -264,10 +268,11 @@ mod tests {
     fn agent_guide_reports_back_to_the_chat_instead_of_watching() {
         for rule in [
             "EXTERNAL OPERATOR FLOW (A DIFFERENT MISSION)",
-            "Inside a Runner chat, mission start links the new mission to this chat",
-            "back to a mission's linked chat when the mission needs the person, fails or settles",
+            "Inside a Runner chat, mission start files the new mission under this chat's project and\n  links it to this chat",
+            "back to a mission's linked chat when the mission\n  needs the person, fails or settles",
             "--no-report links without reports",
-            "a mission outside this chat's project starts unlinked",
+            "--project naming\n  another project starts the mission unlinked",
+            "Run runner session show (with no argument) to\n  read this chat's current project",
             "runner mission link <mission> links an existing mission to this chat, or to another chat\n  with --chat <session>",
             "runner mission unlink <mission> removes the link",
             "mission add-role\n  leaves the link as it is",
