@@ -75,6 +75,16 @@ impl NativeRoot {
                 };
                 rows
             }))
+            .when(cfg!(target_os = "macos"), |page| {
+                #[cfg(target_os = "macos")]
+                {
+                    page.child(self.render_font_smoothing_section(cx))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    page
+                }
+            })
             .child(theme_gallery_section(
                 crate::i18n::text("appearance.light_mode_theme"),
                 "appearance.used_while_light",
@@ -128,6 +138,35 @@ impl NativeRoot {
                     .child(crate::i18n::text("ui.runner_follows_macos_reduce_transparency_when_enabled_glass_uses_the_solid_appearance")),
             ))
             .into_any_element()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_font_smoothing_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.settings(cx).ui_font_smoothing;
+        let root = cx.entity();
+        SettingsCard::new(vec![SettingsRow::new(
+            crate::i18n::text("appearance.font_smoothing"),
+            div()
+                .debug_selector(|| "SETTINGS_UI_FONT_SMOOTHING".into())
+                .child(
+                    Toggle::new("settings-ui-font-smoothing", enabled).on_change(
+                        move |enabled, _, cx| {
+                            root.update(cx, |this, cx| {
+                                this.update_app_settings(cx, true, |settings| {
+                                    if settings.ui_font_smoothing == enabled {
+                                        return false;
+                                    }
+                                    settings.ui_font_smoothing = enabled;
+                                    true
+                                });
+                            });
+                        },
+                    ),
+                ),
+        )
+        .subtitle(crate::i18n::text("appearance.font_smoothing_description"))
+        .into_any_element()])
+        .into_any_element()
     }
 
     #[cfg(target_os = "macos")]

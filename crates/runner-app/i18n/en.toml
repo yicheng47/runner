@@ -2270,6 +2270,8 @@
 "appearance.used_while_light" = "Used while Runner is light"
 "appearance.used_while_dark" = "Used while Runner is dark"
 "appearance.active_now" = "Active now"
+"appearance.font_smoothing" = "Font smoothing"
+"appearance.font_smoothing_description" = "Follow macOS smoothing for interface text. Turn off to disable it; icons, images and separators are unchanged."
 "info.copy_worktree_path" = "Copy worktree path"
 "ui.collapse_all_folders" = "Collapse all folders"
 "ui.find_files" = "Find files"
