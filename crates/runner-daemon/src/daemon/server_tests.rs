@@ -1630,6 +1630,7 @@ async fn kitty_socket_owner_hidden_media_and_fresh_reattach() {
     assert!(wait_until_cond(Duration::from_secs(5), || owner
         .kitty_image_pixels(42)
         .is_some()
+        && owner.title() == "outer-title"
         && second.visible_lines()[0].contains("hidden")));
     assert!(!path.exists());
     assert!(second.kitty_image_pixels(42).is_none());

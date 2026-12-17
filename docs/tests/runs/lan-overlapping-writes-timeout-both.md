@@ -1,8 +1,8 @@
-# Overlapping writes and LAN upgrades
+# Eight flaky Runner tests
 
-Local validation ran on macOS 26.6.2 arm64 on 2026-12-17 with Rust 1.100.1 and nextest 0.9.148. The change is confined to the daemon test fixture. No app QA was needed.
+Local validation ran on macOS 26.6.2 arm64 on 2026-12-17 with Rust 1.100.1 and nextest 0.9.148. Jason expanded the original LAN fix to the [eight cases in the audit](../../impls/briefs/lan-overlapping-writes-timeout.md). All seven additional tests passed once unchanged locally. Only test code changed, so no live app QA was needed.
 
-## Reproduction
+## Overlapping writes and LAN upgrades
 
 The [mission brief](../../impls/briefs/lan-overlapping-writes-timeout.md) lists the Windows shard 3 and Linux arm64 and x86_64 timeouts. Each first attempt hit 300 seconds and its retry passed in 56–57 ms. Those logs do not identify the stalled line.
 
@@ -10,7 +10,7 @@ The original test at `924e433d` passed 100/100 local iterations. In ten further 
 
 The fixed test holds the dial until it observes the last write's timeout, stops advancing at 30 seconds and lets the connection wait run on real time. In the two-write case, a serialized Catalog response confirms the late reply passed through the client before the test checks that Fork still prevents the upgrade.
 
-## Failure paths
+### Failure paths
 
 Temporary fault injections exercised teardown on the patched test. Each run failed as intended and exited without nextest termination. The test owns the release senders, so unwinding disconnects the blocked receivers even when a request task fails before it reaches the host.
 
@@ -20,7 +20,7 @@ Temporary fault injections exercised teardown on the patched test. Each run fail
 | Keep the dial gate closed after the final write expires | The existing five-second connection wait failed in 5.114 s. |
 | Unwind with both Catalog and Feed held | The injected assertion failed in 0.126 s with no secondary worker panic. |
 
-## Local checks
+### Local checks
 
 The scoped run passed all 55 tests. It covered all 52 LAN route tests, the other Feed gate user, request expiry and unmatched replies, and the classification of pending writes. After removing the fault injections, the test source matched the scoped run byte for byte.
 
@@ -33,5 +33,11 @@ cargo fmt --all --check
 cargo clippy --locked -p runner-daemon --all-targets -- -D warnings
 git diff --check
 ```
+
+## Terminal mirrors
+
+The Kitty owner test saw `inner-title` after image delivery and output on a second socket. Neither ensures that the owner's metadata RPC has finished. The shell test flushed the model and its own mirror while a separate bridge still showed an empty title. The update dialog drained GPUI before the terminal actor had applied its cursor setting.
+
+The owner now waits for its restored title alongside the image and second socket text. The shell test waits for the bridge title and wake before checking the exact count and persistence. The dialog flushes the mirror's command queue before each cursor check. All three passed 20/20 filtered nextest iterations each. The macOS linker warned about compact unwind table size when building the app tests.
 
 Windows and Linux were not run locally. The pull request checks cover those platforms.

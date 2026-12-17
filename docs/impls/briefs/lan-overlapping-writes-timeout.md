@@ -1,8 +1,8 @@
-# Stop the overlapping LAN writes test from hanging
+# Stabilize the eight flaky Runner tests
 
-Work on the existing `fix/lan-overlapping-writes-timeout` branch at `924e433d` in `/Volumes/samsung/repos/yicheng47/runner/.worktrees/fix-lan-overlapping-writes-timeout`. Follow `AGENTS.md`. This is a standalone test fix following [#1750](https://github.com/yicheng47/runner/pull/1750). The Linux-only test investigation in [#1754](https://github.com/yicheng47/runner/issues/1754) stays separate.
+Work on the existing `fix/lan-overlapping-writes-timeout` branch at `924e433d` in `/Volumes/samsung/repos/yicheng47/runner/.worktrees/fix-lan-overlapping-writes-timeout`. Follow `AGENTS.md`. Jason expanded the original LAN timeout investigation on December 17 to include all eight flaky tests in a single test-only pull request following [#1750](https://github.com/yicheng47/runner/pull/1750). The Linux-only test investigation in [#1754](https://github.com/yicheng47/runner/issues/1754) stays separate.
 
-## Failure
+## Original LAN failure
 
 The `runner-daemon` test `remote::client::tests::lan_route_tests::overlapping_writes_block_upgrade_until_last_settles_while_reads_allow_upgrade` hit nextest's five-minute timeout three times on December 17. Each retry passed in 56–57 ms.
 
@@ -12,17 +12,27 @@ The `runner-daemon` test `remote::client::tests::lan_route_tests::overlapping_wr
 | [50020697676](https://github.com/yicheng47/runner/actions/runs/50020697676/attempts/1) | Linux arm64 | 300.009 s | 0.057 s |
 | [50022523918](https://github.com/yicheng47/runner/actions/runs/50022523918/attempts/1) | Linux x86_64 | 300.008 s | 0.056 s |
 
-## Scope
+## Expanded scope
 
-Investigate the failing path in `crates/runner-daemon/src/remote/client/tests.rs`. Trace the paused Tokio clock, waiting for both actions, blocking channel receivers in the scripted host, and teardown when a task fails or a request drops. These are leads. Establish the cause from evidence before changing the fixture. Prefer a small deterministic test-only fix. If the problem requires production changes or broader coordination, send the finding through Runner first.
+The December 17 CI audit identified these additional failures. Preserve all assertions and coverage. Group the fixes by cause and surface any production defect to the operator. Do not add sleeps, retries, longer timeouts, exclusions or production workarounds.
 
-Keep all behavioral assertions. Cover overlapping writes, refusal, timeout, late replies, which pending write releases the upgrade, and the read-only cases. Ensure the test waits for the actual state transitions and releases its own blocked workers. Do not add sleeps, increase timeouts, hide failures, change CI filters, remove a case or change unrelated flaky tests. No guide or app changes are intended.
+| Test | Example incident | Failure |
+| --- | --- | --- |
+| `kitty_socket_owner_hidden_media_and_fresh_reattach` | [Linux x86_64](https://github.com/yicheng47/runner/actions/runs/49984923707/attempts/1) | Owner still had the inner title. |
+| `an_open_update_terminal_follows_terminal_settings_changes` | [macOS](https://github.com/yicheng47/runner/actions/runs/50029667800/attempts/1) | The mirror cursor still had blinking off. |
+| `deferred_upgrade_rechecks_policy_cooldown_backoff_isolation_and_future_deadline` | [Linux arm64](https://github.com/yicheng47/runner/actions/runs/50022523918/attempts/1) | The connection event timed out. |
+| `shell_titles_keep_braille_without_persistence` | [Linux arm64](https://github.com/yicheng47/runner/actions/runs/50029667800/attempts/1) | The attached mirror returned an empty title. |
+| `scheduler_retries_after_failure_cooldown_without_relaunch` | [Windows](https://github.com/yicheng47/runner/actions/runs/49952931211/attempts/1) | The retry had no persisted send time. |
+| `kitty_socket_large_inline_and_chunked_uploads_keep_prior_images` | [macOS](https://github.com/yicheng47/runner/actions/runs/50009067651/attempts/2) | The upload marker did not appear in time. |
+| `narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs` | [Windows](https://github.com/yicheng47/runner/actions/runs/49994144053/attempts/3) | The test hit the five-minute cutoff. |
+
+For the overlapping writes case, trace the paused Tokio clock, host gates, request failures and teardown. Keep overlapping writes, refusal, timeout, late replies, the last write releasing the upgrade, and the read-only cases. Ensure the test observes the actual transitions and releases its blocked workers.
 
 ## Validation and handoff
 
-Before testing, name the checks and what each proves. Capture a baseline or explain the observed ordering from a trace if intermittent reproduction is elusive. Run the affected tests, including any tests that share changed helpers. Run at least 20 nextest stress iterations of the affected background tests and report the exact count, for example `cargo nextest run -p runner-daemon --stress-count 20 -E 'test(overlapping_writes_block_upgrade_until_last_settles_while_reads_allow_upgrade)'`. Apply the repository's formatting and scoped lint checks. Record results, failures and retries in `docs/tests/runs/lan-overlapping-writes-timeout-both.md`, showing which platforms actually ran. No app QA is needed for a test-only fix.
+Before testing, name the checks and what each proves. Run the affected tests and any tests sharing changed helpers. Serialize heavy suites. Run at least 20 filtered nextest stress iterations per affected test. Apply formatting and scoped lint checks. Record results, failures and retries in `docs/tests/runs/lan-overlapping-writes-timeout-both.md`, identifying which platforms ran. No app QA is needed for a test-only fix.
 
-The reviewer checks the cause, failure and teardown paths, preserved assertions and stress evidence on the unpushed candidate. After review, verify the final PR head and hosted CI, including the previously affected platforms. Report the PR link, reviewed commit, stress count and remaining gaps to this chat through Runner.
+Review each unpushed candidate and the combined head before publication. Verify the final PR head and hosted CI on macOS, Windows and both Linux architectures. Report the PR link, reviewed commit, stress counts and gaps through Runner.
 
 ## Authorization
 
