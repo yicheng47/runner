@@ -53,3 +53,11 @@ The test now advances to 118 seconds and lets the paused timer reach the probe n
 The loopback server can finish writing its second response while the scheduler is still handling it. An extra wake during cooldown reproduced the Windows assertion in 0.458 s. Both requests arrived in full, but the skipped cycle had already raised the completed cycle count to two, so the test read SQLite before the retry committed.
 
 The test now waits for the cycle handling that response to finish, still requiring at least two completed cycles, then verifies the stored timestamp. The server uses the same request-body reader as the other telemetry tests to handle split TCP writes and propagates write and worker failures. The extra wake passed with the fix. After removing the injected wake, all 21 telemetry tests passed 20/20 stress iterations each, including the shared mock server cases.
+
+## Large Kitty uploads
+
+The macOS log records a 20-second marker timeout after 24.171 s overall. It does not identify the missing marker. A local trace showed the 50,309,850-byte inline command reached the daemon in 164 ms while the owner's output sequence was still 8 of 56. The marker appeared at 4.93 s. The fixture rebuilt the visible lines 1,830 times during that upload, spending 264 ms on those reads alone.
+
+The test now uses the live viewer's wake notification and checks the output sequence before looking for the marker. It encodes inline data directly into the command and releases the command after submission, avoiding a duplicate base64 string and retaining less memory while decoding. Failure output includes the missing marker and sequence. The 20-second upload and five-second over-limit bounds, payloads, chunk boundaries, pixel checks and original-image checks are unchanged. The trace identifies avoidable work under load, but cannot establish the exact source of delay on that hosted machine.
+
+The upload case passed 20/20 filtered nextest stress iterations in 177.883 s total, with no retries.

@@ -1849,15 +1849,42 @@ async fn kitty_socket_large_inline_and_chunked_uploads_keep_prior_images() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use runner_terminal::terminal::TerminalMirror;
     let f = KittySocketFixture::start().await;
-    let owner = TerminalMirror::attach(f.connect().client(), f.session_id.clone(), Arc::new(|| {}))
-        .unwrap();
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let wake = changed.clone();
+    let owner = TerminalMirror::attach(
+        f.connect().client(),
+        f.session_id.clone(),
+        Arc::new(move || wake.notify_one()),
+    )
+    .unwrap();
     let _view = owner.view();
+    let wait_for_marker = async |marker: &str, timeout| {
+        let target = f.core.sessions.terminal_output_sequence(&f.session_id);
+        // Avoid rebuilding the visible lines while the mirror is still decoding the upload.
+        tokio::time::timeout(timeout, async {
+            while owner.output_activity().last_seq < target
+                || !owner
+                    .visible_lines()
+                    .iter()
+                    .any(|line| line.contains(marker))
+            {
+                changed.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "missing {marker} at mirror sequence {} of {target}",
+                owner.output_activity().last_seq
+            )
+        });
+    };
     f.ingest(b"\x1b_Ga=T,i=1,f=24,s=1,v=1,C=1,q=2;AAAA\x1b\\");
     for (id, height, chunked) in [(2, 320, false), (3, 2303, false), (4, 1024, true)] {
         let size = 4096 * height * 4;
-        let data = STANDARD.encode(vec![id; size]);
         let mut cmd = format!("\x1b_Ga=T,i={id},s=4096,v={height},f=32,C=1,q=2");
         if chunked {
+            let data = STANDARD.encode(vec![id; size]);
             for (i, chunk) in data.as_bytes().chunks(4096).enumerate() {
                 if i > 0 {
                     cmd.push_str("\x1b_Gq=2");
@@ -1872,19 +1899,17 @@ async fn kitty_socket_large_inline_and_chunked_uploads_keep_prior_images() {
             }
         } else {
             cmd.push(';');
-            cmd.push_str(&data);
+            cmd.reserve(base64::encoded_len(size, true).unwrap() + 16);
+            STANDARD.encode_string(vec![id; size], &mut cmd);
             cmd.push_str("\x1b\\");
         }
-        drop(data);
         let marker = format!("done-{id}");
         cmd.push_str(&marker);
         for bytes in cmd.as_bytes().chunks(1024 * 1024) {
             f.ingest(bytes);
         }
-        assert!(wait_until_cond(Duration::from_secs(20), || owner
-            .visible_lines()
-            .iter()
-            .any(|line| line.contains(&marker))));
+        drop(cmd);
+        wait_for_marker(&marker, Duration::from_secs(20)).await;
         let img = owner.kitty_image_pixels(id.into()).unwrap();
         assert_eq!(img.data.len(), size);
         assert!(img.data.iter().all(|b| *b == id));
@@ -1899,10 +1924,7 @@ async fn kitty_socket_large_inline_and_chunked_uploads_keep_prior_images() {
         f.ingest(&run);
     }
     f.ingest(b"\x1b\\overlimit");
-    assert!(wait_until_cond(Duration::from_secs(5), || owner
-        .visible_lines()
-        .iter()
-        .any(|line| line.contains("overlimit"))));
+    wait_for_marker("overlimit", Duration::from_secs(5)).await;
     assert!(owner.kitty_image_pixels(7).is_none());
     assert!(owner.kitty_image_pixels(1).is_some());
     drop(owner);
