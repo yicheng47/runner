@@ -14151,10 +14151,20 @@ mod lan_route_tests {
         save_gate.entered().await;
         let cache_guard = fixture.client.cached().await;
         save_gate.release();
-        // Let save_computer_endpoint acquire `_pairing`, pass `is_still_active()`, and park on `cached()`.
-        for _ in 0..8 {
+        // Wait until save_computer_endpoint holds `_pairing` while `cached()` is still held:
+        // that proves it has already passed `is_still_active()` and is parked on `cached()`.
+        let mut pairing_held = false;
+        for _ in 0..64 {
+            if fixture.client.0.pairing.try_lock().is_err() {
+                pairing_held = true;
+                break;
+            }
             tokio::task::yield_now().await;
         }
+        assert!(
+            pairing_held,
+            "save_computer_endpoint must hold _pairing while waiting on cached()"
+        );
         fixture
             .client
             .cancel_computer_endpoint_test(fixture.host_fp.clone(), RouteKind::Lan, 101)
@@ -14469,5 +14479,124 @@ mod lan_route_tests {
             fixture.service.lan_opens.load(Ordering::Relaxed),
             lan_before + 1
         );
+    }
+
+    #[tokio::test]
+    async fn review_fix_policy_save_cancels_only_newly_disabled_routes_including_relay() {
+        let fixture = DualFixture::new(true).await;
+        let port = fixture.service.lan_addr.port();
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        // 1. Start with LAN already disabled and Relay enabled.
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: true,
+                    order: vec![],
+                    disabled: vec![RouteKind::Lan],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Start an explicit Test & Save on the ALREADY-disabled LAN route, paused before open.
+        let lan_gate = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .test_endpoint_before_open_gate
+            .lock()
+            .unwrap() = Some(lan_gate.clone());
+        let client_lan = fixture.client.clone();
+        let fp_lan = fixture.host_fp.clone();
+        let lan_save_task = tokio::spawn(async move {
+            client_lan
+                .save_computer_endpoint(
+                    fp_lan,
+                    RouteKind::Lan,
+                    "192.168.1.77".into(),
+                    port,
+                    Some(201),
+                )
+                .await
+        });
+        lan_gate.entered().await;
+
+        // Reorder routes without newly disabling LAN -> must NOT cancel the explicit LAN test.
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Tailscale, RouteKind::Lan, RouteKind::Relay],
+                    disabled: vec![RouteKind::Lan],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
+        lan_gate.release();
+        match lan_save_task.await.unwrap().unwrap() {
+            DirectEndpointSaveResult::Saved { computer, .. } => {
+                assert_eq!(computer.lan_endpoint.unwrap().address, "192.168.1.77");
+                assert!(computer
+                    .route_override
+                    .as_ref()
+                    .unwrap()
+                    .disabled
+                    .contains(&RouteKind::Lan));
+            }
+            other => {
+                panic!("expected Saved on already-disabled LAN through reorder, got {other:?}")
+            }
+        }
+
+        // 2. Start Test relay paused before open, then turn off Relay (newly disabled):
+        //    the in-flight Relay probe must be cancelled immediately.
+        let relay_gate = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .test_endpoint_before_open_gate
+            .lock()
+            .unwrap() = Some(relay_gate.clone());
+        let client_relay = fixture.client.clone();
+        let fp_relay = fixture.host_fp.clone();
+        let relay_test_task = tokio::spawn(async move {
+            client_relay
+                .test_computer_endpoint(fp_relay, RouteKind::Relay, String::new(), 0, Some(202))
+                .await
+        });
+        relay_gate.entered().await;
+
+        let off = fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Tailscale, RouteKind::Lan, RouteKind::Relay],
+                    disabled: vec![RouteKind::Lan, RouteKind::Relay],
+                    turned_off: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(off.is_turned_off());
+
+        let err = relay_test_task.await.unwrap().unwrap_err();
+        assert!(
+            err.contains("cancelled"),
+            "turning off Relay must cancel in-flight Test relay, got: {err}"
+        );
+        relay_gate.release();
     }
 }

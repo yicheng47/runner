@@ -1779,6 +1779,29 @@ impl RemoteClient {
             page.retry_reachable = None;
         }
         let previous = page.policy.clone();
+        let newly_disabled = |route: RouteKind| {
+            !previous.disabled.contains(&route)
+                && (next.disabled.contains(&route) || next.turned_off)
+        };
+        if newly_disabled(RouteKind::Relay) {
+            page.relay_probe_attempt_id = 0;
+            page.relay_probe = RelayProbeState::Idle;
+        }
+        if let Some(editor) = page.editor.as_mut() {
+            if newly_disabled(editor.route)
+                && matches!(editor.probe, InlineProbeState::Testing { .. })
+            {
+                editor.probe_attempt_id = 0;
+                editor.probe = InlineProbeState::Idle;
+                editor.error = None;
+                editor
+                    .address_field
+                    .update(cx, |field, field_cx| field.set_disabled(false, field_cx));
+                editor
+                    .port_field
+                    .update(cx, |field, field_cx| field.set_disabled(false, field_cx));
+            }
+        }
         let computer_id = page.computer_id.clone();
         let generation = page.generation;
         page.policy = next.clone();
@@ -1833,7 +1856,6 @@ impl RemoteClient {
         if self.ui.computer_page.is_none() {
             return;
         }
-        let submit_root = cx.weak_entity();
         let field = cx.new(move |field_cx| {
             TextField::textarea(
                 field_cx.focus_handle(),
@@ -1843,30 +1865,20 @@ impl RemoteClient {
                 true,
             )
             .text_size(theme::text_ui())
-            .key_interceptor(Rc::new(move |event, window, cx| {
-                if event.keystroke.key == "enter"
+            .key_interceptor(Rc::new(|event, _, _| {
+                event.keystroke.key == "enter"
                     && !event.is_held
                     && !event.keystroke.modifiers.modified()
-                {
-                    let root = submit_root.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = root.update(cx, |root, cx| {
-                            root.remote_client.submit_import_link(window, cx);
-                        });
-                    });
-                    true
-                } else {
-                    false
-                }
             }))
         });
-        let sub = cx.observe(&field, |root, field, cx| {
+        let sub = cx.observe_in(&field, window, |root, field, window, cx| {
             let text = field.read(cx).text().to_owned();
             if text.is_empty() {
                 return;
             }
             let parsed = parse_import_link_input(&text);
             let clear_raw = matches!(parsed, Ok(Some(_))) || text.contains("k=");
+            let mut move_focus_to_review = None;
             if let Some(dialog) = root
                 .remote_client
                 .ui
@@ -1879,6 +1891,7 @@ impl RemoteClient {
                     Ok(Some(link)) => {
                         dialog.parsed = Some(link);
                         dialog.parse_error = None;
+                        move_focus_to_review = Some(dialog.focus.clone());
                     }
                     Ok(None) => {
                         dialog.parse_error = None;
@@ -1891,6 +1904,9 @@ impl RemoteClient {
             }
             if clear_raw {
                 field.update(cx, |f, f_cx| f.reset("", f_cx));
+            }
+            if let Some(review_focus) = move_focus_to_review {
+                review_focus.focus(window, cx);
             }
             cx.notify();
         });
@@ -1950,6 +1966,9 @@ impl RemoteClient {
         let Some(page) = self.ui.computer_page.as_mut() else {
             return;
         };
+        if page.link_dialog.as_ref().is_some_and(|d| d.saving) {
+            return;
+        }
         if let Some(dialog) = page.link_dialog.take() {
             dialog
                 .field
@@ -1963,39 +1982,6 @@ impl RemoteClient {
     }
 
     pub(crate) fn submit_import_link(&mut self, window: &mut Window, cx: &mut Context<NativeRoot>) {
-        // Parse any unconsumed input synchronously if a test or paste called submit immediately.
-        let unparsed = self
-            .ui
-            .computer_page
-            .as_ref()
-            .and_then(|p| p.link_dialog.as_ref())
-            .filter(|d| !d.saving && d.parsed.is_none())
-            .map(|d| (d.field.clone(), d.field.read(cx).text().to_owned()))
-            .filter(|(_, text)| !text.trim().is_empty());
-        if let Some((field, text)) = unparsed {
-            let parsed = parse_import_link_input(&text);
-            let clear_raw = matches!(parsed, Ok(Some(_))) || text.contains("k=");
-            if let Some(dialog) = self
-                .ui
-                .computer_page
-                .as_mut()
-                .and_then(|p| p.link_dialog.as_mut())
-            {
-                match parsed {
-                    Ok(Some(link)) => {
-                        dialog.parsed = Some(link);
-                        dialog.parse_error = None;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        dialog.parse_error = Some(err);
-                    }
-                }
-            }
-            if clear_raw {
-                field.update(cx, |f, f_cx| f.reset("", f_cx));
-            }
-        }
         let Some((computer_id, page_gen, dialog_gen, parsed_link)) =
             self.ui.computer_page.as_ref().and_then(|p| {
                 let dialog = p.link_dialog.as_ref()?;
@@ -2119,6 +2105,12 @@ impl RemoteClient {
                                     }
                                     editor.probe = InlineProbeState::Idle;
                                     editor.error = None;
+                                    editor.address_field.update(cx, |field, field_cx| {
+                                        field.set_disabled(false, field_cx);
+                                    });
+                                    editor.port_field.update(cx, |field, field_cx| {
+                                        field.set_disabled(false, field_cx);
+                                    });
                                 }
                                 if unchanged {
                                     if let Some(ep) = new_ep {

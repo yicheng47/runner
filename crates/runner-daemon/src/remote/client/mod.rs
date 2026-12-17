@@ -1753,6 +1753,11 @@ impl Client {
         let origin = cached.identity.0.clone();
         let previous_local = cached.local.clone();
         let was_turned_off = previous_local.is_turned_off(&computer.fingerprint);
+        let previously_disabled: Vec<RouteKind> = previous_local
+            .get(&computer.fingerprint)
+            .and_then(|entry| entry.route_override.as_ref())
+            .map(|saved| saved.disabled.clone())
+            .unwrap_or_default();
         if cached.local.get(&computer.fingerprint).is_none() {
             cached
                 .local
@@ -1777,9 +1782,11 @@ impl Client {
             .unwrap_or_default();
         let now_turned_off = cached.local.is_turned_off(&computer.fingerprint);
         for route in disabled_routes {
-            if route != RouteKind::Relay {
+            if !previously_disabled.contains(&route) {
                 self.cancel_endpoint_test(&computer.fingerprint, route);
-                self.clear_direct_diagnostic(&computer.fingerprint, route);
+                if route != RouteKind::Relay {
+                    self.clear_direct_diagnostic(&computer.fingerprint, route);
+                }
             }
         }
         drop(cached);

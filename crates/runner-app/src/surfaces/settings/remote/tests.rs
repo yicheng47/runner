@@ -5431,7 +5431,7 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
         .encode()
         .unwrap();
         window
-            .update(&mut cx, |root, _, cx| {
+            .update(&mut cx, |root, window, cx| {
                 let dialog = root
                     .remote_client
                     .ui
@@ -5444,9 +5444,15 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
                 dialog
                     .field
                     .update(cx, |f, fcx| f.set_text(matching_link.0.clone(), fcx));
+                // Calling submit before the observer prepares the review must NOT bypass preview.
+                root.remote_client.submit_import_link(window, cx);
             })
             .unwrap();
         cx.run_until_parked();
+        assert!(
+            requests.import_routes_requests.lock().unwrap().is_empty(),
+            "pasting a link must prepare the review preview with 0 RPCs before confirmation"
+        );
         assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_PREVIEW").is_some());
         assert!(visual
             .debug_bounds("REMOTE_IMPORT_LINK_FINGERPRINT")
@@ -5456,7 +5462,7 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
             "matching link review must show only fingerprint and endpoints, not raw link"
         );
         window
-            .read_with(&cx, |root, cx| {
+            .update(&mut cx, |root, window, cx| {
                 let dialog = root
                     .remote_client
                     .ui
@@ -5467,13 +5473,45 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
                     .as_ref()
                     .unwrap();
                 assert!(dialog.field.read(cx).text().is_empty());
+                assert!(
+                    dialog.focus.is_focused(window),
+                    "parsing must transfer focus off the removed input onto the review dialog"
+                );
                 let debug_parsed = format!("{:?}", dialog.parsed);
                 assert!(!debug_parsed.contains(match_secret));
                 assert!(!debug_parsed.contains("runner://"));
             })
             .unwrap();
-        let submit = visual.debug_bounds("REMOTE_IMPORT_LINK_SUBMIT").unwrap();
-        visual.simulate_click(submit.center(), Default::default());
+        // Confirming from the review dispatches exactly 1 RPC, and Escape/scrim cannot dismiss while saving.
+        window
+            .update(&mut cx, |root, window, cx| {
+                root.remote_client.submit_import_link(window, cx);
+                assert!(
+                    root.remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .link_dialog
+                        .as_ref()
+                        .unwrap()
+                        .saving
+                );
+                // Guard: close_import_link_dialog while saving must be ignored so the response is not lost.
+                root.remote_client
+                    .close_import_link_dialog(Some(window), cx);
+                assert!(
+                    root.remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .link_dialog
+                        .is_some(),
+                    "scrim/Escape must not dismiss import dialog while saving"
+                );
+            })
+            .unwrap();
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_DIALOG").is_none());
         assert_eq!(
@@ -5504,7 +5542,7 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
         visual.simulate_click(paste_card.center(), Default::default());
         cx.run_until_parked();
         window
-            .update(&mut cx, |root, window, cx| {
+            .update(&mut cx, |root, _, cx| {
                 let dialog = root
                     .remote_client
                     .ui
@@ -5517,6 +5555,11 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
                 dialog
                     .field
                     .update(cx, |f, fcx| f.set_text(matching_link.0.clone(), fcx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |root, window, cx| {
                 root.remote_client.submit_import_link(window, cx);
             })
             .unwrap();
@@ -6109,10 +6152,20 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
             dialog
                 .field
                 .update(cx, |f, fcx| f.set_text(updated_link.0.clone(), fcx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        requests.import_routes_requests.lock().unwrap().is_empty(),
+        "previewing the link must not submit before review confirmation"
+    );
+    window
+        .update(&mut cx, |root, window, cx| {
             root.remote_client.submit_import_link(window, cx);
         })
         .unwrap();
     cx.run_until_parked();
+    assert_eq!(requests.import_routes_requests.lock().unwrap().len(), 1);
     window
         .read_with(&cx, |root, cx| {
             let editor = root
@@ -6129,6 +6182,151 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
                 editor.probe,
                 crate::surfaces::remote_client::route_controls::InlineProbeState::Idle,
                 "replacing an endpoint via link import must clear stale probe feedback"
+            );
+            assert!(!editor.address_field.read(cx).is_disabled());
+            assert!(!editor.port_field.read(cx).is_disabled());
+        })
+        .unwrap();
+
+    // 3b. Import completing while an inline Test & Save is Testing with an unsaved draft
+    //     re-enables BOTH fields immediately and discards the late test completion.
+    let second_link = PairingLink {
+        fingerprint: active_studio.fingerprint.clone(),
+        secret: Secret("pair-secret-second-00001".into()),
+        name: Some("Mac Studio".into()),
+        lan: Some("192.168.1.95".into()),
+        tailscale: None,
+        port: 41920,
+        relay_host_id: Some("42".into()),
+        origin: runner_core::remote::DEFAULT_ORIGIN.into(),
+    }
+    .encode()
+    .unwrap();
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_import_link_dialog(window, cx);
+            let dialog = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .link_dialog
+                .as_ref()
+                .unwrap();
+            dialog
+                .field
+                .update(cx, |f, fcx| f.set_text(second_link.0.clone(), fcx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    *requests.next_test_result.lock().unwrap() = Some(DirectEndpointTestResult::Failed {
+        kind: runner_core::remote::DirectProbeFailureKind::TimedOut,
+        message: "Timed out".into(),
+    });
+    window
+        .update(&mut cx, |root, window, cx| {
+            // Queue the confirmed import FIRST so it completes while the inline editor is actively
+            // Testing (with both fields disabled), and the inline test completes SECOND (late).
+            root.remote_client.submit_import_link(window, cx);
+            let editor = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap();
+            editor
+                .address_field
+                .update(cx, |f, fcx| f.set_text("192.168.1.94", fcx));
+            root.remote_client.submit_inline_route_test(window, cx);
+            let editor = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap();
+            assert!(editor.address_field.read(cx).is_disabled());
+            assert!(editor.port_field.read(cx).is_disabled());
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, cx| {
+            let editor = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                editor.probe,
+                crate::surfaces::remote_client::route_controls::InlineProbeState::Idle,
+                "import completing during Testing must clear probe state and discard late result"
+            );
+            assert!(
+                !editor.address_field.read(cx).is_disabled(),
+                "address field must be re-enabled after import completes during Testing"
+            );
+            assert!(
+                !editor.port_field.read(cx).is_disabled(),
+                "port field must be re-enabled after import completes during Testing"
+            );
+            assert_eq!(editor.address_field.read(cx).text(), "192.168.1.94");
+            assert_eq!(
+                editor.saved_endpoint.as_ref().map(|e| e.address.as_str()),
+                Some("192.168.1.95")
+            );
+        })
+        .unwrap();
+
+    // 3c. Turning off Relay while Test relay is in flight invalidates the UI probe immediately
+    //     so the late Reachable result cannot display after switching Relay off.
+    *requests.next_test_result.lock().unwrap() =
+        Some(DirectEndpointTestResult::Reachable { rtt_ms: 17 });
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client
+                .expand_route_row(RouteKind::Relay, false, window, cx);
+            root.remote_client.submit_relay_test(cx);
+            let page = root.remote_client.ui.computer_page.as_ref().unwrap();
+            assert_eq!(
+                page.relay_probe,
+                crate::surfaces::remote_client::route_controls::RelayProbeState::Testing
+            );
+            root.remote_client.save_computer_routes_policy(
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Tailscale, RouteKind::Lan],
+                    disabled: vec![RouteKind::Relay],
+                    turned_off: false,
+                },
+                cx,
+            );
+            let page = root.remote_client.ui.computer_page.as_ref().unwrap();
+            assert_eq!(
+                page.relay_probe,
+                crate::surfaces::remote_client::route_controls::RelayProbeState::Idle
+            );
+            assert_eq!(page.relay_probe_attempt_id, 0);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let page = root.remote_client.ui.computer_page.as_ref().unwrap();
+            assert_eq!(
+                page.relay_probe,
+                crate::surfaces::remote_client::route_controls::RelayProbeState::Idle,
+                "late Relay Reachable result must be ignored after Relay was switched off"
             );
         })
         .unwrap();
