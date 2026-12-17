@@ -86,12 +86,89 @@ pub struct DirectRouteDiagnostic {
     pub manual_or_explicit: bool,
 }
 
+pub const OUTGOING_TURNED_OFF_ERROR: &str =
+    "Outgoing connections to this computer are turned off. Turn on a route in Remote access settings to reconnect.";
+
+pub fn normalize_direct_host(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
+    {
+        return Err("Enter a valid IP address or hostname.");
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.to_string())
+            .map_err(|_| "Enter a valid IP address or hostname.");
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    let normalized = trimmed.trim_end_matches('.');
+    if normalized.is_empty()
+        || normalized.len() > 253
+        || normalized.contains(':')
+        || normalized.starts_with('.')
+    {
+        return Err("Enter a valid IP address or hostname.");
+    }
+    for label in normalized.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("Enter a valid IP address or hostname.");
+        }
+    }
+    Ok(normalized.to_owned())
+}
+
+pub fn normalize_direct_endpoint(
+    route: RouteKind,
+    address: &str,
+    port: u16,
+) -> Result<DirectEndpoint, &'static str> {
+    if route == RouteKind::Relay {
+        return Err("Only direct routes can have a manual address.");
+    }
+    let host = normalize_direct_host(address)?;
+    if port == 0 {
+        return Err("Port must be between 1 and 65535.");
+    }
+    Ok(DirectEndpoint {
+        address: host,
+        port,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DirectEndpointTestResult {
     Reachable {
         #[serde(rename = "rttMs")]
         rtt_ms: u32,
+    },
+    Failed {
+        kind: DirectProbeFailureKind,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DirectEndpointSaveResult {
+    Saved {
+        #[serde(rename = "rttMs")]
+        rtt_ms: u32,
+        computer: Box<Computer>,
     },
     Failed {
         kind: DirectProbeFailureKind,
@@ -139,9 +216,13 @@ pub struct Computer {
     pub online: bool,
     pub connected_at: Option<String>,
     pub last_seen_at: Option<String>,
+    #[serde(default)]
+    pub paired_at: Option<String>,
     #[serde(rename = "self")]
     pub is_self: bool,
     pub paired: bool,
+    #[serde(default)]
+    pub relay_configured: bool,
     #[serde(default)]
     pub available_routes: Vec<RouteKind>,
     #[serde(default)]
@@ -201,9 +282,11 @@ fn relay_hosts<'de, D: serde::Deserializer<'de>>(
         }
         host.relay_host_id = Some(std::mem::replace(&mut host.id, host.fingerprint.clone()));
         host.relay_host_aliases.clear();
-        // Strip client-local fields at the relay list boundary: only authenticated
-        // Welcome, pairing links, and explicit user edits may set dial addresses or policy.
+        // Strip client-local fields at the relay list boundary: only pairing links
+        // and explicit user edits may set dial addresses or policy.
         host.paired = false;
+        host.paired_at = None;
+        host.relay_configured = false;
         host.available_routes.clear();
         host.active_route = None;
         host.active_rtt_ms = None;
@@ -365,6 +448,8 @@ fn relay_list_strips_client_local_fields_and_route_policy_defaults_to_use_defaul
                 "name": "Studio",
                 "online": true,
                 "paired": true,
+                "pairedAt": "2026-12-12T00:00:00Z",
+                "relayConfigured": true,
                 "availableRoutes": ["lan", "relay"],
                 "activeRoute": "lan",
                 "activeRttMs": 3,
@@ -395,6 +480,8 @@ fn relay_list_strips_client_local_fields_and_route_policy_defaults_to_use_defaul
     assert_eq!(host.id, "300c 9c96 03b9 2a4b 39ed");
     assert_eq!(host.relay_host_id.as_deref(), Some("42"));
     assert!(!host.paired);
+    assert_eq!(host.paired_at, None);
+    assert!(!host.relay_configured);
     assert!(host.available_routes.is_empty());
     assert_eq!(host.active_route, None);
     assert_eq!(host.active_rtt_ms, None);

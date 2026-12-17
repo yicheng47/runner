@@ -20,6 +20,7 @@ const RECONNECT_GRACE_DURATION: Duration = Duration::from_secs(15);
 pub(super) const DIRECT_LAN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DIRECT_TAILSCALE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const EXPLICIT_DIRECT_TEST_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const EXPLICIT_RELAY_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const DIRECT_RELAY_HEAD_START: Duration = Duration::from_millis(500);
 pub(super) const HIGHER_ROUTE_PROBE_BACKOFF_INITIAL_SECS: u64 = 30;
 const HIGHER_ROUTE_PROBE_BACKOFF: [Duration; 3] = [
@@ -1252,19 +1253,7 @@ pub(super) fn classify_direct_open_failure(f: &transport::Failure) -> DirectProb
 struct DirectProbeContext {
     fingerprint: String,
     host_name: String,
-    lan_auto_learned: bool,
-    tailscale_auto_learned: bool,
     next_retry_s: u64,
-}
-
-impl DirectProbeContext {
-    fn is_manual(&self, route: RouteKind) -> bool {
-        match route {
-            RouteKind::Lan => !self.lan_auto_learned,
-            RouteKind::Tailscale => !self.tailscale_auto_learned,
-            RouteKind::Relay => false,
-        }
-    }
 }
 
 pub(super) async fn connect_handshake(
@@ -1386,7 +1375,7 @@ async fn connect_one_route(
                                 route,
                                 ep.clone(),
                                 kind,
-                                probe_ctx.is_manual(route),
+                                true,
                                 Some(probe_ctx.next_retry_s),
                             )
                             .await;
@@ -1445,7 +1434,7 @@ async fn connect_one_route(
                                 route,
                                 ep.clone(),
                                 DirectProbeFailureKind::TimedOut,
-                                probe_ctx.is_manual(route),
+                                true,
                                 Some(probe_ctx.next_retry_s),
                             )
                             .await;
@@ -1534,7 +1523,7 @@ async fn connect_one_route(
                                 route,
                                 ep.clone(),
                                 kind,
-                                probe_ctx.is_manual(route),
+                                true,
                                 Some(probe_ctx.next_retry_s),
                             )
                             .await;
@@ -2067,14 +2056,12 @@ async fn connect(
             }
         }
     }
-    let (mut plan, lan_auto_learned, tailscale_auto_learned) = client
-        .dial_plan_and_auto_learned(&computer.fingerprint, fallback_relay)
+    let mut plan = client
+        .effective_dial_plan(&computer.fingerprint, fallback_relay)
         .await;
     let probe_ctx = DirectProbeContext {
         fingerprint: computer.fingerprint.clone(),
         host_name: computer.name.clone(),
-        lan_auto_learned,
-        tailscale_auto_learned,
         next_retry_s: HIGHER_ROUTE_PROBE_BACKOFF[0].as_secs(),
     };
     let has_direct_in_plan = plan
@@ -2687,13 +2674,9 @@ fn spawn_higher_route_probe(
         }
         let private = remote::HostKey::from_private(&key.private.0).ok()?;
         let service = client.service().await.ok()?;
-        let (lan_auto_learned, tailscale_auto_learned) =
-            client.direct_auto_learned(&fingerprint).await;
         let probe_ctx = DirectProbeContext {
             fingerprint: fingerprint.clone(),
             host_name,
-            lan_auto_learned,
-            tailscale_auto_learned,
             next_retry_s,
         };
         for target in &targets {
@@ -3654,7 +3637,7 @@ async fn run(
         disconnected_at = None;
         handle.clear_directory_offline();
         client
-            .learn_welcome_endpoints(&computer.fingerprint, &welcome)
+            .record_welcome_metadata(&computer.fingerprint, &welcome)
             .await;
         client.record_route_usage(active_route_kind);
         let answers_ping = welcome.features.iter().any(|feature| feature == "ping");

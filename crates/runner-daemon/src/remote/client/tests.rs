@@ -5683,6 +5683,9 @@ mod lan_route_tests {
         (client, host)
     }
 
+    type WelcomeEndpointsOverride =
+        Arc<StdMutex<Option<(Option<DirectEndpoint>, Option<DirectEndpoint>)>>>;
+
     struct DualFixture {
         client: Client,
         service: Arc<DualService>,
@@ -5696,6 +5699,7 @@ mod lan_route_tests {
         store: Arc<dyn SecretStore>,
         cancel: CancellationToken,
         recorded_routes: Arc<StdMutex<Vec<RouteKind>>>,
+        welcome_endpoints: WelcomeEndpointsOverride,
     }
 
     impl Drop for DualFixture {
@@ -5853,8 +5857,13 @@ mod lan_route_tests {
             let tailscale_enabled = Arc::new(AtomicBool::new(false));
             let ep_lan_enabled = lan_enabled.clone();
             let ep_ts_enabled = tailscale_enabled.clone();
+            let welcome_endpoints: WelcomeEndpointsOverride = Arc::new(StdMutex::new(None));
+            let ep_override = welcome_endpoints.clone();
             let endpoint_provider: super::super::super::channels::DirectEndpointProvider =
                 Arc::new(move || {
+                    if let Some(overridden) = ep_override.lock().unwrap().clone() {
+                        return overridden;
+                    }
                     let lan = ep_lan_enabled
                         .load(Ordering::Acquire)
                         .then(|| DirectEndpoint {
@@ -6054,6 +6063,7 @@ mod lan_route_tests {
                 store,
                 cancel,
                 recorded_routes,
+                welcome_endpoints,
             }
         }
 
@@ -6275,7 +6285,7 @@ mod lan_route_tests {
             .unwrap()
             .contains(&RouteKind::Lan));
 
-        // Manual endpoint override sets auto_learned = false so subsequent Welcome cannot clobber it.
+        // Subsequent Welcome cannot clobber a saved endpoint.
         let edited = fixture
             .client
             .set_computer_endpoint(
@@ -6295,7 +6305,7 @@ mod lan_route_tests {
         );
         fixture
             .client
-            .learn_welcome_endpoints(
+            .record_welcome_metadata(
                 &fixture.host_fp,
                 &c::Welcome {
                     version: 1,
@@ -6392,13 +6402,13 @@ mod lan_route_tests {
     async fn route_disabled_moves_from_lan_to_relay_without_paused_and_switches_back_in_1263_order()
     {
         let fixture = DualFixture::new(true).await;
-        // Pair over Relay first (simulating upgrade/cloud discovery), learning LAN from Welcome!
-        let link = fixture.open_link(true, false);
+        // Pair with both Relay and LAN in the link (Welcome never auto-learns direct endpoints).
+        let link = fixture.open_link(true, true);
         fixture.client.pair_link(link).await.unwrap();
         let listed = fixture.client.computers().await.unwrap();
         assert!(
             listed[0].lan_endpoint.is_some(),
-            "Welcome must auto-learn LAN endpoint"
+            "link pairing must store the accepted LAN endpoint"
         );
 
         let other = fixture.add_paired_computer("3").await;
@@ -7288,25 +7298,49 @@ mod lan_route_tests {
         assert_eq!(fixture.service.relay_opens.load(Ordering::Relaxed), 2);
         assert_eq!(ClientKeys::load(fixture.store.as_ref()).unwrap().0.len(), 1);
 
-        // Welcome advertised LAN endpoint, so saved record can reconnect over LAN.
+        // PIN pairing starts with neither direct address even if Welcome advertises LAN.
         let computers = fixture.client.computers().await.unwrap();
         let host = computers.iter().find(|c| c.id == fixture.host_fp).unwrap();
         assert!(host.paired);
-        assert_eq!(
-            host.lan_endpoint.as_ref().map(|e| e.address.as_str()),
-            Some("192.168.1.42")
-        );
+        assert_eq!(host.lan_endpoint, None);
+        assert_eq!(host.tailscale_endpoint, None);
 
-        // 4. Drop active route and reconnect: saved key works over LAN automatically.
+        // 4. Drop active route and reconnect: stays on Relay (never auto-learns LAN).
         fixture.drop_client_routes();
         fixture
             .client
             .overview(fixture.host_fp.clone())
             .await
             .unwrap();
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            0,
+            "reconnect after PIN pairing must stay on Relay until a direct address is added"
+        );
+
+        // Explicitly adding a verified LAN endpoint allows subsequent reconnects to use LAN.
+        let saved = fixture
+            .client
+            .save_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                "192.168.1.42".into(),
+                fixture.service.lan_addr.port(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(saved, DirectEndpointSaveResult::Saved { .. }));
+        fixture.drop_client_routes();
+        let lan_before_reconnect = fixture.service.lan_opens.load(Ordering::Relaxed);
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
         assert!(
-            fixture.service.lan_opens.load(Ordering::Relaxed) >= 1,
-            "reconnect after PIN pairing should use LAN when preferred"
+            fixture.service.lan_opens.load(Ordering::Relaxed) > lan_before_reconnect,
+            "reconnect after verified LAN save should use LAN when preferred"
         );
 
         // 5. Revoking on the host ends access on both LAN and Relay.
@@ -8181,14 +8215,19 @@ mod lan_route_tests {
     #[tokio::test(start_paused = true)]
     async fn other_computers_save_preserves_reconnect_delay_and_relay_retry_after() {
         for relay_only in [false, true] {
-            let (fixture, other) = DualFixture::paired_with_other().await;
+            let (fixture, other) = if relay_only {
+                let fixture = DualFixture::new(true).await;
+                let link = fixture.open_link(true, false);
+                fixture.client.pair_link(link).await.unwrap();
+                let other = fixture.add_paired_computer("3").await;
+                fixture.drop_client_routes();
+                (fixture, other)
+            } else {
+                DualFixture::paired_with_other().await
+            };
             let client = &fixture.client;
             let fp = &fixture.host_fp;
             if relay_only {
-                client
-                    .set_computer_endpoint(fp.clone(), RouteKind::Lan, None, None)
-                    .await
-                    .unwrap();
                 *fixture.service.relay_open_behavior.lock().unwrap() =
                     RelayOpenBehavior::RateLimited(60);
             } else {
@@ -8337,16 +8376,49 @@ mod lan_route_tests {
             }),
             tailscale: None,
         };
-        client.learn_welcome_endpoints(&other, &welcome).await;
-        assert_eq!(epochs(), (1, 3), "manual LAN wins");
+        client.record_welcome_metadata(&other, &welcome).await;
+        assert_eq!(epochs(), (1, 3), "Welcome never modifies direct routes");
         welcome.tailscale = Some(DirectEndpoint {
             address: "100.70.0.7".into(),
             port: 41920,
         });
-        client.learn_welcome_endpoints(&other, &welcome).await;
-        assert_eq!(epochs(), (1, 4));
+        client.record_welcome_metadata(&other, &welcome).await;
+        assert_eq!(
+            epochs(),
+            (1, 3),
+            "Welcome never adds Tailscale or bumps policy epoch"
+        );
+        let other_link = remote::PairingLink {
+            fingerprint: other.clone(),
+            secret: Secret("AAAAAAAAAAAAAAAAAAAAAA".into()),
+            name: Some("Other".into()),
+            lan: None,
+            tailscale: Some("100.70.0.7".into()),
+            port: 41920,
+            relay_host_id: None,
+            origin: remote::DEFAULT_ORIGIN.into(),
+        }
+        .encode()
+        .unwrap();
         client
-            .set_computer_endpoint(other.clone(), RouteKind::Tailscale, None, None)
+            .import_computer_routes(other.clone(), other_link)
+            .await
+            .unwrap();
+        assert_eq!(epochs(), (1, 4), "link import on B bumps only B");
+        let other_link2 = remote::PairingLink {
+            fingerprint: other.clone(),
+            secret: Secret("AAAAAAAAAAAAAAAAAAAAAA".into()),
+            name: Some("Other".into()),
+            lan: None,
+            tailscale: Some("100.70.0.8".into()),
+            port: 41920,
+            relay_host_id: None,
+            origin: remote::DEFAULT_ORIGIN.into(),
+        }
+        .encode()
+        .unwrap();
+        client
+            .import_computer_routes(other.clone(), other_link2)
             .await
             .unwrap();
         assert_eq!(epochs(), (1, 5));
@@ -8447,6 +8519,7 @@ mod lan_route_tests {
             hosts[3].relay_host_id = Some("15".into());
         }
         client.clear_directory().await;
+        client.computers().await.unwrap();
         fixture.save_lan(&other, "192.168.1.78").await;
         assert_eq!(*a_epoch.borrow_and_update(), 1);
         assert_eq!(*b_epoch.borrow(), 2, "relay change plus the save");
@@ -8678,13 +8751,13 @@ mod lan_route_tests {
             .subscribe_policy_epoch();
         let epoch_before = *epoch.borrow();
 
-        // Advance wall clock and call the production `learn_welcome_endpoints` with unchanged
-        // endpoints: `last_seen_at` must persist to disk under `cached` without bumping policy_epoch.
+        // Advance wall clock and call the production `record_welcome_metadata`:
+        // `last_seen_at` must persist to disk under `cached` without bumping policy_epoch.
         *wall.lock().unwrap() += chrono::Duration::minutes(5);
         let expected_seen = wall.lock().unwrap().to_rfc3339();
         fixture
             .client
-            .learn_welcome_endpoints(
+            .record_welcome_metadata(
                 &fixture.host_fp,
                 &c::Welcome {
                     version: 1,
@@ -10010,7 +10083,7 @@ mod lan_route_tests {
         assert_eq!(paired.tailscale_endpoint, None);
         fixture.drop_client_routes();
 
-        // Host enables Tailscale (with LAN down); client reconnects over Relay and learns Welcome.tailscale!
+        // Host enables Tailscale (with LAN down); client reconnects over Relay and MUST NOT auto-learn Welcome.tailscale.
         let (tx, rx) = oneshot::channel();
         fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
         rx.await.unwrap();
@@ -10028,25 +10101,26 @@ mod lan_route_tests {
             .unwrap();
         let listed = fixture.client.computers().await.unwrap();
         assert_eq!(
-            listed[0].tailscale_endpoint,
-            Some(DirectEndpoint {
-                address: "mac-studio.tail1a2b.ts.net".into(),
-                port: fixture.service.lan_addr.port(),
-            }),
-            "Welcome.tailscale must be auto-learned on reconnect without prompting"
+            listed[0].tailscale_endpoint, None,
+            "Welcome.tailscale must never be auto-learned on reconnect"
         );
 
-        // Manual Tailscale endpoint edit sets auto_learned = false and survives subsequent Welcome.
-        fixture
+        // Verified Test & Save sets the Tailscale endpoint and survives subsequent Welcome.
+        let saved_ts = fixture
             .client
-            .set_computer_endpoint(
+            .save_computer_endpoint(
                 fixture.host_fp.clone(),
                 RouteKind::Tailscale,
-                Some("100.88.14.99".into()),
-                Some(41925),
+                "100.88.14.99".into(),
+                41925,
+                Some(1),
             )
             .await
             .unwrap();
+        assert!(matches!(
+            saved_ts,
+            runner_core::remote::DirectEndpointSaveResult::Saved { .. }
+        ));
         fixture.drop_client_routes();
         fixture
             .client
@@ -10060,7 +10134,7 @@ mod lan_route_tests {
                 address: "100.88.14.99".into(),
                 port: 41925,
             }),
-            "manual Tailscale override must not be overwritten by Welcome.tailscale"
+            "saved Tailscale endpoint must not be overwritten by Welcome.tailscale"
         );
         assert_eq!(listed[0].active_route, Some(RouteKind::Tailscale));
 
@@ -10223,167 +10297,75 @@ mod lan_route_tests {
             );
         }
 
-        // 3. Save anyway after TimedOut promotes the failed probe into lan_diagnostic (manual_or_explicit=true)
-        //    and emits remote/route-diagnostic; clearing back to auto-learn clears the diagnostic.
+        // 3. Verified save_computer_endpoint rejects failed probes without writing, and saves only on Reachable.
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
-        let timed_out = fixture
+        let failed_save = fixture
             .client
-            .test_computer_endpoint(
+            .save_computer_endpoint(
                 fixture.host_fp.clone(),
                 RouteKind::Lan,
                 lan_ip.clone(),
                 lan_port,
-                None,
+                Some(10),
             )
             .await
             .unwrap();
         assert!(matches!(
-            timed_out,
-            DirectEndpointTestResult::Failed {
+            failed_save,
+            runner_core::remote::DirectEndpointSaveResult::Failed {
                 kind: DirectProbeFailureKind::TimedOut,
                 ..
             }
         ));
+        let unchanged = fixture.client.computers().await.unwrap();
+        assert_eq!(unchanged[0].lan_endpoint, None);
+        assert_eq!(unchanged[0].lan_diagnostic, None);
 
-        let mut events = fixture.client.0.events.subscribe();
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
         let saved = fixture
             .client
-            .set_computer_endpoint(
-                fixture.host_fp.clone(),
-                RouteKind::Lan,
-                Some(lan_ip.clone()),
-                Some(lan_port),
-            )
-            .await
-            .unwrap();
-        assert_eq!(saved.lan_auto_learned, Some(false));
-        let diag = saved
-            .lan_diagnostic
-            .as_ref()
-            .expect("Save anyway must attach failed probe diagnostic immediately");
-        assert_eq!(diag.kind, DirectProbeFailureKind::TimedOut);
-        assert!(diag.manual_or_explicit);
-        assert_eq!(
-            diag.endpoint,
-            DirectEndpoint {
-                address: lan_ip.clone(),
-                port: lan_port,
-            }
-        );
-        let ev = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let ev = events.recv().await.unwrap();
-                if ev.name == "remote/route-diagnostic" {
-                    break ev;
-                }
-            }
-        })
-        .await
-        .expect("remote/route-diagnostic event after Save anyway");
-        assert_eq!(ev.payload["route"].as_str(), Some("lan"));
-        assert_eq!(ev.payload["diagnostic"]["kind"].as_str(), Some("timed_out"));
-
-        // 4. Endpoint-scoped success cleanup: a successful handshake/probe for address A must NOT
-        //    erase address B's pending Save anyway failure or promoted active diagnostic.
-        let endpoint_a = DirectEndpoint {
-            address: lan_ip.clone(),
-            port: lan_port,
-        };
-        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
-        let failed_b = fixture
-            .client
-            .test_computer_endpoint(
-                fixture.host_fp.clone(),
-                RouteKind::Lan,
-                "192.168.1.99".into(),
-                41921,
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            failed_b,
-            DirectEndpointTestResult::Failed {
-                kind: DirectProbeFailureKind::ConnectionRefused,
-                ..
-            }
-        ));
-        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
-        let ok_a = fixture
-            .client
-            .test_computer_endpoint(
+            .save_computer_endpoint(
                 fixture.host_fp.clone(),
                 RouteKind::Lan,
                 lan_ip.clone(),
                 lan_port,
-                None,
+                Some(11),
             )
             .await
             .unwrap();
-        assert!(matches!(ok_a, DirectEndpointTestResult::Reachable { .. }));
-        fixture.client.clear_direct_diagnostic_for_endpoint(
-            &fixture.host_fp,
-            RouteKind::Lan,
-            &endpoint_a,
+        let saved_computer = match saved {
+            runner_core::remote::DirectEndpointSaveResult::Saved { computer, .. } => *computer,
+            other => panic!("expected Saved, got {other:?}"),
+        };
+        assert_eq!(saved_computer.lan_auto_learned, None);
+        assert_eq!(saved_computer.lan_diagnostic, None);
+        assert_eq!(
+            saved_computer.lan_endpoint,
+            Some(DirectEndpoint {
+                address: lan_ip.clone(),
+                port: lan_port,
+            })
         );
-        // Keep B refusing connections when saving B so the live Relay route does not immediately connect to B.
-        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
-        let saved_b = fixture
+
+        // Blank address cannot be saved or clear the saved endpoint.
+        assert!(fixture
             .client
-            .set_computer_endpoint(
+            .save_computer_endpoint(
                 fixture.host_fp.clone(),
                 RouteKind::Lan,
-                Some("192.168.1.99".into()),
-                Some(41921),
+                "   ".into(),
+                lan_port,
+                Some(12),
             )
             .await
-            .unwrap();
-        let diag_b = saved_b.lan_diagnostic.as_ref().unwrap_or_else(|| {
-            let (active, last_test) = {
-                let d = fixture.client.0.diagnostics.lock().unwrap();
-                (d.active.clone(), d.last_endpoint_test.clone())
-            };
-            panic!(
-                "success on A must preserve pending failure for B on Save anyway; saved_b={saved_b:?}, active={active:?}, last_test={last_test:?}"
-            )
-        });
-        assert_eq!(diag_b.kind, DirectProbeFailureKind::ConnectionRefused);
-        assert_eq!(diag_b.endpoint.address, "192.168.1.99");
-        assert_eq!(diag_b.endpoint.port, 41921);
-
-        // Late background success for A after B is promoted must NOT clear B's active diagnostic.
-        fixture.client.clear_direct_diagnostic_for_endpoint(
-            &fixture.host_fp,
-            RouteKind::Lan,
-            &endpoint_a,
+            .is_err());
+        assert_eq!(
+            fixture.client.computers().await.unwrap()[0].lan_endpoint,
+            Some(DirectEndpoint {
+                address: lan_ip,
+                port: lan_port,
+            })
         );
-        let still_b = fixture.client.computers().await.unwrap()[0]
-            .lan_diagnostic
-            .clone()
-            .expect("late success for A must not clear active diagnostic for B");
-        assert_eq!(still_b.endpoint.address, "192.168.1.99");
-        assert_eq!(still_b.kind, DirectProbeFailureKind::ConnectionRefused);
-
-        // Clearing endpoint back to auto-learn clears lan_diagnostic and emits cleared event.
-        let cleared = fixture
-            .client
-            .set_computer_endpoint(fixture.host_fp.clone(), RouteKind::Lan, None, None)
-            .await
-            .unwrap();
-        assert_eq!(cleared.lan_endpoint, None);
-        assert_eq!(cleared.lan_auto_learned, None);
-        assert_eq!(cleared.lan_diagnostic, None);
-        let clear_ev = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let ev = events.recv().await.unwrap();
-                if ev.name == "remote/route-diagnostic" && ev.payload["diagnostic"].is_null() {
-                    break ev;
-                }
-            }
-        })
-        .await
-        .expect("remote/route-diagnostic cleared event");
-        assert_eq!(clear_ev.payload["route"].as_str(), Some("lan"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -10410,8 +10392,8 @@ mod lan_route_tests {
         fixture.client.pair_link(link).await.unwrap();
         fixture.drop_client_routes();
 
-        // 1. Background auto-learned LAN dial fails with ConnectionRefused -> falls back to Relay,
-        //    records diagnostic with manual_or_explicit=false, and emits 1 deduplicated WARN log.
+        // 1. Background saved LAN dial fails with ConnectionRefused -> falls back to Relay,
+        //    records diagnostic with manual_or_explicit=true, and emits 1 deduplicated WARN log.
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
         fixture
             .client
@@ -10420,15 +10402,15 @@ mod lan_route_tests {
             .unwrap();
         let listed = fixture.client.computers().await.unwrap();
         assert_eq!(listed[0].active_route, Some(RouteKind::Relay));
-        assert_eq!(listed[0].lan_auto_learned, Some(true));
+        assert_eq!(listed[0].lan_auto_learned, None);
         let diag = listed[0]
             .lan_diagnostic
             .as_ref()
             .expect("background direct refusal must record lan_diagnostic");
         assert_eq!(diag.kind, DirectProbeFailureKind::ConnectionRefused);
         assert!(
-            !diag.manual_or_explicit,
-            "auto-learned background failure must keep manual_or_explicit=false"
+            diag.manual_or_explicit,
+            "every saved direct route failure must surface as a route diagnostic"
         );
         let entries = logged.lock().unwrap().clone();
         assert_eq!(
@@ -11055,18 +11037,26 @@ mod lan_route_tests {
         assert!(entries[0].contains("reason=timed_out"));
         assert!(!entries[0].contains("next_retry_s="));
 
-        // 2. Save anyway + scheduled failure MUST emit a scheduled WARN with next_retry_s=30
-        //    (not suppressed by the explicit failure bucket), and subsequent identical scheduled failures dedup.
-        fixture
+        // 2. Saving a verified address then hitting a scheduled/retry failure MUST emit a scheduled
+        //    WARN with next_retry_s=30 (not suppressed by the explicit failure bucket), and subsequent
+        //    identical scheduled failures dedup.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let saved = fixture
             .client
-            .set_computer_endpoint(
+            .save_computer_endpoint(
                 fixture.host_fp.clone(),
                 RouteKind::Lan,
-                Some(lan_ip.clone()),
-                Some(lan_port),
+                lan_ip.clone(),
+                lan_port,
+                Some(2),
             )
             .await
             .unwrap();
+        assert!(matches!(
+            saved,
+            runner_core::remote::DirectEndpointSaveResult::Saved { .. }
+        ));
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
         let scheduled_fail = fixture
             .client
             .retry_computer_route(fixture.host_fp.clone(), RouteKind::Lan)
@@ -11083,7 +11073,7 @@ mod lan_route_tests {
         assert_eq!(
             entries.len(),
             2,
-            "first scheduled failure after Save anyway must log with next_retry_s: {entries:?}"
+            "first scheduled failure must log with next_retry_s: {entries:?}"
         );
         assert!(entries[1].contains("reason=timed_out"));
         assert!(entries[1].contains("next_retry_s=30"));
@@ -11101,12 +11091,8 @@ mod lan_route_tests {
         );
 
         // 3. Unsaved explicit Reachable clears explicit dedup so a later identical failure logs again.
-        fixture
-            .client
-            .set_computer_endpoint(fixture.host_fp.clone(), RouteKind::Lan, None, None)
-            .await
-            .unwrap();
         logged.lock().unwrap().clear();
+        let other_ip = "192.168.1.99".to_owned();
 
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
         let _ = fixture
@@ -11114,9 +11100,9 @@ mod lan_route_tests {
             .test_computer_endpoint(
                 fixture.host_fp.clone(),
                 RouteKind::Lan,
-                lan_ip.clone(),
+                other_ip.clone(),
                 lan_port,
-                Some(2),
+                Some(3),
             )
             .await
             .unwrap();
@@ -11125,9 +11111,9 @@ mod lan_route_tests {
             .test_computer_endpoint(
                 fixture.host_fp.clone(),
                 RouteKind::Lan,
-                lan_ip.clone(),
+                other_ip.clone(),
                 lan_port,
-                Some(3),
+                Some(4),
             )
             .await
             .unwrap();
@@ -11144,16 +11130,19 @@ mod lan_route_tests {
             .test_computer_endpoint(
                 fixture.host_fp.clone(),
                 RouteKind::Lan,
-                lan_ip.clone(),
+                other_ip.clone(),
                 lan_port,
-                Some(4),
+                Some(5),
             )
             .await
             .unwrap();
         assert!(matches!(ok, DirectEndpointTestResult::Reachable { .. }));
         assert_eq!(
-            fixture.client.computers().await.unwrap()[0].lan_endpoint,
-            None
+            fixture.client.computers().await.unwrap()[0]
+                .lan_endpoint
+                .as_ref()
+                .map(|ep| ep.address.as_str()),
+            Some(lan_ip.as_str())
         );
 
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
@@ -11162,7 +11151,7 @@ mod lan_route_tests {
             .test_computer_endpoint(
                 fixture.host_fp.clone(),
                 RouteKind::Lan,
-                lan_ip,
+                other_ip,
                 lan_port,
                 Some(5),
             )
@@ -12311,7 +12300,6 @@ mod lan_route_tests {
                     RouteKind::Lan,
                     Some("192.168.1.99".into()),
                     Some(41925),
-                    true,
                 )
                 .unwrap();
         }
@@ -12643,5 +12631,799 @@ mod lan_route_tests {
         let _ = rel3.send(());
         advance_live(2).await;
         assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn phase1_pairing_and_welcome_never_write_direct_addresses() {
+        // Case A: PIN pairing stores neither direct address even when Welcome advertises
+        // conflicting/additional endpoints during pairing and reconnect.
+        {
+            let fixture = DualFixture::new(true).await;
+            let port = fixture.service.lan_addr.port();
+            *fixture.welcome_endpoints.lock().unwrap() = Some((
+                Some(DirectEndpoint {
+                    address: "192.168.99.99".into(),
+                    port,
+                }),
+                Some(DirectEndpoint {
+                    address: "welcome-ts.tail1a2b.ts.net".into(),
+                    port,
+                }),
+            ));
+            let (tx, rx) = oneshot::channel();
+            fixture
+                .service
+                .tx
+                .send(DualCmd::SetPin(Secret("482913".into()), tx))
+                .unwrap();
+            rx.await.unwrap();
+            fixture
+                .client
+                .pair(fixture.host_fp.clone(), Secret("482913".into()))
+                .await
+                .unwrap();
+            let key_before = ClientKeys::load(fixture.store.as_ref()).unwrap().0[&fixture.host_fp]
+                .public
+                .clone();
+            let dir1 = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+            let entry1 = dir1.get(&fixture.host_fp).unwrap();
+            assert_eq!(entry1.lan, None);
+            assert_eq!(entry1.tailscale, None);
+            assert!(entry1.last_seen_at.is_some());
+            assert_eq!(
+                entry1.paired_at,
+                ClientKeys::load(fixture.store.as_ref()).unwrap().0[&fixture.host_fp].paired_at
+            );
+
+            // Reconnect with different conflicting Welcome endpoints and verify reload.
+            fixture.drop_client_routes();
+            *fixture.welcome_endpoints.lock().unwrap() = Some((
+                Some(DirectEndpoint {
+                    address: "192.168.88.88".into(),
+                    port: 41999,
+                }),
+                Some(DirectEndpoint {
+                    address: "other-ts.tail1a2b.ts.net".into(),
+                    port: 41999,
+                }),
+            ));
+            fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            let dir2 = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+            let entry2 = dir2.get(&fixture.host_fp).unwrap();
+            assert_eq!(entry2.lan, None);
+            assert_eq!(entry2.tailscale, None);
+            assert!(entry2.last_seen_at.is_some());
+            assert_eq!(
+                ClientKeys::load(fixture.store.as_ref()).unwrap().0[&fixture.host_fp].public,
+                key_before
+            );
+        }
+
+        // Case B: Relay-only link stores neither direct address despite Welcome endpoints.
+        {
+            let fixture = DualFixture::new(true).await;
+            let port = fixture.service.lan_addr.port();
+            *fixture.welcome_endpoints.lock().unwrap() = Some((
+                Some(DirectEndpoint {
+                    address: "192.168.77.77".into(),
+                    port,
+                }),
+                Some(DirectEndpoint {
+                    address: "relay-link-ts.tail1a2b.ts.net".into(),
+                    port,
+                }),
+            ));
+            let link = fixture.open_link(true, false);
+            fixture.client.pair_link(link).await.unwrap();
+            let dir1 = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+            let entry1 = dir1.get(&fixture.host_fp).unwrap();
+            assert_eq!(entry1.lan, None);
+            assert_eq!(entry1.tailscale, None);
+            assert!(entry1.last_seen_at.is_some());
+
+            // Reconnect with absent Welcome endpoints.
+            fixture.drop_client_routes();
+            *fixture.welcome_endpoints.lock().unwrap() = Some((None, None));
+            fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            let dir2 = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+            let entry2 = dir2.get(&fixture.host_fp).unwrap();
+            assert_eq!(entry2.lan, None);
+            assert_eq!(entry2.tailscale, None);
+        }
+
+        // Case C: Link with LAN + Relay where Relay wins fallback during pairing still stores
+        // ONLY the accepted link's LAN address, ignoring conflicting LAN and extra Tailscale
+        // in Welcome during pairing, fallback, and reconnect.
+        {
+            let fixture = DualFixture::new(true).await;
+            let port = fixture.service.lan_addr.port();
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+            *fixture.welcome_endpoints.lock().unwrap() = Some((
+                Some(DirectEndpoint {
+                    address: "192.168.66.66".into(),
+                    port: 41999,
+                }),
+                Some(DirectEndpoint {
+                    address: "extra-ts.tail1a2b.ts.net".into(),
+                    port: 41999,
+                }),
+            ));
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            let key_before = ClientKeys::load(fixture.store.as_ref()).unwrap().0[&fixture.host_fp]
+                .public
+                .clone();
+            let expected_lan = DirectEndpoint {
+                address: "192.168.1.42".into(),
+                port,
+            };
+            let dir1 = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+            let entry1 = dir1.get(&fixture.host_fp).unwrap();
+            assert_eq!(
+                entry1.lan.as_ref().map(|e| &e.endpoint),
+                Some(&expected_lan)
+            );
+            assert_eq!(entry1.tailscale, None);
+            assert!(entry1.last_seen_at.is_some());
+
+            // Bring LAN up and reconnect with absent Welcome endpoints -> saved LAN survives.
+            fixture.drop_client_routes();
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+            *fixture.welcome_endpoints.lock().unwrap() = Some((None, None));
+            fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            let dir2 = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+            assert_eq!(
+                dir2.get(&fixture.host_fp)
+                    .unwrap()
+                    .lan
+                    .as_ref()
+                    .map(|e| &e.endpoint),
+                Some(&expected_lan)
+            );
+            assert_eq!(dir2.get(&fixture.host_fp).unwrap().tailscale, None);
+
+            // Force fallback back to Relay with conflicting Welcome -> saved LAN still intact.
+            fixture.drop_client_routes();
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+            *fixture.welcome_endpoints.lock().unwrap() = Some((
+                Some(DirectEndpoint {
+                    address: "192.168.55.55".into(),
+                    port: 41955,
+                }),
+                Some(DirectEndpoint {
+                    address: "fallback-ts.tail1a2b.ts.net".into(),
+                    port: 41955,
+                }),
+            ));
+            fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            let dir3 = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+            let entry3 = dir3.get(&fixture.host_fp).unwrap();
+            assert_eq!(
+                entry3.lan.as_ref().map(|e| &e.endpoint),
+                Some(&expected_lan)
+            );
+            assert_eq!(entry3.tailscale, None);
+            assert!(entry3.last_seen_at.is_some());
+            assert_eq!(
+                ClientKeys::load(fixture.store.as_ref()).unwrap().0[&fixture.host_fp].public,
+                key_before
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase1_legacy_upgrade_verified_test_and_save_and_atomic_link_import() {
+        let fixture = DualFixture::new(true).await;
+        let port = fixture.service.lan_addr.port();
+        // Pair once so ClientKeys holds the real pinned key for host_fp.
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        let other = fixture.add_paired_computer("3").await;
+        fixture.drop_client_routes();
+
+        // Seed a legacy directory on disk with BOTH auto_learned=true (LAN) and
+        // auto_learned=false (Tailscale), plus custom route_override and paired_at.
+        let expected_paired_at = ClientKeys::load(fixture.store.as_ref()).unwrap().0
+            [&fixture.host_fp]
+            .paired_at
+            .to_rfc3339();
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "computers": {
+                fixture.host_fp.clone(): {
+                    "name": "Studio",
+                    "info": { "platform": "macos", "runner_version": "0.21.0" },
+                    "relay": { "origin": "https://relay.invalid", "host_id": "2" },
+                    "lan": {
+                        "endpoint": { "address": "192.168.1.42", "port": port },
+                        "auto_learned": true
+                    },
+                    "tailscale": {
+                        "endpoint": { "address": "mac-studio.tail1a2b.ts.net", "port": port },
+                        "auto_learned": false
+                    },
+                    "route_override": {
+                        "use_default": false,
+                        "order": ["tailscale", "lan", "relay"],
+                        "disabled": ["tailscale"]
+                    },
+                    "paired_at": expected_paired_at.clone(),
+                    "last_seen_at": "2026-10-02T12:00:00Z"
+                }
+            }
+        });
+        std::fs::write(
+            fixture.root.path().join("remote-computers.json"),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        // Reload in a fresh Client to exercise upgrade on startup.
+        let restarted = Client::new_with_routes(
+            fixture.root.path().into(),
+            fixture.store.clone(),
+            fixture.status.subscribe(),
+            watch::channel(RemoteTrust::default()).1,
+            fixture.priority_tx.subscribe(),
+            fixture.network_tx.subscribe(),
+            Arc::new(std::sync::OnceLock::new()),
+            Default::default(),
+            fixture.cancel.child_token(),
+            transport::HttpClient::new(),
+            watch::channel(liveness::PowerSnapshot::awake()).1,
+            watch::channel(0u64).1,
+            Clock::default(),
+        );
+        assert!(restarted.0.service.set(fixture.service.clone()).is_ok());
+
+        let computers = restarted.computers().await.unwrap();
+        let host = computers.iter().find(|c| c.id == fixture.host_fp).unwrap();
+        assert_eq!(
+            host.lan_endpoint.as_ref().map(|e| e.address.as_str()),
+            Some("192.168.1.42")
+        );
+        assert_eq!(
+            host.tailscale_endpoint.as_ref().map(|e| e.address.as_str()),
+            Some("mac-studio.tail1a2b.ts.net")
+        );
+        assert_eq!(host.lan_auto_learned, None);
+        assert_eq!(host.tailscale_auto_learned, None);
+        assert_eq!(host.paired_at.as_deref(), Some(expected_paired_at.as_str()));
+        assert_eq!(
+            host.route_override.as_ref().unwrap().order,
+            vec![RouteKind::Tailscale, RouteKind::Lan, RouteKind::Relay]
+        );
+        assert_eq!(
+            host.route_override.as_ref().unwrap().disabled,
+            vec![RouteKind::Tailscale]
+        );
+
+        // Conflicting Welcome cannot touch either legacy endpoint.
+        restarted
+            .record_welcome_metadata(
+                &fixture.host_fp,
+                &c::Welcome {
+                    version: 1,
+                    name: "Studio".into(),
+                    runner_version: "0.22.0".into(),
+                    platform: "macos".into(),
+                    features: vec![],
+                    lan: Some(DirectEndpoint {
+                        address: "192.168.99.1".into(),
+                        port: 41999,
+                    }),
+                    tailscale: Some(DirectEndpoint {
+                        address: "other.tail.ts.net".into(),
+                        port: 41999,
+                    }),
+                },
+            )
+            .await;
+        let after_welcome = directory::LocalDirectory::load(fixture.root.path()).unwrap();
+        assert_eq!(
+            after_welcome
+                .get(&fixture.host_fp)
+                .unwrap()
+                .lan
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .address,
+            "192.168.1.42"
+        );
+        assert_eq!(
+            after_welcome
+                .get(&fixture.host_fp)
+                .unwrap()
+                .tailscale
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .address,
+            "mac-studio.tail1a2b.ts.net"
+        );
+
+        // 1. Same-key verified Test & Save persists new LAN endpoint without touching other computer.
+        let saved = restarted
+            .save_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                "192.168.1.55".into(),
+                port,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        match saved {
+            DirectEndpointSaveResult::Saved { computer, .. } => {
+                assert_eq!(
+                    computer.lan_endpoint.as_ref().map(|e| e.address.as_str()),
+                    Some("192.168.1.55")
+                );
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        assert_eq!(
+            directory::LocalDirectory::load(fixture.root.path())
+                .unwrap()
+                .get(&fixture.host_fp)
+                .unwrap()
+                .lan
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .address,
+            "192.168.1.55"
+        );
+
+        // 2. Timeout, refusal, wrong key, and unknownDevice never overwrite saved endpoint.
+        let key_before = ClientKeys::load(fixture.store.as_ref()).unwrap().0[&fixture.host_fp]
+            .public
+            .clone();
+        for (behavior, expected_kind) in [
+            (DirectBehavior::Silent, DirectProbeFailureKind::TimedOut),
+            (
+                DirectBehavior::Refused,
+                DirectProbeFailureKind::ConnectionRefused,
+            ),
+            (
+                DirectBehavior::WrongHostKey,
+                DirectProbeFailureKind::HostMismatch,
+            ),
+            (
+                DirectBehavior::Reject(channel::Reject::UnknownDevice),
+                DirectProbeFailureKind::HostMismatch,
+            ),
+        ] {
+            *fixture.service.direct_behavior.lock().unwrap() = behavior;
+            let res = restarted
+                .save_computer_endpoint(
+                    fixture.host_fp.clone(),
+                    RouteKind::Lan,
+                    "192.168.1.99".into(),
+                    port,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(res, DirectEndpointSaveResult::Failed { kind, .. } if kind == expected_kind),
+                "expected {expected_kind:?}, got {res:?}"
+            );
+            assert_eq!(
+                directory::LocalDirectory::load(fixture.root.path())
+                    .unwrap()
+                    .get(&fixture.host_fp)
+                    .unwrap()
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .endpoint
+                    .address,
+                "192.168.1.55"
+            );
+            assert_eq!(
+                ClientKeys::load(fixture.store.as_ref()).unwrap().0[&fixture.host_fp].public,
+                key_before
+            );
+        }
+
+        // 3. Cancellation before open never saves.
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+        let open_gate = TestGate::new();
+        *restarted
+            .0
+            .hooks
+            .test_endpoint_before_open_gate
+            .lock()
+            .unwrap() = Some(open_gate.clone());
+        let client_cancel = restarted.clone();
+        let fp_cancel = fixture.host_fp.clone();
+        let task_cancel = tokio::spawn(async move {
+            client_cancel
+                .save_computer_endpoint(
+                    fp_cancel,
+                    RouteKind::Lan,
+                    "192.168.1.70".into(),
+                    port,
+                    Some(10),
+                )
+                .await
+        });
+        open_gate.entered().await;
+        restarted
+            .cancel_computer_endpoint_test(fixture.host_fp.clone(), RouteKind::Lan, 10)
+            .await;
+        open_gate.release();
+        let err = task_cancel.await.unwrap().unwrap_err();
+        assert!(err.contains("cancelled"));
+        assert_eq!(
+            directory::LocalDirectory::load(fixture.root.path())
+                .unwrap()
+                .get(&fixture.host_fp)
+                .unwrap()
+                .lan
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .address,
+            "192.168.1.55"
+        );
+
+        // 4. Late success (cancelled after handshake succeeded, before save) never saves.
+        let save_gate = TestGate::new();
+        *restarted
+            .0
+            .hooks
+            .test_endpoint_before_save_gate
+            .lock()
+            .unwrap() = Some(save_gate.clone());
+        let client_late = restarted.clone();
+        let fp_late = fixture.host_fp.clone();
+        let task_late = tokio::spawn(async move {
+            client_late
+                .save_computer_endpoint(
+                    fp_late,
+                    RouteKind::Lan,
+                    "192.168.1.71".into(),
+                    port,
+                    Some(11),
+                )
+                .await
+        });
+        save_gate.entered().await;
+        restarted
+            .cancel_computer_endpoint_test(fixture.host_fp.clone(), RouteKind::Lan, 11)
+            .await;
+        save_gate.release();
+        let err = task_late.await.unwrap().unwrap_err();
+        assert!(err.contains("cancelled"));
+        assert_eq!(
+            directory::LocalDirectory::load(fixture.root.path())
+                .unwrap()
+                .get(&fixture.host_fp)
+                .unwrap()
+                .lan
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .address,
+            "192.168.1.55"
+        );
+
+        // 5. Failed disk write rolls back in-memory cache and leaves on-disk value untouched.
+        restarted
+            .0
+            .hooks
+            .fail_directory_save
+            .store(true, Ordering::Release);
+        let err = restarted
+            .save_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Lan,
+                "192.168.1.72".into(),
+                port,
+                Some(12),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Could not replace remote-computers.json");
+        restarted
+            .0
+            .hooks
+            .fail_directory_save
+            .store(false, Ordering::Release);
+        assert_eq!(
+            restarted
+                .local_paired_computer(&fixture.host_fp)
+                .await
+                .unwrap()
+                .lan_endpoint
+                .unwrap()
+                .address,
+            "192.168.1.55"
+        );
+        assert_eq!(
+            directory::LocalDirectory::load(fixture.root.path())
+                .unwrap()
+                .get(&fixture.host_fp)
+                .unwrap()
+                .lan
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .address,
+            "192.168.1.55"
+        );
+
+        // 6. Atomic pairing-link import: malformed, wrong fingerprint, disk failure rollback,
+        // successful two-address import with zero network dials and secret redaction, plus no-op.
+        let lan_opens_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let ts_opens_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_opens_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+
+        assert!(restarted
+            .import_computer_routes(fixture.host_fp.clone(), Secret("not-a-link".into()))
+            .await
+            .is_err());
+
+        let wrong_secret = "WRONGSECRET9999999999A";
+        let wrong_fp_link = PairingLink {
+            fingerprint: other.clone(),
+            secret: Secret(wrong_secret.into()),
+            name: Some("Other".into()),
+            relay_host_id: Some("3".into()),
+            origin: "https://relay.invalid".into(),
+            lan: Some("192.168.2.9".into()),
+            tailscale: Some("other.tail.ts.net".into()),
+            port: 41921,
+        }
+        .encode()
+        .unwrap();
+        let err = restarted
+            .import_computer_routes(fixture.host_fp.clone(), wrong_fp_link)
+            .await
+            .unwrap_err();
+        assert!(err.contains("different computer"));
+        assert!(!err.contains(wrong_secret));
+
+        let import_secret = "TOPSECRETIMPORTTOKEN0A";
+        let two_addr_link = PairingLink {
+            fingerprint: fixture.host_fp.clone(),
+            secret: Secret(import_secret.into()),
+            name: Some("Studio".into()),
+            relay_host_id: Some("2".into()),
+            origin: "https://relay.invalid".into(),
+            lan: Some("192.168.2.10".into()),
+            tailscale: Some("new-studio.tail1a2b.ts.net".into()),
+            port: 41921,
+        }
+        .encode()
+        .unwrap();
+
+        // Disk failure during two-address import rolls back BOTH endpoints atomically.
+        restarted
+            .0
+            .hooks
+            .fail_directory_save
+            .store(true, Ordering::Release);
+        let err = restarted
+            .import_computer_routes(fixture.host_fp.clone(), two_addr_link.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Could not replace remote-computers.json");
+        assert!(!err.contains(import_secret));
+        restarted
+            .0
+            .hooks
+            .fail_directory_save
+            .store(false, Ordering::Release);
+        let after_failed_import = restarted
+            .local_paired_computer(&fixture.host_fp)
+            .await
+            .unwrap();
+        assert_eq!(
+            after_failed_import.lan_endpoint.unwrap().address,
+            "192.168.1.55"
+        );
+        assert_eq!(
+            after_failed_import.tailscale_endpoint.unwrap().address,
+            "mac-studio.tail1a2b.ts.net"
+        );
+
+        // Successful two-address import applies both in one save, preserves policy/keys/dates,
+        // never dials the network, and never stores the link secret.
+        let imported = restarted
+            .import_computer_routes(fixture.host_fp.clone(), two_addr_link.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            imported.lan_endpoint,
+            Some(DirectEndpoint {
+                address: "192.168.2.10".into(),
+                port: 41921,
+            })
+        );
+        assert_eq!(
+            imported.tailscale_endpoint,
+            Some(DirectEndpoint {
+                address: "new-studio.tail1a2b.ts.net".into(),
+                port: 41921,
+            })
+        );
+        assert_eq!(
+            imported.route_override.as_ref().unwrap().order,
+            vec![RouteKind::Tailscale, RouteKind::Lan, RouteKind::Relay]
+        );
+        assert_eq!(
+            imported.route_override.as_ref().unwrap().disabled,
+            vec![RouteKind::Tailscale]
+        );
+        assert_eq!(
+            imported.paired_at.as_deref(),
+            Some(expected_paired_at.as_str())
+        );
+        assert_eq!(
+            ClientKeys::load(fixture.store.as_ref()).unwrap().0[&fixture.host_fp].public,
+            key_before
+        );
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_opens_before
+        );
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_opens_before
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_opens_before
+        );
+        let raw_disk =
+            std::fs::read_to_string(fixture.root.path().join("remote-computers.json")).unwrap();
+        assert!(!raw_disk.contains(import_secret));
+        assert!(raw_disk.contains("\"auto_learned\":false"));
+
+        // Re-importing the exact same addresses is a no-op and does not bump policy_epoch.
+        let gate = TestGate::new();
+        *restarted.0.hooks.before_route_run_gate.lock().unwrap() = Some(gate.clone());
+        let handle = restarted.route(&fixture.host_fp).await.unwrap();
+        gate.entered().await;
+        let epoch = handle.subscribe_policy_epoch();
+        restarted
+            .import_computer_routes(fixture.host_fp.clone(), two_addr_link)
+            .await
+            .unwrap();
+        assert!(!epoch.has_changed().unwrap());
+        gate.release();
+        handle.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn phase1_test_relay_checks_relay_while_lan_is_live_without_taking_over() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        // Disable Relay on this computer and connect over LAN.
+        let policy = ComputerRoutePolicy {
+            use_default: true,
+            order: RouteKind::default_priority(),
+            disabled: vec![RouteKind::Relay],
+        };
+        fixture
+            .client
+            .set_computer_routes(fixture.host_fp.clone(), policy.clone())
+            .await
+            .unwrap();
+        let mut events = fixture.client.0.events.subscribe();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        let handle = fixture.client.active_route(&fixture.host_fp).unwrap();
+        let gen_before = handle.generation();
+        let relay_opens_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+
+        // Explicit Test relay checks Relay while LAN stays live and Relay remains disabled.
+        let res = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Relay,
+                String::new(),
+                0,
+                Some(7),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res, DirectEndpointTestResult::Reachable { .. }),
+            "expected Reachable relay test, got {res:?}"
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_opens_before + 1
+        );
+        assert_eq!(handle.active_route(), Some(RouteKind::Lan));
+        assert_eq!(handle.generation(), gen_before);
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        let after = fixture
+            .client
+            .local_paired_computer(&fixture.host_fp)
+            .await
+            .unwrap();
+        assert_eq!(after.route_override, Some(policy));
+
+        // Offline relay reports failure cleanly without disturbing live LAN.
+        *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::NotFound;
+        let offline = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Relay,
+                String::new(),
+                0,
+                Some(8),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            offline,
+            DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::Unreachable,
+                ..
+            }
+        ));
+        assert_eq!(handle.active_route(), Some(RouteKind::Lan));
+        assert_eq!(handle.generation(), gen_before);
+
+        // Signed out reports sign-in problem cleanly without disturbing live LAN.
+        fixture.status.send_modify(|s| {
+            s.state = RemoteState::Off;
+            s.host_id = None;
+        });
+        let signed_out = fixture
+            .client
+            .test_computer_endpoint(
+                fixture.host_fp.clone(),
+                RouteKind::Relay,
+                String::new(),
+                0,
+                Some(9),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            signed_out,
+            DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::Unreachable,
+                ref message,
+            } if message.contains("Sign in")
+        ));
+        assert_eq!(handle.active_route(), Some(RouteKind::Lan));
     }
 }

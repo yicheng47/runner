@@ -973,6 +973,15 @@ impl Sample for crate::remote::DirectEndpointTestResult {
     }
 }
 
+impl Sample for crate::remote::DirectEndpointSaveResult {
+    fn sample() -> Self {
+        Self::Saved {
+            rtt_ms: 3,
+            computer: Box::new(crate::remote::Computer::sample()),
+        }
+    }
+}
+
 macro_rules! round_trip_api {
     ($( $name:ident($( $arg:ident: $client_ty:ty => $wire_ty:ty = $convert:block ),*) -> $out:ty [$fast:literal] => $handler:expr_2021; )*) => {
         #[test]
