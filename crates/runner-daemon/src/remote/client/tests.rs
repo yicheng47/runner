@@ -641,8 +641,13 @@ impl crate::companion::core::Core for TestCore {
     fn feed(&self, request: c::FeedRequest) -> crate::companion::core::Result<c::FeedPage> {
         let gate = self.feed_gate.lock().unwrap().take();
         if let Some(gate) = gate {
-            gate.entered.send(()).unwrap();
-            gate.release.recv().unwrap();
+            if gate.entered.send(()).is_err() || gate.release.recv().is_err() {
+                return Err(crate::companion::core::Failure(
+                    c::ErrorCode::Failed,
+                    "Feed gate dropped.",
+                    None,
+                ));
+            }
         }
         match self.backend.get() {
             Some(core) => core.feed(request),
@@ -11746,8 +11751,28 @@ mod lan_route_tests {
         drop(term4);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn overlapping_writes_block_upgrade_until_last_settles_while_reads_allow_upgrade() {
+        // Held spawn_blocking workers prevent Tokio's paused clock from advancing
+        // automatically. Keep the clock running for every gate, reply and route wait.
+        async fn advance_held(secs: u64) {
+            tokio::time::pause();
+            advance_live(secs).await;
+            tokio::time::resume();
+        }
+
+        async fn wait_for_host<T: std::fmt::Debug>(
+            mut ready: mpsc::UnboundedReceiver<()>,
+            task: &mut tokio::task::JoinHandle<T>,
+        ) {
+            tokio::select! {
+                result = task => panic!("request finished before reaching the host gate: {result:?}"),
+                entered = tokio::time::timeout(Duration::from_secs(5), ready.recv()) => {
+                    entered.expect("request must reach the host").expect("host gate dropped");
+                }
+            }
+        }
+
         let fixture = DualFixture::new(true).await;
         let link = fixture.open_link(true, true);
         fixture.client.pair_link(link).await.unwrap();
@@ -11761,9 +11786,9 @@ mod lan_route_tests {
         let gen1 = handle.generation();
         let lan0 = fixture.service.lan_opens.load(Ordering::Relaxed);
 
-        let (refuse_in, mut refuse_ready) = mpsc::unbounded_channel();
+        let (refuse_in, refuse_ready) = mpsc::unbounded_channel();
         let (refuse_rel, refuse_gate) = std::sync::mpsc::channel();
-        let (viewed_in, mut viewed_ready) = mpsc::unbounded_channel();
+        let (viewed_in, viewed_ready) = mpsc::unbounded_channel();
         let (viewed_rel, viewed_gate) = std::sync::mpsc::channel();
         {
             let mut q = fixture.core.scripted_actions.lock().unwrap();
@@ -11785,7 +11810,7 @@ mod lan_route_tests {
 
         let client_a = fixture.client.clone();
         let fp_a = fixture.host_fp.clone();
-        let rename_task = tokio::spawn(async move {
+        let mut rename_task = tokio::spawn(async move {
             client_a
                 .request(
                     fp_a,
@@ -11798,14 +11823,11 @@ mod lan_route_tests {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), refuse_ready.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for_host(refuse_ready, &mut rename_task).await;
 
         let client_b = fixture.client.clone();
         let fp_b = fixture.host_fp.clone();
-        let viewed_task = tokio::spawn(async move {
+        let mut viewed_task = tokio::spawn(async move {
             client_b
                 .request(
                     fp_b,
@@ -11819,14 +11841,11 @@ mod lan_route_tests {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), viewed_ready.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for_host(viewed_ready, &mut viewed_task).await;
 
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
         fixture.network_tx.send_modify(|n| *n += 1);
-        advance_live(2).await;
+        advance_held(2).await;
         assert_eq!(fixture.service.lan_opens.load(Ordering::Relaxed), lan0);
         assert_eq!(handle.generation(), gen1);
 
@@ -11838,7 +11857,7 @@ mod lan_route_tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(err.message, "The project has running chats or missions.");
-        advance_live(2).await;
+        advance_held(2).await;
         assert_eq!(
             fixture.service.lan_opens.load(Ordering::Relaxed),
             lan0,
@@ -11865,9 +11884,9 @@ mod lan_route_tests {
         let gen2 = handle2.generation();
         let lan2 = fixture.service.lan_opens.load(Ordering::Relaxed);
 
-        let (t1_in, mut t1_ready) = mpsc::unbounded_channel();
+        let (t1_in, t1_ready) = mpsc::unbounded_channel();
         let (t1_rel, t1_gate) = std::sync::mpsc::channel();
-        let (t2_in, mut t2_ready) = mpsc::unbounded_channel();
+        let (t2_in, t2_ready) = mpsc::unbounded_channel();
         let (t2_rel, t2_gate) = std::sync::mpsc::channel();
         {
             let mut q = fixture.core.scripted_actions.lock().unwrap();
@@ -11885,7 +11904,7 @@ mod lan_route_tests {
 
         let client_c = fixture.client.clone();
         let fp_c = fixture.host_fp.clone();
-        let task_start = tokio::spawn(async move {
+        let mut task_start = tokio::spawn(async move {
             client_c
                 .request(
                     fp_c,
@@ -11896,14 +11915,11 @@ mod lan_route_tests {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), t1_ready.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for_host(t1_ready, &mut task_start).await;
 
         let client_d = fixture.client.clone();
         let fp_d = fixture.host_fp.clone();
-        let fork_task = tokio::spawn(async move {
+        let mut fork_task = tokio::spawn(async move {
             client_d
                 .request(
                     fp_d,
@@ -11917,13 +11933,10 @@ mod lan_route_tests {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), t2_ready.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for_host(t2_ready, &mut fork_task).await;
 
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
-        advance_live(32).await;
+        advance_held(32).await;
         let timed_out = tokio::time::timeout(Duration::from_secs(5), task_start)
             .await
             .unwrap()
@@ -11933,7 +11946,15 @@ mod lan_route_tests {
 
         // Send the late host reply for the already-timed-out write while Fork stays pending.
         t1_rel.send(()).unwrap();
-        advance_live(2).await;
+        // Non-Fork actions run serially, so this read's reply follows the late reply on Relay.
+        let catalog = handle2
+            .request(|id| c::ClientMessage::Action(Box::new(c::ActionRequest::Catalog { id })));
+        let result = tokio::time::timeout(Duration::from_secs(5), catalog)
+            .await
+            .expect("Catalog must complete after the late reply while Fork is pending")
+            .unwrap();
+        assert_eq!(result["ok"], true);
+        advance_held(2).await;
         assert_eq!(
             fixture.service.lan_opens.load(Ordering::Relaxed),
             lan2,
@@ -11956,7 +11977,8 @@ mod lan_route_tests {
         while events.try_recv().is_ok() {}
         let handle3 = fixture.follow_on_relay().await;
         let gen3 = handle3.generation();
-        let (to_in, mut to_ready) = mpsc::unbounded_channel();
+        let lan3 = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let (to_in, to_ready) = mpsc::unbounded_channel();
         let (to_rel, to_gate) = std::sync::mpsc::channel();
         fixture
             .core
@@ -11970,7 +11992,7 @@ mod lan_route_tests {
             });
         let client_e = fixture.client.clone();
         let fp_e = fixture.host_fp.clone();
-        let expiring = tokio::spawn(async move {
+        let mut expiring = tokio::spawn(async move {
             client_e
                 .request(
                     fp_e,
@@ -11981,15 +12003,18 @@ mod lan_route_tests {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), to_ready.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for_host(to_ready, &mut expiring).await;
+        let dial_entered = Arc::new(tokio::sync::Notify::new());
+        let dial_release = Arc::new(tokio::sync::Notify::new());
+        *fixture.service.direct_open_gate.lock().unwrap() =
+            Some((dial_entered.clone(), dial_release.clone()));
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
         fixture.network_tx.send_modify(|n| *n += 1);
-        advance_live(28).await;
+        advance_held(28).await;
         assert_eq!(handle3.generation(), gen3);
-        advance_live(4).await;
+        assert_eq!(fixture.service.lan_opens.load(Ordering::Relaxed), lan3);
+        // Stop at expiry. Another 2 s step can exhaust the newly started LAN handshake.
+        advance_held(2).await;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), expiring)
                 .await
@@ -11999,16 +12024,20 @@ mod lan_route_tests {
                 .message,
             "Remote request timed out"
         );
+        tokio::time::timeout(Duration::from_secs(5), dial_entered.notified())
+            .await
+            .expect("the last write's timeout must start the due LAN probe");
+        dial_release.notify_one();
         fixture.wait_connected(&mut events, RouteKind::Lan).await;
         assert!(handle3.generation() > gen3);
-        let _ = to_rel.send(());
+        to_rel.send(()).unwrap();
 
         // Part 3: Read-only traffic alone (Catalog action + Feed) does not block a voluntary upgrade.
         fixture.drop_client_routes();
         while events.try_recv().is_ok() {}
         let handle4 = fixture.follow_on_relay().await;
         let gen4 = handle4.generation();
-        let (cat_in, mut cat_ready) = mpsc::unbounded_channel();
+        let (cat_in, cat_ready) = mpsc::unbounded_channel();
         let (cat_rel, cat_gate) = std::sync::mpsc::channel();
         fixture
             .core
@@ -12020,7 +12049,7 @@ mod lan_route_tests {
                 release: cat_gate,
                 outcome: Ok(serde_json::json!({"ok": true})),
             });
-        let (feed_in, mut feed_ready) = mpsc::unbounded_channel();
+        let (feed_in, feed_ready) = mpsc::unbounded_channel();
         let (feed_rel, feed_gate) = std::sync::mpsc::channel();
         *fixture.core.feed_gate.lock().unwrap() = Some(ActionGate {
             fork_only: false,
@@ -12029,7 +12058,7 @@ mod lan_route_tests {
         });
         let client_f = fixture.client.clone();
         let fp_f = fixture.host_fp.clone();
-        let catalog_task = tokio::spawn(async move {
+        let mut catalog_task = tokio::spawn(async move {
             client_f
                 .request(
                     fp_f,
@@ -12039,7 +12068,7 @@ mod lan_route_tests {
         });
         let client_g = fixture.client.clone();
         let fp_g = fixture.host_fp.clone();
-        let feed_task = tokio::spawn(async move {
+        let mut feed_task = tokio::spawn(async move {
             client_g
                 .request(
                     fp_g,
@@ -12052,14 +12081,8 @@ mod lan_route_tests {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), cat_ready.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), feed_ready.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for_host(cat_ready, &mut catalog_task).await;
+        wait_for_host(feed_ready, &mut feed_task).await;
 
         let upgrade_started = Instant::now();
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
@@ -12092,8 +12115,8 @@ mod lan_route_tests {
             feed_err.message,
             "Remote route dropped; request was not replayed."
         );
-        let _ = cat_rel.send(());
-        let _ = feed_rel.send(());
+        cat_rel.send(()).unwrap();
+        feed_rel.send(()).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
