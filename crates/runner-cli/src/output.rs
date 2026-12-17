@@ -794,8 +794,26 @@ pub fn write_feed_events(
     Ok(())
 }
 
+pub fn attachment_summary(payload: &Value) -> String {
+    match payload["attachments"].as_array().map_or(0, Vec::len) {
+        0 => String::new(),
+        1 => " [1 attachment]".into(),
+        count => format!(" [{count} attachments]"),
+    }
+}
+
 fn event_text(event: &Value) -> String {
     let payload = event.get("payload").unwrap_or(&Value::Null);
+    if event["kind"] == "message" && payload["attachments"].is_array() {
+        let body = payload["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| clean_and_truncate(text, 72))
+            .unwrap_or_default();
+        return format!("{body}{}", attachment_summary(payload))
+            .trim()
+            .to_owned();
+    }
     for key in ["text", "message", "prompt", "question", "choice", "note"] {
         if let Some(value) = payload.get(key) {
             return cell_width(Some(value), 72);
@@ -1550,6 +1568,24 @@ mod tests {
             write_feed_events(&feed, false, false, &mut output).unwrap();
             assert_eq!(String::from_utf8(output).unwrap(), format!("{line}\n"));
         }
+    }
+
+    #[test]
+    fn mission_attachment_summaries_keep_paths_in_json_only() {
+        let file = json!({"kind":"file", "name":"report.log", "path":"/private/report.log"});
+        let feed = json!({"events":[
+            {"kind":"message","id":"1","payload":{"text":"","attachments":[file]}},
+            {"kind":"message","id":"2","payload":{"text":"Screens","attachments":[file,file]}}
+        ]});
+        let lines = feed_event_lines(&feed);
+        assert!(lines[0].ends_with("message  [1 attachment]"));
+        assert!(lines[1].ends_with("message  Screens [2 attachments]"));
+        assert!(!lines.join("").contains("report.log"));
+        let mut output = Vec::new();
+        write_feed_events(&feed, true, false, &mut output).unwrap();
+        let line = output.split(|b| *b == b'\n').next().unwrap();
+        let parsed: Value = serde_json::from_slice(line).unwrap();
+        assert_eq!(parsed["payload"]["attachments"][0], file);
     }
 
     #[test]

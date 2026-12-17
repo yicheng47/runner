@@ -123,6 +123,14 @@ impl EventLog {
     /// concurrent CLI processes safe: whichever of them gets the lock first
     /// also wins the lower ULID.
     pub fn append(&self, draft: EventDraft) -> Result<Event> {
+        self.append_with_retention(draft, || {})
+    }
+
+    pub(crate) fn append_with_retention(
+        &self,
+        draft: EventDraft,
+        retain: impl FnOnce(),
+    ) -> Result<Event> {
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -132,7 +140,7 @@ impl EventLog {
             .open(&self.path)?;
 
         file.lock_exclusive()?;
-        let result = self.append_locked(&file, draft);
+        let result = self.append_locked(&file, draft, retain);
         let unlock_res = file.unlock();
         let event = result?;
         unlock_res?;
@@ -170,14 +178,19 @@ impl EventLog {
         if file.try_lock_exclusive().is_err() {
             return Err(TryAppendError::Contended);
         }
-        let result = self.append_locked(&file, draft);
+        let result = self.append_locked(&file, draft, || {});
         let unlock_res = file.unlock();
         let event = result.map_err(TryAppendError::Failed)?;
         unlock_res.map_err(TryAppendError::from_io)?;
         Ok(event)
     }
 
-    fn append_locked(&self, file: &File, draft: EventDraft) -> Result<Event> {
+    fn append_locked(
+        &self,
+        file: &File,
+        draft: EventDraft,
+        retain: impl FnOnce(),
+    ) -> Result<Event> {
         // Repair any dangling non-newline tail from a prior crash *before*
         // reading the last id — otherwise `last_id_in_file` would treat the
         // partial fragment as the last event and we'd both seed a bogus floor
@@ -219,9 +232,14 @@ impl EventLog {
             // Partial-write rollback: truncate back to what we saw before the
             // write started. We still hold the lock, so no one else has grown
             // the file in the meantime.
-            let _ = file.set_len(pre_len);
+            if file.set_len(pre_len).is_err() {
+                // Rollback is uncertain. Keep any files the record could reference.
+                retain();
+            }
             return Err(e.into());
         }
+        // A later unlock error cannot undo the write.
+        retain();
         Ok(event)
     }
 

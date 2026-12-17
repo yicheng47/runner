@@ -1602,16 +1602,18 @@ Options:
 ```text
 Post a mission message
 
-Usage: runner msg post [OPTIONS] <TEXT>
+Usage: runner msg post [OPTIONS] [TEXT]
 
 Arguments:
-  <TEXT>
+  [TEXT]
 
 Options:
+      --image <PATH>       Save a PNG, JPEG, GIF or WebP image with the mission. Repeat to add more.
       --json               Print the tool result as exact JSON
+      --file <PATH>        Link a local file or save a supported image. Repeat to add more.
+  -q                       Print only result IDs
       --to <TO>            Address a roster handle; repeat for several recipients
       --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
-  -q                       Print only result IDs
       --as <FROM>          Attribute the message to this roster handle
   -h, --help               Print help
 ```

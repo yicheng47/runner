@@ -491,11 +491,17 @@ pub struct FeedEntry {
     pub content: FeedContent,
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum FeedContent {
     Message {
         text: String,
+        #[serde(rename = "attachmentCount", default, skip_serializing_if = "is_zero")]
+        attachment_count: usize,
     },
     Ask {
         question: String,

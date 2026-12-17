@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(in super::super) fn reveal_label() -> &'static str {
+pub(crate) fn reveal_label() -> &'static str {
     crate::i18n::text(if cfg!(target_os = "macos") {
         "ui.reveal_in_finder"
     } else if cfg!(windows) {
@@ -15,7 +15,7 @@ pub(in super::super) fn reveal_label() -> &'static str {
 /// Reveals `path` in the file manager; on Linux, which has no common call
 /// that selects a file, opens the folder holding it.
 #[cfg(not(windows))]
-pub(in super::super) fn reveal(path: PathBuf) -> Result<(), String> {
+pub(crate) fn reveal(path: PathBuf) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("open")
         .arg("-R")

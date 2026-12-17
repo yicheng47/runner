@@ -5690,6 +5690,7 @@ dependencies = [
  "curve25519-dalek",
  "fs2",
  "hostname",
+ "image",
  "libc",
  "log",
  "qrcode",

@@ -7,18 +7,27 @@ pub(super) async fn run_msg(
 ) -> Result<ToolResponse, CliError> {
     match command {
         MsgCommand::Post {
+            attachments,
             text,
             to,
             mission,
             from,
         } => {
             let mission_id = resolve_scoped_mission(client, mission.as_deref(), context).await?;
-            call(
-                client,
-                "mission_post",
-                mission_post_args(&mission_id, text, to, from.as_deref()),
-            )
-            .await
+            let mut args = mission_post_args(
+                &mission_id,
+                text.as_deref().unwrap_or_default(),
+                to,
+                from.as_deref(),
+            );
+            if !attachments.0.is_empty() {
+                args["attachments"] =
+                    serde_json::to_value(&attachments.0).map_err(|err| CliError {
+                        code: 1,
+                        message: format!("runner msg post: {err}"),
+                    })?;
+            }
+            call(client, "mission_post", args).await
         }
         MsgCommand::Read { .. } => unreachable!(),
     }

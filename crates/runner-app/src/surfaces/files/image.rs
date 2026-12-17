@@ -261,6 +261,16 @@ pub(crate) struct DecodedImage {
 }
 
 impl DecodedImage {
+    pub(crate) fn from_pixels(pixels: RgbaImage, size: u64) -> Self {
+        let (width, height) = pixels.dimensions();
+        Self {
+            width,
+            height,
+            size,
+            kind: DecodedImageKind::Raster(build_mip_chain(pixels)),
+        }
+    }
+
     pub(crate) fn is_animated(&self) -> bool {
         matches!(
             &self.kind,
@@ -867,18 +877,7 @@ pub(crate) fn decode_raster_image(
         return DecodeOutcome::Failed;
     };
     img.apply_orientation(orientation);
-    let rgba = img.into_rgba8();
-    let (w, h) = rgba.dimensions();
-    let levels = build_mip_chain(rgba);
-    if levels.is_empty() {
-        return DecodeOutcome::Failed;
-    }
-    DecodeOutcome::Ready(DecodedImage {
-        width: w,
-        height: h,
-        size: file_size,
-        kind: DecodedImageKind::Raster(levels),
-    })
+    DecodeOutcome::Ready(DecodedImage::from_pixels(img.into_rgba8(), file_size))
 }
 
 /// Drops `images` from every window's GPUI sprite atlas. When called without a
@@ -1911,6 +1910,10 @@ impl ImageCanvas {
             }
         };
         self.zoom_to_center(target, cx);
+    }
+
+    pub(crate) fn actual_size(&mut self, cx: &mut Context<Self>) {
+        self.zoom_to_center(ZoomMode::Custom(1.0), cx);
     }
 
     pub(crate) fn reset_fit(&mut self, cx: &mut Context<Self>) {

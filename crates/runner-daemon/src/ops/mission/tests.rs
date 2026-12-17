@@ -233,6 +233,7 @@ fn post_message_appends_broadcast_message() {
         tmp.path(),
         &conn,
         PostMessageInput {
+            attachments: vec![],
             mission_id: mission_id.clone(),
             from: None,
             text: "Heads up".into(),
@@ -265,6 +266,7 @@ fn post_message_appends_targeted_roster_message() {
         tmp.path(),
         &conn,
         PostMessageInput {
+            attachments: vec![],
             mission_id,
             from: None,
             text: "  Please review\n".into(),
@@ -296,6 +298,7 @@ fn post_message_uses_validated_roster_handle_as_sender() {
         tmp.path(),
         &conn,
         PostMessageInput {
+            attachments: vec![],
             mission_id: mission_id.clone(),
             from: Some("reviewer".into()),
             text: "Reviewed".into(),
@@ -309,6 +312,7 @@ fn post_message_uses_validated_roster_handle_as_sender() {
         tmp.path(),
         &conn,
         PostMessageInput {
+            attachments: vec![],
             mission_id,
             from: Some("missing".into()),
             text: "Nope".into(),
@@ -383,6 +387,7 @@ fn socket_posts_match_the_shared_resolver() {
             tmp.path(),
             &conn,
             PostMessageInput {
+                attachments: vec![],
                 mission_id: mission_id.clone(),
                 from: None,
                 text: text.into(),
@@ -732,6 +737,7 @@ fn post_message_rejects_unknown_target() {
         tmp.path(),
         &conn,
         PostMessageInput {
+            attachments: vec![],
             mission_id,
             from: None,
             text: "Hello?".into(),
@@ -757,6 +763,7 @@ fn post_message_rejects_human_target() {
         tmp.path(),
         &conn,
         PostMessageInput {
+            attachments: vec![],
             mission_id,
             from: None,
             text: "Echo".into(),
@@ -783,6 +790,7 @@ fn post_message_rejects_empty_or_whitespace_text() {
             tmp.path(),
             &conn,
             PostMessageInput {
+                attachments: vec![],
                 mission_id: mission_id.clone(),
                 from: None,
                 text: text.into(),
@@ -809,6 +817,7 @@ fn post_message_rejects_non_running_mission() {
         tmp.path(),
         &conn,
         PostMessageInput {
+            attachments: vec![],
             mission_id,
             from: None,
             text: "Too late".into(),
@@ -2489,6 +2498,7 @@ async fn mission_archive_and_log_ops_release_db_pool_before_router_unregister_an
         crate::daemon::block_on(mission_post_impl(
             &post_state,
             PostMessageInput {
+                attachments: vec![],
                 mission_id: post_mission,
                 from: None,
                 to: Default::default(),
@@ -2588,4 +2598,40 @@ async fn mission_archive_and_log_ops_release_db_pool_before_router_unregister_an
         let mut conn = state.db.get().unwrap();
         conn.trace(None);
     }
+}
+
+#[test]
+fn deleting_an_archived_mission_only_removes_managed_images() {
+    use runner_core::attachments::{items, test_png, AttachmentSource};
+    let pool = pool();
+    let mut conn = pool.get().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (crew, id) = start_message_test_mission(&mut conn, tmp.path());
+    let root = event_log::mission_dir(tmp.path(), Some(&crew), &id);
+    let image = tmp.path().join("proof.png");
+    let file = tmp.path().join("report.txt");
+    std::fs::write(&image, test_png()).unwrap();
+    std::fs::write(&file, "log").unwrap();
+    let event = post_message(
+        tmp.path(),
+        &conn,
+        PostMessageInput {
+            mission_id: id.clone(),
+            from: None,
+            text: String::new(),
+            to: Default::default(),
+            attachments: vec![
+                AttachmentSource::new(image.clone(), true),
+                AttachmentSource::new(file.clone(), false),
+            ],
+        },
+    )
+    .unwrap();
+    let saved = items(&event.payload).next().unwrap().path(&root).unwrap();
+    stop(&mut conn, tmp.path(), &id).unwrap();
+    assert_eq!(std::fs::read(&saved).unwrap(), test_png());
+    delete_archived(&mut conn, tmp.path(), &id).unwrap();
+    assert!(!saved.exists());
+    assert_eq!(std::fs::read(&image).unwrap(), test_png());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "log");
 }

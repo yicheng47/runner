@@ -131,7 +131,7 @@ impl MissionWorkspace {
     ) -> AnyElement {
         let roster = self.mission_composer_roster();
         let placeholder = self.presentation.composer_placeholder(&self.roster);
-        let disabled = self.mission_composer_roster().is_empty() || self.composer_posting;
+        let disabled = self.mission_composer_roster().is_empty() || self.composer.posting;
         self.composer_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, cx);
             input.set_disabled(disabled, cx);
@@ -143,8 +143,10 @@ impl MissionWorkspace {
         };
         let picker_open = !options.is_empty();
         let targets = self.composer.targets.clone();
-        let posting = self.composer_posting;
-        let can_send = !disabled && !self.composer.draft.trim().is_empty();
+        let posting = self.composer.posting;
+        let can_send = !disabled
+            && !self.composer.preparing
+            && (!self.composer.draft.trim().is_empty() || !self.composer.items.is_empty());
         let root = cx.entity();
         let anchor_root = root.clone();
         let target_root = root.clone();
@@ -154,71 +156,90 @@ impl MissionWorkspace {
             .id("mission-composer-field")
             .relative()
             .flex()
-            .items_center()
-            .gap_3()
+            .flex_col()
+            .gap_2()
             .rounded_lg()
             .border_1()
             .border_color(theme::border())
             .bg(theme::panel())
             .px_4()
             .py_3()
-            .children(targets.into_iter().map(|target| {
-                let clear_root = target_root.clone();
-                let clear_target = target.clone();
-                div()
-                    .id(SharedString::from(format!(
-                        "mission-composer-target-{target}"
-                    )))
-                    .flex_none()
-                    .rounded_sm()
-                    .bg(theme::with_alpha(theme::accent(), 0.15))
-                    .px_1()
-                    .py(rems(2. / 16.))
-                    .cursor_pointer()
-                    .font_family(theme::UI_MONOSPACE_FONT)
-                    .text_size(theme::text_ui())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::accent())
-                    .on_click(move |_, window, cx| {
-                        clear_root.update(cx, |this, cx| {
-                            this.clear_mission_composer_target(&clear_target, window, cx)
-                        });
-                    })
-                    .child(format!("@{target}"))
-            }))
-            .child(div().min_w(px(0.)).flex_1().child(input))
+            .on_key_down(cx.listener(Self::on_attachment_tab))
+            .children(self.render_draft_tray(cx))
             .child(
                 div()
-                    .id("mission-composer-send")
-                    .flex_none()
-                    .rounded_md()
-                    .bg(theme::accent())
-                    .map(|element| {
-                        #[cfg(test)]
-                        let element = crate::theme_snapshot::record_fill("MISSION_ACCENT", element);
-                        element
-                    })
-                    .px_3()
-                    .py_1()
-                    .opacity(if can_send { 1. } else { 0.5 })
-                    .cursor(if can_send {
-                        CursorStyle::PointingHand
-                    } else {
-                        CursorStyle::OperationNotAllowed
-                    })
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(theme::text_ui())
-                    .text_color(theme::accent_ink())
-                    .on_click(move |_, window, cx| {
-                        send_root.update(cx, |this, cx| {
-                            this.post_current_mission_composer(window, cx)
-                        });
-                    })
-                    .child(if posting {
-                        crate::i18n::text("ui.sending")
-                    } else {
-                        crate::i18n::text("ui.send")
-                    }),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(targets.into_iter().map(|target| {
+                        let clear_root = target_root.clone();
+                        let clear_target = target.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "mission-composer-target-{target}"
+                            )))
+                            .flex_none()
+                            .rounded_sm()
+                            .bg(theme::with_alpha(theme::accent(), 0.15))
+                            .px_1()
+                            .py(rems(2. / 16.))
+                            .cursor_pointer()
+                            .font_family(theme::UI_MONOSPACE_FONT)
+                            .text_size(theme::text_ui())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::accent())
+                            .on_click(move |_, window, cx| {
+                                clear_root.update(cx, |this, cx| {
+                                    this.clear_mission_composer_target(&clear_target, window, cx)
+                                });
+                            })
+                            .child(format!("@{target}"))
+                    }))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .key_context("MissionComposer")
+                            .capture_action(cx.listener(Self::paste_attachments))
+                            .child(input),
+                    )
+                    .children(
+                        (!self.client.is_remote()).then(|| self.attach_files_button(disabled, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("mission-composer-send")
+                            .flex_none()
+                            .rounded_md()
+                            .bg(theme::accent())
+                            .map(|element| {
+                                #[cfg(test)]
+                                let element =
+                                    crate::theme_snapshot::record_fill("MISSION_ACCENT", element);
+                                element
+                            })
+                            .px_3()
+                            .py_1()
+                            .opacity(if can_send { 1. } else { 0.5 })
+                            .cursor(if can_send {
+                                CursorStyle::PointingHand
+                            } else {
+                                CursorStyle::OperationNotAllowed
+                            })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(theme::text_ui())
+                            .text_color(theme::accent_ink())
+                            .on_click(move |_, window, cx| {
+                                send_root.update(cx, |this, cx| {
+                                    this.post_current_mission_composer(window, cx)
+                                });
+                            })
+                            .child(if posting {
+                                crate::i18n::text("ui.sending")
+                            } else {
+                                crate::i18n::text("ui.send")
+                            }),
+                    ),
             )
             .child(
                 canvas(
@@ -257,6 +278,7 @@ impl MissionWorkspace {
             .px(rems(40. / 16.))
             .pt(rems(14. / 16.))
             .pb_5()
+            .children(self.attachment_notice())
             .child(field)
             .into_any_element()
     }
@@ -268,7 +290,7 @@ impl MissionWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.composer_posting
+        if self.composer.posting
             || self.secondary_state(cx).secondary
             || self.composer_input.read(cx).is_composing()
         {
@@ -313,7 +335,7 @@ impl MissionWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.composer_posting
+        if self.composer.posting
             || self.secondary_state(cx).secondary
             || self.composer_input.read(cx).is_composing()
         {
@@ -335,7 +357,7 @@ impl MissionWorkspace {
         cx: &mut Context<Self>,
     ) {
         if self.mission_composer_roster().is_empty()
-            || self.composer_posting
+            || self.composer.posting
             || self.secondary_state(cx).secondary
         {
             return;
@@ -350,7 +372,7 @@ impl MissionWorkspace {
 
     fn post_current_mission_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.draft.trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() && self.composer.items.is_empty() {
             return;
         }
         self.post_mission_composer(
@@ -372,13 +394,15 @@ impl MissionWorkspace {
         let Some(mission_id) = self.mission_id.clone() else {
             return;
         };
-        if !self.remote_supports(&["post"])
+        if self.composer.preparing
+            || (post.text.trim().is_empty() && self.composer.items.is_empty())
+            || !self.remote_supports(&["post"])
             || (self.client.is_remote()
                 && !self
                     .mission_view()
                     .is_some_and(|mission| mission.status == MissionStatus::Running))
             || self.mission_composer_roster().is_empty()
-            || self.composer_posting
+            || self.composer.posting
             || self.secondary_state(cx).secondary
         {
             return;
@@ -416,36 +440,46 @@ impl MissionWorkspace {
         }) {
             return;
         }
-        self.composer_posting = true;
+        let items = self.composer.items.clone();
+        self.composer.posting = true;
         if !self.client.is_remote() {
             self.composer_input
                 .update(cx, |input, input_cx| input.set_disabled(true, input_cx));
         }
         cx.notify();
-        let generation = self.generation;
         let core = self.client.clone();
         let guard = core.clone();
+        let submitted = mission_id.clone();
         let task = cx.background_spawn(async move {
             core.post(
-                mission_id.clone(),
+                submitted,
                 resolved.recipients.as_slice().to_vec(),
                 resolved.text,
+                items.iter().map(|item| item.source.clone()).collect(),
             )
-            .map(|_| mission_id)
             .map_err(|error| error.to_string())
         });
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                let current = result
-                    .as_ref()
-                    .ok()
-                    .is_some_and(|mission_id| this.is_current(mission_id, generation))
-                    || result.is_err() && this.generation == generation;
-                if !current || !guard.valid() {
+                if !guard.valid() {
                     return;
                 }
-                this.composer_posting = false;
+                if this.mission_id.as_deref() != Some(&mission_id) {
+                    match result {
+                        Ok(()) => {
+                            this.drafts.remove(&mission_id);
+                        }
+                        Err(error) => {
+                            if let Some(draft) = this.drafts.get_mut(&mission_id) {
+                                draft.posting = false;
+                                draft.errors = vec![error];
+                            }
+                        }
+                    }
+                    return;
+                }
+                this.composer.posting = false;
                 if !guard.is_remote() {
                     this.composer_input.update(cx, |input, input_cx| {
                         input.set_disabled(this.roster.is_empty(), input_cx)
@@ -464,10 +498,12 @@ impl MissionWorkspace {
                         );
                     }
                 }
-                this.composer_input
-                    .read(cx)
-                    .focus_handle()
-                    .focus(window, cx);
+                if this.active {
+                    this.composer_input
+                        .read(cx)
+                        .focus_handle()
+                        .focus(window, cx);
+                }
                 cx.notify();
             });
         })

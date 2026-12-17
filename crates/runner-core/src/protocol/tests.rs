@@ -463,7 +463,14 @@ record!(CustomFlagsValidationError { code, message });
 record!(OverrideValidationError { code, message });
 variant!(PermissionMode => Self::Default);
 variant!(Recipients => Self::new(vec!["coder".into(), "qa".into()]));
+use crate::attachments::AttachmentSource;
+record!(AttachmentSource {
+    path,
+    name,
+    require_image
+});
 record!(PostMessageInput {
+    attachments,
     mission_id,
     from,
     text,

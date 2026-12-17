@@ -2109,3 +2109,109 @@ fn cross_mission_writes_are_refused_by_built_cli_with_title_and_offline_id_fallb
     assert_eq!(other_appended.from, "human");
     assert_eq!(other_appended.payload["text"], "from-person");
 }
+
+#[test]
+fn mission_attachments_match_direct_and_daemon_posts() {
+    use runner_core::attachments::{items, test_png};
+    use runner_core::event_log::{mission_dir, EventLog};
+
+    let mut fixture = Fixture::new();
+    let mission = "mission-running";
+    let root = mission_dir(&fixture.data, Some(CREW), mission);
+    let log = EventLog::open(&root).unwrap();
+    std::fs::copy(
+        fixture.log.parent().unwrap().join("roster.json"),
+        root.join("roster.json"),
+    )
+    .unwrap();
+    let png = "测试 shot.png";
+    let file = "window state.log";
+    std::fs::write(fixture.directory.join(png), test_png()).unwrap();
+    std::fs::write(fixture.directory.join(file), "first").unwrap();
+    fixture.start();
+    let mut payloads = Vec::new();
+    for inside in [true, false] {
+        let mut command = fixture.command(inside);
+        if inside {
+            command
+                .env("RUNNER_MISSION_ID", mission)
+                .env("RUNNER_EVENT_LOG", log.path());
+        }
+        command.args([
+            "msg", "post", "--file", file, "--image", png, "--to", "reviewer", "--file", png,
+        ]);
+        if !inside {
+            command.args(["--mission", mission, "--as", "coder"]);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = log.read_from(0).unwrap();
+        let event = &events
+            .iter()
+            .rev()
+            .find(|e| e.event.kind == runner_core::EventKind::Message)
+            .unwrap()
+            .event;
+        assert_eq!(event.from, "coder");
+        assert_eq!(event.recipients(), &["reviewer"]);
+        assert_eq!(event.payload["text"], "");
+        let entries: Vec<_> = items(&event.payload).collect();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name(), file);
+        assert_eq!(entries[1].name(), png);
+        assert_eq!(entries[2].name(), png);
+        let mut payload = event.payload.clone();
+        for i in [1, 2] {
+            let saved = entries[i].path(&root).unwrap();
+            assert_eq!(std::fs::read(saved).unwrap(), test_png());
+            payload["attachments"][i]["path"] = "snapshot".into();
+        }
+        payloads.push(payload);
+    }
+    assert_eq!(payloads[0], payloads[1]);
+    std::fs::remove_file(fixture.directory.join(file)).unwrap();
+    let output = fixture
+        .command(true)
+        .current_dir(&fixture.home)
+        .env("RUNNER_MISSION_ID", mission)
+        .env("RUNNER_HANDLE", "reviewer")
+        .env("RUNNER_EVENT_LOG", log.path())
+        .args(["msg", "read", "--from", "coder"])
+        .output()
+        .unwrap();
+    let read = String::from_utf8(output.stdout).unwrap();
+    assert!(read.contains("window state.log [missing]"), "{read}");
+    assert!(read.contains(" (3×2)\n  id:"), "{read}");
+    assert!(
+        read.contains(root.join("attachments").to_str().unwrap()),
+        "{read}"
+    );
+    let rejected = fixture
+        .command(false)
+        .args([
+            "msg",
+            "post",
+            "--mission",
+            mission,
+            "--image",
+            png,
+            "--file",
+            file,
+            "invalid",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert_eq!(
+        log.read_from(0)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event.kind == runner_core::EventKind::Message)
+            .count(),
+        2
+    );
+}

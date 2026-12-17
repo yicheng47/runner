@@ -83,6 +83,7 @@ impl Fixture {
         crate::daemon::block_on(super::super::mission_post_impl(
             &self.state,
             PostMessageInput {
+                attachments: vec![],
                 mission_id: "m".into(),
                 from: None,
                 to: target.map(str::to_owned).into(),

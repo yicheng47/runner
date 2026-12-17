@@ -637,10 +637,10 @@ fn resolve_pending_question(log: &EventLog, question_id: &str) -> Result<String>
 fn prepare_post_message(
     app_data_dir: &Path,
     conn: &Connection,
-    input: PostMessageInput,
+    input: &PostMessageInput,
 ) -> Result<(std::path::PathBuf, EventDraft)> {
     let text = input.text.trim().to_string();
-    if text.is_empty() {
+    if text.is_empty() && input.attachments.is_empty() {
         return Err(Error::msg("mission message text must not be empty"));
     }
 
@@ -665,7 +665,7 @@ fn prepare_post_message(
     let mut draft = EventDraft::message(
         mission.crew_id.as_deref(),
         mission.id,
-        input.from.unwrap_or_else(|| "human".to_owned()),
+        input.from.clone().unwrap_or_else(|| "human".to_owned()),
         None,
         resolved.text,
     );
@@ -679,9 +679,13 @@ fn post_message(
     conn: &Connection,
     input: PostMessageInput,
 ) -> Result<runner_core::model::Event> {
-    let (mission_dir, draft) = prepare_post_message(app_data_dir, conn, input)?;
+    let (mission_dir, draft) = prepare_post_message(app_data_dir, conn, &input)?;
     let log = EventLog::open(&mission_dir)?;
-    Ok(log.append(draft)?)
+    Ok(runner_core::attachments::append(
+        &log,
+        draft,
+        &input.attachments,
+    )?)
 }
 
 pub async fn mission_post_impl(
@@ -690,12 +694,16 @@ pub async fn mission_post_impl(
 ) -> Result<runner_core::model::Event> {
     let (mission_dir, draft) = {
         let conn = state.db.get()?;
-        prepare_post_message(&state.app_data_dir, &conn, input)?
+        prepare_post_message(&state.app_data_dir, &conn, &input)?
     };
     #[cfg(test)]
     note_log_open_stage(&mission_dir);
     let log = EventLog::open(&mission_dir)?;
-    Ok(log.append(draft)?)
+    Ok(runner_core::attachments::append(
+        &log,
+        draft,
+        &input.attachments,
+    )?)
 }
 
 pub async fn mission_start_impl(

@@ -418,6 +418,10 @@ impl gpui::Render for MissionComposerInputTest {
             .child(self.workspace.update(cx, |workspace, cx| {
                 workspace.render_mission_composer(window, cx)
             }))
+            .children(
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.render_attachment_viewer(cx)),
+            )
     }
 }
 
@@ -4881,7 +4885,7 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
                     input.reset("Keep this draft while covered", cx)
                 });
                 workspace.on_mission_composer_key_down("enter", false, window, cx);
-                assert!(!workspace.composer_posting);
+                assert!(!workspace.composer.posting);
                 assert_eq!(workspace.composer.draft, "Keep this draft while covered");
             })
         })
@@ -11177,4 +11181,288 @@ fn mission_open_and_grid_hint_never_block_main_thread_1626() {
         .unwrap();
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
+}
+
+#[test]
+fn mission_attachment_drafts_survive_switches_and_only_the_sent_draft_clears() {
+    let (_temp, mut cx, _host, workspace) = mission_workspace_test();
+    workspace.update(&mut cx, |workspace, _| {
+        workspace.prepare_mission("m1".into());
+        workspace.composer = ComposerState {
+            draft: "first".into(),
+            targets: vec!["qa".into()],
+            posting: true,
+            ..Default::default()
+        };
+        workspace.prepare_mission("m2".into());
+        assert!(workspace.composer.draft.is_empty());
+        workspace.composer.draft = "second".into();
+        workspace.prepare_mission("m1".into());
+        assert_eq!(workspace.composer.draft, "first");
+        assert!(workspace.composer.posting);
+        assert_eq!(workspace.composer.targets, ["qa"]);
+        workspace.composer = ComposerState::default();
+        workspace.prepare_mission("m2".into());
+        assert_eq!(workspace.composer.draft, "second");
+        workspace.prepare_mission("m1".into());
+        assert_eq!(workspace.composer, ComposerState::default());
+    });
+}
+
+fn attachment_mission() -> Mission {
+    Mission {
+        id: "unregistered".into(),
+        crew_id: None,
+        project_id: None,
+        title: "Test".into(),
+        status: MissionStatus::Running,
+        goal_override: None,
+        cwd: None,
+        started_at: Utc::now(),
+        stopped_at: None,
+        pinned_at: None,
+        archived_at: None,
+        linked_chat: None,
+    }
+}
+
+#[test]
+fn mission_attachment_paste_shortcut_prefers_files_then_pixels_then_text() {
+    use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat};
+
+    let (temp, cx, host, workspace) = mission_workspace_test();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(cx, &Default::default(), Default::default(), false)
+    });
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    workspace.update(&mut visual, |workspace, _| {
+        workspace.mission_id = Some("unregistered".into());
+        workspace.mission = Some(attachment_mission());
+    });
+    let paste = crate::keymap::platform_default("cmd-v");
+    let file = temp.path().join("1 test image.png");
+    let png = runner_core::attachments::test_png();
+    std::fs::write(&file, &png).unwrap();
+    let image = Image::from_bytes(ImageFormat::Png, png);
+    let mut clipboard = ClipboardItem::new_string("1 test image.png".into());
+    clipboard.entries.push(ClipboardEntry::Image(image.clone()));
+    clipboard
+        .entries
+        .push(ClipboardEntry::ExternalPaths(ExternalPaths(
+            [file.clone()].into_iter().collect(),
+        )));
+    visual.write_to_clipboard(clipboard);
+    visual.simulate_keystrokes(&paste);
+    visual.run_until_parked();
+    workspace.read_with(&visual, |w, cx| {
+        assert_eq!(w.composer_input.read(cx).text(), "");
+        assert_eq!(w.composer.items.len(), 1);
+        assert_eq!(w.composer.items[0].source.path, file);
+    });
+
+    visual.write_to_clipboard(ClipboardItem::new_image(&image));
+    visual.simulate_keystrokes(&paste);
+    visual.run_until_parked();
+    let path = file.to_string_lossy().into_owned();
+    visual.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+    visual.simulate_keystrokes(&paste);
+    visual.run_until_parked();
+    workspace.read_with(&visual, |w, cx| {
+        assert_eq!(w.composer_input.read(cx).text(), path);
+        assert_eq!(w.composer.items.len(), 2);
+        assert!(w.composer.items[1].source.require_image);
+    });
+}
+
+#[test]
+fn mission_attachment_paste_keeps_selection_and_failed_send_keeps_the_draft() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, cx, host, workspace) = mission_workspace_test();
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    workspace.update(&mut visual, |workspace, _| {
+        workspace.mission_id = Some("unregistered".into());
+        workspace.mission = Some(attachment_mission());
+        workspace.composer.targets.push("reviewer".into());
+    });
+    let file = temp
+        .path()
+        .join("window state from the long running mission.log");
+    std::fs::write(&file, "ok").unwrap();
+    visual.simulate_input("abc");
+    visual.simulate_keystrokes("shift-left");
+    visual.write_to_clipboard(
+        gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+            [file.clone()].into_iter().collect(),
+        ))
+        .into(),
+    );
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    crate::theme_snapshot::assert_text(&mut visual, "MISSION_FILE_LINK", theme::faint());
+    let link = visual.debug_bounds("MISSION_FILE_LINK").unwrap();
+    let name = visual.debug_bounds("MISSION_FILE_NAME").unwrap();
+    assert_eq!(link.left(), name.left());
+    assert_eq!(link.size, gpui::size(px(12.), px(12.)));
+    let suffix = visual.debug_bounds("MISSION_FILE_SUFFIX").unwrap();
+    let button = visual.debug_bounds("MISSION_FILE_REMOVE").unwrap();
+    assert_eq!(button.size, gpui::size(px(20.), px(20.)));
+    assert!(suffix.size.width > px(0.) && suffix.right() <= button.left());
+    workspace.read_with(&visual, |w, _| {
+        assert_eq!(w.composer.items.len(), 1);
+        assert_eq!(w.composer.draft, "abc");
+        assert_eq!(w.composer.items[0].source.path, file);
+        assert_eq!(w.composer.targets, ["reviewer"]);
+    });
+    visual.write_to_clipboard(gpui::ClipboardItem::new_string("X".into()));
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    let before = workspace.read_with(&visual, |w, _| w.composer.clone());
+    assert_eq!(before.draft, "abX");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    workspace.read_with(&visual, |w, _| assert_eq!(w.composer, before));
+    visual.simulate_keystrokes("tab");
+    visual.update(|window, cx| {
+        assert!(workspace.read(cx).remove_attachment_focus[0].is_focused(window));
+    });
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let w = workspace.read(cx);
+        assert!(w.composer.items.is_empty());
+        assert_eq!(w.composer.draft, "abX");
+        assert_eq!(w.composer.targets, ["reviewer"]);
+        assert!(w.composer_input.read(cx).focus_handle().is_focused(window));
+    });
+}
+
+#[test]
+fn mission_attachment_tab_reaches_wrapped_items_and_preserves_mention_completion() {
+    let (temp, cx, host, workspace) = mission_workspace_test();
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    workspace.update(&mut visual, |w, _| {
+        w.mission_id = Some("unregistered".into());
+        w.mission = Some(attachment_mission());
+    });
+    let files = (0..8).map(|i| {
+        let path = temp.path().join(format!("file-{i}.log"));
+        std::fs::write(&path, "test").unwrap();
+        path
+    });
+    visual.write_to_clipboard(
+        gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(files.collect())).into(),
+    );
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    visual.simulate_input("@rev");
+    visual.simulate_keystrokes("tab");
+    visual.update(|window, cx| {
+        let w = workspace.read(cx);
+        assert_eq!(w.composer.targets, ["reviewer"]);
+        assert!(w.composer_input.read(cx).focus_handle().is_focused(window));
+    });
+    visual.simulate_keystrokes("shift-tab");
+    visual.update(|window, cx| {
+        let w = workspace.read(cx);
+        assert!(w.remove_attachment_focus[7].is_focused(window));
+        assert!(w.attachment_tray_scroll.offset().y < px(0.));
+    });
+    visual.simulate_keystrokes("tab tab tab");
+    visual.update(|window, cx| {
+        let w = workspace.read(cx);
+        assert!(w.remove_attachment_focus[1].is_focused(window));
+        assert_eq!(w.attachment_tray_scroll.offset().y, px(0.));
+    });
+    visual.simulate_keystrokes("space");
+    visual.update(|window, cx| {
+        let w = workspace.read(cx);
+        assert_eq!(w.composer.items.len(), 7);
+        assert_eq!(w.composer.items[1].source.name, "file-2.log");
+        assert_eq!(w.composer.targets, ["reviewer"]);
+        assert!(w.composer_input.read(cx).focus_handle().is_focused(window));
+    });
+}
+
+#[test]
+fn mission_attachment_viewer_reaches_hidden_images_and_returns_to_the_strip() {
+    use runner_core::attachments::{append, test_png, AttachmentSource};
+    let (temp, mut cx, host, workspace) = mission_workspace_test();
+    let mission = attachment_mission();
+    let dir = runner_core::event_log::mission_dir(temp.path(), None, &mission.id);
+    let log = runner_core::EventLog::open(&dir).unwrap();
+    let png = temp.path().join("shot.png");
+    let file = temp.path().join("note.txt");
+    std::fs::write(&png, test_png()).unwrap();
+    std::fs::write(&file, "note").unwrap();
+    let mut sources = vec![AttachmentSource::new(file, false); 5];
+    sources[0] = AttachmentSource::new(png.clone(), true);
+    sources[4] = AttachmentSource::new(png, true);
+    let post = append(
+        &log,
+        runner_core::EventDraft::message(None, &mission.id, "qa", None, ""),
+        &sources,
+    )
+    .unwrap();
+    workspace.update(&mut cx, |workspace, _| {
+        workspace.mission_id = Some(mission.id.clone());
+        workspace.mission = Some(mission);
+        workspace.events = vec![post];
+        workspace.rebuild_event_projection();
+    });
+    host.update(&mut cx, |host, _, cx| {
+        host.show_feed = true;
+        cx.notify();
+    })
+    .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 4").is_none());
+    let first = visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0").unwrap();
+    let composer = workspace.read_with(&visual, |w, cx| {
+        w.composer_input.read(cx).focus_handle().clone()
+    });
+    assert!(visual.update(|window, _| composer.is_focused(window)));
+    visual.simulate_click(first.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    for (viewer, frame, boundary) in [
+        (
+            "MISSION_ATTACHMENT_VIEWER 0",
+            "MISSION_IMAGE_FRAME 0",
+            "left",
+        ),
+        (
+            "MISSION_ATTACHMENT_VIEWER 1",
+            "MISSION_IMAGE_FRAME 1",
+            "right",
+        ),
+    ] {
+        if boundary == "right" {
+            visual.simulate_keystrokes("right");
+            visual.run_until_parked();
+        }
+        assert!(visual.debug_bounds(viewer).is_some());
+        let zoom = visual.debug_bounds("IMAGE_ZOOM_IN").unwrap();
+        visual.simulate_click(zoom.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("IMAGE_ZOOM_FIT 125%").is_some());
+        visual.simulate_keystrokes(boundary);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("IMAGE_ZOOM_FIT 125%").is_some());
+        let current = visual.debug_bounds(frame).unwrap();
+        visual.simulate_click(current.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("IMAGE_ZOOM_FIT 125%").is_some());
+    }
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_eq!(
+        visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0"),
+        Some(first)
+    );
+    assert!(visual.update(|window, _| composer.is_focused(window)));
+    let more = visual.debug_bounds("MISSION_ATTACHMENT_MORE").unwrap();
+    visual.simulate_click(more.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("MISSION_ATTACHMENT_MORE").is_none());
+    assert!(visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 4").is_some());
 }

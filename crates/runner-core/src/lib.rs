@@ -3,6 +3,7 @@
 
 pub mod addressing;
 pub mod app_paths;
+pub mod attachments;
 pub mod cli_install;
 pub mod command_install;
 pub mod companion;

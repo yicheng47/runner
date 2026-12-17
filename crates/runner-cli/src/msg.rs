@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 
+use runner_core::attachments::{self, Attachment, AttachmentSource};
 use runner_core::event_log::{EventLog, LogEntry};
 use runner_core::model::{Event, EventDraft, EventKind, SignalType};
 use runner_core::protocol::MissionReadCursor;
@@ -8,7 +9,7 @@ use crate::{env, roster};
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 
-pub fn post(env: &env::MissionEnv, text: &str, to: &[String]) -> i32 {
+pub fn post(env: &env::MissionEnv, text: &str, to: &[String], sources: &[AttachmentSource]) -> i32 {
     if text.len() > MAX_MESSAGE_BYTES {
         let size_kb = text.len().div_ceil(1024);
         eprintln!(
@@ -28,6 +29,15 @@ pub fn post(env: &env::MissionEnv, text: &str, to: &[String]) -> i32 {
             return 1;
         }
     };
+    if !sources.is_empty() && !handles.contains(&env.handle) {
+        eprintln!("runner msg post: sender is not on the mission roster");
+        return 1;
+    }
+    let text = if sources.is_empty() {
+        text
+    } else {
+        text.trim()
+    };
     let resolved = match runner_core::addressing::resolve(text, to, &handles) {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -43,6 +53,14 @@ pub fn post(env: &env::MissionEnv, text: &str, to: &[String]) -> i32 {
         );
         return 2;
     };
+    if !sources.is_empty()
+        && (mission_dir.file_name().and_then(|name| name.to_str()) != Some(&env.mission_id)
+            || env.event_log.file_name()
+                != Some(std::ffi::OsStr::new(runner_core::EVENTS_FILENAME)))
+    {
+        eprintln!("runner msg post: event log does not match the caller's mission");
+        return 1;
+    }
     let log = match EventLog::open(mission_dir) {
         Ok(l) => l,
         Err(e) => {
@@ -60,7 +78,7 @@ pub fn post(env: &env::MissionEnv, text: &str, to: &[String]) -> i32 {
         signal_type: None,
         payload: serde_json::json!({ "text": resolved.text }),
     };
-    match log.append(draft) {
+    match attachments::append(&log, draft, sources) {
         Ok(_ev) => 0,
         Err(e) => {
             eprintln!("runner: append failed: {e}");
@@ -286,6 +304,25 @@ impl ReadBatch {
                 recipient_label(event),
                 event.payload["text"].as_str().unwrap_or("")
             )?;
+            for item in attachments::items(&event.payload) {
+                let (kind, dimensions) = match &item {
+                    Attachment::Image { width, height, .. } => {
+                        ("image", format!(" ({width}×{height})"))
+                    }
+                    Attachment::File { .. } => ("file", String::new()),
+                };
+                let path = item.path(log.path().parent().unwrap());
+                let missing = if path.as_ref().is_some_and(|p| p.is_file()) {
+                    ""
+                } else {
+                    " [missing]"
+                };
+                let label = path
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or_else(|| item.name());
+                writeln!(output, "  {kind}: {label}{dimensions}{missing}")?;
+            }
             writeln!(output, "  id: {}", event.id)?;
         }
         if !self.digest.is_empty() {
@@ -297,18 +334,17 @@ impl ReadBatch {
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                let preview: String = line.chars().take(120).collect();
+                let mut preview: String = line.chars().take(120).collect();
+                if line.chars().count() > 120 {
+                    preview.push('…');
+                }
+                preview.push_str(&crate::output::attachment_summary(&event.payload));
                 writeln!(
                     output,
-                    "  @{} -> @{}: {}{}",
+                    "  @{} -> @{}: {}",
                     event.from,
                     recipient_label(event),
-                    preview,
-                    if line.chars().count() > 120 {
-                        "…"
-                    } else {
-                        ""
-                    }
+                    preview.trim_start()
                 )?;
             }
         }
@@ -600,5 +636,42 @@ mod tests {
         let batch = capture(&log, "coder", None, false, None, None).unwrap();
         assert!(batch.print_and_ack(&log, &env, &mut Broken).is_err());
         assert_eq!(log.read_from(0).unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn digest_is_count_only_and_full_reads_mark_missing_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = EventLog::open(tmp.path()).unwrap();
+        let env = env::MissionEnv {
+            crew_id: None,
+            mission_id: "m".into(),
+            handle: "coder".into(),
+            event_log: log.path().into(),
+        };
+        let mut draft = EventDraft::message(None, "m", "qa", Some("reviewer".into()), "");
+        draft.payload["attachments"] = serde_json::json!([{"kind":"file","name":"private.log","path":tmp.path().join("private.log")}]);
+        log.append(draft).unwrap();
+        let mut draft = EventDraft::message(None, "m", "qa", Some("coder".into()), "");
+        std::fs::create_dir(tmp.path().join("attachments")).unwrap();
+        draft.payload["attachments"] = serde_json::json!([{"kind":"image","name":"shot.png","path":"attachments/A.png","media_type":"image/png","bytes":100,"width":17,"height":20}]);
+        log.append(draft).unwrap();
+        let mut out = Vec::new();
+        capture(&log, "coder", None, false, None, None)
+            .unwrap()
+            .print_and_ack(&log, &env, &mut out)
+            .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("A.png (17×20) [missing]\n  id:"));
+        assert!(output.contains("@qa -> @reviewer: [1 attachment]"));
+        assert!(!output.contains("private.log"));
+        assert!(capture(&log, "coder", None, false, None, None)
+            .unwrap()
+            .messages
+            .is_empty());
     }
 }

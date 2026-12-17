@@ -14,6 +14,11 @@ pub(crate) struct ComposerState {
     pub targets: Vec<String>,
     pub picker_dismissed: bool,
     pub active_index: usize,
+    pub items: Vec<super::attachments::DraftItem>,
+    pub pending: Vec<super::attachments::Incoming>,
+    pub preparing: bool,
+    pub posting: bool,
+    pub errors: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,9 +92,9 @@ pub(crate) fn update_draft(state: &ComposerState, draft: String, caret: usize) -
     ComposerState {
         draft,
         caret,
-        targets: state.targets.clone(),
         picker_dismissed: stayed_in_mention && state.picker_dismissed,
         active_index: 0,
+        ..state.clone()
     }
 }
 
@@ -116,7 +121,9 @@ pub(crate) fn select_target(state: &ComposerState, handle: String) -> KeyTransit
             draft,
             caret: range.start + text.len(),
             targets,
-            ..ComposerState::default()
+            active_index: 0,
+            picker_dismissed: false,
+            ..state.clone()
         },
         edit: Some(DraftEdit { range, text }),
         prevent_default: true,
@@ -175,7 +182,10 @@ pub(crate) fn key_down(
             state: state.clone(),
             edit: None,
             prevent_default: true,
-            post: (!trimmed.is_empty()).then(|| ComposerPost {
+            post: (!state.preparing
+                && !state.posting
+                && (!trimmed.is_empty() || !state.items.is_empty()))
+            .then(|| ComposerPost {
                 text: trimmed.to_owned(),
                 to: runner_core::Recipients::new(state.targets.clone()),
             }),

@@ -150,6 +150,8 @@ impl MissionWorkspace {
         }
         if host_changed {
             self.presentation.clear_presentations();
+            self.drafts.clear();
+            self.composer = Default::default();
         }
         let mut restored = false;
         if changed {
@@ -181,9 +183,13 @@ impl MissionWorkspace {
             } else {
                 self.generation += 1;
                 self.active = false;
+                self.switch_draft(None);
                 self.mission_id = None;
                 self.remote_feed_history_loaded = false;
             }
+        }
+        if changed || host_changed {
+            self.restore_draft_input(cx);
         }
         if !self.presentation.is_remote() {
             return;
@@ -193,7 +199,7 @@ impl MissionWorkspace {
             self.stopping = false;
             self.resuming = false;
             self.archiving = false;
-            self.composer_posting = false;
+            self.composer.posting = false;
             self.submitting_asks.clear();
             self.slot_actions.clear();
         }
@@ -452,8 +458,15 @@ fn remote_event(mission: &str, entry: &FeedEntry) -> Option<Event> {
         .ok()?
         .with_timezone(&chrono::Utc);
     let (kind, signal_type, payload) = match &entry.content {
-        FeedContent::Message { text } => {
-            (EventKind::Message, None, serde_json::json!({"text": text}))
+        FeedContent::Message {
+            text,
+            attachment_count,
+        } => {
+            let mut payload = serde_json::json!({"text":text});
+            if *attachment_count > 0 {
+                payload["attachment_count"] = serde_json::json!(attachment_count);
+            }
+            (EventKind::Message, None, payload)
         }
         FeedContent::Ask {
             question,

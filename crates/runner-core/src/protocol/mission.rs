@@ -248,6 +248,8 @@ pub struct PostSignalInput {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PostMessageInput {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::AttachmentSource>,
     pub mission_id: String,
     /// Omit for the person at the app; otherwise a mission roster handle.
     #[serde(default)]
@@ -256,6 +258,17 @@ pub struct PostMessageInput {
     /// One handle, several handles, or none for a crew-wide broadcast.
     #[serde(default)]
     pub to: crate::model::Recipients,
+}
+
+impl DaemonClient {
+    pub fn post_message(&self, input: PostMessageInput) -> Result<Event, ClientError> {
+        // An older daemon would silently ignore a new field on a text post.
+        if input.attachments.is_empty() {
+            self.mission_post_impl(input)
+        } else {
+            self.mission_post_with_attachments(input)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]

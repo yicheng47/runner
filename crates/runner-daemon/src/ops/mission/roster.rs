@@ -849,6 +849,7 @@ mod tests {
                 mission::mission_post_impl(
                     &state,
                     PostMessageInput {
+                        attachments: vec![],
                         mission_id: "m".into(),
                         text: "hello".into(),
                         from: Some(handle.into()),
@@ -874,6 +875,7 @@ mod tests {
                     assert!(mission::mission_post_impl(
                         &state,
                         PostMessageInput {
+                            attachments: vec![],
                             mission_id: "m".into(),
                             text: "hello".into(),
                             from: from.then(|| handle.into()),
@@ -887,6 +889,7 @@ mod tests {
             let broadcast = mission::mission_post_impl(
                 &state,
                 PostMessageInput {
+                    attachments: vec![],
                     mission_id: "m".into(),
                     text: "broadcast".into(),
                     from: Some("lead".into()),

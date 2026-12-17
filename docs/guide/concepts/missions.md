@@ -20,6 +20,14 @@ The feed records messages, questions, answers and lifecycle events in a persiste
 
 Answer a question through its feed card. For an ordinary follow-up, use the message composer. Type `@` at the start and pick a member to add a recipient chip; repeat to choose several. Click a chip to remove it, or press Backspace in an empty draft to remove the last chip. With no chips or leading mentions, the message broadcasts to the crew. Only its recipients receive inbox notifications. Mentions inside the text remain text. You can also [use the CLI](../guides/drive-runner-from-agents.md) to read the feed, send a message or answer a pending question.
 
+In a local mission, paste a screenshot into the composer, drop files on the Feed or choose **Attach files**. On macOS and Windows you can also paste copied files. On Linux, use the picker or drag files. Wayland supports pasted images, while X11 supplies clipboard text. A path pasted as text stays text.
+
+Review the tray and remove anything you don’t want to share. Send up to eight items together, with or without a message. Each image can be up to 10 MiB. If a file becomes unavailable before you send, the whole draft stays in place for you to fix and retry. Anyone who can read the local Feed can see the attachments and paths, even on a directed message.
+
+Runner saves pasted images as PNG and keeps a copy of each PNG, JPEG, GIF or WebP file with the mission. Select **+N** to expand a long strip. Open an image to inspect it at **100%**, pan, copy it or reveal the saved copy. Use the arrow keys to move between images in that message and Escape to return to the Feed. Animated images show their first frame.
+
+A **Local file** chip points to the original file. Select it to reveal the file in your file manager. If you move the file, the chip shows **File missing**. Archiving keeps saved images. Permanently deleting a mission removes its copies and leaves the originals alone.
+
 An `[inbox]` notice shows the total number of unread messages. Once Runner confirms that the notice was submitted, it stops reminding that agent about those messages, even when the agent goes idle. For example, if the agent has one unread message and receives another, the next notice counts two. Running `runner msg read` returns both. You can also ask the agent to read its inbox from its pane. Reconnecting the app keeps this behavior. Restarting the agent gives it a fresh notice for any remaining unread messages.
 
 Runner attempts inbox notices during a turn for Claude Code, Codex, pi, Antigravity and OpenCode, which accept input while working. Claude Code queues the notice for its next tool call; Codex and pi steer it into the running turn, and Antigravity and OpenCode consume their queued notices while the turn continues. Older Codex versions without steer queue the notice for the next turn. Runner can retry an unconfirmed notice when the agent goes idle. Other runtimes wait until idle.

@@ -410,6 +410,7 @@ fn empty_mission_mounts_adds_workers_and_remounts_without_a_crew() {
         crate::daemon::block_on(crate::ops::mission::mission_post_impl(
             &core,
             runner_core::protocol::PostMessageInput {
+                attachments: vec![],
                 mission_id: id.clone(),
                 from: Some(from.into()),
                 to: to.map(str::to_owned).into(),
@@ -451,6 +452,7 @@ fn deleting_a_crew_keeps_its_mission_roster_status_and_add_role() {
     crate::daemon::block_on(crate::ops::mission::mission_post_impl(
         &core,
         runner_core::protocol::PostMessageInput {
+            attachments: vec![],
             mission_id: "m".into(),
             from: Some("worker".into()),
             to: Some("lead".into()).into(),

@@ -804,10 +804,12 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         client.post(
             "mission".into(),
             vec!["coder".into(), "reviewer".into()],
-            "Text".into()
+            "Text".into(),
+            vec![]
         ),
         Request::mission_post_impl {
             input: runner_core::protocol::mission::PostMessageInput {
+                attachments: vec![],
                 mission_id: "mission".into(),
                 from: None,
                 text: "Text".into(),
