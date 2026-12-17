@@ -1806,7 +1806,8 @@ impl Client {
         Ok(computer)
     }
 
-    pub async fn set_computer_endpoint(
+    #[cfg(test)]
+    pub(super) async fn set_computer_endpoint(
         &self,
         id: String,
         route: RouteKind,

@@ -992,7 +992,7 @@ fn cached_row_menus_follow_a_language_change() {
     });
     clients.update(&mut cx, |clients, cx| clients.refresh(cx));
     cx.run_until_parked();
-    // The paired computer's menu holds Forget; the phone's holds its fingerprint above Revoke.
+    // Paired computers open their settings page; incoming-only phones keep a cached pencil menu.
     let render = |cx: &mut TestAppContext, locale| {
         with_locale(locale, || {
             window.update(cx, |_, _, cx| cx.notify()).unwrap();
@@ -1017,21 +1017,9 @@ fn cached_row_menus_follow_a_language_change() {
         })
     };
     let (english_menus, english) = render(&mut cx, Locale::English);
-    assert_eq!(
-        english,
-        [
-            vec!["Fingerprint", "Revoke incoming access"],
-            vec!["Fingerprint", "Routes & addresses", "Forget computer"],
-        ]
-    );
+    assert_eq!(english, [vec!["Fingerprint", "Revoke incoming access"]]);
     let (chinese_menus, chinese) = render(&mut cx, Locale::SimplifiedChinese);
-    assert_eq!(
-        chinese,
-        [
-            vec!["指纹", "撤销访问权限"],
-            vec!["指纹", "线路与地址", "忘记电脑"],
-        ]
-    );
+    assert_eq!(chinese, [vec!["指纹", "撤销访问权限"]]);
     let mut kept: Vec<_> = english_menus.iter().map(|menu| menu.entity_id()).collect();
     let mut again: Vec<_> = chinese_menus.iter().map(|menu| menu.entity_id()).collect();
     kept.sort();
@@ -20174,19 +20162,11 @@ fn settings_graph_hover_routes_pair_actions_and_narrow_layout_follow_the_same_pe
         let row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
         assert!(visual.debug_bounds("REMOTE_DEVICES_EMPTY").is_none());
         assert!(visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").is_none());
-        let trigger = visual.debug_bounds("REMOTE_COMPUTER_MENU_TRIGGER").unwrap();
-        window
-            .read_with(&cx, |root, cx| {
-                let menus = root.remote_client.ui.menus.borrow();
-                assert_eq!(menus.len(), 1);
-                assert_eq!(
-                    menus.values().next().unwrap().read(cx).trigger_icon_name(),
-                    "pencil.svg"
-                );
-            })
-            .unwrap();
-        assert_eq!(trigger.size, size(px(26.), px(26.)));
-        assert!(row.contains(&trigger.center()));
+        assert!(visual
+            .debug_bounds("REMOTE_COMPUTER_MENU_TRIGGER")
+            .is_none());
+        let chevron = visual.debug_bounds("REMOTE_COMPUTER_CHEVRON").unwrap();
+        assert!(row.contains(&chevron.center()));
         assert!(node.bottom() < row.top());
         assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RTT").is_some());
         assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RELAY").is_none());
@@ -20208,10 +20188,10 @@ fn settings_graph_hover_routes_pair_actions_and_narrow_layout_follow_the_same_pe
         }
         visual.simulate_click(node.center(), Default::default());
         visual.run_until_parked();
-        assert!(visual.debug_bounds("REMOTE_ROUTES_POPOVER").is_some());
+        assert!(visual.debug_bounds("REMOTE_COMPUTER_PAGE").is_some());
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
-        assert!(visual.debug_bounds("REMOTE_ROUTES_POPOVER").is_none());
+        assert!(visual.debug_bounds("REMOTE_COMPUTER_PAGE").is_none());
         clients.update(&mut cx, |clients, cx| {
             let host = &mut clients.computers[1];
             host.active_route = None;
@@ -20280,6 +20260,16 @@ fn topology_incoming_only_routes_are_read_only_and_overflow_scrolls_to_devices()
         .unwrap();
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    window
+        .read_with(&cx, |root, cx| {
+            let menus = root.remote_client.ui.menus.borrow();
+            assert_eq!(menus.len(), 1);
+            assert_eq!(
+                menus.values().next().unwrap().read(cx).trigger_icon_name(),
+                "pencil.svg"
+            );
+        })
+        .unwrap();
     let incoming = visual.debug_bounds("REMOTE_TOPOLOGY_PEER").unwrap();
     visual.simulate_click(incoming.center(), Default::default());
     visual.run_until_parked();

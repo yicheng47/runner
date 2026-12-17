@@ -44,7 +44,6 @@ pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration>
         | Request::remote_set_tailscale { .. }
         | Request::remote_set_route_priority { .. }
         | Request::remote_set_computer_routes { .. }
-        | Request::remote_set_computer_endpoint { .. }
         | Request::remote_save_computer_endpoint { .. }
         | Request::remote_import_computer_routes { .. }
         | Request::remote_test_computer_endpoint { .. }
@@ -2233,12 +2232,6 @@ mod remote_deadline_tests {
             Request::remote_set_computer_routes {
                 computer: "computer".into(),
                 policy: crate::remote::ComputerRoutePolicy::default(),
-            },
-            Request::remote_set_computer_endpoint {
-                computer: "computer".into(),
-                route: crate::remote::RouteKind::Lan,
-                address: Some("192.168.1.20".into()),
-                port: Some(41920),
             },
             Request::remote_save_computer_endpoint {
                 computer: "computer".into(),

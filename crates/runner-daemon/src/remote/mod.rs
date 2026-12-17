@@ -700,17 +700,6 @@ impl RemoteHandle {
     ) -> Result<remote::Computer, String> {
         self.client()?.set_computer_routes(computer, policy).await
     }
-    pub async fn set_computer_endpoint(
-        &self,
-        computer: String,
-        route: remote::RouteKind,
-        address: Option<String>,
-        port: Option<u16>,
-    ) -> Result<remote::Computer, String> {
-        self.client()?
-            .set_computer_endpoint(computer, route, address, port)
-            .await
-    }
     pub async fn save_computer_endpoint(
         &self,
         computer: String,

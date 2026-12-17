@@ -1,7 +1,7 @@
 use super::ClientKeys;
 use chrono::{DateTime, Utc};
 use runner_core::remote::{
-    self, Computer, ComputerRoutePolicy, DirectEndpoint, HostInfo, RouteKind, DEFAULT_DIRECT_PORT,
+    self, Computer, ComputerRoutePolicy, DirectEndpoint, HostInfo, RouteKind,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -457,6 +457,7 @@ impl LocalDirectory {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn set_manual_endpoint(
         &mut self,
         fingerprint: &str,
@@ -469,7 +470,8 @@ impl LocalDirectory {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("Enter a valid IP address or hostname.")?;
-        let endpoint = normalize_direct_endpoint(route, addr, port.unwrap_or(DEFAULT_DIRECT_PORT))?;
+        let endpoint =
+            normalize_direct_endpoint(route, addr, port.unwrap_or(remote::DEFAULT_DIRECT_PORT))?;
         self.set_saved_endpoint(fingerprint, route, endpoint)
     }
 

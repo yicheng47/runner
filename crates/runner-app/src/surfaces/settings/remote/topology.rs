@@ -196,6 +196,7 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
             LinkState::Active => 1,
             LinkState::Online => 2,
             LinkState::Unpaired => 3,
+            LinkState::TurnedOff => 4,
             _ => 0,
         });
         let hub = if left {
@@ -235,9 +236,12 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
                 center + offset * (hub.h / 4.).min(20.),
             );
             let to = (if left { rect.right() } else { rect.x }, y);
-            let pill = (more == 0 && link.route != RouteKind::Relay && link.graph_rtt().is_some())
-                .then(|| Rect::centered((from.0 + to.0) / 2., (from.1 + to.1) / 2., 62., 17.));
-            if more == 0 {
+            let pill = (more == 0
+                && link.state != LinkState::TurnedOff
+                && link.route != RouteKind::Relay
+                && link.graph_rtt().is_some())
+            .then(|| Rect::centered((from.0 + to.0) / 2., (from.1 + to.1) / 2., 62., 17.));
+            if more == 0 && link.state != LinkState::TurnedOff {
                 layout.edges.push(Edge {
                     from,
                     to,
@@ -260,7 +264,9 @@ fn tone(route: RouteKind, state: LinkState) -> Hsla {
     match state {
         LinkState::Revoked => theme::danger(),
         LinkState::Reconnecting | LinkState::Degraded => theme::warning(),
-        LinkState::Online | LinkState::Unpaired | LinkState::Offline => theme::faint(),
+        LinkState::Online | LinkState::Unpaired | LinkState::TurnedOff | LinkState::Offline => {
+            theme::faint()
+        }
         LinkState::Active => match route {
             RouteKind::Lan => theme::accent(),
             RouteKind::Tailscale => theme::info(),
@@ -503,6 +509,7 @@ fn peer_node(
     let label = match link.state {
         LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
         LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
+        LinkState::TurnedOff => crate::i18n::text("remote.turned_off").into(),
         LinkState::Online | LinkState::Unpaired => crate::i18n::text("client.online").into(),
         _ if link.route == RouteKind::Relay => link
             .graph_rtt()
@@ -535,14 +542,18 @@ fn peer_node(
         .text_size(theme::text_caption())
         .text_color(color)
         .child(div().flex_none().size(rems(5. / 16.)).rounded_full().bg(
-            if !link.attention() && link.route == RouteKind::Relay {
+            if link.state == LinkState::TurnedOff {
+                theme::faint()
+            } else if !link.attention() && link.route == RouteKind::Relay {
                 theme::accent()
             } else {
                 color
             },
         ))
         .child(div().min_w_0().truncate().child(label))
-        .when(!pair, |el| el.child(direction))
+        .when(!pair && link.state != LinkState::TurnedOff, |el| {
+            el.child(direction)
+        })
         .when(pair, |el| {
             let tint = if link.state == LinkState::Revoked {
                 theme::danger()
@@ -560,8 +571,14 @@ fn peer_node(
             )
         })
         .when_some(link.warning.filter(|_| !pair), |el, (route, _)| {
+            let warn_action = RemoteClient::peer_action_with_route(peer, false, Some(route), cx);
             el.child(
                 div()
+                    .id(SharedString::from(format!(
+                        "topology-warning-{}-{}",
+                        peer.key(),
+                        route.as_str()
+                    )))
                     .debug_selector(|| "REMOTE_TOPOLOGY_WARNING".into())
                     .flex_none()
                     .flex()
@@ -571,6 +588,10 @@ fn peer_node(
                     .px_1()
                     .text_color(theme::warning())
                     .bg(theme::surface_bg(theme::warning()))
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        warn_action(event, window, cx);
+                    })
                     .child(glyph("triangle-alert.svg", 10., theme::warning()))
                     .child(if route == RouteKind::Lan { "LAN" } else { "TS" }),
             )
@@ -708,6 +729,7 @@ fn breakdown(links: &[PeerLink]) -> String {
         (LinkState::Unpaired, "remote.count_unpaired"),
         (LinkState::Reconnecting, "remote.count_reconnecting"),
         (LinkState::Revoked, "remote.count_revoked"),
+        (LinkState::TurnedOff, "remote.count_turned_off"),
         (LinkState::Offline, "remote.count_offline"),
     ] {
         let count = links.iter().filter(|l| l.state == state).count();
@@ -1125,10 +1147,23 @@ mod tests {
             route,
             access,
             state,
-            outgoing_rtt: Some(12),
+            outgoing_rtt: (state != LinkState::TurnedOff).then_some(12),
             warning: None,
-            outgoing: Some(route),
+            outgoing: (state != LinkState::TurnedOff).then_some(route),
+            turned_off: state == LinkState::TurnedOff,
+            incoming_allowed: matches!(access, Access::Both | Access::Incoming),
         }
+    }
+
+    #[test]
+    fn turned_off_node_draws_no_edge_or_rtt_pill_and_is_not_counted_as_active() {
+        let active = link(RouteKind::Lan, Access::Both, LinkState::Active);
+        let turned_off = link(RouteKind::Lan, Access::Both, LinkState::TurnedOff);
+        assert!(!turned_off.connected());
+        let layout = compute_topology_layout(&[active, turned_off], 760.);
+        assert_eq!(layout.nodes.len(), 2);
+        assert_eq!(layout.edges.len(), 1);
+        assert!(layout.nodes.iter().any(|n| n.pill.is_none()));
     }
 
     #[test]

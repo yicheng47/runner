@@ -1668,6 +1668,15 @@ impl NativeRoot {
                 .agents
                 .as_ref()
                 .is_some_and(|agents| agents.read(cx).is_composing(cx))
+            || self
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .and_then(|p| p.editor.as_ref())
+                .is_some_and(|e| {
+                    e.address_field.read(cx).is_composing() || e.port_field.read(cx).is_composing()
+                })
     }
 
     fn settings_escape_blocked(&self, cx: &gpui::App) -> bool {
@@ -1780,6 +1789,14 @@ impl NativeRoot {
             cx.notify();
             return;
         }
+        if self.settings_page.pane == SettingsPane::Remote
+            && self.remote_client.clear_computer_route_drag()
+        {
+            cx.stop_active_drag(window);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let modifiers = event.keystroke.modifiers;
         if modifiers.platform
             || modifiers.control
@@ -1795,6 +1812,41 @@ impl NativeRoot {
             return;
         }
         if self.settings_escape_blocked(cx) {
+            return;
+        }
+        if self.settings_page.pane == SettingsPane::Remote
+            && self.remote_client.ui.computer_page.is_some()
+        {
+            cx.stop_propagation();
+            let is_testing =
+                self.remote_client
+                    .ui
+                    .computer_page
+                    .as_ref()
+                    .and_then(|p| p.editor.as_ref())
+                    .is_some_and(|e| {
+                        matches!(
+                        e.probe,
+                        crate::surfaces::remote_client::route_controls::InlineProbeState::Testing {
+                            ..
+                        }
+                    )
+                    });
+            let has_expanded = self
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .is_some_and(|p| p.expanded_route.is_some());
+            if is_testing {
+                self.remote_client.cancel_inline_route_editor(window, cx);
+            } else if has_expanded {
+                self.remote_client.collapse_expanded_route(Some(window), cx);
+            } else {
+                self.remote_client
+                    .close_computer_route_page(Some(window), cx);
+                self.focus_settings_page(window, cx);
+            }
             return;
         }
         cx.stop_propagation();

@@ -504,6 +504,14 @@ impl NativeRoot {
         let store = self.app_store.read(cx);
         let status = store.remote_status.clone().unwrap_or_default();
         let trust = store.remote_trust.clone().unwrap_or_default();
+        if self.remote_client.ui.computer_page.is_some() {
+            if let Some(page) = self
+                .remote_client
+                .render_computer_route_page(width, &status, &trust, cx)
+            {
+                return page;
+            }
+        }
         let enrolling = matches!(
             status.state,
             RemoteState::Enrolling { .. } | RemoteState::Confirming { .. }
@@ -545,7 +553,7 @@ impl NativeRoot {
         self.remote_client.ui.hovered_peer = None;
         self.remote_close_pair_device(None, cx);
         self.close_direct_port_dialog(None, cx);
-        self.remote_client.close_computer_routes_popover(None, cx);
+        self.remote_client.close_computer_route_page(None, cx);
         self.settings_page.remote.pin = None;
         self.settings_page.remote.confirm = false;
         self.settings_page.remote.reset_identity = false;
@@ -556,7 +564,12 @@ impl NativeRoot {
             || self.settings_page.remote.pair_device.is_some()
             || self.settings_page.remote.popover.is_some()
             || self.settings_page.remote.port_dialog.is_some()
-            || self.remote_client.ui.routes_popover.is_some()
+            || self
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .is_some_and(|p| p.link_dialog.is_some())
     }
     pub(crate) fn remote_pair_device_open(&self) -> bool {
         self.settings_page.remote.pair_device.is_some()
@@ -982,11 +995,8 @@ impl NativeRoot {
         if let Some(popover) = &self.settings_page.remote.popover {
             return self.render_remote_popover(popover, window, cx);
         }
-        if let Some(popover) = self
-            .remote_client
-            .render_computer_routes_popover(window, cx)
-        {
-            return popover;
+        if let Some(dialog) = self.remote_client.render_import_link_overlay(cx) {
+            return dialog;
         }
         let reset = self.settings_page.remote.reset_identity;
         let root = cx.entity();
@@ -1064,7 +1074,7 @@ fn tr(key: &str, args: &[(&str, &str)]) -> String {
     )
 }
 
-pub(super) fn host_display_name(status: &RemoteStatus) -> String {
+pub(crate) fn host_display_name(status: &RemoteStatus) -> String {
     status
         .host_name
         .clone()

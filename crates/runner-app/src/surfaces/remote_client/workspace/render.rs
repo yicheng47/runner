@@ -62,7 +62,10 @@ impl RemoteClient {
             .flatten();
         let show_card = matches!(
             remote.connection,
-            Connection::Unreachable | Connection::Revoked | Connection::Forgotten
+            Connection::Unreachable
+                | Connection::Revoked
+                | Connection::Forgotten
+                | Connection::TurnedOff
         ) || (!has_overview
             && matches!(
                 remote.connection,
@@ -490,6 +493,8 @@ impl RemoteClient {
         let revoked = remote.connection == Connection::Revoked;
         let forgotten = remote.connection == Connection::Forgotten;
         let paused = remote.connection == Connection::Paused;
+        let turned_off =
+            remote.connection == Connection::TurnedOff || remote.computer.is_turned_off();
         let pair = revoked || forgotten;
         let retry = cx.weak_entity();
         let close = cx.weak_entity();
@@ -521,6 +526,8 @@ impl RemoteClient {
                     .child(icon(
                         if revoked {
                             "shield-x.svg"
+                        } else if turned_off {
+                            "power.svg"
                         } else {
                             "cloud-off.svg"
                         },
@@ -539,6 +546,8 @@ impl RemoteClient {
                                     "client.forgotten_title"
                                 } else if revoked {
                                     "client.revoked_title"
+                                } else if turned_off {
+                                    "client.turned_off_title"
                                 } else {
                                     "client.unreachable_title"
                                 },
@@ -554,6 +563,8 @@ impl RemoteClient {
                                     "client.forgotten_detail"
                                 } else if revoked {
                                     "client.revoked_detail"
+                                } else if turned_off {
+                                    "client.turned_off_detail"
                                 } else if paused {
                                     "client.paused_banner"
                                 } else {
@@ -574,6 +585,8 @@ impl RemoteClient {
                                         "client.pair"
                                     } else if revoked {
                                         "client.pair_again"
+                                    } else if turned_off {
+                                        "client.open_route_settings"
                                     } else {
                                         "client.reconnect"
                                     }),
@@ -585,6 +598,13 @@ impl RemoteClient {
                                             root.remote_client.open_computer_pair(
                                                 computer.clone(),
                                                 pairing::Purpose::Open { new_window: false },
+                                                window,
+                                                cx,
+                                            );
+                                        } else if turned_off {
+                                            root.open_computer_route_settings(
+                                                &computer.id,
+                                                None,
                                                 window,
                                                 cx,
                                             );
