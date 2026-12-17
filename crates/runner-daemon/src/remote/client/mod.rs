@@ -15,9 +15,9 @@ use runner_core::{
     companion as c,
     protocol::terminal::TerminalAttachment,
     remote::{
-        self, Computer, ComputerRoutePolicy, DirectEndpoint, DirectEndpointTestResult,
-        DirectProbeFailureKind, DirectRouteDiagnostic, RemoteState, RemoteStatus, RemoteTerminal,
-        RemoteTrust, RouteKind, Secret,
+        self, Computer, ComputerRoutePolicy, DirectEndpoint, DirectEndpointSaveResult,
+        DirectEndpointTestResult, DirectProbeFailureKind, DirectRouteDiagnostic, RemoteState,
+        RemoteStatus, RemoteTerminal, RemoteTrust, RouteKind, Secret,
     },
 };
 use std::{
@@ -220,8 +220,6 @@ struct DirectDiagnostics {
     active: HashMap<(String, RouteKind), DirectRouteDiagnostic>,
     last_logged_scheduled: HashMap<(String, RouteKind), LoggedDirectFailure>,
     last_logged_explicit: HashMap<(String, RouteKind), LoggedDirectFailure>,
-    last_endpoint_test:
-        HashMap<(String, RouteKind), (chrono::DateTime<chrono::Utc>, DirectRouteDiagnostic)>,
 }
 
 struct ActiveEndpointTest {
@@ -288,6 +286,7 @@ pub(super) struct ClientTestHooks {
     pub tailscale_connected_notify: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     pub direct_probe_log_observer: StdMutex<Option<DirectProbeLogObserver>>,
     pub test_endpoint_before_open_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub test_endpoint_before_save_gate: StdMutex<Option<Arc<TestGate>>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -507,60 +506,28 @@ impl Client {
         }
     }
 
-    pub(super) async fn learn_welcome_endpoints(&self, fingerprint: &str, welcome: &c::Welcome) {
+    pub(super) async fn record_welcome_metadata(&self, fingerprint: &str, welcome: &c::Welcome) {
         let mut cached = self.cached().await;
         if cached.keys.is_none() && self.load_keys(&mut cached).await.is_err() {
             return;
         }
-        let prev_lan = cached
-            .local
-            .get(fingerprint)
-            .and_then(|l| l.lan.as_ref())
-            .map(|e| e.endpoint.clone());
-        let prev_ts = cached
-            .local
-            .get(fingerprint)
-            .and_then(|l| l.tailscale.as_ref())
-            .map(|e| e.endpoint.clone());
         let now = Some(self.0.clock.now().to_rfc3339());
-        let outcome = cached.local.learn_endpoints(
+        if cached.local.record_welcome_metadata(
             fingerprint,
-            welcome.lan.clone(),
-            welcome.tailscale.clone(),
+            &welcome.name,
+            &welcome.platform,
+            &welcome.runner_version,
             now,
-        );
-        let next_lan = cached
-            .local
-            .get(fingerprint)
-            .and_then(|l| l.lan.as_ref())
-            .map(|e| e.endpoint.clone());
-        let next_ts = cached
-            .local
-            .get(fingerprint)
-            .and_then(|l| l.tailscale.as_ref())
-            .map(|e| e.endpoint.clone());
-        if outcome.dirty {
+        ) {
             let _ = self.save_directory(&mut cached).await;
-        }
-        drop(cached);
-        if prev_lan != next_lan {
-            self.clear_direct_diagnostic(fingerprint, RouteKind::Lan);
-        }
-        if prev_ts != next_ts {
-            self.clear_direct_diagnostic(fingerprint, RouteKind::Tailscale);
-        }
-        if outcome.endpoints_changed {
-            self.notify_policy_changed(fingerprint);
         }
     }
 
-    pub(super) async fn dial_plan_and_auto_learned(
+    pub(super) async fn effective_dial_plan(
         &self,
         fingerprint: &str,
         fallback_relay: Option<(&str, &str)>,
-    ) -> (Vec<DialTarget>, bool, bool) {
-        // Resolve async context and directory cache before snapshotting status and priority so
-        // the dial plan and auto-learned flags come from one consistent post-await state.
+    ) -> Vec<DialTarget> {
         let context = if signed_in(&self.0.status.borrow()) {
             self.context_opt().await.ok().flatten()
         } else {
@@ -571,14 +538,6 @@ impl Client {
         let context = if signed_in(&status) { context } else { None };
         let global_priority = self.0.route_priority.borrow().clone();
         let local = cached.local.get(fingerprint).cloned();
-        let lan_is_auto_learned = local
-            .as_ref()
-            .and_then(|l| l.lan.as_ref())
-            .is_some_and(|e| e.auto_learned);
-        let tailscale_is_auto_learned = local
-            .as_ref()
-            .and_then(|l| l.tailscale.as_ref())
-            .is_some_and(|e| e.auto_learned);
         drop(cached);
         let relay_host_id = if let Some(ctx) = &context {
             local
@@ -623,17 +582,7 @@ impl Client {
                 }
             }
         }
-        (plan, lan_is_auto_learned, tailscale_is_auto_learned)
-    }
-
-    pub(super) async fn effective_dial_plan(
-        &self,
-        fingerprint: &str,
-        fallback_relay: Option<(&str, &str)>,
-    ) -> Vec<DialTarget> {
-        self.dial_plan_and_auto_learned(fingerprint, fallback_relay)
-            .await
-            .0
+        plan
     }
 
     pub(super) async fn higher_route_targets(
@@ -642,41 +591,13 @@ impl Client {
         fallback_relay: Option<(&str, &str)>,
         active: &DialTarget,
     ) -> (bool, Vec<DialTarget>) {
-        let (plan, lan_is_auto_learned, tailscale_is_auto_learned) = self
-            .dial_plan_and_auto_learned(fingerprint, fallback_relay)
-            .await;
-        let matches_active = |target: &DialTarget| -> bool {
-            if target.same_target(active) {
-                return true;
-            }
-            // A multi-homed host can advertise a different primary LAN IP or MagicDNS vs IPv4
-            // Tailscale endpoint in Welcome while auto-learned; keep the live channel instead of
-            // flapping. Manual edits set auto_learned=false, so they still trigger an exact mismatch.
-            (matches!((target, active), (DialTarget::Lan(_), DialTarget::Lan(_)))
-                && lan_is_auto_learned)
-                || (matches!(
-                    (target, active),
-                    (DialTarget::Tailscale(_), DialTarget::Tailscale(_))
-                ) && tailscale_is_auto_learned)
-        };
-        let active_allowed = plan.iter().any(matches_active);
+        let plan = self.effective_dial_plan(fingerprint, fallback_relay).await;
+        let active_allowed = plan.iter().any(|target| target.same_target(active));
         let higher = plan
             .into_iter()
-            .take_while(|t| !matches_active(t))
+            .take_while(|t| !t.same_target(active))
             .collect();
         (active_allowed, higher)
-    }
-
-    pub(super) async fn direct_auto_learned(&self, fingerprint: &str) -> (bool, bool) {
-        let cached = self.cached().await;
-        let local = cached.local.get(fingerprint);
-        let lan = local
-            .and_then(|l| l.lan.as_ref())
-            .is_some_and(|e| e.auto_learned);
-        let ts = local
-            .and_then(|l| l.tailscale.as_ref())
-            .is_some_and(|e| e.auto_learned);
-        (lan, ts)
     }
 
     fn emit_route_diagnostic(
@@ -854,7 +775,6 @@ impl Client {
             let key = (fingerprint.to_owned(), route);
             state.last_logged_scheduled.remove(&key);
             state.last_logged_explicit.remove(&key);
-            state.last_endpoint_test.remove(&key);
             state.active.remove(&key).is_some()
         };
         if removed {
@@ -889,13 +809,6 @@ impl Client {
                 state.last_logged_explicit.remove(&key);
             }
             if state
-                .last_endpoint_test
-                .get(&key)
-                .is_some_and(|(_, diag)| &diag.endpoint == endpoint)
-            {
-                state.last_endpoint_test.remove(&key);
-            }
-            if state
                 .active
                 .get(&key)
                 .is_some_and(|diag| &diag.endpoint == endpoint)
@@ -912,7 +825,7 @@ impl Client {
     }
 
     fn clear_computer_diagnostics(&self, fingerprint: &str) {
-        for route in [RouteKind::Lan, RouteKind::Tailscale] {
+        for route in RouteKind::ALL {
             self.cancel_endpoint_test(fingerprint, route);
             self.clear_direct_diagnostic(fingerprint, route);
         }
@@ -935,7 +848,6 @@ impl Client {
             let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
             state.last_logged_scheduled.clear();
             state.last_logged_explicit.clear();
-            state.last_endpoint_test.clear();
             state.active.drain().map(|(k, _)| k).collect()
         };
         for (fingerprint, route) in cleared {
@@ -1458,7 +1370,7 @@ impl Client {
             let mut local = directory::LocalDirectory::load(&root)?;
             keys.0.insert(fingerprint.clone(), key);
             local.update(&origin, std::slice::from_ref(&computer_copy), &keys);
-            local.learn_endpoints(
+            local.set_initial_endpoints(
                 &fingerprint,
                 computer_copy.lan_endpoint.clone(),
                 computer_copy.tailscale_endpoint.clone(),
@@ -1660,6 +1572,7 @@ impl Client {
                             if !computer.online
                                 && !route.cancel.is_cancelled()
                                 && !route.ready.load(Ordering::Acquire)
+                                && !computer.is_turned_off()
                             {
                                 route.mark_offline();
                             }
@@ -1757,11 +1670,29 @@ impl Client {
     }
 
     async fn local_paired_computer(&self, id: &str) -> Result<Computer> {
+        let cached_relay = self.0.directory.try_lock().ok().and_then(|cache| {
+            cache.as_ref().and_then(|entry| {
+                entry
+                    .computers
+                    .as_ref()
+                    .ok()
+                    .map(|list| (entry.origin.clone(), entry.host.clone(), list.clone()))
+            })
+        });
         let mut cached = self.cached().await;
         let keys = self.load_keys(&mut cached).await?;
         let origin = cached.identity.0.clone();
         let origin_opt = (cached.identity.2 && !origin.is_empty()).then_some(origin.as_str());
-        let mut list = Vec::new();
+        let mut list = match cached_relay {
+            Some((dir_origin, dir_host, relay_list))
+                if cached.identity.2
+                    && dir_origin == cached.identity.0
+                    && cached.identity.1.as_deref() == Some(dir_host.as_str()) =>
+            {
+                relay_list
+            }
+            _ => Vec::new(),
+        };
         cached.local.merge(origin_opt, &mut list, &keys);
         for (fp, key) in &keys.0 {
             if !list.iter().any(|c| c.id == *fp) {
@@ -1769,6 +1700,7 @@ impl Client {
                     id: fp.clone(),
                     fingerprint: fp.clone(),
                     name: key.name.clone(),
+                    paired_at: Some(key.paired_at.to_rfc3339()),
                     paired: true,
                     ..Default::default()
                 });
@@ -1790,18 +1722,179 @@ impl Client {
         Ok(computer)
     }
 
+    async fn resolve_paired_computer(&self, id: &str) -> Result<Computer> {
+        if let Ok(computer) = self.local_paired_computer(id).await {
+            return Ok(computer);
+        }
+        if remote::valid_fingerprint(id) {
+            return Err("Pair with this computer first.".into());
+        }
+        let computer = self.computer(id).await?;
+        let keys = self.keys().await?;
+        if !computer.paired || !keys.0.contains_key(&computer.fingerprint) {
+            return Err("Pair with this computer first.".into());
+        }
+        Ok(computer)
+    }
+
+    pub(super) async fn is_computer_turned_off(&self, fingerprint: &str) -> bool {
+        self.cached().await.local.is_turned_off(fingerprint)
+    }
+
     pub async fn set_computer_routes(
         &self,
         id: String,
         policy: ComputerRoutePolicy,
     ) -> Result<Computer> {
         let _pairing = self.0.pairing.lock().await;
-        let computer = self.computer(&id).await?;
-        if !computer.paired {
-            return Err("Pair with this computer first.".into());
+        let computer = self.resolve_paired_computer(&id).await?;
+        let mut cached = self.cached().await;
+        let keys = self.load_keys(&mut cached).await?;
+        let origin = cached.identity.0.clone();
+        let previous_local = cached.local.clone();
+        let was_turned_off = previous_local.is_turned_off(&computer.fingerprint);
+        let previously_disabled: Vec<RouteKind> = previous_local
+            .get(&computer.fingerprint)
+            .and_then(|entry| entry.route_override.as_ref())
+            .map(|saved| saved.disabled.clone())
+            .unwrap_or_default();
+        if cached.local.get(&computer.fingerprint).is_none() {
+            cached
+                .local
+                .update(&origin, std::slice::from_ref(&computer), &keys);
         }
-        let is_signed_in = signed_in(&self.0.status.borrow());
-        let has_usable_relay = is_signed_in && computer.relay_host_id.is_some();
+        if let Err(err) = cached
+            .local
+            .set_route_override(&computer.fingerprint, policy)
+        {
+            cached.local = previous_local;
+            return Err(err.into());
+        }
+        if let Err(err) = self.save_directory(&mut cached).await {
+            cached.local = previous_local;
+            return Err(err);
+        }
+        let disabled_routes = cached
+            .local
+            .get(&computer.fingerprint)
+            .and_then(|entry| entry.route_override.as_ref())
+            .map(|saved| saved.disabled.clone())
+            .unwrap_or_default();
+        let now_turned_off = cached.local.is_turned_off(&computer.fingerprint);
+        for route in disabled_routes {
+            if !previously_disabled.contains(&route) {
+                self.cancel_endpoint_test(&computer.fingerprint, route);
+                if route != RouteKind::Relay {
+                    self.clear_direct_diagnostic(&computer.fingerprint, route);
+                }
+            }
+        }
+        drop(cached);
+        drop(_pairing);
+        self.notify_policy_changed(&computer.fingerprint);
+        if was_turned_off && !now_turned_off {
+            self.start_reenabled_route(&computer.fingerprint).await;
+        }
+        self.computer_snapshot(&computer.fingerprint).await
+    }
+
+    async fn start_reenabled_route(&self, fingerprint: &str) {
+        if self.is_sleeping() || self.is_fenced() || self.active_route(fingerprint).is_some() {
+            return;
+        }
+        let Ok(mut computer) = self.local_paired_computer(fingerprint).await else {
+            return;
+        };
+        if !computer.paired || computer.is_turned_off() {
+            return;
+        }
+        let context = if signed_in(&self.0.status.borrow()) {
+            self.context_opt().await.ok().flatten()
+        } else {
+            None
+        };
+        let fallback_relay = if let Some(ctx) = &context {
+            if computer.relay_host_id.is_none() {
+                let cached = self.cached().await;
+                if let Some(id) = cached
+                    .local
+                    .relay_id_for_origin(&computer.fingerprint, &ctx.origin)
+                {
+                    computer.relay_host_id = Some(id.to_owned());
+                }
+            }
+            computer
+                .relay_host_id
+                .as_deref()
+                .map(|id| (ctx.origin.as_str(), id))
+        } else {
+            None
+        };
+        if self
+            .effective_dial_plan(&computer.fingerprint, fallback_relay)
+            .await
+            .is_empty()
+        {
+            return;
+        }
+        if self.is_sleeping() || self.is_fenced() {
+            return;
+        }
+        let next_relay_origin = computer
+            .relay_host_id
+            .as_ref()
+            .and_then(|_| context.as_ref().map(|ctx| ctx.origin.clone()));
+        let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if routes.get(&computer.fingerprint).is_some_and(|r| {
+            !r.cancel.is_cancelled()
+                && r.relay_host_id == computer.relay_host_id
+                && r.relay_origin == next_relay_origin
+        }) {
+            return;
+        }
+        if let Some(old) = routes.remove(&computer.fingerprint) {
+            old.cancel.cancel();
+        }
+        let route = route::spawn(self.clone(), computer, context, None, None);
+        routes.insert(route.fingerprint.clone(), route);
+    }
+
+    async fn computer_snapshot(&self, fingerprint: &str) -> Result<Computer> {
+        let mut computer = self.local_paired_computer(fingerprint).await?;
+        let mut active_endpoints = HashMap::new();
+        {
+            let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(route) = routes
+                .get(&computer.id)
+                .filter(|r| !r.cancel.is_cancelled())
+            {
+                if route.ready.load(Ordering::Acquire) {
+                    computer.online = true;
+                    computer.active_route = route.active_route();
+                    computer.active_rtt_ms = route.active_rtt_ms();
+                    if let Some(ep) = route.active_direct_endpoint() {
+                        active_endpoints.insert(computer.fingerprint.clone(), ep);
+                    }
+                } else {
+                    computer.active_route = None;
+                    computer.active_rtt_ms = None;
+                }
+            }
+        }
+        self.attach_diagnostics(std::slice::from_mut(&mut computer), &active_endpoints);
+        Ok(computer)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn set_computer_endpoint(
+        &self,
+        id: String,
+        route: RouteKind,
+        address: Option<String>,
+        port: Option<u16>,
+    ) -> Result<Computer> {
+        let _pairing = self.0.pairing.lock().await;
+        let computer = self.resolve_paired_computer(&id).await?;
         let mut cached = self.cached().await;
         let keys = self.load_keys(&mut cached).await?;
         let origin = cached.identity.0.clone();
@@ -1811,11 +1904,10 @@ impl Client {
                 .local
                 .update(&origin, std::slice::from_ref(&computer), &keys);
         }
-        let disabled_routes = policy.disabled.clone();
         if let Err(err) =
             cached
                 .local
-                .set_route_override(&computer.fingerprint, policy, has_usable_relay)
+                .set_manual_endpoint(&computer.fingerprint, route, address, port)
         {
             cached.local = previous_local;
             return Err(err.into());
@@ -1825,96 +1917,232 @@ impl Client {
             return Err(err);
         }
         drop(cached);
-        for route in disabled_routes {
-            if route != RouteKind::Relay {
-                self.cancel_endpoint_test(&computer.fingerprint, route);
-                self.clear_direct_diagnostic(&computer.fingerprint, route);
-            }
-        }
+        self.cancel_endpoint_test(&computer.fingerprint, route);
+        self.clear_direct_diagnostic(&computer.fingerprint, route);
         self.notify_policy_changed(&computer.fingerprint);
-        self.computer(&computer.fingerprint).await
+        self.computer_snapshot(&computer.fingerprint).await
     }
 
-    pub async fn set_computer_endpoint(
+    fn register_endpoint_test(
+        &self,
+        fingerprint: &str,
+        route: RouteKind,
+        client_attempt_id: Option<u64>,
+    ) -> Result<RegisteredEndpointTest> {
+        let probe_cancel = self.0.cancel.child_token();
+        let internal_id = self.0.next_endpoint_test_id.fetch_add(1, Ordering::Relaxed);
+        let map_key = (fingerprint.to_owned(), route);
+        {
+            let mut reg = self
+                .0
+                .active_endpoint_tests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(attempt_id) = client_attempt_id {
+                if reg.take_cancelled(fingerprint, route, attempt_id) {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
+            }
+            if let Some(prev) = reg.active.insert(
+                map_key.clone(),
+                ActiveEndpointTest {
+                    internal_id,
+                    client_attempt_id,
+                    cancel: probe_cancel.clone(),
+                },
+            ) {
+                prev.cancel.cancel();
+            }
+        }
+        Ok(RegisteredEndpointTest {
+            client: self.clone(),
+            key: map_key,
+            internal_id,
+            cancel: probe_cancel,
+        })
+    }
+
+    pub async fn save_computer_endpoint(
         &self,
         id: String,
         route: RouteKind,
-        address: Option<String>,
-        port: Option<u16>,
-    ) -> Result<Computer> {
-        let _pairing = self.0.pairing.lock().await;
-        let computer = self.computer(&id).await?;
-        if !computer.paired {
-            return Err("Pair with this computer first.".into());
+        address: String,
+        port: u16,
+        attempt_id: Option<u64>,
+    ) -> Result<DirectEndpointSaveResult> {
+        let endpoint = directory::normalize_direct_endpoint(route, &address, port)?;
+        if self.is_fenced() {
+            return Err(SLEEPING_ERROR.into());
         }
-        let is_signed_in = signed_in(&self.0.status.borrow());
-        let has_usable_relay = is_signed_in && computer.relay_host_id.is_some();
+        let computer = self.resolve_paired_computer(&id).await?;
+        let keys = self.keys().await?;
+        let key = keys
+            .0
+            .get(&computer.fingerprint)
+            .ok_or_else(|| "Pair with this computer first.".to_owned())?;
+        if remote::fingerprint(&key.public) != computer.fingerprint {
+            return Err("The pinned computer key does not match.".into());
+        }
+        let private = remote::HostKey::from_private(&key.private.0)?;
+        let public = key.public.clone();
+        let test = self.register_endpoint_test(&computer.fingerprint, route, attempt_id)?;
+        let result = self
+            .probe_direct_endpoint_with_test(&endpoint, route, &private, &public, &test)
+            .await?;
+        match result {
+            DirectEndpointTestResult::Reachable { rtt_ms } => {
+                #[cfg(test)]
+                {
+                    let gate = self
+                        .0
+                        .hooks
+                        .test_endpoint_before_save_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                }
+                let _pairing = self.0.pairing.lock().await;
+                if !test.is_still_active() {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
+                let mut cached = self.cached().await;
+                let current_keys = self.load_keys(&mut cached).await?;
+                if !current_keys
+                    .0
+                    .get(&computer.fingerprint)
+                    .is_some_and(|k| k.public == public)
+                {
+                    return Err("Pair with this computer first.".into());
+                }
+                // Claim commit ownership only after all outstanding awaits so a concurrent
+                // cancellation or import cannot be overwritten by a stale probe.
+                if !test.claim_for_commit() {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
+                let origin = cached.identity.0.clone();
+                let previous_local = cached.local.clone();
+                if cached.local.get(&computer.fingerprint).is_none() {
+                    cached
+                        .local
+                        .update(&origin, std::slice::from_ref(&computer), &current_keys);
+                }
+                if let Err(err) =
+                    cached
+                        .local
+                        .set_saved_endpoint(&computer.fingerprint, route, endpoint)
+                {
+                    cached.local = previous_local;
+                    return Err(err.into());
+                }
+                if let Err(err) = self.save_directory(&mut cached).await {
+                    cached.local = previous_local;
+                    return Err(err);
+                }
+                self.clear_direct_diagnostic(&computer.fingerprint, route);
+                drop(cached);
+                drop(_pairing);
+                drop(test);
+                self.notify_policy_changed(&computer.fingerprint);
+                let updated = self.computer_snapshot(&computer.fingerprint).await?;
+                Ok(DirectEndpointSaveResult::Saved {
+                    rtt_ms,
+                    computer: Box::new(updated),
+                })
+            }
+            DirectEndpointTestResult::Failed { kind, message } => {
+                self.log_direct_probe_failure(
+                    &computer.fingerprint,
+                    &computer.name,
+                    route,
+                    &endpoint,
+                    kind,
+                    None,
+                    true,
+                );
+                Ok(DirectEndpointSaveResult::Failed { kind, message })
+            }
+        }
+    }
+
+    pub async fn import_computer_routes(
+        &self,
+        id: String,
+        fingerprint: String,
+        lan: Option<DirectEndpoint>,
+        tailscale: Option<DirectEndpoint>,
+    ) -> Result<Computer> {
+        let link_fp = fingerprint.trim();
+        if !remote::valid_fingerprint(link_fp) {
+            return Err("Invalid pairing link fingerprint.".into());
+        }
+        let next_lan = lan
+            .as_ref()
+            .map(|ep| directory::normalize_direct_endpoint(RouteKind::Lan, &ep.address, ep.port))
+            .transpose()?;
+        let next_ts = tailscale
+            .as_ref()
+            .map(|ep| {
+                directory::normalize_direct_endpoint(RouteKind::Tailscale, &ep.address, ep.port)
+            })
+            .transpose()?;
+
+        let _pairing = self.0.pairing.lock().await;
+        let computer = self.resolve_paired_computer(&id).await?;
+        if link_fp != computer.fingerprint {
+            return Err("This pairing link belongs to a different computer.".into());
+        }
         let mut cached = self.cached().await;
         let keys = self.load_keys(&mut cached).await?;
+        if !keys.0.contains_key(&computer.fingerprint) {
+            return Err("Pair with this computer first.".into());
+        }
         let origin = cached.identity.0.clone();
         let previous_local = cached.local.clone();
-        if cached.local.get(&computer.fingerprint).is_none() {
+        let had_entry = cached.local.get(&computer.fingerprint).is_some();
+        if !had_entry {
             cached
                 .local
                 .update(&origin, std::slice::from_ref(&computer), &keys);
         }
-        let clearing = address.as_deref().map(str::trim).is_none_or(str::is_empty);
-        if let Err(err) = cached.local.set_manual_endpoint(
-            &computer.fingerprint,
-            route,
-            address,
-            port,
-            has_usable_relay,
-        ) {
-            cached.local = previous_local;
-            return Err(err.into());
-        }
-        let saved_endpoint = cached
+        let outcome = match cached
             .local
-            .get(&computer.fingerprint)
-            .and_then(|l| match route {
-                RouteKind::Lan => l.lan.as_ref().map(|e| e.endpoint.clone()),
-                RouteKind::Tailscale => l.tailscale.as_ref().map(|e| e.endpoint.clone()),
-                RouteKind::Relay => None,
-            });
+            .import_endpoints(&computer.fingerprint, next_lan, next_ts)
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                cached.local = previous_local;
+                return Err(err.into());
+            }
+        };
+        if !outcome.any_changed() {
+            if !had_entry {
+                cached.local = previous_local;
+            }
+            drop(cached);
+            drop(_pairing);
+            return self.computer_snapshot(&computer.fingerprint).await;
+        }
         if let Err(err) = self.save_directory(&mut cached).await {
             cached.local = previous_local;
             return Err(err);
         }
-        drop(cached);
-        self.cancel_endpoint_test(&computer.fingerprint, route);
-        if clearing {
-            self.clear_direct_diagnostic(&computer.fingerprint, route);
-        } else if let Some(saved_ep) = saved_endpoint {
-            // If this manual save follows a recent failed `Test & Save` for the exact same
-            // endpoint (`Save anyway`), promote that failure diagnostic immediately so the
-            // warning stays visible until a probe succeeds.
-            let now = self.0.clock.now();
-            let promoted = {
-                let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
-                let key = (computer.fingerprint.clone(), route);
-                state.last_logged_scheduled.remove(&key);
-                match state.last_endpoint_test.remove(&key) {
-                    Some((tested_at, mut diag))
-                        if diag.endpoint == saved_ep
-                            && now.signed_duration_since(tested_at)
-                                <= chrono::Duration::minutes(5) =>
-                    {
-                        diag.manual_or_explicit = true;
-                        state.active.insert(key, diag.clone());
-                        Some(diag)
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(diag) = promoted {
-                self.emit_route_diagnostic(&computer.fingerprint, route, Some(&diag));
-            } else {
-                self.clear_direct_diagnostic(&computer.fingerprint, route);
-            }
+        // Invalidate older endpoint tests before releasing `_pairing` so a waiting save
+        // cannot acquire the lock next and overwrite the newly imported endpoints.
+        if outcome.lan_changed {
+            self.cancel_endpoint_test(&computer.fingerprint, RouteKind::Lan);
+            self.clear_direct_diagnostic(&computer.fingerprint, RouteKind::Lan);
         }
+        if outcome.tailscale_changed {
+            self.cancel_endpoint_test(&computer.fingerprint, RouteKind::Tailscale);
+            self.clear_direct_diagnostic(&computer.fingerprint, RouteKind::Tailscale);
+        }
+        drop(cached);
+        drop(_pairing);
         self.notify_policy_changed(&computer.fingerprint);
-        self.computer(&computer.fingerprint).await
+        self.computer_snapshot(&computer.fingerprint).await
     }
 
     pub async fn test_computer_endpoint(
@@ -1925,11 +2153,14 @@ impl Client {
         port: u16,
         attempt_id: Option<u64>,
     ) -> Result<DirectEndpointTestResult> {
+        if route == RouteKind::Relay {
+            return self.test_computer_relay(id, attempt_id).await;
+        }
         let endpoint = directory::normalize_direct_endpoint(route, &address, port)?;
         if self.is_fenced() {
             return Err(SLEEPING_ERROR.into());
         }
-        let computer = self.local_paired_computer(&id).await?;
+        let computer = self.resolve_paired_computer(&id).await?;
         let result = self
             .probe_direct_endpoint_once(&computer, route, &endpoint, attempt_id)
             .await?;
@@ -1938,19 +2169,6 @@ impl Client {
                 self.clear_direct_diagnostic_for_endpoint(&computer.fingerprint, route, &endpoint);
             }
             DirectEndpointTestResult::Failed { kind, .. } => {
-                let now = self.0.clock.now();
-                let diag = DirectRouteDiagnostic {
-                    kind: *kind,
-                    endpoint: endpoint.clone(),
-                    failed_at: now.to_rfc3339(),
-                    manual_or_explicit: true,
-                };
-                {
-                    let mut state = self.0.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
-                    state
-                        .last_endpoint_test
-                        .insert((computer.fingerprint.clone(), route), (now, diag));
-                }
                 self.log_direct_probe_failure(
                     &computer.fingerprint,
                     &computer.name,
@@ -1965,18 +2183,224 @@ impl Client {
         Ok(result)
     }
 
+    async fn test_computer_relay(
+        &self,
+        id: String,
+        attempt_id: Option<u64>,
+    ) -> Result<DirectEndpointTestResult> {
+        if self.is_fenced() {
+            return Err(SLEEPING_ERROR.into());
+        }
+        let computer = self.resolve_paired_computer(&id).await?;
+        let context = match self.context_opt().await {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                return Ok(DirectEndpointTestResult::Failed {
+                    kind: DirectProbeFailureKind::Unreachable,
+                    message: "Sign in to your account to use Runner relay.".into(),
+                });
+            }
+            Err(err) => {
+                return Ok(DirectEndpointTestResult::Failed {
+                    kind: DirectProbeFailureKind::Unreachable,
+                    message: remote::redact(&err),
+                });
+            }
+        };
+        let relay_host_id = {
+            let cached = self.cached().await;
+            cached
+                .local
+                .relay_id_for_origin(&computer.fingerprint, &context.origin)
+                .map(str::to_owned)
+        };
+        let relay_host_id = match relay_host_id {
+            Some(host_id) => host_id,
+            None => match self.computer(&computer.fingerprint).await {
+                Ok(fresh) if fresh.relay_host_id.is_some() => fresh.relay_host_id.unwrap(),
+                _ => {
+                    return Ok(DirectEndpointTestResult::Failed {
+                        kind: DirectProbeFailureKind::Unreachable,
+                        message: "This computer is not available on Runner relay on this account."
+                            .into(),
+                    });
+                }
+            },
+        };
+        let keys = self.keys().await?;
+        let key = keys
+            .0
+            .get(&computer.fingerprint)
+            .ok_or_else(|| "Pair with this computer first.".to_owned())?;
+        if remote::fingerprint(&key.public) != computer.fingerprint {
+            return Err("The pinned computer key does not match.".into());
+        }
+        let private = remote::HostKey::from_private(&key.private.0)?;
+        let public = key.public.clone();
+        let service = self.service().await?;
+        let test =
+            self.register_endpoint_test(&computer.fingerprint, RouteKind::Relay, attempt_id)?;
+
+        #[cfg(test)]
+        {
+            let gate = self
+                .0
+                .hooks
+                .test_endpoint_before_open_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                tokio::select! {
+                    biased;
+                    _ = test.cancel.cancelled() => return Err("Remote endpoint test cancelled.".into()),
+                    _ = gate.wait() => {}
+                }
+            }
+        }
+
+        let mut power_rx = self.subscribe_power();
+        let start_snap = *power_rx.borrow_and_update();
+        if start_snap.sleeping || *self.0.wake_released_rx.borrow() < start_snap.generation {
+            return Err(SLEEPING_ERROR.into());
+        }
+        let start_sleep_gen = start_snap.last_sleep_gen;
+        let started = Instant::now();
+        let deadline = started + route::EXPLICIT_RELAY_TEST_TIMEOUT;
+
+        enum OpenStep {
+            Opened(Box<transport::Socket>),
+            Failed(DirectProbeFailureKind, String),
+            Power,
+            Cancelled,
+        }
+        let open_step = {
+            let open_fut =
+                tokio::time::timeout_at(deadline, service.open(&context, &relay_host_id));
+            tokio::pin!(open_fut);
+            loop {
+                let snap = *power_rx.borrow_and_update();
+                if snap.sleeping
+                    || snap.last_sleep_gen > start_sleep_gen
+                    || *self.0.wake_released_rx.borrow() < snap.generation
+                {
+                    break OpenStep::Power;
+                }
+                tokio::select! {
+                    biased;
+                    _ = test.cancel.cancelled() => break OpenStep::Cancelled,
+                    _ = wait_for_power_change(&mut power_rx) => {}
+                    res = &mut open_fut => break match res {
+                        Ok(Ok((socket, _))) => OpenStep::Opened(Box::new(socket)),
+                        Ok(Err(failure)) => {
+                            let (kind, msg) = classify_relay_test_open_failure(&failure);
+                            OpenStep::Failed(kind, msg)
+                        }
+                        Err(_) => OpenStep::Failed(
+                            DirectProbeFailureKind::TimedOut,
+                            "Runner relay connection timed out.".into(),
+                        ),
+                    },
+                }
+            }
+        };
+        let mut socket = match open_step {
+            OpenStep::Opened(socket) => *socket,
+            OpenStep::Failed(kind, message) => {
+                if test.cancel.is_cancelled() {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
+                return Ok(DirectEndpointTestResult::Failed { kind, message });
+            }
+            OpenStep::Power => return Err(SLEEPING_ERROR.into()),
+            OpenStep::Cancelled => return Err("Remote endpoint test cancelled.".into()),
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(socket);
+            return Ok(DirectEndpointTestResult::Failed {
+                kind: DirectProbeFailureKind::TimedOut,
+                message: "Runner relay connection timed out.".into(),
+            });
+        }
+
+        enum HandshakeStep {
+            Ok,
+            Failed(DirectProbeFailureKind, String),
+            Power(liveness::PowerSnapshot),
+            Cancelled,
+        }
+        let hs_step = {
+            let hs_fut = route::connect_handshake(
+                &mut socket,
+                &private,
+                &public,
+                remaining,
+                RouteKind::Relay,
+            );
+            tokio::pin!(hs_fut);
+            loop {
+                let snap = *power_rx.borrow_and_update();
+                if snap.sleeping || snap.last_sleep_gen > start_sleep_gen {
+                    break HandshakeStep::Power(snap);
+                }
+                tokio::select! {
+                    biased;
+                    _ = test.cancel.cancelled() => break HandshakeStep::Cancelled,
+                    _ = wait_for_power_change(&mut power_rx) => {}
+                    res = &mut hs_fut => break match res {
+                        Ok((_records, _welcome)) => HandshakeStep::Ok,
+                        Err(err) => {
+                            let (kind, msg) = classify_relay_test_handshake_failure(&err);
+                            HandshakeStep::Failed(kind, msg)
+                        }
+                    },
+                }
+            }
+        };
+        match hs_step {
+            HandshakeStep::Ok => {
+                let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                let _ = transport::close_raw_socket(
+                    socket,
+                    CloseCode::Normal,
+                    Instant::now() + Duration::from_millis(250),
+                )
+                .await;
+                if test.cancel.is_cancelled() {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
+                Ok(DirectEndpointTestResult::Reachable { rtt_ms })
+            }
+            HandshakeStep::Failed(kind, message) => {
+                drop(socket);
+                if test.cancel.is_cancelled() {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
+                Ok(DirectEndpointTestResult::Failed { kind, message })
+            }
+            HandshakeStep::Power(snap) => {
+                let _ = transport::close_raw_socket(socket, CloseCode::Away, snap.close_deadline())
+                    .await;
+                Err(SLEEPING_ERROR.into())
+            }
+            HandshakeStep::Cancelled => {
+                drop(socket);
+                Err("Remote endpoint test cancelled.".into())
+            }
+        }
+    }
+
     pub async fn cancel_computer_endpoint_test(
         &self,
         id: String,
         route: RouteKind,
         attempt_id: u64,
     ) {
-        if route == RouteKind::Relay {
-            return;
-        }
         let fingerprint = if remote::valid_fingerprint(&id) {
             id
-        } else if let Ok(computer) = self.local_paired_computer(&id).await {
+        } else if let Ok(computer) = self.resolve_paired_computer(&id).await {
             computer.fingerprint
         } else {
             return;
@@ -2011,11 +2435,12 @@ impl Client {
         if self.is_fenced() {
             return Err(SLEEPING_ERROR.into());
         }
-        let computer = self.local_paired_computer(&id).await?;
-        if computer
-            .route_override
-            .as_ref()
-            .is_some_and(|p| p.disabled.contains(&route))
+        let computer = self.resolve_paired_computer(&id).await?;
+        if computer.is_turned_off()
+            || computer
+                .route_override
+                .as_ref()
+                .is_some_and(|p| p.disabled.contains(&route))
         {
             return Err("This route is disabled for this computer.".into());
         }
@@ -2072,60 +2497,21 @@ impl Client {
         }
         let private = remote::HostKey::from_private(&key.private.0)?;
         let public = key.public.clone();
-        let service = self.service().await?;
+        let test = self.register_endpoint_test(&computer.fingerprint, route, client_attempt_id)?;
+        self.probe_direct_endpoint_with_test(endpoint, route, &private, &public, &test)
+            .await
+    }
 
-        let probe_cancel = self.0.cancel.child_token();
-        let internal_id = self.0.next_endpoint_test_id.fetch_add(1, Ordering::Relaxed);
-        let map_key = (computer.fingerprint.clone(), route);
-        {
-            let mut reg = self
-                .0
-                .active_endpoint_tests
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(attempt_id) = client_attempt_id {
-                if reg.take_cancelled(&computer.fingerprint, route, attempt_id) {
-                    return Err("Remote endpoint test cancelled.".into());
-                }
-            }
-            if let Some(prev) = reg.active.insert(
-                map_key.clone(),
-                ActiveEndpointTest {
-                    internal_id,
-                    client_attempt_id,
-                    cancel: probe_cancel.clone(),
-                },
-            ) {
-                prev.cancel.cancel();
-            }
-        }
-        struct ActiveTestGuard {
-            client: Client,
-            key: (String, RouteKind),
-            internal_id: u64,
-        }
-        impl Drop for ActiveTestGuard {
-            fn drop(&mut self) {
-                let mut reg = self
-                    .client
-                    .0
-                    .active_endpoint_tests
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if reg
-                    .active
-                    .get(&self.key)
-                    .is_some_and(|entry| entry.internal_id == self.internal_id)
-                {
-                    reg.active.remove(&self.key);
-                }
-            }
-        }
-        let _guard = ActiveTestGuard {
-            client: self.clone(),
-            key: map_key,
-            internal_id,
-        };
+    async fn probe_direct_endpoint_with_test(
+        &self,
+        endpoint: &DirectEndpoint,
+        route: RouteKind,
+        private: &remote::HostKey,
+        public: &[u8],
+        test: &RegisteredEndpointTest,
+    ) -> Result<DirectEndpointTestResult> {
+        let service = self.service().await?;
+        let probe_cancel = &test.cancel;
 
         #[cfg(test)]
         {
@@ -2211,7 +2597,7 @@ impl Client {
             Cancelled,
         }
         let hs_step = {
-            let hs_fut = route::connect_handshake(&mut socket, &private, &public, remaining, route);
+            let hs_fut = route::connect_handshake(&mut socket, private, public, remaining, route);
             tokio::pin!(hs_fut);
             loop {
                 let snap = *power_rx.borrow_and_update();
@@ -2374,8 +2760,8 @@ impl Client {
             expected_name: (!computer.name.trim().is_empty()).then_some(computer.name),
             relay_host_id: Some(host_id),
             relay_origin,
-            fallback_lan: computer.lan_endpoint,
-            fallback_tailscale: computer.tailscale_endpoint,
+            fallback_lan: None,
+            fallback_tailscale: None,
             fallback_info: Some(computer.info),
         })
         .await?;
@@ -2866,8 +3252,10 @@ impl Client {
             fingerprint.clone()
         };
         let paired_at_rfc3339 = paired_at.to_rfc3339();
-        let lan_endpoint = welcome.lan.clone().or(fallback_lan);
-        let tailscale_endpoint = welcome.tailscale.clone().or(fallback_tailscale);
+        // Store only the direct addresses from the accepted pairing link (none for PIN or
+        // Relay-only links); never learn direct addresses from Welcome advertisements.
+        let lan_endpoint = fallback_lan;
+        let tailscale_endpoint = fallback_tailscale;
         let relay_matches_account = context_opt
             .as_ref()
             .is_some_and(|ctx| ctx.origin == relay_origin);
@@ -2909,14 +3297,16 @@ impl Client {
             fingerprint: fingerprint.clone(),
             online: true,
             connected_at: Some(paired_at_rfc3339.clone()),
-            last_seen_at: Some(paired_at_rfc3339),
+            last_seen_at: Some(paired_at_rfc3339.clone()),
+            paired_at: Some(paired_at_rfc3339),
             is_self: false,
             paired: true,
+            relay_configured: relay_host_id.is_some(),
             available_routes,
             active_route: Some(used_route),
             active_rtt_ms: None,
-            lan_auto_learned: lan_endpoint.as_ref().map(|_| true),
-            tailscale_auto_learned: tailscale_endpoint.as_ref().map(|_| true),
+            lan_auto_learned: None,
+            tailscale_auto_learned: None,
             lan_diagnostic: None,
             tailscale_diagnostic: None,
             lan_endpoint,
@@ -3094,12 +3484,23 @@ impl Client {
     async fn route(&self, id: &str) -> Result<route::Handle> {
         drop(self.cached().await);
         if let Some(route) = self.active_route(id) {
+            if self.is_computer_turned_off(&route.fingerprint).await {
+                return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
+            }
             return Ok(route);
+        }
+        if let Ok(local) = self.local_paired_computer(id).await {
+            if local.is_turned_off() {
+                return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
+            }
         }
         if self.is_sleeping() {
             return Err(SLEEPING_ERROR.into());
         }
         let computer = self.computer(id).await?;
+        if computer.is_turned_off() {
+            return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
+        }
         let context = self.context_opt().await?;
         let has_any_route = computer.lan_endpoint.is_some()
             || computer.tailscale_endpoint.is_some()
@@ -3193,6 +3594,37 @@ impl Client {
         drop(self.cached().await);
         if let Some(route) = self.active_route(&id) {
             return route.send(route::Command::Follow(owner, true)).await;
+        }
+        if let Ok(computer) = self.local_paired_computer(&id).await {
+            if computer.is_turned_off() {
+                let context = self.context_opt().await?;
+                let next_relay_origin = computer
+                    .relay_host_id
+                    .as_ref()
+                    .and_then(|_| context.as_ref().map(|c| c.origin.clone()));
+                let existing = {
+                    let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(route) = routes.get(&computer.fingerprint).filter(|r| {
+                        !r.cancel.is_cancelled()
+                            && r.relay_host_id == computer.relay_host_id
+                            && r.relay_origin == next_relay_origin
+                    }) {
+                        Some(route.clone())
+                    } else {
+                        if let Some(old) = routes.remove(&computer.fingerprint) {
+                            old.cancel.cancel();
+                        }
+                        let route =
+                            route::spawn(self.clone(), computer, context, None, Some(owner));
+                        routes.insert(route.fingerprint.clone(), route);
+                        None
+                    }
+                };
+                if let Some(route) = existing {
+                    return route.send(route::Command::Follow(owner, true)).await;
+                }
+                return Ok(());
+            }
         }
         if self.is_sleeping() {
             let context = self.context_opt().await?;
@@ -3407,6 +3839,139 @@ fn sanitize_log_host(name: &str) -> String {
     } else {
         cleaned
     }
+}
+
+struct RegisteredEndpointTest {
+    client: Client,
+    key: (String, RouteKind),
+    internal_id: u64,
+    cancel: CancellationToken,
+}
+
+impl RegisteredEndpointTest {
+    fn is_still_active(&self) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        let reg = self
+            .client
+            .0
+            .active_endpoint_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.active
+            .get(&self.key)
+            .is_some_and(|entry| entry.internal_id == self.internal_id)
+    }
+
+    fn claim_for_commit(&self) -> bool {
+        let mut reg = self
+            .client
+            .0
+            .active_endpoint_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        let matches = reg
+            .active
+            .get(&self.key)
+            .is_some_and(|entry| entry.internal_id == self.internal_id);
+        if !matches {
+            return false;
+        }
+        reg.active.remove(&self.key);
+        true
+    }
+}
+
+impl Drop for RegisteredEndpointTest {
+    fn drop(&mut self) {
+        let mut reg = self
+            .client
+            .0
+            .active_endpoint_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if reg
+            .active
+            .get(&self.key)
+            .is_some_and(|entry| entry.internal_id == self.internal_id)
+        {
+            reg.active.remove(&self.key);
+        }
+    }
+}
+
+fn classify_relay_test_open_failure(
+    failure: &transport::Failure,
+) -> (DirectProbeFailureKind, String) {
+    if failure.code == "not_found"
+        || failure.message.contains("4404")
+        || failure.message.contains("4409")
+        || failure.message.to_ascii_lowercase().contains("offline")
+    {
+        return (
+            DirectProbeFailureKind::Unreachable,
+            "This computer is offline on Runner relay.".into(),
+        );
+    }
+    if matches!(failure.retry, remote::Retry::After(_)) || failure.code == "resource_exhausted" {
+        return (
+            DirectProbeFailureKind::Unreachable,
+            "Runner relay is rate limited. Try again shortly.".into(),
+        );
+    }
+    if matches!(failure.retry, remote::Retry::Stop(_)) {
+        return (
+            DirectProbeFailureKind::Unreachable,
+            "Sign in to your account to use Runner relay.".into(),
+        );
+    }
+    if failure.code == "timed_out" || failure.message.to_ascii_lowercase().contains("timed out") {
+        return (
+            DirectProbeFailureKind::TimedOut,
+            "Runner relay connection timed out.".into(),
+        );
+    }
+    (
+        DirectProbeFailureKind::Unreachable,
+        remote::redact(&failure.message),
+    )
+}
+
+fn classify_relay_test_handshake_failure(
+    err: &route::RouteError,
+) -> (DirectProbeFailureKind, String) {
+    if err.reject.as_deref() == Some("unknownDevice") {
+        return (
+            DirectProbeFailureKind::HostMismatch,
+            "This computer no longer recognizes this pairing.".into(),
+        );
+    }
+    if err.reject.as_deref() == Some("badHandshake") || err.message.contains("badHandshake") {
+        return (
+            DirectProbeFailureKind::HostMismatch,
+            "A different computer answered on Runner relay.".into(),
+        );
+    }
+    if err.message.contains("4409") || err.message.contains("offline") {
+        return (
+            DirectProbeFailureKind::Unreachable,
+            "This computer is offline on Runner relay.".into(),
+        );
+    }
+    if err.message.to_ascii_lowercase().contains("timed out") {
+        return (
+            DirectProbeFailureKind::TimedOut,
+            "Runner relay connection timed out.".into(),
+        );
+    }
+    (
+        DirectProbeFailureKind::Unreachable,
+        remote::redact(&err.message),
+    )
 }
 
 fn direct_probe_failure_message(route: RouteKind, kind: DirectProbeFailureKind) -> &'static str {

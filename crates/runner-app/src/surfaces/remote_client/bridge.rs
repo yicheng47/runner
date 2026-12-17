@@ -119,6 +119,35 @@ impl NativeRoot {
         cx.notify();
     }
 
+    pub(crate) fn open_computer_route_settings(
+        &mut self,
+        computer_id: &str,
+        expand_route: Option<RouteKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_this_computer_settings(Some("remote"), window, cx);
+        if let Some(computer) = self
+            .remote_client
+            .current_computer_snapshot(computer_id, cx)
+        {
+            let status = self
+                .app_store
+                .read(cx)
+                .remote_status
+                .clone()
+                .unwrap_or_default();
+            self.remote_client.open_computer_route_page(
+                &computer,
+                &status,
+                expand_route,
+                window,
+                cx,
+            );
+            self.reset_settings_scroll(cx);
+        }
+    }
+
     pub(crate) fn sync_remote_state(&mut self, cx: &mut Context<Self>) {
         let connection = self.remote_client.connection_marker();
         let previous_remote_active = self.remote_client.layout().cloned();

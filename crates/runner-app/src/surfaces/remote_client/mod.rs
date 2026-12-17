@@ -57,6 +57,7 @@ impl RemoteClient {
             let forgotten = root.remote_client.workspace.as_ref().is_some_and(|remote| {
                 clients.read(cx).connection(&remote.computer.id) == Connection::Forgotten
             });
+            root.remote_client.prune_computer_route_page(cx);
             root.sync_remote_state(cx);
             if root.route == crate::surfaces::AppRoute::Settings && forgotten {
                 root.return_to_this_computer(window, cx);
@@ -69,7 +70,18 @@ impl RemoteClient {
                     .workspace
                     .as_ref()
                     .is_some_and(|remote| remote.computer.id == update.computer);
-                if viewing && (update.quality_changed || root.remote_client.ui.picker_open) {
+                let viewing_settings = root.route == crate::surfaces::AppRoute::Settings
+                    && root.settings_page.pane
+                        == crate::surfaces::settings::page::SettingsPane::Remote
+                    && root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .is_some_and(|page| page.computer_id == update.computer);
+                if (viewing && (update.quality_changed || root.remote_client.ui.picker_open))
+                    || viewing_settings
+                {
                     cx.notify();
                 }
             });
@@ -294,7 +306,7 @@ pub(crate) struct ClientUi {
     pub(crate) anchor: Option<Bounds<Pixels>>,
     pub(crate) footer_left: Option<Pixels>,
     pub(crate) pair: Option<PairDialog>,
-    pub(crate) routes_popover: Option<route_controls::ComputerRoutesPopover>,
+    pub(crate) computer_page: Option<route_controls::ComputerRoutePage>,
     pub(crate) route_controls_generation: u64,
     pub(crate) hovered_peer: Option<String>,
     menus: std::cell::RefCell<HashMap<String, Entity<PopoverMenu>>>,
@@ -312,7 +324,7 @@ impl ClientUi {
             anchor: None,
             footer_left: None,
             pair: None,
-            routes_popover: None,
+            computer_page: None,
             route_controls_generation: 0,
             hovered_peer: None,
             menus: Default::default(),
@@ -460,6 +472,7 @@ pub(crate) enum LinkState {
     Revoked,
     Online,
     Unpaired,
+    TurnedOff,
     Offline,
 }
 
@@ -471,6 +484,8 @@ pub(crate) struct PeerLink {
     pub outgoing_rtt: Option<u64>,
     pub warning: Option<(RouteKind, runner_core::remote::DirectProbeFailureKind)>,
     pub outgoing: Option<RouteKind>,
+    pub turned_off: bool,
+    pub incoming_allowed: bool,
 }
 
 impl PeerLink {
@@ -490,6 +505,15 @@ impl PeerLink {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn resolve_for_test(
+        row: &model::ComputerRow,
+        priority: &[RouteKind],
+        clients: &model::ClientState,
+    ) -> Self {
+        Self::resolve(row, priority, clients)
+    }
+
     fn resolve(
         row: &model::ComputerRow,
         priority: &[RouteKind],
@@ -497,12 +521,21 @@ impl PeerLink {
     ) -> Self {
         let computer = row.computer;
         let tracked = computer.and_then(|c| clients.tracked_connection(&c.id));
-        let outgoing = computer.and_then(|c| {
-            if tracked.is_some_and(|state| state != Connection::Connected) {
-                return None;
-            }
-            clients.active_route(&c.id).or(c.active_route)
-        });
+        let revoked = tracked == Some(Connection::Revoked)
+            || computer.is_some_and(|c| clients.changed_identities.contains(&c.id));
+        let incoming_allowed = !row.devices.is_empty();
+        let turned_off = !revoked && computer.is_some_and(|c| c.paired && c.is_turned_off())
+            || (!revoked && tracked == Some(Connection::TurnedOff));
+        let outgoing = if turned_off {
+            None
+        } else {
+            computer.and_then(|c| {
+                if tracked.is_some_and(|state| state != Connection::Connected) {
+                    return None;
+                }
+                clients.active_route(&c.id).or(c.active_route)
+            })
+        };
         let incoming = row.devices.iter().find(|device| device.connected);
         let incoming_route = incoming.and_then(|device| device.connected_route);
         // A single card represents both directions. Never attach an outbound relay RTT to an inbound direct link.
@@ -512,7 +545,15 @@ impl PeerLink {
             .or(outgoing)
             .unwrap_or_else(|| {
                 computer.map_or(RouteKind::Relay, |c| {
-                    if c.online && c.relay_host_id.is_some() {
+                    if turned_off {
+                        if c.lan_endpoint.is_some() {
+                            RouteKind::Lan
+                        } else if c.tailscale_endpoint.is_some() {
+                            RouteKind::Tailscale
+                        } else {
+                            RouteKind::Relay
+                        }
+                    } else if c.online && c.relay_host_id.is_some() {
                         RouteKind::Relay
                     } else {
                         primary_display_route(c, priority)
@@ -527,17 +568,27 @@ impl PeerLink {
                     .map(u64::from)
             })
         });
-        let warning = computer.filter(|c| c.paired).and_then(|c| {
-            row_warning_diagnostic(c, outgoing, priority).map(|(failed, diag)| (failed, diag.kind))
-        });
+        let warning = if turned_off {
+            None
+        } else {
+            computer.filter(|c| c.paired).and_then(|c| {
+                row_warning_diagnostic(c, outgoing, priority)
+                    .map(|(failed, diag)| (failed, diag.kind))
+            })
+        };
         let quality = computer
             .filter(|_| outgoing.is_some())
             .map_or(LinkQuality::Good, |c| clients.link_quality(&c.id));
-        let state = if tracked == Some(Connection::Revoked)
-            || computer.is_some_and(|c| clients.changed_identities.contains(&c.id))
-        {
+        let access = if turned_off && incoming.is_some() {
+            Access::Incoming
+        } else {
+            row.access
+        };
+        let state = if revoked {
             LinkState::Revoked
-        } else if tracked == Some(Connection::Reconnecting) {
+        } else if turned_off && incoming.is_none() {
+            LinkState::TurnedOff
+        } else if !turned_off && tracked == Some(Connection::Reconnecting) {
             LinkState::Reconnecting
         } else if outgoing.is_some() || incoming.is_some() {
             if warning.is_some()
@@ -559,10 +610,12 @@ impl PeerLink {
         Self {
             route,
             state,
-            access: row.access,
+            access,
             outgoing_rtt,
             warning,
             outgoing,
+            turned_off,
+            incoming_allowed,
         }
     }
 }
@@ -630,7 +683,6 @@ pub(crate) fn settings_peers<'a>(
 enum ComputerMenuAction {
     PairPin,
     UsePairingLink,
-    Routes,
     Revoke,
     Forget,
 }
@@ -724,21 +776,6 @@ impl RemoteClient {
             }
             had_section = true;
         }
-        if in_settings && outgoing.is_some() {
-            let route_state = crate::i18n::text(if is_custom_routes {
-                "remote.routes_custom"
-            } else {
-                "remote.routes_default"
-            });
-            items.push(
-                UiMenuItem::new(crate::i18n::message("remote.routes_menu"))
-                    .icon("route.svg")
-                    .shortcut(format!("{route_state} ▸"))
-                    .separator_before(fingerprint.is_some() || had_section),
-            );
-            actions.push(Some(ComputerMenuAction::Routes));
-            had_section = true;
-        }
         if !incoming.is_empty() {
             items.push(
                 UiMenuItem::new(crate::i18n::message(if in_settings {
@@ -781,7 +818,6 @@ impl RemoteClient {
                 .entry(cache_key)
                 .or_insert_with(|| {
                     cx.new(|cx| {
-                        let menu_weak = cx.weak_entity();
                         let menu = PopoverMenu::new(
                             menu_key,
                             cx.focus_handle(),
@@ -790,41 +826,7 @@ impl RemoteClient {
                                 let Some(action) = actions.get(index).copied().flatten() else {
                                     return;
                                 };
-                                if matches!(action, ComputerMenuAction::Routes) {
-                                    if let Some(target) = outgoing.clone() {
-                                        let owner = owner.clone();
-                                        let menu_weak = menu_weak.clone();
-                                        window.defer(cx, move |window, cx| {
-                                            let anchor = menu_weak
-                                                .read_with(cx, |menu: &PopoverMenu, _| {
-                                                    menu.anchor_bounds()
-                                                })
-                                                .ok()
-                                                .flatten();
-                                            let _ = owner.update(cx, |root, cx| {
-                                                let latest = state(&root.app_store, cx)
-                                                    .read(cx)
-                                                    .computers
-                                                    .iter()
-                                                    .find(|row| row.id == target.id)
-                                                    .cloned()
-                                                    .unwrap_or_else(|| target.clone());
-                                                let status = root
-                                                    .app_store
-                                                    .read(cx)
-                                                    .remote_status
-                                                    .clone()
-                                                    .unwrap_or_default();
-                                                root.remote_client.open_computer_routes_popover(
-                                                    &latest, &status, anchor, window, cx,
-                                                );
-                                            });
-                                        });
-                                    }
-                                    return;
-                                }
                                 let _ = owner.update(cx, |root, cx| match action {
-                                    ComputerMenuAction::Routes => unreachable!(),
                                     ComputerMenuAction::PairPin => {
                                         if let Some(target) = &unpaired_relay {
                                             root.remote_client.open_computer_pin_pair(
@@ -941,6 +943,15 @@ impl RemoteClient {
         pair: bool,
         cx: &Context<NativeRoot>,
     ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+        Self::peer_action_with_route(peer, pair, None, cx)
+    }
+
+    pub(crate) fn peer_action_with_route(
+        peer: &SettingsPeer,
+        pair: bool,
+        expand_route: Option<RouteKind>,
+        cx: &Context<NativeRoot>,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
         let id = peer.row.computer.map(|c| c.id.clone());
         let incoming = peer.row.devices.first().map(|d| d.fingerprint.clone());
         cx.listener(move |root, event: &gpui::ClickEvent, window, cx| {
@@ -965,13 +976,14 @@ impl RemoteClient {
                         .remote_status
                         .clone()
                         .unwrap_or_default();
-                    root.remote_client.open_computer_routes_popover(
+                    root.remote_client.open_computer_route_page(
                         &computer,
                         &status,
-                        Some(anchor),
+                        expand_route,
                         window,
                         cx,
                     );
+                    root.reset_settings_scroll(cx);
                     return;
                 }
             }
@@ -1038,6 +1050,17 @@ impl RemoteClient {
                 ))
                 .into_any_element();
         };
+        if link.state == LinkState::TurnedOff {
+            return controls.into_any_element();
+        }
+        if link.turned_off {
+            return controls
+                .child(crate::i18n::tf(
+                    "remote.route_incoming_text",
+                    &[("route", short_route_text(link.route).to_owned())],
+                ))
+                .into_any_element();
+        }
         let route = link
             .outgoing
             .unwrap_or_else(|| primary_display_route(computer, &status.route_priority));
@@ -1046,7 +1069,8 @@ impl RemoteClient {
             Some(RouteKind::Tailscale) => Some(theme::info()),
             _ => None,
         };
-        let pill = |key: &str| {
+        let pill = |key: &str, expand: Option<RouteKind>| {
+            let action = Self::peer_action_with_route(peer, false, expand, cx);
             div()
                 .id(SharedString::from(format!("route-{key}-{}", computer.id)))
                 .flex_none()
@@ -1060,11 +1084,14 @@ impl RemoteClient {
                 .items_center()
                 .gap_1()
                 .font_weight(FontWeight::MEDIUM)
-                .on_click(Self::peer_action(peer, false, cx))
+                .on_click(move |event, window, cx| {
+                    cx.stop_propagation();
+                    action(event, window, cx);
+                })
         };
         if let Some((failed, kind)) = link.warning {
             controls = controls.child(
-                pill("warning")
+                pill("warning", Some(failed))
                     .debug_selector(|| "REMOTE_COMPUTER_ROUTE_WARNING".into())
                     .border_color(theme::surface_border(theme::warning()))
                     .bg(theme::surface_bg(theme::warning()))
@@ -1075,7 +1102,7 @@ impl RemoteClient {
             );
         } else if computer.lan_endpoint.is_none() && computer.tailscale_endpoint.is_none() {
             controls = controls.child(
-                pill("add")
+                pill("add", None)
                     .debug_selector(|| "REMOTE_COMPUTER_ADD_DIRECT".into())
                     .hover(|el| el.bg(theme::raised()).text_color(theme::text()))
                     .child(crate::i18n::text("remote.add_lan_ts")),
@@ -1094,15 +1121,14 @@ impl RemoteClient {
                     .child(format!("{ms} ms"))
             }))
             .child(
-                pill("pill")
+                pill("pill", None)
                     .debug_selector(|| "REMOTE_COMPUTER_ROUTE_PILL".into())
                     .bg(direct.map_or_else(theme::raised, theme::surface_bg))
                     .border_color(direct.map_or_else(theme::border, theme::surface_border))
                     .text_color(tone)
                     .hover(move |el| el.border_color(tone))
                     .child(icon(route_icon_path(route), tone))
-                    .child(short_route_text(route))
-                    .child(icon("chevron-down.svg", tone).size(rems(10. / 16.))),
+                    .child(short_route_text(route)),
             )
             .into_any_element()
     }
@@ -1150,26 +1176,43 @@ impl RemoteClient {
         for peer in peers {
             let row = &peer.row;
             let link = peer.link;
-            let menu = self.computer_menu(row.computer, &row.devices, true, cx);
+            let opens_page =
+                row.computer.is_some_and(|c| c.paired) && link.state != LinkState::Revoked;
+            let menu = (!opens_page)
+                .then(|| self.computer_menu(row.computer, &row.devices, true, cx))
+                .flatten();
             let color = match link.state {
                 LinkState::Revoked => theme::danger(),
                 LinkState::Reconnecting => theme::warning(),
-                LinkState::Offline => theme::faint(),
+                LinkState::Offline | LinkState::TurnedOff => theme::faint(),
                 _ if link.route == RouteKind::Tailscale => theme::info(),
                 _ => theme::accent(),
             };
-            let status_text = match link.state {
-                LinkState::Active | LinkState::Degraded => {
-                    crate::i18n::text("remote.link_connected").into()
+            let status_text = if link.turned_off {
+                crate::i18n::text("remote.turned_off").into()
+            } else {
+                match link.state {
+                    LinkState::Active | LinkState::Degraded => {
+                        crate::i18n::text("remote.link_connected").into()
+                    }
+                    LinkState::Unpaired => crate::i18n::text("client.online_not_paired").into(),
+                    LinkState::Online => crate::i18n::text("client.online").into(),
+                    LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
+                    LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
+                    LinkState::TurnedOff => crate::i18n::text("remote.turned_off").into(),
+                    LinkState::Offline => row
+                        .computer
+                        .map(|c| status_label(c, false))
+                        .unwrap_or_else(|| device_status(row.devices[0], false)),
                 }
-                LinkState::Unpaired => crate::i18n::text("client.online_not_paired").into(),
-                LinkState::Online => crate::i18n::text("client.online").into(),
-                LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
-                LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
-                LinkState::Offline => row
-                    .computer
-                    .map(|c| status_label(c, false))
-                    .unwrap_or_else(|| device_status(row.devices[0], false)),
+            };
+            let access_detail = if link.state == LinkState::TurnedOff {
+                link.incoming_allowed
+                    .then(|| crate::i18n::text("remote.incoming_allowed"))
+            } else if row.access != Access::Unpaired {
+                Some(crate::i18n::text(link.access.key()))
+            } else {
+                None
             };
             table = table.child(
                 self.peer_surface(peer, "REMOTE_ROW", cx)
@@ -1177,6 +1220,11 @@ impl RemoteClient {
                     .debug_selector(|| "REMOTE_COMPUTER_ROW".into())
                     .when(row.computer.is_none(), |row| {
                         row.debug_selector(|| "REMOTE_DEVICE_ROW".into())
+                    })
+                    .when(opens_page, |row| {
+                        row.cursor_pointer()
+                            .hover(|el| el.bg(theme::surface_selected()))
+                            .on_click(Self::peer_action(peer, false, cx))
                     })
                     .flex()
                     .items_center()
@@ -1221,7 +1269,11 @@ impl RemoteClient {
                                     })
                                     .child(peer.name().to_owned()),
                             )
-                            .child(
+                            .child(if link.state == LinkState::TurnedOff {
+                                icon("power.svg", theme::muted())
+                                    .size(rems(12. / 16.))
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .flex_none()
                                     .size(rems(5. / 16.))
@@ -1229,8 +1281,9 @@ impl RemoteClient {
                                     .bg(color)
                                     .when(link.connected(), |dot| {
                                         dot.debug_selector(|| "REMOTE_CONNECTED_NOW".into())
-                                    }),
-                            )
+                                    })
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .min_w_0()
@@ -1243,17 +1296,14 @@ impl RemoteClient {
                                     })
                                     .child(status_text),
                             )
-                            .when(row.access != Access::Unpaired, |el| {
+                            .when_some(access_detail, |el, detail| {
                                 el.child(
                                     div()
                                         .min_w_0()
                                         .truncate()
                                         .text_color(theme::muted())
                                         .text_size(theme::text_meta())
-                                        .child(format!(
-                                            "·  {}",
-                                            crate::i18n::text(row.access.key())
-                                        )),
+                                        .child(format!("·  {detail}")),
                                 )
                             }),
                     )
@@ -1265,6 +1315,18 @@ impl RemoteClient {
                             .ml_auto()
                             .min_w_0()
                             .child(self.peer_route(peer, status, cx))
+                            .when(opens_page, |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector(|| "REMOTE_COMPUTER_CHEVRON".into())
+                                        .flex_none()
+                                        .size(rems(20. / 16.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon("chevron-right.svg", theme::muted())),
+                                )
+                            })
                             .children(menu.map(|menu| {
                                 div()
                                     .when(row.computer.is_some(), |el| {

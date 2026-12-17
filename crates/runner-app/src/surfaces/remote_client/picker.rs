@@ -17,6 +17,9 @@ pub(super) fn computer_detail(computer: &Computer) -> String {
     if computer.is_self {
         return crate::i18n::text("client.this_computer").into();
     }
+    if computer.is_turned_off() {
+        return crate::i18n::text("remote.turned_off").into();
+    }
     let status = status_label(computer, false);
     if computer.paired {
         status
@@ -643,7 +646,7 @@ pub(super) fn host_tone(connection: Connection, quality: LinkQuality) -> Hsla {
         },
         Connection::Opening => theme::accent(),
         Connection::Reconnecting => theme::warning(),
-        Connection::Paused => theme::muted(),
+        Connection::Paused | Connection::TurnedOff => theme::muted(),
         Connection::Offline | Connection::Unreachable | Connection::Revoked => theme::danger(),
         Connection::Forgotten => theme::muted(),
     }
@@ -684,6 +687,7 @@ pub(super) fn connection_status(
         (Connection::Connected | Connection::Opening, _) => LinkMark::Icon("loader-circle.svg"),
         (Connection::Reconnecting, _) => LinkMark::Icon("refresh-cw.svg"),
         (Connection::Paused, _) => LinkMark::Icon("cloud-off.svg"),
+        (Connection::TurnedOff, _) => LinkMark::Icon("power.svg"),
         (Connection::Offline | Connection::Unreachable, _) => LinkMark::Icon("unplug.svg"),
         _ => LinkMark::None,
     };
@@ -771,6 +775,7 @@ pub(super) fn connection_subtitle(
         Connection::Opening => ("client.connection_opening", theme::faint()),
         Connection::Reconnecting => ("client.connection_reconnecting", theme::warning()),
         Connection::Paused => ("client.paused_banner", theme::muted()),
+        Connection::TurnedOff => ("remote.turned_off", theme::muted()),
         Connection::Offline => ("client.offline_banner", theme::danger()),
         Connection::Unreachable => ("client.connection_unreachable", theme::danger()),
         Connection::Revoked => ("client.connection_revoked", theme::danger()),

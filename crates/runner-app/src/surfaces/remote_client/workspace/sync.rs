@@ -207,6 +207,10 @@ impl RemoteClient {
         let connection = clients.read(cx).connection(&remote.computer.id);
         let connection = if !remote.computer.paired && connection == Connection::Connected {
             Connection::Revoked
+        } else if remote.computer.is_turned_off()
+            && !matches!(connection, Connection::Revoked | Connection::Forgotten)
+        {
+            Connection::TurnedOff
         } else {
             connection
         };
@@ -214,7 +218,10 @@ impl RemoteClient {
             computer.id == remote.computer.id
                 && computer.fingerprint == remote.computer.fingerprint
                 && computer.paired
-        }) && !matches!(connection, Connection::Revoked | Connection::Forgotten);
+        }) && !matches!(
+            connection,
+            Connection::Revoked | Connection::Forgotten | Connection::TurnedOff
+        );
         if !trusted {
             remote._follow = None;
         } else if remote._follow.is_none() {

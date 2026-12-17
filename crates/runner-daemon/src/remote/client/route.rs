@@ -20,6 +20,7 @@ const RECONNECT_GRACE_DURATION: Duration = Duration::from_secs(15);
 pub(super) const DIRECT_LAN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DIRECT_TAILSCALE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const EXPLICIT_DIRECT_TEST_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const EXPLICIT_RELAY_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const DIRECT_RELAY_HEAD_START: Duration = Duration::from_millis(500);
 pub(super) const HIGHER_ROUTE_PROBE_BACKOFF_INITIAL_SECS: u64 = 30;
 const HIGHER_ROUTE_PROBE_BACKOFF: [Duration; 3] = [
@@ -1252,19 +1253,7 @@ pub(super) fn classify_direct_open_failure(f: &transport::Failure) -> DirectProb
 struct DirectProbeContext {
     fingerprint: String,
     host_name: String,
-    lan_auto_learned: bool,
-    tailscale_auto_learned: bool,
     next_retry_s: u64,
-}
-
-impl DirectProbeContext {
-    fn is_manual(&self, route: RouteKind) -> bool {
-        match route {
-            RouteKind::Lan => !self.lan_auto_learned,
-            RouteKind::Tailscale => !self.tailscale_auto_learned,
-            RouteKind::Relay => false,
-        }
-    }
 }
 
 pub(super) async fn connect_handshake(
@@ -1386,7 +1375,7 @@ async fn connect_one_route(
                                 route,
                                 ep.clone(),
                                 kind,
-                                probe_ctx.is_manual(route),
+                                true,
                                 Some(probe_ctx.next_retry_s),
                             )
                             .await;
@@ -1445,7 +1434,7 @@ async fn connect_one_route(
                                 route,
                                 ep.clone(),
                                 DirectProbeFailureKind::TimedOut,
-                                probe_ctx.is_manual(route),
+                                true,
                                 Some(probe_ctx.next_retry_s),
                             )
                             .await;
@@ -1534,7 +1523,7 @@ async fn connect_one_route(
                                 route,
                                 ep.clone(),
                                 kind,
-                                probe_ctx.is_manual(route),
+                                true,
                                 Some(probe_ctx.next_retry_s),
                             )
                             .await;
@@ -2067,14 +2056,12 @@ async fn connect(
             }
         }
     }
-    let (mut plan, lan_auto_learned, tailscale_auto_learned) = client
-        .dial_plan_and_auto_learned(&computer.fingerprint, fallback_relay)
+    let mut plan = client
+        .effective_dial_plan(&computer.fingerprint, fallback_relay)
         .await;
     let probe_ctx = DirectProbeContext {
         fingerprint: computer.fingerprint.clone(),
         host_name: computer.name.clone(),
-        lan_auto_learned,
-        tailscale_auto_learned,
         next_retry_s: HIGHER_ROUTE_PROBE_BACKOFF[0].as_secs(),
     };
     let has_direct_in_plan = plan
@@ -2577,6 +2564,7 @@ async fn wait_watch_changed<T>(rx: &mut watch::Receiver<T>) {
 enum SessionOutcome {
     IdleExit,
     Paused,
+    TurnedOff,
     RouteDisabled,
     Switched(Box<InitialRoute>),
     Lost(RouteError),
@@ -2687,13 +2675,9 @@ fn spawn_higher_route_probe(
         }
         let private = remote::HostKey::from_private(&key.private.0).ok()?;
         let service = client.service().await.ok()?;
-        let (lan_auto_learned, tailscale_auto_learned) =
-            client.direct_auto_learned(&fingerprint).await;
         let probe_ctx = DirectProbeContext {
             fingerprint: fingerprint.clone(),
             host_name,
-            lan_auto_learned,
-            tailscale_auto_learned,
             next_retry_s,
         };
         for target in &targets {
@@ -2839,6 +2823,9 @@ async fn wait_backoff(
             }
             _ = wait_watch_changed(policy_epoch) => {
                 let _ = policy_epoch.borrow_and_update();
+                if client.is_computer_turned_off(fingerprint).await {
+                    return BackoffOutcome::Retry;
+                }
                 if !respect_retry_after
                     || client
                         .effective_dial_plan(fingerprint, fallback_relay)
@@ -3095,6 +3082,138 @@ async fn run(
             }
             break;
         }
+        // Handle deliberate shutoff before sleep, cooldown, connect, or offline retry handling.
+        if client.is_computer_turned_off(&computer.fingerprint).await {
+            if let Some(mut init) = initial.take() {
+                let _ = init
+                    .writer
+                    .close(
+                        CloseCode::Normal,
+                        Instant::now() + Duration::from_millis(500),
+                    )
+                    .await;
+                handle.clear_writer(None);
+                drop(init);
+            }
+            handle.ready.store(false, Ordering::Release);
+            handle.set_active_route(None, None);
+            handle.set_active_rtt_ms(None);
+            skip_next_route = None;
+            seamless_switch = false;
+            handle.clear_directory_offline();
+            *handle.failure.lock().unwrap() = Some(remote::OUTGOING_TURNED_OFF_ERROR.into());
+            drain_commands_with_error(
+                &mut pending_wake_commands,
+                &mut commands,
+                &mut followers,
+                &mut terminals,
+                remote::OUTGOING_TURNED_OFF_ERROR,
+                remote::OUTGOING_TURNED_OFF_ERROR,
+            );
+            while inputs.try_recv().is_ok() {}
+            handle.remember_viewports(&mut terminals);
+            client.0.events.emit(
+                "remote/connection",
+                &serde_json::json!({
+                    "computer": computer.id,
+                    "state": "turned_off",
+                    "error": remote::OUTGOING_TURNED_OFF_ERROR,
+                }),
+            );
+            loop {
+                let snap = *power_rx.borrow_and_update();
+                if snap.sleeping {
+                    handle.mark_parked(snap.generation);
+                } else if snap.last_sleep_gen > applied_sleep_gen {
+                    applied_sleep_gen = snap.last_sleep_gen;
+                }
+                if !client.is_computer_turned_off(&computer.fingerprint).await {
+                    let _ = network.borrow_and_update();
+                    let _ = liveness_net.borrow_and_update();
+                    let _ = route_priority.borrow_and_update();
+                    let _ = policy_epoch.borrow_and_update();
+                    ever_connected = false;
+                    offline = false;
+                    attempt = 0;
+                    reconnect_attempts = 0;
+                    recovery_failures = 0;
+                    disconnected_at = None;
+                    resumed_from_sleep = false;
+                    continue 'outer;
+                }
+                if followers.is_empty() && terminals.is_empty() && commands.is_empty() {
+                    break 'outer;
+                }
+                tokio::select! {
+                    biased;
+                    _ = handle.cancel.cancelled() => break 'outer,
+                    changed = status.changed() => {
+                        let current = status.borrow_and_update().clone();
+                        if changed.is_err()
+                            || route_account_abandoned(
+                                &client,
+                                &computer.fingerprint,
+                                context.as_ref(),
+                                &current,
+                            )
+                            .await
+                        {
+                            break 'outer;
+                        }
+                    }
+                    _ = wait_for_power_change(&mut power_rx) => {}
+                    _ = wait_watch_changed(&mut policy_epoch) => {
+                        let _ = policy_epoch.borrow_and_update();
+                    }
+                    _ = wait_watch_changed(&mut route_priority) => {
+                        let _ = route_priority.borrow_and_update();
+                    }
+                    _ = wait_for_refresh(&mut network) => {
+                        let _ = network.borrow_and_update();
+                    }
+                    _ = wait_for_refresh(&mut liveness_net) => {
+                        let _ = liveness_net.borrow_and_update();
+                    }
+                    queued = commands.recv() => {
+                        let Some(queued) = queued else {
+                            break 'outer;
+                        };
+                        match queued.command {
+                            Command::Follow(owner, follow) => {
+                                if follow {
+                                    followers.insert(owner);
+                                } else {
+                                    followers.remove(&owner);
+                                }
+                            }
+                            Command::Detach(target, subscriber) => {
+                                terminals.remove(&target, subscriber);
+                            }
+                            Command::Request(message, reply) => {
+                                terminals.viewport(&message);
+                                let _ = reply.send(Err(
+                                    remote::OUTGOING_TURNED_OFF_ERROR.to_owned().into(),
+                                ));
+                            }
+                            Command::Claim { reply, .. } => {
+                                let _ = reply.send(Err(
+                                    remote::OUTGOING_TURNED_OFF_ERROR.to_owned().into(),
+                                ));
+                            }
+                            Command::Attach(_, reply) => {
+                                let _ = reply
+                                    .send(Err(remote::OUTGOING_TURNED_OFF_ERROR.to_owned()));
+                            }
+                        }
+                    }
+                    input = inputs.recv() => {
+                        if input.is_none() {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
         let mut exited_park = false;
         let mut snap = *power_rx.borrow_and_update();
         if initial.is_some() && (snap.sleeping || snap.last_sleep_gen > applied_sleep_gen) {
@@ -3291,6 +3410,9 @@ async fn run(
                 }
             }
         }
+        if client.is_computer_turned_off(&computer.fingerprint).await {
+            continue 'outer;
+        }
         let relay_fallback = spawn_relay_fallback
             .as_ref()
             .map(|(o, id)| (o.as_str(), id.as_str()));
@@ -3305,6 +3427,7 @@ async fn run(
                     let sleep = tokio::time::sleep(remaining);
                     tokio::pin!(sleep);
                     let mut interrupted_by_power = false;
+                    let mut interrupted_by_turn_off = false;
                     loop {
                         tokio::select! {
                             biased;
@@ -3332,6 +3455,10 @@ async fn run(
                             }
                             _ = wait_watch_changed(&mut policy_epoch) => {
                                 let _ = policy_epoch.borrow_and_update();
+                                if client.is_computer_turned_off(&computer.fingerprint).await {
+                                    interrupted_by_turn_off = true;
+                                    break;
+                                }
                                 let direct_added = client
                                     .effective_dial_plan(&computer.fingerprint, relay_fallback)
                                     .await
@@ -3346,6 +3473,9 @@ async fn run(
                                 break;
                             }
                         }
+                    }
+                    if interrupted_by_turn_off {
+                        continue 'outer;
                     }
                     if interrupted_by_power {
                         drain_commands_with_error(
@@ -3380,19 +3510,63 @@ async fn run(
                 }
             }
             let skip = skip_next_route.take();
-            match connect(
-                &client,
-                &computer,
-                relay_fallback,
-                skip,
-                &relay_cooldown,
-                &handle.cancel,
-                &mut power_rx,
-                &wake_released_rx,
-                admitted_sleep_gen,
-            )
-            .await
+            let mut turned_off_during_dial = false;
+            let connect_outcome = {
+                let dial_cancel = handle.cancel.child_token();
+                let dial_fut = connect(
+                    &client,
+                    &computer,
+                    relay_fallback,
+                    skip,
+                    &relay_cooldown,
+                    &dial_cancel,
+                    &mut power_rx,
+                    &wake_released_rx,
+                    admitted_sleep_gen,
+                );
+                tokio::pin!(dial_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        outcome = &mut dial_fut => break outcome,
+                        _ = wait_watch_changed(&mut policy_epoch), if !turned_off_during_dial => {
+                            let _ = policy_epoch.borrow_and_update();
+                            if client.is_computer_turned_off(&computer.fingerprint).await {
+                                turned_off_during_dial = true;
+                                dial_cancel.cancel();
+                            }
+                        }
+                    }
+                }
+            };
+            if handle.cancel.is_cancelled() {
+                if let ConnectOutcome::Connected(mut conn) = connect_outcome {
+                    let _ = conn
+                        .writer
+                        .close(
+                            CloseCode::Normal,
+                            Instant::now() + Duration::from_millis(500),
+                        )
+                        .await;
+                    drop(conn);
+                }
+                break;
+            }
+            if turned_off_during_dial || client.is_computer_turned_off(&computer.fingerprint).await
             {
+                if let ConnectOutcome::Connected(mut conn) = connect_outcome {
+                    let _ = conn
+                        .writer
+                        .close(
+                            CloseCode::Normal,
+                            Instant::now() + Duration::from_millis(500),
+                        )
+                        .await;
+                    drop(conn);
+                }
+                continue 'outer;
+            }
+            match connect_outcome {
                 ConnectOutcome::Connected(conn) => *conn,
                 ConnectOutcome::Cancelled => break,
                 ConnectOutcome::Power(snap, close_outcome) => {
@@ -3654,7 +3828,7 @@ async fn run(
         disconnected_at = None;
         handle.clear_directory_offline();
         client
-            .learn_welcome_endpoints(&computer.fingerprint, &welcome)
+            .record_welcome_metadata(&computer.fingerprint, &welcome)
             .await;
         client.record_route_usage(active_route_kind);
         let answers_ping = welcome.features.iter().any(|feature| feature == "ping");
@@ -3993,6 +4167,9 @@ async fn run(
                     }
                     _ = wait_watch_changed(&mut policy_epoch) => {
                         let _ = policy_epoch.borrow_and_update();
+                        if client.is_computer_turned_off(&computer.fingerprint).await {
+                            return SessionOutcome::TurnedOff;
+                        }
                         let (active_allowed, next_higher) = client
                             .higher_route_targets(
                                 &computer.fingerprint,
@@ -4041,6 +4218,9 @@ async fn run(
                             if snap.sleeping || snap.last_sleep_gen > applied_sleep_gen {
                                 return SessionOutcome::Power(snap);
                             }
+                        }
+                        if client.is_computer_turned_off(&computer.fingerprint).await {
+                            return SessionOutcome::TurnedOff;
                         }
                         if !active_allowed {
                             if active_route_kind == RouteKind::Relay
@@ -4131,6 +4311,17 @@ async fn run(
                             let changed_during_recheck =
                                 *route_priority.borrow() != prio_before
                                     || *policy_epoch.borrow() != epoch_before;
+                            if client.is_computer_turned_off(&computer.fingerprint).await {
+                                let _ = new_route
+                                    .writer
+                                    .close(
+                                        CloseCode::Normal,
+                                        Instant::now() + Duration::from_millis(500),
+                                    )
+                                    .await;
+                                drop(new_route);
+                                return SessionOutcome::TurnedOff;
+                            }
                             if !changed_during_recheck
                                 && current_higher
                                     .iter()
@@ -4536,6 +4727,32 @@ async fn run(
                 seamless_switch = true;
                 attempt = 0;
                 initial = Some(*new_route);
+                continue 'outer;
+            }
+            SessionOutcome::TurnedOff => {
+                terminals.disconnected(remote::OUTGOING_TURNED_OFF_ERROR);
+                for (_, pending) in session.pending.drain() {
+                    let _ = pending
+                        .reply
+                        .send(Err(remote::OUTGOING_TURNED_OFF_ERROR.into()));
+                }
+                drop(tx);
+                let _ = session
+                    .writer
+                    .close(
+                        CloseCode::Normal,
+                        Instant::now() + Duration::from_millis(500),
+                    )
+                    .await;
+                drain_peer_close(&mut incoming, Duration::from_millis(300)).await;
+                handle.clear_writer(None);
+                drop((session, incoming));
+                while inputs.try_recv().is_ok() {}
+                feeds.clear();
+                handle.remember_viewports(&mut terminals);
+                if handle.cancel.is_cancelled() {
+                    break;
+                }
                 continue 'outer;
             }
             SessionOutcome::RouteDisabled => {

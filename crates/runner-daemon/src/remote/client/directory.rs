@@ -1,7 +1,7 @@
 use super::ClientKeys;
 use chrono::{DateTime, Utc};
 use runner_core::remote::{
-    self, Computer, ComputerRoutePolicy, DirectEndpoint, HostInfo, RouteKind, DEFAULT_DIRECT_PORT,
+    self, Computer, ComputerRoutePolicy, DirectEndpoint, HostInfo, RouteKind,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -59,6 +59,8 @@ pub(super) struct RelayRef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LearnedEndpoint {
     pub endpoint: DirectEndpoint,
+    // Kept in storage so downgrading to an older build still opens remote-computers.json.
+    #[serde(default)]
     pub auto_learned: bool,
 }
 
@@ -74,6 +76,28 @@ pub(super) struct LocalComputer {
     pub route_override: Option<ComputerRoutePolicy>,
 }
 
+fn configured_routes(entry: &LocalComputer) -> Vec<RouteKind> {
+    let mut routes = Vec::new();
+    if entry.lan.is_some() {
+        routes.push(RouteKind::Lan);
+    }
+    if entry.tailscale.is_some() {
+        routes.push(RouteKind::Tailscale);
+    }
+    if entry.relay.is_some() {
+        routes.push(RouteKind::Relay);
+    }
+    routes
+}
+
+fn disable_route_if_turned_off(policy: &mut Option<ComputerRoutePolicy>, route: RouteKind) {
+    if let Some(policy) = policy.as_mut().filter(|p| p.turned_off) {
+        if !policy.disabled.contains(&route) {
+            policy.disabled.push(route);
+        }
+    }
+}
+
 pub(super) fn effective_routes(
     local: Option<&LocalComputer>,
     relay_host_id: Option<&str>,
@@ -81,6 +105,9 @@ pub(super) fn effective_routes(
     signed_in: bool,
 ) -> Vec<RouteKind> {
     let policy = local.and_then(|l| l.route_override.as_ref());
+    if policy.is_some_and(|p| p.turned_off) {
+        return Vec::new();
+    }
     let base_order = match policy {
         Some(policy) if !policy.use_default && !policy.order.is_empty() => {
             RouteKind::normalize_priority(&policy.order)
@@ -133,9 +160,15 @@ impl Default for LocalDirectory {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LearnOutcome {
-    pub endpoints_changed: bool,
-    pub dirty: bool,
+pub(super) struct ImportEndpointsOutcome {
+    pub lan_changed: bool,
+    pub tailscale_changed: bool,
+}
+
+impl ImportEndpointsOutcome {
+    pub fn any_changed(self) -> bool {
+        self.lan_changed || self.tailscale_changed
+    }
 }
 
 pub(super) fn normalize_direct_endpoint(
@@ -143,25 +176,7 @@ pub(super) fn normalize_direct_endpoint(
     address: &str,
     port: u16,
 ) -> Result<DirectEndpoint, &'static str> {
-    if route == RouteKind::Relay {
-        return Err("Only direct routes can have a manual address.");
-    }
-    let trimmed = address.trim();
-    if trimmed.is_empty() || trimmed.contains("://") || trimmed.chars().any(char::is_whitespace) {
-        return Err("Enter a host IP address or hostname without a scheme or spaces.");
-    }
-    let normalized = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .filter(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
-        .unwrap_or(trimmed);
-    if port == 0 {
-        return Err("Port must be between 1 and 65535.");
-    }
-    Ok(DirectEndpoint {
-        address: normalized.to_owned(),
-        port,
-    })
+    remote::normalize_direct_endpoint(route, address, port)
 }
 
 impl LocalDirectory {
@@ -231,6 +246,13 @@ impl LocalDirectory {
         self.computers.get(fingerprint)
     }
 
+    pub fn is_turned_off(&self, fingerprint: &str) -> bool {
+        self.computers
+            .get(fingerprint)
+            .and_then(|entry| entry.route_override.as_ref())
+            .is_some_and(|policy| policy.turned_off)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.computers.is_empty()
     }
@@ -247,6 +269,7 @@ impl LocalDirectory {
                 continue;
             }
             let saved = self.computers.get(&host.id);
+            let had_relay = saved.is_some_and(|s| s.relay.is_some());
             let relay = match &host.relay_host_id {
                 Some(host_id) if !origin.is_empty() => Some(RelayRef {
                     host_id: host_id.clone(),
@@ -255,9 +278,13 @@ impl LocalDirectory {
                 _ => saved.and_then(|s| s.relay.clone()),
             };
             // Directory refreshes from the relay must never set or overwrite direct
-            // endpoints: only authenticated Welcome, pairing, and manual edits may do so.
+            // endpoints: only accepted pairing links and verified manual edits may do so.
             let lan = saved.and_then(|s| s.lan.clone());
             let tailscale = saved.and_then(|s| s.tailscale.clone());
+            let mut route_override = saved.and_then(|s| s.route_override.clone());
+            if !had_relay && relay.is_some() {
+                disable_route_if_turned_off(&mut route_override, RouteKind::Relay);
+            }
             let entry = LocalComputer {
                 name: host.name.clone(),
                 info: host.info.clone(),
@@ -269,7 +296,7 @@ impl LocalDirectory {
                 relay,
                 lan,
                 tailscale,
-                route_override: saved.and_then(|s| s.route_override.clone()),
+                route_override,
             };
             if Some(&entry) != saved {
                 self.computers.insert(host.id.clone(), entry);
@@ -279,57 +306,129 @@ impl LocalDirectory {
         changed
     }
 
-    pub fn learn_endpoints(
+    pub fn record_welcome_metadata(
+        &mut self,
+        fingerprint: &str,
+        name: &str,
+        platform: &str,
+        runner_version: &str,
+        last_seen_at: Option<String>,
+    ) -> bool {
+        let Some(entry) = self.computers.get_mut(fingerprint) else {
+            return false;
+        };
+        let mut dirty = false;
+        let trimmed_name = name.trim();
+        if !trimmed_name.is_empty() && entry.name != trimmed_name {
+            entry.name = trimmed_name.to_owned();
+            dirty = true;
+        }
+        let trimmed_platform = platform.trim();
+        if !trimmed_platform.is_empty() && entry.info.platform != trimmed_platform {
+            entry.info.platform = trimmed_platform.to_owned();
+            dirty = true;
+        }
+        let trimmed_version = runner_version.trim();
+        if !trimmed_version.is_empty() && entry.info.runner_version != trimmed_version {
+            entry.info.runner_version = trimmed_version.to_owned();
+            dirty = true;
+        }
+        if let Some(ts) = last_seen_at {
+            if entry.last_seen_at.as_deref() != Some(ts.as_str()) {
+                entry.last_seen_at = Some(ts);
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    pub fn set_initial_endpoints(
         &mut self,
         fingerprint: &str,
         lan: Option<DirectEndpoint>,
         tailscale: Option<DirectEndpoint>,
         last_seen_at: Option<String>,
-    ) -> LearnOutcome {
+    ) {
         let Some(entry) = self.computers.get_mut(fingerprint) else {
-            return LearnOutcome::default();
+            return;
         };
-        let mut outcome = LearnOutcome::default();
+        entry.lan = lan.map(|endpoint| LearnedEndpoint {
+            endpoint,
+            auto_learned: false,
+        });
+        entry.tailscale = tailscale.map(|endpoint| LearnedEndpoint {
+            endpoint,
+            auto_learned: false,
+        });
+        if let Some(ts) = last_seen_at {
+            entry.last_seen_at = Some(ts);
+        }
+    }
+
+    pub fn set_saved_endpoint(
+        &mut self,
+        fingerprint: &str,
+        route: RouteKind,
+        endpoint: DirectEndpoint,
+    ) -> Result<(), &'static str> {
+        if route == RouteKind::Relay {
+            return Err("Only direct routes can have a manual address.");
+        }
+        let entry = self
+            .computers
+            .get_mut(fingerprint)
+            .ok_or("Computer is not paired.")?;
+        let next = Some(LearnedEndpoint {
+            endpoint,
+            auto_learned: false,
+        });
+        match route {
+            RouteKind::Lan => entry.lan = next,
+            RouteKind::Tailscale => entry.tailscale = next,
+            RouteKind::Relay => unreachable!(),
+        }
+        disable_route_if_turned_off(&mut entry.route_override, route);
+        Ok(())
+    }
+
+    pub fn import_endpoints(
+        &mut self,
+        fingerprint: &str,
+        lan: Option<DirectEndpoint>,
+        tailscale: Option<DirectEndpoint>,
+    ) -> Result<ImportEndpointsOutcome, &'static str> {
+        let entry = self
+            .computers
+            .get_mut(fingerprint)
+            .ok_or("Computer is not paired.")?;
+        let mut outcome = ImportEndpointsOutcome::default();
         if let Some(ep) = lan {
-            if entry.lan.as_ref().is_none_or(|cur| cur.auto_learned) {
-                let next = LearnedEndpoint {
+            if entry.lan.as_ref().map(|cur| &cur.endpoint) != Some(&ep) {
+                entry.lan = Some(LearnedEndpoint {
                     endpoint: ep,
-                    auto_learned: true,
-                };
-                if entry.lan.as_ref() != Some(&next) {
-                    entry.lan = Some(next);
-                    outcome.endpoints_changed = true;
-                    outcome.dirty = true;
-                }
+                    auto_learned: false,
+                });
+                disable_route_if_turned_off(&mut entry.route_override, RouteKind::Lan);
+                outcome.lan_changed = true;
             }
         }
         if let Some(ep) = tailscale {
-            if entry.tailscale.as_ref().is_none_or(|cur| cur.auto_learned) {
-                let next = LearnedEndpoint {
+            if entry.tailscale.as_ref().map(|cur| &cur.endpoint) != Some(&ep) {
+                entry.tailscale = Some(LearnedEndpoint {
                     endpoint: ep,
-                    auto_learned: true,
-                };
-                if entry.tailscale.as_ref() != Some(&next) {
-                    entry.tailscale = Some(next);
-                    outcome.endpoints_changed = true;
-                    outcome.dirty = true;
-                }
+                    auto_learned: false,
+                });
+                disable_route_if_turned_off(&mut entry.route_override, RouteKind::Tailscale);
+                outcome.tailscale_changed = true;
             }
         }
-        if let Some(ts) = last_seen_at {
-            if entry.last_seen_at.as_deref() != Some(ts.as_str()) {
-                entry.last_seen_at = Some(ts);
-                outcome.dirty = true;
-            }
-        }
-        outcome
+        Ok(outcome)
     }
 
     pub fn set_route_override(
         &mut self,
         fingerprint: &str,
         mut policy: ComputerRoutePolicy,
-        has_usable_relay: bool,
     ) -> Result<(), &'static str> {
         let entry = self
             .computers
@@ -344,22 +443,19 @@ impl LocalDirectory {
         policy.disabled = dedup_disabled;
         policy.order = RouteKind::normalize_priority(&policy.order);
 
-        let supported = RouteKind::ALL;
-        let configured: Vec<RouteKind> = supported
-            .into_iter()
-            .filter(|r| match r {
-                RouteKind::Lan => entry.lan.is_some(),
-                RouteKind::Tailscale => entry.tailscale.is_some(),
-                RouteKind::Relay => has_usable_relay,
-            })
-            .collect();
-        let all_disabled = if configured.is_empty() {
-            supported.iter().all(|r| policy.disabled.contains(r))
+        let configured = configured_routes(entry);
+        if policy.turned_off {
+            for route in &configured {
+                if !policy.disabled.contains(route) {
+                    policy.disabled.push(*route);
+                }
+            }
         } else {
-            configured.iter().all(|r| policy.disabled.contains(r))
-        };
-        if all_disabled {
-            return Err("At least one route must stay enabled for this computer.");
+            policy.turned_off = if configured.is_empty() {
+                RouteKind::ALL.iter().all(|r| policy.disabled.contains(r))
+            } else {
+                configured.iter().all(|r| policy.disabled.contains(r))
+            };
         }
         entry.route_override = if policy.is_default() {
             None
@@ -369,72 +465,22 @@ impl LocalDirectory {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn set_manual_endpoint(
         &mut self,
         fingerprint: &str,
         route: RouteKind,
         address: Option<String>,
         port: Option<u16>,
-        has_usable_relay: bool,
     ) -> Result<(), &'static str> {
-        if route == RouteKind::Relay {
-            return Err("Only direct routes can have a manual address.");
-        }
-        let entry = self
-            .computers
-            .get_mut(fingerprint)
-            .ok_or("Computer is not paired.")?;
-        let trimmed = address.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let next = match trimmed {
-            Some(addr) => {
-                let endpoint =
-                    normalize_direct_endpoint(route, addr, port.unwrap_or(DEFAULT_DIRECT_PORT))?;
-                Some(LearnedEndpoint {
-                    endpoint,
-                    auto_learned: false,
-                })
-            }
-            None => {
-                // Restoring auto-learning clears the endpoint only when another usable,
-                // enabled route exists; otherwise preserve the address and flip
-                // `auto_learned = true` so the computer stays reachable and learns updates.
-                let disabled = entry
-                    .route_override
-                    .as_ref()
-                    .map(|p| p.disabled.as_slice())
-                    .unwrap_or(&[]);
-                let other_route_usable = match route {
-                    RouteKind::Lan => {
-                        (entry.tailscale.is_some() && !disabled.contains(&RouteKind::Tailscale))
-                            || (has_usable_relay && !disabled.contains(&RouteKind::Relay))
-                    }
-                    RouteKind::Tailscale => {
-                        (entry.lan.is_some() && !disabled.contains(&RouteKind::Lan))
-                            || (has_usable_relay && !disabled.contains(&RouteKind::Relay))
-                    }
-                    RouteKind::Relay => unreachable!(),
-                };
-                if other_route_usable {
-                    None
-                } else {
-                    let current = match route {
-                        RouteKind::Lan => entry.lan.as_ref(),
-                        RouteKind::Tailscale => entry.tailscale.as_ref(),
-                        RouteKind::Relay => unreachable!(),
-                    };
-                    current.map(|existing| LearnedEndpoint {
-                        endpoint: existing.endpoint.clone(),
-                        auto_learned: true,
-                    })
-                }
-            }
-        };
-        match route {
-            RouteKind::Lan => entry.lan = next,
-            RouteKind::Tailscale => entry.tailscale = next,
-            RouteKind::Relay => unreachable!(),
-        }
-        Ok(())
+        let addr = address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Enter a valid IP address or hostname.")?;
+        let endpoint =
+            normalize_direct_endpoint(route, addr, port.unwrap_or(remote::DEFAULT_DIRECT_PORT))?;
+        self.set_saved_endpoint(fingerprint, route, endpoint)
     }
 
     #[cfg(test)]
@@ -465,6 +511,8 @@ impl LocalDirectory {
             if let Some(local) = self.computers.get(&host.id) {
                 apply_local_metadata(host, local);
             } else {
+                host.paired_at = keys.0.get(&host.id).map(|k| k.paired_at.to_rfc3339());
+                host.relay_configured = host.relay_host_id.is_some();
                 host.available_routes = available_routes(None, None, host.relay_host_id.as_deref());
             }
             seen.insert(host.id.clone());
@@ -502,10 +550,12 @@ impl LocalDirectory {
 }
 
 fn apply_local_metadata(host: &mut Computer, local: &LocalComputer) {
+    host.paired_at = Some(local.paired_at.to_rfc3339());
+    host.relay_configured = local.relay.is_some() || host.relay_host_id.is_some();
     host.lan_endpoint = local.lan.as_ref().map(|e| e.endpoint.clone());
     host.tailscale_endpoint = local.tailscale.as_ref().map(|e| e.endpoint.clone());
-    host.lan_auto_learned = local.lan.as_ref().map(|e| e.auto_learned);
-    host.tailscale_auto_learned = local.tailscale.as_ref().map(|e| e.auto_learned);
+    host.lan_auto_learned = None;
+    host.tailscale_auto_learned = None;
     host.route_override = local.route_override.clone();
     host.route_pinned = local
         .route_override
@@ -762,6 +812,7 @@ mod tests {
             use_default: false,
             order: vec![RouteKind::Relay, RouteKind::Lan],
             disabled: vec![],
+            turned_off: false,
         });
         assert_eq!(
             effective_routes(Some(&custom), Some("42"), &default_prio, true),
@@ -771,6 +822,7 @@ mod tests {
             use_default: true,
             order: vec![],
             disabled: vec![RouteKind::Relay],
+            turned_off: false,
         });
         assert_eq!(
             effective_routes(
@@ -781,134 +833,28 @@ mod tests {
             ),
             vec![RouteKind::Lan]
         );
+        custom.route_override = Some(ComputerRoutePolicy {
+            use_default: true,
+            order: vec![],
+            disabled: vec![RouteKind::Lan, RouteKind::Relay],
+            turned_off: true,
+        });
+        assert_eq!(
+            effective_routes(Some(&custom), Some("42"), &default_prio, true),
+            Vec::<RouteKind>::new()
+        );
     }
 
     #[test]
-    fn manual_endpoint_blocks_auto_learned_welcome_overwrite_and_policy_keeps_one_route() {
+    fn turned_off_survives_added_routes_account_updates_and_order_resets_while_sign_out_never_turns_off(
+    ) {
         let keys = serde_json::from_slice::<ClientKeys>(CLIENT_KEYS).unwrap();
         let mut directory = LocalDirectory::default();
-        let direct_only = Computer {
-            id: HOST.into(),
-            fingerprint: HOST.into(),
-            name: "Studio".into(),
-            lan_endpoint: Some(DirectEndpoint {
-                address: "192.168.1.40".into(),
-                port: 41920,
-            }),
-            paired: true,
-            ..Default::default()
-        };
-        assert!(directory.update("", &[direct_only], &keys));
-        assert!(
-            directory
-                .learn_endpoints(
-                    HOST,
-                    Some(DirectEndpoint {
-                        address: "192.168.1.42".into(),
-                        port: 41921,
-                    }),
-                    None,
-                    None,
-                )
-                .endpoints_changed
-        );
-        assert_eq!(
-            directory.get(HOST).unwrap().lan.as_ref().unwrap().endpoint,
-            DirectEndpoint {
-                address: "192.168.1.42".into(),
-                port: 41921,
-            }
-        );
-        // Manual override disables auto-learning overwrites.
-        directory
-            .set_manual_endpoint(
-                HOST,
-                RouteKind::Lan,
-                Some("10.0.0.5".into()),
-                Some(41925),
-                false,
-            )
-            .unwrap();
-        assert!(
-            !directory
-                .learn_endpoints(
-                    HOST,
-                    Some(DirectEndpoint {
-                        address: "192.168.1.99".into(),
-                        port: 41920,
-                    }),
-                    None,
-                    None,
-                )
-                .endpoints_changed
-        );
-        assert_eq!(
-            directory.get(HOST).unwrap().lan.as_ref().unwrap().endpoint,
-            DirectEndpoint {
-                address: "10.0.0.5".into(),
-                port: 41925,
-            }
-        );
-        // Relay list update must NEVER overwrite or inject a learned/manual endpoint.
-        let mut forged = relay_host();
-        forged.lan_endpoint = Some(DirectEndpoint {
-            address: "10.99.99.99".into(),
-            port: 41920,
-        });
-        assert!(directory.update(remote::DEFAULT_ORIGIN, &[forged.clone()], &keys));
-        assert_eq!(
-            directory.get(HOST).unwrap().lan.as_ref().unwrap().endpoint,
-            DirectEndpoint {
-                address: "10.0.0.5".into(),
-                port: 41925,
-            }
-        );
-        // Restoring auto-learning when no other usable route exists keeps the address and flips auto_learned=true.
-        directory
-            .set_manual_endpoint(HOST, RouteKind::Lan, None, None, false)
-            .unwrap();
-        let kept = directory.get(HOST).unwrap().lan.as_ref().unwrap();
-        assert_eq!(kept.endpoint.address, "10.0.0.5");
-        assert!(kept.auto_learned);
-        // Even with auto_learned=true, a relay list update still cannot overwrite it.
-        assert!(!directory.update(remote::DEFAULT_ORIGIN, &[forged], &keys));
-        assert_eq!(
-            directory
-                .get(HOST)
-                .unwrap()
-                .lan
-                .as_ref()
-                .unwrap()
-                .endpoint
-                .address,
-            "10.0.0.5"
-        );
-        // Authenticated Welcome can now update the restored auto-learned endpoint.
-        assert!(
-            directory
-                .learn_endpoints(
-                    HOST,
-                    Some(DirectEndpoint {
-                        address: "192.168.1.77".into(),
-                        port: 41920,
-                    }),
-                    None,
-                    None,
-                )
-                .endpoints_changed
-        );
-        assert_eq!(
-            directory
-                .get(HOST)
-                .unwrap()
-                .lan
-                .as_ref()
-                .unwrap()
-                .endpoint
-                .address,
-            "192.168.1.77"
-        );
-        // With relay disabled in policy, restoring auto-learning also keeps the sole LAN address.
+        let mut relay_only_host = relay_host();
+        relay_only_host.relay_host_id = Some("2".into());
+        assert!(directory.update(remote::DEFAULT_ORIGIN, &[relay_only_host.clone()], &keys));
+
+        // Relay-only pairing: turning off Relay sets turned_off = true.
         directory
             .set_route_override(
                 HOST,
@@ -916,100 +862,370 @@ mod tests {
                     use_default: true,
                     order: vec![],
                     disabled: vec![RouteKind::Relay],
+                    turned_off: false,
                 },
-                true,
             )
             .unwrap();
+        assert!(directory.is_turned_off(HOST));
+        assert_eq!(
+            effective_routes(
+                directory.get(HOST),
+                Some("2"),
+                &RouteKind::default_priority(),
+                true
+            ),
+            Vec::<RouteKind>::new()
+        );
+
+        // Adding LAN via Test & Save while turned off keeps turned_off = true and leaves LAN disabled.
         directory
-            .set_manual_endpoint(
+            .set_saved_endpoint(
                 HOST,
                 RouteKind::Lan,
-                Some("10.0.0.5".into()),
-                Some(41925),
-                true,
+                DirectEndpoint {
+                    address: "192.168.1.42".into(),
+                    port: 41920,
+                },
             )
             .unwrap();
-        directory
-            .set_manual_endpoint(HOST, RouteKind::Lan, None, None, true)
-            .unwrap();
-        let kept_when_relay_disabled = directory.get(HOST).unwrap().lan.as_ref().unwrap();
-        assert_eq!(kept_when_relay_disabled.endpoint.address, "10.0.0.5");
-        assert!(kept_when_relay_disabled.auto_learned);
-        // Disabling the only usable route is rejected even when a stale relay ref exists.
+        assert!(directory.is_turned_off(HOST));
         assert!(directory
+            .get(HOST)
+            .unwrap()
+            .route_override
+            .as_ref()
+            .unwrap()
+            .disabled
+            .contains(&RouteKind::Lan));
+
+        // Importing Tailscale via pairing link while turned off also keeps turned_off = true and leaves Tailscale disabled.
+        let outcome = directory
+            .import_endpoints(
+                HOST,
+                None,
+                Some(DirectEndpoint {
+                    address: "studio.tail.ts.net".into(),
+                    port: 41920,
+                }),
+            )
+            .unwrap();
+        assert!(outcome.tailscale_changed);
+        assert!(directory.is_turned_off(HOST));
+        let disabled = &directory
+            .get(HOST)
+            .unwrap()
+            .route_override
+            .as_ref()
+            .unwrap()
+            .disabled;
+        assert!(disabled.contains(&RouteKind::Relay));
+        assert!(disabled.contains(&RouteKind::Lan));
+        assert!(disabled.contains(&RouteKind::Tailscale));
+
+        // Reordering and resetting to default keep turned_off = true and every switch off.
+        directory
             .set_route_override(
                 HOST,
                 ComputerRoutePolicy {
                     use_default: false,
-                    order: vec![RouteKind::Lan],
-                    disabled: vec![RouteKind::Lan],
+                    order: vec![RouteKind::Tailscale, RouteKind::Lan, RouteKind::Relay],
+                    disabled: disabled.clone(),
+                    turned_off: false,
                 },
-                false,
             )
+            .unwrap();
+        assert!(directory.is_turned_off(HOST));
+        directory
+            .set_route_override(
+                HOST,
+                ComputerRoutePolicy {
+                    use_default: true,
+                    order: vec![],
+                    disabled: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    turned_off: false,
+                },
+            )
+            .unwrap();
+        assert!(directory.is_turned_off(HOST));
+
+        // Turning ONLY Tailscale back on clears turned_off while keeping LAN and Relay disabled.
+        directory
+            .set_route_override(
+                HOST,
+                ComputerRoutePolicy {
+                    use_default: true,
+                    order: vec![],
+                    disabled: vec![RouteKind::Relay, RouteKind::Lan],
+                    turned_off: false,
+                },
+            )
+            .unwrap();
+        assert!(!directory.is_turned_off(HOST));
+        assert_eq!(
+            effective_routes(
+                directory.get(HOST),
+                Some("2"),
+                &RouteKind::default_priority(),
+                true
+            ),
+            vec![RouteKind::Tailscale]
+        );
+
+        // Disabling LAN and Tailscale while Relay remains enabled is NOT turned_off even when signed out.
+        directory
+            .set_route_override(
+                HOST,
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Tailscale, RouteKind::Lan, RouteKind::Relay],
+                    disabled: vec![RouteKind::Lan, RouteKind::Tailscale],
+                    turned_off: false,
+                },
+            )
+            .unwrap();
+        assert!(!directory.is_turned_off(HOST));
+        assert_eq!(
+            effective_routes(
+                directory.get(HOST),
+                Some("2"),
+                &RouteKind::default_priority(),
+                false
+            ),
+            Vec::<RouteKind>::new()
+        );
+        assert_eq!(
+            effective_routes(
+                directory.get(HOST),
+                Some("2"),
+                &RouteKind::default_priority(),
+                true
+            ),
+            vec![RouteKind::Relay]
+        );
+
+        // Direct-only pairing turned off stays turned off when Relay later appears via directory.update.
+        let mut direct_only = LocalDirectory::default();
+        let mut lan_host = relay_host();
+        lan_host.relay_host_id = None;
+        assert!(direct_only.update("", &[lan_host], &keys));
+        direct_only
+            .set_saved_endpoint(
+                HOST,
+                RouteKind::Lan,
+                DirectEndpoint {
+                    address: "192.168.1.42".into(),
+                    port: 41920,
+                },
+            )
+            .unwrap();
+        direct_only
+            .set_route_override(
+                HOST,
+                ComputerRoutePolicy {
+                    use_default: true,
+                    order: vec![],
+                    disabled: vec![RouteKind::Lan],
+                    turned_off: false,
+                },
+            )
+            .unwrap();
+        assert!(direct_only.is_turned_off(HOST));
+        assert!(direct_only.update(remote::DEFAULT_ORIGIN, &[relay_only_host], &keys));
+        assert!(direct_only.is_turned_off(HOST));
+        assert!(direct_only
+            .get(HOST)
+            .unwrap()
+            .route_override
+            .as_ref()
+            .unwrap()
+            .disabled
+            .contains(&RouteKind::Relay));
+    }
+
+    #[test]
+    fn legacy_endpoints_persist_welcome_never_writes_addresses_and_blank_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let keys = serde_json::from_slice::<ClientKeys>(CLIENT_KEYS).unwrap();
+        // Legacy directory containing both auto_learned=true (LAN) and auto_learned=false (Tailscale).
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "computers": {
+                HOST: {
+                    "name": "Studio",
+                    "info": { "hostname": "Studio", "platform": "macos", "arch": "arm64", "os_version": "15", "runner_version": "0.21.0" },
+                    "paired_at": "2026-10-22T00:00:00Z",
+                    "last_seen_at": "2026-10-23T00:00:00Z",
+                    "relay": { "host_id": "2", "origin": remote::DEFAULT_ORIGIN },
+                    "lan": { "endpoint": { "address": "192.168.1.42", "port": 41921 }, "auto_learned": true },
+                    "tailscale": { "endpoint": { "address": "studio.tail.ts.net", "port": 41920 }, "auto_learned": false },
+                    "route_override": { "useDefault": false, "order": ["tailscale", "lan", "relay"], "disabled": ["relay"] }
+                }
+            }
+        });
+        std::fs::write(
+            root.path().join("remote-computers.json"),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut directory = LocalDirectory::load(root.path()).unwrap();
+        let saved = directory.get(HOST).unwrap();
+        assert_eq!(saved.lan.as_ref().unwrap().endpoint.address, "192.168.1.42");
+        assert_eq!(saved.lan.as_ref().unwrap().endpoint.port, 41921);
+        assert_eq!(
+            saved.tailscale.as_ref().unwrap().endpoint.address,
+            "studio.tail.ts.net"
+        );
+        assert_eq!(
+            saved.route_override.as_ref().unwrap().order,
+            vec![RouteKind::Tailscale, RouteKind::Lan, RouteKind::Relay]
+        );
+        assert_eq!(
+            saved.route_override.as_ref().unwrap().disabled,
+            vec![RouteKind::Relay]
+        );
+
+        // Welcome metadata updates last_seen_at / host metadata without touching direct endpoints.
+        assert!(directory.record_welcome_metadata(
+            HOST,
+            "Studio Pro",
+            "macos",
+            "0.22.0",
+            Some("2026-12-17T10:00:00Z".into()),
+        ));
+        assert!(!directory.record_welcome_metadata(
+            HOST,
+            "Studio Pro",
+            "macos",
+            "0.22.0",
+            Some("2026-12-17T10:00:00Z".into()),
+        ));
+        let after_meta = directory.get(HOST).unwrap();
+        assert_eq!(after_meta.name, "Studio Pro");
+        assert_eq!(after_meta.info.runner_version, "0.22.0");
+        assert_eq!(
+            after_meta.last_seen_at.as_deref(),
+            Some("2026-12-17T10:00:00Z")
+        );
+        assert_eq!(
+            after_meta.lan.as_ref().unwrap().endpoint.address,
+            "192.168.1.42"
+        );
+        assert_eq!(
+            after_meta.tailscale.as_ref().unwrap().endpoint.address,
+            "studio.tail.ts.net"
+        );
+
+        // Relay list refresh never overwrites direct endpoints.
+        let mut forged = relay_host();
+        forged.lan_endpoint = Some(DirectEndpoint {
+            address: "10.99.99.99".into(),
+            port: 41920,
+        });
+        assert!(directory.update(remote::DEFAULT_ORIGIN, &[forged], &keys));
+        assert_eq!(
+            directory
+                .get(HOST)
+                .unwrap()
+                .lan
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .address,
+            "192.168.1.42"
+        );
+
+        // Blank address cannot be saved or clear an endpoint.
+        assert!(directory
+            .set_manual_endpoint(HOST, RouteKind::Lan, None, None)
             .is_err());
-        // Signed-out merge still returns direct-only computers.
+        assert!(directory
+            .set_manual_endpoint(HOST, RouteKind::Lan, Some("   ".into()), Some(41920))
+            .is_err());
+        assert_eq!(
+            directory
+                .get(HOST)
+                .unwrap()
+                .lan
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .address,
+            "192.168.1.42"
+        );
+
+        // Explicit edit saves with auto_learned=false and serializes auto_learned for downgrade safety.
+        directory
+            .set_saved_endpoint(
+                HOST,
+                RouteKind::Lan,
+                DirectEndpoint {
+                    address: "10.0.0.5".into(),
+                    port: 41925,
+                },
+            )
+            .unwrap();
+        directory.save(root.path()).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("remote-computers.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["computers"][HOST]["lan"]["auto_learned"], false);
+        assert_eq!(raw["computers"][HOST]["tailscale"]["auto_learned"], false);
+
+        // Grouped link import updates changed routes, keeps omitted routes, and detects no-op imports.
+        let noop = directory
+            .import_endpoints(
+                HOST,
+                Some(DirectEndpoint {
+                    address: "10.0.0.5".into(),
+                    port: 41925,
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(!noop.any_changed());
+        let both = directory
+            .import_endpoints(
+                HOST,
+                Some(DirectEndpoint {
+                    address: "192.168.2.10".into(),
+                    port: 41930,
+                }),
+                Some(DirectEndpoint {
+                    address: "100.88.14.9".into(),
+                    port: 41930,
+                }),
+            )
+            .unwrap();
+        assert!(both.lan_changed && both.tailscale_changed);
+        let updated = directory.get(HOST).unwrap();
+        assert_eq!(
+            updated.lan.as_ref().unwrap().endpoint.address,
+            "192.168.2.10"
+        );
+        assert_eq!(updated.lan.as_ref().unwrap().endpoint.port, 41930);
+        assert_eq!(
+            updated.tailscale.as_ref().unwrap().endpoint.address,
+            "100.88.14.9"
+        );
+        assert_eq!(
+            updated.route_override.as_ref().unwrap().disabled,
+            vec![RouteKind::Relay]
+        );
+
+        // Signed-out merge preserves paired_at, direct routes, and relay_configured.
         let mut signed_out = Vec::new();
         directory.merge(None, &mut signed_out, &keys);
         assert_eq!(signed_out.len(), 1);
-        assert_eq!(signed_out[0].available_routes, vec![RouteKind::Lan]);
         assert_eq!(
-            signed_out[0].lan_endpoint.as_ref().unwrap().address,
-            "10.0.0.5"
+            signed_out[0].available_routes,
+            vec![RouteKind::Lan, RouteKind::Tailscale]
         );
-        // Populating Tailscale enables disabling LAN alone (while Tailscale stays usable),
-        // and still rejects disabling BOTH LAN and Tailscale when Relay is unusable.
-        directory
-            .set_manual_endpoint(
-                HOST,
-                RouteKind::Tailscale,
-                Some("100.64.0.9".into()),
-                Some(41920),
-                false,
-            )
-            .unwrap();
-        assert!(directory
-            .set_route_override(
-                HOST,
-                ComputerRoutePolicy {
-                    use_default: false,
-                    order: vec![RouteKind::Lan, RouteKind::Tailscale],
-                    disabled: vec![RouteKind::Lan],
-                },
-                false,
-            )
-            .is_ok());
-        assert!(directory
-            .set_route_override(
-                HOST,
-                ComputerRoutePolicy {
-                    use_default: false,
-                    order: vec![RouteKind::Lan, RouteKind::Tailscale],
-                    disabled: vec![RouteKind::Lan, RouteKind::Tailscale],
-                },
-                false,
-            )
-            .is_err());
-        // With Tailscale usable and enabled, clearing LAN removes the LAN endpoint,
-        // while subsequently clearing Tailscale (now the sole usable route) keeps it and flips auto_learned=true.
-        directory
-            .set_manual_endpoint(HOST, RouteKind::Lan, None, None, false)
-            .unwrap();
-        assert_eq!(directory.get(HOST).unwrap().lan, None);
-        directory
-            .set_manual_endpoint(HOST, RouteKind::Tailscale, None, None, false)
-            .unwrap();
-        let kept_ts = directory.get(HOST).unwrap().tailscale.as_ref().unwrap();
-        assert_eq!(kept_ts.endpoint.address, "100.64.0.9");
-        assert!(kept_ts.auto_learned);
-
-        // When relay IS usable and enabled, clearing Tailscale clears the endpoint so relay re-learns it.
-        directory
-            .set_route_override(HOST, ComputerRoutePolicy::default(), true)
-            .unwrap();
-        directory
-            .set_manual_endpoint(HOST, RouteKind::Tailscale, None, None, true)
-            .unwrap();
-        assert_eq!(directory.get(HOST).unwrap().tailscale, None);
+        assert!(signed_out[0].relay_configured);
+        assert!(signed_out[0].paired_at.is_some());
+        assert_eq!(signed_out[0].lan_auto_learned, None);
+        assert_eq!(signed_out[0].tailscale_auto_learned, None);
     }
 
     #[test]
@@ -1037,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn learn_endpoints_marks_dirty_for_last_seen_at_without_endpoint_change_and_persists() {
+    fn record_welcome_metadata_marks_dirty_for_last_seen_at_and_persists() {
         let root = tempfile::tempdir().unwrap();
         let store = MemoryStore::default();
         store.put("client-keys", CLIENT_KEYS).unwrap();
@@ -1049,27 +1265,32 @@ mod tests {
             address: "192.168.1.42".into(),
             port: 41920,
         };
-        assert_eq!(
-            directory.learn_endpoints(HOST, Some(ep.clone()), None, None),
-            LearnOutcome {
-                endpoints_changed: true,
-                dirty: true,
-            }
-        );
+        directory.set_initial_endpoints(HOST, Some(ep.clone()), None, None);
 
         let ts = "2026-12-13T12:00:00Z".to_owned();
-        assert_eq!(
-            directory.learn_endpoints(HOST, Some(ep), None, Some(ts.clone())),
-            LearnOutcome {
-                endpoints_changed: false,
-                dirty: true,
-            }
-        );
+        assert!(directory.record_welcome_metadata(
+            HOST,
+            "Studio",
+            "macos",
+            "0.22.0",
+            Some(ts.clone())
+        ));
+        assert!(!directory.record_welcome_metadata(
+            HOST,
+            "Studio",
+            "macos",
+            "0.22.0",
+            Some(ts.clone())
+        ));
         directory.save(root.path()).unwrap();
         let reloaded = LocalDirectory::load(root.path()).unwrap();
         assert_eq!(
             reloaded.get(HOST).unwrap().last_seen_at.as_deref(),
             Some(ts.as_str())
+        );
+        assert_eq!(
+            reloaded.get(HOST).unwrap().lan.as_ref().unwrap().endpoint,
+            ep
         );
     }
 
@@ -1084,7 +1305,7 @@ mod tests {
         let mut foreign_host = relay_host();
         foreign_host.relay_host_id = Some("2".into());
         assert!(directory.update(foreign_origin, &[foreign_host], &keys));
-        let _ = directory.learn_endpoints(
+        directory.set_initial_endpoints(
             HOST,
             Some(DirectEndpoint {
                 address: "192.168.1.44".into(),

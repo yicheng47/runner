@@ -76,6 +76,7 @@ pub(crate) enum Connection {
     Connected,
     Reconnecting,
     Paused,
+    TurnedOff,
     Offline,
     Unreachable,
     Revoked,
@@ -107,7 +108,11 @@ impl LinkQuality {
 
 impl Connection {
     pub(crate) fn failure(error: &str) -> Self {
-        if [
+        if error == runner_core::remote::OUTGOING_TURNED_OFF_ERROR
+            || error.contains("routes are turned off")
+        {
+            Self::TurnedOff
+        } else if [
             "unknownDevice",
             "pinLocked",
             "pinned",
@@ -499,6 +504,35 @@ impl ClientState {
         access
     }
 
+    pub(crate) fn upsert_computer(&mut self, updated: Computer, cx: &mut Context<Self>) {
+        let id = updated.id.clone();
+        let turned_off = updated.is_turned_off();
+        if let Some(row) = self.computers.iter_mut().find(|c| c.id == id) {
+            *row = updated;
+        } else {
+            self.computers.push(updated);
+            self.computers.sort_by_key(|computer| !computer.is_self);
+        }
+        let current = self.connection(&id);
+        if turned_off && !matches!(current, Connection::Forgotten | Connection::Revoked) {
+            self.invalidate_capabilities(&id);
+            self.active_routes.remove(&id);
+            self.channel_generations.remove(&id);
+            self.latencies.remove(&id);
+            self.link_qualities.remove(&id);
+            self.connections.insert(id.clone(), Connection::TurnedOff);
+            if let Some(row) = self.computers.iter_mut().find(|c| c.id == id) {
+                row.active_route = None;
+                row.active_rtt_ms = None;
+            }
+        } else if !turned_off && current == Connection::TurnedOff {
+            self.connections.remove(&id);
+        }
+        self.sync_remote_worktrees();
+        self.sync_attention_follows();
+        cx.notify();
+    }
+
     pub(crate) fn send(&self, command: Command) {
         let _ = self.commands.unbounded_send(command);
     }
@@ -574,6 +608,22 @@ impl ClientState {
                         }
                     }
                     for computer in &mut computers {
+                        if computer.is_turned_off() {
+                            computer.active_route = None;
+                            computer.active_rtt_ms = None;
+                            self.active_routes.remove(&computer.id);
+                            self.latencies.remove(&computer.id);
+                            self.link_qualities.remove(&computer.id);
+                            if !matches!(
+                                self.connection(&computer.id),
+                                Connection::Forgotten | Connection::Revoked
+                            ) {
+                                self.connections
+                                    .insert(computer.id.clone(), Connection::TurnedOff);
+                            }
+                        } else if self.connection(&computer.id) == Connection::TurnedOff {
+                            self.connections.remove(&computer.id);
+                        }
                         if let Some(route) = computer.active_route {
                             self.active_routes.insert(computer.id.clone(), route);
                         } else if self.connection(&computer.id) != Connection::Connected {
@@ -658,6 +708,7 @@ impl ClientState {
                 }
                 let current = self.connection(&computer);
                 if current != Connection::Forgotten
+                    && current != Connection::TurnedOff
                     && (connection != Connection::Connected || current != Connection::Revoked)
                     && !(matches!(current, Connection::Paused | Connection::Offline)
                         && matches!(
@@ -886,10 +937,11 @@ impl ClientState {
                     && !computer.is_self
                     && computer.online
                     && computer.paired
+                    && !computer.is_turned_off()
                     && !self.changed_identities.contains(&computer.id)
                     && !matches!(
                         self.connection(&computer.id),
-                        Connection::Revoked | Connection::Forgotten
+                        Connection::Revoked | Connection::Forgotten | Connection::TurnedOff
                     )
             })
             .map(|computer| computer.id.clone())
@@ -934,7 +986,10 @@ impl ClientState {
             for connection in self.connections.values_mut() {
                 if !matches!(
                     *connection,
-                    Connection::Forgotten | Connection::Paused | Connection::Offline
+                    Connection::Forgotten
+                        | Connection::Paused
+                        | Connection::Offline
+                        | Connection::TurnedOff
                 ) {
                     *connection = Connection::Reconnecting;
                 }
@@ -989,7 +1044,9 @@ impl ClientState {
                     self.active_routes
                         .retain(|id, _| keep_live_ids.contains(id));
                     for (id, connection) in &mut self.connections {
-                        if *connection != Connection::Forgotten && !keep_live_ids.contains(id) {
+                        if !matches!(*connection, Connection::Forgotten | Connection::TurnedOff)
+                            && !keep_live_ids.contains(id)
+                        {
                             *connection = Connection::Unreachable;
                         }
                     }
@@ -1046,6 +1103,7 @@ impl ClientState {
                 let error = event.payload["error"].as_str().unwrap_or_default();
                 let state = match event.payload["state"].as_str() {
                     Some("connected") => Connection::Connected,
+                    Some("turned_off") => Connection::TurnedOff,
                     Some("reconnecting") if Connection::failure(error) != Connection::Revoked => {
                         Connection::Reconnecting
                     }
@@ -1064,6 +1122,13 @@ impl ClientState {
                 ) && current == Connection::Revoked
                 {
                     Connection::Revoked
+                } else if current == Connection::TurnedOff
+                    && matches!(
+                        state,
+                        Connection::Reconnecting | Connection::Offline | Connection::Unreachable
+                    )
+                {
+                    Connection::TurnedOff
                 } else if current == Connection::Paused
                     && matches!(
                         state,
@@ -1124,6 +1189,7 @@ impl ClientState {
                         self.active_routes.remove(&computer);
                     }
                     if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
+                        row.online = true;
                         if let Some(route) = next_route {
                             row.active_route = Some(route);
                             match route {

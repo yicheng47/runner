@@ -389,6 +389,12 @@ impl RemoteClient {
         {
             remote.computer = computer.clone();
             self.ui.picker_open = false;
+            if computer.is_turned_off() {
+                remote.connection = Connection::TurnedOff;
+                remote._follow = None;
+                cx.notify();
+                return false;
+            }
             if !matches!(
                 remote.connection,
                 Connection::Unreachable | Connection::Revoked | Connection::Forgotten
@@ -420,7 +426,8 @@ impl RemoteClient {
         self.ui.epoch += 1;
         let epoch = self.ui.epoch;
         let clients = state(&self.app_store, cx);
-        let follow = clients.read(cx).follow(computer.id.clone());
+        let turned_off = computer.is_turned_off();
+        let follow = (!turned_off).then(|| clients.read(cx).follow(computer.id.clone()));
         let usage = clients.read(cx).watch_usage(computer.id.clone(), false);
         let (wake, mut wakes) = futures::channel::mpsc::unbounded();
         let wake_task = cx.spawn(async move |weak, cx| {
@@ -494,7 +501,7 @@ impl RemoteClient {
             sidebar_width: self.settings(cx).sidebar_width,
             front_page,
             computer,
-            _follow: Some(follow),
+            _follow: follow,
             _usage: usage,
             active: selection.active,
             layouts: selection.layouts,
@@ -560,7 +567,11 @@ impl RemoteClient {
             sizes: HashMap::new(),
             errors: HashSet::new(),
             connected: Arc::new(AtomicBool::new(false)),
-            connection: Connection::Opening,
+            connection: if turned_off {
+                Connection::TurnedOff
+            } else {
+                Connection::Opening
+            },
             epoch,
             wake,
             _wake_task: wake_task,
