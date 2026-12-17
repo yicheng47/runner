@@ -17,20 +17,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      reason: ${{ steps.classify.outputs.reason }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Classify changed paths
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+          GITHUB_SHA_FALLBACK: ${{ github.sha }}
+        run: python3 script/ci/classify-changes.py --github-output
+
+      - name: Check guide translations and links
+        if: steps.classify.outputs.docs_only == 'true'
+        run: python3 script/check-guide-translations.py
+
   rust:
     name: Rust / macOS (${{ matrix.label }})
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: checks
             kind: checks
-          - label: "1/2"
+          - label: test
             kind: test
-            shard: 1
-          - label: "2/2"
-            kind: test
-            shard: 2
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -68,7 +95,7 @@ jobs:
         with:
           key: ${{ steps.cache-key.outputs.hash }}
           cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.kind == 'test' }}
 
       - name: Check formatting
         if: matrix.kind == 'checks'
@@ -77,19 +104,48 @@ jobs:
       - name: Install Metal toolchain
         run: xcodebuild -downloadComponent MetalToolchain
 
+      - name: Compute libghostty-vt cache key
+        id: ghostty-key
+        run: |
+          python3 script/ghostty-vt-cache-key.py \
+            --target aarch64-apple-darwin \
+            --zig-version 0.17.0 \
+            --prebuilt-dir "${{ runner.temp }}/libghostty-vt-prebuilt" \
+            --github-output \
+            --github-env
+
+      - name: Restore prebuilt libghostty-vt
+        id: ghostty-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.ghostty-key.outputs.prebuilt_dir }}
+          key: ${{ steps.ghostty-key.outputs.key }}
+
+      - name: Verify restored prebuilt libghostty-vt
+        id: ghostty-verify
+        run: |
+          python3 script/ghostty-vt-cache-key.py \
+            --verify-prebuilt "${{ steps.ghostty-key.outputs.prebuilt_dir }}" \
+            --target aarch64-apple-darwin \
+            --expected-key "${{ steps.ghostty-key.outputs.key }}" \
+            --github-output
+
       - name: Install Zig
+        if: steps.ghostty-verify.outputs.usable != 'true'
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
           use-cache: false
 
       - name: Cache libghostty-vt Zig deps
+        if: steps.ghostty-verify.outputs.usable != 'true'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/libghostty-vt-deps
           key: libghostty-vt-deps-${{ hashFiles('vendor/libghostty-vt.vendor.json') }}
 
       - name: Fetch libghostty-vt Zig deps
+        if: steps.ghostty-verify.outputs.usable != 'true'
         run: |
           deps_dir="${{ runner.temp }}/libghostty-vt-deps"
           python3 script/fetch-libghostty-vt-deps.py --output "$deps_dir"
@@ -105,48 +161,66 @@ jobs:
 
       - name: Test
         if: matrix.kind == 'test'
-        run: cargo nextest run --locked --workspace --no-fail-fast --profile ci --cargo-profile ci --partition hash:${{ matrix.shard }}/2 --timings
+        run: cargo nextest run --locked --workspace --no-fail-fast --profile ci --cargo-profile ci --timings
 
-      - name: Build and test ghostty-vt-sys
-        if: matrix.shard == 1
+      - name: Report ghostty-vt-sys static archive
+        if: matrix.kind == 'test'
         run: |
-          cargo nextest run --locked -p ghostty-vt-sys --profile ci --cargo-profile ci
           find target/ci/build/ghostty-vt-sys/*/out/lib -type f -exec ls -lh {} \;
+          find target/ci/build/ghostty-vt-sys/*/out -name libghostty-vt-cache-status.txt -exec head -n 5 {} +
 
       - name: Check generated CLI reference
-        if: matrix.shard == 1
+        if: matrix.kind == 'test'
         run: |
           python3 script/generate-cli-reference.py --runner target/ci/runner-agent-cli --check
 
       - name: Verify lockfile is committed
-        if: matrix.kind == 'checks' || matrix.shard == 1
         run: git diff --exit-code -- Cargo.lock
+
+      - name: Save prebuilt libghostty-vt
+        if: steps.ghostty-cache.outputs.cache-hit != 'true' && matrix.kind == 'test'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.ghostty-key.outputs.prebuilt_dir }}
+          key: ${{ steps.ghostty-key.outputs.key }}
 
       - name: Upload build timings
         if: always() && matrix.kind == 'test'
         uses: actions/upload-artifact@v4
         with:
-          name: cargo-timings-macos-${{ matrix.shard }}
+          name: cargo-timings-macos-test
           path: target/cargo-timings/*.html
           if-no-files-found: ignore
           retention-days: 7
 
   rust-macos-summary:
     name: Rust / macOS
-    needs: rust
+    needs: [changes, rust]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require all macOS jobs to pass
+      - name: Require macOS checks or verified docs-only skip
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          PLATFORM_RESULT: ${{ needs.rust.result }}
         run: |
-          if [ "${{ needs.rust.result }}" != "success" ]; then
-            echo "macOS job result: ${{ needs.rust.result }}"
-            exit 1
+          if [ "$CHANGES_RESULT" = "success" ] && [ "$DOCS_ONLY" = "true" ] && [ "$PLATFORM_RESULT" = "skipped" ]; then
+            echo "Verified docs-only change; macOS Rust jobs skipped."
+            exit 0
           fi
+          if [ "$CHANGES_RESULT" = "success" ] && [ "$DOCS_ONLY" = "false" ] && [ "$PLATFORM_RESULT" = "success" ]; then
+            echo "All macOS Rust jobs passed."
+            exit 0
+          fi
+          echo "macOS summary failed: changes=$CHANGES_RESULT docs_only=$DOCS_ONLY rust=$PLATFORM_RESULT" >&2
+          exit 1
 
   rust-windows:
     name: Rust / Windows (${{ matrix.label }})
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -202,26 +276,10 @@ jobs:
         if: matrix.kind == 'checks'
         run: ./script/windows/test-installer.ps1
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-          use-cache: false
-
-      - name: Cache libghostty-vt Zig deps
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}\libghostty-vt-deps
-          key: libghostty-vt-deps-${{ hashFiles('vendor/libghostty-vt.vendor.json') }}
-
-      - name: Configure libghostty-vt deps and libclang
+      - name: Configure libclang
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $depsDir = Join-Path $env:RUNNER_TEMP "libghostty-vt-deps"
-          python script/fetch-libghostty-vt-deps.py --output $depsDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "LIBGHOSTTY_VT_ZIG_SYSTEM_DIR=$depsDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $candidates = @(
             "C:\Program Files\LLVM\bin",
             "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
@@ -232,13 +290,53 @@ jobs:
           "LIBCLANG_PATH=$libclangDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Using LIBCLANG_PATH=$libclangDir"
 
-      - name: Build and test ghostty-vt-sys
-        if: matrix.shard == 1
+      - name: Compute libghostty-vt cache key
+        id: ghostty-key
         shell: pwsh
         run: |
-          cargo nextest run --locked -p ghostty-vt-sys --profile ci --cargo-profile ci
+          $ErrorActionPreference = "Stop"
+          $prebuiltDir = Join-Path $env:RUNNER_TEMP "libghostty-vt-prebuilt"
+          python script/ghostty-vt-cache-key.py --target x86_64-pc-windows-msvc --zig-version 0.17.0 --prebuilt-dir $prebuiltDir --github-output --github-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem target/ci/build/ghostty-vt-sys/*/out/lib -File | Format-Table FullName, Length
+
+      - name: Restore prebuilt libghostty-vt
+        id: ghostty-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.ghostty-key.outputs.prebuilt_dir }}
+          key: ${{ steps.ghostty-key.outputs.key }}
+
+      - name: Verify restored prebuilt libghostty-vt
+        id: ghostty-verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python script/ghostty-vt-cache-key.py --verify-prebuilt "${{ steps.ghostty-key.outputs.prebuilt_dir }}" --target x86_64-pc-windows-msvc --expected-key "${{ steps.ghostty-key.outputs.key }}" --github-output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install Zig
+        if: steps.ghostty-verify.outputs.usable != 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+
+      - name: Cache libghostty-vt Zig deps
+        if: steps.ghostty-verify.outputs.usable != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\libghostty-vt-deps
+          key: libghostty-vt-deps-${{ hashFiles('vendor/libghostty-vt.vendor.json') }}
+
+      - name: Fetch libghostty-vt Zig deps
+        if: steps.ghostty-verify.outputs.usable != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $depsDir = Join-Path $env:RUNNER_TEMP "libghostty-vt-deps"
+          python script/fetch-libghostty-vt-deps.py --output $depsDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "LIBGHOSTTY_VT_ZIG_SYSTEM_DIR=$depsDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Clippy
         if: matrix.kind == 'checks'
@@ -250,6 +348,13 @@ jobs:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
         run: cargo nextest run --locked --workspace --no-fail-fast --profile ci --cargo-profile ci --partition hash:${{ matrix.shard }}/3 --timings
+
+      - name: Report ghostty-vt-sys static archive
+        if: matrix.shard == 1
+        shell: pwsh
+        run: |
+          Get-ChildItem target/ci/build/ghostty-vt-sys/*/out/lib -File | Format-Table FullName, Length
+          Get-ChildItem target/ci/build/ghostty-vt-sys/*/out/libghostty-vt-cache-status.txt | ForEach-Object { Write-Host "$($_.FullName): $((Get-Content $_ -Raw).Trim())" }
 
       - name: Verify Runner manifest and icon
         if: matrix.shard == 1
@@ -296,6 +401,13 @@ jobs:
         if: matrix.kind == 'checks' || matrix.shard == 1
         run: git diff --exit-code -- Cargo.lock
 
+      - name: Save prebuilt libghostty-vt
+        if: steps.ghostty-cache.outputs.cache-hit != 'true' && matrix.shard == 1
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.ghostty-key.outputs.prebuilt_dir }}
+          key: ${{ steps.ghostty-key.outputs.key }}
+
       - name: Upload build timings
         if: always() && matrix.kind == 'test'
         uses: actions/upload-artifact@v4
@@ -307,20 +419,32 @@ jobs:
 
   rust-windows-summary:
     name: Rust / Windows
-    needs: rust-windows
+    needs: [changes, rust-windows]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require all Windows jobs to pass
+      - name: Require Windows checks or verified docs-only skip
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          PLATFORM_RESULT: ${{ needs.rust-windows.result }}
         run: |
-          if [ "${{ needs.rust-windows.result }}" != "success" ]; then
-            echo "Windows job result: ${{ needs.rust-windows.result }}"
-            exit 1
+          if [ "$CHANGES_RESULT" = "success" ] && [ "$DOCS_ONLY" = "true" ] && [ "$PLATFORM_RESULT" = "skipped" ]; then
+            echo "Verified docs-only change; Windows Rust jobs skipped."
+            exit 0
           fi
+          if [ "$CHANGES_RESULT" = "success" ] && [ "$DOCS_ONLY" = "false" ] && [ "$PLATFORM_RESULT" = "success" ]; then
+            echo "All Windows Rust jobs passed."
+            exit 0
+          fi
+          echo "Windows summary failed: changes=$CHANGES_RESULT docs_only=$DOCS_ONLY rust-windows=$PLATFORM_RESULT" >&2
+          exit 1
 
   rust-linux:
     name: Rust / Linux (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -374,17 +498,43 @@ jobs:
           key: linux-22.04-${{ matrix.arch }}
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Compute libghostty-vt cache key
+        id: ghostty-key
+        run: |
+          python3 script/ghostty-vt-cache-key.py \
+            --target ${{ matrix.arch }}-unknown-linux-gnu \
+            --zig-version 0.17.0 \
+            --prebuilt-dir /tmp/libghostty-vt-prebuilt \
+            --github-output \
+            --github-env
+      - name: Restore prebuilt libghostty-vt
+        id: ghostty-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.ghostty-key.outputs.prebuilt_dir }}
+          key: ${{ steps.ghostty-key.outputs.key }}
+      - name: Verify restored prebuilt libghostty-vt
+        id: ghostty-verify
+        run: |
+          python3 script/ghostty-vt-cache-key.py \
+            --verify-prebuilt "${{ steps.ghostty-key.outputs.prebuilt_dir }}" \
+            --target ${{ matrix.arch }}-unknown-linux-gnu \
+            --expected-key "${{ steps.ghostty-key.outputs.key }}" \
+            --github-output
       - name: Install Zig
+        if: steps.ghostty-verify.outputs.usable != 'true'
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
           use-cache: false
       - name: Cache libghostty-vt Zig deps
+        if: steps.ghostty-verify.outputs.usable != 'true'
         uses: actions/cache@v4
         with:
           path: /tmp/libghostty-vt-deps
           key: libghostty-vt-deps-${{ hashFiles('vendor/libghostty-vt.vendor.json') }}
       - name: Fetch libghostty-vt Zig deps
+        if: steps.ghostty-verify.outputs.usable != 'true'
         run: |
           deps_dir="/tmp/libghostty-vt-deps"
           python3 script/fetch-libghostty-vt-deps.py --output "$deps_dir"
@@ -399,6 +549,8 @@ jobs:
         run: |
           cargo nextest run --locked -p ghostty-vt-sys --profile ci --cargo-profile ci
           find target/ci/build/ghostty-vt-sys/*/out/lib -type f -exec ls -lh {} \;
+          find target/ci/build/ghostty-vt-sys/*/out -name libghostty-vt-cache-status.txt -exec head -n 5 {} +
+          if [ -d "$LIBGHOSTTY_VT_PREBUILT_DIR" ]; then chmod -R a+rX "$LIBGHOSTTY_VT_PREBUILT_DIR"; fi
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
       - name: Test
@@ -408,7 +560,9 @@ jobs:
           # Later CLI and lockfile checks run as root against this checkout.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           runuser -u runner-ci -- env CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" \
-            ZIG="$ZIG" LIBGHOSTTY_VT_ZIG_SYSTEM_DIR="$LIBGHOSTTY_VT_ZIG_SYSTEM_DIR" \
+            ZIG="${ZIG:-}" LIBGHOSTTY_VT_ZIG_SYSTEM_DIR="${LIBGHOSTTY_VT_ZIG_SYSTEM_DIR:-}" \
+            LIBGHOSTTY_VT_PREBUILT_DIR="$LIBGHOSTTY_VT_PREBUILT_DIR" \
+            LIBGHOSTTY_VT_PREBUILT_KEY="$LIBGHOSTTY_VT_PREBUILT_KEY" \
             cargo nextest run --locked --workspace --no-fail-fast --profile ci --cargo-profile ci --timings
       - name: Check generated CLI reference
         run: |
@@ -419,6 +573,12 @@ jobs:
         run: desktop-file-validate packaging/linux/runner.desktop
       - name: Verify lockfile is committed
         run: git diff --exit-code -- Cargo.lock
+      - name: Save prebuilt libghostty-vt
+        if: steps.ghostty-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.ghostty-key.outputs.prebuilt_dir }}
+          key: ${{ steps.ghostty-key.outputs.key }}
       - name: Upload build timings
         if: always()
         uses: actions/upload-artifact@v4
