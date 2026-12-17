@@ -62,7 +62,15 @@ impl RemoteClient {
                 };
                 match result {
                     Ok(catalog) => {
+                        let role_names =
+                            crate::surfaces::sidebar::Sidebar::remote_role_names_from_catalog(
+                                &catalog,
+                            );
+                        let sidebar = remote.sidebar.clone();
                         remote.library_catalog = Some(catalog);
+                        sidebar.update(cx, |sidebar, cx| {
+                            sidebar.set_remote_role_names(role_names, cx);
+                        });
                         root.load_role_page(cx);
                         root.load_crew_page(cx);
                     }

@@ -188,12 +188,15 @@ impl ChatLauncher {
         self.column_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.error = None;
         self.slots = None;
+        self.role_preselect_overridden = false;
+        self.role_preselect_missing = false;
         if !matches!(step, Step::Goal(_)) {
-            let placeholder = if step == Step::Crews {
-                "launcher.search_crews"
-            } else {
-                "launcher.search"
+            let placeholder = match &step {
+                Step::Crews => "launcher.search_crews",
+                Step::Roles(_) => "launcher.search_roles",
+                _ => "launcher.search",
             };
+            self.last_query_text.clear();
             self.query.update(cx, |query, cx| {
                 query.reset("", cx);
                 query.set_placeholder(crate::i18n::message(placeholder), cx);
@@ -201,6 +204,7 @@ impl ChatLauncher {
         }
         self.step = step;
         self.settle_goal_crew(cx);
+        self.apply_role_preselect(cx);
         self.focus(window, cx);
         cx.notify();
     }
@@ -409,6 +413,20 @@ impl ChatLauncher {
         )
     }
 
+    pub(super) fn render_roles_chip(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.chip(
+            "launcher-roles-chip",
+            svg()
+                .path("user.svg")
+                .size(rems(11. / 16.))
+                .text_color(theme::muted())
+                .into_any_element(),
+            crate::i18n::text("ui.roles").into(),
+            |this, window, cx| this.leave_crews(window, cx),
+            cx,
+        )
+    }
+
     pub(super) fn render_goal_field(
         &self,
         window: &mut Window,
@@ -588,6 +606,49 @@ impl ChatLauncher {
 }
 
 impl NativeRoot {
+    pub(crate) fn open_role_chat_launcher(
+        &mut self,
+        role: Option<RolePreselect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.front_page_client(cx).target;
+        if self.create_modal_open()
+            || self
+                .launchers
+                .start_pending(&target, self.front_page_layout(), cx)
+        {
+            return;
+        }
+        let scope = ProjectScope::or_root(self.new_tab_project_id(cx));
+        let step = Step::Roles(role);
+        let visible =
+            self.launcher_page_visible() && !self.launchers.page_has_update_retry(&target, cx);
+        if visible {
+            if self.remote_client.is_active() {
+                self.select_remote_item(RemoteItem::Launcher, cx);
+            } else {
+                self.set_route(AppRoute::Launcher, cx);
+            }
+            let previous = self.launchers.page(&target).cloned();
+            let was_requested = previous
+                .as_ref()
+                .is_some_and(|page| page.read(cx).catalog_requested);
+            let launcher = self.render_launcher(None, true, window, cx);
+            let refresh_cached = was_requested && previous.as_ref() == Some(&launcher);
+            let computer = self.remote_client.computer().cloned();
+            launcher.update(cx, |launcher, cx| {
+                launcher.release_page_lock(cx);
+                launcher.open_step(step, window, cx);
+                if refresh_cached {
+                    launcher.refresh_host_catalog(computer, window, cx);
+                }
+            });
+        } else {
+            self.open_launcher_page(scope, step, false, window, cx);
+        }
+    }
+
     pub(crate) fn open_mission_launcher(
         &mut self,
         crew: Option<String>,
@@ -654,6 +715,7 @@ impl NativeRoot {
                 if let Err(error) = self.ensure_active_tab_attached(window, cx) {
                     self.show_chat_error(error.to_string(), cx);
                 }
+                self.mark_active_tab_viewed(window, cx);
                 self.focus_active_terminal(window, cx);
             }
             LauncherOrigin::Local {

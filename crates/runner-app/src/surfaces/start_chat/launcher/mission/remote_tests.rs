@@ -656,7 +656,7 @@ fn a_reconnect_does_not_bring_an_old_lock_back_into_a_new_page_or_the_empty_stat
     window
         .read_with(&cx, |root, _| assert!(root.launcher_is_empty_state()))
         .unwrap();
-    assert_eq!(host_row(&window, &cx), Some(ProjectScope::Root));
+    assert_eq!(host_row(&window, &cx), None);
     let (scope, locked, _, _) = host_page(&window, &mut cx);
     assert_eq!((scope, locked), (ProjectScope::Root, false));
 }

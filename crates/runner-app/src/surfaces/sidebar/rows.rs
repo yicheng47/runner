@@ -294,6 +294,8 @@ impl Sidebar {
         &self,
         summary: &(impl Clone + Into<MissionSummary>),
     ) -> runner_app::ui::agent_status::StatusRollup {
+        use runner_core::protocol::status::{AgentStatus, HumanInteraction, Lifecycle, WaitReason};
+        use runner_core::protocol::MissionPhase;
         let summary: MissionSummary = summary.clone().into();
         let mut entries = summary.session_statuses.clone();
         if summary.mission.running && !summary.any_session_live {
@@ -306,7 +308,38 @@ impl Sidebar {
                 mark_archiving_status(status);
             }
         }
-        runner_app::ui::agent_status::StatusRollup { entries }
+        let rollup = runner_app::ui::agent_status::StatusRollup { entries };
+        match summary.phase {
+            Some(MissionPhase::Failed) if rollup.priority_value() < 5 => {
+                let mut entries = rollup.entries;
+                entries.push((
+                    String::new(),
+                    AgentStatus {
+                        lifecycle: Lifecycle::Error,
+                        error_since: Some(0),
+                        ..Default::default()
+                    },
+                ));
+                return runner_app::ui::agent_status::StatusRollup { entries };
+            }
+            Some(MissionPhase::NeedsYou) if rollup.priority_value() < 4 => {
+                let mut entries = rollup.entries;
+                let mut status = AgentStatus {
+                    lifecycle: Lifecycle::Running,
+                    ..Default::default()
+                };
+                status.observation.interactions.push(HumanInteraction {
+                    id: format!("mission-ask:{}", summary.mission.id),
+                    reason: WaitReason::Answer,
+                    owners: Vec::new(),
+                    since: 0,
+                });
+                entries.push((String::new(), status));
+                return runner_app::ui::agent_status::StatusRollup { entries };
+            }
+            _ => {}
+        }
+        rollup
     }
 
     pub(super) fn focus_status_target(
@@ -320,23 +353,42 @@ impl Sidebar {
         let Some(row) = rows.iter().find(|row| row.node().id == node_id) else {
             return;
         };
-        let project = row
-            .node()
-            .parent_id
+        let groups = super::link::LinkGroups::of(&rows);
+        let linked_head_id = groups.head(node_id).map(str::to_owned);
+        let head_row = linked_head_id
             .as_deref()
-            .and_then(|id| {
-                self.app_store
-                    .read(cx)
-                    .nodes
-                    .iter()
-                    .find(|node| node.id == id)
-            })
-            .and_then(|node| node.ref_id.clone());
+            .and_then(|head_id| rows.iter().find(|candidate| candidate.node().id == head_id))
+            .unwrap_or(row);
+        let role_key = self
+            .role_identity_for_row(head_row, cx)
+            .map(|identity| identity.key);
+        let project = node_project_id(&self.source_nodes(cx), row.node());
+        let head_pinned = head_row.node().pinned_position.is_some();
+        let active_group_key = if matches!(head_row, SidebarRow::Tab { .. }) {
+            "sessions"
+        } else {
+            "missions"
+        };
         self.update_app_settings(cx, true, move |settings| {
-            settings.sidebar_projects_open = true;
-            settings.sidebar_chats_open = true;
-            if let Some(project) = &project {
-                settings.sidebar_collapsed_projects.remove(project);
+            if head_pinned {
+                settings.sidebar_collapsed_active_groups.remove("pinned");
+            }
+            if let Some(role_key) = &role_key {
+                settings.sidebar_roles_open = true;
+                settings.sidebar_collapsed_active_groups.remove("roles");
+                settings.sidebar_collapsed_roles.remove(role_key);
+            } else {
+                settings.sidebar_projects_open = true;
+                settings.sidebar_chats_open = true;
+                settings
+                    .sidebar_collapsed_active_groups
+                    .remove(active_group_key);
+                if let Some(project) = &project {
+                    settings.sidebar_collapsed_projects.remove(project);
+                }
+            }
+            if let Some(head_id) = &linked_head_id {
+                settings.sidebar_collapsed_link_groups.remove(head_id);
             }
             true
         });
@@ -346,21 +398,30 @@ impl Sidebar {
             }
             SidebarRow::Mission { summary, .. } => {
                 let mission_id = summary.mission.id.clone();
-                let session_id = target.clone();
-                self.update_app_settings(cx, true, move |settings| {
-                    settings
-                        .last_mission_terminal_ids
-                        .insert(mission_id.clone(), session_id.clone());
-                    true
-                });
+                if !target.is_empty() {
+                    let session_id = target.clone();
+                    self.update_app_settings(cx, true, move |settings| {
+                        settings
+                            .last_mission_terminal_ids
+                            .insert(mission_id.clone(), session_id.clone());
+                        true
+                    });
+                }
                 if let Some(shell) = self.shell.upgrade() {
                     let mission_id = summary.mission.id.clone();
                     window.defer(cx, move |window, cx| {
                         shell.update(cx, |shell, cx| {
                             shell.open_mission(mission_id.clone(), window, cx);
-                            shell.mission_workspace.update(cx, |workspace, cx| {
-                                workspace.focus_status_session(&mission_id, &target, window, cx);
-                            });
+                            if !target.is_empty() {
+                                shell.mission_workspace.update(cx, |workspace, cx| {
+                                    workspace.focus_status_session(
+                                        &mission_id,
+                                        &target,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
                         });
                     });
                 }
@@ -375,30 +436,45 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rows: Vec<_> = rows.into_iter().collect();
-        let rollup = runner_app::ui::agent_status::StatusRollup {
-            entries: rows
-                .iter()
-                .flat_map(|row| match row {
+        let per_row: Vec<(
+            String,
+            Vec<(String, runner_core::protocol::status::AgentStatus)>,
+        )> = rows
+            .iter()
+            .map(|row| {
+                let entries = match row {
                     SidebarRow::Tab { members, .. } => self.tab_status_rollup(members, cx).entries,
                     SidebarRow::Mission { summary, .. } => {
                         self.mission_status_rollup(summary).entries
                     }
-                })
+                };
+                (row.node().id.clone(), entries)
+            })
+            .collect();
+        let rollup = runner_app::ui::agent_status::StatusRollup {
+            entries: per_row
+                .iter()
+                .flat_map(|(_, entries)| entries.iter().cloned())
                 .collect(),
         };
-        let node_id = rollup
-            .target()
-            .and_then(|target| {
-                rows.iter().find(|row| match row {
-                    SidebarRow::Tab { members, .. } => {
-                        members.iter().any(|member| member.session_id == target)
-                    }
-                    SidebarRow::Mission { summary, .. } => {
-                        summary.session_statuses.iter().any(|(id, _)| id == target)
-                    }
+        let top_priority = rollup.priority_value();
+        let node_id = rollup.target().and_then(|target| {
+            per_row
+                .iter()
+                .find(|(_, entries)| {
+                    entries.iter().any(|(id, status)| {
+                        id == target
+                            && runner_app::ui::agent_status::StatusRollup::priority(status)
+                                == top_priority
+                    })
                 })
-            })
-            .map(|row| row.node().id.clone());
+                .or_else(|| {
+                    per_row
+                        .iter()
+                        .find(|(_, entries)| entries.iter().any(|(id, _)| id == target))
+                })
+                .map(|(node_id, _)| node_id.clone())
+        });
         let archiving = rows.iter().any(|row| match row {
             SidebarRow::Tab { members, .. } => members
                 .iter()
@@ -499,21 +575,6 @@ impl Sidebar {
                 super::logic::row_matches_status(live, effective, interrupted, archiving, statuses)
             }
         }
-    }
-
-    pub(super) fn projected_projects_rows(
-        &self,
-        view: &crate::app_settings::SidebarView,
-        cx: &App,
-    ) -> Vec<SidebarRow> {
-        if self.front_page.is_remote() {
-            return self.project_projects_rows(self.remote_rows(cx), view, cx);
-        }
-        let Some(shell) = self.shell.upgrade() else {
-            return Vec::new();
-        };
-        let shell = shell.read(cx);
-        self.projected_projects_rows_for_tabs(&shell.tabs, view, cx)
     }
 
     pub(super) fn projected_projects_rows_for_tabs(

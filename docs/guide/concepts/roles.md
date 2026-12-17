@@ -26,6 +26,14 @@ A [crew slot](crews.md) references a role and gives it an in-crew handle. The sa
 
 Editing a role does not change already-running sessions, resumed conversations or forks of existing chats, because each session snapshots its instructions when it starts. Use a message for an immediate instruction; new chats, new missions and explicit mission slot Restarts pick up the updated role.
 
+## Roles in the left sidebar
+
+In both **Workspace** and **Active**, single-chat tabs started from a saved role group under **ROLES** across projects, leaving each chat's project, session and working directory intact. Multi-pane split tabs keep their single split row outside **ROLES**, even when one pane runs a role chat.
+
+A role enters the left sidebar with its first direct chat; saving a role or cancelling the launcher never creates a role row, archiving the last chat removes the group, and restoring a qualifying chat brings it back. Selecting the role name or avatar opens the chat you viewed most recently among those shown in the current view (including pinned chats) using this app's per-computer view history, without implicitly launching or resuming a stopped process; with no view history yet, it opens the newest eligible chat. Hovering over a role reveals **+** to open the launcher with that role selected, while **ROLES +** opens the saved-role picker (offering **New role** locally when no roles exist).
+
+Each role chat row under **ROLES** shows the logo of the agent running that chat (using the chat's own runtime, while the role header carries the role avatar and a role chat keeps its avatar outside **ROLES**, such as in **PINNED**, pane headers, Info, Search and Archived), uses the standard child-row controls and shows its project and working directory in its tooltip. A role with a single chat under **ROLES** keeps it directly visible; multiple chats add a disclosure chevron that folds the list while keeping the count and surfacing urgent hidden activity. When every eligible chat for a role is in **PINNED**, the role stays as a shortcut showing **1 pinned chat** (or the plural) with no chevron, and clicking it opens the most recently viewed pinned chat.
+
 ## Templates
 
 Export a standalone role to a `.role.toml` file from its row `⋯` menu, from the role page `⋯` menu, or with `runner role export <role>`. Exports include the role's handle, display name, runtime, model, effort, Codex speed, and system prompt, and exclude local working directories, environment variables, custom commands, arguments, and IDs.

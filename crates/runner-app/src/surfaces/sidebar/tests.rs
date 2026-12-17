@@ -411,7 +411,13 @@ impl Render for SidebarRowTest {
                 .into_iter()
                 .next()
                 .unwrap();
-            sidebar.render_sidebar_row(row, None, None, DropKind::Leaf, None, Vec::new(), cx)
+            sidebar.render_sidebar_row(
+                row,
+                None,
+                None,
+                super::rows_render::RowDropMode::normal(DropKind::Leaf, None, Vec::new()),
+                cx,
+            )
         });
         div().w(px(260.)).child(row)
     }
@@ -913,9 +919,11 @@ impl Render for SidebarContentsRenderTest {
                                 row,
                                 None,
                                 shortcut_index,
-                                DropKind::Leaf,
-                                None,
-                                visible.clone(),
+                                super::rows_render::RowDropMode::normal(
+                                    DropKind::Leaf,
+                                    None,
+                                    visible.clone(),
+                                ),
                                 cx,
                             )
                         }))

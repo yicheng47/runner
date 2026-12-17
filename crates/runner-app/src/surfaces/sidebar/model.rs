@@ -10,6 +10,7 @@ impl Sidebar {
     ) {
         if self.front_page.target != client.target {
             self.dismiss_transients(cx);
+            self.remote_role_names.clear();
         }
         self.front_page = client;
         if let crate::surfaces::front_page::FrontPageTarget::Remote { computer, .. } =
@@ -70,22 +71,32 @@ impl Sidebar {
         selection: Option<crate::surfaces::remote_client::RemoteItem>,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_selection != selection {
-            self.active_project_id = match selection.as_ref() {
-                Some(crate::surfaces::remote_client::RemoteItem::Tab(id)) => {
-                    layouts.get(id).and_then(|layout| layout.parent_id.clone())
-                }
-                Some(crate::surfaces::remote_client::RemoteItem::Mission(id)) => {
-                    self.remote_overview(cx).and_then(|overview| {
-                        overview
-                            .missions
-                            .into_iter()
-                            .find(|mission| &mission.id == id)
-                            .and_then(|mission| mission.project)
-                    })
-                }
-                _ => None,
-            };
+        let next_active_project = match selection.as_ref() {
+            Some(crate::surfaces::remote_client::RemoteItem::Tab(id)) => {
+                layouts.get(id).and_then(|layout| layout.parent_id.clone())
+            }
+            Some(crate::surfaces::remote_client::RemoteItem::Mission(id)) => {
+                self.remote_overview(cx).and_then(|overview| {
+                    overview
+                        .missions
+                        .into_iter()
+                        .find(|mission| &mission.id == id)
+                        .and_then(|mission| mission.project)
+                })
+            }
+            _ => None,
+        };
+        let parent_changed = match selection.as_ref() {
+            Some(crate::surfaces::remote_client::RemoteItem::Tab(id)) => {
+                self.remote_layouts
+                    .get(id)
+                    .map(|layout| layout.parent_id.as_deref())
+                    != Some(next_active_project.as_deref())
+            }
+            _ => false,
+        };
+        if self.remote_selection != selection || parent_changed {
+            self.active_project_id = next_active_project;
         }
         self.remote_layouts = layouts;
         self.remote_sessions = sessions;
@@ -102,6 +113,30 @@ impl Sidebar {
             self.remote_project_paths = paths;
             cx.notify();
         }
+    }
+
+    pub(crate) fn set_remote_role_names(
+        &mut self,
+        names: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_role_names != names {
+            self.remote_role_names = names;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn remote_role_names_from_catalog(
+        catalog: &runner_core::companion::Catalog,
+    ) -> HashMap<String, String> {
+        catalog
+            .roles
+            .iter()
+            .filter_map(|role| {
+                let name = role.name.trim();
+                (!name.is_empty()).then(|| (role.handle.clone(), name.to_owned()))
+            })
+            .collect()
     }
     pub(crate) fn sidebar_selection(&self, cx: &App) -> crate::app_settings::SidebarSelection {
         self.settings(cx).sidebar.current

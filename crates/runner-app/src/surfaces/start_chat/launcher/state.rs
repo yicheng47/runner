@@ -660,7 +660,7 @@ impl LauncherState {
     pub(crate) fn any_mission_open(&self, cx: &App) -> bool {
         self.entries
             .values()
-            .any(|launcher| launcher.read(cx).step != Step::Start)
+            .any(|launcher| matches!(launcher.read(cx).step, Step::Crews | Step::Goal(_)))
     }
 
     #[cfg(test)]

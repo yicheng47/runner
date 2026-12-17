@@ -67,6 +67,7 @@ impl Sidebar {
             let is_active =
                 self.active_session_preset(cx) != crate::app_settings::PresetKind::Projects;
             let allow_unpinned = is_active
+                || self.is_role_chat_node(dragged_id, cx)
                 || super::link::LinkGroups::of(&self.sidebar_rows_for_drag(cx))
                     .head(dragged_id)
                     .is_some();
@@ -206,6 +207,10 @@ impl Sidebar {
         group: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if kind == DropKind::Leaf && self.is_role_chat_node(dragged_id, cx) {
+            self.clear_drop_target(dragged_id, cx);
+            return;
+        }
         let pinned_section = self.active_session_view(cx).pinned_section;
         let raw_nodes = self.source_nodes(cx);
         let dragged_originally_pinned = raw_nodes
@@ -294,6 +299,10 @@ impl Sidebar {
         visible_ids: &[String],
         cx: &mut Context<Self>,
     ) {
+        if self.is_role_chat_node(dragged_id, cx) {
+            self.update_role_chat_scope_drop(dragged_id, Some(project_node_id), cx);
+            return;
+        }
         let pinned_section = self
             .settings(cx)
             .sidebar
@@ -345,6 +354,10 @@ impl Sidebar {
         visible_ids: &[String],
         cx: &mut Context<Self>,
     ) {
+        if self.is_role_chat_node(dragged_id, cx) {
+            self.update_role_chat_scope_drop(dragged_id, None, cx);
+            return;
+        }
         let pinned_section = self
             .settings(cx)
             .sidebar
@@ -482,20 +495,28 @@ impl Sidebar {
         self.can_link_drop(dragged_id, tab_node_id, &chats, cx)
     }
 
-    /// Whether dragging `dragged_id` in Active may pin into an actually empty
-    /// `PINNED` target (#1588, Option P1).
-    pub(super) fn active_empty_pin_drop(
+    /// Whether dragging `dragged_id` may pin into an actually empty `PINNED`
+    /// target: any unpinned leaf in Active, or an unpinned role chat or linked
+    /// mission in Workspace (#1588, #1752).
+    pub(super) fn empty_pin_drop(
         &self,
         dragged_id: &str,
         cx: &App,
     ) -> Option<super::active::ActiveDrop> {
         let view = self.active_session_view(cx);
-        if view.preset == crate::app_settings::PresetKind::Projects || !view.pinned_section {
+        if !view.pinned_section {
             return None;
         }
         let nodes = self.source_nodes(cx);
         let has_pinned = if self.front_page.is_remote() || self.shell.upgrade().is_some() {
-            !self.resolved_active_projection(&view, cx).pinned.is_empty()
+            if view.preset == crate::app_settings::PresetKind::Projects {
+                !self
+                    .resolved_workspace_projection(&view, cx)
+                    .pinned
+                    .is_empty()
+            } else {
+                !self.resolved_active_projection(&view, cx).pinned.is_empty()
+            }
         } else {
             nodes.iter().any(|node| node.pinned_position.is_some())
         };
@@ -512,6 +533,12 @@ impl Sidebar {
             && groups.head(dragged_id).is_some())
         .then(|| node.ref_id.clone())
         .flatten();
+        if view.preset == crate::app_settings::PresetKind::Projects
+            && unlink_mission_id.is_none()
+            && !self.is_role_chat_node(dragged_id, cx)
+        {
+            return None;
+        }
         let required: &[&str] = if unlink_mission_id.is_some() {
             &["unlinkMission", "pin"]
         } else {
@@ -568,6 +595,9 @@ impl Sidebar {
             && row.node().pinned_position.is_some()
             && groups.head(&row.node().id).is_none()
         {
+            if self.role_identity_for_row(row, cx).is_some() {
+                return None;
+            }
             let row_group = super::active::active_group_for_row(row);
             if row_group == group && self.front_page.supports(&["pin"]) {
                 return Some(super::active::ActiveDrop::Unpin {
@@ -620,7 +650,8 @@ impl Sidebar {
                 }
                 self.unlink_mission(mission_id, cx);
             }
-            super::active::ActiveDrop::Unpin { node_id, .. } => {
+            super::active::ActiveDrop::Unpin { node_id, .. }
+            | super::active::ActiveDrop::UnpinRole { node_id } => {
                 if !self.front_page.supports(&["pin"]) {
                     return;
                 }
@@ -651,6 +682,96 @@ impl Sidebar {
                     Ok(()) => self.refresh_store(StoreRefreshKind::All, cx),
                     Err(error) => self.report_error(error.to_string(), cx),
                 }
+            }
+            super::active::ActiveDrop::MoveRoleChat {
+                node_id,
+                target_parent_id,
+                unpin,
+            } => {
+                let nodes = self.source_nodes(cx);
+                let Some(node) = nodes.iter().find(|node| node.id == node_id).cloned() else {
+                    return;
+                };
+                let Some(plan) =
+                    self.role_chat_scope_plan(&node, target_parent_id.as_deref(), unpin)
+                else {
+                    return;
+                };
+                let needs_move = plan.needs_move;
+                let should_unpin = plan.should_unpin;
+                let required = plan.required;
+                let project = target_parent_id
+                    .as_deref()
+                    .and_then(|id| nodes.iter().find(|candidate| candidate.id == id).cloned());
+                let order = if needs_move {
+                    // When the role chat is still pinned, move_item runs before unpinning so
+                    // the destination scope's unpinned order excludes it.
+                    let visible = if node.pinned_position.is_some() {
+                        Vec::new()
+                    } else {
+                        vec![node.id.clone()]
+                    };
+                    complete_unpinned_scope_order(
+                        &nodes,
+                        target_parent_id.as_deref(),
+                        &node.id,
+                        &visible,
+                    )
+                    .into_iter()
+                    .filter_map(|id| nodes.iter().find(|n| n.id == id).cloned())
+                    .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                if self.front_page.is_remote() {
+                    if let Some(shell) = self.shell.upgrade() {
+                        shell.update(cx, |root, cx| {
+                            root.remote_client.remote_action(
+                                "sidebar-order".into(),
+                                required,
+                                move |client| {
+                                    if needs_move {
+                                        client.move_item(&node, project.as_ref(), &order)?;
+                                    }
+                                    if should_unpin {
+                                        client.pin(&node, false)?;
+                                    }
+                                    Ok(Default::default())
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    return;
+                }
+                if needs_move {
+                    match self.front_page.move_item(&node, project.as_ref(), &order) {
+                        Ok(nodes) => {
+                            if let Some(nodes) = nodes {
+                                if let Some(shell) = self.shell.upgrade() {
+                                    shell
+                                        .update(cx, |shell, cx| shell.replace_tab_rows(&nodes, cx));
+                                }
+                                self.app_store.update(cx, |store, store_cx| {
+                                    store.replace_nodes(nodes, store_cx)
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            self.refresh_store(StoreRefreshKind::All, cx);
+                            self.report_error(error.to_string(), cx);
+                            return;
+                        }
+                    }
+                }
+                if should_unpin {
+                    if let Err(error) = self.front_page.pin(&node, false) {
+                        self.refresh_store(StoreRefreshKind::All, cx);
+                        self.report_error(error.to_string(), cx);
+                        return;
+                    }
+                }
+                self.refresh_store(StoreRefreshKind::All, cx);
             }
             super::active::ActiveDrop::PinEmpty {
                 node_id,
@@ -867,6 +988,14 @@ impl Sidebar {
         );
         let view = self.active_session_view(cx);
         let is_active = view.preset != crate::app_settings::PresetKind::Projects;
+        let workspace_projection = (!is_active).then(|| {
+            if self.front_page.is_remote() || self.shell.upgrade().is_some() {
+                self.resolved_workspace_projection(&view, cx)
+            } else {
+                let tabs = TabSet::from_rows(&self.app_store.read(cx).nodes);
+                self.resolved_workspace_projection_for_tabs(&tabs, &view, cx)
+            }
+        });
         let rows = if is_active {
             let projection = if self.front_page.is_remote() || self.shell.upgrade().is_some() {
                 self.resolved_active_projection(&view, cx)
@@ -876,7 +1005,10 @@ impl Sidebar {
             };
             projection.all_sources()
         } else {
-            self.projected_projects_rows(&view, cx)
+            workspace_projection
+                .as_ref()
+                .map(|projection| projection.all_rows.clone())
+                .unwrap_or_default()
         };
         let nodes = self.source_nodes(cx);
         let Some(node) = nodes.iter().find(|node| node.id == dragged_id) else {
@@ -989,22 +1121,31 @@ impl Sidebar {
             }
             DropKind::Leaf => {
                 let groups = super::link::LinkGroups::of(&rows);
-                let tree =
-                    super::logic::SidebarTree::from_local_with_pinned(&nodes, view.pinned_section);
-                let shown_ids = rows
-                    .iter()
-                    .map(|row| row.node().id.as_str())
-                    .collect::<HashSet<_>>();
+                let projected_scope_heads: Vec<&NodeRow> = if let Some(projection) =
+                    workspace_projection.as_ref()
+                {
+                    match target.parent_id.as_deref() {
+                        Some(project_node_id) => projection
+                            .projects
+                            .iter()
+                            .find(|group| group.node.id == project_node_id)
+                            .map(|group| group.items.iter().map(|item| item.head.node()).collect())
+                            .unwrap_or_default(),
+                        None => projection
+                            .recents
+                            .iter()
+                            .map(|item| item.head.node())
+                            .collect(),
+                    }
+                } else {
+                    Vec::new()
+                };
                 if !view.pinned_section && target.group.is_none() && node.pinned_position.is_some()
                 {
                     if node.parent_id == target.parent_id {
-                        let visible_pinned: Vec<String> = tree
-                            .children(target.parent_id.as_deref())
-                            .filter(|child| {
-                                child.pinned_position.is_some()
-                                    && shown_ids.contains(child.id.as_str())
-                                    && groups.head(&child.id).is_none()
-                            })
+                        let visible_pinned: Vec<String> = projected_scope_heads
+                            .iter()
+                            .filter(|child| child.pinned_position.is_some())
                             .map(|child| child.id.clone())
                             .collect();
                         let order = ordered(ordered_pinned_node_ids_after_drop(
@@ -1026,13 +1167,9 @@ impl Sidebar {
                 } else {
                     let visible_unpinned = match &target.group {
                         Some(tab) => groups.missions(tab).to_vec(),
-                        None => tree
-                            .children(target.parent_id.as_deref())
-                            .filter(|child| {
-                                child.pinned_position.is_none()
-                                    && shown_ids.contains(child.id.as_str())
-                                    && groups.head(&child.id).is_none()
-                            })
+                        None => projected_scope_heads
+                            .iter()
+                            .filter(|child| child.pinned_position.is_none())
                             .map(|child| child.id.clone())
                             .collect(),
                     };

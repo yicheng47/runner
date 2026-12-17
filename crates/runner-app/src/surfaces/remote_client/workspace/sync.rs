@@ -245,6 +245,7 @@ impl RemoteClient {
             .unwrap_or_default();
         let pushed = revision != remote.overview_revision;
         remote.overview_revision = revision;
+        let mut live_remote_sessions = None;
         if let Some(overview) = clients.read(cx).overviews.get(&remote.computer.id) {
             remote.check_shell_activation(overview);
             if pushed {
@@ -296,6 +297,17 @@ impl RemoteClient {
                     .is_some_and(|tab| {
                         !crate::surfaces::front_page::model::same_topology(&layout.root, &tab.panes)
                     })
+            });
+            let mut live: std::collections::HashSet<String> =
+                overview.sessions.keys().cloned().collect();
+            for layout in remote.layouts.values() {
+                live.extend(layout.session_ids());
+            }
+            live_remote_sessions = Some((remote.computer.id.clone(), live));
+        }
+        if let Some((computer_id, live_sessions)) = live_remote_sessions {
+            self.app_store.update(cx, |store, cx| {
+                store.prune_chat_view_history(Some(&computer_id), &live_sessions, cx);
             });
         }
         if let Some(overview) = clients.read(cx).overviews.get(&remote.computer.id) {
@@ -558,6 +570,12 @@ impl RemoteClient {
                     .collect()
             })
             .unwrap_or_default();
+        let role_names: HashMap<String, String> = remote
+            .library_catalog
+            .as_ref()
+            .or(remote.catalog.as_ref())
+            .map(crate::surfaces::sidebar::Sidebar::remote_role_names_from_catalog)
+            .unwrap_or_default();
         let overview = clients.read(cx).overviews.get(&remote.computer.id).cloned();
         if connection == Connection::Connected && overview.is_some() {
             remote.last_overview = overview.clone();
@@ -632,6 +650,7 @@ impl RemoteClient {
                 remote.sidebar.update(cx, |sidebar, cx| {
                     sidebar.set_front_page_target(remote.front_page.clone(), cx);
                     sidebar.set_remote_project_paths(project_paths, cx);
+                    sidebar.set_remote_role_names(role_names, cx);
                     sidebar.set_remote_presentation(
                         remote.layouts.clone(),
                         sessions,
@@ -656,6 +675,7 @@ impl RemoteClient {
         remote.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_front_page_target(remote.front_page.clone(), cx);
             sidebar.set_remote_project_paths(project_paths, cx);
+            sidebar.set_remote_role_names(role_names, cx);
             sidebar.set_remote_presentation(
                 remote.layouts.clone(),
                 sessions,

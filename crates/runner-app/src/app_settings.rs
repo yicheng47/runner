@@ -898,8 +898,10 @@ struct RemoteSidebarSettingsSerde {
     last_view: Option<PresetKind>,
     #[serde(alias = "active_only")]
     active_only: Option<bool>,
+    roles_open: bool,
     projects_open: bool,
     chats_open: bool,
+    collapsed_roles: BTreeSet<String>,
     collapsed_projects: BTreeSet<String>,
     collapsed_active_groups: BTreeSet<String>,
     collapsed_link_groups: BTreeSet<String>,
@@ -911,8 +913,10 @@ impl Default for RemoteSidebarSettingsSerde {
             current: None,
             last_view: None,
             active_only: None,
+            roles_open: true,
             projects_open: true,
             chats_open: true,
+            collapsed_roles: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
             collapsed_active_groups: BTreeSet::new(),
             collapsed_link_groups: BTreeSet::new(),
@@ -937,8 +941,10 @@ impl From<RemoteSidebarSettingsSerde> for RemoteSidebarSettings {
         Self {
             current,
             last_view,
+            roles_open: wire.roles_open,
             projects_open: wire.projects_open,
             chats_open: wire.chats_open,
+            collapsed_roles: wire.collapsed_roles,
             collapsed_projects: wire.collapsed_projects,
             collapsed_active_groups: wire.collapsed_active_groups,
             collapsed_link_groups: wire.collapsed_link_groups,
@@ -951,8 +957,10 @@ impl From<RemoteSidebarSettingsSerde> for RemoteSidebarSettings {
 pub struct RemoteSidebarSettings {
     pub current: SidebarSelection,
     pub last_view: PresetKind,
+    pub roles_open: bool,
     pub projects_open: bool,
     pub chats_open: bool,
+    pub collapsed_roles: BTreeSet<String>,
     pub collapsed_projects: BTreeSet<String>,
     pub collapsed_active_groups: BTreeSet<String>,
     pub collapsed_link_groups: BTreeSet<String>,
@@ -963,8 +971,10 @@ impl Default for RemoteSidebarSettings {
         Self {
             current: SidebarSelection::View(PresetKind::Projects),
             last_view: PresetKind::Projects,
+            roles_open: true,
             projects_open: true,
             chats_open: true,
+            collapsed_roles: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
             collapsed_active_groups: BTreeSet::new(),
             collapsed_link_groups: BTreeSet::new(),
@@ -977,8 +987,10 @@ impl RemoteSidebarSettings {
         Self {
             current: settings.sidebar.current,
             last_view: settings.sidebar.last_view,
+            roles_open: settings.sidebar_roles_open,
             projects_open: settings.sidebar_projects_open,
             chats_open: settings.sidebar_chats_open,
+            collapsed_roles: settings.sidebar_collapsed_roles.clone(),
             collapsed_projects: settings.sidebar_collapsed_projects.clone(),
             collapsed_active_groups: settings.sidebar_collapsed_active_groups.clone(),
             collapsed_link_groups: settings.sidebar_collapsed_link_groups.clone(),
@@ -989,8 +1001,10 @@ impl RemoteSidebarSettings {
         settings.sidebar.current = self.current;
         settings.sidebar.last_view = self.last_view;
         settings.sidebar.normalize();
+        settings.sidebar_roles_open = self.roles_open;
         settings.sidebar_projects_open = self.projects_open;
         settings.sidebar_chats_open = self.chats_open;
+        settings.sidebar_collapsed_roles = self.collapsed_roles;
         settings.sidebar_collapsed_projects = self.collapsed_projects;
         settings.sidebar_collapsed_active_groups = self.collapsed_active_groups;
         settings.sidebar_collapsed_link_groups = self.collapsed_link_groups;
@@ -1027,13 +1041,19 @@ pub struct AppSettings {
     pub crews_page_size: usize,
     pub sidebar_collapsed: bool,
     pub sidebar: SidebarSettings,
+    pub sidebar_roles_open: bool,
     pub sidebar_projects_open: bool,
     pub sidebar_chats_open: bool,
+    pub sidebar_collapsed_roles: BTreeSet<String>,
     pub sidebar_collapsed_projects: BTreeSet<String>,
     pub sidebar_collapsed_active_groups: BTreeSet<String>,
     /// Collapsed linked groups (#748), by the node id of the tab heading them.
     pub sidebar_collapsed_link_groups: BTreeSet<String>,
     pub remote_sidebars: BTreeMap<String, RemoteSidebarSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_view_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote_chat_view_history: BTreeMap<String, Vec<String>>,
     pub chat_panel_width: f32,
     pub mission_rail_width: f32,
     /// The unified viewer's width in a side panel widened by an open file or diff, beside the right rail.
@@ -1110,12 +1130,16 @@ impl Default for AppSettings {
             crews_page_size: runner_app::ui::DEFAULT_PAGE_SIZE,
             sidebar_collapsed: false,
             sidebar: SidebarSettings::default(),
+            sidebar_roles_open: true,
             sidebar_projects_open: true,
             sidebar_chats_open: true,
+            sidebar_collapsed_roles: BTreeSet::new(),
             sidebar_collapsed_projects: BTreeSet::new(),
             sidebar_collapsed_active_groups: BTreeSet::new(),
             sidebar_collapsed_link_groups: BTreeSet::new(),
             remote_sidebars: BTreeMap::new(),
+            chat_view_history: Vec::new(),
+            remote_chat_view_history: BTreeMap::new(),
             chat_panel_width: CHAT_PANEL_DEFAULT,
             mission_rail_width: MISSION_RAIL_DEFAULT,
             file_viewer_width: FILE_VIEWER_DEFAULT,
@@ -1266,9 +1290,23 @@ impl AppSettings {
                     remote.current = SidebarSelection::View(remote.last_view);
                 }
             }
+            remote.collapsed_roles =
+                normalize_agent_set(std::mem::take(&mut remote.collapsed_roles));
         }
+        self.sidebar_collapsed_roles =
+            normalize_agent_set(std::mem::take(&mut self.sidebar_collapsed_roles));
         self.sidebar_collapsed_projects =
             normalize_agent_set(std::mem::take(&mut self.sidebar_collapsed_projects));
+        self.chat_view_history =
+            normalize_chat_view_history(std::mem::take(&mut self.chat_view_history));
+        self.remote_chat_view_history = std::mem::take(&mut self.remote_chat_view_history)
+            .into_iter()
+            .filter_map(|(host, list)| {
+                let host = host.trim().to_owned();
+                let list = normalize_chat_view_history(list);
+                (!host.is_empty() && !list.is_empty()).then_some((host, list))
+            })
+            .collect();
         self.disabled_agents = normalize_agent_set(std::mem::take(&mut self.disabled_agents));
         self.enabled_agents = normalize_agent_set(std::mem::take(&mut self.enabled_agents));
         keymap::normalize_overrides(&mut self.keymap_overrides);
@@ -1310,7 +1348,71 @@ impl AppSettings {
 
         let sidebars = migrate(&mut self.remote_sidebars, computers);
         let places = migrate(&mut self.palette_recent_remote_places, computers);
-        sidebars || places
+        let history = migrate(&mut self.remote_chat_view_history, computers);
+        sidebars || places || history
+    }
+
+    pub fn chat_view_history_for(&self, remote_computer: Option<&str>) -> &[String] {
+        match remote_computer {
+            Some(computer) => self
+                .remote_chat_view_history
+                .get(computer)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            None => &self.chat_view_history,
+        }
+    }
+
+    pub fn record_chat_viewed(&mut self, remote_computer: Option<&str>, session_id: &str) -> bool {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return false;
+        }
+        let list = match remote_computer {
+            Some(computer) => {
+                let computer = computer.trim();
+                if computer.is_empty() {
+                    return false;
+                }
+                self.remote_chat_view_history
+                    .entry(computer.to_owned())
+                    .or_default()
+            }
+            None => &mut self.chat_view_history,
+        };
+        if list.first().map(String::as_str) == Some(session_id) {
+            return false;
+        }
+        list.retain(|entry| entry != session_id);
+        list.insert(0, session_id.to_owned());
+        true
+    }
+
+    pub fn prune_chat_view_history(
+        &mut self,
+        remote_computer: Option<&str>,
+        live_sessions: &std::collections::HashSet<String>,
+    ) -> bool {
+        match remote_computer {
+            Some(computer) => {
+                let Some(list) = self.remote_chat_view_history.get_mut(computer) else {
+                    return false;
+                };
+                let before = list.len();
+                list.retain(|entry| live_sessions.contains(entry));
+                let changed = list.len() != before;
+                if list.is_empty() {
+                    self.remote_chat_view_history.remove(computer);
+                }
+                changed
+            }
+            None => {
+                let before = self.chat_view_history.len();
+                self.chat_view_history
+                    .retain(|entry| live_sessions.contains(entry));
+                self.chat_view_history.len() != before
+            }
+        }
     }
 
     pub fn palette_recent_places_for(&self, remote_computer: Option<&str>) -> &[String] {
@@ -1471,6 +1573,19 @@ fn normalize_agent_set(values: BTreeSet<String>) -> BTreeSet<String> {
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .collect()
+}
+
+fn normalize_chat_view_history(values: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(values.len());
+    for value in values {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+            continue;
+        }
+        normalized.push(trimmed.to_owned());
+    }
+    normalized
 }
 
 pub fn normalize_palette_recents(values: Vec<String>) -> Vec<String> {
@@ -1863,5 +1978,125 @@ fn changes_bases_keys_by_checkout_and_branch_or_checkout_alone_and_auto_removes(
     assert_eq!(
         aliased.changes_base(Path::new("/repo"), Some("feat/x")),
         Some("feat/u")
+    );
+}
+
+#[test]
+fn role_sidebar_settings_and_view_history_round_trip_migrate_and_prune() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ui-settings.json");
+
+    // Saved 0.22 settings with `projects` preset key, custom view order, filters, and folds
+    // load cleanly as Workspace without resetting user selections or collapsing Roles.
+    let v022_json = r#"{
+        "sidebar": {
+            "current": {"view": "projects"},
+            "views": [
+                {"preset": "active", "enabled": true, "pinnedSection": false, "statuses": {"running": true, "attention": true, "stopped": true}},
+                {"preset": "projects", "enabled": true, "pinnedSection": true, "statuses": {"running": true, "attention": false, "stopped": false}}
+            ]
+        },
+        "sidebarCollapsedProjects": ["proj-a"],
+        "remoteSidebars": {
+            "42": {
+                "projectsOpen": true,
+                "chatsOpen": false,
+                "collapsedProjects": ["rproj-1"],
+                "collapsedActiveGroups": ["agents", "terminals"]
+            }
+        }
+    }"#;
+    fs::write(&path, v022_json).unwrap();
+    let loaded = AppSettings::load(&path).unwrap();
+    assert_eq!(
+        loaded.sidebar.current,
+        SidebarSelection::View(PresetKind::Projects)
+    );
+    assert_eq!(loaded.sidebar.views[0].preset, PresetKind::Active);
+    assert!(!loaded.sidebar.views[0].pinned_section);
+    assert_eq!(loaded.sidebar.views[1].preset, PresetKind::Projects);
+    assert!(loaded.sidebar.views[1].statuses.running);
+    assert!(!loaded.sidebar.views[1].statuses.stopped);
+    assert!(loaded.sidebar_collapsed_projects.contains("proj-a"));
+    assert!(loaded.sidebar_roles_open);
+    assert!(loaded.sidebar_collapsed_roles.is_empty());
+    let remote = loaded.remote_sidebars.get("42").unwrap();
+    assert!(
+        remote.roles_open,
+        "older saved remote sidebar settings default roles_open to true"
+    );
+    assert!(remote.collapsed_roles.is_empty());
+
+    // View history records without a 20-item cap, deduplicates, moves re-viewed to front,
+    // stays separate per computer, survives save/load, migrates computer IDs, and prunes selectively.
+    let mut settings = loaded;
+    settings.sidebar_roles_open = false;
+    settings.sidebar_collapsed_roles.insert("role-rev".into());
+    for i in 0..25 {
+        assert!(settings.record_chat_viewed(None, &format!("local-{i}")));
+    }
+    assert!(settings.record_chat_viewed(None, "local-3"));
+    assert!(!settings.record_chat_viewed(None, "local-3"));
+    assert_eq!(settings.chat_view_history.len(), 25);
+    assert_eq!(settings.chat_view_history[0], "local-3");
+    assert_eq!(settings.chat_view_history[1], "local-24");
+
+    assert!(settings.record_chat_viewed(Some("42"), "remote-a"));
+    assert!(settings.record_chat_viewed(Some("42"), "remote-b"));
+    assert!(settings.record_chat_viewed(Some("host-other"), "other-1"));
+    settings.save(&path).unwrap();
+
+    let mut reloaded = AppSettings::load(&path).unwrap();
+    assert!(!reloaded.sidebar_roles_open);
+    assert!(reloaded.sidebar_collapsed_roles.contains("role-rev"));
+    assert_eq!(reloaded.chat_view_history_for(None).len(), 25);
+    assert_eq!(reloaded.chat_view_history_for(None)[0], "local-3");
+    assert_eq!(
+        reloaded.chat_view_history_for(Some("42")),
+        &["remote-b".to_owned(), "remote-a".to_owned()]
+    );
+    assert_eq!(
+        reloaded.chat_view_history_for(Some("host-other")),
+        &["other-1".to_owned()]
+    );
+
+    // Migrating a numeric relay host ID moves both remote_sidebars and remote_chat_view_history.
+    let computer: runner_core::remote::Computer = serde_json::from_value(serde_json::json!({
+        "id": "host-fp",
+        "relayHostId": "42",
+        "name": "Host",
+        "fingerprint": "host-fp",
+        "online": true,
+        "paired": true,
+        "thisComputer": false
+    }))
+    .unwrap();
+    assert!(reloaded.migrate_remote_computers(&[computer]));
+    assert!(reloaded.chat_view_history_for(Some("42")).is_empty());
+    assert_eq!(
+        reloaded.chat_view_history_for(Some("host-fp")),
+        &["remote-b".to_owned(), "remote-a".to_owned()]
+    );
+
+    // Pruning drops only gone sessions for the named computer and leaves others untouched.
+    let live_local = std::collections::HashSet::from(["local-3".to_owned(), "local-10".to_owned()]);
+    assert!(reloaded.prune_chat_view_history(None, &live_local));
+    assert_eq!(
+        reloaded.chat_view_history_for(None),
+        &["local-3".to_owned(), "local-10".to_owned()]
+    );
+    assert_eq!(
+        reloaded.chat_view_history_for(Some("host-fp")),
+        &["remote-b".to_owned(), "remote-a".to_owned()]
+    );
+    let live_remote = std::collections::HashSet::from(["remote-a".to_owned()]);
+    assert!(reloaded.prune_chat_view_history(Some("host-fp"), &live_remote));
+    assert_eq!(
+        reloaded.chat_view_history_for(Some("host-fp")),
+        &["remote-a".to_owned()]
+    );
+    assert_eq!(
+        reloaded.chat_view_history_for(Some("host-other")),
+        &["other-1".to_owned()]
     );
 }

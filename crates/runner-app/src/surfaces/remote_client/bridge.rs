@@ -194,6 +194,7 @@ impl NativeRoot {
         self.sync_palette_context(cx);
         if self.window_active && self.remote_unobstructed() {
             self.remote_client.mark_remote_sessions_viewed_on_sync(cx);
+            self.record_active_remote_tab_viewed(cx);
         }
     }
 
@@ -203,9 +204,29 @@ impl NativeRoot {
             && self.start_chat_modal.is_none()
     }
 
+    pub(crate) fn record_active_remote_tab_viewed(&mut self, cx: &mut Context<Self>) {
+        if !self.window_active || !self.remote_unobstructed() || !self.remote_client.is_active() {
+            return;
+        }
+        let Some(computer_id) = self.remote_client.computer_id().map(str::to_owned) else {
+            return;
+        };
+        let Some(session_id) = self
+            .remote_client
+            .layout()
+            .and_then(|layout| layout.focused_session_id().map(str::to_owned))
+        else {
+            return;
+        };
+        self.app_store.update(cx, |store, cx| {
+            store.record_chat_viewed(Some(&computer_id), &session_id, cx);
+        });
+    }
+
     pub(crate) fn mark_remote_sessions_viewed_if_unobstructed(&mut self, cx: &mut Context<Self>) {
         if self.remote_unobstructed() {
             self.remote_client.mark_remote_sessions_viewed(cx);
+            self.record_active_remote_tab_viewed(cx);
         }
     }
 

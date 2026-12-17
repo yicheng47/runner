@@ -1,6 +1,5 @@
 use super::elements::{
-    sidebar_icon, sidebar_row_label, sidebar_row_shell, sidebar_row_trailing_slot,
-    tab_shortcut_pill,
+    sidebar_row_label, sidebar_row_shell, sidebar_row_trailing_slot, tab_shortcut_pill,
 };
 use super::rows_render::GroupHead;
 use super::*;
@@ -17,7 +16,7 @@ pub(super) enum ActiveGroup {
     Missions,
 }
 
-/// An Active view section or empty-PINNED drop target (#1588).
+/// An Active/Workspace section or role-chat drop target (#1588, #1752).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ActiveDrop {
     PinEmpty {
@@ -27,6 +26,14 @@ pub(super) enum ActiveDrop {
     Unpin {
         node_id: String,
         group: ActiveGroup,
+    },
+    UnpinRole {
+        node_id: String,
+    },
+    MoveRoleChat {
+        node_id: String,
+        target_parent_id: Option<String>,
+        unpin: bool,
     },
     Unlink {
         node_id: String,
@@ -40,6 +47,8 @@ impl ActiveDrop {
         match self {
             Self::PinEmpty { node_id, .. }
             | Self::Unpin { node_id, .. }
+            | Self::UnpinRole { node_id }
+            | Self::MoveRoleChat { node_id, .. }
             | Self::Unlink { node_id, .. } => node_id,
         }
     }
@@ -59,21 +68,21 @@ pub(super) struct ActiveSidebarRow {
     rollup: StatusRollup,
 }
 
-#[derive(Clone)]
-pub(super) struct ActiveGroupItem {
-    pub(super) head: ActiveSidebarRow,
-    pub(super) missions: Vec<ActiveSidebarRow>,
-}
+pub(super) type ActiveGroupItem = super::roles::ProjectedItem<ActiveSidebarRow>;
 
 pub(super) struct ActiveProjection {
     pub(super) pinned: Vec<ActiveGroupItem>,
+    pub(super) roles: Vec<super::roles::ProjectedRoleGroup<ActiveSidebarRow>>,
     pub(super) sessions: Vec<ActiveGroupItem>,
     pub(super) missions: Vec<ActiveGroupItem>,
 }
 
 impl ActiveProjection {
     pub(super) fn is_empty(&self) -> bool {
-        self.pinned.is_empty() && self.sessions.is_empty() && self.missions.is_empty()
+        self.pinned.is_empty()
+            && self.roles.is_empty()
+            && self.sessions.is_empty()
+            && self.missions.is_empty()
     }
 
     pub(super) fn items(&self, group: ActiveGroup) -> &[ActiveGroupItem] {
@@ -86,6 +95,11 @@ impl ActiveProjection {
     fn rows(&self) -> impl Iterator<Item = &ActiveSidebarRow> {
         self.pinned
             .iter()
+            .chain(
+                self.roles
+                    .iter()
+                    .flat_map(|group| group.visible_items.iter()),
+            )
             .chain(self.sessions.iter())
             .chain(self.missions.iter())
             .flat_map(|item| std::iter::once(&item.head).chain(item.missions.iter()))
@@ -213,6 +227,28 @@ pub(super) fn active_location_with_checkout(
     .active_line
 }
 
+pub(super) fn active_section_drop_outline(key: &'static str, collapsed: bool) -> gpui::Div {
+    div()
+        .debug_selector(move || format!("ACTIVE_SECTION_OUTLINE {key}"))
+        .absolute()
+        .top(rems(-2. / 16.))
+        .bottom(if collapsed {
+            rems(2. / 16.)
+        } else {
+            rems(-4. / 16.)
+        })
+        .left(rems(8. / 16.))
+        .right(rems(8. / 16.))
+        .rounded(if collapsed {
+            rems(6. / 16.)
+        } else {
+            rems(8. / 16.)
+        })
+        .border_1()
+        .border_color(theme::accent())
+        .bg(theme::with_alpha(theme::accent(), 0.06))
+}
+
 impl Sidebar {
     pub(super) fn resolved_active_projection(
         &self,
@@ -222,6 +258,7 @@ impl Sidebar {
         let Some(shell) = self.shell.upgrade() else {
             return ActiveProjection {
                 pinned: Vec::new(),
+                roles: Vec::new(),
                 sessions: Vec::new(),
                 missions: Vec::new(),
             };
@@ -465,10 +502,18 @@ impl Sidebar {
         };
 
         let pinned = group_items(&pinned, None);
-        let sessions = group_items(&rows, Some(ActiveGroup::Sessions));
+        let raw_sessions = group_items(&rows, Some(ActiveGroup::Sessions));
+        let (roles, sessions) = self.partition_role_groups(
+            &pinned,
+            raw_sessions,
+            view.pinned_section,
+            |row| &row.source,
+            cx,
+        );
         let missions = group_items(&rows, Some(ActiveGroup::Missions));
         ActiveProjection {
             pinned,
+            roles,
             sessions,
             missions,
         }
@@ -503,7 +548,7 @@ impl Sidebar {
         let dragged_id = self.dragged_id.as_deref();
 
         if pinned_section && projection.pinned.is_empty() {
-            if dragged_id.is_some_and(|id| self.active_empty_pin_drop(id, cx).is_some()) {
+            if dragged_id.is_some_and(|id| self.empty_pin_drop(id, cx).is_some()) {
                 list = list.child(self.render_active_drop_to_pin(cx));
             }
         } else if !projection.pinned.is_empty() {
@@ -514,6 +559,14 @@ impl Sidebar {
                 &projection.pinned,
                 true,
                 pinned_section,
+                cx,
+            ));
+        }
+        if !projection.roles.is_empty() {
+            list = list.child(self.render_roles_section(
+                &projection.roles,
+                |row| &row.source,
+                super::roles::RolesSectionStyle::Active,
                 cx,
             ));
         }
@@ -541,7 +594,7 @@ impl Sidebar {
         list.into_any_element()
     }
 
-    fn render_active_drop_to_pin(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_active_drop_to_pin(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.drop_marker.as_deref() == Some("active:pin");
         div()
             .px_3()
@@ -594,7 +647,7 @@ impl Sidebar {
                                 }
                                 return;
                             }
-                            if let Some(drop) = this.active_empty_pin_drop(&dragged, cx) {
+                            if let Some(drop) = this.empty_pin_drop(&dragged, cx) {
                                 this.set_active_drop(&dragged, drop, "active:pin".into(), cx);
                             } else if this.drop_marker.as_deref() == Some("active:pin") {
                                 this.clear_drop_target(&dragged, cx);
@@ -608,7 +661,7 @@ impl Sidebar {
             .into_any_element()
     }
 
-    fn active_section_header_pill(&self, key: &'static str) -> Option<AnyElement> {
+    pub(super) fn active_section_header_pill(&self, key: &'static str) -> Option<AnyElement> {
         match self.active_drop.as_ref()? {
             ActiveDrop::PinEmpty { .. } => {
                 let text = crate::i18n::text("ui.drop_to_pin").to_owned();
@@ -621,7 +674,7 @@ impl Sidebar {
                         .into_any_element(),
                 )
             }
-            ActiveDrop::Unpin { .. } => {
+            ActiveDrop::Unpin { .. } | ActiveDrop::UnpinRole { .. } => {
                 let text = crate::i18n::text("ui.unpin").to_owned();
                 let pill_label = text.clone();
                 Some(
@@ -632,6 +685,7 @@ impl Sidebar {
                         .into_any_element(),
                 )
             }
+            ActiveDrop::MoveRoleChat { .. } => None,
             ActiveDrop::Unlink { chat_title, .. } => {
                 let text =
                     crate::i18n::tf("format.unlink_from_chat", &[("chat", chat_title.clone())]);
@@ -645,6 +699,89 @@ impl Sidebar {
                 )
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_active_section_header(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        count: Option<usize>,
+        collapsed: bool,
+        section_drop_active: bool,
+        has_header_pill: bool,
+        trailing: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .relative()
+            .h(rems(24. / 16.))
+            .pl_5()
+            .when(has_header_pill, |header| {
+                header.pr(rems(8. / 16.)).gap(rems(4. / 16.))
+            })
+            .when(!has_header_pill, |header| header.pr_3().gap_2())
+            .pb(rems(6. / 16.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .when(collapsed && section_drop_active, |header| {
+                header.child(active_section_drop_outline(key, true))
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("toggle-active-{key}")))
+                    .debug_selector(move || format!("ACTIVE_GROUP_TOGGLE {key}"))
+                    .group("sidebar-active-group-toggle")
+                    .when(has_header_pill, |toggle| toggle.flex_1().overflow_hidden())
+                    .when(!has_header_pill, |toggle| toggle.flex_none())
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .gap(rems(6. / 16.))
+                    .cursor_pointer()
+                    .text_size(theme::text_meta())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::faint())
+                    .hover(|header| header.text_color(theme::muted()))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(crate::i18n::text(label)),
+                    )
+                    .when(!has_header_pill, |toggle| {
+                        toggle
+                            .when_some(count, |toggle, count| toggle.child(count.to_string()))
+                            .child(
+                                gpui::svg()
+                                    .flex_none()
+                                    .path(if collapsed {
+                                        "chevron-right.svg"
+                                    } else {
+                                        "chevron-down.svg"
+                                    })
+                                    .size(rems(10. / 16.))
+                                    .text_color(theme::faint())
+                                    .group_hover("sidebar-active-group-toggle", |icon| {
+                                        icon.text_color(theme::muted())
+                                    }),
+                            )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_app_settings(cx, true, |settings| {
+                            if !settings.sidebar_collapsed_active_groups.remove(key) {
+                                settings
+                                    .sidebar_collapsed_active_groups
+                                    .insert(key.to_owned());
+                            }
+                            true
+                        });
+                        cx.notify();
+                    })),
+            )
+            .children(trailing)
+            .into_any_element()
     }
 
     fn render_active_empty_section_drop(
@@ -664,9 +801,10 @@ impl Sidebar {
             .as_deref()
             .and_then(|id| self.active_section_drop(id, group, cx))
             .map(|drop| match drop {
-                ActiveDrop::Unpin { .. } => {
+                ActiveDrop::Unpin { .. } | ActiveDrop::UnpinRole { .. } => {
                     ("pin-off.svg", crate::i18n::text("ui.unpin").to_owned())
                 }
+                ActiveDrop::MoveRoleChat { .. } => ("folder.svg", String::new()),
                 ActiveDrop::Unlink { chat_title, .. } => (
                     "link-2-off.svg",
                     crate::i18n::tf("format.unlink_from_chat", &[("chat", chat_title)]),
@@ -938,91 +1076,34 @@ impl Sidebar {
         }
 
         let has_header_pill = header_pill.is_some();
-        section
-            .child(
+        let trailing = header_pill.or_else(|| {
+            collapsed.then(|| {
+                let badge = self.render_status_attention(
+                    items.iter().flat_map(|item| {
+                        std::iter::once(&item.head.source)
+                            .chain(item.missions.iter().map(|m| &m.source))
+                    }),
+                    SharedString::from(format!("active-{key}-section-attention")),
+                    cx,
+                );
                 div()
-                    .relative()
-                    .h(rems(24. / 16.))
-                    .pl_5()
-                    .when(has_header_pill, |header| {
-                        header.pr(rems(8. / 16.)).gap(rems(4. / 16.))
-                    })
-                    .when(!has_header_pill, |header| header.pr_3().gap_2())
-                    .pb(rems(6. / 16.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .when(collapsed && section_drop_active, |header| {
-                        header.child(
-                            div()
-                                .debug_selector(move || format!("ACTIVE_SECTION_OUTLINE {key}"))
-                                .absolute()
-                                .top(rems(-2. / 16.))
-                                .bottom(rems(2. / 16.))
-                                .left(rems(8. / 16.))
-                                .right(rems(8. / 16.))
-                                .rounded(rems(6. / 16.))
-                                .border_1()
-                                .border_color(theme::accent())
-                                .bg(theme::with_alpha(theme::accent(), 0.06)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("toggle-active-{key}")))
-                            .debug_selector(move || format!("ACTIVE_GROUP_TOGGLE {key}"))
-                            .group("sidebar-active-group-toggle")
-                            .when(has_header_pill, |toggle| toggle.flex_1().overflow_hidden())
-                            .when(!has_header_pill, |toggle| toggle.flex_none())
-                            .min_w(px(0.))
-                            .flex()
-                            .items_center()
-                            .gap(rems(6. / 16.))
-                            .cursor_pointer()
-                            .text_size(theme::text_meta())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::faint())
-                            .hover(|header| header.text_color(theme::muted()))
-                            .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .child(crate::i18n::text(label)),
-                            )
-                            .when(!has_header_pill, |toggle| {
-                                toggle
-                                    .when(!in_pinned_section, |toggle| {
-                                        toggle.child(items.len().to_string())
-                                    })
-                                    .child(
-                                        gpui::svg()
-                                            .flex_none()
-                                            .path(if collapsed {
-                                                "chevron-right.svg"
-                                            } else {
-                                                "chevron-down.svg"
-                                            })
-                                            .size(rems(10. / 16.))
-                                            .text_color(theme::faint())
-                                            .group_hover("sidebar-active-group-toggle", |icon| {
-                                                icon.text_color(theme::muted())
-                                            }),
-                                    )
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_app_settings(cx, true, |settings| {
-                                    if !settings.sidebar_collapsed_active_groups.remove(key) {
-                                        settings
-                                            .sidebar_collapsed_active_groups
-                                            .insert(key.to_owned());
-                                    }
-                                    true
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .children(header_pill),
-            )
+                    .debug_selector(move || format!("ACTIVE_SECTION_ATTENTION:{key}"))
+                    .flex_none()
+                    .child(badge)
+                    .into_any_element()
+            })
+        });
+        section
+            .child(self.render_active_section_header(
+                key,
+                label,
+                (!in_pinned_section).then_some(items.len()),
+                collapsed,
+                section_drop_active,
+                has_header_pill,
+                trailing,
+                cx,
+            ))
             .children((!collapsed).then(|| {
                 div()
                     .relative()
@@ -1032,19 +1113,7 @@ impl Sidebar {
                     .flex_col()
                     .gap(rems(2. / 16.))
                     .when(!in_pinned_section && section_drop_active, |body| {
-                        body.child(
-                            div()
-                                .debug_selector(move || format!("ACTIVE_SECTION_OUTLINE {key}"))
-                                .absolute()
-                                .top(rems(-2. / 16.))
-                                .bottom(rems(-4. / 16.))
-                                .left(rems(8. / 16.))
-                                .right(rems(8. / 16.))
-                                .rounded(rems(8. / 16.))
-                                .border_1()
-                                .border_color(theme::accent())
-                                .bg(theme::with_alpha(theme::accent(), 0.06)),
-                        )
+                        body.child(active_section_drop_outline(key, false))
                     })
                     .children(items.iter().map(|item| {
                         let row = &item.head;
@@ -1082,13 +1151,22 @@ impl Sidebar {
                                 SidebarRow::Tab { .. } => None,
                             }));
                         let after_group = in_pinned_section && !group_collapsed;
+                        let head_attention = row
+                            .source
+                            .attention()
+                            .max(super::rows::status_attention(row.rollup.priority_value()));
                         let head = self.render_active_row(
                             row,
                             self.tab_index_by_node.get(&head_id).copied(),
                             head_renaming,
                             head_pinned,
                             GroupHead {
-                                attention: group_collapsed.then_some(state.attention),
+                                attention: group_collapsed.then_some(
+                                    super::link::linked_group_urgent_attention(
+                                        state.attention,
+                                        head_attention,
+                                    ),
+                                ),
                                 summary: group_collapsed
                                     .then(|| state.summary(&head_id, theme::text_meta())),
                                 in_group: true,
@@ -1317,12 +1395,9 @@ impl Sidebar {
                         .flex_none()
                         .child(super::elements::pin_indicator()),
                 )
-                .child(super::elements::sidebar_mark(
-                    row_id,
-                    sidebar_icon(&icon, live),
-                ))
+                .child(super::elements::sidebar_mark(row_id, &icon, live))
         } else {
-            super::elements::sidebar_mark(row_id, sidebar_icon(&icon, live))
+            super::elements::sidebar_mark(row_id, &icon, live)
         };
         let base = sidebar_row_shell(
             SharedString::from(format!("active-{}", shortcut.node_id)),
@@ -1669,7 +1744,8 @@ impl Sidebar {
         let to_row = |row: &SidebarRow,
                       pinned: bool,
                       subtitle: Option<String>,
-                      missions: Vec<SidebarPreviewMission>| {
+                      missions: Vec<SidebarPreviewMission>,
+                      in_role_group: bool| {
             let (title, icon) = match row {
                 SidebarRow::Tab {
                     layout, members, ..
@@ -1678,9 +1754,14 @@ impl Sidebar {
                     let single_identity = (pane_count == 1)
                         .then(|| members.first().map(|member| &member.identity))
                         .flatten();
+                    let icon = if in_role_group {
+                        super::menus::sidebar_role_chat_icon(single_identity)
+                    } else {
+                        super::menus::sidebar_tab_icon(pane_count, single_identity)
+                    };
                     (
                         super::elements::tab_label_live(layout, members, &live_title),
-                        super::menus::sidebar_tab_icon(pane_count, single_identity),
+                        icon,
                     )
                 }
                 SidebarRow::Mission { summary, .. } => {
@@ -1701,80 +1782,94 @@ impl Sidebar {
 
         match view.preset {
             crate::app_settings::PresetKind::Projects => {
-                let projected = self.project_projects_rows(all, view, cx);
-                let groups = super::link::LinkGroups::of(&projected);
-                let by_id: HashMap<&str, &SidebarRow> = projected
-                    .iter()
-                    .map(|row| (row.node().id.as_str(), row))
-                    .collect();
-                let tree =
-                    super::logic::SidebarTree::from_local_with_pinned(&nodes, view.pinned_section);
-                let build = |node_id: &str| -> Option<SidebarPreviewRow> {
-                    if groups.head(node_id).is_some() {
-                        return None;
-                    }
-                    let row = by_id.get(node_id).copied()?;
-                    let missions = groups
-                        .missions(node_id)
+                let projection = self.resolved_workspace_projection_for_tabs(tabs, view, cx);
+                let build_items = |items: &[super::roles::ProjectedItem<SidebarRow>],
+                                   mark_pinned: bool,
+                                   in_role_group: bool|
+                 -> Vec<SidebarPreviewRow> {
+                    items
                         .iter()
-                        .filter_map(|id| by_id.get(id.as_str()).copied().and_then(to_mission))
-                        .collect();
-                    let pinned = row.node().pinned_position.is_some();
-                    Some(to_row(row, pinned, None, missions))
+                        .map(|item| {
+                            let missions = item.missions.iter().filter_map(to_mission).collect();
+                            let pinned = mark_pinned || item.head.node().pinned_position.is_some();
+                            to_row(&item.head, pinned, None, missions, in_role_group)
+                        })
+                        .collect()
                 };
-                let pinned = tree
-                    .pinned
+                let roles = projection
+                    .roles
                     .iter()
-                    .filter_map(|node| build(&node.id))
+                    .map(|group| SidebarPreviewRoleGroup {
+                        key: group.identity.key.clone(),
+                        handle: group.identity.handle.clone(),
+                        label: group.identity.label.clone(),
+                        count_text: group.count_text(),
+                        visible_rows: build_items(&group.visible_items, false, true),
+                    })
                     .collect();
-                let mut project_groups = Vec::new();
-                for project_node in &tree.projects {
-                    let Some(name) = project_name_by_node.get(project_node.id.as_str()).cloned()
-                    else {
-                        continue;
-                    };
-                    let children: Vec<SidebarPreviewRow> = tree
-                        .children(Some(&project_node.id))
-                        .filter_map(|child| build(&child.id))
-                        .collect();
-                    project_groups.push((project_node.id.clone(), name, children));
-                }
-                let recents = tree
-                    .children(None)
-                    .filter_map(|child| build(&child.id))
+                let projects = projection
+                    .projects
+                    .iter()
+                    .map(|group| {
+                        (
+                            group.node.id.clone(),
+                            group.project.name.clone(),
+                            build_items(&group.items, false, false),
+                            group.role_chat_count,
+                        )
+                    })
                     .collect();
                 Some(SidebarPreviewData::Projects {
-                    pinned,
-                    projects: project_groups,
-                    recents,
+                    pinned: build_items(&projection.pinned, true, false),
+                    roles,
+                    projects,
+                    recents: build_items(&projection.recents, false, false),
                 })
             }
             crate::app_settings::PresetKind::Active | crate::app_settings::PresetKind::AllHosts => {
                 let projection = self.resolved_active_projection_for_tabs(tabs, view, cx);
-                let build_list =
-                    |items: &[ActiveGroupItem], mark_pinned: bool| -> Vec<SidebarPreviewRow> {
-                        items
-                            .iter()
-                            .map(|item| {
-                                let subtitle =
+                let build_list = |items: &[ActiveGroupItem],
+                                  mark_pinned: bool,
+                                  include_subtitle: bool,
+                                  in_role_group: bool|
+                 -> Vec<SidebarPreviewRow> {
+                    items
+                        .iter()
+                        .map(|item| {
+                            let subtitle = include_subtitle
+                                .then(|| {
                                     item.head.source.node().parent_id.as_deref().and_then(
                                         |parent| project_name_by_node.get(parent).cloned(),
-                                    );
-                                let missions = item
-                                    .missions
-                                    .iter()
-                                    .filter_map(|child| to_mission(&child.source))
-                                    .collect();
-                                let pinned = mark_pinned
-                                    || item.head.source.node().pinned_position.is_some();
-                                to_row(&item.head.source, pinned, subtitle, missions)
-                            })
-                            .collect()
-                    };
+                                    )
+                                })
+                                .flatten();
+                            let missions = item
+                                .missions
+                                .iter()
+                                .filter_map(|child| to_mission(&child.source))
+                                .collect();
+                            let pinned =
+                                mark_pinned || item.head.source.node().pinned_position.is_some();
+                            to_row(&item.head.source, pinned, subtitle, missions, in_role_group)
+                        })
+                        .collect()
+                };
+                let roles = projection
+                    .roles
+                    .iter()
+                    .map(|group| SidebarPreviewRoleGroup {
+                        key: group.identity.key.clone(),
+                        handle: group.identity.handle.clone(),
+                        label: group.identity.label.clone(),
+                        count_text: group.count_text(),
+                        visible_rows: build_list(&group.visible_items, false, false, true),
+                    })
+                    .collect();
                 Some(SidebarPreviewData::Active {
-                    pinned: build_list(&projection.pinned, true),
-                    sessions: build_list(&projection.sessions, false),
-                    missions: build_list(&projection.missions, false),
+                    pinned: build_list(&projection.pinned, true, true, false),
+                    roles,
+                    sessions: build_list(&projection.sessions, false, true, false),
+                    missions: build_list(&projection.missions, false, true, false),
                 })
             }
         }
@@ -1801,14 +1896,25 @@ pub(crate) struct SidebarPreviewRow {
     pub(crate) missions: Vec<SidebarPreviewMission>,
 }
 
+#[derive(Clone)]
+pub(crate) struct SidebarPreviewRoleGroup {
+    pub(crate) key: String,
+    pub(crate) handle: String,
+    pub(crate) label: String,
+    pub(crate) count_text: String,
+    pub(crate) visible_rows: Vec<SidebarPreviewRow>,
+}
+
 pub(crate) enum SidebarPreviewData {
     Projects {
         pinned: Vec<SidebarPreviewRow>,
-        projects: Vec<(String, String, Vec<SidebarPreviewRow>)>,
+        roles: Vec<SidebarPreviewRoleGroup>,
+        projects: Vec<(String, String, Vec<SidebarPreviewRow>, usize)>,
         recents: Vec<SidebarPreviewRow>,
     },
     Active {
         pinned: Vec<SidebarPreviewRow>,
+        roles: Vec<SidebarPreviewRoleGroup>,
         sessions: Vec<SidebarPreviewRow>,
         missions: Vec<SidebarPreviewRow>,
     },

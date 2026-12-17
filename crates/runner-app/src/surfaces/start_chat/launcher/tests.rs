@@ -1608,7 +1608,10 @@ fn with_no_tab_left_the_launcher_is_recents_with_no_project_and_nothing_to_close
             assert!(root.tabs.tabs().is_empty(), "{path}");
             assert!(root.launcher_is_empty_state(), "{path}");
         });
-        assert_row_in_recents(&mut harness);
+        // The automatic empty state keeps Recents empty ("No chats yet.") instead of
+        // drawing a synthetic launcher row, while keeping the launcher page in Recents.
+        assert_eq!(row_scope(&harness), None, "{path}");
+        assert!(harness.bounds("SIDEBAR_LAUNCHER_TAB").is_none(), "{path}");
         assert_eq!(
             page_picker(&mut harness),
             (ProjectScope::Root, false),

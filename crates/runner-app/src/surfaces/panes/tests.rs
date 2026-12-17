@@ -7761,8 +7761,11 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
         })
     });
 
-    // 1. Activate plain chat while sidebar is visible: only the role chat's sidebar row
-    // renders `CHAT_ROLE_AVATAR:architect` at 12×12 inside its `SIDEBAR_MARK`.
+    // 1. Activate plain chat while sidebar is visible:
+    //    - Unpinned `role_tab` under Roles renders its running agent logo (`claude.svg`), not
+    //      `CHAT_ROLE_AVATAR:architect`.
+    //    - Once pinned into Pinned, `role_tab` renders `CHAT_ROLE_AVATAR:architect` at 12×12
+    //      inside its `SIDEBAR_MARK`.
     host.update(&mut visual, |root, _, cx| {
         root.apply_tab_rows(cx);
         root.set_route(crate::AppRoute::Chat, cx);
@@ -7773,11 +7776,44 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
     .unwrap();
     let sidebar_mark_selector: &'static str =
         Box::leak(format!("SIDEBAR_MARK sidebar-tab-{}", role_tab.id).into_boxed_str());
-    wait(&mut visual, "role chat avatar in sidebar row", &|v| {
-        v.debug_bounds(sidebar_mark_selector).is_some()
-            && v.debug_bounds("CHAT_ROLE_AVATAR:architect").is_some()
-            && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+    let claude_selector: &'static str = Box::leak(
+        format!(
+            "SIDEBAR_MARK_ICON sidebar-tab-{} asset:{}",
+            role_tab.id,
+            crate::chat_icon::ChatIcon::for_runtime("claude-code").asset_path()
+        )
+        .into_boxed_str(),
+    );
+    wait(
+        &mut visual,
+        "unpinned role chat agent logo under Roles",
+        &|v| {
+            v.debug_bounds(sidebar_mark_selector).is_some()
+                && v.debug_bounds(claude_selector).is_some()
+                && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+        },
+    );
+    assert!(
+        visual.debug_bounds("CHAT_ROLE_AVATAR:architect").is_none(),
+        "unpinned role chat under Roles must not render CHAT_ROLE_AVATAR"
+    );
+
+    {
+        let conn = store.read_with(&visual, |s, _| s.test_core.db.get().unwrap());
+        runner_daemon::repo::node::set_pinned(&conn, &role_tab.id, true).unwrap();
+    }
+    store.update(&mut visual, |store, cx| {
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
     });
+    wait(
+        &mut visual,
+        "pinned role chat avatar in sidebar row",
+        &|v| {
+            v.debug_bounds(sidebar_mark_selector).is_some()
+                && v.debug_bounds("CHAT_ROLE_AVATAR:architect").is_some()
+                && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+        },
+    );
     let sidebar_mark = visual.debug_bounds(sidebar_mark_selector).unwrap();
     let sidebar_avatar = visual.debug_bounds("CHAT_ROLE_AVATAR:architect").unwrap();
     let plain_pane_mark = visual.debug_bounds("PANE_RUNTIME_MARK:p1").unwrap();

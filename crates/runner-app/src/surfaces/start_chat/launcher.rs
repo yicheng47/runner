@@ -40,11 +40,18 @@ impl Choice {
     }
 }
 
-/// The launcher's page: agents and roles, a mission's crews, or its goal
-/// once a crew (or none, for an Empty mission) is picked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RolePreselect {
+    Id(String),
+    Handle(String),
+}
+
+/// The launcher's page: agents and roles, saved roles, a mission's crews, or its
+/// goal once a crew (or none, for an Empty mission) is picked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Start,
+    Roles(Option<RolePreselect>),
     Crews,
     Goal(Option<String>),
 }
@@ -145,7 +152,10 @@ pub(crate) struct ChatLauncher {
     honors_displayed_cwd: bool,
     height: Option<f32>,
     query: Entity<TextField>,
+    last_query_text: String,
     selected: usize,
+    role_preselect_overridden: bool,
+    role_preselect_missing: bool,
     list_scroll: ScrollHandle,
     column_scroll: ScrollHandle,
     reveal_selected_in_column: Rc<Cell<bool>>,
@@ -324,6 +334,7 @@ impl ChatLauncher {
 
     fn reload_recents(&mut self, cx: &mut Context<Self>) {
         (self.recent_revision, self.recents) = load_recents(&self.app_data_dir);
+        self.apply_role_preselect(cx);
         cx.notify();
     }
 
@@ -826,8 +837,14 @@ impl ChatLauncher {
         let reveal_selected_in_column = Rc::new(Cell::new(false));
         let owner = cx.entity_id();
         let scrollbar = cx.new(|_| Scrollbar::app(list_scroll.clone(), owner));
-        let subscription = cx.observe(&query, |this, _, cx| {
-            this.reset_list_scroll();
+        let subscription = cx.observe(&query, |this, query, cx| {
+            let text = query.read(cx).text().to_owned();
+            if text != this.last_query_text {
+                this.last_query_text = text;
+                this.role_preselect_overridden = true;
+                this.role_preselect_missing = false;
+                this.reset_list_scroll();
+            }
             cx.notify();
         });
         if claims_focus(root, pane.as_ref()) {
@@ -850,7 +867,10 @@ impl ChatLauncher {
             honors_displayed_cwd: false,
             height: None,
             query,
+            last_query_text: String::new(),
             selected: 0,
+            role_preselect_overridden: false,
+            role_preselect_missing: false,
             list_scroll,
             column_scroll,
             reveal_selected_in_column,
@@ -930,6 +950,9 @@ impl ChatLauncher {
         self.sample_prompt = Some(field);
         self.sample_prompt_auto = Some(prompt);
         self.step = Step::Start;
+        self.role_preselect_overridden = false;
+        self.role_preselect_missing = false;
+        self.last_query_text.clear();
         self.reset_list_scroll();
         self.column_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.query.update(cx, |query, cx| query.reset("", cx));
@@ -1127,6 +1150,7 @@ impl ChatLauncher {
         });
         self.crews = mission::host_crews(&catalog);
         self.settle_goal_crew(cx);
+        self.apply_role_preselect(cx);
         self.host_account = catalog
             .accounts
             .iter()
@@ -1167,6 +1191,95 @@ impl ChatLauncher {
         }
     }
 
+    fn build_chat_rows(&self, entries: &[SearchEntry], query: &str) -> Vec<Row> {
+        let recent = self.recents.entries(&computer_key(&self.client.target));
+        model::ranked(entries, recent, &self.default_runtime, query)
+            .into_iter()
+            .map(|entry| {
+                let role = match &entry.key {
+                    EntryKey::Role(id) => self.roles.iter().find(|role| &role.id == id),
+                    _ => None,
+                };
+                let runtime = self
+                    .runtimes
+                    .iter()
+                    .find(|runtime| runtime.name.key() == entry.runtime);
+                let unavailable = runtime.is_none_or(|runtime| !runtime.available);
+                let detail = if unavailable {
+                    crate::i18n::text("launcher.unavailable").into()
+                } else if let Some(role) = role {
+                    let mut detail = format!(
+                        "{} · {}",
+                        crate::i18n::text("launcher.role"),
+                        runtime.unwrap().display_name
+                    );
+                    for value in [&role.model, &role.effort].into_iter().flatten() {
+                        detail.push_str(" · ");
+                        detail.push_str(value);
+                    }
+                    detail
+                } else {
+                    crate::i18n::text("launcher.agent").into()
+                };
+                let detail = if entry.runtime == "claude-code" {
+                    self.host_account
+                        .as_ref()
+                        .map(|account| format!("{detail} · {account}"))
+                        .unwrap_or(detail)
+                } else {
+                    detail
+                };
+                Row {
+                    choice: Choice::Chat(entry.key.clone()),
+                    name: entry.name.clone(),
+                    detail,
+                    runtime: Some(entry.runtime.clone()),
+                    avatar: role.map(|role| role.handle.clone()),
+                    crew: None,
+                    unavailable,
+                    dimmed: unavailable,
+                    previously_used: recent.iter().any(|recent| recent.key == entry.key),
+                    used_at: recent
+                        .iter()
+                        .find(|recent| recent.key == entry.key)
+                        .and_then(|recent| recent.used_at),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn apply_role_preselect(&mut self, cx: &App) {
+        if self.role_preselect_overridden {
+            return;
+        }
+        let Step::Roles(Some(target)) = &self.step else {
+            self.role_preselect_missing = false;
+            return;
+        };
+        if self.loading || (self.client.is_remote() && !self.catalog_loaded) {
+            return;
+        }
+        let (rows, _, visible_ranked) = self.rows_layout(cx);
+        let index = rows.iter().position(|row| match (&row.choice, target) {
+            (Choice::Chat(EntryKey::Role(id)), RolePreselect::Id(wanted)) => id == wanted,
+            (Choice::Chat(EntryKey::Role(_)), RolePreselect::Handle(wanted)) => {
+                row.avatar.as_deref() == Some(wanted.as_str())
+            }
+            _ => false,
+        });
+        if let Some(index) = index {
+            self.selected = index;
+            self.role_preselect_missing = false;
+            self.reveal_selected_in_column.set(true);
+            let ranked = rows.iter().filter(|row| !row.choice.pinned()).count();
+            if index < ranked && ranked > visible_ranked {
+                self.list_scroll.scroll_to_item(index);
+            }
+        } else {
+            self.role_preselect_missing = true;
+        }
+    }
+
     fn rows(&self, cx: &App) -> (Vec<Row>, usize) {
         let (rows, total, _) = self.rows_layout(cx);
         (rows, total)
@@ -1176,6 +1289,20 @@ impl ChatLauncher {
         let (mut rows, total) = match self.step {
             Step::Goal(_) => return (Vec::new(), 0, 0),
             Step::Crews => (self.crew_rows(cx), self.crews.len()),
+            Step::Roles(_) => {
+                let mut entries = Vec::new();
+                if self.client.supports(&["catalog", "startChat", "layout"]) {
+                    entries.extend(self.roles.iter().map(|role| SearchEntry {
+                        key: EntryKey::Role(role.id.clone()),
+                        name: role.display_name.clone(),
+                        runtime: role.runtime.clone(),
+                        handle: role.handle.clone(),
+                    }));
+                }
+                let total = entries.len();
+                let query = self.query.read(cx).text();
+                (self.build_chat_rows(&entries, query), total)
+            }
             Step::Start => {
                 let mut entries = Vec::new();
                 let chat = self.client.supports(&["catalog", "startChat", "layout"]);
@@ -1199,61 +1326,8 @@ impl ChatLauncher {
                     }));
                 }
                 let total = entries.len();
-                let recent = self.recents.entries(&computer_key(&self.client.target));
                 let query = self.query.read(cx).text();
-                let mut rows = model::ranked(&entries, recent, &self.default_runtime, query)
-                    .into_iter()
-                    .map(|entry| {
-                        let role = match &entry.key {
-                            EntryKey::Role(id) => self.roles.iter().find(|role| &role.id == id),
-                            _ => None,
-                        };
-                        let runtime = self
-                            .runtimes
-                            .iter()
-                            .find(|runtime| runtime.name.key() == entry.runtime);
-                        let unavailable = runtime.is_none_or(|runtime| !runtime.available);
-                        let detail = if unavailable {
-                            crate::i18n::text("launcher.unavailable").into()
-                        } else if let Some(role) = role {
-                            let mut detail = format!(
-                                "{} · {}",
-                                crate::i18n::text("launcher.role"),
-                                runtime.unwrap().display_name
-                            );
-                            for value in [&role.model, &role.effort].into_iter().flatten() {
-                                detail.push_str(" · ");
-                                detail.push_str(value);
-                            }
-                            detail
-                        } else {
-                            crate::i18n::text("launcher.agent").into()
-                        };
-                        let detail = if entry.runtime == "claude-code" {
-                            self.host_account
-                                .as_ref()
-                                .map(|account| format!("{detail} · {account}"))
-                                .unwrap_or(detail)
-                        } else {
-                            detail
-                        };
-                        Row {
-                            choice: Choice::Chat(entry.key.clone()),
-                            name: entry.name.clone(),
-                            detail,
-                            runtime: Some(entry.runtime.clone()),
-                            avatar: role.map(|role| role.handle.clone()),
-                            crew: None,
-                            unavailable,
-                            dimmed: unavailable,
-                            previously_used: recent.iter().any(|recent| recent.key == entry.key),
-                            used_at: recent
-                                .iter()
-                                .find(|recent| recent.key == entry.key)
-                                .and_then(|recent| recent.used_at),
-                        }
-                    })
-                    .collect::<Vec<_>>();
+                let mut rows = self.build_chat_rows(&entries, query);
                 if self.offers_missions() && !query.is_empty() {
                     rows.extend(self.typed_crew_rows(query, cx));
                 }
@@ -1338,7 +1412,7 @@ impl ChatLauncher {
                 }
                 return true;
             }
-            (Step::Crews, "escape" | "backspace") if key == "escape" || empty => {
+            (Step::Crews | Step::Roles(_), "escape" | "backspace") if key == "escape" || empty => {
                 self.leave_crews(window, cx);
                 return true;
             }
@@ -1349,7 +1423,14 @@ impl ChatLauncher {
         let selected = self.selected.min(rows.len().saturating_sub(1));
         match model::key_result(key, empty, selected, ranked, rows.len() - ranked) {
             KeyResult::Select(index) => {
+                let index = if self.role_preselect_missing && key == "down" {
+                    0
+                } else {
+                    index
+                };
                 self.selected = index;
+                self.role_preselect_overridden = true;
+                self.role_preselect_missing = false;
                 self.reveal_selected_in_column.set(true);
                 if index < ranked && ranked > visible_ranked {
                     self.list_scroll.scroll_to_item(index);
@@ -1358,6 +1439,9 @@ impl ChatLauncher {
                 true
             }
             KeyResult::Start(index) => {
+                if key == "enter" && self.role_preselect_missing {
+                    return true;
+                }
                 if let Some(row) = rows.get(index) {
                     self.start(row.choice.clone(), row.unavailable, window, cx);
                 }
@@ -1811,6 +1895,58 @@ impl Render for ChatLauncher {
                     })),
             );
         }
+        let zero_roles =
+            matches!(self.step, Step::Roles(_)) && self.roles.is_empty() && !self.loading;
+        if zero_roles {
+            let root_create = self.root.clone();
+            let remote = self.client.is_remote();
+            card = card.child(
+                div()
+                    .debug_selector(|| "LAUNCHER_NO_ROLES".into())
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(8. / 16.))
+                    .child(
+                        div()
+                            .text_size(theme::text_ui())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(crate::i18n::text("launcher.no_roles_yet")),
+                    )
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(theme::text_meta())
+                            .text_color(theme::muted())
+                            .child(if remote {
+                                crate::i18n::text(
+                                    "ui.no_roles_yet_on_this_computer_create_one_on_the_host_first",
+                                )
+                            } else {
+                                crate::i18n::text("launcher.no_roles_hint")
+                            }),
+                    )
+                    .when(!remote, |banner| {
+                        banner.child(
+                            div().flex().items_center().gap_2().child(
+                                Button::new(
+                                    "launcher-no-roles-create",
+                                    crate::i18n::text("ui.new_role"),
+                                )
+                                .debug_selector("LAUNCHER_NO_ROLES_CREATE")
+                                .size(runner_app::ui::ButtonSize::Sm)
+                                .variant(ButtonVariant::Secondary)
+                                .on_press(move |window, cx| {
+                                    let _ = root_create.update(cx, |root, cx| {
+                                        root.open_create_role(window, cx);
+                                    });
+                                }),
+                            ),
+                        )
+                    }),
+            );
+        }
         let zero_crews = self.step == Step::Crews && self.crews.is_empty() && !self.loading;
         if zero_crews {
             let root_create = self.root.clone();
@@ -1887,7 +2023,7 @@ impl Render for ChatLauncher {
         let mut pinned_elements = Vec::with_capacity(rows.len().saturating_sub(ranked_count));
         for (index, row) in rows.into_iter().enumerate() {
             let pinned = row.choice.pinned();
-            let selected = index == self.selected;
+            let selected = !self.role_preselect_missing && index == self.selected;
             let pending = self.pending.as_ref() == Some(&row.choice);
             let badge_width = if pinned { 40. } else { 18. };
             let badge = match &row.choice {
@@ -2406,7 +2542,11 @@ impl Render for ChatLauncher {
                             theme::muted()
                         }),
                 )
-                .children((self.step == Step::Crews).then(|| self.render_mission_chip(cx)))
+                .children(match self.step {
+                    Step::Crews => Some(self.render_mission_chip(cx)),
+                    Step::Roles(_) => Some(self.render_roles_chip(cx)),
+                    _ => None,
+                })
                 .child(div().flex_1().min_w(px(0.)).child(self.query.clone()))
                 .into_any_element()
         };
@@ -2904,6 +3044,7 @@ impl ChatLauncher {
             self.default_runtime = default_runtime.to_owned();
             self.keymap_overrides = keymap_overrides.clone();
             self.error = error.cloned();
+            self.apply_role_preselect(cx);
             cx.notify();
         }
     }
@@ -2924,6 +3065,7 @@ impl ChatLauncher {
         directory: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.last_query_text = query.clone();
         self.query.update(cx, |field, cx| field.reset(query, cx));
         if let Some(directory) = directory {
             self.project.picked(&directory, cx);
@@ -2951,6 +3093,7 @@ impl ChatLauncher {
             if self.roles != catalogs.roles {
                 self.roles = catalogs.roles;
                 self.reset_list_scroll();
+                self.apply_role_preselect(cx);
                 cx.notify();
             }
             if self.crews != catalogs.crews {
@@ -3906,6 +4049,19 @@ impl NativeRoot {
                         launcher.finish_remote_chat_launch(&key, launch.started, &result, cx);
                     });
                     if let Ok(output) = result {
+                        let single_pane_role = launch
+                            .placement
+                            .is_none()
+                            .then(|| match &key {
+                                EntryKey::Role(id) => launcher
+                                    .read(cx)
+                                    .roles
+                                    .iter()
+                                    .find(|role| &role.id == id)
+                                    .map(|role| role.handle.clone()),
+                                EntryKey::Agent(_) => None,
+                            })
+                            .flatten();
                         root.remote_client.complete_chat_launch(
                             action,
                             output.session,
@@ -3913,7 +4069,11 @@ impl NativeRoot {
                             cx,
                         );
                         root.sync_remote_state(cx);
-                        root.reveal_started_scope(&scope, cx);
+                        if let Some(role_handle) = single_pane_role {
+                            root.reveal_started_role(&role_handle, cx);
+                        } else {
+                            root.reveal_started_scope(&scope, cx);
+                        }
                     }
                 } else {
                     launcher.update(cx, |launcher, cx| {
@@ -3953,6 +4113,33 @@ impl NativeRoot {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+impl ChatLauncher {
+    pub(crate) fn step_for_test(&self) -> &Step {
+        &self.step
+    }
+
+    pub(crate) fn role_handles_for_test(&self) -> Vec<String> {
+        self.roles.iter().map(|role| role.handle.clone()).collect()
+    }
+
+    pub(crate) fn selected_role_for_test(&self, cx: &App) -> Option<(String, String)> {
+        if self.role_preselect_missing {
+            return None;
+        }
+        let (rows, _) = self.rows(cx);
+        let row = rows.get(self.selected)?;
+        match &row.choice {
+            Choice::Chat(EntryKey::Role(id)) => self
+                .roles
+                .iter()
+                .find(|role| role.id == *id)
+                .map(|role| (role.id.clone(), role.handle.clone())),
+            _ => None,
+        }
     }
 }
 

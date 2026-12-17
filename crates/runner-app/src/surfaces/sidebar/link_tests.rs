@@ -2758,7 +2758,7 @@ fn a_pointer_drag_from_left_of_a_linked_missions_flag_reorders_it_and_takes_it_o
     };
     let tab = f.tab.clone();
     let outline = bounds(&mut f, format!("LINK_GROUP_OUTLINE {tab}"));
-    let drag = |f: &mut RootFixture, mission: &str, to: gpui::Point<gpui::Pixels>| {
+    let drag = |f: &mut RootFixture, mission: &str, target: &str| {
         let row = mission_row(f, mission);
         let flag = bounds(f, format!("SIDEBAR_MARK sidebar-mission-{mission}"));
         let from = gpui::point(outline.left() + px(2.), row.center().y);
@@ -2769,6 +2769,12 @@ fn a_pointer_drag_from_left_of_a_linked_missions_flag_reorders_it_and_takes_it_o
         f.visual.simulate_mouse_down(from, left, none);
         let started = gpui::point(from.x, from.y + px(4.));
         f.visual.simulate_mouse_move(started, Some(left), none);
+        f.visual.run_until_parked();
+        f.visual.update(|window, _| window.refresh());
+        f.visual.run_until_parked();
+        // Re-read target after drag starts because empty Workspace PINNED reveals Drop to pin.
+        let target_row = mission_row(f, target);
+        let to = gpui::point(target_row.center().x, target_row.bottom() - px(2.));
         f.visual.simulate_mouse_move(to, Some(left), none);
         f.visual.simulate_mouse_up(to, left, none);
         f.visual.run_until_parked();
@@ -2783,9 +2789,7 @@ fn a_pointer_drag_from_left_of_a_linked_missions_flag_reorders_it_and_takes_it_o
         ("m2", "m1")
     };
 
-    let below = mission_row(&mut f, bottom);
-    let to = gpui::point(below.center().x, below.bottom() - px(2.));
-    drag(&mut f, top, to);
+    drag(&mut f, top, bottom);
     assert_eq!(
         f.groups().missions(&tab),
         [order[1].clone(), order[0].clone()],
@@ -2793,9 +2797,7 @@ fn a_pointer_drag_from_left_of_a_linked_missions_flag_reorders_it_and_takes_it_o
     );
     assert_eq!(f.linked(top).as_deref(), Some("chat"), "and keeps the link");
 
-    let flat = mission_row(&mut f, "m3");
-    let to = gpui::point(flat.center().x, flat.bottom() - px(2.));
-    drag(&mut f, bottom, to);
+    drag(&mut f, bottom, "m3");
     assert_eq!(f.linked(bottom), None, "a drag out of the group unlinks it");
     assert_eq!(f.linked(top).as_deref(), Some("chat"));
 }
@@ -4536,8 +4538,9 @@ fn cross_project_one_step_move_and_link_works_in_projects_and_active_single_mult
 
     // 2. Projects cross-project drop to Recents: Beta linked mission m-a -> Recents chat.
     let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
-    let recents_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_recents));
     f.begin_pointer_drag(m_a_bounds.center());
+    // Re-read target after drag starts because empty Workspace PINNED reveals Drop to pin.
+    let recents_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_recents));
     f.drag_move_to(recents_bounds.center());
     assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Recents & link"));
     f.drop_at(recents_bounds.center());
@@ -4876,9 +4879,10 @@ fn projects_leaving_chat_row_into_blank_space_clears_link_drop_without_committin
 
     // Hover Beta chat row -> activates cross-project link drop marker.
     let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
+    f.begin_pointer_drag(m_a_bounds.center());
+    // Re-read targets after drag starts because empty Workspace PINNED reveals Drop to pin.
     let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b));
     let last_recents = f.bounds("SIDEBAR_ROW sidebar-mission-m-recents");
-    f.begin_pointer_drag(m_a_bounds.center());
     f.drag_move_to(tab_b_bounds.center());
     assert!(f.has_bounds(&format!("SIDEBAR_LINK_DROP {}", f.tab_b)));
     assert!(f.has_bounds("SIDEBAR_DROP_PILL Move to Beta & link"));
@@ -5180,8 +5184,9 @@ fn split_tab_picker_aborts_without_breaking_link_when_target_tab_moves_project()
 
     // 1. Direct cross-project drop (ScopeEnd): drag linked Alpha mission onto Beta's split tab.
     let m_a_bounds = f.bounds("SIDEBAR_ROW sidebar-mission-m-a");
-    let split_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b_split));
     f.begin_pointer_drag(m_a_bounds.center());
+    // Re-read target after drag starts because empty Workspace PINNED reveals Drop to pin.
+    let split_b_bounds = f.bounds(&format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_b_split));
     f.drop_at(split_b_bounds.center());
     assert!(f.has_bounds("LINK_PICKER_CHAT chat-b3"));
 
@@ -5541,7 +5546,7 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
             "cross-project link rejects when move capability is missing"
         );
         assert!(
-            sidebar.active_empty_pin_drop("tab-a", cx).is_none(),
+            sidebar.empty_pin_drop("tab-a", cx).is_none(),
             "Drop to pin rejects when pin is missing"
         );
         assert!(
@@ -5560,7 +5565,7 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
 
     // Missing `linkMission` with `move` + `pin` (NO `reorderPinned`):
     // - Populated PINNED (expanded OR collapsed) rejects drops because `reorderPinned` is missing,
-    //   and `active_empty_pin_drop` returns `None` while PINNED is populated.
+    //   and `empty_pin_drop` returns `None` while PINNED is populated.
     fake.set_features(&["move", "pin"]);
     window
         .update(&mut visual, |root, _, _| {
@@ -5575,8 +5580,8 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
     sidebar.read_with(&visual, |sidebar, cx| {
         assert!(!sidebar.can_link_drop("m-a", "tab-b", &chats_b, cx));
         assert!(
-            sidebar.active_empty_pin_drop("tab-a", cx).is_none(),
-            "active_empty_pin_drop must not apply when PINNED is populated"
+            sidebar.empty_pin_drop("tab-a", cx).is_none(),
+            "empty_pin_drop must not apply when PINNED is populated"
         );
         assert!(
             sidebar
@@ -5648,11 +5653,11 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
     });
     sidebar.read_with(&visual, |sidebar, cx| {
         assert!(
-            sidebar.active_empty_pin_drop("tab-a", cx).is_some(),
+            sidebar.empty_pin_drop("tab-a", cx).is_some(),
             "unpinned row Drop to pin only needs pin when PINNED is empty"
         );
         assert!(
-            sidebar.active_empty_pin_drop("m-linked", cx).is_none(),
+            sidebar.empty_pin_drop("m-linked", cx).is_none(),
             "linked mission Drop to pin also requires unlinkMission"
         );
     });
@@ -5673,7 +5678,7 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
     visual.update(|window, cx| {
         sidebar.update(cx, |sidebar, cx| {
             let drop = sidebar
-                .active_empty_pin_drop("m-linked", cx)
+                .empty_pin_drop("m-linked", cx)
                 .expect("linked mission can Drop to pin when PINNED is empty and unlinkMission+pin supported");
             sidebar.set_active_drop("m-linked", drop, "active:pin".into(), cx);
             sidebar.commit_sidebar_drop("m-linked", window, cx);
@@ -5817,6 +5822,9 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
     visual.run_until_parked();
     let b3_row = visual.debug_bounds("LINK_PICKER_CHAT chat-b3").unwrap();
     visual.simulate_click(b3_row.center(), gpui::Modifiers::default());
+    // Park cursor outside the sidebar so subsequent programmatic drop tests don't trigger
+    // project-row hover catalog refreshes when sections shift vertically.
+    visual.simulate_mouse_move(gpui::point(px(900.), px(10.)), None, none);
     let seq = wait_actions(&mut visual, seq_before, 2, "remote split picker move+link");
     let types: Vec<&str> = seq.iter().filter_map(|req| req["type"].as_str()).collect();
     assert_eq!(

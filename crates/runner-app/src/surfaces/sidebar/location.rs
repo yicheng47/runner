@@ -486,6 +486,51 @@ impl Sidebar {
         })
     }
 
+    pub(super) fn role_chat_tooltip(
+        &self,
+        node: &NodeRow,
+        members: &[SessionDisplay],
+        location: &RowLocation,
+        cx: &App,
+    ) -> Option<String> {
+        let store = self.app_store.read(cx);
+        let project_id = node_project_id(&self.source_nodes(cx), node);
+        let projects = self.source_projects(cx);
+        let project_name = project_for_id(&projects, project_id.as_deref())
+            .map(|project| project.name)
+            .filter(|name| !name.trim().is_empty());
+        let remote = self.remote_computer_id();
+        let clients = remote.map(|_| store.remote_clients.read(cx));
+        let (_, home) = location_mode_and_home(remote, clients, store);
+        let cwd = members
+            .iter()
+            .find_map(|member| member.cwd.as_deref())
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(|cwd| compact_path(Path::new(cwd), home))
+            .filter(|cwd| !cwd.is_empty());
+        let branch = location
+            .projects_line
+            .as_deref()
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty());
+        let mut parts = Vec::new();
+        if let Some(project) = project_name {
+            parts.push(project);
+        }
+        if let Some(branch) = branch {
+            parts.push(branch.to_owned());
+        }
+        if let Some(cwd) = cwd {
+            parts.push(cwd);
+        }
+        if parts.is_empty() {
+            location.tooltip.clone()
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+
     pub(super) fn mission_location(
         &self,
         node: &NodeRow,

@@ -22,10 +22,33 @@ impl NativeRoot {
             Ok(session_id) => {
                 self.sync_chat_panel(cx);
                 self.side_panel.surfaces.reset(Default::default());
-                self.reveal_started_scope(
-                    &ProjectScope::or_root(self.active_tab_project_id(cx)),
-                    cx,
-                );
+                let started_role_id = self
+                    .tabs
+                    .active()
+                    .filter(|layout| layout.root.leaves().len() == 1)
+                    .and_then(|_| {
+                        self.app_store
+                            .read(cx)
+                            .sessions
+                            .iter()
+                            .find(|session| session.session_id == session_id)
+                            .filter(|session| {
+                                session
+                                    .handle
+                                    .as_deref()
+                                    .is_some_and(|handle| !handle.trim().is_empty())
+                            })
+                            .and_then(|session| session.role_id.clone())
+                            .filter(|id| !id.trim().is_empty())
+                    });
+                if let Some(role_id) = started_role_id {
+                    self.reveal_started_role(&role_id, cx);
+                } else {
+                    self.reveal_started_scope(
+                        &ProjectScope::or_root(self.active_tab_project_id(cx)),
+                        cx,
+                    );
+                }
                 self.start_chat_modal = None;
                 self.error = None;
                 self.remember_active_role(cx);

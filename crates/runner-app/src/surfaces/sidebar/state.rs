@@ -28,6 +28,7 @@ impl Sidebar {
             remote_layouts: HashMap::new(),
             remote_sessions: HashMap::new(),
             remote_project_paths: HashMap::new(),
+            remote_role_names: HashMap::new(),
             remote_project_paths_refreshing: false,
             remote_selection: None,
             shell,
@@ -140,6 +141,7 @@ impl Sidebar {
             || revisions.projects != previous.projects
             || revisions.missions != previous.missions
             || revisions.sessions != previous.sessions
+            || revisions.roles != previous.roles
             || revisions.activity != previous.activity
             || revisions.settings != previous.settings
             || revisions.worktrees != previous.worktrees

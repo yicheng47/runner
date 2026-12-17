@@ -108,6 +108,11 @@ impl NativeRoot {
         } else {
             None
         };
+        if let Some((_, _, Some(session_id))) = &viewed_tab {
+            self.app_store.update(cx, |store, cx| {
+                store.record_chat_viewed(None, session_id, cx);
+            });
+        }
         self.report_current_subjects_and_focus(Some(active), viewed_tab, cx);
         if active {
             crate::notifications::refresh_permission(cx);

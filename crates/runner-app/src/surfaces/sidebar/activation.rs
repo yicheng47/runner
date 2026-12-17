@@ -19,6 +19,19 @@ impl NativeRoot {
         });
     }
 
+    pub(crate) fn reveal_started_role(&mut self, role_key: &str, cx: &mut Context<Self>) {
+        let role_key = role_key.to_owned();
+        self.front_page_sidebar().update(cx, |sidebar, cx| {
+            sidebar.update_app_settings(cx, true, |settings| {
+                settings.sidebar_roles_open = true;
+                settings.sidebar_collapsed_active_groups.remove("roles");
+                settings.sidebar_collapsed_roles.remove(&role_key);
+                true
+            });
+            cx.notify();
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn tab_label(&self, layout: &PaneLayout, cx: &App) -> String {
         self.tab_label_source(layout, cx).resolve().to_string()
@@ -153,6 +166,11 @@ impl NativeRoot {
             self.report_current_subjects_and_focus(Some(false), None, cx);
             return;
         }
+        if let Some(session_id) = viewed_session_id.as_deref() {
+            self.app_store.update(cx, |store, cx| {
+                store.record_chat_viewed(None, session_id, cx);
+            });
+        }
         self.enqueue_tab_viewed(tab_id, member_ids, viewed_session_id, cx);
     }
 
@@ -220,6 +238,7 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         if self.remote_client.is_active() {
+            self.window_active = window.is_window_active();
             self.select_remote_item(
                 crate::surfaces::remote_client::RemoteItem::Tab(tab_id.into()),
                 cx,
@@ -227,6 +246,7 @@ impl NativeRoot {
             if let Some(layout) = self.front_page_layout_mut() {
                 layout.focus_session(session_id);
             }
+            self.record_active_remote_tab_viewed(cx);
             self.focus_active_terminal(window, cx);
             return;
         }
@@ -281,6 +301,17 @@ impl NativeRoot {
             }
             self.sync_active_project_from_active_tab(cx);
             self.set_route(AppRoute::Chat, cx);
+            if window.is_window_active() {
+                if let Some(chat_session_id) = self
+                    .tabs
+                    .active()
+                    .and_then(|layout| layout.focused_session_id().map(str::to_owned))
+                {
+                    self.app_store.update(cx, |store, cx| {
+                        store.record_chat_viewed(None, &chat_session_id, cx);
+                    });
+                }
+            }
             match self
                 .persist_active_tab(cx)
                 .and_then(|_| self.ensure_active_tab_attached(window, cx))

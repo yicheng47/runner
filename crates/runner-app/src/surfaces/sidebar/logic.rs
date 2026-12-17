@@ -263,6 +263,7 @@ pub(crate) struct SidebarShortcutRow {
     pub(crate) target: SidebarActivationTarget,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SidebarShortcutProject {
     pub(crate) node_id: String,
@@ -272,6 +273,7 @@ pub(crate) struct SidebarShortcutProject {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum VisibleSidebarRow {
+    #[cfg_attr(not(test), allow(dead_code))]
     Header(String),
     Activatable(SidebarShortcutRow),
 }
@@ -283,6 +285,7 @@ pub(crate) struct NumberedSidebarRow {
     pub(crate) target: SidebarActivationTarget,
 }
 
+#[cfg(test)]
 pub(crate) fn visible_sidebar_walk(
     pinned: Vec<SidebarShortcutRow>,
     projects_open: bool,

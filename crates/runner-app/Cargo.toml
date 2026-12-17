@@ -67,6 +67,7 @@ tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ttf-parser = "0.25"
+ulid.workspace = true
 unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"
