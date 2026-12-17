@@ -63,7 +63,7 @@ The user-facing surfaces, described by the value they deliver, not by their impl
 - Concurrent missions on the same crew are allowed; each has its own roster, sessions, event log and router state. Later crew edits do not change an existing mission. Workers can be added and removed during the run.
 - **Stop Mission** kills the live PTYs but keeps the mission row running and resumable. Resume respawns stopped/crashed slots from their persisted session rows.
 - **Archive** stops members and retains a read-only feed under Settings → Archived. **Restore** reopens the mission with members stopped; **Resume** continues their saved conversations.
-- **Sessions outlive the app.** `runnerd` owns the PTYs, mission routers and state. Quitting offers Keep running or Stop sessions, with an Ask/Keep/Stop setting. Kept sessions continue coordinating while the app is closed; relaunch reattaches them. Stop sessions stamps them for launch resume. Updates restart the sessions into the new build and restore their conversations.
+- **Sessions outlive the app.** `runnerd` owns the PTYs, mission routers and state. Quitting offers Keep running or Stop sessions, with an Ask/Keep/Stop setting. Kept sessions continue coordinating while the app is closed and reattach on relaunch. Choosing Stop sessions marks them for resume. Today an update can restart sessions and restore saved conversations. The goal of [uninterrupted sessions](https://github.com/yicheng47/runner/issues/1136) is to keep the original processes running through updates and daemon crashes.
 
 ### 4.3 Live session terminals (with human takeover)
 
@@ -96,6 +96,7 @@ The user-facing surfaces, described by the value they deliver, not by their impl
 
 - Start a chat with a role or directly with a runtime (`claude-code`, `codex`) plus a working directory. No mission, no router, no bus — it's just a PTY between the human and the agent CLI. Useful for quick one-shots.
 - Direct chat rows and daemon-owned live PTYs survive an app restart. Relaunch reattaches live terminals; stopped rows resume their saved conversations where supported. Each session records its launch definition so later role edits do not change Resume or fork.
+- [Planned direct messages](https://github.com/yicheng47/runner/issues/1751) would let one chat ask another to review a change without creating a mission. The sender addresses a specific session and chooses exactly what text to share. Each chat keeps its own history.
 
 ### 4.8 App life
 
@@ -131,7 +132,7 @@ If this loop doesn't work end-to-end without the user touching a terminal outsid
 These are intentionally out of scope — they belong to a different product or a later phase.
 
 - **An agent development environment.** Editing, staging, committing and pushing belong to the agent's own tools, git or an IDE. Runner is the environment agents work *in*, not a workbench for building them. It does not create git worktrees: a crew that needs its own checkout makes one from its brief, and worktree isolation ([#403](https://github.com/yicheng47/runner/issues/403)) was closed as not planned on 2026-09-22. Reading the work is the exception: a read-only file and diff viewer whose review comments go back to the agent ([#634](https://github.com/yicheng47/runner/issues/634)), closed on 2026-09-22 and reopened on 2026-10-08, because reading an agent's changes was still the most common reason to leave Runner.
-- Cross-mission memory / persistent crew brain.
+- Automatically sharing entire mission histories across sessions. [Role and crew context](https://github.com/yicheng47/runner/issues/1418) will define which working context users can carry forward.
 - A distributed coordination bus. The shipped daemon owns local sessions. Browser access, the iOS companion and desktop-to-desktop SSH are separate planned remote tracks; the mission bus remains host-local.
 - Sandboxing beyond the child process's own permissions.
 - Observability dashboards. The unscheduled token ledger ([#630](https://github.com/yicheng47/runner/issues/630)) proposes per-session tokens and subscription quota; it has not shipped.
@@ -146,9 +147,10 @@ These are intentionally out of scope — they belong to a different product or a
 
 The issues own unresolved scope; these are the product decisions still needed:
 
-1. How should a starting chat stay connected to the missions it launches? [#748](https://github.com/yicheng47/runner/issues/748) needs a new design; Runner typing updates into a normal chat was rejected on 2026-10-17. External watches and a participant's own inbox are separate existing workflows.
+1. A chat can already [follow the missions it starts](https://github.com/yicheng47/runner/issues/748). Which questions should the [linked operator](https://github.com/yicheng47/runner/issues/1695) answer, when should a person step in, and how should Runner report [stalled missions](https://github.com/yicheng47/runner/issues/1216)?
 2. How should `spawn`, `ps`, `wait`, `stop` and `done` be granted per role or slot? Empty missions and shared goals work; [#916](https://github.com/yicheng47/runner/issues/916) owns these verbs.
 3. What is the read-only file and diff review surface? [#634](https://github.com/yicheng47/runner/issues/634) requires design before implementation; editing and git writes stay with the agent's tools.
+4. What [working context](https://github.com/yicheng47/runner/issues/1418) belongs to a role, crew or project? Where should it live, how should different runtimes read it, and how can people inspect, update or clear it?
 
 ## 8. Risks
 
