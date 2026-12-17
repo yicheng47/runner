@@ -65,6 +65,7 @@ impl Sample for crate::remote::ComputerRoutePolicy {
                 crate::remote::RouteKind::Relay,
             ],
             disabled: vec![crate::remote::RouteKind::Tailscale],
+            turned_off: false,
         }
     }
 }

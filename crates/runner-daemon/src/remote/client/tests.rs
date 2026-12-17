@@ -5692,6 +5692,8 @@ mod lan_route_tests {
         status: watch::Sender<RemoteStatus>,
         priority_tx: watch::Sender<Vec<RouteKind>>,
         network_tx: watch::Sender<u64>,
+        signal: Arc<liveness::Signal>,
+        wake_tx: watch::Sender<u64>,
         core: Arc<TestCore>,
         host_fp: String,
         pairing_window: super::super::super::pairing_window::PairingWindow,
@@ -5767,7 +5769,7 @@ mod lan_route_tests {
             let cancel = CancellationToken::new();
             let events = crate::events::EventChannel::new();
             let signal = Arc::new(liveness::Signal::default());
-            let (_wake_tx, wake_rx) = watch::channel(0u64);
+            let (wake_tx, wake_rx) = watch::channel(0u64);
             let recorded_routes: Arc<StdMutex<Vec<RouteKind>>> = Default::default();
             let recorder_lock: Arc<
                 std::sync::OnceLock<super::super::super::channels::RouteUsageRecorder>,
@@ -6056,6 +6058,8 @@ mod lan_route_tests {
                 status,
                 priority_tx,
                 network_tx,
+                signal,
+                wake_tx,
                 core,
                 host_fp,
                 pairing_window: fixture_pairing_window,
@@ -6615,6 +6619,7 @@ mod lan_route_tests {
                     use_default: false,
                     order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
                     disabled: vec![],
+                    turned_off: false,
                 },
             )
             .await
@@ -6872,6 +6877,7 @@ mod lan_route_tests {
                     use_default: false,
                     order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
                     disabled: vec![],
+                    turned_off: false,
                 },
             )
             .await
@@ -6943,6 +6949,7 @@ mod lan_route_tests {
                     use_default: false,
                     order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
                     disabled: vec![RouteKind::Lan],
+                    turned_off: false,
                 },
             )
             .await
@@ -7000,6 +7007,7 @@ mod lan_route_tests {
                     use_default: true,
                     order: vec![],
                     disabled: vec![RouteKind::Lan],
+                    turned_off: false,
                 },
             )
             .await
@@ -7771,6 +7779,7 @@ mod lan_route_tests {
                     use_default: false,
                     order: vec![RouteKind::Relay, RouteKind::Lan],
                     disabled: vec![],
+                    turned_off: false,
                 },
             )
             .await
@@ -7852,6 +7861,7 @@ mod lan_route_tests {
                     use_default: false,
                     order: vec![RouteKind::Relay, RouteKind::Lan],
                     disabled: vec![],
+                    turned_off: false,
                 },
             )
             .await
@@ -7955,6 +7965,7 @@ mod lan_route_tests {
                     use_default: false,
                     order: vec![RouteKind::Relay, RouteKind::Lan],
                     disabled: vec![],
+                    turned_off: false,
                 },
             )
             .await
@@ -8075,6 +8086,7 @@ mod lan_route_tests {
                     use_default: false,
                     order: vec![RouteKind::Lan, RouteKind::Relay],
                     disabled: vec![],
+                    turned_off: false,
                 },
             )
             .await
@@ -8352,6 +8364,7 @@ mod lan_route_tests {
             use_default: false,
             order: vec![RouteKind::Relay, RouteKind::Lan],
             disabled: vec![RouteKind::Lan],
+            turned_off: false,
         };
         client
             .set_computer_routes("33".into(), policy)
@@ -9403,6 +9416,7 @@ mod lan_route_tests {
                     use_default: false,
                     order: vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay],
                     disabled: vec![RouteKind::Relay],
+                    turned_off: false,
                 },
             )
             .await
@@ -10470,6 +10484,7 @@ mod lan_route_tests {
                     use_default: true,
                     order: Vec::new(),
                     disabled: vec![RouteKind::Lan],
+                    turned_off: false,
                 },
             )
             .await
@@ -10884,6 +10899,7 @@ mod lan_route_tests {
                     use_default: true,
                     order: Vec::new(),
                     disabled: vec![RouteKind::Lan],
+                    turned_off: false,
                 },
             )
             .await
@@ -12351,6 +12367,7 @@ mod lan_route_tests {
                     use_default: false,
                     order: vec![RouteKind::Relay, RouteKind::Lan],
                     disabled: vec![],
+                    turned_off: false,
                 },
             )
             .await
@@ -13327,6 +13344,7 @@ mod lan_route_tests {
             use_default: true,
             order: RouteKind::default_priority(),
             disabled: vec![RouteKind::Relay],
+            turned_off: false,
         };
         fixture
             .client
@@ -13425,5 +13443,674 @@ mod lan_route_tests {
             } if message.contains("Sign in")
         ));
         assert_eq!(handle.active_route(), Some(RouteKind::Lan));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase2_turn_off_during_dial_live_and_backoff_for_relay_only_and_direct_only() {
+        async fn wait_state(
+            events: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+            fp: &str,
+            expected: &str,
+        ) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let ev = events.recv().await.unwrap();
+                    if ev.name == "remote/connection"
+                        && ev.payload["computer"] == fp
+                        && ev.payload["state"] == expected
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("expected remote/connection state {expected}"));
+        }
+
+        // Part 1: Direct-only (signed out) — disable last route during dial, live with pending
+        // write & stale input, wake/network/priority/added-route/restart, and backoff.
+        {
+            let fixture = DualFixture::new(false).await;
+            let port = fixture.service.lan_addr.port();
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+
+            // 1a. Disable last route DURING an in-flight dial -> cancels immediately, never connects.
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *fixture.service.direct_open_gate.lock().unwrap() =
+                Some((entered.clone(), release.clone()));
+            let mut events = fixture.client.0.events.subscribe();
+            fixture
+                .client
+                .follow(fixture.host_fp.clone(), 1, true)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("dial must reach direct_open_gate");
+            let updated = fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Lan],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(updated.is_turned_off());
+            release.notify_one();
+            wait_state(&mut events, &fixture.host_fp, "turned_off").await;
+            let handle = fixture.client.active_route(&fixture.host_fp).unwrap();
+            assert!(!handle.ready.load(Ordering::Acquire));
+            assert_eq!(handle.active_route(), None);
+            let err = fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err, remote::OUTGOING_TURNED_OFF_ERROR);
+
+            // Re-enable LAN -> resumes cleanly over LAN.
+            fixture
+                .client
+                .set_computer_routes(fixture.host_fp.clone(), ComputerRoutePolicy::default())
+                .await
+                .unwrap();
+            fixture.wait_connected(&mut events, RouteKind::Lan).await;
+
+            // 1b. Disable last route DURING a live connection with held Fork + stale terminal input.
+            let _term = fixture
+                .client
+                .attach(RemoteTerminal {
+                    computer: fixture.host_fp.clone(),
+                    session: "session".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: true,
+                })
+                .await
+                .unwrap();
+            let gen_before = handle.generation();
+            fixture.core.fake.input.lock().unwrap().clear();
+            let (rel_fork, fork_task) = fixture.start_held_fork(1).await;
+            assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Lan],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let fork_err = tokio::time::timeout(Duration::from_secs(5), fork_task)
+                .await
+                .expect(
+                    "turning off last route must disconnect immediately without waiting for Fork",
+                )
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(fork_err.message, remote::OUTGOING_TURNED_OFF_ERROR);
+            wait_state(&mut events, &fixture.host_fp, "turned_off").await;
+            assert!(handle
+                .input(gen_before, "session".into(), b"stale-turned-off".to_vec())
+                .await
+                .is_err());
+            let _ = rel_fork.send(());
+            advance_live(2).await;
+            assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+            assert!(!fixture
+                .core
+                .fake
+                .input
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, b, _)| b == b"stale-turned-off"));
+
+            // 1c. Zero automatic attempts through sleep/wake, network refresh, global priority,
+            // reorder, reset to default, link import, and restart.
+            let lan_at_off = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let ts_at_off = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+            let relay_at_off = fixture.service.relay_opens.load(Ordering::Relaxed);
+
+            let _sleep_snap = fixture.signal.enter_sleep(
+                liveness::SleepOrigin::WillSleep,
+                None,
+                Some(Instant::now() + Duration::from_secs(2)),
+            );
+            advance_live(2).await;
+            let wake_snap = fixture.signal.enter_wake();
+            let _ = fixture.wake_tx.send(wake_snap.generation);
+            advance_live(5).await;
+
+            fixture.network_tx.send_modify(|n| *n += 1);
+            fixture.client.0.http.refresh();
+            let _ = fixture.priority_tx.send(vec![
+                RouteKind::Tailscale,
+                RouteKind::Lan,
+                RouteKind::Relay,
+            ]);
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        use_default: false,
+                        order: vec![RouteKind::Tailscale, RouteKind::Lan, RouteKind::Relay],
+                        disabled: vec![RouteKind::Lan],
+                        turned_off: false,
+                    },
+                )
+                .await
+                .unwrap();
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        use_default: true,
+                        order: vec![],
+                        disabled: vec![RouteKind::Lan],
+                        turned_off: false,
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Adding Tailscale via pairing link while turned off leaves Tailscale disabled too.
+            let (ts_tx, ts_rx) = oneshot::channel();
+            fixture
+                .service
+                .tx
+                .send(DualCmd::EnableTailscale(ts_tx))
+                .unwrap();
+            ts_rx.await.unwrap();
+            let ts_link = PairingLink {
+                fingerprint: fixture.host_fp.clone(),
+                secret: Secret("TOPSECRETIMPORTTOKEN0A".into()),
+                name: Some("Studio".into()),
+                relay_host_id: None,
+                origin: "https://relay.invalid".into(),
+                lan: None,
+                tailscale: Some("mac-studio.tail1a2b.ts.net".into()),
+                port,
+            }
+            .encode()
+            .unwrap();
+            let imported = fixture
+                .client
+                .import_computer_routes(fixture.host_fp.clone(), ts_link)
+                .await
+                .unwrap();
+            assert!(imported.is_turned_off());
+            assert!(imported.tailscale_endpoint.is_some());
+            advance_live(60).await;
+
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_at_off
+            );
+            assert_eq!(
+                fixture.service.tailscale_opens.load(Ordering::Relaxed),
+                ts_at_off
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_at_off
+            );
+
+            // Restart a fresh Client over the same directory: zero automatic dials even with follow!
+            fixture.drop_client_routes();
+            let restarted = Client::new_with_routes(
+                fixture.root.path().into(),
+                fixture.store.clone(),
+                fixture.status.subscribe(),
+                watch::channel(RemoteTrust::default()).1,
+                fixture.priority_tx.subscribe(),
+                fixture.network_tx.subscribe(),
+                Arc::new(std::sync::OnceLock::new()),
+                Default::default(),
+                fixture.cancel.child_token(),
+                transport::HttpClient::new(),
+                fixture.signal.subscribe_power(),
+                fixture.wake_tx.subscribe(),
+                Clock {
+                    wall: None,
+                    disable_native_watch: true,
+                },
+            );
+            assert!(restarted.0.service.set(fixture.service.clone()).is_ok());
+            let mut r_events = restarted.0.events.subscribe();
+            let listed = restarted.computers().await.unwrap();
+            assert!(listed[0].is_turned_off());
+            assert_eq!(
+                restarted
+                    .overview(fixture.host_fp.clone())
+                    .await
+                    .unwrap_err(),
+                remote::OUTGOING_TURNED_OFF_ERROR
+            );
+            restarted
+                .follow(fixture.host_fp.clone(), 2, true)
+                .await
+                .unwrap();
+            wait_state(&mut r_events, &fixture.host_fp, "turned_off").await;
+            advance_live(60).await;
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_at_off
+            );
+            assert_eq!(
+                fixture.service.tailscale_opens.load(Ordering::Relaxed),
+                ts_at_off
+            );
+
+            // Re-enable ONLY Tailscale -> ONLY Tailscale resumes; LAN stays disabled & untouched.
+            restarted
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Lan],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            fixture
+                .wait_connected(&mut r_events, RouteKind::Tailscale)
+                .await;
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_at_off
+            );
+            assert_eq!(
+                fixture.service.tailscale_opens.load(Ordering::Relaxed),
+                ts_at_off + 1
+            );
+
+            // 1d. Disable last route DURING backoff -> stops retrying immediately.
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+            *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Down;
+            let routes: Vec<_> = restarted.0.routes.lock().unwrap().drain().collect();
+            for (_, r) in routes {
+                r.cancel.cancel();
+            }
+            while r_events.try_recv().is_ok() {}
+            restarted
+                .follow(fixture.host_fp.clone(), 3, true)
+                .await
+                .unwrap();
+            wait_state(&mut r_events, &fixture.host_fp, "offline").await;
+            let ts_in_backoff = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+            restarted
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Lan, RouteKind::Tailscale],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            wait_state(&mut r_events, &fixture.host_fp, "turned_off").await;
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+            *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
+            fixture.network_tx.send_modify(|n| *n += 1);
+            advance_live(60).await;
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_at_off
+            );
+            assert_eq!(
+                fixture.service.tailscale_opens.load(Ordering::Relaxed),
+                ts_in_backoff
+            );
+        }
+
+        // Part 2: Relay-only pairing — live turn-off, backoff turn-off, added LAN stays off,
+        // re-enable only Relay.
+        {
+            let wall = Arc::new(StdMutex::new(chrono::Utc::now()));
+            let fixture = DualFixture::new_with_wall(true, Some(wall.clone())).await;
+            let port = fixture.service.lan_addr.port();
+            let link = fixture.open_link(true, false);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+
+            let mut events = fixture.client.0.events.subscribe();
+            fixture
+                .client
+                .follow(fixture.host_fp.clone(), 1, true)
+                .await
+                .unwrap();
+            fixture.wait_connected(&mut events, RouteKind::Relay).await;
+
+            // Turn off Relay (the sole configured route) while live.
+            let off = fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Relay],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(off.is_turned_off());
+            wait_state(&mut events, &fixture.host_fp, "turned_off").await;
+
+            // Add LAN via verified Test & Save while turned off -> LAN stays off!
+            let saved = fixture
+                .client
+                .save_computer_endpoint(
+                    fixture.host_fp.clone(),
+                    RouteKind::Lan,
+                    "192.168.1.42".into(),
+                    port,
+                    None,
+                )
+                .await
+                .unwrap();
+            match saved {
+                DirectEndpointSaveResult::Saved { computer, .. } => {
+                    assert!(computer.is_turned_off());
+                    assert!(computer
+                        .route_override
+                        .as_ref()
+                        .unwrap()
+                        .disabled
+                        .contains(&RouteKind::Lan));
+                }
+                other => panic!("expected Saved, got {other:?}"),
+            }
+            let lan_after_save = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_after_off = fixture.service.relay_opens.load(Ordering::Relaxed);
+            advance_live(60).await;
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_after_save
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_after_off
+            );
+
+            // Re-enable Relay under Retry-After backoff, then turn off during Retry-After backoff.
+            *fixture.service.relay_open_behavior.lock().unwrap() =
+                RelayOpenBehavior::RateLimited(60);
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Lan],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            wait_state(&mut events, &fixture.host_fp, "offline").await;
+            let relay_in_429 = fixture.service.relay_opens.load(Ordering::Relaxed);
+            *fixture.service.relay_open_behavior.lock().unwrap() = RelayOpenBehavior::Live;
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Lan, RouteKind::Relay],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            wait_state(&mut events, &fixture.host_fp, "turned_off").await;
+            *wall.lock().unwrap() += chrono::Duration::seconds(120);
+            advance_live(120).await;
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_in_429
+            );
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_after_save
+            );
+
+            // Re-enable ONLY Relay -> ONLY Relay connects, LAN remains off!
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Lan],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            fixture.wait_connected(&mut events, RouteKind::Relay).await;
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_after_save
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase2_per_computer_isolation_failed_save_rollback_and_sign_out_not_turned_off() {
+        let (fixture, other) = DualFixture::paired_with_other().await;
+        let client = &fixture.client;
+        let fp = &fixture.host_fp;
+        fixture.save_lan(&other, "192.168.1.77").await;
+
+        let mut events = client.0.events.subscribe();
+        client.follow(fp.clone(), 1, true).await.unwrap();
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        let handle_a = client.active_route(fp).unwrap();
+        let gen_a = handle_a.generation();
+        let epoch_a = handle_a.subscribe_policy_epoch();
+
+        // Hold a Fork on computer A while turning computer B off and back on.
+        let (rel_fork, fork_task) = fixture.start_held_fork(1).await;
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+
+        let b_off = client
+            .set_computer_routes(
+                other.clone(),
+                ComputerRoutePolicy {
+                    disabled: vec![RouteKind::Lan, RouteKind::Relay],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(b_off.is_turned_off());
+        assert!(!epoch_a.has_changed().unwrap());
+        assert_eq!(handle_a.active_route(), Some(RouteKind::Lan));
+        assert_eq!(handle_a.generation(), gen_a);
+        assert!(!fork_task.is_finished());
+
+        let b_on = client
+            .set_computer_routes(other.clone(), ComputerRoutePolicy::default())
+            .await
+            .unwrap();
+        assert!(!b_on.is_turned_off());
+        assert!(!epoch_a.has_changed().unwrap());
+        rel_fork.send(()).unwrap();
+        assert_eq!(
+            fork_task.await.unwrap().unwrap().result["session"],
+            "forked"
+        );
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(handle_a.generation(), gen_a);
+
+        // Failed disk save rolls back turned_off without disconnecting A or bumping policy_epoch.
+        client
+            .0
+            .hooks
+            .fail_directory_save
+            .store(true, Ordering::Release);
+        let err = client
+            .set_computer_routes(
+                fp.clone(),
+                ComputerRoutePolicy {
+                    disabled: vec![RouteKind::Lan, RouteKind::Relay],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Could not replace remote-computers.json");
+        client
+            .0
+            .hooks
+            .fail_directory_save
+            .store(false, Ordering::Release);
+        assert!(!epoch_a.has_changed().unwrap());
+        assert!(handle_a.ready.load(Ordering::Acquire));
+        assert_eq!(handle_a.generation(), gen_a);
+        assert!(!client
+            .local_paired_computer(fp)
+            .await
+            .unwrap()
+            .is_turned_off());
+        client.overview(fp.clone()).await.unwrap();
+
+        // Turning A off does NOT wake or disturb B's route epoch.
+        let (handle_b, gate_b) = fixture.gated_route(&other).await;
+        let epoch_b = handle_b.subscribe_policy_epoch();
+        client
+            .set_computer_routes(
+                fp.clone(),
+                ComputerRoutePolicy {
+                    disabled: vec![RouteKind::Lan, RouteKind::Relay],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!epoch_b.has_changed().unwrap());
+        gate_b.release();
+        handle_b.cancel.cancel();
+
+        // Signing out when LAN is disabled and Relay is enabled must NOT set turned_off,
+        // even after reordering routes while signed out.
+        client
+            .set_computer_routes(
+                fp.clone(),
+                ComputerRoutePolicy {
+                    disabled: vec![RouteKind::Lan],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        fixture.status.send_modify(|s| {
+            s.state = RemoteState::Off;
+            s.host_id = None;
+        });
+        let reordered = client
+            .set_computer_routes(
+                fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Tailscale, RouteKind::Lan, RouteKind::Relay],
+                    disabled: vec![RouteKind::Lan],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!reordered.is_turned_off());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase2_reorder_during_pending_write_keeps_lower_priority_active_until_replacement_connects(
+    ) {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        // Start with Relay preferred ahead of LAN so Relay is live.
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
+        let mut events = fixture.client.0.events.subscribe();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture.wait_connected(&mut events, RouteKind::Relay).await;
+        let handle = fixture.client.active_route(&fixture.host_fp).unwrap();
+        let gen_relay = handle.generation();
+        let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+
+        // Hold a pending write (Fork) on Relay, then reorder to prefer LAN ahead of Relay.
+        let (rel_fork, fork_task) = fixture.start_held_fork(1).await;
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Lan, RouteKind::Relay, RouteKind::Tailscale],
+                    disabled: vec![],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        advance_live(5).await;
+        assert_eq!(
+            handle.active_route(),
+            Some(RouteKind::Relay),
+            "lower-priority route must stay active and highlighted while pending write is in flight"
+        );
+        assert_eq!(handle.generation(), gen_relay);
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before
+        );
+        assert!(!fork_task.is_finished());
+
+        // Release Fork -> exactly 1 host call and 1 reply, then LAN upgrades seamlessly.
+        rel_fork.send(()).unwrap();
+        assert_eq!(
+            fork_task.await.unwrap().unwrap().result["session"],
+            "forked"
+        );
+        assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 1);
+        fixture.wait_connected(&mut events, RouteKind::Lan).await;
+        assert_eq!(handle.active_route(), Some(RouteKind::Lan));
+        assert!(handle.generation() > gen_relay);
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before + 1
+        );
     }
 }

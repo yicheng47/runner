@@ -182,6 +182,8 @@ pub struct ComputerRoutePolicy {
     pub use_default: bool,
     pub order: Vec<RouteKind>,
     pub disabled: Vec<RouteKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turned_off: bool,
 }
 
 impl Default for ComputerRoutePolicy {
@@ -190,13 +192,14 @@ impl Default for ComputerRoutePolicy {
             use_default: true,
             order: Vec::new(),
             disabled: Vec::new(),
+            turned_off: false,
         }
     }
 }
 
 impl ComputerRoutePolicy {
     pub fn is_default(&self) -> bool {
-        self.use_default && self.disabled.is_empty()
+        self.use_default && self.disabled.is_empty() && !self.turned_off
     }
 }
 
@@ -251,6 +254,10 @@ impl Computer {
     pub fn matches_relay_id(&self, id: &str) -> bool {
         self.relay_host_id.as_deref() == Some(id)
             || self.relay_host_aliases.iter().any(|alias| alias == id)
+    }
+
+    pub fn is_turned_off(&self) -> bool {
+        self.route_override.as_ref().is_some_and(|p| p.turned_off)
     }
 }
 
@@ -435,10 +442,24 @@ fn client_debug_keeps_snapshot_output_and_overview_bodies_private() {
 fn relay_list_strips_client_local_fields_and_route_policy_defaults_to_use_default() {
     let policy = ComputerRoutePolicy::default();
     assert!(policy.use_default);
+    assert!(!policy.turned_off);
     assert!(policy.is_default());
     let empty_json: ComputerRoutePolicy = serde_json::from_str("{}").unwrap();
     assert!(empty_json.use_default);
+    assert!(!empty_json.turned_off);
     assert!(empty_json.is_default());
+    let turned_off = ComputerRoutePolicy {
+        turned_off: true,
+        ..Default::default()
+    };
+    assert!(!turned_off.is_default());
+    let encoded = serde_json::to_string(&turned_off).unwrap();
+    assert!(encoded.contains("\"turnedOff\":true"));
+    let decoded: ComputerRoutePolicy = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, turned_off);
+    assert!(!serde_json::to_string(&policy)
+        .unwrap()
+        .contains("turnedOff"));
 
     let parsed: Computers = serde_json::from_str(
         r#"{

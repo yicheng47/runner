@@ -1572,6 +1572,7 @@ impl Client {
                             if !computer.online
                                 && !route.cancel.is_cancelled()
                                 && !route.ready.load(Ordering::Acquire)
+                                && !computer.is_turned_off()
                             {
                                 route.mark_offline();
                             }
@@ -1736,18 +1737,17 @@ impl Client {
         Ok(computer)
     }
 
+    pub(super) async fn is_computer_turned_off(&self, fingerprint: &str) -> bool {
+        self.cached().await.local.is_turned_off(fingerprint)
+    }
+
     pub async fn set_computer_routes(
         &self,
         id: String,
         policy: ComputerRoutePolicy,
     ) -> Result<Computer> {
         let _pairing = self.0.pairing.lock().await;
-        let computer = self.computer(&id).await?;
-        if !computer.paired {
-            return Err("Pair with this computer first.".into());
-        }
-        let is_signed_in = signed_in(&self.0.status.borrow());
-        let has_usable_relay = is_signed_in && computer.relay_host_id.is_some();
+        let computer = self.resolve_paired_computer(&id).await?;
         let mut cached = self.cached().await;
         let keys = self.load_keys(&mut cached).await?;
         let origin = cached.identity.0.clone();
@@ -1758,10 +1758,9 @@ impl Client {
                 .update(&origin, std::slice::from_ref(&computer), &keys);
         }
         let disabled_routes = policy.disabled.clone();
-        if let Err(err) =
-            cached
-                .local
-                .set_route_override(&computer.fingerprint, policy, has_usable_relay)
+        if let Err(err) = cached
+            .local
+            .set_route_override(&computer.fingerprint, policy)
         {
             cached.local = previous_local;
             return Err(err.into());
@@ -1778,7 +1777,7 @@ impl Client {
             }
         }
         self.notify_policy_changed(&computer.fingerprint);
-        self.computer(&computer.fingerprint).await
+        self.computer_snapshot(&computer.fingerprint).await
     }
 
     async fn computer_snapshot(&self, fingerprint: &str) -> Result<Computer> {
@@ -2345,10 +2344,11 @@ impl Client {
             return Err(SLEEPING_ERROR.into());
         }
         let computer = self.resolve_paired_computer(&id).await?;
-        if computer
-            .route_override
-            .as_ref()
-            .is_some_and(|p| p.disabled.contains(&route))
+        if computer.is_turned_off()
+            || computer
+                .route_override
+                .as_ref()
+                .is_some_and(|p| p.disabled.contains(&route))
         {
             return Err("This route is disabled for this computer.".into());
         }
@@ -3392,12 +3392,23 @@ impl Client {
     async fn route(&self, id: &str) -> Result<route::Handle> {
         drop(self.cached().await);
         if let Some(route) = self.active_route(id) {
+            if self.is_computer_turned_off(&route.fingerprint).await {
+                return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
+            }
             return Ok(route);
+        }
+        if let Ok(local) = self.local_paired_computer(id).await {
+            if local.is_turned_off() {
+                return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
+            }
         }
         if self.is_sleeping() {
             return Err(SLEEPING_ERROR.into());
         }
         let computer = self.computer(id).await?;
+        if computer.is_turned_off() {
+            return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
+        }
         let context = self.context_opt().await?;
         let has_any_route = computer.lan_endpoint.is_some()
             || computer.tailscale_endpoint.is_some()
@@ -3491,6 +3502,37 @@ impl Client {
         drop(self.cached().await);
         if let Some(route) = self.active_route(&id) {
             return route.send(route::Command::Follow(owner, true)).await;
+        }
+        if let Ok(computer) = self.local_paired_computer(&id).await {
+            if computer.is_turned_off() {
+                let context = self.context_opt().await?;
+                let next_relay_origin = computer
+                    .relay_host_id
+                    .as_ref()
+                    .and_then(|_| context.as_ref().map(|c| c.origin.clone()));
+                let existing = {
+                    let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(route) = routes.get(&computer.fingerprint).filter(|r| {
+                        !r.cancel.is_cancelled()
+                            && r.relay_host_id == computer.relay_host_id
+                            && r.relay_origin == next_relay_origin
+                    }) {
+                        Some(route.clone())
+                    } else {
+                        if let Some(old) = routes.remove(&computer.fingerprint) {
+                            old.cancel.cancel();
+                        }
+                        let route =
+                            route::spawn(self.clone(), computer, context, None, Some(owner));
+                        routes.insert(route.fingerprint.clone(), route);
+                        None
+                    }
+                };
+                if let Some(route) = existing {
+                    return route.send(route::Command::Follow(owner, true)).await;
+                }
+                return Ok(());
+            }
         }
         if self.is_sleeping() {
             let context = self.context_opt().await?;

@@ -4954,6 +4954,7 @@ fn reopen_inline_editor_cancel_retry_lock_and_truthful_reachable_copy() {
                         use_default: false,
                         order: vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay],
                         disabled: vec![RouteKind::Lan],
+                        turned_off: false,
                     },
                     cx,
                 );
