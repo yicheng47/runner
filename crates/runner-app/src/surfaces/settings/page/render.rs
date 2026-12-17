@@ -75,6 +75,7 @@ impl NativeRoot {
                         SettingsPane::Agents
                             | SettingsPane::Appearance
                             | SettingsPane::Archived
+                            | SettingsPane::Remote
                             | SettingsPane::Shortcuts
                     )
                     || this.settings_page.search.read(cx).is_composing()
@@ -99,6 +100,11 @@ impl NativeRoot {
                                 let pane = pane.read(cx);
                                 pane.is_composing(cx) || pane.confirm_open()
                             })
+                    }
+                    SettingsPane::Remote => {
+                        plain_tab
+                            && this.remote_client.ui.computer_page.is_some()
+                            && !this.remote_client.computer_page_is_composing(cx)
                     }
                     SettingsPane::Shortcuts => {
                         plain_tab

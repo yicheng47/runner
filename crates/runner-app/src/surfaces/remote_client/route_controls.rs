@@ -749,6 +749,17 @@ fn route_matches_saved(
 }
 
 impl RemoteClient {
+    pub(crate) fn computer_page_is_composing(&self, cx: &App) -> bool {
+        self.ui
+            .computer_page
+            .as_ref()
+            .and_then(|page| page.editor.as_ref())
+            .is_some_and(|editor| {
+                editor.address_field.read(cx).is_composing()
+                    || editor.port_field.read(cx).is_composing()
+            })
+    }
+
     pub(crate) fn clear_computer_route_drag(&mut self) -> bool {
         let Some(page) = self.ui.computer_page.as_mut() else {
             return false;
@@ -2363,33 +2374,36 @@ impl RemoteClient {
         let drop_target = page.drop_target;
         let expanded_route = page.expanded_route;
 
-        // 1. Back link
+        // 1. Breadcrumb
         let back_root = cx.weak_entity();
-        let back_link = div()
-            .id("computer-route-page-back")
-            .debug_selector(|| "REMOTE_COMPUTER_PAGE_BACK".into())
-            .self_start()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap(rems(6. / 16.))
-            .text_size(theme::text_ui())
-            .text_color(theme::muted())
-            .hover(|el| el.text_color(theme::text()))
-            .on_click(move |_, window, cx| {
+        let crumb_name = computer_name.clone();
+        let breadcrumb = crate::surfaces::profile_page::breadcrumb_with_selector(
+            "computer-route-page-back",
+            Some("REMOTE_COMPUTER_PAGE_BACK"),
+            crate::i18n::text("ui.remote_access"),
+            Rc::new(move |window, cx| {
                 let _ = back_root.update(cx, |root, cx| {
                     root.remote_client
                         .close_computer_route_page(Some(window), cx);
                     root.focus_settings_page(window, cx);
                 });
-            })
-            .child(
-                svg()
-                    .path("arrow-left.svg")
-                    .size(rems(14. / 16.))
-                    .flex_none(),
-            )
-            .child(crate::i18n::text("ui.remote_access"));
+            }),
+            div()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(move || {
+                        format!("REMOTE_COMPUTER_PAGE_BREADCRUMB_NAME:{crumb_name}")
+                    })
+                })
+                .min_w(px(0.))
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child(computer_name.clone()),
+        )
+        .min_w(px(0.))
+        .when(cfg!(test), |el| {
+            el.debug_selector(|| "REMOTE_COMPUTER_PAGE_BREADCRUMB".into())
+        });
 
         // 2. Header summary
         let (status_color, status_text, is_power_icon) = if turned_off {
@@ -3813,10 +3827,12 @@ impl RemoteClient {
             div()
                 .debug_selector(|| "REMOTE_COMPUTER_PAGE".into())
                 .track_focus(&page.focus)
+                .tab_group()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(back_link)
+                .child(breadcrumb)
                 .child(header)
                 .child(path_card)
                 .child(

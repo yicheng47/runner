@@ -20169,6 +20169,12 @@ fn settings_graph_hover_routes_pair_actions_and_narrow_layout_follow_the_same_pe
         assert!(row.contains(&chevron.center()));
         assert!(node.bottom() < row.top());
         assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RTT").is_some());
+        assert!(visual
+            .debug_bounds("REMOTE_TOPOLOGY_RTT_ROUTE:tailscale")
+            .is_some());
+        assert!(visual
+            .debug_bounds("REMOTE_TOPOLOGY_LABEL:Tailscale")
+            .is_some());
         assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RELAY").is_none());
         for target in [node, row] {
             visual.simulate_mouse_move(target.center(), None, Default::default());
@@ -20192,20 +20198,50 @@ fn settings_graph_hover_routes_pair_actions_and_narrow_layout_follow_the_same_pe
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_COMPUTER_PAGE").is_none());
+
+        // Switching to Relay keeps the card in place, shows a cloud latency pill and Relay on the card, and draws no Relay box.
+        clients.update(&mut cx, |clients, cx| {
+            let host = &mut clients.computers[1];
+            host.active_route = Some(RouteKind::Relay);
+            host.active_rtt_ms = Some(37);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(visual.debug_bounds("REMOTE_TOPOLOGY_PEER"), Some(node));
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RELAY").is_none());
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RTT").is_some());
+        assert!(visual
+            .debug_bounds("REMOTE_TOPOLOGY_RTT_ROUTE:relay")
+            .is_some());
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_LABEL:Relay").is_some());
+
+        // Going idle keeps the card in place with no pill and Online (no route name) on the card.
         clients.update(&mut cx, |clients, cx| {
             let host = &mut clients.computers[1];
             host.active_route = None;
             host.active_rtt_ms = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(visual.debug_bounds("REMOTE_TOPOLOGY_PEER"), Some(node));
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RELAY").is_none());
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RTT").is_none());
+        assert!(visual
+            .debug_bounds("REMOTE_TOPOLOGY_LABEL:Online")
+            .is_some());
+
+        clients.update(&mut cx, |clients, cx| {
+            let host = &mut clients.computers[1];
             host.paired = false;
             cx.notify();
         });
         cx.simulate_window_resize(window.into(), size(px(980.), px(900.)));
         cx.run_until_parked();
-        let relay = visual.debug_bounds("REMOTE_TOPOLOGY_RELAY").unwrap();
-        assert!(relay.size.width < px(40.));
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RELAY").is_none());
+        assert!(visual.debug_bounds("REMOTE_TOPOLOGY_RTT").is_none());
         let node = visual.debug_bounds("REMOTE_TOPOLOGY_PEER").unwrap();
         let host = visual.debug_bounds("REMOTE_TOPOLOGY_HOST").unwrap();
-        assert!(host.right() < relay.left() && relay.right() < node.left());
+        assert!(host.right() < node.left());
         let details = visual.debug_bounds("REMOTE_TOPOLOGY_DETAILS").unwrap();
         clients.update(&mut cx, |clients, cx| {
             clients.computers[1].name = "Long relay computer name ".repeat(6);
@@ -20270,11 +20306,17 @@ fn topology_incoming_only_routes_are_read_only_and_overflow_scrolls_to_devices()
             );
         })
         .unwrap();
+    let host = visual.debug_bounds("REMOTE_TOPOLOGY_HOST").unwrap();
     let incoming = visual.debug_bounds("REMOTE_TOPOLOGY_PEER").unwrap();
+    assert!(host.right() < incoming.left());
     visual.simulate_click(incoming.center(), Default::default());
     visual.run_until_parked();
     let popup = visual.debug_bounds("REMOTE_ROUTES_POPOVER").unwrap();
-    assert!(popup.left() >= incoming.left());
+    assert!(
+        popup.top() >= incoming.center().y
+            && popup.left() >= px(0.)
+            && popup.right() <= incoming.right()
+    );
     assert!(visual.debug_bounds("REMOTE_ROUTE_EDIT_LAN").is_none());
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();

@@ -6603,3 +6603,257 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
         "disabled-LAN import must use neutral copy, not promise LAN first: {lan_disabled_note}"
     );
 }
+
+#[test]
+fn computer_route_page_breadcrumb_navigates_by_click_and_keyboard_and_truncates_long_names() {
+    use runner_core::remote::{DirectEndpoint, DirectEndpointTestResult};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for variant in [
+        theme::ThemeVariant::Carbon,
+        theme::ThemeVariant::RunnerLight,
+    ] {
+        theme::set_active_variant(variant);
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let requests = std::sync::Arc::new(RemoteRequests::default());
+        let status = RemoteStatus {
+            state: RemoteState::Connected {
+                since: chrono::Utc::now(),
+            },
+            account: Some(runner_core::remote::RemoteAccount {
+                username: "jason".into(),
+                display_name: "Jason".into(),
+            }),
+            host_name: Some("MacBook Pro".into()),
+            lan: LanListenerStatus::Listening {
+                interface: "en0".into(),
+                ipv4: "192.168.1.10".into(),
+                port: 41920,
+            },
+            direct_port: 41920,
+            route_priority: RouteKind::default_priority(),
+            ..Default::default()
+        };
+        let studio = runner_core::remote::Computer {
+            id: "1111 2222 3333 4444 5555".into(),
+            fingerprint: "1111 2222 3333 4444 5555".into(),
+            relay_host_id: Some("42".into()),
+            relay_configured: true,
+            name: "Mac Studio".into(),
+            online: true,
+            paired: true,
+            available_routes: vec![RouteKind::Lan, RouteKind::Relay],
+            active_route: Some(RouteKind::Lan),
+            active_rtt_ms: Some(4),
+            lan_endpoint: Some(DirectEndpoint {
+                address: "192.168.1.42".into(),
+                port: 41920,
+            }),
+            ..Default::default()
+        };
+        *requests.status.lock().unwrap() = status.clone();
+        *requests.computers.lock().unwrap() = vec![studio.clone()];
+        let window = switch_window(&mut cx, &store, temp.path(), "computer-breadcrumb");
+        cx.run_until_parked();
+        store.update(&mut cx, |store, cx| {
+            store.client = DaemonClient::new(requests.clone());
+            store.remote_status = Some(status.clone());
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![studio.clone()];
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.route = crate::AppRoute::Settings;
+                root.settings_page.pane = SettingsPane::Remote;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+
+        // Open the computer's page from the list row.
+        let row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
+        visual.simulate_click(row.center(), Default::default());
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_COMPUTER_PAGE").is_some());
+
+        // Breadcrumb shows the computer name, and REMOTE_COMPUTER_PAGE_BACK covers only the clickable parent.
+        let crumb = visual
+            .debug_bounds("REMOTE_COMPUTER_PAGE_BREADCRUMB")
+            .unwrap();
+        let back = visual.debug_bounds("REMOTE_COMPUTER_PAGE_BACK").unwrap();
+        let name = visual
+            .debug_bounds("REMOTE_COMPUTER_PAGE_BREADCRUMB_NAME:Mac Studio")
+            .unwrap();
+        assert!(
+            back.right() < name.left() && back.size.width < crumb.size.width,
+            "back selector {back:?} must cover only the clickable parent, not {crumb:?}"
+        );
+
+        // Renaming the computer while its page is open updates the breadcrumb live.
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers[0].name = "Mac Studio Desk".into();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert!(visual
+            .debug_bounds("REMOTE_COMPUTER_PAGE_BREADCRUMB_NAME:Mac Studio")
+            .is_none());
+        assert!(visual
+            .debug_bounds("REMOTE_COMPUTER_PAGE_BREADCRUMB_NAME:Mac Studio Desk")
+            .is_some());
+
+        // Clicking Remote access cancels an in-flight probe, closes the page, and focuses Settings.
+        let lan_body = visual
+            .debug_bounds("REMOTE_COMPUTER_ROUTE_BODY_LAN")
+            .unwrap();
+        visual.simulate_click(lan_body.center(), Default::default());
+        cx.run_until_parked();
+        *requests.next_test_result.lock().unwrap() =
+            Some(DirectEndpointTestResult::Reachable { rtt_ms: 3 });
+        window
+            .update(&mut cx, |root, window, cx| {
+                root.remote_client.submit_inline_route_test(window, cx);
+            })
+            .unwrap();
+        cx.update(|cx| cx.refresh_windows());
+        assert!(visual.debug_bounds("REMOTE_PROBE_TESTING").is_some());
+        let back = visual.debug_bounds("REMOTE_COMPUTER_PAGE_BACK").unwrap();
+        visual.update(|window, cx| {
+            let pos = back.center();
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position: pos,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: gpui::MouseButton::Left,
+                    position: pos,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_COMPUTER_PAGE").is_none());
+        assert!(visual.debug_bounds("REMOTE_DEVICES").is_some());
+        assert_eq!(
+            requests.cancel_endpoint_test_requests.lock().unwrap().len(),
+            1,
+            "returning via the breadcrumb must cancel an in-flight route test"
+        );
+        window
+            .update(&mut cx, |root, window, cx| {
+                assert!(
+                    root.settings_page_contains_focused(window, cx),
+                    "returning by click must focus the settings page"
+                );
+            })
+            .unwrap();
+
+        // Tab reaches the breadcrumb and both Enter and Space return to the overview with focus on Settings.
+        for activation_key in ["enter", "space"] {
+            let row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
+            visual.simulate_click(row.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_COMPUTER_PAGE").is_some());
+
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            visual.simulate_keystrokes(activation_key);
+            visual.run_until_parked();
+
+            assert!(
+                visual.debug_bounds("REMOTE_COMPUTER_PAGE").is_none(),
+                "Tab + {activation_key} should close the computer page"
+            );
+            assert!(visual.debug_bounds("REMOTE_DEVICES").is_some());
+            window
+                .update(&mut cx, |root, window, cx| {
+                    assert!(
+                        root.settings_page_contains_focused(window, cx),
+                        "Tab + {activation_key} must focus the settings page"
+                    );
+                })
+                .unwrap();
+            let overview_focus = window
+                .update(&mut cx, |_, window, cx| window.focused(cx))
+                .unwrap();
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            assert_eq!(
+                window
+                    .update(&mut cx, |_, window, cx| window.focused(cx))
+                    .unwrap(),
+                overview_focus,
+                "plain Tab on the Remote access overview must leave the settings root focused"
+            );
+        }
+
+        // A long name stays on one line at a narrow width and never pushes the page wider.
+        let row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
+        visual.simulate_click(row.center(), Default::default());
+        cx.run_until_parked();
+        cx.simulate_window_resize(window.into(), size(px(640.), px(720.)));
+        cx.run_until_parked();
+        let short_page = visual.debug_bounds("REMOTE_COMPUTER_PAGE").unwrap();
+        let short_crumb = visual
+            .debug_bounds("REMOTE_COMPUTER_PAGE_BREADCRUMB")
+            .unwrap();
+
+        const LONG_NAME: &str = "Very Long Studio Computer Name Very Long Studio Computer Name Very Long Studio Computer Name Very Long Studio Computer Name";
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers[0].name = LONG_NAME.into();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let long_page = visual.debug_bounds("REMOTE_COMPUTER_PAGE").unwrap();
+        let long_crumb = visual
+            .debug_bounds("REMOTE_COMPUTER_PAGE_BREADCRUMB")
+            .unwrap();
+        let long_back = visual.debug_bounds("REMOTE_COMPUTER_PAGE_BACK").unwrap();
+        let long_crumb_name = visual
+            .debug_bounds(concat!(
+                "REMOTE_COMPUTER_PAGE_BREADCRUMB_NAME:",
+                "Very Long Studio Computer Name Very Long Studio Computer Name Very Long Studio Computer Name Very Long Studio Computer Name"
+            ))
+            .unwrap();
+        assert!(
+            (long_crumb.size.height - short_crumb.size.height).abs() <= px(1.),
+            "long name wrapped breadcrumb: {long_crumb:?} vs {short_crumb:?}"
+        );
+        assert!(
+            (long_crumb_name.size.height - short_crumb.size.height).abs() <= px(1.),
+            "long name wrapped current crumb: {long_crumb_name:?} vs {short_crumb:?}"
+        );
+        assert!(
+            long_crumb.right() <= long_page.right() + px(1.),
+            "breadcrumb {long_crumb:?} overflowed page {long_page:?}"
+        );
+        assert!(
+            (long_page.size.width - short_page.size.width).abs() <= px(1.),
+            "long name widened page: {long_page:?} vs {short_page:?}"
+        );
+        assert!(
+            long_crumb_name.size.width > px(80.)
+                && long_crumb_name.right() <= long_page.right() + px(1.),
+            "current crumb {long_crumb_name:?} should fill available width without overflowing {long_page:?}"
+        );
+        assert!(long_back.right() < long_crumb_name.left());
+    }
+}
