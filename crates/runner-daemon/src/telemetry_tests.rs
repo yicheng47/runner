@@ -60,6 +60,45 @@ impl MockServer {
         )
     }
 
+    fn read_body(stream: &mut TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut content_length = None;
+        let mut header_end = None;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        let expected = content_length.unwrap_or(0);
+                        if buf.len() >= end + expected {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        header_end
+            .map(|end| String::from_utf8_lossy(&buf[end..]).into_owned())
+            .unwrap_or_default()
+    }
+
     fn start_with_response(response: String, delay: Duration, max_requests: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -74,42 +113,7 @@ impl MockServer {
                 if stop_flag.load(Ordering::Acquire) {
                     return;
                 }
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let mut content_length = None;
-                let mut header_end = None;
-                loop {
-                    match stream.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            if header_end.is_none() {
-                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                    header_end = Some(pos + 4);
-                                    let headers = String::from_utf8_lossy(&buf[..pos]);
-                                    for line in headers.lines() {
-                                        if let Some((k, v)) = line.split_once(':') {
-                                            if k.trim().eq_ignore_ascii_case("content-length") {
-                                                content_length = v.trim().parse::<usize>().ok();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(end) = header_end {
-                                let expected = content_length.unwrap_or(0);
-                                if buf.len() >= end + expected {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let body = header_end
-                    .map(|end| String::from_utf8_lossy(&buf[end..]).into_owned())
-                    .unwrap_or_default();
+                let body = Self::read_body(&mut stream);
                 let _ = tx.send(body);
                 if !delay.is_zero() {
                     let deadline = Instant::now() + delay;
@@ -917,9 +921,7 @@ fn scheduler_retries_after_failure_cooldown_without_relaunch() {
             if stop_flag.load(Ordering::Acquire) {
                 return;
             }
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            assert!(!MockServer::read_body(&mut stream).is_empty());
             let status_line = if attempt == 1 {
                 "503 Service Unavailable"
             } else {
@@ -927,7 +929,7 @@ fn scheduler_retries_after_failure_cooldown_without_relaunch() {
             };
             let response =
                 format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            let _ = stream.write_all(response.as_bytes());
+            stream.write_all(response.as_bytes()).unwrap();
             let _ = tx.send((attempt, Instant::now()));
         }
     });
@@ -954,7 +956,15 @@ fn scheduler_retries_after_failure_cooldown_without_relaunch() {
         second_at.saturating_duration_since(started) >= Duration::from_millis(100),
         "retry happened without honoring failure cooldown"
     );
-    assert!(core.telemetry.wait_for_cycles(2, Duration::from_secs(5)));
+    // A wake during cooldown also completes a cycle. Wait for the cycle that
+    // actually received the second response to finish persisting its result.
+    let retry_cycle = {
+        let state = core.telemetry.state.lock().unwrap();
+        state.cycles + usize::from(state.in_cycle)
+    };
+    assert!(core
+        .telemetry
+        .wait_for_cycles(retry_cycle.max(2), Duration::from_secs(5)));
     assert!(
         app_state_get(&core.db.get().unwrap(), TELEMETRY_LAST_SENT_AT_KEY)
             .unwrap()
@@ -967,7 +977,7 @@ fn scheduler_retries_after_failure_cooldown_without_relaunch() {
     if !server.is_finished() {
         let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
     }
-    let _ = server.join();
+    server.join().unwrap();
 }
 
 #[test]

@@ -47,3 +47,9 @@ Windows and Linux were not run locally. The pull request checks cover those plat
 A controlled run held the direct dial open after the 120-second backoff expired. The third dial had started at 120 seconds. Advancing to 122 before releasing the dial consumed the entire handshake budget and reproduced the connection timeout in 0.094 s. The hosted failure did not identify the subcase.
 
 The test now advances to 118 seconds and lets the paused timer reach the probe naturally during the existing connection wait. It checks that the full 120 seconds elapsed and retains the exact dial counts before and after the upgrade. The deferred-upgrade test passed 30/30 filtered nextest stress iterations without a retry.
+
+## Telemetry retry
+
+The loopback server can finish writing its second response while the scheduler is still handling it. An extra wake during cooldown reproduced the Windows assertion in 0.458 s. Both requests arrived in full, but the skipped cycle had already raised the completed cycle count to two, so the test read SQLite before the retry committed.
+
+The test now waits for the cycle handling that response to finish, still requiring at least two completed cycles, then verifies the stored timestamp. The server uses the same request-body reader as the other telemetry tests to handle split TCP writes and propagates write and worker failures. The extra wake passed with the fix. After removing the injected wake, all 21 telemetry tests passed 20/20 stress iterations each, including the shared mock server cases.
