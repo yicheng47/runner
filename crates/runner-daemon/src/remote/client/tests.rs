@@ -5357,9 +5357,13 @@ mod lan_route_tests {
         relay_open_behavior: Arc<StdMutex<RelayOpenBehavior>>,
         relay_corrupt_rx: StdMutex<Option<oneshot::Receiver<()>>>,
         relay_list_error: Arc<StdMutex<Option<String>>>,
+        http: transport::HttpClient,
+        invalidate_http_on_list_error: Arc<AtomicBool>,
+        relay_missing_ids: Arc<StdMutex<std::collections::HashSet<String>>>,
         relay_opened_ids: Arc<StdMutex<Vec<String>>>,
         lan_opened_endpoints: Arc<StdMutex<Vec<DirectEndpoint>>>,
         tailscale_opened_endpoints: Arc<StdMutex<Vec<DirectEndpoint>>>,
+        list_calls: Arc<AtomicU32>,
         lan_opens: Arc<AtomicU32>,
         tailscale_opens: Arc<AtomicU32>,
         relay_opens: Arc<AtomicU32>,
@@ -5390,7 +5394,15 @@ mod lan_route_tests {
     impl Service for DualService {
         fn list<'a>(&'a self, _: &'a Context) -> BoxFuture<'a, Result<Vec<Computer>>> {
             Box::pin(async {
+                self.list_calls.fetch_add(1, Ordering::Relaxed);
                 if let Some(err) = self.relay_list_error.lock().unwrap().clone() {
+                    if self
+                        .invalidate_http_on_list_error
+                        .swap(false, Ordering::AcqRel)
+                    {
+                        let generation = self.http.generation();
+                        self.http.invalidate_generation(generation);
+                    }
                     return Err(err);
                 }
                 Ok(self.hosts.lock().unwrap().clone())
@@ -5407,7 +5419,14 @@ mod lan_route_tests {
             Box::pin(async move {
                 let _in_flight = InFlightGuard::enter(&self.in_flight_dials);
                 self.relay_opens.fetch_add(1, Ordering::Relaxed);
-                self.relay_opened_ids.lock().unwrap().push(host_id);
+                self.relay_opened_ids.lock().unwrap().push(host_id.clone());
+                if self.relay_missing_ids.lock().unwrap().contains(&host_id) {
+                    return Err(transport::Failure {
+                        code: "not_found".into(),
+                        message: "Computer not found on relay.".into(),
+                        retry: remote::Retry::Stop(remote::StopReason::Removed),
+                    });
+                }
                 let behavior = *self.relay_open_behavior.lock().unwrap();
                 match behavior {
                     RelayOpenBehavior::NotFound => Err(transport::Failure {
@@ -5779,6 +5798,7 @@ mod lan_route_tests {
                 rec_clone.lock().unwrap().push(r);
             }));
 
+            let http = transport::HttpClient::new();
             let client = Client::new_with_routes(
                 root.path().into(),
                 store.clone(),
@@ -5789,7 +5809,7 @@ mod lan_route_tests {
                 recorder_lock,
                 events,
                 cancel.clone(),
-                transport::HttpClient::new(),
+                http.clone(),
                 signal.subscribe_power(),
                 wake_rx,
                 Clock {
@@ -5823,9 +5843,13 @@ mod lan_route_tests {
                 relay_open_behavior: Arc::new(StdMutex::new(RelayOpenBehavior::Live)),
                 relay_corrupt_rx: StdMutex::new(None),
                 relay_list_error: Arc::new(StdMutex::new(None)),
+                http,
+                invalidate_http_on_list_error: Arc::new(AtomicBool::new(false)),
+                relay_missing_ids: Arc::new(StdMutex::new(std::collections::HashSet::new())),
                 relay_opened_ids: Arc::new(StdMutex::new(Vec::new())),
                 lan_opened_endpoints: Arc::new(StdMutex::new(Vec::new())),
                 tailscale_opened_endpoints: Arc::new(StdMutex::new(Vec::new())),
+                list_calls: Arc::new(AtomicU32::new(0)),
                 lan_opens: lan_opens.clone(),
                 tailscale_opens: tailscale_opens.clone(),
                 relay_opens: relay_opens.clone(),
@@ -14598,5 +14622,2385 @@ mod lan_route_tests {
             "turning off Relay must cancel in-flight Test relay, got: {err}"
         );
         relay_gate.release();
+    }
+
+    async fn wait_list_refresh_done(mut rx: watch::Receiver<bool>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*rx.borrow_and_update() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("in-flight list refresh must settle");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_dials_lan_without_waiting_for_held_relay_list() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+        fixture.client.clear_directory().await;
+
+        let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let gate = TestGate::new();
+        *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+        let client = fixture.client.clone();
+        let fp = fixture.host_fp.clone();
+        let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+        tokio::time::timeout(Duration::from_secs(5), gate.entered())
+            .await
+            .expect("background list refresh must enter before_list_gate");
+
+        let overview_res = tokio::time::timeout(Duration::from_secs(5), overview_task)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "overview over saved LAN waited on held relay list (lan_opens={})",
+                    fixture.service.lan_opens.load(Ordering::Relaxed) - lan_before
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!overview_res.sessions.is_empty());
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before + 1,
+            "direct LAN must dial once while relay list is held"
+        );
+        assert_eq!(
+            fixture.service.list_calls.load(Ordering::Relaxed),
+            0,
+            "list RPC must still be held at before_list_gate"
+        );
+
+        let route = fixture.client.active_route(&fixture.host_fp).unwrap();
+        assert_eq!(route.active_route(), Some(RouteKind::Lan));
+        let gen_before = route.generation();
+        let attachment = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+            })
+            .await
+            .unwrap();
+
+        // Release the list with updated host metadata (name + relay alias) and confirm the
+        // healthy LAN route generation and attached terminal stay untouched.
+        {
+            let mut hosts = fixture.service.hosts.lock().unwrap();
+            hosts[0].name = "Studio Renamed".into();
+            hosts[0].relay_host_aliases = vec!["20".into()];
+        }
+        let refresh_done = fixture
+            .client
+            .in_flight_list_refresh_rx()
+            .expect("background list refresh must be registered while held");
+        gate.release();
+        wait_list_refresh_done(refresh_done).await;
+
+        let route_after = fixture.client.active_route(&fixture.host_fp).unwrap();
+        assert_eq!(route_after.relay_host_aliases, vec!["20".to_owned()]);
+        assert_eq!(route_after.generation(), gen_before);
+        assert_eq!(route_after.active_route(), Some(RouteKind::Lan));
+        fixture
+            .core
+            .streams
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .send(TerminalFrame::Output {
+                seq: 1,
+                bytes: b"after-list-release".to_vec().into(),
+            })
+            .unwrap();
+        let (attachment, frame) = receive_terminal(attachment).await;
+        assert!(
+            matches!(frame, TerminalFrame::Output { ref bytes, .. } if bytes == b"after-list-release"),
+            "releasing list must leave live terminal untouched without Resync, got {frame:?}"
+        );
+        drop(attachment);
+        let listed = fixture.client.computers().await.unwrap();
+        assert_eq!(listed[0].name, "Studio Renamed");
+        assert_eq!(
+            fixture.service.list_calls.load(Ordering::Relaxed),
+            1,
+            "fresh cache from background refresh must serve computers() without a second list call"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_dials_tailscale_and_relay_id_without_waiting_for_held_list() {
+        // Part 1: Saved Tailscale address opens directly while list is held, and release keeps
+        // generation and terminal intact.
+        {
+            let fixture = DualFixture::new(true).await;
+            let (tx, rx) = oneshot::channel();
+            fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+            rx.await.unwrap();
+            let (tx, rx) = oneshot::channel();
+            fixture
+                .service
+                .tx
+                .send(DualCmd::EnableTailscale(tx))
+                .unwrap();
+            rx.await.unwrap();
+
+            let link = fixture.open_link_tri(false, true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .expect("background list refresh must enter before_list_gate");
+
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("overview over saved Tailscale must return while list is held")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.service.tailscale_opens.load(Ordering::Relaxed),
+                ts_before + 1
+            );
+            let route = fixture.client.active_route(&fixture.host_fp).unwrap();
+            assert_eq!(route.active_route(), Some(RouteKind::Tailscale));
+            let gen_before = route.generation();
+            let attachment = fixture
+                .client
+                .attach(RemoteTerminal {
+                    computer: fixture.host_fp.clone(),
+                    session: "session".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: true,
+                })
+                .await
+                .unwrap();
+
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("background list refresh must be registered");
+            gate.release();
+            wait_list_refresh_done(refresh_done).await;
+            assert_eq!(
+                fixture
+                    .client
+                    .active_route(&fixture.host_fp)
+                    .unwrap()
+                    .generation(),
+                gen_before
+            );
+            fixture
+                .core
+                .streams
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .send(TerminalFrame::Output {
+                    seq: 1,
+                    bytes: b"ts-still-live".to_vec().into(),
+                })
+                .unwrap();
+            let (attachment, frame) = receive_terminal(attachment).await;
+            assert!(
+                matches!(frame, TerminalFrame::Output { ref bytes, .. } if bytes == b"ts-still-live"),
+                "Tailscale terminal must stay live without Resync, got {frame:?}"
+            );
+            drop(attachment);
+        }
+
+        // Part 2: Saved LAN address opened using the numeric Relay id ("2") connects over LAN
+        // while list is held, and releasing leaves route generation and terminal unchanged.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let overview_task = tokio::spawn(async move { client.overview("2".into()).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .expect("background list refresh must enter before_list_gate");
+
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("overview by Relay id must connect over saved LAN while list is held")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            let route = fixture.client.active_route("2").unwrap();
+            assert_eq!(route.active_route(), Some(RouteKind::Lan));
+            let gen_before = route.generation();
+            let attachment = fixture
+                .client
+                .attach(RemoteTerminal {
+                    computer: "2".into(),
+                    session: "session".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: true,
+                })
+                .await
+                .unwrap();
+
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("background list refresh must be registered");
+            gate.release();
+            wait_list_refresh_done(refresh_done).await;
+            assert_eq!(
+                fixture.client.active_route("2").unwrap().generation(),
+                gen_before
+            );
+            fixture
+                .core
+                .streams
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .send(TerminalFrame::Output {
+                    seq: 1,
+                    bytes: b"relay-id-live".to_vec().into(),
+                })
+                .unwrap();
+            let (attachment, frame) = receive_terminal(attachment).await;
+            assert!(
+                matches!(frame, TerminalFrame::Output { ref bytes, .. } if bytes == b"relay-id-live"),
+                "terminal opened by Relay id must stay live without Resync, got {frame:?}"
+            );
+            drop(attachment);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_concurrent_follow_overview_attach_share_one_route_and_list() {
+        // Part 1: Concurrent follow + overview + attach while list is held share one route,
+        // one set of dials, and one list call; a later request on the live route adds no list call.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let c1 = fixture.client.clone();
+            let c2 = fixture.client.clone();
+            let c3 = fixture.client.clone();
+            let fp1 = fixture.host_fp.clone();
+            let fp2 = fixture.host_fp.clone();
+            let fp3 = fixture.host_fp.clone();
+
+            let (follow_res, overview_res, attach_res) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        c1.follow(fp1, 1, true),
+                        c2.overview(fp2),
+                        c3.attach(RemoteTerminal {
+                            computer: fp3,
+                            session: "session".into(),
+                            cols: 80,
+                            rows: 24,
+                            cell_width: 0,
+                            cell_height: 0,
+                            take_control: true,
+                        }),
+                    )
+                })
+                .await
+                .expect("concurrent follow/overview/attach must complete while list is held");
+            follow_res.unwrap();
+            overview_res.unwrap();
+            let attachment = attach_res.unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .expect("exactly one background refresh must enter before_list_gate");
+
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1,
+                "concurrent callers must share one route and one set of dials"
+            );
+            assert_eq!(fixture.client.0.routes.lock().unwrap().len(), 1);
+            assert_eq!(fixture.service.list_calls.load(Ordering::Relaxed), 0);
+
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("background list refresh must be registered");
+            gate.release();
+            wait_list_refresh_done(refresh_done).await;
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                1,
+                "concurrent callers must trigger only one ListAccountHosts call"
+            );
+
+            // Expire the directory cache, then send another request on the live route:
+            // must add zero list calls and zero dials.
+            tokio::time::advance(Duration::from_secs(10)).await;
+            fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            assert!(
+                fixture.client.in_flight_list_refresh_rx().is_none(),
+                "request on a live route must not start a list refresh"
+            );
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                1,
+                "request on a live route must add no list call even after cache expiry"
+            );
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            drop(attachment);
+        }
+
+        // Part 2: Opening while an external computers() call is already held at before_list_gate
+        // joins that refresh rather than issuing a second list RPC.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+            let list_client = fixture.client.clone();
+            let ext_list = tokio::spawn(async move { list_client.computers().await });
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("foreground computers() must register in list_refresh");
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture.client.overview(fixture.host_fp.clone()),
+            )
+            .await
+            .expect("overview must succeed over LAN while external computers() is held")
+            .unwrap();
+            assert_eq!(fixture.service.list_calls.load(Ordering::Relaxed), 0);
+
+            gate.release();
+            ext_list.await.unwrap().unwrap();
+            wait_list_refresh_done(refresh_done).await;
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                1,
+                "background refresh must join in-progress computers() with only one list call"
+            );
+        }
+
+        // Part 3: Held external computers() invalidates the HTTP generation during list() and
+        // fails (real transport timeout behavior, leaving no cache). A failed direct dial joins
+        // that actual in-flight refresh, gets the original error after a single list RPC, and a
+        // later independent computers() call can retry immediately.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            *fixture.service.relay_list_error.lock().unwrap() =
+                Some("Could not list computers: timed_out.".into());
+            fixture
+                .service
+                .invalidate_http_on_list_error
+                .store(true, Ordering::Release);
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let list_client = fixture.client.clone();
+            let ext_list = tokio::spawn(async move { list_client.computers().await });
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("foreground computers() must register in list_refresh");
+
+            let ov_client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { ov_client.overview(fp).await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !overview_task.is_finished(),
+                "failed direct dial must wait on the foreground computers() call"
+            );
+
+            gate.release();
+            let _ = ext_list.await.unwrap();
+            wait_list_refresh_done(refresh_done).await;
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("overview must settle once foreground computers() finishes")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                err.contains("Local network"),
+                "expected original direct dial error, got: {err}"
+            );
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                1,
+                "invalidated foreground transport timeout must not trigger a second list RPC"
+            );
+            assert!(
+                fixture.client.0.directory.lock().await.is_none(),
+                "transport-invalidated list error must not be cached"
+            );
+
+            // A later independent computers() call retries immediately without waiting for any TTL.
+            *fixture.service.relay_list_error.lock().unwrap() = None;
+            let fresh = fixture.client.computers().await.unwrap();
+            assert_eq!(fresh.len(), 1);
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                2,
+                "later independent list must retry immediately after uncached transport error"
+            );
+        }
+
+        // Part 4: Client::route() reserves the background refresh first, then a foreground
+        // computers() acquires the directory lock BEFORE the spawned background task runs.
+        // Foreground must claim the reservation so when it fails with an HTTP-generation
+        // invalidation (leaving no cache), the spawned background task sees the reservation
+        // was already handled and does NOT issue a second list RPC.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            *fixture.service.relay_list_error.lock().unwrap() =
+                Some("Could not list computers: timed_out.".into());
+            fixture
+                .service
+                .invalidate_http_on_list_error
+                .store(true, Ordering::Release);
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let mut overview_fut = Box::pin(fixture.client.overview(fixture.host_fp.clone()));
+            std::future::poll_fn(|cx| {
+                assert!(
+                    overview_fut.as_mut().poll(cx).is_pending(),
+                    "overview should suspend waiting for direct dial after reserving background refresh"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+
+            let refresh_done = {
+                let slot = fixture.client.0.list_refresh.lock().unwrap();
+                let entry = slot
+                    .as_ref()
+                    .expect("route() must reserve list_refresh before spawning background task");
+                assert!(
+                    entry.unclaimed_tx.is_some(),
+                    "background refresh reservation should still be unclaimed before tasks run"
+                );
+                entry.done.clone()
+            };
+
+            let mut fg_list = Box::pin(fixture.client.computers());
+            std::future::poll_fn(|cx| {
+                assert!(
+                    fg_list.as_mut().poll(cx).is_pending(),
+                    "foreground computers() should claim the reservation and park at before_list_gate"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            {
+                let slot = fixture.client.0.list_refresh.lock().unwrap();
+                let entry = slot
+                    .as_ref()
+                    .expect("claimed list_refresh entry must stay active while foreground runs");
+                assert!(
+                    entry.unclaimed_tx.is_none(),
+                    "foreground computers() must claim the pending background reservation"
+                );
+            }
+
+            // Let both the route task (LAN refused -> wait_initial_list_refresh) and the spawned
+            // background refresh task run while foreground is still held at before_list_gate.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            std::future::poll_fn(|cx| {
+                assert!(
+                    overview_fut.as_mut().poll(cx).is_pending(),
+                    "background task exit must not settle overview while foreground still owns refresh"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+
+            gate.release();
+            let (fg_res, overview_res) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(fg_list, overview_fut)
+            })
+            .await
+            .expect("foreground list and overview must both settle once gate is released");
+            let _ = fg_res;
+            wait_list_refresh_done(refresh_done).await;
+            // Yield so any late-running background task would have a chance to race if buggy.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            let err = overview_res.unwrap_err();
+            assert!(
+                err.contains("Local network"),
+                "expected original direct dial error, got: {err}"
+            );
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                1,
+                "spawned background task must not issue a second list RPC after foreground claimed and invalidated"
+            );
+            assert!(
+                fixture.client.0.directory.lock().await.is_none(),
+                "transport-invalidated list error must not be cached"
+            );
+
+            // A later independent computers() call still retries immediately.
+            *fixture.service.relay_list_error.lock().unwrap() = None;
+            let fresh = fixture.client.computers().await.unwrap();
+            assert_eq!(fresh.len(), 1);
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                2,
+                "later independent list must still retry immediately"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_saved_relay_id_connects_after_head_start_without_list() {
+        let fixture = DualFixture::new(true).await;
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+        fixture.client.clear_directory().await;
+
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+
+        let gate = TestGate::new();
+        *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+        let client = fixture.client.clone();
+        let fp = fixture.host_fp.clone();
+        let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+        tokio::time::timeout(Duration::from_secs(5), gate.entered())
+            .await
+            .unwrap();
+
+        // Inside the 500 ms direct head start, LAN has dialed and Relay has not yet dialed.
+        tokio::time::advance(Duration::from_millis(250)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before + 1
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before,
+            "Relay must wait for the 500 ms shared direct head start"
+        );
+
+        // Past 500 ms, Relay dials using the saved Relay id and connects while list is still held.
+        tokio::time::advance(Duration::from_millis(300)).await;
+        tokio::time::timeout(Duration::from_secs(5), overview_task)
+            .await
+            .expect("saved Relay id must connect after 500 ms head start without list")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before + 1
+        );
+        assert_eq!(
+            fixture.service.list_calls.load(Ordering::Relaxed),
+            0,
+            "list must still be held when saved Relay connects"
+        );
+        assert_eq!(
+            fixture
+                .client
+                .active_route(&fixture.host_fp)
+                .unwrap()
+                .active_route(),
+            Some(RouteKind::Relay)
+        );
+        gate.release();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_waits_for_held_list_on_failed_dial_then_dials_new_or_updated_relay() {
+        // Subcase A: No saved Relay id + unreachable LAN + held list returning Relay id "2".
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let mut events = fixture.client.0.events.subscribe();
+
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+
+            // Wait until the failed LAN dial has completed and settled into waiting for the list.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !overview_task.is_finished(),
+                "waiting overview must stay open until held list settles"
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+            while let Ok(ev) = events.try_recv() {
+                assert!(
+                    !(ev.name == "remote/connection" && ev.payload["state"] == "offline"),
+                    "must not emit offline before held list settles: {ev:?}"
+                );
+            }
+
+            // Release list -> Relay "2" is dialed once without backoff and original overview succeeds.
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("original overview must succeed after list adds Relay id")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1,
+                "unreachable LAN must not be redialed when list adds a new Relay target"
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before + 1
+            );
+            assert_eq!(
+                fixture
+                    .service
+                    .relay_opened_ids
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .map(String::as_str),
+                Some("2")
+            );
+        }
+
+        // Subcase B: Outdated saved Relay id ("99") + unreachable LAN + held list returning "2".
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            {
+                let mut cached = fixture.client.0.cached.lock().await;
+                let mut outdated_host = fixture.service.hosts.lock().unwrap()[0].clone();
+                outdated_host.relay_host_id = Some("99".into());
+                let keys = cached.keys.clone().unwrap();
+                cached
+                    .local
+                    .update("https://relay.invalid", &[outdated_host], &keys);
+                fixture.client.save_directory(&mut cached).await.unwrap();
+            }
+            fixture.client.clear_directory().await;
+
+            fixture
+                .service
+                .relay_missing_ids
+                .lock()
+                .unwrap()
+                .insert("99".into());
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            fixture.service.relay_opened_ids.lock().unwrap().clear();
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let mut events = fixture.client.0.events.subscribe();
+
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.relay_opened_ids.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                *fixture.service.relay_opened_ids.lock().unwrap(),
+                vec!["99".to_owned()]
+            );
+            assert!(
+                !overview_task.is_finished(),
+                "outdated saved Relay id failure must wait for held list"
+            );
+            while let Ok(ev) = events.try_recv() {
+                assert!(
+                    !(ev.name == "remote/connection" && ev.payload["state"] == "offline"),
+                    "must not emit offline before held list settles: {ev:?}"
+                );
+            }
+
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("original overview must succeed after list updates Relay id to 2")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            assert_eq!(
+                *fixture.service.relay_opened_ids.lock().unwrap(),
+                vec!["99".to_owned(), "2".to_owned()]
+            );
+        }
+
+        // Subcase C: No saved Relay id + unreachable LAN + held list that adds nothing ->
+        // no offline event before release, then caller gets today's error once.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            fixture.service.hosts.lock().unwrap().clear();
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let mut events = fixture.client.0.events.subscribe();
+
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!overview_task.is_finished());
+            while let Ok(ev) = events.try_recv() {
+                assert!(
+                    !(ev.name == "remote/connection" && ev.payload["state"] == "offline"),
+                    "must not emit offline before release"
+                );
+            }
+
+            gate.release();
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                err.contains("Local network"),
+                "expected direct dial error after empty list, got: {err}"
+            );
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+            let mut offline_count = 0;
+            while let Ok(ev) = events.try_recv() {
+                if ev.name == "remote/connection" && ev.payload["state"] == "offline" {
+                    offline_count += 1;
+                }
+            }
+            assert_eq!(offline_count, 1, "expected exactly one offline event");
+        }
+
+        // Subcase D: Outdated saved Relay id ("99") + unreachable LAN + held list that adds
+        // nothing (computer omitted) -> no extra dial of "99", caller gets error once.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            {
+                let mut cached = fixture.client.0.cached.lock().await;
+                let mut outdated_host = fixture.service.hosts.lock().unwrap()[0].clone();
+                outdated_host.relay_host_id = Some("99".into());
+                let keys = cached.keys.clone().unwrap();
+                cached
+                    .local
+                    .update("https://relay.invalid", &[outdated_host], &keys);
+                fixture.client.save_directory(&mut cached).await.unwrap();
+            }
+            fixture.client.clear_directory().await;
+
+            fixture.service.hosts.lock().unwrap().clear();
+            fixture
+                .service
+                .relay_missing_ids
+                .lock()
+                .unwrap()
+                .insert("99".into());
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            fixture.service.relay_opened_ids.lock().unwrap().clear();
+
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.relay_opened_ids.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!overview_task.is_finished());
+
+            gate.release();
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(!err.is_empty());
+            assert_eq!(
+                *fixture.service.relay_opened_ids.lock().unwrap(),
+                vec!["99".to_owned()],
+                "unchanged outdated Relay id must not be redialed"
+            );
+        }
+
+        // Subcase E: Refresh settles BEFORE a slow direct dial finishes timing out ->
+        // after direct fails, the newly discovered Relay target is still dialed once without backoff.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Release list early (while the 2s LAN dial is still in flight).
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("background list refresh must be registered");
+            gate.release();
+            wait_list_refresh_done(refresh_done).await;
+            // Advance past the 2s LAN timeout; the already-settled refresh supplies Relay "2".
+            tokio::time::advance(Duration::from_secs(2) + Duration::from_millis(50)).await;
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("overview must dial newly discovered Relay after slow direct fails")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before + 1
+            );
+        }
+
+        // Subcase F: Saved Relay id scoped to another origin is NOT dialed on this account;
+        // direct LAN dials immediately and list supplies this account's Relay id.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link_with_origin(true, true, "https://other.invalid");
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            fixture.service.relay_opened_ids.lock().unwrap().clear();
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                fixture.service.relay_opened_ids.lock().unwrap().is_empty(),
+                "Relay id saved for a different origin must not be dialed on this origin"
+            );
+            assert!(!overview_task.is_finished());
+
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                *fixture.service.relay_opened_ids.lock().unwrap(),
+                vec!["2".to_owned()]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_list_errors_rate_limit_offline_and_account_change() {
+        // Subcase A: List failure and timeout keep direct route connected with 5s error cache.
+        for error_msg in [
+            "Could not list computers: internal.",
+            "Could not list computers: timed_out.",
+        ] {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.relay_list_error.lock().unwrap() = Some(error_msg.into());
+            let mut events = fixture.client.0.events.subscribe();
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            let gen_before = fixture
+                .client
+                .active_route(&fixture.host_fp)
+                .unwrap()
+                .generation();
+
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("background list refresh must be registered");
+            gate.release();
+            wait_list_refresh_done(refresh_done).await;
+
+            let route = fixture.client.active_route(&fixture.host_fp).unwrap();
+            assert_eq!(route.generation(), gen_before);
+            assert_eq!(route.active_route(), Some(RouteKind::Lan));
+            while let Ok(ev) = events.try_recv() {
+                if ev.name == "remote/connection" {
+                    assert!(
+                        ev.payload["error"].is_null(),
+                        "background list error must not emit route error: {ev:?}"
+                    );
+                }
+            }
+
+            // Within 5s TTL, computers() hits the cached error without calling service.list again.
+            tokio::time::advance(Duration::from_secs(4)).await;
+            let _ = fixture.client.computers().await;
+            assert_eq!(fixture.service.list_calls.load(Ordering::Relaxed), 1);
+
+            // Past 5s TTL, computers() calls service.list again.
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let _ = fixture.client.computers().await;
+            assert_eq!(fixture.service.list_calls.load(Ordering::Relaxed), 2);
+        }
+
+        // Subcase B: List rate limit (resource_exhausted) keeps direct route up with 60s cache.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.relay_list_error.lock().unwrap() =
+                Some("Could not list computers: resource_exhausted.".into());
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            let gen_before = fixture
+                .client
+                .active_route(&fixture.host_fp)
+                .unwrap()
+                .generation();
+
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("background list refresh must be registered");
+            gate.release();
+            wait_list_refresh_done(refresh_done).await;
+            assert_eq!(
+                fixture
+                    .client
+                    .active_route(&fixture.host_fp)
+                    .unwrap()
+                    .generation(),
+                gen_before
+            );
+
+            // Still cached at 30s (60s rate-limit TTL).
+            tokio::time::advance(Duration::from_secs(30)).await;
+            let _ = fixture.client.computers().await;
+            assert_eq!(fixture.service.list_calls.load(Ordering::Relaxed), 1);
+
+            // Expired past 60s.
+            tokio::time::advance(Duration::from_secs(31)).await;
+            let _ = fixture.client.computers().await;
+            assert_eq!(fixture.service.list_calls.load(Ordering::Relaxed), 2);
+        }
+
+        // Subcase C: Account changes while list is held -> direct route stays connected and
+        // old account's list result is never applied or cached.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            let gen_before = fixture
+                .client
+                .active_route(&fixture.host_fp)
+                .unwrap()
+                .generation();
+
+            // Mutate service response to identify old-account data, then switch accounts.
+            {
+                let mut hosts = fixture.service.hosts.lock().unwrap();
+                hosts[0].name = "Old Account Name".into();
+                hosts[0].relay_host_id = Some("777".into());
+            }
+            fixture.status.send_replace(RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                origin: "https://other-account.invalid".into(),
+                host_id: Some("999".into()),
+                ..Default::default()
+            });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("background list refresh must be registered");
+            gate.release();
+            wait_list_refresh_done(refresh_done).await;
+
+            let route = fixture.client.active_route(&fixture.host_fp).unwrap();
+            assert_eq!(route.generation(), gen_before);
+            assert_eq!(route.active_route(), Some(RouteKind::Lan));
+            assert_eq!(
+                route.relay_host_id, None,
+                "old account Relay id must never be applied to live route"
+            );
+            assert!(
+                fixture.client.0.directory.lock().await.is_none(),
+                "old account list result must never remain cached"
+            );
+            let local_entry = fixture
+                .client
+                .0
+                .cached
+                .lock()
+                .await
+                .local
+                .get(&fixture.host_fp)
+                .cloned()
+                .unwrap();
+            assert_eq!(
+                local_entry.name, "Studio",
+                "old account host name must never overwrite LocalDirectory"
+            );
+            assert_eq!(local_entry.relay, None);
+        }
+
+        // Subcase D: List says computer is offline while direct dial is in flight ->
+        // direct dial still finishes and connects without emitting offline.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            fixture.service.hosts.lock().unwrap()[0].online = false;
+            let direct_entered = Arc::new(tokio::sync::Notify::new());
+            let direct_release = Arc::new(tokio::sync::Notify::new());
+            *fixture.service.direct_open_gate.lock().unwrap() =
+                Some((direct_entered.clone(), direct_release.clone()));
+            let mut events = fixture.client.0.events.subscribe();
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), direct_entered.notified())
+                .await
+                .expect("direct dial must start");
+            // Wait for the background list to complete (including route.mark_offline()) while
+            // the direct dial stays paused.
+            if let Some(refresh_done) = fixture.client.in_flight_list_refresh_rx() {
+                wait_list_refresh_done(refresh_done).await;
+            }
+            assert_eq!(fixture.service.list_calls.load(Ordering::Relaxed), 1);
+
+            direct_release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("direct dial must finish and connect despite offline listing")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture
+                    .client
+                    .active_route(&fixture.host_fp)
+                    .unwrap()
+                    .active_route(),
+                Some(RouteKind::Lan)
+            );
+            while let Ok(ev) = events.try_recv() {
+                assert!(
+                    !(ev.name == "remote/connection" && ev.payload["state"] == "offline"),
+                    "offline listing must not emit offline while direct dial succeeds: {ev:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_relay_rejection_fails_fast_and_wrong_direct_host_falls_back_to_relay() {
+        // Part 1: Final Relay rejection (unknownDevice) while list is held is reported before
+        // the list is released.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            *fixture.service.relay_open_behavior.lock().unwrap() =
+                RelayOpenBehavior::Reject(channel::Reject::UnknownDevice);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("final Relay rejection must be reported before list release")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                err.contains("unknownDevice"),
+                "expected unknownDevice rejection, got: {err}"
+            );
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                0,
+                "rejection must not wait for held list"
+            );
+            gate.release();
+        }
+
+        // Part 2: Different computer answering at direct LAN address is treated as a failed dial
+        // and Relay is tried (both with saved Relay id and with no saved Relay id after release).
+        for with_saved_relay in [true, false] {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(with_saved_relay, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::WrongHostKey;
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+
+            if with_saved_relay {
+                tokio::time::timeout(Duration::from_secs(5), overview_task)
+                    .await
+                    .expect("wrong direct host must fall back to saved Relay while list is held")
+                    .unwrap()
+                    .unwrap();
+                gate.release();
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    !overview_task.is_finished(),
+                    "wrong direct host with no saved Relay must wait for held list"
+                );
+                gate.release();
+                tokio::time::timeout(Duration::from_secs(5), overview_task)
+                    .await
+                    .expect("wrong direct host must fall back to Relay once list settles")
+                    .unwrap()
+                    .unwrap();
+            }
+
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before + 1
+            );
+            assert_eq!(
+                fixture
+                    .client
+                    .active_route(&fixture.host_fp)
+                    .unwrap()
+                    .active_route(),
+                Some(RouteKind::Relay)
+            );
+            assert!(
+                fixture
+                    .client
+                    .keys()
+                    .await
+                    .unwrap()
+                    .0
+                    .contains_key(&fixture.host_fp),
+                "wrong direct host must never remove saved pairing keys"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_turned_off_forgotten_sleep_wake_and_route_change_end_wait() {
+        use runner_core::remote::ComputerRoutePolicy;
+
+        // 1a. Turned off BEFORE opening -> refused without dial or list refresh.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        use_default: true,
+                        order: Vec::new(),
+                        disabled: vec![RouteKind::Lan, RouteKind::Relay],
+                        turned_off: true,
+                    },
+                )
+                .await
+                .unwrap();
+            fixture.client.clear_directory().await;
+
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let list_before = fixture.service.list_calls.load(Ordering::Relaxed);
+            let err = fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err, remote::OUTGOING_TURNED_OFF_ERROR);
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before
+            );
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                list_before
+            );
+        }
+
+        // 1b. Turned off WHILE failed dial waits for held list -> ends wait immediately.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!overview_task.is_finished());
+
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        use_default: true,
+                        order: Vec::new(),
+                        disabled: vec![RouteKind::Lan],
+                        turned_off: true,
+                    },
+                )
+                .await
+                .unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("turning computer off must end refresh wait immediately")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, remote::OUTGOING_TURNED_OFF_ERROR);
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+            gate.release();
+        }
+
+        // 2a. Forgotten BEFORE opening -> refused without any dial.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture
+                .client
+                .forget(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            fixture.client.clear_directory().await;
+
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let err = fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err, "Pair with this computer first.");
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+        }
+
+        // 2b. Forgotten WHILE failed dial waits for held list -> ends wait immediately, no new dial.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!overview_task.is_finished());
+
+            fixture
+                .client
+                .forget(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("forgetting computer must end refresh wait immediately")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, "Remote channel closed");
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+            gate.release();
+        }
+
+        // 3a. Sleeping BEFORE opening -> refused without dial or refresh; wake release still
+        // gates the first direct dial.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let list_before = fixture.service.list_calls.load(Ordering::Relaxed);
+            fixture
+                .signal
+                .enter_sleep(liveness::SleepOrigin::WillSleep, None, None);
+
+            let err = fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err, SLEEPING_ERROR);
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before
+            );
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                list_before
+            );
+
+            // Wake WITHOUT advancing wake_released: first direct dial must wait on wake release.
+            let wake_snap = fixture.signal.enter_wake();
+            let wait_entered = Arc::new(tokio::sync::Notify::new());
+            *fixture
+                .client
+                .0
+                .hooks
+                .wake_release_wait_entered
+                .lock()
+                .unwrap() = Some(wait_entered.clone());
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), wait_entered.notified())
+                .await
+                .expect("direct startup must wait on wake release after wake");
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before,
+                "no direct dial may start before wake_released advances"
+            );
+            assert!(!overview_task.is_finished());
+
+            // Release wake fence -> LAN dials immediately even while relay list stays held.
+            fixture.wake_tx.send_replace(wake_snap.generation);
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("direct LAN must connect once wake_released advances even with held list")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            assert_eq!(
+                fixture.service.list_calls.load(Ordering::Relaxed),
+                list_before
+            );
+            gate.release();
+        }
+
+        // 3b. Sleeping WHILE failed dial waits for held list -> ends wait immediately with
+        // SLEEPING_ERROR and parks cleanly without hanging wait_parked.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!overview_task.is_finished());
+
+            let sleep_deadline = Instant::now() + liveness::SLEEP_CLOSE_BUDGET;
+            let sleep_snap = fixture.signal.enter_sleep(
+                liveness::SleepOrigin::WillSleep,
+                None,
+                Some(sleep_deadline),
+            );
+            let sleep_snapshot = fixture
+                .client
+                .begin_sleep(sleep_snap.generation, sleep_deadline);
+            let summary = fixture
+                .client
+                .wait_parked(sleep_snapshot, sleep_snap.generation, sleep_deadline)
+                .await;
+            assert_eq!(
+                summary.timed_out, 0,
+                "waiting route must park cleanly on sleep"
+            );
+
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("sleep must end refresh wait immediately")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, SLEEPING_ERROR);
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before + 1
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+            gate.release();
+        }
+
+        // 4. Route change (saving a working direct address) WHILE failed dial waits for held list
+        // ends the wait immediately and connects without waiting for the list.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!overview_task.is_finished());
+
+            // Make LAN reachable and update the saved LAN endpoint -> triggers policy_epoch /
+            // user_policy_epoch, ending the refresh wait immediately while list stays held.
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+            fixture.save_lan(&fixture.host_fp, "192.168.1.43").await;
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("route change must end refresh wait and connect while list is still held")
+                .unwrap()
+                .unwrap();
+            assert_eq!(fixture.service.list_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                fixture
+                    .client
+                    .active_route(&fixture.host_fp)
+                    .unwrap()
+                    .active_route(),
+                Some(RouteKind::Lan)
+            );
+            gate.release();
+        }
+
+        // 5. Signing out WHILE failed dial waits for held list ends the wait immediately
+        // without waiting for the old account's list or dialing Relay.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!overview_task.is_finished());
+
+            fixture.status.send_replace(RemoteStatus::default());
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .expect("signing out must end refresh wait immediately")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                err.contains("Local network"),
+                "expected direct dial error after sign-out, got: {err}"
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+            gate.release();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_skips_fast_path_for_relay_only_all_direct_off_and_unpaired() {
+        use runner_core::remote::ComputerRoutePolicy;
+
+        // 1. Relay-only paired computer -> no dial before list release.
+        {
+            let fixture = DualFixture::new(true).await;
+            let (tx, rx) = oneshot::channel();
+            fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+            rx.await.unwrap();
+            let link = fixture.open_link(true, false);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture.client.clear_directory().await;
+
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before,
+                "Relay-only computer must not dial before list release"
+            );
+            assert!(!overview_task.is_finished());
+
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before + 1
+            );
+        }
+
+        // 2. Paired computer with all direct routes switched off (LAN disabled, Relay enabled) ->
+        // no dial before list release.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        use_default: true,
+                        order: Vec::new(),
+                        disabled: vec![RouteKind::Lan],
+                        turned_off: false,
+                    },
+                )
+                .await
+                .unwrap();
+            fixture.client.clear_directory().await;
+
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before,
+                "computer with all direct routes disabled must not dial before list release"
+            );
+            assert!(!overview_task.is_finished());
+
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before + 1
+            );
+        }
+
+        // 3. Unpaired computer -> no dial before list release, returns pairing error after release.
+        {
+            let fixture = DualFixture::new(true).await;
+            fixture.client.clear_directory().await;
+
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+            assert!(!overview_task.is_finished());
+
+            gate.release();
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, "Pair with this computer first.");
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_relay_first_priority_does_not_immediately_replace_healthy_lan_on_refresh(
+    ) {
+        let fixture = DualFixture::new(true).await;
+        fixture.priority_tx.send_replace(vec![
+            RouteKind::Relay,
+            RouteKind::Lan,
+            RouteKind::Tailscale,
+        ]);
+        let link = fixture.open_link(false, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+        fixture.client.clear_directory().await;
+
+        // Start in same-account Connecting state so we can also exercise a same-identity
+        // Connecting -> Connected status update arriving while sync_directory persists Relay id "2".
+        fixture.status.send_modify(|s| {
+            s.state = RemoteState::Connecting { attempt: 1 };
+        });
+
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let gate = TestGate::new();
+        *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(gate.clone());
+
+        let client = fixture.client.clone();
+        let fp = fixture.host_fp.clone();
+        let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+        tokio::time::timeout(Duration::from_secs(5), gate.entered())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), overview_task)
+            .await
+            .expect("LAN must connect while list is held even when Relay is ranked first")
+            .unwrap()
+            .unwrap();
+
+        let route = fixture.client.active_route(&fixture.host_fp).unwrap();
+        assert_eq!(route.active_route(), Some(RouteKind::Lan));
+        let gen_before = route.generation();
+        let attachment = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+            })
+            .await
+            .unwrap();
+
+        let refresh_done = fixture
+            .client
+            .in_flight_list_refresh_rx()
+            .expect("background list refresh must be registered");
+
+        // Hold `writes` on a blocking worker so save_directory pauses after cached.local has
+        // Relay id "2" and before notify_relay_updated() runs, then deliver a same-account
+        // Connecting -> Connected status update. The connected loop must NOT treat a
+        // same-identity status update as a trigger to schedule an immediate Relay probe.
+        let writes = fixture.client.0.writes.clone();
+        let (hold_entered_tx, hold_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_writes_tx, release_writes_rx) = tokio::sync::oneshot::channel();
+        let writes_holder = tokio::task::spawn_blocking(move || {
+            let _guard = writes.lock().unwrap();
+            let _ = hold_entered_tx.send(());
+            let _ = release_writes_rx.blocking_recv();
+        });
+        hold_entered_rx.await.unwrap();
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.service.list_calls.load(Ordering::Relaxed) == 0
+                || fixture.client.0.cached.try_lock().is_ok()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        fixture.status.send_modify(|s| {
+            s.state = RemoteState::Connected {
+                since: chrono::Utc::now(),
+            };
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let _ = release_writes_tx.send(());
+        writes_holder.await.unwrap();
+        wait_list_refresh_done(refresh_done).await;
+
+        // Directory metadata adding Relay id "2" must NOT trigger an immediate Relay dial or
+        // replace the healthy LAN route; normal scheduled probes remain at the 30s delay.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let route_after = fixture.client.active_route(&fixture.host_fp).unwrap();
+        assert_eq!(route_after.relay_host_id.as_deref(), Some("2"));
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before,
+            "directory refresh must not trigger an immediate Relay probe over healthy LAN"
+        );
+        assert_eq!(route_after.generation(), gen_before);
+        assert_eq!(route_after.active_route(), Some(RouteKind::Lan));
+
+        fixture
+            .core
+            .streams
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .send(TerminalFrame::Output {
+                seq: 1,
+                bytes: b"lan-kept-after-relay-discovery".to_vec().into(),
+            })
+            .unwrap();
+        let (attachment, frame) = receive_terminal(attachment).await;
+        assert!(
+            matches!(frame, TerminalFrame::Output { ref bytes, .. } if bytes == b"lan-kept-after-relay-discovery"),
+            "live terminal must stay on LAN without Resync after refresh, got {frame:?}"
+        );
+
+        // Normal scheduled probe still runs once the 30s higher-route probe delay elapses.
+        let mut events = fixture.client.0.events.subscribe();
+        tokio::time::advance(Duration::from_secs(26)).await;
+        fixture.wait_connected(&mut events, RouteKind::Relay).await;
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before + 1
+        );
+        drop(attachment);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_startup_account_change_during_local_resolve_never_leaks_relay_id_or_aliases() {
+        let switch_to_account_b = |fixture: &DualFixture| {
+            let saved_b = Saved {
+                version: 1,
+                origin: "https://account-b.invalid".into(),
+                host_id: "9".into(),
+                relay_url: "wss://account-b.invalid/relay/host".into(),
+                account: remote::RemoteAccount::default(),
+                host_name: "client-b".into(),
+                fingerprint: String::new(),
+                activated: true,
+                claim_expires_at: chrono::Utc::now(),
+                paused: false,
+                stopped: None,
+            };
+            saved_b.save(fixture.root.path()).unwrap();
+            fixture
+                .store
+                .put(
+                    &saved_b.origin,
+                    &serde_json::to_vec(&Secrets {
+                        v: 2,
+                        key: None,
+                        credential: Secret("cred-b".into()),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            fixture.status.send_replace(RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                origin: saved_b.origin,
+                host_id: Some(saved_b.host_id),
+                ..Default::default()
+            });
+        };
+
+        // Part 1: Resolve by fingerprint while Origin A's cached directory row has relay_host_id "2"
+        // and alias "20", then switch to Account B before context_opt() runs. Account A's id and
+        // aliases must never leak onto Account B's route or fallback dial.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.service.hosts.lock().unwrap()[0].relay_host_aliases = vec!["20".into()];
+            fixture.client.computers().await.unwrap();
+            fixture.drop_client_routes();
+
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Refused;
+            fixture.service.relay_opened_ids.lock().unwrap().clear();
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let resolve_gate = TestGate::new();
+            *fixture
+                .client
+                .0
+                .hooks
+                .route_after_local_resolve_gate
+                .lock()
+                .unwrap() = Some(resolve_gate.clone());
+
+            let client = fixture.client.clone();
+            let fp = fixture.host_fp.clone();
+            let overview_task = tokio::spawn(async move { client.overview(fp).await });
+
+            tokio::time::timeout(Duration::from_secs(5), resolve_gate.entered())
+                .await
+                .expect("route() must pause right after local_paired_computer_with_epoch");
+
+            // Switch to Account B where this computer has no Relay row.
+            fixture.service.hosts.lock().unwrap().clear();
+            let list_gate = TestGate::new();
+            *fixture.client.0.hooks.before_list_gate.lock().unwrap() = Some(list_gate.clone());
+            switch_to_account_b(&fixture);
+
+            resolve_gate.release();
+            tokio::time::timeout(Duration::from_secs(5), list_gate.entered())
+                .await
+                .expect("Account B background refresh must start");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.service.lan_opens.load(Ordering::Relaxed) == lan_before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let route = fixture.client.active_route(&fixture.host_fp).unwrap();
+            assert_eq!(
+                route.relay_host_id, None,
+                "Origin A relay_host_id must not leak onto Account B route"
+            );
+            assert!(
+                route.relay_host_aliases.is_empty(),
+                "Origin A aliases must not leak onto Account B route"
+            );
+            assert_eq!(route.relay_origin, None);
+            assert!(fixture.client.active_route("2").is_none());
+            assert!(fixture.client.active_route("20").is_none());
+            assert!(
+                fixture.service.relay_opened_ids.lock().unwrap().is_empty(),
+                "Origin A relay id must never be dialed on Account B"
+            );
+
+            let refresh_done = fixture
+                .client
+                .in_flight_list_refresh_rx()
+                .expect("Account B refresh must be registered");
+            list_gate.release();
+            wait_list_refresh_done(refresh_done).await;
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(err.contains("Local network"));
+            assert!(
+                fixture.service.relay_opened_ids.lock().unwrap().is_empty(),
+                "Origin A relay id must never be dialed on Account B after list settles"
+            );
+        }
+
+        // Part 2: Resolve by Origin A's numeric Relay id ("2"), then switch to Account B before
+        // publishing -> must reject with account-changed error and zero dials.
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.client.computers().await.unwrap();
+            fixture.drop_client_routes();
+
+            let lan_before = fixture.service.lan_opens.load(Ordering::Relaxed);
+            let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+            let resolve_gate = TestGate::new();
+            *fixture
+                .client
+                .0
+                .hooks
+                .route_after_local_resolve_gate
+                .lock()
+                .unwrap() = Some(resolve_gate.clone());
+
+            let client = fixture.client.clone();
+            let overview_task = tokio::spawn(async move { client.overview("2".into()).await });
+
+            tokio::time::timeout(Duration::from_secs(5), resolve_gate.entered())
+                .await
+                .unwrap();
+            switch_to_account_b(&fixture);
+
+            resolve_gate.release();
+            let err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, "The signed-in computer changed; try again.");
+            assert_eq!(
+                fixture.service.lan_opens.load(Ordering::Relaxed),
+                lan_before
+            );
+            assert_eq!(
+                fixture.service.relay_opens.load(Ordering::Relaxed),
+                relay_before
+            );
+        }
     }
 }
