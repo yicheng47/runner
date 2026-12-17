@@ -161,7 +161,15 @@ jobs:
 
       - name: Test
         if: matrix.kind == 'test'
-        run: cargo nextest run --locked --workspace --no-fail-fast --profile ci --cargo-profile ci --timings
+        # Keep external dependency profiles identical to the warm cache.
+        run: >-
+          cargo nextest run --locked --workspace --no-fail-fast --profile ci --cargo-profile ci --timings
+          --config profile.ci.package.runner-app.debug=0
+          --config profile.ci.package.runner-daemon.debug=0
+          --config profile.ci.package.runner-core.debug=0
+          --config profile.ci.package.runner-terminal.debug=0
+          --config profile.ci.package.runner-cli.debug=0
+          --config profile.ci.package.ghostty-vt-sys.debug=0
 
       - name: Report ghostty-vt-sys static archive
         if: matrix.kind == 'test'
