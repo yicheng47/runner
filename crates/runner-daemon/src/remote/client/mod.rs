@@ -149,6 +149,92 @@ struct Directory {
     expires: Instant,
     computers: Result<Vec<Computer>>,
 }
+impl Directory {
+    fn is_fresh(&self, context: &Context, http_generation: u64, now: Instant) -> bool {
+        self.origin == context.origin
+            && self.host == context.host_id
+            && self.expires > now
+            && (self.computers.is_ok()
+                || is_rate_limited(&self.computers)
+                || self.http_generation == http_generation)
+    }
+}
+struct InFlightListRefresh {
+    id: u64,
+    origin: String,
+    host_id: String,
+    account_epoch: u64,
+    done: watch::Receiver<bool>,
+    unclaimed_tx: Option<watch::Sender<bool>>,
+}
+struct ListRefreshGuard {
+    client: Client,
+    id: u64,
+    done_tx: watch::Sender<bool>,
+}
+impl Drop for ListRefreshGuard {
+    fn drop(&mut self) {
+        let mut slot = self
+            .client
+            .0
+            .list_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|entry| entry.id == self.id) {
+            *slot = None;
+        }
+        drop(slot);
+        self.done_tx.send_replace(true);
+    }
+}
+struct ListRefreshReservation {
+    client: Client,
+    id: u64,
+}
+impl Drop for ListRefreshReservation {
+    fn drop(&mut self) {
+        let unclaimed_tx = {
+            let mut slot = self
+                .client
+                .0
+                .list_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.id == self.id && entry.unclaimed_tx.is_some())
+            {
+                slot.take().and_then(|entry| entry.unclaimed_tx)
+            } else {
+                None
+            }
+        };
+        if let Some(done_tx) = unclaimed_tx {
+            done_tx.send_replace(true);
+        }
+    }
+}
+enum ListRefreshClaim {
+    Guard(ListRefreshGuard),
+    None,
+    AlreadyHandled,
+}
+enum BackgroundRefreshPlan {
+    None,
+    Existing(watch::Receiver<bool>),
+    Spawn {
+        reservation: ListRefreshReservation,
+        done_rx: watch::Receiver<bool>,
+    },
+}
+impl BackgroundRefreshPlan {
+    fn receiver(&self) -> Option<watch::Receiver<bool>> {
+        match self {
+            Self::None => None,
+            Self::Existing(rx) | Self::Spawn { done_rx: rx, .. } => Some(rx.clone()),
+        }
+    }
+}
 #[derive(Default)]
 struct Cached {
     identity: (String, Option<String>, bool),
@@ -287,6 +373,7 @@ pub(super) struct ClientTestHooks {
     pub direct_probe_log_observer: StdMutex<Option<DirectProbeLogObserver>>,
     pub test_endpoint_before_open_gate: StdMutex<Option<Arc<TestGate>>>,
     pub test_endpoint_before_save_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub route_after_local_resolve_gate: StdMutex<Option<Arc<TestGate>>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -354,6 +441,9 @@ struct Inner {
     clock: Clock,
     service: tokio::sync::OnceCell<Arc<dyn Service>>,
     directory: Mutex<Option<Directory>>,
+    list_refresh: StdMutex<Option<InFlightListRefresh>>,
+    next_list_refresh_id: AtomicU64,
+    account_epoch: AtomicU64,
     cached: Mutex<Cached>,
     routes: StdMutex<HashMap<String, route::Handle>>,
     diagnostics: StdMutex<DirectDiagnostics>,
@@ -439,6 +529,9 @@ impl Client {
             writes: Default::default(),
             service: Default::default(),
             directory: Mutex::new(None),
+            list_refresh: StdMutex::new(None),
+            next_list_refresh_id: AtomicU64::new(1),
+            account_epoch: AtomicU64::new(0),
             cached: Mutex::new(Cached {
                 local: initial_local,
                 ..Default::default()
@@ -469,6 +562,7 @@ impl Client {
                 let mut cached = inner.cached.lock().await;
                 let changed = cached.synchronize(&current);
                 if changed {
+                    inner.account_epoch.fetch_add(1, Ordering::AcqRel);
                     {
                         let mut routes = inner.routes.lock().unwrap_or_else(|e| e.into_inner());
                         reconcile_routes_after_account_change(&mut routes, &cached.local);
@@ -1221,6 +1315,7 @@ impl Client {
         let mut cached = self.0.cached.lock().await;
         let current = self.0.status.borrow().clone();
         if cached.synchronize(&current) {
+            self.0.account_epoch.fetch_add(1, Ordering::AcqRel);
             let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
             reconcile_routes_after_account_change(&mut routes, &cached.local);
         }
@@ -1468,26 +1563,216 @@ impl Client {
         *self.0.directory.lock().await = None;
     }
 
+    #[cfg(test)]
+    pub(super) fn in_flight_list_refresh_rx(&self) -> Option<watch::Receiver<bool>> {
+        self.0
+            .list_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|entry| entry.done.clone())
+    }
+
+    fn is_list_refresh_reservation_pending(&self, id: u64) -> bool {
+        self.0
+            .list_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|entry| entry.id == id && entry.unclaimed_tx.is_some())
+    }
+
+    fn claim_or_register_list_refresh(
+        &self,
+        context: &Context,
+        account_epoch: u64,
+        reserved_id: Option<u64>,
+    ) -> ListRefreshClaim {
+        let (claim, prev_unclaimed) = {
+            let mut slot = self
+                .0
+                .list_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = reserved_id {
+                let claim = match slot.as_mut() {
+                    Some(entry)
+                        if entry.id == id
+                            && entry.origin == context.origin
+                            && entry.host_id == context.host_id
+                            && entry.account_epoch == account_epoch
+                            && !*entry.done.borrow() =>
+                    {
+                        if let Some(done_tx) = entry.unclaimed_tx.take() {
+                            ListRefreshClaim::Guard(ListRefreshGuard {
+                                client: self.clone(),
+                                id,
+                                done_tx,
+                            })
+                        } else {
+                            ListRefreshClaim::AlreadyHandled
+                        }
+                    }
+                    _ => ListRefreshClaim::AlreadyHandled,
+                };
+                (claim, None)
+            } else if let Some(existing) = slot.as_mut().filter(|existing| {
+                existing.origin == context.origin
+                    && existing.host_id == context.host_id
+                    && existing.account_epoch == account_epoch
+                    && !*existing.done.borrow()
+            }) {
+                if let Some(done_tx) = existing.unclaimed_tx.take() {
+                    (
+                        ListRefreshClaim::Guard(ListRefreshGuard {
+                            client: self.clone(),
+                            id: existing.id,
+                            done_tx,
+                        }),
+                        None,
+                    )
+                } else {
+                    (ListRefreshClaim::None, None)
+                }
+            } else {
+                let id = self.0.next_list_refresh_id.fetch_add(1, Ordering::Relaxed);
+                let (done_tx, done_rx) = watch::channel(false);
+                let prev = slot.replace(InFlightListRefresh {
+                    id,
+                    origin: context.origin.clone(),
+                    host_id: context.host_id.clone(),
+                    account_epoch,
+                    done: done_rx,
+                    unclaimed_tx: None,
+                });
+                (
+                    ListRefreshClaim::Guard(ListRefreshGuard {
+                        client: self.clone(),
+                        id,
+                        done_tx,
+                    }),
+                    prev.and_then(|entry| entry.unclaimed_tx),
+                )
+            }
+        };
+        if let Some(done_tx) = prev_unclaimed {
+            done_tx.send_replace(true);
+        }
+        claim
+    }
+
+    fn prepare_background_list_refresh(&self, context: &Context) -> BackgroundRefreshPlan {
+        if self.0.cancel.is_cancelled() {
+            return BackgroundRefreshPlan::None;
+        }
+        let account_epoch = self.0.account_epoch.load(Ordering::Acquire);
+        let (plan, prev_unclaimed) = {
+            let mut slot = self
+                .0
+                .list_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = slot.as_ref() {
+                if existing.origin == context.origin
+                    && existing.host_id == context.host_id
+                    && existing.account_epoch == account_epoch
+                    && !*existing.done.borrow()
+                {
+                    return BackgroundRefreshPlan::Existing(existing.done.clone());
+                }
+            }
+            let http_generation = self.0.http.generation();
+            if let Ok(cache) = self.0.directory.try_lock() {
+                if cache
+                    .as_ref()
+                    .is_some_and(|entry| entry.is_fresh(context, http_generation, Instant::now()))
+                {
+                    return BackgroundRefreshPlan::None;
+                }
+            }
+            let id = self.0.next_list_refresh_id.fetch_add(1, Ordering::Relaxed);
+            let (done_tx, done_rx) = watch::channel(false);
+            let prev = slot.replace(InFlightListRefresh {
+                id,
+                origin: context.origin.clone(),
+                host_id: context.host_id.clone(),
+                account_epoch,
+                done: done_rx.clone(),
+                unclaimed_tx: Some(done_tx),
+            });
+            (
+                BackgroundRefreshPlan::Spawn {
+                    reservation: ListRefreshReservation {
+                        client: self.clone(),
+                        id,
+                    },
+                    done_rx,
+                },
+                prev.and_then(|entry| entry.unclaimed_tx),
+            )
+        };
+        if let Some(done_tx) = prev_unclaimed {
+            done_tx.send_replace(true);
+        }
+        plan
+    }
+
+    fn launch_background_list_refresh(&self, plan: BackgroundRefreshPlan) {
+        let BackgroundRefreshPlan::Spawn { reservation, .. } = plan else {
+            return;
+        };
+        let client = self.clone();
+        let cancel = self.0.cancel.clone();
+        tokio::spawn(async move {
+            let reservation = reservation;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = client.computers_inner(Some(reservation.id)) => {}
+            }
+        });
+    }
+
     pub async fn computers(&self) -> Result<Vec<Computer>> {
+        self.computers_inner(None).await
+    }
+
+    async fn computers_inner(&self, reserved_id: Option<u64>) -> Result<Vec<Computer>> {
+        if let Some(id) = reserved_id {
+            if !self.is_list_refresh_reservation_pending(id) {
+                return Ok(Vec::new());
+            }
+        }
         if self.is_sleeping() {
             return Err(SLEEPING_ERROR.into());
         }
         self.wait_for_wake_release().await?;
         let context = self.context_opt().await?;
         let (origin, mut computers) = if let Some(context) = context {
+            let start_epoch = self.0.account_epoch.load(Ordering::Acquire);
             let mut cache = self.0.directory.lock().await;
             let generation = self.0.http.generation();
-            let cached_entry = cache.as_ref().filter(|entry| {
-                entry.origin == context.origin
-                    && entry.host == context.host_id
-                    && entry.expires > Instant::now()
-                    && (entry.computers.is_ok()
-                        || is_rate_limited(&entry.computers)
-                        || entry.http_generation == generation)
-            });
+            let cached_entry = cache
+                .as_ref()
+                .filter(|entry| entry.is_fresh(&context, generation, Instant::now()));
+            let mut _refresh_guard = None;
             let relay_result = match cached_entry {
-                Some(entry) => entry.computers.clone(),
+                Some(entry) => {
+                    if let Some(id) = reserved_id {
+                        match self.claim_or_register_list_refresh(&context, start_epoch, Some(id)) {
+                            ListRefreshClaim::Guard(guard) => _refresh_guard = Some(guard),
+                            ListRefreshClaim::AlreadyHandled => return Ok(Vec::new()),
+                            ListRefreshClaim::None => {}
+                        }
+                    }
+                    entry.computers.clone()
+                }
                 None => {
+                    match self.claim_or_register_list_refresh(&context, start_epoch, reserved_id) {
+                        ListRefreshClaim::Guard(guard) => _refresh_guard = Some(guard),
+                        ListRefreshClaim::AlreadyHandled => return Ok(Vec::new()),
+                        ListRefreshClaim::None => {}
+                    }
                     #[cfg(test)]
                     {
                         let gate = self
@@ -1511,7 +1796,14 @@ impl Client {
                     let after_generation = self.0.http.generation();
                     let rate_limited = is_rate_limited(&computers);
                     let delay = if rate_limited { 60 } else { 5 };
-                    if computers.is_ok() || rate_limited || after_generation == generation {
+                    let current_status = self.0.status.borrow().clone();
+                    let same_account = self.0.account_epoch.load(Ordering::Acquire) == start_epoch
+                        && signed_in(&current_status)
+                        && current_status.origin == context.origin
+                        && current_status.host_id.as_deref() == Some(context.host_id.as_str());
+                    if same_account
+                        && (computers.is_ok() || rate_limited || after_generation == generation)
+                    {
                         *cache = Some(Directory {
                             origin: context.origin.clone(),
                             host: context.host_id.clone(),
@@ -1527,7 +1819,8 @@ impl Client {
             };
             drop(cache);
             let mut cached = self.cached().await;
-            if cached.identity.0 != context.origin
+            if self.0.account_epoch.load(Ordering::Acquire) != start_epoch
+                || cached.identity.0 != context.origin
                 || cached.identity.1.as_ref() != Some(&context.host_id)
                 || !cached.identity.2
             {
@@ -1562,7 +1855,7 @@ impl Client {
                                     route.cancel.cancel();
                                     continue;
                                 }
-                                route.notify_policy_changed();
+                                route.notify_relay_updated();
                             }
                             route.relay_host_aliases = if computer.relay_host_id.is_some() {
                                 computer.relay_host_aliases.clone()
@@ -1670,6 +1963,12 @@ impl Client {
     }
 
     async fn local_paired_computer(&self, id: &str) -> Result<Computer> {
+        self.local_paired_computer_with_epoch(id)
+            .await
+            .map(|(computer, _)| computer)
+    }
+
+    async fn local_paired_computer_with_epoch(&self, id: &str) -> Result<(Computer, u64)> {
         let cached_relay = self.0.directory.try_lock().ok().and_then(|cache| {
             cache.as_ref().and_then(|entry| {
                 entry
@@ -1681,6 +1980,13 @@ impl Client {
         });
         let mut cached = self.cached().await;
         let keys = self.load_keys(&mut cached).await?;
+        let current = self.0.status.borrow().clone();
+        if cached.synchronize(&current) {
+            self.0.account_epoch.fetch_add(1, Ordering::AcqRel);
+            let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+            reconcile_routes_after_account_change(&mut routes, &cached.local);
+        }
+        let account_epoch = self.0.account_epoch.load(Ordering::Acquire);
         let origin = cached.identity.0.clone();
         let origin_opt = (cached.identity.2 && !origin.is_empty()).then_some(origin.as_str());
         let mut list = match cached_relay {
@@ -1719,7 +2025,7 @@ impl Client {
         if !computer.paired || !keys.0.contains_key(&computer.fingerprint) {
             return Err("Pair with this computer first.".into());
         }
-        Ok(computer)
+        Ok((computer, account_epoch))
     }
 
     async fn resolve_paired_computer(&self, id: &str) -> Result<Computer> {
@@ -1855,7 +2161,7 @@ impl Client {
         if let Some(old) = routes.remove(&computer.fingerprint) {
             old.cancel.cancel();
         }
-        let route = route::spawn(self.clone(), computer, context, None, None);
+        let route = route::spawn(self.clone(), computer, context, None, None, None);
         routes.insert(route.fingerprint.clone(), route);
     }
 
@@ -3426,6 +3732,7 @@ impl Client {
                         pending_higher: None,
                     }),
                     None,
+                    None,
                 );
                 routes.insert(handle.fingerprint.clone(), handle);
                 drop(state);
@@ -3489,32 +3796,123 @@ impl Client {
             }
             return Ok(route);
         }
-        if let Ok(local) = self.local_paired_computer(id).await {
-            if local.is_turned_off() {
-                return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
-            }
+        let mut local_opt = self.local_paired_computer_with_epoch(id).await.ok();
+        if local_opt.as_ref().is_some_and(|(c, _)| c.is_turned_off()) {
+            return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
         }
         if self.is_sleeping() {
             return Err(SLEEPING_ERROR.into());
         }
-        let computer = self.computer(id).await?;
+        if self.is_fenced() {
+            self.wait_for_wake_release().await?;
+            drop(self.cached().await);
+            if let Some(route) = self.active_route(id) {
+                if self.is_computer_turned_off(&route.fingerprint).await {
+                    return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
+                }
+                return Ok(route);
+            }
+            local_opt = self.local_paired_computer_with_epoch(id).await.ok();
+            if local_opt.as_ref().is_some_and(|(c, _)| c.is_turned_off()) {
+                return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
+            }
+        }
+        let (mut computer, from_local, mut local_epoch) =
+            match local_opt.filter(|(local, _)| has_enabled_direct_route(local)) {
+                Some((local, epoch)) => (local, true, epoch),
+                None => (self.computer(id).await?, false, 0),
+            };
         if computer.is_turned_off() {
             return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
         }
-        let context = self.context_opt().await?;
-        let has_any_route = computer.lan_endpoint.is_some()
-            || computer.tailscale_endpoint.is_some()
-            || (context.is_some() && computer.relay_host_id.is_some());
-        let next_relay_origin = computer
-            .relay_host_id
-            .as_ref()
-            .and_then(|_| context.as_ref().map(|c| c.origin.clone()));
+        #[cfg(test)]
+        if from_local {
+            let gate = self
+                .0
+                .hooks
+                .route_after_local_resolve_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+        }
+        let mut context = self.context_opt().await?;
+        if from_local {
+            let cached = self.cached().await;
+            if cached
+                .keys
+                .as_ref()
+                .is_some_and(|keys| !keys.0.contains_key(&computer.fingerprint))
+            {
+                return Err("Pair with this computer first.".into());
+            }
+            if cached.local.is_turned_off(&computer.fingerprint) {
+                return Err(remote::OUTGOING_TURNED_OFF_ERROR.into());
+            }
+            let current_epoch = self.0.account_epoch.load(Ordering::Acquire);
+            if current_epoch != local_epoch {
+                if id.parse::<u64>().is_ok() {
+                    return Err("The signed-in computer changed; try again.".into());
+                }
+                computer.relay_host_id = None;
+                computer.relay_host_aliases.clear();
+                local_epoch = current_epoch;
+            }
+            if context.as_ref().is_some_and(|ctx| {
+                !cached.identity.2
+                    || cached.identity.0 != ctx.origin
+                    || cached.identity.1.as_deref() != Some(ctx.host_id.as_str())
+            }) {
+                context = None;
+            }
+            if let Some(ctx) = &context {
+                if computer.relay_host_id.is_none() {
+                    if let Some(saved_id) = cached
+                        .local
+                        .relay_id_for_origin(&computer.fingerprint, &ctx.origin)
+                    {
+                        computer.relay_host_id = Some(saved_id.to_owned());
+                    }
+                }
+            } else {
+                computer.relay_host_id = None;
+                computer.relay_host_aliases.clear();
+            }
+        }
+        let has_direct = computer.lan_endpoint.is_some() || computer.tailscale_endpoint.is_some();
+        let has_any_route = has_direct || (context.is_some() && computer.relay_host_id.is_some());
         let route = {
             let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+            if from_local {
+                let current_status = self.0.status.borrow();
+                let same_epoch = self.0.account_epoch.load(Ordering::Acquire) == local_epoch;
+                let ctx_matches = same_epoch
+                    && context.as_ref().is_some_and(|ctx| {
+                        signed_in(&current_status)
+                            && current_status.origin == ctx.origin
+                            && current_status.host_id.as_deref() == Some(ctx.host_id.as_str())
+                    });
+                if !ctx_matches {
+                    if id.parse::<u64>().is_ok() {
+                        return Err("The signed-in computer changed; try again.".into());
+                    }
+                    context = None;
+                    computer.relay_host_id = None;
+                    computer.relay_host_aliases.clear();
+                }
+            }
+            let next_relay_origin = computer
+                .relay_host_id
+                .as_ref()
+                .and_then(|_| context.as_ref().map(|c| c.origin.clone()));
             if let Some(route) = routes.get(&computer.fingerprint).filter(|r| {
                 !r.cancel.is_cancelled()
-                    && r.relay_host_id == computer.relay_host_id
-                    && r.relay_origin == next_relay_origin
+                    && (from_local
+                        || has_direct
+                        || (r.relay_host_id == computer.relay_host_id
+                            && r.relay_origin == next_relay_origin))
             }) {
                 return Ok(route.clone());
             }
@@ -3530,10 +3928,20 @@ impl Client {
             if self.is_fenced() {
                 return Err(SLEEPING_ERROR.into());
             }
-            let route = route::spawn(self.clone(), computer, context, None, None);
+            let refresh_plan = if from_local {
+                context.as_ref().map_or(BackgroundRefreshPlan::None, |ctx| {
+                    self.prepare_background_list_refresh(ctx)
+                })
+            } else {
+                BackgroundRefreshPlan::None
+            };
+            let initial_refresh = refresh_plan.receiver();
+            let route = route::spawn(self.clone(), computer, context, None, None, initial_refresh);
             routes.insert(route.fingerprint.clone(), route.clone());
-            route
+            (route, refresh_plan)
         };
+        let (route, refresh_plan) = route;
+        self.launch_background_list_refresh(refresh_plan);
         #[cfg(test)]
         {
             let gate = self
@@ -3615,7 +4023,7 @@ impl Client {
                             old.cancel.cancel();
                         }
                         let route =
-                            route::spawn(self.clone(), computer, context, None, Some(owner));
+                            route::spawn(self.clone(), computer, context, None, Some(owner), None);
                         routes.insert(route.fingerprint.clone(), route);
                         None
                     }
@@ -3629,12 +4037,13 @@ impl Client {
         if self.is_sleeping() {
             let context = self.context_opt().await?;
             let mut computer = if let Some(ctx) = &context {
-                let cache = self.0.directory.lock().await;
-                cache
-                    .as_ref()
-                    .filter(|entry| entry.origin == ctx.origin && entry.host == ctx.host_id)
-                    .and_then(|entry| entry.computers.as_ref().ok())
-                    .and_then(|list| list.iter().find(|c| matches_computer(c, &id)).cloned())
+                self.0.directory.try_lock().ok().and_then(|cache| {
+                    cache
+                        .as_ref()
+                        .filter(|entry| entry.origin == ctx.origin && entry.host == ctx.host_id)
+                        .and_then(|entry| entry.computers.as_ref().ok())
+                        .and_then(|list| list.iter().find(|c| matches_computer(c, &id)).cloned())
+                })
             } else {
                 None
             };
@@ -3667,7 +4076,8 @@ impl Client {
                     if let Some(old) = routes.remove(&computer.fingerprint) {
                         old.cancel.cancel();
                     }
-                    let route = route::spawn(self.clone(), computer, context, None, Some(owner));
+                    let route =
+                        route::spawn(self.clone(), computer, context, None, Some(owner), None);
                     routes.insert(route.fingerprint.clone(), route);
                     None
                 }
@@ -3807,6 +4217,19 @@ impl Client {
             .map_err(|error| error.message)
     }
 }
+fn has_enabled_direct_route(computer: &Computer) -> bool {
+    if computer.is_turned_off() {
+        return false;
+    }
+    let disabled = computer
+        .route_override
+        .as_ref()
+        .map(|p| p.disabled.as_slice())
+        .unwrap_or(&[]);
+    (computer.lan_endpoint.is_some() && !disabled.contains(&RouteKind::Lan))
+        || (computer.tailscale_endpoint.is_some() && !disabled.contains(&RouteKind::Tailscale))
+}
+
 fn matches_computer(computer: &Computer, id: &str) -> bool {
     !computer.is_self && (computer.id == id || computer.matches_relay_id(id))
 }

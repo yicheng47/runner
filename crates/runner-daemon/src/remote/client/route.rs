@@ -365,6 +365,7 @@ pub(super) struct Handle {
     pub features: Arc<std::sync::Mutex<Vec<String>>>,
     pub handoff: Arc<StdMutex<RouteHandoff>>,
     policy_epoch_tx: watch::Sender<u64>,
+    user_policy_epoch: Arc<AtomicU64>,
     parked_tx: Arc<watch::Sender<u64>>,
     power_rx: watch::Receiver<liveness::PowerSnapshot>,
     wake_released_rx: watch::Receiver<u64>,
@@ -418,7 +419,18 @@ impl Handle {
         self.policy_epoch_tx.subscribe()
     }
 
+    pub(super) fn user_policy_epoch(&self) -> u64 {
+        self.user_policy_epoch.load(Ordering::Acquire)
+    }
+
     pub(super) fn notify_policy_changed(&self) {
+        if !self.cancel.is_cancelled() {
+            self.user_policy_epoch.fetch_add(1, Ordering::AcqRel);
+            self.policy_epoch_tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    pub(super) fn notify_relay_updated(&self) {
         if !self.cancel.is_cancelled() {
             self.policy_epoch_tx.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -819,6 +831,7 @@ pub(super) fn spawn(
     context: Option<Context>,
     initial: Option<InitialRoute>,
     initial_follower: Option<u64>,
+    initial_refresh: Option<watch::Receiver<bool>>,
 ) -> Handle {
     let (tx, rx) = mpsc::channel(32);
     let (input, inputs) = mpsc::unbounded_channel();
@@ -858,6 +871,7 @@ pub(super) fn spawn(
             snapshotted_gen: None,
         })),
         policy_epoch_tx: watch::channel(0).0,
+        user_policy_epoch: Arc::new(AtomicU64::new(0)),
         parked_tx: Arc::new(parked_tx),
         power_rx: client.subscribe_power(),
         wake_released_rx: client.subscribe_wake_released(),
@@ -887,6 +901,7 @@ pub(super) fn spawn(
             inputs,
             initial,
             followers,
+            initial_refresh,
         )
         .await;
         task.ready.store(false, Ordering::Release);
@@ -1182,6 +1197,7 @@ struct ConnectFailure {
     fatal: bool,
     stop_plan: bool,
     has_direct: bool,
+    attempted_relay: Option<Box<DialTarget>>,
 }
 impl From<String> for ConnectFailure {
     fn from(message: String) -> Self {
@@ -1195,6 +1211,7 @@ impl From<String> for ConnectFailure {
             fatal,
             stop_plan: fatal,
             has_direct: false,
+            attempted_relay: None,
         }
     }
 }
@@ -1387,6 +1404,7 @@ async fn connect_one_route(
                     fatal: false,
                     stop_plan: false,
                     has_direct: true,
+                    attempted_relay: None,
                     message: if kind == DirectProbeFailureKind::TimedOut {
                         direct_route_timed_out(route).into()
                     } else {
@@ -1409,6 +1427,7 @@ async fn connect_one_route(
                 // remaining routes in the plan (such as LAN or Tailscale) to be tried.
                 stop_plan: false,
                 has_direct: false,
+                attempted_relay: None,
                 message: f.message,
             });
         }
@@ -1447,6 +1466,7 @@ async fn connect_one_route(
                     fatal: false,
                     stop_plan: false,
                     has_direct: true,
+                    attempted_relay: None,
                 });
             }
             remaining
@@ -1542,6 +1562,7 @@ async fn connect_one_route(
                     fatal: false,
                     stop_plan: false,
                     has_direct: true,
+                    attempted_relay: None,
                 })
             } else {
                 ConnectOutcome::Failed(ConnectFailure::from(error.message))
@@ -2009,6 +2030,60 @@ async fn race_direct_and_optional_relay(
     }
 }
 
+async fn load_connect_credentials(
+    client: &Client,
+    fingerprint: &str,
+) -> Result<(Arc<remote::HostKey>, Arc<[u8]>, Arc<dyn Service>)> {
+    let keys = client.keys().await?;
+    let Some(key) = keys.0.get(fingerprint) else {
+        return Err("Pair with this computer first.".into());
+    };
+    if remote::fingerprint(&key.public) != fingerprint {
+        return Err("The pinned computer key does not match.".into());
+    }
+    let private = remote::HostKey::from_private(&key.private.0).map(Arc::new)?;
+    let public: Arc<[u8]> = Arc::from(key.public.as_slice());
+    let service = client.service().await?;
+    Ok((private, public, service))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_single_target(
+    client: &Client,
+    computer: &Computer,
+    target: &DialTarget,
+    relay_cooldown: &RelayCooldown,
+    cancel: &CancellationToken,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    wake_released_rx: &watch::Receiver<u64>,
+    admitted_sleep_gen: u64,
+) -> ConnectOutcome {
+    let (private, public, service) =
+        match load_connect_credentials(client, &computer.fingerprint).await {
+            Ok(creds) => creds,
+            Err(err) => return ConnectOutcome::Failed(err.into()),
+        };
+    let probe_ctx = DirectProbeContext {
+        fingerprint: computer.fingerprint.clone(),
+        host_name: computer.name.clone(),
+        next_retry_s: HIGHER_ROUTE_PROBE_BACKOFF[0].as_secs(),
+    };
+    connect_one_route(
+        client,
+        &service,
+        &private,
+        &public,
+        target,
+        &probe_ctx,
+        relay_cooldown,
+        cancel,
+        power_rx,
+        wake_released_rx,
+        admitted_sleep_gen,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect(
     client: &Client,
@@ -2021,25 +2096,11 @@ async fn connect(
     wake_released_rx: &watch::Receiver<u64>,
     admitted_sleep_gen: u64,
 ) -> ConnectOutcome {
-    let keys = match client.keys().await {
-        Ok(keys) => keys,
-        Err(err) => return ConnectOutcome::Failed(err.into()),
-    };
-    let Some(key) = keys.0.get(&computer.fingerprint) else {
-        return ConnectOutcome::Failed("Pair with this computer first.".into());
-    };
-    if remote::fingerprint(&key.public) != computer.fingerprint {
-        return ConnectOutcome::Failed("The pinned computer key does not match.".into());
-    }
-    let private = match remote::HostKey::from_private(&key.private.0) {
-        Ok(private) => Arc::new(private),
-        Err(err) => return ConnectOutcome::Failed(err.into()),
-    };
-    let public: Arc<[u8]> = Arc::from(key.public.as_slice());
-    let service = match client.service().await {
-        Ok(service) => service,
-        Err(err) => return ConnectOutcome::Failed(err.into()),
-    };
+    let (private, public, service) =
+        match load_connect_credentials(client, &computer.fingerprint).await {
+            Ok(creds) => creds,
+            Err(err) => return ConnectOutcome::Failed(err.into()),
+        };
     #[cfg(test)]
     {
         let gate = client
@@ -2085,6 +2146,7 @@ async fn connect(
                 fatal: false,
                 stop_plan: false,
                 has_direct: has_direct_in_plan,
+                attempted_relay: None,
             });
         }
         return ConnectOutcome::Failed(ConnectFailure {
@@ -2094,6 +2156,7 @@ async fn connect(
             fatal: false,
             stop_plan: false,
             has_direct: false,
+            attempted_relay: None,
         });
     }
 
@@ -2104,6 +2167,7 @@ async fn connect(
         Some(idx) => (&plan[..idx], Some(&plan[idx]), &plan[idx + 1..]),
         None => (&plan[..], None, &[][..]),
     };
+    let attempted_relay = relay_target.cloned().map(Box::new);
 
     let mut last_failure: Option<ConnectFailure> = None;
     let mut fresh_relay_after: Option<Duration> = None;
@@ -2135,6 +2199,7 @@ async fn connect(
             if let Some(mut failure) = failure {
                 if failure.stop_plan {
                     failure.has_direct = has_direct_in_plan;
+                    failure.attempted_relay = attempted_relay;
                     return ConnectOutcome::Failed(failure);
                 }
                 last_failure = Some(failure);
@@ -2177,9 +2242,11 @@ async fn connect(
         fatal: false,
         stop_plan: false,
         has_direct: has_direct_in_plan,
+        attempted_relay: None,
     });
     failure.relay_after = None;
     failure.has_direct = has_direct_in_plan;
+    failure.attempted_relay = attempted_relay;
     if has_direct_in_plan {
         failure.after = None;
         if !failure.stop_plan {
@@ -3003,6 +3070,142 @@ async fn next_command(
     }
 }
 
+fn status_identity(status: &RemoteStatus) -> (String, Option<String>, bool) {
+    (
+        status.origin.clone(),
+        status.host_id.clone(),
+        signed_in(status),
+    )
+}
+
+fn account_matches_context(context: Option<&Context>, current: &RemoteStatus) -> bool {
+    match context {
+        Some(ctx) => {
+            signed_in(current)
+                && current.origin == ctx.origin
+                && current.host_id.as_deref() == Some(ctx.host_id.as_str())
+        }
+        None => !signed_in(current),
+    }
+}
+
+enum InitialRefreshWait {
+    Settled,
+    RetryNow,
+    TurnedOff,
+    AccountChanged,
+    Power(liveness::PowerSnapshot),
+    Exit,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_initial_list_refresh(
+    client: &Client,
+    fingerprint: &str,
+    context: Option<&Context>,
+    handle: &Handle,
+    refresh_rx: &mut watch::Receiver<bool>,
+    user_epoch_before: u64,
+    applied_sleep_gen: u64,
+    status: &mut watch::Receiver<RemoteStatus>,
+    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
+    route_priority: &mut watch::Receiver<Vec<RouteKind>>,
+    policy_epoch: &mut watch::Receiver<u64>,
+    commands: &mut mpsc::Receiver<QueuedCommand>,
+    pending_wake_commands: &mut VecDeque<QueuedCommand>,
+    followers: &mut HashSet<u64>,
+    terminals: &mut terminal::Terminals,
+) -> InitialRefreshWait {
+    loop {
+        if handle.cancel.is_cancelled() {
+            return InitialRefreshWait::Exit;
+        }
+        let snap = *power_rx.borrow_and_update();
+        if snap.sleeping || snap.last_sleep_gen > applied_sleep_gen {
+            return InitialRefreshWait::Power(snap);
+        }
+        if client.is_computer_turned_off(fingerprint).await {
+            return InitialRefreshWait::TurnedOff;
+        }
+        let current = status.borrow_and_update().clone();
+        if route_account_abandoned(client, fingerprint, context, &current).await {
+            return InitialRefreshWait::Exit;
+        }
+        if !account_matches_context(context, &current) {
+            return InitialRefreshWait::AccountChanged;
+        }
+        if handle.user_policy_epoch() != user_epoch_before {
+            return InitialRefreshWait::RetryNow;
+        }
+        if route_priority.has_changed().unwrap_or(false) {
+            let _ = route_priority.borrow_and_update();
+            return InitialRefreshWait::RetryNow;
+        }
+        if *refresh_rx.borrow_and_update() {
+            return InitialRefreshWait::Settled;
+        }
+        tokio::select! {
+            biased;
+            _ = handle.cancel.cancelled() => return InitialRefreshWait::Exit,
+            _ = wait_for_power_change(power_rx) => {}
+            changed = status.changed() => {
+                if changed.is_err() {
+                    return InitialRefreshWait::Exit;
+                }
+            }
+            _ = wait_watch_changed(policy_epoch) => {
+                let _ = policy_epoch.borrow_and_update();
+            }
+            _ = wait_watch_changed(route_priority) => {
+                let _ = route_priority.borrow_and_update();
+                return InitialRefreshWait::RetryNow;
+            }
+            res = refresh_rx.changed() => {
+                if res.is_err() || *refresh_rx.borrow_and_update() {
+                    return InitialRefreshWait::Settled;
+                }
+            }
+            queued = commands.recv(), if pending_wake_commands.is_empty() => {
+                let Some(queued) = queued else {
+                    return InitialRefreshWait::Exit;
+                };
+                match queued.command {
+                    Command::Follow(owner, follow) => {
+                        if follow {
+                            followers.insert(owner);
+                        } else {
+                            followers.remove(&owner);
+                            if followers.is_empty()
+                                && terminals.is_empty()
+                                && pending_wake_commands.is_empty()
+                                && commands.is_empty()
+                            {
+                                return InitialRefreshWait::Exit;
+                            }
+                        }
+                    }
+                    Command::Detach(target, subscriber) => {
+                        terminals.remove(&target, subscriber);
+                        if followers.is_empty()
+                            && terminals.is_empty()
+                            && pending_wake_commands.is_empty()
+                            && commands.is_empty()
+                        {
+                            return InitialRefreshWait::Exit;
+                        }
+                    }
+                    other => {
+                        pending_wake_commands.push_back(QueuedCommand {
+                            command: other,
+                            admitted_sleep_gen: queued.admitted_sleep_gen,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     client: Client,
@@ -3013,6 +3216,7 @@ async fn run(
     mut inputs: mpsc::UnboundedReceiver<Input>,
     mut initial: Option<InitialRoute>,
     mut followers: HashSet<u64>,
+    mut initial_refresh: Option<watch::Receiver<bool>>,
 ) {
     let spawn_relay_fallback: Option<(String, String)> = context
         .as_ref()
@@ -3510,8 +3714,9 @@ async fn run(
                 }
             }
             let skip = skip_next_route.take();
+            let user_epoch_before = handle.user_policy_epoch();
             let mut turned_off_during_dial = false;
-            let connect_outcome = {
+            let mut connect_outcome = {
                 let dial_cancel = handle.cancel.child_token();
                 let dial_fut = connect(
                     &client,
@@ -3565,6 +3770,144 @@ async fn run(
                     drop(conn);
                 }
                 continue 'outer;
+            }
+            if matches!(&connect_outcome, ConnectOutcome::Connected(_)) {
+                initial_refresh = None;
+            } else if let ConnectOutcome::Failed(ref error) = connect_outcome {
+                if !error.fatal {
+                    if let Some(mut refresh_rx) = initial_refresh.take() {
+                        match wait_initial_list_refresh(
+                            &client,
+                            &computer.fingerprint,
+                            context.as_ref(),
+                            &handle,
+                            &mut refresh_rx,
+                            user_epoch_before,
+                            applied_sleep_gen,
+                            &mut status,
+                            &mut power_rx,
+                            &mut route_priority,
+                            &mut policy_epoch,
+                            &mut commands,
+                            &mut pending_wake_commands,
+                            &mut followers,
+                            &mut terminals,
+                        )
+                        .await
+                        {
+                            InitialRefreshWait::Exit => break 'outer,
+                            InitialRefreshWait::TurnedOff => continue 'outer,
+                            InitialRefreshWait::RetryNow => {
+                                attempt = 0;
+                                continue 'outer;
+                            }
+                            InitialRefreshWait::Power(snap) => {
+                                connect_outcome = ConnectOutcome::Power(snap, None);
+                            }
+                            InitialRefreshWait::AccountChanged => {}
+                            InitialRefreshWait::Settled => {
+                                let same_account =
+                                    account_matches_context(context.as_ref(), &status.borrow());
+                                let next_relay = if same_account
+                                    && relay_cooldown.remaining(client.0.clock.now()).is_none()
+                                {
+                                    client
+                                        .effective_dial_plan(&computer.fingerprint, relay_fallback)
+                                        .await
+                                        .into_iter()
+                                        .find(|t| matches!(t, DialTarget::Relay { .. }))
+                                        .filter(|t| {
+                                            error
+                                                .attempted_relay
+                                                .as_ref()
+                                                .is_none_or(|prev| !prev.same_target(t))
+                                        })
+                                } else {
+                                    None
+                                };
+                                if let Some(relay_target) = next_relay {
+                                    let prev_has_direct = error.has_direct;
+                                    let mut turned_off_during_relay = false;
+                                    let relay_outcome = {
+                                        let dial_cancel = handle.cancel.child_token();
+                                        let dial_fut = connect_single_target(
+                                            &client,
+                                            &computer,
+                                            &relay_target,
+                                            &relay_cooldown,
+                                            &dial_cancel,
+                                            &mut power_rx,
+                                            &wake_released_rx,
+                                            admitted_sleep_gen,
+                                        );
+                                        tokio::pin!(dial_fut);
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                outcome = &mut dial_fut => break outcome,
+                                                _ = wait_watch_changed(&mut policy_epoch), if !turned_off_during_relay => {
+                                                    let _ = policy_epoch.borrow_and_update();
+                                                    if client.is_computer_turned_off(&computer.fingerprint).await {
+                                                        turned_off_during_relay = true;
+                                                        dial_cancel.cancel();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    };
+                                    if handle.cancel.is_cancelled() {
+                                        if let ConnectOutcome::Connected(mut conn) = relay_outcome {
+                                            let _ = conn
+                                                .writer
+                                                .close(
+                                                    CloseCode::Normal,
+                                                    Instant::now() + Duration::from_millis(500),
+                                                )
+                                                .await;
+                                            drop(conn);
+                                        }
+                                        break;
+                                    }
+                                    if turned_off_during_relay
+                                        || client
+                                            .is_computer_turned_off(&computer.fingerprint)
+                                            .await
+                                    {
+                                        if let ConnectOutcome::Connected(mut conn) = relay_outcome {
+                                            let _ = conn
+                                                .writer
+                                                .close(
+                                                    CloseCode::Normal,
+                                                    Instant::now() + Duration::from_millis(500),
+                                                )
+                                                .await;
+                                            drop(conn);
+                                        }
+                                        continue 'outer;
+                                    }
+                                    connect_outcome = match relay_outcome {
+                                        ConnectOutcome::Failed(mut relay_err) => {
+                                            relay_err.relay_after = None;
+                                            relay_err.has_direct = prev_has_direct;
+                                            if prev_has_direct {
+                                                relay_err.after = None;
+                                                if !relay_err.stop_plan {
+                                                    relay_err.fatal = false;
+                                                }
+                                            }
+                                            ConnectOutcome::Failed(relay_err)
+                                        }
+                                        other => other,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    initial_refresh = None;
+                }
+            } else {
+                initial_refresh = None;
             }
             match connect_outcome {
                 ConnectOutcome::Connected(conn) => *conn,
@@ -3844,6 +4187,8 @@ async fn run(
         let _ = liveness_net.borrow_and_update();
         let _ = route_priority.borrow_and_update();
         let _ = policy_epoch.borrow_and_update();
+        let mut last_status_identity = status_identity(&status.borrow_and_update());
+        let mut last_user_policy_epoch = handle.user_policy_epoch();
         let (active_allowed, mut higher_targets) = client
             .higher_route_targets(&computer.fingerprint, relay_fallback, &active_target)
             .await;
@@ -4117,29 +4462,33 @@ async fn run(
                                 return SessionOutcome::Lost(RouteError::protocol("Remote account changed"));
                             }
                         } else {
-                            let (active_allowed, next_higher) = client
-                                .higher_route_targets(
-                                    &computer.fingerprint,
-                                    relay_fallback,
-                                    &active_target,
-                                )
-                                .await;
-                            if !active_allowed {
-                                return SessionOutcome::RouteDisabled;
-                            }
-                            if next_higher.len() != higher_targets.len()
-                                || next_higher
-                                    .iter()
-                                    .zip(higher_targets.iter())
-                                    .any(|(a, b)| !a.same_target(b))
-                            {
-                                higher_targets = next_higher;
-                                probe_guard.cancel_and_reset(&handle.cancel);
-                                if higher_targets.is_empty() {
-                                    next_higher_probe = None;
-                                } else {
-                                    next_probe_backoff_idx = 0;
-                                    next_higher_probe = Some(Instant::now());
+                            let next_identity = status_identity(&current);
+                            if next_identity != last_status_identity {
+                                last_status_identity = next_identity;
+                                let (active_allowed, next_higher) = client
+                                    .higher_route_targets(
+                                        &computer.fingerprint,
+                                        relay_fallback,
+                                        &active_target,
+                                    )
+                                    .await;
+                                if !active_allowed {
+                                    return SessionOutcome::RouteDisabled;
+                                }
+                                if next_higher.len() != higher_targets.len()
+                                    || next_higher
+                                        .iter()
+                                        .zip(higher_targets.iter())
+                                        .any(|(a, b)| !a.same_target(b))
+                                {
+                                    higher_targets = next_higher;
+                                    probe_guard.cancel_and_reset(&handle.cancel);
+                                    if higher_targets.is_empty() {
+                                        next_higher_probe = None;
+                                    } else {
+                                        next_probe_backoff_idx = 0;
+                                        next_higher_probe = Some(Instant::now());
+                                    }
                                 }
                             }
                         }
@@ -4180,13 +4529,42 @@ async fn run(
                         if !active_allowed {
                             return SessionOutcome::RouteDisabled;
                         }
-                        higher_targets = next_higher;
-                        probe_guard.cancel_and_reset(&handle.cancel);
-                        if higher_targets.is_empty() {
-                            next_higher_probe = None;
-                        } else {
-                            next_probe_backoff_idx = 0;
-                            next_higher_probe = Some(Instant::now());
+                        let cur_user_epoch = handle.user_policy_epoch();
+                        let user_changed = cur_user_epoch != last_user_policy_epoch;
+                        last_user_policy_epoch = cur_user_epoch;
+                        let higher_changed = next_higher.len() != higher_targets.len()
+                            || next_higher
+                                .iter()
+                                .zip(higher_targets.iter())
+                                .any(|(a, b)| !a.same_target(b));
+                        if user_changed {
+                            higher_targets = next_higher;
+                            probe_guard.cancel_and_reset(&handle.cancel);
+                            if higher_targets.is_empty() {
+                                next_higher_probe = None;
+                            } else {
+                                next_probe_backoff_idx = 0;
+                                next_higher_probe = Some(Instant::now());
+                            }
+                        } else if higher_changed {
+                            higher_targets = next_higher;
+                            probe_guard.cancel_and_reset(&handle.cancel);
+                            if higher_targets.is_empty() {
+                                next_higher_probe = None;
+                            } else if next_higher_probe.is_none() {
+                                let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[0];
+                                if higher_targets
+                                    .iter()
+                                    .all(|t| matches!(t, DialTarget::Relay { .. }))
+                                {
+                                    if let Some(rem) = relay_cooldown.remaining(client.0.clock.now())
+                                    {
+                                        delay = delay.max(rem);
+                                    }
+                                }
+                                next_higher_probe = Some(Instant::now() + delay);
+                                next_probe_backoff_idx = 1;
+                            }
                         }
                     }
                     _ = wait_for_refresh(&mut liveness_net) => {
@@ -4199,8 +4577,10 @@ async fn run(
                     _ = higher_probe_sleep, if !has_probe_task && next_higher_probe.is_some() && !defer_higher_switch && !pending_refresh => {
                         next_higher_probe = None;
                         // Recheck current route policy even if its watch arm has not run yet.
+                        let cur_user_epoch = handle.user_policy_epoch();
                         let policy_changed = route_priority.has_changed().unwrap_or(false)
-                            || policy_epoch.has_changed().unwrap_or(false);
+                            || cur_user_epoch != last_user_policy_epoch;
+                        last_user_policy_epoch = cur_user_epoch;
                         let _ = route_priority.borrow_and_update();
                         let _ = policy_epoch.borrow_and_update();
                         let (active_allowed, fresh_higher) = client
@@ -5134,6 +5514,7 @@ mod tests {
                 snapshotted_gen: None,
             })),
             policy_epoch_tx: watch::channel(0).0,
+            user_policy_epoch: Arc::new(AtomicU64::new(0)),
             parked_tx: Arc::new(parked_tx),
             power_rx,
             wake_released_rx,
