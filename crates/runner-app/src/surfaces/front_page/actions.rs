@@ -26,7 +26,24 @@ pub(crate) struct WorkspaceAction {
     pub(crate) remote: Option<(HashMap<String, PaneLayout>, u64)>,
     pub(crate) pending_archive: Option<u64>,
     pub(crate) shell_placement_retry: bool,
+    pub(crate) shell_focus: Option<ShellFocus>,
     pub(crate) suppress_non_retry_error_toast: bool,
+}
+
+pub(crate) struct ShellFocus {
+    pub(crate) source: Option<FocusHandle>,
+    pub(crate) origin: Option<PaneKey>,
+}
+
+impl ShellFocus {
+    fn capture(root: &NativeRoot, window: &Window, cx: &App) -> Self {
+        Self {
+            source: window.focused(cx),
+            origin: root
+                .front_page_layout()
+                .map(|layout| PaneKey::new(&layout.id, &layout.focused_pane_id)),
+        }
+    }
 }
 
 pub(crate) struct ShellStart {
@@ -219,6 +236,7 @@ impl WorkspaceAction {
     pub(crate) fn shell(
         root: &mut NativeRoot,
         mut input: ShellStart,
+        window: Option<&Window>,
         cx: &mut Context<NativeRoot>,
     ) -> Option<(
         WorkspaceAction,
@@ -239,6 +257,9 @@ impl WorkspaceAction {
         let mut action =
             WorkspaceAction::prepare(root, format!("layout:{}", input.draft.id), &required, cx)?;
         action.shell_placement_retry = remote_target;
+        if remote_target && input.pane.is_some() {
+            action.shell_focus = window.map(|window| ShellFocus::capture(root, window, cx));
+        }
         let operation = move || {
             let session = if let Some((session, _)) = pending {
                 session
@@ -536,6 +557,7 @@ impl NativeRoot {
         computer_id: &str,
         session_id: &str,
         tab_id: &str,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let Some(draft) =
@@ -550,6 +572,9 @@ impl NativeRoot {
             return;
         };
         action.shell_placement_retry = true;
+        if draft.contains_session(session_id) {
+            action.shell_focus = Some(ShellFocus::capture(self, window, cx));
+        }
         let client = action.client.clone();
         let session = session_id.to_owned();
         let task = cx.background_spawn(async move {
@@ -596,7 +621,8 @@ impl NativeRoot {
         cx: &mut Context<Self>,
         finish_local: impl FnOnce(&mut Self, Result<String>, &mut Window, &mut Context<Self>),
     ) {
-        let Some((action, operation)) = WorkspaceAction::shell(self, input, cx) else {
+        let Some((action, operation)) = WorkspaceAction::shell(self, input, Some(window), cx)
+        else {
             return;
         };
         if action.client.is_remote() {
@@ -637,7 +663,7 @@ impl NativeRoot {
             worktree: None,
             size,
         };
-        let Some((action, operation)) = WorkspaceAction::shell(self, input, cx) else {
+        let Some((action, operation)) = WorkspaceAction::shell(self, input, None, cx) else {
             return;
         };
         let task = cx.background_spawn(async move { operation() });

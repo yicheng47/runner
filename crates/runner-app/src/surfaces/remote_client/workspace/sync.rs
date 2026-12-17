@@ -1,4 +1,5 @@
 use super::*;
+use crate::surfaces::remote_client::actions::layout_superseded;
 
 pub(crate) struct SyncRemoteOutcome {
     pub(crate) disconnected: bool,
@@ -43,6 +44,94 @@ fn overview_differs_only_by_shell_titles(
         changed.insert(id.clone());
     }
     Some(changed)
+}
+
+impl RemoteWindow {
+    fn clear_session_activation(&mut self) {
+        self.activate_session = None;
+        self.activate_placement = None;
+        self.activate_shell_focus = None;
+    }
+
+    fn check_shell_activation(&mut self, overview: &Overview) {
+        let (Some(focus), Some((tab, _))) = (&self.activate_shell_focus, &self.activate_placement)
+        else {
+            return;
+        };
+        let previous = self.layouts.get(tab);
+        let Some(hint) = self.layout_hints.get_mut(tab) else {
+            self.clear_session_activation();
+            return;
+        };
+        let current = overview.tabs.iter().find(|item| &item.id == tab);
+        if !self.front_page.valid() || layout_superseded(hint, previous, current) {
+            self.layout_hints.remove(tab);
+            self.clear_session_activation();
+            return;
+        }
+        // Reconciliation would otherwise restore the launcher's pane from the hint.
+        if focus.origin.as_ref().is_some_and(|origin| {
+            !matches!(&self.active, Some(Item::Tab(id)) if id == &origin.tab_id)
+                || self
+                    .layouts
+                    .get(&origin.tab_id)
+                    .is_none_or(|layout| layout.focused_pane_id != origin.pane_id)
+        }) {
+            if let Some(previous) = previous {
+                crate::surfaces::front_page::model::retain_presentation(hint, previous);
+            }
+            self.clear_session_activation();
+        }
+    }
+
+    fn defer_shell_focus(
+        &self,
+        source: Option<FocusHandle>,
+        destination: PaneKey,
+        session: String,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let Some(handle) = self.window_handle.downcast::<NativeRoot>() else {
+            return;
+        };
+        let epoch = self.epoch;
+        let target = self.front_page.target.clone();
+        let navigation = self.navigation_generation;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |root, window, cx| {
+                let Some(remote) = &root.remote_client.workspace else {
+                    return;
+                };
+                if remote.epoch != epoch
+                    || remote.navigation_generation != navigation
+                    || remote.front_page.target != target
+                    || !remote.front_page.valid()
+                    || remote.connection != Connection::Connected
+                    || root.front_page_layout().is_none_or(|layout| {
+                        layout.id != destination.tab_id
+                            || layout.focused_pane_id != destination.pane_id
+                            || layout.focused_session_id() != Some(&session)
+                    })
+                    || root.chat_secondary_state(&session, cx).secondary
+                    || root
+                        .remote_client
+                        .remote_terminal_focus(&session)
+                        .is_some_and(|focus| focus.is_focused(window))
+                {
+                    return;
+                }
+                let eligible = if window.focused(cx) == source {
+                    root.allows_remote_terminal_auto_focus_window(cx)
+                        && root.remote_client.allows_auto_terminal_focus(None)
+                } else {
+                    root.can_auto_focus_remote_terminal(window, cx)
+                };
+                if eligible {
+                    root.focus_active_terminal(window, cx);
+                }
+            });
+        });
+    }
 }
 
 impl RemoteClient {
@@ -150,6 +239,7 @@ impl RemoteClient {
         let pushed = revision != remote.overview_revision;
         remote.overview_revision = revision;
         if let Some(overview) = clients.read(cx).overviews.get(&remote.computer.id) {
+            remote.check_shell_activation(overview);
             if pushed {
                 remote.layout_hints.retain(|id, _| {
                     !remote.layouts.contains_key(id)
@@ -217,6 +307,18 @@ impl RemoteClient {
                 .collect::<Vec<_>>();
             for id in live {
                 remote.reopen_sessions.remove(&id);
+                // A split shown before the reply can already have focus while the desktop still needs control.
+                if remote.activate_shell_focus.is_some()
+                    && remote.activate_session.as_ref() == Some(&id)
+                    && let Some(pane) = remote.terminals.get(&id)
+                {
+                    if pane.attachment.terminal.control().desktop() {
+                        continue;
+                    }
+                    remote
+                        .dropped_terminal_focuses
+                        .push(pane.attachment.terminal_focus.clone());
+                }
                 remote.take_sessions.insert(id.clone());
                 remote.terminals.remove(&id);
                 remote.pending.remove(&id);
@@ -247,6 +349,14 @@ impl RemoteClient {
                 if let Some((_, pane)) = &remote.activate_placement {
                     if let Some(pane) = pane {
                         layout.focus_pane(pane);
+                        if let Some(focus) = remote.activate_shell_focus.take() {
+                            remote.defer_shell_focus(
+                                focus.source,
+                                PaneKey::new(&id, pane),
+                                session.clone(),
+                                cx,
+                            );
+                        }
                     } else {
                         layout.activate_drawer_shell(&session);
                         layout.set_drawer_open(true);
@@ -254,8 +364,7 @@ impl RemoteClient {
                 }
                 remote.active = Some(Item::Tab(id));
                 remote.take_sessions.insert(session);
-                remote.activate_session = None;
-                remote.activate_placement = None;
+                remote.clear_session_activation();
             }
         }
         if let Some(tab) = &remote.activate_tab {
@@ -366,8 +475,7 @@ impl RemoteClient {
             remote.layout_hints.clear();
             remote.reopen_sessions.clear();
             remote.take_sessions.clear();
-            remote.activate_session = None;
-            remote.activate_placement = None;
+            remote.clear_session_activation();
             remote.activate_tab = None;
             remote.activate_mission = None;
             for pane in remote.terminals.values() {
@@ -632,8 +740,7 @@ impl RemoteClient {
                 remote.prune_opened_tabs();
                 remote.form_generation = remote.form_generation.wrapping_add(1);
                 remote.navigation_generation = remote.navigation_generation.wrapping_add(1);
-                remote.activate_session = None;
-                remote.activate_placement = None;
+                remote.clear_session_activation();
                 remote.take_sessions.clear();
                 remote.activate_tab = None;
                 remote.activate_mission = None;

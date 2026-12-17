@@ -1,6 +1,6 @@
 use super::*;
 use crate::surfaces::front_page::{
-    actions::{Completion, ShellStart, WorkspaceAction},
+    actions::{Completion, ShellFocus, ShellStart, WorkspaceAction},
     FrontPageClient,
 };
 use runner_core::protocol::ClientResult;
@@ -8,6 +8,21 @@ use runner_core::protocol::ClientResult;
 pub(crate) struct RemoteActionError {
     pub(crate) message: String,
     pub(crate) retry: Option<(String, String, String)>,
+}
+
+pub(super) fn layout_superseded(
+    draft: &PaneLayout,
+    previous: Option<&PaneLayout>,
+    current: Option<&runner_core::companion::Tab>,
+) -> bool {
+    use crate::surfaces::front_page::model::matches_layout;
+    match current {
+        Some(tab) => {
+            !matches_layout(draft, tab)
+                && previous.is_none_or(|previous| !matches_layout(previous, tab))
+        }
+        None => previous.is_some(),
+    }
 }
 
 impl RemoteClient {
@@ -44,6 +59,7 @@ impl RemoteClient {
             remote,
             pending_archive: None,
             shell_placement_retry: false,
+            shell_focus: None,
             suppress_non_retry_error_toast: false,
         })
     }
@@ -70,6 +86,7 @@ impl RemoteClient {
                     remote_completion(done),
                     &before,
                     navigation_generation,
+                    action.shell_focus,
                     cx,
                 );
                 None
@@ -161,6 +178,7 @@ impl RemoteClient {
         done: Completion,
         before: &HashMap<String, PaneLayout>,
         navigation_generation: u64,
+        shell_focus: Option<ShellFocus>,
         cx: &mut Context<NativeRoot>,
     ) {
         let Some(remote) = self.workspace.as_mut() else {
@@ -186,16 +204,7 @@ impl RemoteClient {
                 .overviews
                 .get(&remote.computer.id)
                 .and_then(|overview| overview.tabs.iter().find(|tab| tab.id == layout.id));
-            let superseded = match current {
-                Some(tab) => {
-                    !crate::surfaces::front_page::model::matches_layout(&layout, tab)
-                        && before.get(&layout.id).is_none_or(|previous| {
-                            !crate::surfaces::front_page::model::matches_layout(previous, tab)
-                        })
-                }
-                None => before.contains_key(&layout.id),
-            };
-            if !superseded {
+            if !layout_superseded(&layout, before.get(&layout.id), current) {
                 if let Some(session) = &done.session {
                     if let Some(leaf) = layout
                         .root
@@ -226,6 +235,8 @@ impl RemoteClient {
             remote.reopen_sessions.insert(session.clone());
             if activate && remote.navigation_generation == navigation_generation {
                 remote.activate_session = Some(session);
+                remote.activate_shell_focus =
+                    shell_focus.filter(|_| matches!(placement, Some((_, Some(_)))));
                 remote.activate_placement = placement;
             }
         }
