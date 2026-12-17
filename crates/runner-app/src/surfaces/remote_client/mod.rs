@@ -505,6 +505,15 @@ impl PeerLink {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn resolve_for_test(
+        row: &model::ComputerRow,
+        priority: &[RouteKind],
+        clients: &model::ClientState,
+    ) -> Self {
+        Self::resolve(row, priority, clients)
+    }
+
     fn resolve(
         row: &model::ComputerRow,
         priority: &[RouteKind],
@@ -1179,19 +1188,23 @@ impl RemoteClient {
                 _ if link.route == RouteKind::Tailscale => theme::info(),
                 _ => theme::accent(),
             };
-            let status_text = match link.state {
-                LinkState::Active | LinkState::Degraded => {
-                    crate::i18n::text("remote.link_connected").into()
+            let status_text = if link.turned_off {
+                crate::i18n::text("remote.turned_off").into()
+            } else {
+                match link.state {
+                    LinkState::Active | LinkState::Degraded => {
+                        crate::i18n::text("remote.link_connected").into()
+                    }
+                    LinkState::Unpaired => crate::i18n::text("client.online_not_paired").into(),
+                    LinkState::Online => crate::i18n::text("client.online").into(),
+                    LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
+                    LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
+                    LinkState::TurnedOff => crate::i18n::text("remote.turned_off").into(),
+                    LinkState::Offline => row
+                        .computer
+                        .map(|c| status_label(c, false))
+                        .unwrap_or_else(|| device_status(row.devices[0], false)),
                 }
-                LinkState::Unpaired => crate::i18n::text("client.online_not_paired").into(),
-                LinkState::Online => crate::i18n::text("client.online").into(),
-                LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
-                LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
-                LinkState::TurnedOff => crate::i18n::text("remote.turned_off").into(),
-                LinkState::Offline => row
-                    .computer
-                    .map(|c| status_label(c, false))
-                    .unwrap_or_else(|| device_status(row.devices[0], false)),
             };
             let access_detail = if link.state == LinkState::TurnedOff {
                 link.incoming_allowed

@@ -715,9 +715,13 @@ impl RemoteHandle {
     pub async fn import_computer_routes(
         &self,
         computer: String,
-        link: remote::Secret,
+        fingerprint: String,
+        lan: Option<remote::DirectEndpoint>,
+        tailscale: Option<remote::DirectEndpoint>,
     ) -> Result<remote::Computer, String> {
-        self.client()?.import_computer_routes(computer, link).await
+        self.client()?
+            .import_computer_routes(computer, fingerprint, lan, tailscale)
+            .await
     }
     pub async fn test_computer_endpoint(
         &self,

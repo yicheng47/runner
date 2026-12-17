@@ -506,16 +506,20 @@ fn peer_node(
         Access::Outgoing => "↗",
         _ => "",
     };
-    let label = match link.state {
-        LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
-        LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
-        LinkState::TurnedOff => crate::i18n::text("remote.turned_off").into(),
-        LinkState::Online | LinkState::Unpaired => crate::i18n::text("client.online").into(),
-        _ if link.route == RouteKind::Relay => link
-            .graph_rtt()
-            .map(|ms| format!("{ms} ms"))
-            .unwrap_or_else(|| crate::i18n::text("remote.link_connected").to_owned()),
-        _ => short_route_text(link.route).to_owned(),
+    let label = if link.turned_off {
+        crate::i18n::text("remote.turned_off").into()
+    } else {
+        match link.state {
+            LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
+            LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
+            LinkState::TurnedOff => crate::i18n::text("remote.turned_off").into(),
+            LinkState::Online | LinkState::Unpaired => crate::i18n::text("client.online").into(),
+            _ if link.route == RouteKind::Relay => link
+                .graph_rtt()
+                .map(|ms| format!("{ms} ms"))
+                .unwrap_or_else(|| crate::i18n::text("remote.link_connected").to_owned()),
+            _ => short_route_text(link.route).to_owned(),
+        }
     };
     let name = div()
         .min_w_0()
@@ -1164,6 +1168,25 @@ mod tests {
         assert_eq!(layout.nodes.len(), 2);
         assert_eq!(layout.edges.len(), 1);
         assert!(layout.nodes.iter().any(|n| n.pill.is_none()));
+
+        // A turned-off peer with an active incoming connection retains its incoming edge & count
+        // without drawing an outgoing RTT pill.
+        let turned_off_with_incoming = PeerLink {
+            route: RouteKind::Lan,
+            access: Access::Incoming,
+            state: LinkState::Active,
+            outgoing_rtt: None,
+            warning: None,
+            outgoing: None,
+            turned_off: true,
+            incoming_allowed: true,
+        };
+        assert!(turned_off_with_incoming.connected());
+        assert_eq!(turned_off_with_incoming.graph_rtt(), None);
+        let incoming_layout = compute_topology_layout(&[turned_off_with_incoming], 760.);
+        assert_eq!(incoming_layout.edges.len(), 1);
+        assert!(incoming_layout.nodes[0].pill.is_none());
+        assert!(breakdown(&[turned_off_with_incoming]).contains("1 "));
     }
 
     #[test]

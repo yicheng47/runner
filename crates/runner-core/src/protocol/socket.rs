@@ -2242,9 +2242,12 @@ mod remote_deadline_tests {
             },
             Request::remote_import_computer_routes {
                 computer: "300c 9c96 03b9 2a4b 39ed".into(),
-                link: crate::remote::Secret(
-                    "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k=secret&lan=192.168.1.20".into(),
-                ),
+                fingerprint: "300c 9c96 03b9 2a4b 39ed".into(),
+                lan: Some(crate::remote::DirectEndpoint {
+                    address: "192.168.1.20".into(),
+                    port: 41920,
+                }),
+                tailscale: None,
             },
             Request::remote_test_computer_endpoint {
                 computer: "computer".into(),

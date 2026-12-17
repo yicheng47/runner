@@ -1752,12 +1752,12 @@ impl Client {
         let keys = self.load_keys(&mut cached).await?;
         let origin = cached.identity.0.clone();
         let previous_local = cached.local.clone();
+        let was_turned_off = previous_local.is_turned_off(&computer.fingerprint);
         if cached.local.get(&computer.fingerprint).is_none() {
             cached
                 .local
                 .update(&origin, std::slice::from_ref(&computer), &keys);
         }
-        let disabled_routes = policy.disabled.clone();
         if let Err(err) = cached
             .local
             .set_route_override(&computer.fingerprint, policy)
@@ -1769,15 +1769,87 @@ impl Client {
             cached.local = previous_local;
             return Err(err);
         }
-        drop(cached);
+        let disabled_routes = cached
+            .local
+            .get(&computer.fingerprint)
+            .and_then(|entry| entry.route_override.as_ref())
+            .map(|saved| saved.disabled.clone())
+            .unwrap_or_default();
+        let now_turned_off = cached.local.is_turned_off(&computer.fingerprint);
         for route in disabled_routes {
             if route != RouteKind::Relay {
                 self.cancel_endpoint_test(&computer.fingerprint, route);
                 self.clear_direct_diagnostic(&computer.fingerprint, route);
             }
         }
+        drop(cached);
+        drop(_pairing);
         self.notify_policy_changed(&computer.fingerprint);
+        if was_turned_off && !now_turned_off {
+            self.start_reenabled_route(&computer.fingerprint).await;
+        }
         self.computer_snapshot(&computer.fingerprint).await
+    }
+
+    async fn start_reenabled_route(&self, fingerprint: &str) {
+        if self.is_sleeping() || self.is_fenced() || self.active_route(fingerprint).is_some() {
+            return;
+        }
+        let Ok(mut computer) = self.local_paired_computer(fingerprint).await else {
+            return;
+        };
+        if !computer.paired || computer.is_turned_off() {
+            return;
+        }
+        let context = if signed_in(&self.0.status.borrow()) {
+            self.context_opt().await.ok().flatten()
+        } else {
+            None
+        };
+        let fallback_relay = if let Some(ctx) = &context {
+            if computer.relay_host_id.is_none() {
+                let cached = self.cached().await;
+                if let Some(id) = cached
+                    .local
+                    .relay_id_for_origin(&computer.fingerprint, &ctx.origin)
+                {
+                    computer.relay_host_id = Some(id.to_owned());
+                }
+            }
+            computer
+                .relay_host_id
+                .as_deref()
+                .map(|id| (ctx.origin.as_str(), id))
+        } else {
+            None
+        };
+        if self
+            .effective_dial_plan(&computer.fingerprint, fallback_relay)
+            .await
+            .is_empty()
+        {
+            return;
+        }
+        if self.is_sleeping() || self.is_fenced() {
+            return;
+        }
+        let next_relay_origin = computer
+            .relay_host_id
+            .as_ref()
+            .and_then(|_| context.as_ref().map(|ctx| ctx.origin.clone()));
+        let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if routes.get(&computer.fingerprint).is_some_and(|r| {
+            !r.cancel.is_cancelled()
+                && r.relay_host_id == computer.relay_host_id
+                && r.relay_origin == next_relay_origin
+        }) {
+            return;
+        }
+        if let Some(old) = routes.remove(&computer.fingerprint) {
+            old.cancel.cancel();
+        }
+        let route = route::spawn(self.clone(), computer, context, None, None);
+        routes.insert(route.fingerprint.clone(), route);
     }
 
     async fn computer_snapshot(&self, fingerprint: &str) -> Result<Computer> {
@@ -1938,6 +2010,11 @@ impl Client {
                 {
                     return Err("Pair with this computer first.".into());
                 }
+                // Claim commit ownership only after all outstanding awaits so a concurrent
+                // cancellation or import cannot be overwritten by a stale probe.
+                if !test.claim_for_commit() {
+                    return Err("Remote endpoint test cancelled.".into());
+                }
                 let origin = cached.identity.0.clone();
                 let previous_local = cached.local.clone();
                 if cached.local.get(&computer.fingerprint).is_none() {
@@ -1957,10 +2034,10 @@ impl Client {
                     cached.local = previous_local;
                     return Err(err);
                 }
+                self.clear_direct_diagnostic(&computer.fingerprint, route);
                 drop(cached);
                 drop(_pairing);
                 drop(test);
-                self.clear_direct_diagnostic(&computer.fingerprint, route);
                 self.notify_policy_changed(&computer.fingerprint);
                 let updated = self.computer_snapshot(&computer.fingerprint).await?;
                 Ok(DirectEndpointSaveResult::Saved {
@@ -1983,21 +2060,26 @@ impl Client {
         }
     }
 
-    pub async fn import_computer_routes(&self, id: String, raw_link: Secret) -> Result<Computer> {
-        let parsed = remote::PairingLink::parse(&raw_link.0).map_err(|error| error.to_string())?;
-        let link_fp = parsed.fingerprint;
-        let port = parsed.port;
-        let raw_lan = parsed.lan;
-        let raw_ts = parsed.tailscale;
-        // Drop the link and its secret immediately; importing never pairs, sends, stores, or logs it.
-        drop(raw_link);
-        let next_lan = raw_lan
-            .as_deref()
-            .map(|addr| directory::normalize_direct_endpoint(RouteKind::Lan, addr, port))
+    pub async fn import_computer_routes(
+        &self,
+        id: String,
+        fingerprint: String,
+        lan: Option<DirectEndpoint>,
+        tailscale: Option<DirectEndpoint>,
+    ) -> Result<Computer> {
+        let link_fp = fingerprint.trim();
+        if !remote::valid_fingerprint(link_fp) {
+            return Err("Invalid pairing link fingerprint.".into());
+        }
+        let next_lan = lan
+            .as_ref()
+            .map(|ep| directory::normalize_direct_endpoint(RouteKind::Lan, &ep.address, ep.port))
             .transpose()?;
-        let next_ts = raw_ts
-            .as_deref()
-            .map(|addr| directory::normalize_direct_endpoint(RouteKind::Tailscale, addr, port))
+        let next_ts = tailscale
+            .as_ref()
+            .map(|ep| {
+                directory::normalize_direct_endpoint(RouteKind::Tailscale, &ep.address, ep.port)
+            })
             .transpose()?;
 
         let _pairing = self.0.pairing.lock().await;
@@ -2040,8 +2122,8 @@ impl Client {
             cached.local = previous_local;
             return Err(err);
         }
-        drop(cached);
-        drop(_pairing);
+        // Invalidate older endpoint tests before releasing `_pairing` so a waiting save
+        // cannot acquire the lock next and overwrite the newly imported endpoints.
         if outcome.lan_changed {
             self.cancel_endpoint_test(&computer.fingerprint, RouteKind::Lan);
             self.clear_direct_diagnostic(&computer.fingerprint, RouteKind::Lan);
@@ -2050,6 +2132,8 @@ impl Client {
             self.cancel_endpoint_test(&computer.fingerprint, RouteKind::Tailscale);
             self.clear_direct_diagnostic(&computer.fingerprint, RouteKind::Tailscale);
         }
+        drop(cached);
+        drop(_pairing);
         self.notify_policy_changed(&computer.fingerprint);
         self.computer_snapshot(&computer.fingerprint).await
     }
@@ -3771,6 +3855,27 @@ impl RegisteredEndpointTest {
         reg.active
             .get(&self.key)
             .is_some_and(|entry| entry.internal_id == self.internal_id)
+    }
+
+    fn claim_for_commit(&self) -> bool {
+        let mut reg = self
+            .client
+            .0
+            .active_endpoint_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        let matches = reg
+            .active
+            .get(&self.key)
+            .is_some_and(|entry| entry.internal_id == self.internal_id);
+        if !matches {
+            return false;
+        }
+        reg.active.remove(&self.key);
+        true
     }
 }
 

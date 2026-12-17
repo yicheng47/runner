@@ -6,7 +6,7 @@ use runner_app::ui::{button::spinner, CopyValueButton, FieldValidation, TextFiel
 use runner_core::remote::{
     normalize_direct_endpoint, ComputerRoutePolicy, DirectEndpoint, DirectEndpointSaveResult,
     DirectEndpointTestResult, DirectProbeFailureKind, DirectRouteDiagnostic, PairingLink,
-    PairingUriError, RouteKind, Secret, DEFAULT_DIRECT_PORT,
+    PairingUriError, RouteKind, DEFAULT_DIRECT_PORT,
 };
 use std::rc::Rc;
 
@@ -15,31 +15,149 @@ struct ComputerRouteDrag {
     route: RouteKind,
     label: &'static str,
     icon: &'static str,
+    subtitle: String,
+    subtitle_mono: bool,
+    status_label: Option<String>,
+    status_tone: Option<gpui::Hsla>,
+    status_dot: bool,
+    is_live: bool,
+    configured: bool,
+    enabled: bool,
 }
 
 impl Render for ComputerRouteDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(rems(10. / 16.))
-            .py(rems(5. / 16.))
-            .rounded(rems(6. / 16.))
+            .w(rems(360. / 16.))
+            .px_3()
+            .py(rems(10. / 16.))
+            .rounded(rems(10. / 16.))
             .border_1()
-            .border_color(theme::with_alpha(theme::accent(), 0.45))
+            .border_color(theme::with_alpha(theme::accent(), 0.55))
             .bg(theme::panel())
             .when(!theme::is_glass(), |ghost| ghost.shadow_lg())
             .flex()
             .items_center()
-            .gap(rems(6. / 16.))
-            .text_size(theme::text_ui())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::text())
+            .gap(rems(8. / 16.))
             .child(
                 svg()
-                    .path(self.icon)
+                    .path("grip-vertical.svg")
                     .size(rems(13. / 16.))
-                    .text_color(theme::accent()),
+                    .flex_none()
+                    .text_color(theme::muted()),
             )
-            .child(self.label)
+            .child(
+                div()
+                    .flex_none()
+                    .size(rems(28. / 16.))
+                    .rounded(rems(6. / 16.))
+                    .bg(if self.is_live {
+                        theme::surface_bg(theme::accent())
+                    } else {
+                        theme::raised()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(svg().path(self.icon).size(rems(14. / 16.)).text_color(
+                        if self.is_live {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(2. / 16.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(8. / 16.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(theme::text_ui())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if self.enabled {
+                                        theme::text()
+                                    } else {
+                                        theme::muted()
+                                    })
+                                    .truncate()
+                                    .child(self.label),
+                            )
+                            .children(self.status_label.as_ref().map(|badge_text| {
+                                let tone = self.status_tone;
+                                div()
+                                    .px(rems(7. / 16.))
+                                    .py(rems(2. / 16.))
+                                    .rounded_full()
+                                    .bg(tone.map_or_else(theme::raised, theme::surface_bg))
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(4. / 16.))
+                                    .text_size(theme::text_micro())
+                                    .font_weight(if tone.is_some() {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(tone.unwrap_or_else(theme::muted))
+                                    .when(self.status_dot, |el| {
+                                        el.child(
+                                            div()
+                                                .size(rems(5. / 16.))
+                                                .rounded_full()
+                                                .bg(tone.unwrap_or_else(theme::muted)),
+                                        )
+                                    })
+                                    .child(badge_text.clone())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .when(self.subtitle_mono, |el| {
+                                el.font_family(theme::SYSTEM_MONOSPACE_FONT)
+                            })
+                            .text_size(theme::text_meta())
+                            .text_color(if self.configured {
+                                theme::muted()
+                            } else {
+                                theme::faint()
+                            })
+                            .truncate()
+                            .child(self.subtitle.clone()),
+                    ),
+            )
+            .when(self.configured, |el| {
+                let on = self.enabled;
+                el.child(
+                    div()
+                        .flex_none()
+                        .w(rems(32. / 16.))
+                        .h(rems(18. / 16.))
+                        .rounded_full()
+                        .bg(if on { theme::accent() } else { theme::raised() })
+                        .border_1()
+                        .border_color(if on { theme::accent() } else { theme::border() })
+                        .px(px(2.))
+                        .flex()
+                        .items_center()
+                        .when(on, |track| track.justify_end())
+                        .child(
+                            div()
+                                .size(rems(12. / 16.))
+                                .rounded_full()
+                                .bg(theme::panel()),
+                        ),
+                )
+            })
     }
 }
 
@@ -85,9 +203,18 @@ pub(crate) struct InlineRouteEditor {
     _subscriptions: [Subscription; 2],
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedImportLink {
+    pub(crate) fingerprint: String,
+    pub(crate) other_name: Option<String>,
+    pub(crate) lan: Option<DirectEndpoint>,
+    pub(crate) tailscale: Option<DirectEndpoint>,
+}
+
 pub(crate) struct ImportLinkDialog {
     pub(crate) field: Entity<TextField>,
-    pub(crate) last_text: String,
+    pub(crate) parsed: Option<ParsedImportLink>,
+    pub(crate) parse_error: Option<String>,
     pub(crate) saving: bool,
     pub(crate) error: Option<String>,
     pub(crate) focus: FocusHandle,
@@ -133,7 +260,6 @@ pub(crate) struct ComputerRoutePage {
     pub(crate) active_route: Option<RouteKind>,
     pub(crate) active_rtt_ms: Option<u32>,
     pub(crate) relay_configured: bool,
-    pub(crate) default_port: u16,
     pub(crate) global_priority: Vec<RouteKind>,
     pub(crate) expanded_route: Option<RouteKind>,
     pub(crate) editor: Option<InlineRouteEditor>,
@@ -178,21 +304,6 @@ fn route_drop_order(
     next.insert(insert_idx, dragged);
     let arr = [next[0], next[1], next[2]];
     (arr != order).then_some(arr)
-}
-
-fn reorder_route_move(
-    order: [RouteKind; 3],
-    dragged: RouteKind,
-    target: RouteKind,
-) -> [RouteKind; 3] {
-    let mut next: Vec<RouteKind> = order.into_iter().filter(|r| *r != dragged).collect();
-    let target_idx = order
-        .iter()
-        .position(|r| *r == target)
-        .unwrap_or(next.len())
-        .min(next.len());
-    next.insert(target_idx, dragged);
-    [next[0], next[1], next[2]]
 }
 
 fn short_route_label(route: RouteKind) -> &'static str {
@@ -309,32 +420,62 @@ fn format_paired_date(paired_at: Option<&str>) -> String {
         .unwrap_or_else(|_| raw.to_owned())
 }
 
-fn analyze_import_link(raw: &str, computer: &Computer) -> ImportLinkAnalysis {
+fn parse_import_link_input(raw: &str) -> Result<Option<ParsedImportLink>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return ImportLinkAnalysis::Empty;
+        return Ok(None);
     }
     let link = match PairingLink::parse(trimmed) {
         Ok(link) => link,
         Err(PairingUriError::InvalidFormat) => {
-            return ImportLinkAnalysis::Invalid(
-                crate::i18n::text("client.pair_link_invalid").to_owned(),
-            );
+            return Err(crate::i18n::text("client.pair_link_invalid").to_owned());
         }
-        Err(error) => return ImportLinkAnalysis::Invalid(error.message().to_owned()),
+        Err(error) => return Err(error.message().to_owned()),
+    };
+    let fingerprint = link.fingerprint;
+    let other_name = link.name;
+    let port = link.port;
+    let raw_lan = link.lan;
+    let raw_tailscale = link.tailscale;
+    // Drop the secret immediately; import reviews and IPC carry only fingerprint and endpoints.
+    drop(link.secret);
+    let lan = raw_lan
+        .as_deref()
+        .map(|addr| normalize_direct_endpoint(RouteKind::Lan, addr, port))
+        .transpose()
+        .map_err(|err| err.to_owned())?;
+    let tailscale = raw_tailscale
+        .as_deref()
+        .map(|addr| normalize_direct_endpoint(RouteKind::Tailscale, addr, port))
+        .transpose()
+        .map_err(|err| err.to_owned())?;
+    Ok(Some(ParsedImportLink {
+        fingerprint,
+        other_name,
+        lan,
+        tailscale,
+    }))
+}
+
+fn analyze_parsed_import_link(
+    parsed: Option<&ParsedImportLink>,
+    parse_error: Option<&str>,
+    computer: &Computer,
+) -> ImportLinkAnalysis {
+    let Some(link) = parsed else {
+        return match parse_error {
+            Some(err) => ImportLinkAnalysis::Invalid(err.to_owned()),
+            None => ImportLinkAnalysis::Empty,
+        };
     };
     if link.fingerprint != computer.fingerprint {
         return ImportLinkAnalysis::DifferentComputer {
-            other_name: link.name,
-            fingerprint: link.fingerprint,
+            other_name: link.other_name.clone(),
+            fingerprint: link.fingerprint.clone(),
         };
     }
-    let classify = |candidate: Option<String>, current: Option<&DirectEndpoint>| {
-        let address = candidate?;
-        let next = DirectEndpoint {
-            address,
-            port: link.port,
-        };
+    let classify = |candidate: Option<&DirectEndpoint>, current: Option<&DirectEndpoint>| {
+        let next = candidate?.clone();
         Some(match current {
             None => ImportEndpointChange::New(next),
             Some(prev) if prev == &next => ImportEndpointChange::Unchanged(next),
@@ -344,12 +485,102 @@ fn analyze_import_link(raw: &str, computer: &Computer) -> ImportLinkAnalysis {
             },
         })
     };
-    let lan = classify(link.lan, computer.lan_endpoint.as_ref());
-    let tailscale = classify(link.tailscale, computer.tailscale_endpoint.as_ref());
+    let lan = classify(link.lan.as_ref(), computer.lan_endpoint.as_ref());
+    let tailscale = classify(
+        link.tailscale.as_ref(),
+        computer.tailscale_endpoint.as_ref(),
+    );
     ImportLinkAnalysis::Matches {
-        fingerprint: link.fingerprint,
+        fingerprint: link.fingerprint.clone(),
         lan,
         tailscale,
+    }
+}
+
+fn import_footer_note(
+    computer: &Computer,
+    effective_order: [RouteKind; 3],
+    disabled: &[RouteKind],
+    lan: Option<&ImportEndpointChange>,
+    tailscale: Option<&ImportEndpointChange>,
+) -> String {
+    let mut new_or_updated = 0usize;
+    let mut any_direct = false;
+    for change in [lan, tailscale].into_iter().flatten() {
+        any_direct = true;
+        if matches!(
+            change,
+            ImportEndpointChange::New(_) | ImportEndpointChange::Updated { .. }
+        ) {
+            new_or_updated += 1;
+        }
+    }
+    if !any_direct {
+        return crate::i18n::text("remote.import_no_direct_addresses").to_owned();
+    }
+    if new_or_updated == 0 {
+        return crate::i18n::text("remote.import_unchanged").to_owned();
+    }
+    if computer.is_turned_off() {
+        return crate::i18n::text("remote.import_footer_turned_off").to_owned();
+    }
+    let lan_changed = matches!(
+        lan,
+        Some(ImportEndpointChange::New(_) | ImportEndpointChange::Updated { .. })
+    );
+    let ts_changed = matches!(
+        tailscale,
+        Some(ImportEndpointChange::New(_) | ImportEndpointChange::Updated { .. })
+    );
+    let changed_route_enabled = (lan_changed && !disabled.contains(&RouteKind::Lan))
+        || (ts_changed && !disabled.contains(&RouteKind::Tailscale));
+    let first_enabled = effective_order.into_iter().find(|route| {
+        if disabled.contains(route) {
+            return false;
+        }
+        match route {
+            RouteKind::Lan => lan.is_some() || computer.lan_endpoint.is_some(),
+            RouteKind::Tailscale => tailscale.is_some() || computer.tailscale_endpoint.is_some(),
+            RouteKind::Relay => computer.relay_configured || computer.relay_host_id.is_some(),
+        }
+    });
+    match (changed_route_enabled, first_enabled) {
+        (true, Some(first_route)) => crate::i18n::tf(
+            "remote.import_footer_active",
+            &[("route", full_route_label(first_route).to_owned())],
+        ),
+        _ => crate::i18n::text("remote.import_footer_neutral").to_owned(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn import_footer_note_for_test(
+    computer: &Computer,
+    global_priority: &[RouteKind],
+    lan: Option<DirectEndpoint>,
+    tailscale: Option<DirectEndpoint>,
+) -> String {
+    let policy = computer.route_override.as_ref();
+    let effective_order = match policy {
+        Some(p) if !p.use_default && !p.order.is_empty() => order_routes(&p.order),
+        _ => order_routes(global_priority),
+    };
+    let disabled = policy.map(|p| p.disabled.as_slice()).unwrap_or(&[]);
+    let parsed = ParsedImportLink {
+        fingerprint: computer.fingerprint.clone(),
+        other_name: None,
+        lan,
+        tailscale,
+    };
+    match analyze_parsed_import_link(Some(&parsed), None, computer) {
+        ImportLinkAnalysis::Matches { lan, tailscale, .. } => import_footer_note(
+            computer,
+            effective_order,
+            disabled,
+            lan.as_ref(),
+            tailscale.as_ref(),
+        ),
+        _ => String::new(),
     }
 }
 
@@ -540,11 +771,6 @@ impl RemoteClient {
         self.ui.route_controls_generation += 1;
         let generation = self.ui.route_controls_generation;
         let policy = computer.route_override.clone().unwrap_or_default();
-        let default_port = if status.direct_port == 0 {
-            DEFAULT_DIRECT_PORT
-        } else {
-            status.direct_port
-        };
         let fingerprint = computer.fingerprint.clone();
         let fingerprint_copy = cx.new(move |copy_cx| {
             CopyValueButton::new(
@@ -567,7 +793,6 @@ impl RemoteClient {
             active_route: computer.active_route,
             active_rtt_ms: computer.active_rtt_ms,
             relay_configured: computer.relay_configured || computer.relay_host_id.is_some(),
-            default_port,
             global_priority: status.route_priority.clone(),
             expanded_route: None,
             editor: None,
@@ -726,7 +951,9 @@ impl RemoteClient {
     ) {
         self.cancel_active_probes(cx);
         let focus = if let Some(page) = self.ui.computer_page.as_mut() {
-            let had = page.expanded_route.take().is_some() || page.editor.take().is_some();
+            let had_expanded = page.expanded_route.take().is_some();
+            let had_editor = page.editor.take().is_some();
+            let had = had_expanded || had_editor;
             page.relay_probe = RelayProbeState::Idle;
             had.then(|| page.focus.clone())
         } else {
@@ -751,15 +978,13 @@ impl RemoteClient {
             self.expand_route_row(RouteKind::Relay, false, window, cx);
             return;
         }
-        let Some((computer_id, default_port, fallback_ep)) =
-            self.ui.computer_page.as_ref().map(|p| {
-                let ep = match route {
-                    RouteKind::Tailscale => p.tailscale_endpoint.clone(),
-                    RouteKind::Lan | RouteKind::Relay => p.lan_endpoint.clone(),
-                };
-                (p.computer_id.clone(), p.default_port, ep)
-            })
-        else {
+        let Some((computer_id, fallback_ep)) = self.ui.computer_page.as_ref().map(|p| {
+            let ep = match route {
+                RouteKind::Tailscale => p.tailscale_endpoint.clone(),
+                RouteKind::Lan | RouteKind::Relay => p.lan_endpoint.clone(),
+            };
+            (p.computer_id.clone(), ep)
+        }) else {
             return;
         };
         let live_ep = self
@@ -776,7 +1001,7 @@ impl RemoteClient {
         let existing_port = live_ep
             .as_ref()
             .map(|ep| ep.port)
-            .unwrap_or(default_port)
+            .unwrap_or(DEFAULT_DIRECT_PORT)
             .to_string();
 
         let submit_root_addr = cx.weak_entity();
@@ -1537,8 +1762,21 @@ impl RemoteClient {
         let Some(page) = self.ui.computer_page.as_mut() else {
             return;
         };
-        if page.busy || page.retrying_route.is_some() {
+        if page.busy {
             return;
+        }
+        if page
+            .retrying_route
+            .is_some_and(|r| next.turned_off || next.disabled.contains(&r))
+        {
+            page.retry_generation += 1;
+            page.retrying_route = None;
+            page.retry_reachable = None;
+        } else if page
+            .retry_reachable
+            .is_some_and(|(r, _)| next.turned_off || next.disabled.contains(&r))
+        {
+            page.retry_reachable = None;
         }
         let previous = page.policy.clone();
         let computer_id = page.computer_id.clone();
@@ -1624,6 +1862,11 @@ impl RemoteClient {
         });
         let sub = cx.observe(&field, |root, field, cx| {
             let text = field.read(cx).text().to_owned();
+            if text.is_empty() {
+                return;
+            }
+            let parsed = parse_import_link_input(&text);
+            let clear_raw = matches!(parsed, Ok(Some(_))) || text.contains("k=");
             if let Some(dialog) = root
                 .remote_client
                 .ui
@@ -1631,10 +1874,23 @@ impl RemoteClient {
                 .as_mut()
                 .and_then(|p| p.link_dialog.as_mut())
             {
-                if dialog.last_text != text {
-                    dialog.last_text = text;
-                    dialog.error = None;
+                dialog.error = None;
+                match parsed {
+                    Ok(Some(link)) => {
+                        dialog.parsed = Some(link);
+                        dialog.parse_error = None;
+                    }
+                    Ok(None) => {
+                        dialog.parse_error = None;
+                    }
+                    Err(err) => {
+                        dialog.parsed = None;
+                        dialog.parse_error = Some(err);
+                    }
                 }
+            }
+            if clear_raw {
+                field.update(cx, |f, f_cx| f.reset("", f_cx));
             }
             cx.notify();
         });
@@ -1647,7 +1903,8 @@ impl RemoteClient {
             let dialog_gen = page.link_dialog_generation;
             page.link_dialog = Some(ImportLinkDialog {
                 field,
-                last_text: String::new(),
+                parsed: None,
+                parse_error: None,
                 saving: false,
                 error: None,
                 focus,
@@ -1658,6 +1915,31 @@ impl RemoteClient {
             });
         }
         cx.notify();
+    }
+
+    pub(crate) fn clear_import_link_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        if let Some(dialog) = self
+            .ui
+            .computer_page
+            .as_mut()
+            .and_then(|p| p.link_dialog.as_mut())
+        {
+            if dialog.saving {
+                return;
+            }
+            dialog.parsed = None;
+            dialog.parse_error = None;
+            dialog.error = None;
+            dialog
+                .field
+                .update(cx, |field, field_cx| field.reset("", field_cx));
+            dialog.field.read(cx).focus_handle().focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn close_import_link_dialog(
@@ -1681,17 +1963,51 @@ impl RemoteClient {
     }
 
     pub(crate) fn submit_import_link(&mut self, window: &mut Window, cx: &mut Context<NativeRoot>) {
-        let Some((computer_id, page_gen, dialog_gen, raw_text)) =
+        // Parse any unconsumed input synchronously if a test or paste called submit immediately.
+        let unparsed = self
+            .ui
+            .computer_page
+            .as_ref()
+            .and_then(|p| p.link_dialog.as_ref())
+            .filter(|d| !d.saving && d.parsed.is_none())
+            .map(|d| (d.field.clone(), d.field.read(cx).text().to_owned()))
+            .filter(|(_, text)| !text.trim().is_empty());
+        if let Some((field, text)) = unparsed {
+            let parsed = parse_import_link_input(&text);
+            let clear_raw = matches!(parsed, Ok(Some(_))) || text.contains("k=");
+            if let Some(dialog) = self
+                .ui
+                .computer_page
+                .as_mut()
+                .and_then(|p| p.link_dialog.as_mut())
+            {
+                match parsed {
+                    Ok(Some(link)) => {
+                        dialog.parsed = Some(link);
+                        dialog.parse_error = None;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        dialog.parse_error = Some(err);
+                    }
+                }
+            }
+            if clear_raw {
+                field.update(cx, |f, f_cx| f.reset("", f_cx));
+            }
+        }
+        let Some((computer_id, page_gen, dialog_gen, parsed_link)) =
             self.ui.computer_page.as_ref().and_then(|p| {
                 let dialog = p.link_dialog.as_ref()?;
                 if dialog.saving {
                     return None;
                 }
+                let parsed = dialog.parsed.clone()?;
                 Some((
                     p.computer_id.clone(),
                     p.generation,
                     dialog.generation,
-                    dialog.field.read(cx).text().to_owned(),
+                    parsed,
                 ))
             })
         else {
@@ -1700,7 +2016,7 @@ impl RemoteClient {
         let Some(computer) = self.current_computer_snapshot(&computer_id, cx) else {
             return;
         };
-        let has_changes = match analyze_import_link(&raw_text, &computer) {
+        let has_changes = match analyze_parsed_import_link(Some(&parsed_link), None, &computer) {
             ImportLinkAnalysis::Matches { lan, tailscale, .. } => {
                 matches!(
                     lan,
@@ -1728,9 +2044,14 @@ impl RemoteClient {
                 .update(cx, |field, field_cx| field.set_disabled(true, field_cx));
         }
         let client = self.core(cx).clone();
-        let secret = Secret(raw_text.trim().to_owned());
+        let ParsedImportLink {
+            fingerprint,
+            lan,
+            tailscale,
+            ..
+        } = parsed_link;
         let task = cx.background_spawn(async move {
-            client.remote_import_computer_routes(computer_id, secret)
+            client.remote_import_computer_routes(computer_id, fingerprint, lan, tailscale)
         });
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
@@ -1751,6 +2072,7 @@ impl RemoteClient {
                         state(&root.app_store, cx).update(cx, |clients, cx| {
                             clients.upsert_computer(updated.clone(), cx);
                         });
+                        let mut cancel_probe: Option<(String, RouteKind, u64)> = None;
                         if let Some(page) = root
                             .remote_client
                             .ui
@@ -1758,13 +2080,23 @@ impl RemoteClient {
                             .as_mut()
                             .filter(|p| p.generation == page_gen)
                         {
+                            let lan_changed = page.lan_endpoint != updated.lan_endpoint;
+                            let ts_changed = page.tailscale_endpoint != updated.tailscale_endpoint;
                             page.apply_updated_computer(&updated);
+                            if (lan_changed && page.retrying_route == Some(RouteKind::Lan))
+                                || (ts_changed && page.retrying_route == Some(RouteKind::Tailscale))
+                            {
+                                page.retry_generation += 1;
+                                page.retrying_route = None;
+                                page.retry_reachable = None;
+                            }
                             if let Some(editor) = page.editor.as_mut() {
                                 let new_ep = match editor.route {
                                     RouteKind::Lan => updated.lan_endpoint.clone(),
                                     RouteKind::Tailscale => updated.tailscale_endpoint.clone(),
                                     RouteKind::Relay => None,
                                 };
+                                let endpoint_changed = editor.saved_endpoint != new_ep;
                                 let unchanged = route_matches_saved(
                                     editor.saved_endpoint.as_ref(),
                                     editor.route,
@@ -1773,6 +2105,21 @@ impl RemoteClient {
                                 ) || (editor.saved_endpoint.is_none()
                                     && editor.last_addr.trim().is_empty());
                                 editor.saved_endpoint = new_ep.clone();
+                                if endpoint_changed {
+                                    let attempt_id = editor.probe_attempt_id;
+                                    editor.probe_attempt_id = 0;
+                                    if matches!(editor.probe, InlineProbeState::Testing { .. })
+                                        && attempt_id != 0
+                                    {
+                                        cancel_probe = Some((
+                                            page.computer_id.clone(),
+                                            editor.route,
+                                            attempt_id,
+                                        ));
+                                    }
+                                    editor.probe = InlineProbeState::Idle;
+                                    editor.error = None;
+                                }
                                 if unchanged {
                                     if let Some(ep) = new_ep {
                                         let addr = ep.address.clone();
@@ -1796,6 +2143,14 @@ impl RemoteClient {
                                     .update(cx, |field, field_cx| field.reset("", field_cx));
                             }
                             page.focus.focus(window, cx);
+                        }
+                        if let Some((cid, route, attempt_id)) = cancel_probe {
+                            let client = root.remote_client.core(cx).clone();
+                            cx.background_spawn(async move {
+                                let _ = client
+                                    .remote_cancel_computer_endpoint_test(cid, route, attempt_id);
+                            })
+                            .detach();
                         }
                         cx.notify();
                     }
@@ -1903,10 +2258,10 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) -> Option<AnyElement> {
         let page = self.ui.computer_page.as_ref()?;
-        let (live_computer, tracked, revoked, tracked_route, tracked_latency) = {
+        let (all_computers, live_computer, tracked, revoked, tracked_route, tracked_latency) = {
             let clients_read = state(&self.app_store, cx).read(cx);
-            let live_computer = clients_read
-                .computers
+            let all_computers = clients_read.computers.clone();
+            let live_computer = all_computers
                 .iter()
                 .find(|c| c.id == page.computer_id && c.paired)?
                 .clone();
@@ -1918,6 +2273,7 @@ impl RemoteClient {
                 .latency(&page.computer_id)
                 .and_then(|ms| u32::try_from(ms).ok());
             (
+                all_computers,
                 live_computer,
                 tracked,
                 revoked,
@@ -1942,11 +2298,7 @@ impl RemoteClient {
         let signed_in = account::signed_in(status);
         let has_relay = signed_in && live_computer.relay_host_id.is_some();
 
-        let incoming_devices: Vec<&PairedDevice> = trust
-            .devices
-            .iter()
-            .filter(|d| !computer_fingerprint.is_empty() && d.fingerprint == computer_fingerprint)
-            .collect();
+        let incoming_devices = model::incoming_devices(&live_computer, &all_computers, trust);
         let incoming_allowed = !incoming_devices.is_empty();
         let incoming_fingerprints: Vec<String> = incoming_devices
             .iter()
@@ -1984,13 +2336,6 @@ impl RemoteClient {
             order_routes(global_priority)
         } else {
             order_routes(&policy_snapshot.order)
-        };
-        let preview_order = match (page.dragged, page.drop_target) {
-            (Some(dragged), Some((hovered, after))) => {
-                route_drop_order(effective_order, dragged, hovered, after)
-                    .unwrap_or(effective_order)
-            }
-            _ => effective_order,
         };
         let show_reset = !policy_snapshot.use_default;
 
@@ -2442,21 +2787,21 @@ impl RemoteClient {
                             .mr(rems(2. / 16.))
                             .child(crate::i18n::text("remote.priority_label")),
                     )
-                    .child(priority_chip(0, preview_order[0]))
+                    .child(priority_chip(0, effective_order[0]))
                     .child(
                         svg()
                             .path("arrow-right.svg")
                             .size(rems(11. / 16.))
                             .text_color(theme::faint()),
                     )
-                    .child(priority_chip(1, preview_order[1]))
+                    .child(priority_chip(1, effective_order[1]))
                     .child(
                         svg()
                             .path("arrow-right.svg")
                             .size(rems(11. / 16.))
                             .text_color(theme::faint()),
                     )
-                    .child(priority_chip(2, preview_order[2])),
+                    .child(priority_chip(2, effective_order[2])),
             )
             .child(
                 div()
@@ -2547,11 +2892,462 @@ impl RemoteClient {
                 ),
             };
 
-            let drag_payload = ComputerRouteDrag {
-                route,
-                label: full_route_label(route),
-                icon: route_icon(route),
-            };
+            let icon_tile = div()
+                .flex_none()
+                .size(rems(28. / 16.))
+                .rounded(rems(6. / 16.))
+                .bg(if is_live {
+                    theme::surface_bg(theme::accent())
+                } else {
+                    theme::raised()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .path(route_icon(route))
+                        .size(rems(14. / 16.))
+                        .text_color(if is_live {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        }),
+                );
+
+            let (configured, subtitle_el, status_badge, right_control, expanded_body, drag_payload) =
+                match route {
+                    RouteKind::Lan | RouteKind::Tailscale => {
+                        let (
+                            endpoint,
+                            diagnostic,
+                            toggle_id,
+                            toggle_sel,
+                            add_sel,
+                            diag_sel,
+                            retry_sel,
+                        ) = match route {
+                            RouteKind::Lan => (
+                                lan_endpoint.as_ref(),
+                                lan_diagnostic.as_ref(),
+                                "computer-routes-lan-toggle",
+                                "REMOTE_COMPUTER_ROUTE_LAN_TOGGLE",
+                                "REMOTE_ROUTE_ADD_LAN",
+                                "REMOTE_ROUTE_DIAGNOSTIC_LAN",
+                                "REMOTE_ROUTE_RETRY_LAN",
+                            ),
+                            RouteKind::Tailscale => (
+                                tailscale_endpoint.as_ref(),
+                                tailscale_diagnostic.as_ref(),
+                                "computer-routes-tailscale-toggle",
+                                "REMOTE_COMPUTER_ROUTE_TAILSCALE_TOGGLE",
+                                "REMOTE_ROUTE_ADD_TAILSCALE",
+                                "REMOTE_ROUTE_DIAGNOSTIC_TAILSCALE",
+                                "REMOTE_ROUTE_RETRY_TAILSCALE",
+                            ),
+                            RouteKind::Relay => unreachable!(),
+                        };
+
+                        let badge: Option<AnyElement> = if endpoint.is_none() {
+                            None
+                        } else if is_live {
+                            let label = match active_rtt_ms {
+                                Some(ms) => format!("{ms} ms"),
+                                None => crate::i18n::text("remote.link_connected").to_owned(),
+                            };
+                            Some(
+                                div()
+                                    .px(rems(7. / 16.))
+                                    .py(rems(2. / 16.))
+                                    .rounded_full()
+                                    .bg(theme::surface_bg(theme::accent()))
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(4. / 16.))
+                                    .text_size(theme::text_micro())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent())
+                                    .child(
+                                        div()
+                                            .size(rems(5. / 16.))
+                                            .rounded_full()
+                                            .bg(theme::accent()),
+                                    )
+                                    .child(label)
+                                    .into_any_element(),
+                            )
+                        } else if !enabled || turned_off {
+                            Some(
+                                div()
+                                    .px(rems(7. / 16.))
+                                    .py(rems(2. / 16.))
+                                    .rounded_full()
+                                    .bg(theme::raised())
+                                    .text_size(theme::text_micro())
+                                    .text_color(theme::muted())
+                                    .child(crate::i18n::text("remote.lan_off_badge"))
+                                    .into_any_element(),
+                            )
+                        } else if let Some(diag) = diagnostic {
+                            let tone = if diag.kind == DirectProbeFailureKind::HostMismatch {
+                                theme::danger()
+                            } else {
+                                theme::warning()
+                            };
+                            Some(
+                                div()
+                                    .px(rems(7. / 16.))
+                                    .py(rems(2. / 16.))
+                                    .rounded_full()
+                                    .bg(theme::surface_bg(tone))
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(4. / 16.))
+                                    .text_size(theme::text_micro())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tone)
+                                    .child(div().size(rems(5. / 16.)).rounded_full().bg(tone))
+                                    .child(route_diagnostic_badge_label(diag.kind))
+                                    .into_any_element(),
+                            )
+                        } else {
+                            Some(
+                                div()
+                                    .px(rems(7. / 16.))
+                                    .py(rems(2. / 16.))
+                                    .rounded_full()
+                                    .bg(theme::raised())
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(4. / 16.))
+                                    .text_size(theme::text_micro())
+                                    .text_color(theme::muted())
+                                    .child(
+                                        div()
+                                            .size(rems(5. / 16.))
+                                            .rounded_full()
+                                            .bg(theme::muted()),
+                                    )
+                                    .child(crate::i18n::text("remote.route_ready"))
+                                    .into_any_element(),
+                            )
+                        };
+
+                        let subtitle: Option<AnyElement> = if is_expanded {
+                            None
+                        } else if let Some(ep) = endpoint {
+                            Some(
+                                div()
+                                    .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                    .text_size(theme::text_meta())
+                                    .text_color(theme::muted())
+                                    .truncate()
+                                    .child(ep.format_host_port())
+                                    .into_any_element(),
+                            )
+                        } else {
+                            Some(
+                                div()
+                                    .text_size(theme::text_meta())
+                                    .text_color(theme::faint())
+                                    .truncate()
+                                    .child(crate::i18n::text("remote.no_address_saved"))
+                                    .into_any_element(),
+                            )
+                        };
+
+                        let right: Option<AnyElement> = if endpoint.is_some() {
+                            Some(
+                                div()
+                                    .debug_selector(move || toggle_sel.into())
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(make_route_toggle(toggle_id, route, enabled, true, cx))
+                                    .into_any_element(),
+                            )
+                        } else if !is_expanded {
+                            let add_root = cx.weak_entity();
+                            Some(
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(
+                                        Button::new(
+                                            SharedString::from(format!(
+                                                "route-add-{}",
+                                                route.as_str()
+                                            )),
+                                            crate::i18n::text("remote.routes_add"),
+                                        )
+                                        .debug_selector(add_sel)
+                                        .icon("plus.svg")
+                                        .variant(ButtonVariant::Tinted)
+                                        .size(ButtonSize::Sm)
+                                        .disabled(busy)
+                                        .on_press(
+                                            move |window, cx| {
+                                                let _ = add_root.update(cx, |root, cx| {
+                                                    root.remote_client.open_inline_route_editor(
+                                                        route, true, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
+                                    )
+                                    .into_any_element(),
+                            )
+                        } else {
+                            None
+                        };
+
+                        let body = if is_expanded {
+                            page.editor
+                                .as_ref()
+                                .filter(|e| e.route == route)
+                                .map(|editor| {
+                                    self.render_expanded_direct_route(
+                                        editor,
+                                        &computer_name,
+                                        active_route,
+                                        enabled,
+                                        turned_off,
+                                        diagnostic,
+                                        &effective_order,
+                                        page.retrying_route,
+                                        page.retry_reachable,
+                                        diag_sel,
+                                        retry_sel,
+                                        narrow,
+                                        cx,
+                                    )
+                                })
+                        } else {
+                            None
+                        };
+
+                        let (drag_status_label, drag_status_tone, drag_status_dot) =
+                            if endpoint.is_none() {
+                                (None, None, false)
+                            } else if is_live {
+                                let label = match active_rtt_ms {
+                                    Some(ms) => format!("{ms} ms"),
+                                    None => crate::i18n::text("remote.link_connected").to_owned(),
+                                };
+                                (Some(label), Some(theme::accent()), true)
+                            } else if !enabled || turned_off {
+                                (
+                                    Some(crate::i18n::text("remote.lan_off_badge").to_owned()),
+                                    None,
+                                    false,
+                                )
+                            } else if let Some(diag) = diagnostic {
+                                let tone = if diag.kind == DirectProbeFailureKind::HostMismatch {
+                                    theme::danger()
+                                } else {
+                                    theme::warning()
+                                };
+                                (
+                                    Some(route_diagnostic_badge_label(diag.kind).to_owned()),
+                                    Some(tone),
+                                    true,
+                                )
+                            } else {
+                                (
+                                    Some(crate::i18n::text("remote.route_ready").to_owned()),
+                                    None,
+                                    true,
+                                )
+                            };
+                        let drag_payload = ComputerRouteDrag {
+                            route,
+                            label: full_route_label(route),
+                            icon: route_icon(route),
+                            subtitle: endpoint.map_or_else(
+                                || crate::i18n::text("remote.no_address_saved").to_owned(),
+                                |ep| ep.format_host_port(),
+                            ),
+                            subtitle_mono: endpoint.is_some(),
+                            status_label: drag_status_label,
+                            status_tone: drag_status_tone,
+                            status_dot: drag_status_dot,
+                            is_live,
+                            configured: endpoint.is_some(),
+                            enabled: enabled && !turned_off,
+                        };
+
+                        (
+                            endpoint.is_some(),
+                            subtitle,
+                            badge,
+                            right,
+                            body,
+                            drag_payload,
+                        )
+                    }
+                    RouteKind::Relay => {
+                        let badge: Option<AnyElement> = if is_live {
+                            let label = match active_rtt_ms {
+                                Some(ms) => format!("{ms} ms"),
+                                None => crate::i18n::text("remote.link_connected").to_owned(),
+                            };
+                            Some(
+                                div()
+                                    .px(rems(7. / 16.))
+                                    .py(rems(2. / 16.))
+                                    .rounded_full()
+                                    .bg(theme::surface_bg(theme::accent()))
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(4. / 16.))
+                                    .text_size(theme::text_micro())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent())
+                                    .child(
+                                        div()
+                                            .size(rems(5. / 16.))
+                                            .rounded_full()
+                                            .bg(theme::accent()),
+                                    )
+                                    .child(label)
+                                    .into_any_element(),
+                            )
+                        } else if !relay_configured || !relay_enabled || turned_off {
+                            Some(
+                                div()
+                                    .px(rems(7. / 16.))
+                                    .py(rems(2. / 16.))
+                                    .rounded_full()
+                                    .bg(theme::raised())
+                                    .text_size(theme::text_micro())
+                                    .text_color(theme::muted())
+                                    .child(crate::i18n::text("remote.lan_off_badge"))
+                                    .into_any_element(),
+                            )
+                        } else if !has_relay {
+                            Some(
+                                div()
+                                    .px(rems(7. / 16.))
+                                    .py(rems(2. / 16.))
+                                    .rounded_full()
+                                    .bg(theme::surface_bg(theme::warning()))
+                                    .text_size(theme::text_micro())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::warning())
+                                    .child(crate::i18n::text("account.signed_out"))
+                                    .into_any_element(),
+                            )
+                        } else {
+                            Some(
+                                div()
+                                    .px(rems(7. / 16.))
+                                    .py(rems(2. / 16.))
+                                    .rounded_full()
+                                    .bg(theme::raised())
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(4. / 16.))
+                                    .text_size(theme::text_micro())
+                                    .text_color(theme::muted())
+                                    .child(
+                                        div()
+                                            .size(rems(5. / 16.))
+                                            .rounded_full()
+                                            .bg(theme::muted()),
+                                    )
+                                    .child(crate::i18n::text("remote.route_ready"))
+                                    .into_any_element(),
+                            )
+                        };
+
+                        let subtitle_key = if !relay_configured {
+                            "remote.routes_relay_not_paired"
+                        } else if !signed_in {
+                            "remote.routes_relay_unavailable"
+                        } else if rank_index > 0 {
+                            "remote.cloud_fallback"
+                        } else {
+                            "remote.cloud_relay"
+                        };
+                        let subtitle = (!is_expanded).then(|| {
+                            div()
+                                .text_size(theme::text_meta())
+                                .text_color(theme::faint())
+                                .truncate()
+                                .child(crate::i18n::text(subtitle_key))
+                                .into_any_element()
+                        });
+
+                        let right = Some(
+                            div()
+                                .debug_selector(|| "REMOTE_COMPUTER_ROUTE_RELAY_TOGGLE".into())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(make_route_toggle(
+                                    "computer-routes-relay-toggle",
+                                    RouteKind::Relay,
+                                    relay_enabled,
+                                    relay_configured,
+                                    cx,
+                                ))
+                                .into_any_element(),
+                        );
+
+                        let body = is_expanded.then(|| {
+                            self.render_expanded_relay_route(
+                                page,
+                                status,
+                                &computer_name,
+                                relay_configured,
+                                has_relay,
+                                narrow,
+                                cx,
+                            )
+                        });
+
+                        let (drag_status_label, drag_status_tone, drag_status_dot) = if is_live {
+                            let label = match active_rtt_ms {
+                                Some(ms) => format!("{ms} ms"),
+                                None => crate::i18n::text("remote.link_connected").to_owned(),
+                            };
+                            (Some(label), Some(theme::accent()), true)
+                        } else if !relay_configured || !relay_enabled || turned_off {
+                            (
+                                Some(crate::i18n::text("remote.lan_off_badge").to_owned()),
+                                None,
+                                false,
+                            )
+                        } else if !has_relay {
+                            (
+                                Some(crate::i18n::text("account.signed_out").to_owned()),
+                                Some(theme::warning()),
+                                false,
+                            )
+                        } else {
+                            (
+                                Some(crate::i18n::text("remote.route_ready").to_owned()),
+                                None,
+                                true,
+                            )
+                        };
+                        let drag_payload = ComputerRouteDrag {
+                            route,
+                            label: full_route_label(route),
+                            icon: route_icon(route),
+                            subtitle: crate::i18n::text(subtitle_key).to_owned(),
+                            subtitle_mono: false,
+                            status_label: drag_status_label,
+                            status_tone: drag_status_tone,
+                            status_dot: drag_status_dot,
+                            is_live,
+                            configured: relay_configured,
+                            enabled: relay_enabled && !turned_off,
+                        };
+
+                        (relay_configured, subtitle, badge, right, body, drag_payload)
+                    }
+                };
+
             let drag_root = cx.entity();
             let grip = div()
                 .id(SharedString::from(format!(
@@ -2588,342 +3384,6 @@ impl RemoteClient {
                         .size(rems(13. / 16.))
                         .text_color(theme::faint()),
                 );
-
-            let icon_tile = div()
-                .flex_none()
-                .size(rems(28. / 16.))
-                .rounded(rems(6. / 16.))
-                .bg(if is_live {
-                    theme::surface_bg(theme::accent())
-                } else {
-                    theme::raised()
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg()
-                        .path(route_icon(route))
-                        .size(rems(14. / 16.))
-                        .text_color(if is_live {
-                            theme::accent()
-                        } else {
-                            theme::muted()
-                        }),
-                );
-
-            let (configured, subtitle_el, status_badge, right_control, expanded_body) = match route
-            {
-                RouteKind::Lan | RouteKind::Tailscale => {
-                    let (endpoint, diagnostic, toggle_id, toggle_sel, add_sel, diag_sel, retry_sel) =
-                        match route {
-                            RouteKind::Lan => (
-                                lan_endpoint.as_ref(),
-                                lan_diagnostic.as_ref(),
-                                "computer-routes-lan-toggle",
-                                "REMOTE_COMPUTER_ROUTE_LAN_TOGGLE",
-                                "REMOTE_ROUTE_ADD_LAN",
-                                "REMOTE_ROUTE_DIAGNOSTIC_LAN",
-                                "REMOTE_ROUTE_RETRY_LAN",
-                            ),
-                            RouteKind::Tailscale => (
-                                tailscale_endpoint.as_ref(),
-                                tailscale_diagnostic.as_ref(),
-                                "computer-routes-tailscale-toggle",
-                                "REMOTE_COMPUTER_ROUTE_TAILSCALE_TOGGLE",
-                                "REMOTE_ROUTE_ADD_TAILSCALE",
-                                "REMOTE_ROUTE_DIAGNOSTIC_TAILSCALE",
-                                "REMOTE_ROUTE_RETRY_TAILSCALE",
-                            ),
-                            RouteKind::Relay => unreachable!(),
-                        };
-
-                    let badge: Option<AnyElement> = if endpoint.is_none() {
-                        None
-                    } else if is_live {
-                        let label = match active_rtt_ms {
-                            Some(ms) => format!("{ms} ms"),
-                            None => crate::i18n::text("remote.link_connected").to_owned(),
-                        };
-                        Some(
-                            div()
-                                .px(rems(7. / 16.))
-                                .py(rems(2. / 16.))
-                                .rounded_full()
-                                .bg(theme::surface_bg(theme::accent()))
-                                .flex()
-                                .items_center()
-                                .gap(rems(4. / 16.))
-                                .text_size(theme::text_micro())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::accent())
-                                .child(
-                                    div()
-                                        .size(rems(5. / 16.))
-                                        .rounded_full()
-                                        .bg(theme::accent()),
-                                )
-                                .child(label)
-                                .into_any_element(),
-                        )
-                    } else if !enabled || turned_off {
-                        Some(
-                            div()
-                                .px(rems(7. / 16.))
-                                .py(rems(2. / 16.))
-                                .rounded_full()
-                                .bg(theme::raised())
-                                .text_size(theme::text_micro())
-                                .text_color(theme::muted())
-                                .child(crate::i18n::text("remote.lan_off_badge"))
-                                .into_any_element(),
-                        )
-                    } else if let Some(diag) = diagnostic {
-                        let tone = if diag.kind == DirectProbeFailureKind::HostMismatch {
-                            theme::danger()
-                        } else {
-                            theme::warning()
-                        };
-                        Some(
-                            div()
-                                .px(rems(7. / 16.))
-                                .py(rems(2. / 16.))
-                                .rounded_full()
-                                .bg(theme::surface_bg(tone))
-                                .flex()
-                                .items_center()
-                                .gap(rems(4. / 16.))
-                                .text_size(theme::text_micro())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tone)
-                                .child(div().size(rems(5. / 16.)).rounded_full().bg(tone))
-                                .child(route_diagnostic_badge_label(diag.kind))
-                                .into_any_element(),
-                        )
-                    } else {
-                        Some(
-                            div()
-                                .px(rems(7. / 16.))
-                                .py(rems(2. / 16.))
-                                .rounded_full()
-                                .bg(theme::raised())
-                                .flex()
-                                .items_center()
-                                .gap(rems(4. / 16.))
-                                .text_size(theme::text_micro())
-                                .text_color(theme::muted())
-                                .child(div().size(rems(5. / 16.)).rounded_full().bg(theme::muted()))
-                                .child(crate::i18n::text("remote.route_ready"))
-                                .into_any_element(),
-                        )
-                    };
-
-                    let subtitle: Option<AnyElement> = if is_expanded {
-                        None
-                    } else if let Some(ep) = endpoint {
-                        Some(
-                            div()
-                                .font_family(theme::SYSTEM_MONOSPACE_FONT)
-                                .text_size(theme::text_meta())
-                                .text_color(theme::muted())
-                                .truncate()
-                                .child(ep.format_host_port())
-                                .into_any_element(),
-                        )
-                    } else {
-                        Some(
-                            div()
-                                .text_size(theme::text_meta())
-                                .text_color(theme::faint())
-                                .truncate()
-                                .child(crate::i18n::text("remote.no_address_saved"))
-                                .into_any_element(),
-                        )
-                    };
-
-                    let right: Option<AnyElement> = if endpoint.is_some() {
-                        Some(
-                            div()
-                                .debug_selector(move || toggle_sel.into())
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(make_route_toggle(toggle_id, route, enabled, true, cx))
-                                .into_any_element(),
-                        )
-                    } else if !is_expanded {
-                        let add_root = cx.weak_entity();
-                        Some(
-                            div()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    Button::new(
-                                        SharedString::from(format!("route-add-{}", route.as_str())),
-                                        crate::i18n::text("remote.routes_add"),
-                                    )
-                                    .debug_selector(add_sel)
-                                    .icon("plus.svg")
-                                    .variant(ButtonVariant::Tinted)
-                                    .size(ButtonSize::Sm)
-                                    .disabled(busy)
-                                    .on_press(
-                                        move |window, cx| {
-                                            let _ = add_root.update(cx, |root, cx| {
-                                                root.remote_client.open_inline_route_editor(
-                                                    route, true, window, cx,
-                                                );
-                                            });
-                                        },
-                                    ),
-                                )
-                                .into_any_element(),
-                        )
-                    } else {
-                        None
-                    };
-
-                    let body = if is_expanded {
-                        page.editor
-                            .as_ref()
-                            .filter(|e| e.route == route)
-                            .map(|editor| {
-                                self.render_expanded_direct_route(
-                                    editor,
-                                    &computer_name,
-                                    active_route,
-                                    enabled,
-                                    turned_off,
-                                    diagnostic,
-                                    &effective_order,
-                                    page.retrying_route,
-                                    page.retry_reachable,
-                                    diag_sel,
-                                    retry_sel,
-                                    narrow,
-                                    cx,
-                                )
-                            })
-                    } else {
-                        None
-                    };
-
-                    (endpoint.is_some(), subtitle, badge, right, body)
-                }
-                RouteKind::Relay => {
-                    let badge: Option<AnyElement> = if is_live {
-                        let label = match active_rtt_ms {
-                            Some(ms) => format!("{ms} ms"),
-                            None => crate::i18n::text("remote.link_connected").to_owned(),
-                        };
-                        Some(
-                            div()
-                                .px(rems(7. / 16.))
-                                .py(rems(2. / 16.))
-                                .rounded_full()
-                                .bg(theme::surface_bg(theme::accent()))
-                                .flex()
-                                .items_center()
-                                .gap(rems(4. / 16.))
-                                .text_size(theme::text_micro())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::accent())
-                                .child(
-                                    div()
-                                        .size(rems(5. / 16.))
-                                        .rounded_full()
-                                        .bg(theme::accent()),
-                                )
-                                .child(label)
-                                .into_any_element(),
-                        )
-                    } else if !relay_configured || !relay_enabled || turned_off {
-                        Some(
-                            div()
-                                .px(rems(7. / 16.))
-                                .py(rems(2. / 16.))
-                                .rounded_full()
-                                .bg(theme::raised())
-                                .text_size(theme::text_micro())
-                                .text_color(theme::muted())
-                                .child(crate::i18n::text("remote.lan_off_badge"))
-                                .into_any_element(),
-                        )
-                    } else if !has_relay {
-                        Some(
-                            div()
-                                .px(rems(7. / 16.))
-                                .py(rems(2. / 16.))
-                                .rounded_full()
-                                .bg(theme::surface_bg(theme::warning()))
-                                .text_size(theme::text_micro())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::warning())
-                                .child(crate::i18n::text("account.signed_out"))
-                                .into_any_element(),
-                        )
-                    } else {
-                        Some(
-                            div()
-                                .px(rems(7. / 16.))
-                                .py(rems(2. / 16.))
-                                .rounded_full()
-                                .bg(theme::raised())
-                                .flex()
-                                .items_center()
-                                .gap(rems(4. / 16.))
-                                .text_size(theme::text_micro())
-                                .text_color(theme::muted())
-                                .child(div().size(rems(5. / 16.)).rounded_full().bg(theme::muted()))
-                                .child(crate::i18n::text("remote.route_ready"))
-                                .into_any_element(),
-                        )
-                    };
-
-                    let subtitle_key = if !relay_configured {
-                        "remote.routes_relay_not_paired"
-                    } else if !signed_in {
-                        "remote.routes_relay_unavailable"
-                    } else if rank_index > 0 {
-                        "remote.cloud_fallback"
-                    } else {
-                        "remote.cloud_relay"
-                    };
-                    let subtitle = (!is_expanded).then(|| {
-                        div()
-                            .text_size(theme::text_meta())
-                            .text_color(theme::faint())
-                            .truncate()
-                            .child(crate::i18n::text(subtitle_key))
-                            .into_any_element()
-                    });
-
-                    let right = Some(
-                        div()
-                            .debug_selector(|| "REMOTE_COMPUTER_ROUTE_RELAY_TOGGLE".into())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(make_route_toggle(
-                                "computer-routes-relay-toggle",
-                                RouteKind::Relay,
-                                relay_enabled,
-                                relay_configured,
-                                cx,
-                            ))
-                            .into_any_element(),
-                    );
-
-                    let body = is_expanded.then(|| {
-                        self.render_expanded_relay_route(
-                            page,
-                            status,
-                            &computer_name,
-                            relay_configured,
-                            has_relay,
-                            narrow,
-                            cx,
-                        )
-                    });
-
-                    (relay_configured, subtitle, badge, right, body)
-                }
-            };
 
             let toggle_expand_root = cx.weak_entity();
             let show_chevron = configured || is_expanded;
@@ -3035,15 +3495,9 @@ impl RemoteClient {
                         cx.notify();
                         return;
                     }
-                    let next_order = match drop_target {
-                        Some((hovered, after)) => {
-                            route_drop_order(effective_order, drag.route, hovered, after)
-                        }
-                        None if drag.route != route => {
-                            Some(reorder_route_move(effective_order, drag.route, route))
-                        }
-                        None => None,
-                    };
+                    let next_order = drop_target.and_then(|(hovered, after)| {
+                        route_drop_order(effective_order, drag.route, hovered, after)
+                    });
                     if let Some(order) = next_order {
                         let mut next = drop_policy.clone();
                         next.use_default = false;
@@ -4128,25 +4582,41 @@ impl RemoteClient {
         let dialog = page.link_dialog.as_ref()?;
         let computer = self.current_computer_snapshot(&page.computer_id, cx)?;
         let computer_name = computer.name.clone();
-        let raw_text = dialog.field.read(cx).text().to_owned();
-        let analysis = analyze_import_link(&raw_text, &computer);
+        let analysis = analyze_parsed_import_link(
+            dialog.parsed.as_ref(),
+            dialog.parse_error.as_deref(),
+            &computer,
+        );
+        let show_input = dialog.parsed.is_none();
+        let global_priority = self
+            .app_store
+            .read(cx)
+            .remote_status
+            .as_ref()
+            .filter(|s| !s.route_priority.is_empty())
+            .map(|s| s.route_priority.as_slice())
+            .unwrap_or(page.global_priority.as_slice());
+        let policy = computer.route_override.as_ref();
+        let effective_order = match policy {
+            Some(p) if !p.use_default && !p.order.is_empty() => order_routes(&p.order),
+            _ => order_routes(global_priority),
+        };
+        let disabled = policy.map(|p| p.disabled.as_slice()).unwrap_or(&[]);
 
-        let (new_count, updated_count, any_direct) = match &analysis {
+        let (new_count, updated_count) = match &analysis {
             ImportLinkAnalysis::Matches { lan, tailscale, .. } => {
                 let mut added = 0usize;
                 let mut updated = 0usize;
-                let mut direct = 0usize;
                 for change in [lan, tailscale].into_iter().flatten() {
-                    direct += 1;
                     match change {
                         ImportEndpointChange::New(_) => added += 1,
                         ImportEndpointChange::Updated { .. } => updated += 1,
                         ImportEndpointChange::Unchanged(_) => {}
                     }
                 }
-                (added, updated, direct > 0)
+                (added, updated)
             }
-            _ => (0, 0, false),
+            _ => (0, 0),
         };
         let can_submit = !dialog.saving && (new_count + updated_count) > 0;
         let primary_label = if new_count == 2 && updated_count == 0 {
@@ -4382,23 +4852,13 @@ impl RemoteClient {
                         rows.is_empty(),
                     ));
                 }
-                let footer_note = if !any_direct {
-                    crate::i18n::text("remote.import_no_direct_addresses").to_owned()
-                } else if new_count + updated_count == 0 {
-                    crate::i18n::text("remote.import_unchanged").to_owned()
-                } else if computer.is_turned_off() {
-                    crate::i18n::text("remote.import_footer_turned_off").to_owned()
-                } else {
-                    let first_route = if lan.is_some() {
-                        full_route_label(RouteKind::Lan)
-                    } else {
-                        full_route_label(RouteKind::Tailscale)
-                    };
-                    crate::i18n::tf(
-                        "remote.import_footer_active",
-                        &[("route", first_route.to_owned())],
-                    )
-                };
+                let footer_note = import_footer_note(
+                    &computer,
+                    effective_order,
+                    disabled,
+                    lan.as_ref(),
+                    tailscale.as_ref(),
+                );
                 Some(
                     div()
                         .debug_selector(|| "REMOTE_IMPORT_LINK_PREVIEW".into())
@@ -4476,6 +4936,7 @@ impl RemoteClient {
         let key_root = cx.weak_entity();
         let cancel_root = cx.weak_entity();
         let submit_root = cx.weak_entity();
+        let reset_root = cx.weak_entity();
         let field_focus = dialog.field.read(cx).focus_handle();
         let cancel_focus = dialog.cancel_focus.clone();
         let submit_focus = dialog.submit_focus.clone();
@@ -4506,8 +4967,18 @@ impl RemoteClient {
                             });
                             cx.stop_propagation();
                         }
+                        "enter" if !show_input && can_submit => {
+                            let _ = key_root.update(cx, |root, cx| {
+                                root.remote_client.submit_import_link(window, cx);
+                            });
+                            cx.stop_propagation();
+                        }
                         "tab" => {
-                            let mut stops = vec![field_focus.clone(), cancel_focus.clone()];
+                            let mut stops = Vec::new();
+                            if show_input {
+                                stops.push(field_focus.clone());
+                            }
+                            stops.push(cancel_focus.clone());
                             if can_submit {
                                 stops.push(submit_focus.clone());
                             }
@@ -4581,20 +5052,22 @@ impl RemoteClient {
                                         .child(header_status),
                                 ),
                         )
-                        .child(
-                            div()
-                                .debug_selector(|| "REMOTE_IMPORT_LINK_FIELD".into())
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(theme::text_meta())
-                                        .text_color(theme::muted())
-                                        .child(crate::i18n::text("client.pairing_link")),
-                                )
-                                .child(dialog.field.clone()),
-                        )
+                        .when(show_input, |el| {
+                            el.child(
+                                div()
+                                    .debug_selector(|| "REMOTE_IMPORT_LINK_FIELD".into())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(theme::text_meta())
+                                            .text_color(theme::muted())
+                                            .child(crate::i18n::text("client.pairing_link")),
+                                    )
+                                    .child(dialog.field.clone()),
+                            )
+                        })
                         .children(preview_body)
                         .children(dialog.error.as_ref().map(|error| {
                             div()
@@ -4606,42 +5079,73 @@ impl RemoteClient {
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_end()
+                                .justify_between()
                                 .gap_2()
-                                .child(
-                                    Button::new(
-                                        "import-link-cancel",
-                                        crate::i18n::text("ui.cancel"),
-                                    )
-                                    .debug_selector("REMOTE_IMPORT_LINK_CANCEL")
-                                    .size(ButtonSize::Compact)
-                                    .radius(8.)
-                                    .variant(ButtonVariant::Secondary)
-                                    .disabled(dialog.saving)
-                                    .focus_handle(dialog.cancel_focus.clone())
-                                    .on_press(
-                                        move |window, cx| {
-                                            let _ = cancel_root.update(cx, |root, cx| {
-                                                root.remote_client
-                                                    .close_import_link_dialog(Some(window), cx);
-                                            });
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    Button::new("import-link-submit", primary_label)
-                                        .debug_selector("REMOTE_IMPORT_LINK_SUBMIT")
+                                .child(div().when(!show_input, |el| {
+                                    el.child(
+                                        Button::new(
+                                            "import-link-paste-another",
+                                            crate::i18n::text("remote.import_paste_another"),
+                                        )
+                                        .debug_selector("REMOTE_IMPORT_LINK_PASTE_ANOTHER")
                                         .size(ButtonSize::Compact)
                                         .radius(8.)
-                                        .variant(ButtonVariant::Primary)
-                                        .loading(dialog.saving)
-                                        .disabled(!can_submit)
-                                        .focus_handle(dialog.submit_focus.clone())
-                                        .on_press(move |window, cx| {
-                                            let _ = submit_root.update(cx, |root, cx| {
-                                                root.remote_client.submit_import_link(window, cx);
-                                            });
-                                        }),
+                                        .variant(ButtonVariant::Ghost)
+                                        .disabled(dialog.saving)
+                                        .on_press(
+                                            move |window, cx| {
+                                                let _ = reset_root.update(cx, |root, cx| {
+                                                    root.remote_client
+                                                        .clear_import_link_preview(window, cx);
+                                                });
+                                            },
+                                        ),
+                                    )
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new(
+                                                "import-link-cancel",
+                                                crate::i18n::text("ui.cancel"),
+                                            )
+                                            .debug_selector("REMOTE_IMPORT_LINK_CANCEL")
+                                            .size(ButtonSize::Compact)
+                                            .radius(8.)
+                                            .variant(ButtonVariant::Secondary)
+                                            .disabled(dialog.saving)
+                                            .focus_handle(dialog.cancel_focus.clone())
+                                            .on_press(
+                                                move |window, cx| {
+                                                    let _ = cancel_root.update(cx, |root, cx| {
+                                                        root.remote_client
+                                                            .close_import_link_dialog(
+                                                                Some(window),
+                                                                cx,
+                                                            );
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("import-link-submit", primary_label)
+                                                .debug_selector("REMOTE_IMPORT_LINK_SUBMIT")
+                                                .size(ButtonSize::Compact)
+                                                .radius(8.)
+                                                .variant(ButtonVariant::Primary)
+                                                .loading(dialog.saving)
+                                                .disabled(!can_submit)
+                                                .focus_handle(dialog.submit_focus.clone())
+                                                .on_press(move |window, cx| {
+                                                    let _ = submit_root.update(cx, |root, cx| {
+                                                        root.remote_client
+                                                            .submit_import_link(window, cx);
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 )

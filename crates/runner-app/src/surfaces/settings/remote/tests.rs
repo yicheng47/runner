@@ -259,7 +259,12 @@ type SaveEndpointRequest = (String, RouteKind, String, u16, Option<u64>);
 type TestEndpointRequest = (String, RouteKind, String, u16, Option<u64>);
 type CancelEndpointTestRequest = (String, RouteKind, u64);
 type RetryRouteRequest = (String, RouteKind);
-type ImportRoutesRequest = (String, String);
+type ImportRoutesRequest = (
+    String,
+    String,
+    Option<runner_core::remote::DirectEndpoint>,
+    Option<runner_core::remote::DirectEndpoint>,
+);
 
 #[derive(Default)]
 struct RemoteRequests {
@@ -277,6 +282,7 @@ struct RemoteRequests {
     cancel_endpoint_test_requests: std::sync::Mutex<Vec<CancelEndpointTestRequest>>,
     retry_route_requests: std::sync::Mutex<Vec<RetryRouteRequest>>,
     import_routes_requests: std::sync::Mutex<Vec<ImportRoutesRequest>>,
+    revoked_devices: std::sync::Mutex<Vec<String>>,
     next_test_result: std::sync::Mutex<Option<runner_core::remote::DirectEndpointTestResult>>,
     test_results_by_address: std::sync::Mutex<
         std::collections::HashMap<String, runner_core::remote::DirectEndpointTestResult>,
@@ -407,6 +413,50 @@ impl runner_core::protocol::Transport for RemoteRequests {
                 .unwrap()
                 .push((computer, route, attempt_id));
             return Ok(Response::remote_cancel_computer_endpoint_test(Ok(())));
+        }
+        if let Request::remote_retry_computer_route { computer, route } = request {
+            self.calls.lock().unwrap().push("retry computer route");
+            self.retry_route_requests
+                .lock()
+                .unwrap()
+                .push((computer.clone(), route));
+            let result =
+                self.next_retry_result.lock().unwrap().clone().unwrap_or(
+                    runner_core::remote::DirectEndpointTestResult::Reachable { rtt_ms: 2 },
+                );
+            let mut list = self.computers.lock().unwrap();
+            if let Some(c) = list.iter_mut().find(|c| c.id == computer) {
+                match &result {
+                    runner_core::remote::DirectEndpointTestResult::Reachable { .. } => {
+                        match route {
+                            RouteKind::Lan => c.lan_diagnostic = None,
+                            RouteKind::Tailscale => c.tailscale_diagnostic = None,
+                            RouteKind::Relay => {}
+                        }
+                    }
+                    runner_core::remote::DirectEndpointTestResult::Failed { kind, .. } => {
+                        let endpoint = match route {
+                            RouteKind::Lan => c.lan_endpoint.clone(),
+                            RouteKind::Tailscale => c.tailscale_endpoint.clone(),
+                            RouteKind::Relay => None,
+                        };
+                        if let Some(endpoint) = endpoint {
+                            let diag = runner_core::remote::DirectRouteDiagnostic {
+                                kind: *kind,
+                                endpoint,
+                                failed_at: chrono::Utc::now().to_rfc3339(),
+                                manual_or_explicit: true,
+                            };
+                            match route {
+                                RouteKind::Lan => c.lan_diagnostic = Some(diag),
+                                RouteKind::Tailscale => c.tailscale_diagnostic = Some(diag),
+                                RouteKind::Relay => {}
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(Response::remote_retry_computer_route(Ok(result)));
         }
         let mut status = self.status.lock().unwrap();
         let mut calls = self.calls.lock().unwrap();
@@ -632,81 +682,47 @@ impl runner_core::protocol::Transport for RemoteRequests {
                     .unwrap_or_default();
                 Response::remote_set_computer_routes(Ok(updated))
             }
-            Request::remote_import_computer_routes { computer, link } => {
-                calls.push("import computer routes");
-                let parsed = runner_core::remote::PairingLink::parse(&link.0)
-                    .map_err(|e| runner_core::protocol::ClientError::msg(e.message()))?;
-                self.import_routes_requests
+            Request::remote_revoke_device { fingerprint } => {
+                calls.push("revoke device");
+                self.revoked_devices
                     .lock()
                     .unwrap()
-                    .push((computer.clone(), parsed.fingerprint.clone()));
+                    .push(fingerprint.clone());
+                let mut trust = self.trust.lock().unwrap();
+                trust.devices.retain(|d| d.fingerprint != fingerprint);
+                Response::remote_revoke_device(Ok(trust.clone()))
+            }
+            Request::remote_import_computer_routes {
+                computer,
+                fingerprint,
+                lan,
+                tailscale,
+            } => {
+                calls.push("import computer routes");
+                self.import_routes_requests.lock().unwrap().push((
+                    computer.clone(),
+                    fingerprint.clone(),
+                    lan.clone(),
+                    tailscale.clone(),
+                ));
                 let mut list = self.computers.lock().unwrap();
                 let target = list.iter_mut().find(|c| c.id == computer).ok_or_else(|| {
                     runner_core::protocol::ClientError::msg("Computer not found.")
                 })?;
-                if target.fingerprint != parsed.fingerprint {
+                if target.fingerprint != fingerprint {
                     return Err(runner_core::protocol::ClientError::msg(
                         "Pairing link belongs to a different computer.",
                     ));
                 }
-                if let Some(lan) = parsed.lan {
-                    target.lan_endpoint = Some(runner_core::remote::DirectEndpoint {
-                        address: lan,
-                        port: parsed.port,
-                    });
+                if let Some(lan) = lan {
+                    target.lan_endpoint = Some(lan);
                     target.lan_diagnostic = None;
                 }
-                if let Some(ts) = parsed.tailscale {
-                    target.tailscale_endpoint = Some(runner_core::remote::DirectEndpoint {
-                        address: ts,
-                        port: parsed.port,
-                    });
+                if let Some(ts) = tailscale {
+                    target.tailscale_endpoint = Some(ts);
                     target.tailscale_diagnostic = None;
                 }
                 Response::remote_import_computer_routes(Ok(target.clone()))
-            }
-            Request::remote_retry_computer_route { computer, route } => {
-                calls.push("retry computer route");
-                self.retry_route_requests
-                    .lock()
-                    .unwrap()
-                    .push((computer.clone(), route));
-                let result = self.next_retry_result.lock().unwrap().clone().unwrap_or(
-                    runner_core::remote::DirectEndpointTestResult::Reachable { rtt_ms: 2 },
-                );
-                let mut list = self.computers.lock().unwrap();
-                if let Some(c) = list.iter_mut().find(|c| c.id == computer) {
-                    match &result {
-                        runner_core::remote::DirectEndpointTestResult::Reachable { .. } => {
-                            match route {
-                                RouteKind::Lan => c.lan_diagnostic = None,
-                                RouteKind::Tailscale => c.tailscale_diagnostic = None,
-                                RouteKind::Relay => {}
-                            }
-                        }
-                        runner_core::remote::DirectEndpointTestResult::Failed { kind, .. } => {
-                            let endpoint = match route {
-                                RouteKind::Lan => c.lan_endpoint.clone(),
-                                RouteKind::Tailscale => c.tailscale_endpoint.clone(),
-                                RouteKind::Relay => None,
-                            };
-                            if let Some(endpoint) = endpoint {
-                                let diag = runner_core::remote::DirectRouteDiagnostic {
-                                    kind: *kind,
-                                    endpoint,
-                                    failed_at: chrono::Utc::now().to_rfc3339(),
-                                    manual_or_explicit: true,
-                                };
-                                match route {
-                                    RouteKind::Lan => c.lan_diagnostic = Some(diag),
-                                    RouteKind::Tailscale => c.tailscale_diagnostic = Some(diag),
-                                    RouteKind::Relay => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                Response::remote_retry_computer_route(Ok(result))
             }
             _ => {
                 return Err(runner_core::protocol::ClientError::msg(
@@ -4570,8 +4586,7 @@ fn computer_route_page_probe_states_cancel_mismatch_and_retry_now() {
 fn reopen_inline_editor_cancel_retry_lock_and_truthful_reachable_copy() {
     use crate::surfaces::remote_client::route_controls::InlineProbeState;
     use runner_core::remote::{
-        ComputerRoutePolicy, DirectEndpoint, DirectEndpointTestResult, DirectProbeFailureKind,
-        DirectRouteDiagnostic,
+        DirectEndpoint, DirectEndpointTestResult, DirectProbeFailureKind, DirectRouteDiagnostic,
     };
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
@@ -4853,7 +4868,7 @@ fn reopen_inline_editor_cancel_retry_lock_and_truthful_reachable_copy() {
             })
             .unwrap();
 
-        // 4. Policy mutations stay locked while Retry now is in flight.
+        // 4. Switch clicks supersede an in-flight Retry now immediately and invalidate its late result.
         let mut with_diag = office.clone();
         with_diag.lan_endpoint = Some(DirectEndpoint {
             address: "192.168.1.42".into(),
@@ -4875,6 +4890,8 @@ fn reopen_inline_editor_cancel_retry_lock_and_truthful_reachable_copy() {
                 cx.notify();
             });
         });
+        *requests.next_retry_result.lock().unwrap() =
+            Some(DirectEndpointTestResult::Reachable { rtt_ms: 4 });
         window
             .update(&mut cx, |root, window, cx| {
                 root.remote_client.open_computer_route_page(
@@ -4884,6 +4901,17 @@ fn reopen_inline_editor_cancel_retry_lock_and_truthful_reachable_copy() {
                     window,
                     cx,
                 );
+            })
+            .unwrap();
+        let mut visual_retry = VisualTestContext::from_window(window.into(), &cx);
+        visual_retry.run_until_parked();
+        let lan_toggle = visual_retry
+            .debug_bounds("REMOTE_COMPUTER_ROUTE_LAN_TOGGLE")
+            .unwrap();
+        // Start Retry now (queued in flight, not yet resolved), then immediately click the LAN
+        // switch while retrying_route == Some(Lan).
+        window
+            .update(&mut cx, |root, window, cx| {
                 root.remote_client
                     .retry_computer_route(RouteKind::Lan, window, cx);
                 assert_eq!(
@@ -4895,32 +4923,34 @@ fn reopen_inline_editor_cancel_retry_lock_and_truthful_reachable_copy() {
                         .retrying_route,
                     Some(RouteKind::Lan)
                 );
-                root.remote_client.save_computer_routes_policy(
-                    ComputerRoutePolicy {
-                        use_default: false,
-                        order: vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay],
-                        disabled: vec![RouteKind::Lan],
-                        turned_off: false,
-                    },
-                    cx,
-                );
             })
             .unwrap();
-        assert!(
-            requests.route_policy_requests.lock().unwrap().is_empty(),
-            "route policy mutation must stay locked while retry_computer_route is in flight"
-        );
+        visual_retry.simulate_click(lan_toggle.center(), Default::default());
         cx.run_until_parked();
+        assert!(
+            requests
+                .retry_route_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, route)| id == &with_diag.id && *route == RouteKind::Lan),
+            "Retry now must have been dispatched before the switch superseded it"
+        );
+        let saved_policy = requests
+            .route_policy_requests
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("switch click during Retry now must persist immediately");
+        assert!(saved_policy.1.disabled.contains(&RouteKind::Lan));
         window
-            .update(&mut cx, |root, _, _| {
+            .read_with(&cx, |root, _| {
+                let page = root.remote_client.ui.computer_page.as_ref().unwrap();
+                assert_eq!(page.retrying_route, None);
                 assert_eq!(
-                    root.remote_client
-                        .ui
-                        .computer_page
-                        .as_ref()
-                        .unwrap()
-                        .retrying_route,
-                    None
+                    page.retry_reachable, None,
+                    "late superseded retry result must not populate retry_reachable"
                 );
             })
             .unwrap();
@@ -5199,30 +5229,33 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
             host_id: Some("99".into()),
             host_name: Some("MacBook Pro".into()),
             fingerprint: Some("630d cd29 66c4 3366 9112".into()),
-            direct_port: 41920,
+            direct_port: 42100,
             route_priority: RouteKind::default_priority(),
             ..Default::default()
         };
         *requests.status.lock().unwrap() = status.clone();
+        let incoming_device_fp = "aaaa bbbb cccc dddd eeee".to_owned();
+        let initial_trust = RemoteTrust {
+            fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+            devices: vec![runner_core::remote::PairedDevice {
+                fingerprint: incoming_device_fp.clone(),
+                name: "Mac Studio".into(),
+                public_key: String::new(),
+                paired_at: chrono::Utc::now(),
+                last_seen_at: chrono::Utc::now(),
+                connected: false,
+                kind: runner_core::remote::DeviceKind::Computer,
+                connected_route: None,
+            }],
+            ..Default::default()
+        };
+        *requests.trust.lock().unwrap() = initial_trust.clone();
         let window = switch_window(&mut cx, &store, temp.path(), "computer-route-page-full");
         cx.run_until_parked();
         store.update(&mut cx, |store, cx| {
             store.client = DaemonClient::new(requests.clone());
             store.remote_status = Some(status.clone());
-            store.remote_trust = Some(RemoteTrust {
-                fingerprint: Some("630d cd29 66c4 3366 9112".into()),
-                devices: vec![runner_core::remote::PairedDevice {
-                    fingerprint: studio.fingerprint.clone(),
-                    name: "Mac Studio".into(),
-                    public_key: String::new(),
-                    paired_at: chrono::Utc::now(),
-                    last_seen_at: chrono::Utc::now(),
-                    connected: false,
-                    kind: runner_core::remote::DeviceKind::Computer,
-                    connected_route: None,
-                }],
-                ..Default::default()
-            });
+            store.remote_trust = Some(initial_trust.clone());
             store.remote_clients.update(cx, |clients, cx| {
                 clients.computers = vec![studio.clone()];
                 cx.notify();
@@ -5258,12 +5291,46 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
             assert!(visual.debug_bounds("REMOTE_COMPUTER_FORGET").is_some());
         }
 
+        // 0. Finding 8: Adding a new direct route prefills 41920 (NOT this computer's incoming port 42100),
+        //    and collapsing removes page.editor completely.
+        let add_lan = visual.debug_bounds("REMOTE_ROUTE_ADD_LAN").unwrap();
+        visual.simulate_click(add_lan.center(), Default::default());
+        cx.run_until_parked();
+        window
+            .read_with(&cx, |root, cx| {
+                let page = root.remote_client.ui.computer_page.as_ref().unwrap();
+                let editor = page.editor.as_ref().unwrap();
+                assert_eq!(
+                    editor.port_field.read(cx).text(),
+                    "41920",
+                    "new direct route must prefill 41920, not local incoming port 42100"
+                );
+            })
+            .unwrap();
+        let lan_body = visual
+            .debug_bounds("REMOTE_COMPUTER_ROUTE_BODY_LAN")
+            .unwrap();
+        visual.simulate_click(lan_body.center(), Default::default());
+        cx.run_until_parked();
+        window
+            .read_with(&cx, |root, _| {
+                let page = root.remote_client.ui.computer_page.as_ref().unwrap();
+                assert!(page.expanded_route.is_none());
+                assert!(
+                    page.editor.is_none(),
+                    "collapsing a route must drop the hidden InlineRouteEditor"
+                );
+            })
+            .unwrap();
+
         // 1. Paste pairing link: malformed and different-computer links are rejected before writing;
-        //    matching link with 2 new addresses imports atomically in one save.
+        //    once parsed, the raw URI and secret are cleared immediately and hidden from the review modal;
+        //    matching link with 2 new addresses imports atomically in one save without sending the secret.
         let paste_card = visual.debug_bounds("REMOTE_COMPUTER_PASTE_LINK").unwrap();
         visual.simulate_click(paste_card.center(), Default::default());
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_DIALOG").is_some());
+        assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_FIELD").is_some());
 
         // Malformed link rejected.
         window
@@ -5287,10 +5354,11 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
         assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_ERROR").is_some());
         assert!(requests.import_routes_requests.lock().unwrap().is_empty());
 
-        // Different computer fingerprint rejected before writing.
+        // Different computer fingerprint rejected before writing, and raw secret is cleared & hidden.
+        let wrong_secret = "pair-secret-wrong-000001";
         let wrong_link = PairingLink {
             fingerprint: "9999 8888 7777 6666 5555".into(),
-            secret: Secret("pair-secret-wrong-000001".into()),
+            secret: Secret(wrong_secret.into()),
             name: Some("Other Mac".into()),
             lan: Some("192.168.1.77".into()),
             tailscale: None,
@@ -5319,12 +5387,40 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
             .unwrap();
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_MISMATCH").is_some());
+        assert!(
+            visual.debug_bounds("REMOTE_IMPORT_LINK_FIELD").is_none(),
+            "parsed link review must hide the raw input field so k= is never shown"
+        );
+        window
+            .read_with(&cx, |root, cx| {
+                let dialog = root
+                    .remote_client
+                    .ui
+                    .computer_page
+                    .as_ref()
+                    .unwrap()
+                    .link_dialog
+                    .as_ref()
+                    .unwrap();
+                assert!(dialog.field.read(cx).text().is_empty());
+            })
+            .unwrap();
         assert!(requests.import_routes_requests.lock().unwrap().is_empty());
 
-        // Matching link with both LAN and Tailscale -> preview full fingerprint & both routes, submit imports atomically.
+        // Click "Paste a different link" to clear the mismatch review and paste the matching link.
+        let paste_another = visual
+            .debug_bounds("REMOTE_IMPORT_LINK_PASTE_ANOTHER")
+            .unwrap();
+        visual.simulate_click(paste_another.center(), Default::default());
+        cx.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_FIELD").is_some());
+
+        // Matching link with both LAN and Tailscale -> preview full fingerprint & both routes,
+        // secret cleared from input and hidden, submit imports atomically without secret over IPC.
+        let match_secret = "pair-secret-match-000001";
         let matching_link = PairingLink {
             fingerprint: studio.fingerprint.clone(),
-            secret: Secret("pair-secret-match-000001".into()),
+            secret: Secret(match_secret.into()),
             name: Some("Mac Studio".into()),
             lan: Some("192.168.1.42".into()),
             tailscale: Some("mac-studio.tail1a2b.ts.net".into()),
@@ -5355,13 +5451,45 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
         assert!(visual
             .debug_bounds("REMOTE_IMPORT_LINK_FINGERPRINT")
             .is_some());
+        assert!(
+            visual.debug_bounds("REMOTE_IMPORT_LINK_FIELD").is_none(),
+            "matching link review must show only fingerprint and endpoints, not raw link"
+        );
+        window
+            .read_with(&cx, |root, cx| {
+                let dialog = root
+                    .remote_client
+                    .ui
+                    .computer_page
+                    .as_ref()
+                    .unwrap()
+                    .link_dialog
+                    .as_ref()
+                    .unwrap();
+                assert!(dialog.field.read(cx).text().is_empty());
+                let debug_parsed = format!("{:?}", dialog.parsed);
+                assert!(!debug_parsed.contains(match_secret));
+                assert!(!debug_parsed.contains("runner://"));
+            })
+            .unwrap();
         let submit = visual.debug_bounds("REMOTE_IMPORT_LINK_SUBMIT").unwrap();
         visual.simulate_click(submit.center(), Default::default());
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_DIALOG").is_none());
         assert_eq!(
             requests.import_routes_requests.lock().unwrap().as_slice(),
-            &[(studio.id.clone(), studio.fingerprint.clone())]
+            &[(
+                studio.id.clone(),
+                studio.fingerprint.clone(),
+                Some(DirectEndpoint {
+                    address: "192.168.1.42".into(),
+                    port: 41920,
+                }),
+                Some(DirectEndpoint {
+                    address: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 41920,
+                }),
+            )]
         );
         // Both direct routes now show switches instead of + Add.
         assert!(visual
@@ -5514,6 +5642,43 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
         );
         visual.run_until_parked();
 
+        // Adjacent no-op drag: dropping first LAN on the TOP half of second Tailscale shows no
+        // insertion line, saves nothing, and preserves use_default = true.
+        let policy_count_before = requests.route_policy_requests.lock().unwrap().len();
+        let lan_grip = visual
+            .debug_bounds("REMOTE_COMPUTER_ROUTE_GRIP_LAN")
+            .unwrap();
+        let ts_row = visual
+            .debug_bounds("REMOTE_COMPUTER_ROUTE_ROW_TAILSCALE")
+            .unwrap();
+        let noop_pt = gpui::point(ts_row.center().x, ts_row.top() + px(4.));
+        visual.simulate_mouse_down(
+            lan_grip.center(),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.simulate_mouse_move(
+            gpui::point(lan_grip.center().x, lan_grip.center().y + px(10.)),
+            Some(gpui::MouseButton::Left),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        visual.simulate_mouse_move(noop_pt, Some(gpui::MouseButton::Left), Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("REMOTE_ROUTE_DROP_BEFORE").is_none());
+        assert!(visual.debug_bounds("REMOTE_ROUTE_DROP_AFTER").is_none());
+        visual.simulate_mouse_up(noop_pt, gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert_eq!(
+            requests.route_policy_requests.lock().unwrap().len(),
+            policy_count_before,
+            "adjacent no-op drag must not save a custom order or drop default inheritance"
+        );
+        assert!(visual
+            .debug_bounds("REMOTE_COMPUTER_ROUTES_RESET")
+            .is_none());
+
         // Cancelled drag outside the routes card must NOT change policy or drop the draft.
         let policy_count_before = requests.route_policy_requests.lock().unwrap().len();
         let lan_grip = visual
@@ -5543,6 +5708,17 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
         );
         visual.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_ROUTE_DROP_AFTER").is_some());
+        // Mid-drag: Priority header keeps committed order (LAN before Tailscale) until drop (qDFLS).
+        let chip_lan_mid = visual
+            .debug_bounds("REMOTE_COMPUTER_PRIORITY_CHIP_LAN")
+            .unwrap();
+        let chip_ts_mid = visual
+            .debug_bounds("REMOTE_COMPUTER_PRIORITY_CHIP_TAILSCALE")
+            .unwrap();
+        assert!(
+            chip_lan_mid.left() < chip_ts_mid.left(),
+            "priority header must renumber on drop, not mid-drag"
+        );
         visual.simulate_mouse_move(outside, Some(gpui::MouseButton::Left), Default::default());
         visual.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_ROUTE_DROP_AFTER").is_none());
@@ -5685,5 +5861,351 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_COMPUTER_PAGE").is_some());
         assert!(visual.debug_bounds("REMOTE_COMPUTER_PATH_OFF").is_some());
+
+        // Finding 4: Revoke incoming access on a real two-way pairing revokes the matched
+        // incoming device key (distinct from the outgoing host fingerprint).
+        let revoke_btn = visual
+            .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+            .unwrap();
+        visual.simulate_click(revoke_btn.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            requests.revoked_devices.lock().unwrap().as_slice(),
+            &[incoming_device_fp],
+            "Revoke incoming access must pass the matched incoming device key, not host fingerprint"
+        );
+        assert!(visual
+            .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+            .is_none());
     }
+}
+
+#[test]
+fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_clears_stale_probe()
+{
+    use runner_core::remote::{
+        Computer, ComputerRoutePolicy, DirectEndpoint, DirectEndpointTestResult, PairingLink,
+        RouteKind, Secret,
+    };
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let requests = Arc::new(RemoteRequests::default());
+    let studio = Computer {
+        id: "2f4b 9d01 38ac 1232 931f".into(),
+        fingerprint: "2f4b 9d01 38ac 1232 931f".into(),
+        relay_host_id: Some("42".into()),
+        relay_configured: true,
+        name: "Mac Studio".into(),
+        online: true,
+        paired: true,
+        lan_endpoint: Some(DirectEndpoint {
+            address: "192.168.1.42".into(),
+            port: 41920,
+        }),
+        route_override: Some(ComputerRoutePolicy {
+            use_default: false,
+            order: vec![RouteKind::Relay, RouteKind::Tailscale, RouteKind::Lan],
+            disabled: vec![RouteKind::Lan, RouteKind::Relay],
+            turned_off: true,
+        }),
+        ..Default::default()
+    };
+    let duplicate_name_studio = Computer {
+        id: "1111 2222 3333 4444 5555".into(),
+        fingerprint: "1111 2222 3333 4444 5555".into(),
+        name: "Mac Studio".into(),
+        online: false,
+        paired: true,
+        ..Default::default()
+    };
+    *requests.computers.lock().unwrap() = vec![studio.clone()];
+    let status = RemoteStatus {
+        state: RemoteState::Connected {
+            since: chrono::Utc::now(),
+        },
+        account: Some(runner_core::remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        }),
+        host_id: Some("99".into()),
+        host_name: Some("MacBook Pro".into()),
+        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+        route_priority: RouteKind::default_priority(),
+        ..Default::default()
+    };
+    let active_incoming_trust = RemoteTrust {
+        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+        devices: vec![runner_core::remote::PairedDevice {
+            fingerprint: "dddd cccc bbbb aaaa 0001".into(),
+            name: "Mac Studio".into(),
+            public_key: String::new(),
+            paired_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+            connected: true,
+            kind: runner_core::remote::DeviceKind::Computer,
+            connected_route: Some(RouteKind::Lan),
+        }],
+        ..Default::default()
+    };
+    *requests.status.lock().unwrap() = status.clone();
+    *requests.trust.lock().unwrap() = active_incoming_trust.clone();
+    let window = switch_window(&mut cx, &store, temp.path(), "review-regressions");
+    cx.run_until_parked();
+    store.update(&mut cx, |store, cx| {
+        store.client = DaemonClient::new(requests.clone());
+        store.remote_status = Some(status.clone());
+        store.remote_trust = Some(active_incoming_trust.clone());
+        store.remote_clients.update(cx, |clients, cx| {
+            clients.computers = vec![studio.clone()];
+            cx.notify();
+        });
+        cx.notify();
+    });
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.route = crate::AppRoute::Settings;
+            root.settings_page.pane = SettingsPane::Remote;
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+
+    // 1. Turned-off two-way peer with an ACTIVE incoming LAN connection:
+    //    PeerLink keeps the incoming line & connected count, sets access=Incoming,
+    //    and marks turned_off=true so overview and topology show Turned off instead of Connected.
+    let (rows, peers_link) = store.read_with(&cx, |store, cx| {
+        let clients = store.remote_clients.read(cx);
+        let rows = crate::surfaces::remote_client::model::computer_rows(
+            &clients.computers,
+            &active_incoming_trust,
+        );
+        let links: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                crate::surfaces::remote_client::PeerLink::resolve_for_test(
+                    row,
+                    &status.route_priority,
+                    clients,
+                )
+            })
+            .collect();
+        (rows.len(), links)
+    });
+    assert_eq!(rows, 1);
+    let link = peers_link[0];
+    assert!(link.turned_off);
+    assert!(
+        link.connected(),
+        "active incoming connection remains counted"
+    );
+    assert_eq!(
+        link.access,
+        crate::surfaces::remote_client::model::Access::Incoming
+    );
+    assert_eq!(link.outgoing, None);
+    assert_eq!(link.graph_rtt(), None);
+
+    // 2. Ambiguous computer names: neither computer shows Revoke incoming access.
+    store.update(&mut cx, |store, cx| {
+        store.remote_clients.update(cx, |clients, cx| {
+            clients.computers = vec![studio.clone(), duplicate_name_studio.clone()];
+            cx.notify();
+        });
+    });
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client
+                .open_computer_route_page(&studio, &status, None, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+            .is_none(),
+        "ambiguous computer names must not expose Revoke incoming access"
+    );
+
+    // 3. Importing a changed endpoint clears stale Verified probe state on an open editor
+    //    and replaces the fields with the new address.
+    let mut active_studio = studio.clone();
+    active_studio.route_override = Some(ComputerRoutePolicy {
+        use_default: false,
+        order: vec![RouteKind::Relay, RouteKind::Tailscale, RouteKind::Lan],
+        disabled: vec![],
+        turned_off: false,
+    });
+    *requests.computers.lock().unwrap() = vec![active_studio.clone()];
+    store.update(&mut cx, |store, cx| {
+        store.remote_clients.update(cx, |clients, cx| {
+            clients.computers = vec![active_studio.clone()];
+            cx.notify();
+        });
+    });
+    *requests.next_test_result.lock().unwrap() =
+        Some(DirectEndpointTestResult::Reachable { rtt_ms: 3 });
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_computer_route_page(
+                &active_studio,
+                &status,
+                Some(RouteKind::Lan),
+                window,
+                cx,
+            );
+            root.remote_client.submit_inline_route_test(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let editor = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap();
+            assert!(matches!(
+                editor.probe,
+                crate::surfaces::remote_client::route_controls::InlineProbeState::Verified {
+                    rtt_ms: 3,
+                    ..
+                }
+            ));
+        })
+        .unwrap();
+
+    let updated_link = PairingLink {
+        fingerprint: active_studio.fingerprint.clone(),
+        secret: Secret("pair-secret-fresh-000001".into()),
+        name: Some("Mac Studio".into()),
+        lan: Some("192.168.1.88".into()),
+        tailscale: None,
+        port: 41920,
+        relay_host_id: Some("42".into()),
+        origin: runner_core::remote::DEFAULT_ORIGIN.into(),
+    }
+    .encode()
+    .unwrap();
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_import_link_dialog(window, cx);
+            let dialog = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .link_dialog
+                .as_ref()
+                .unwrap();
+            dialog
+                .field
+                .update(cx, |f, fcx| f.set_text(updated_link.0.clone(), fcx));
+            root.remote_client.submit_import_link(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, cx| {
+            let editor = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap();
+            assert_eq!(editor.address_field.read(cx).text(), "192.168.1.88");
+            assert_eq!(
+                editor.probe,
+                crate::surfaces::remote_client::route_controls::InlineProbeState::Idle,
+                "replacing an endpoint via link import must clear stale probe feedback"
+            );
+        })
+        .unwrap();
+
+    // 4. Finding 5 (app side): receiving remote/connection connected on an offline direct-only
+    //    peer marks computer.online=true so live state updates and attention follows can attach.
+    let direct_only = Computer {
+        id: "aaaa 1111 2222 3333 4444".into(),
+        fingerprint: "aaaa 1111 2222 3333 4444".into(),
+        name: "Direct Mac".into(),
+        online: false,
+        paired: true,
+        lan_endpoint: Some(DirectEndpoint {
+            address: "192.168.1.50".into(),
+            port: 41920,
+        }),
+        ..Default::default()
+    };
+    store.update(&mut cx, |store, cx| {
+        store.remote_clients.update(cx, |clients, cx| {
+            clients.computers = vec![direct_only.clone()];
+            clients.apply_event(runner_core::protocol::ClientEvent {
+                name: "remote/connection".into(),
+                payload: serde_json::json!({
+                    "computer": direct_only.id,
+                    "state": "connected",
+                    "route": "lan",
+                }),
+            });
+            cx.notify();
+        });
+    });
+    store.read_with(&cx, |store, cx| {
+        let clients = store.remote_clients.read(cx);
+        let row = clients
+            .computers
+            .iter()
+            .find(|c| c.id == direct_only.id)
+            .unwrap();
+        assert!(row.online);
+        assert_eq!(row.active_route, Some(RouteKind::Lan));
+    });
+
+    // 5. Finding 8: import footer reflects Relay-first and disabled-LAN truthfully.
+    let relay_first_note =
+        crate::surfaces::remote_client::route_controls::import_footer_note_for_test(
+            &active_studio,
+            &RouteKind::default_priority(),
+            Some(DirectEndpoint {
+                address: "192.168.1.90".into(),
+                port: 41920,
+            }),
+            None,
+        );
+    assert!(
+        relay_first_note.contains("Runner relay") && !relay_first_note.contains("Local network"),
+        "Relay-first policy must not promise Local network first: {relay_first_note}"
+    );
+    let mut lan_disabled_studio = active_studio.clone();
+    lan_disabled_studio.route_override = Some(ComputerRoutePolicy {
+        use_default: true,
+        order: vec![],
+        disabled: vec![RouteKind::Lan],
+        turned_off: false,
+    });
+    let lan_disabled_note =
+        crate::surfaces::remote_client::route_controls::import_footer_note_for_test(
+            &lan_disabled_studio,
+            &RouteKind::default_priority(),
+            Some(DirectEndpoint {
+                address: "192.168.1.90".into(),
+                port: 41920,
+            }),
+            None,
+        );
+    assert!(
+        !lan_disabled_note.contains("Local network"),
+        "disabled-LAN import must use neutral copy, not promise LAN first: {lan_disabled_note}"
+    );
 }

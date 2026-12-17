@@ -1189,6 +1189,7 @@ impl ClientState {
                         self.active_routes.remove(&computer);
                     }
                     if let Some(row) = self.computers.iter_mut().find(|row| row.id == computer) {
+                        row.online = true;
                         if let Some(route) = next_route {
                             row.active_route = Some(route);
                             match route {

@@ -968,6 +968,15 @@ impl Sample for crate::remote::PairingWindowOpen {
     }
 }
 
+impl Sample for crate::remote::DirectEndpoint {
+    fn sample() -> Self {
+        Self {
+            address: "192.168.1.20".into(),
+            port: 41920,
+        }
+    }
+}
+
 impl Sample for crate::remote::DirectEndpointTestResult {
     fn sample() -> Self {
         Self::Reachable { rtt_ms: 3 }
@@ -1943,4 +1952,32 @@ fn project_delete_keep_members_uses_a_distinct_wire_op_rejected_by_legacy_daemon
         }
         other => panic!("unexpected variant: {other:?}"),
     }
+}
+
+#[test]
+fn remote_import_computer_routes_serializes_only_fingerprint_and_endpoints_without_secret() {
+    let request = Request::remote_import_computer_routes {
+        computer: "300c 9c96 03b9 2a4b 39ed".into(),
+        fingerprint: "300c 9c96 03b9 2a4b 39ed".into(),
+        lan: Some(crate::remote::DirectEndpoint {
+            address: "192.168.1.42".into(),
+            port: 41920,
+        }),
+        tailscale: Some(crate::remote::DirectEndpoint {
+            address: "mac-studio.tail1a2b.ts.net".into(),
+            port: 41920,
+        }),
+    };
+    let value = serde_json::to_value(&request).unwrap();
+    let fields = value["remote_import_computer_routes"].as_object().unwrap();
+    assert_eq!(fields.len(), 4);
+    assert!(fields.contains_key("computer"));
+    assert!(fields.contains_key("fingerprint"));
+    assert!(fields.contains_key("lan"));
+    assert!(fields.contains_key("tailscale"));
+    let json = serde_json::to_string(&request).unwrap();
+    assert!(!json.contains("link"));
+    assert!(!json.contains("secret"));
+    assert!(!json.contains("k="));
+    assert!(!json.contains("runner://"));
 }

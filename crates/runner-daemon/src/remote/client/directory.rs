@@ -444,11 +444,19 @@ impl LocalDirectory {
         policy.order = RouteKind::normalize_priority(&policy.order);
 
         let configured = configured_routes(entry);
-        policy.turned_off = if configured.is_empty() {
-            policy.turned_off || RouteKind::ALL.iter().all(|r| policy.disabled.contains(r))
+        if policy.turned_off {
+            for route in &configured {
+                if !policy.disabled.contains(route) {
+                    policy.disabled.push(*route);
+                }
+            }
         } else {
-            configured.iter().all(|r| policy.disabled.contains(r))
-        };
+            policy.turned_off = if configured.is_empty() {
+                RouteKind::ALL.iter().all(|r| policy.disabled.contains(r))
+            } else {
+                configured.iter().all(|r| policy.disabled.contains(r))
+            };
+        }
         entry.route_override = if policy.is_default() {
             None
         } else {
