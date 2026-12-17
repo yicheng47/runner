@@ -194,7 +194,11 @@ fn main() {
     if let Some(code) = exe.as_deref().and_then(forward_session_shim) {
         std::process::exit(code);
     }
-    std::process::exit(command::run(command::Cli::parse()));
+    let cli = match command::parse_cli_from(&args) {
+        Ok(cli) => cli,
+        Err(code) => std::process::exit(code),
+    };
+    std::process::exit(command::run(cli));
 }
 
 #[cfg(test)]

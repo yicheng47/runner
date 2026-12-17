@@ -713,6 +713,61 @@ impl ReadGate {
     }
 }
 
+#[cfg(test)]
+struct InputHandoffGate {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    exited: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    released: Mutex<bool>,
+    cond: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl InputHandoffGate {
+    fn new() -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (exited_tx, exited_rx) = std::sync::mpsc::channel();
+        (
+            Arc::new(Self {
+                entered: Mutex::new(Some(entered_tx)),
+                exited: Mutex::new(Some(exited_tx)),
+                released: Mutex::new(false),
+                cond: std::sync::Condvar::new(),
+            }),
+            entered_rx,
+            exited_rx,
+        )
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.cond.notify_all();
+    }
+
+    fn mark_exited(&self) {
+        if let Some(tx) = self.exited.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }
+
+    fn wait_blocking(&self, cancel: &CancellationToken) {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let mut released = self.released.lock().unwrap();
+        while !*released && !cancel.is_cancelled() {
+            let (next, _) = self
+                .cond
+                .wait_timeout(released, Duration::from_millis(20))
+                .unwrap();
+            released = next;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ConnectionRequestLimits {
     max_in_flight: usize,
@@ -731,6 +786,8 @@ struct ConnectionRequestLimits {
     read_gate: Option<Arc<ReadGate>>,
     #[cfg(test)]
     write_gate: Option<Arc<WriteGate>>,
+    #[cfg(test)]
+    input_handoff_gate: Option<Arc<InputHandoffGate>>,
     #[cfg(test)]
     forwarder_done: Option<mpsc::UnboundedSender<u64>>,
 }
@@ -753,6 +810,8 @@ impl Default for ConnectionRequestLimits {
             read_gate: None,
             #[cfg(test)]
             write_gate: None,
+            #[cfg(test)]
+            input_handoff_gate: None,
             #[cfg(test)]
             forwarder_done: None,
         }
@@ -1715,13 +1774,37 @@ async fn connection_with_limits_inner(
             }
         }
     });
-    let (input_tx, input_rx) = std::sync::mpsc::channel::<Frame>();
+    let (input_tx, input_rx) =
+        std::sync::mpsc::channel::<(Frame, Option<crate::session::manager::PendingDesktopInput>)>();
     let input_core = core.clone();
     let input_cancel = local.clone();
+    #[cfg(test)]
+    let input_handoff_gate = limits.input_handoff_gate.clone();
     tokio::task::spawn_blocking(move || {
-        while let Ok(frame) = input_rx.recv() {
+        #[cfg(test)]
+        struct InputExitSignal(Option<Arc<InputHandoffGate>>);
+        #[cfg(test)]
+        impl Drop for InputExitSignal {
+            fn drop(&mut self) {
+                if let Some(gate) = self.0.take() {
+                    gate.mark_exited();
+                }
+            }
+        }
+        #[cfg(test)]
+        let _exit_signal = InputExitSignal(input_handoff_gate.clone());
+        while let Ok((frame, _pending_input)) = input_rx.recv() {
             if input_cancel.is_cancelled() {
                 break;
+            }
+            #[cfg(test)]
+            if frame.kind == wire::INPUT {
+                if let Some(gate) = input_handoff_gate.as_ref() {
+                    gate.wait_blocking(&input_cancel);
+                    if input_cancel.is_cancelled() {
+                        break;
+                    }
+                }
             }
             let mut binary = Binary(&frame.payload);
             let session = match binary.string() {
@@ -1783,6 +1866,7 @@ async fn connection_with_limits_inner(
     let (read_tx, mut incoming) = mpsc::channel(64);
     let reader_eof = Arc::new(AtomicBool::new(false));
     let reader_eof_flag = Arc::clone(&reader_eof);
+    let reader_core = core.clone();
     #[cfg(test)]
     let reader_gate = limits.read_gate.clone();
     #[cfg(test)]
@@ -1797,11 +1881,22 @@ async fn connection_with_limits_inner(
             }
             let frame = read_frame_or_eof(&mut read, wire::MAX_FRAME).await;
             let arrived = tokio::time::Instant::now();
+            let pending_input = match &frame {
+                Ok(Some(frame)) if frame.kind == wire::INPUT => {
+                    let mut binary = Binary(&frame.payload);
+                    binary.string().ok().and_then(|session| {
+                        runner_core::remote::terminal_target(&session)
+                            .is_none()
+                            .then(|| reader_core.sessions.begin_pending_desktop_input(&session))
+                    })
+                }
+                _ => None,
+            };
             let end = matches!(frame, Ok(None) | Err(_));
             if matches!(frame, Ok(None)) {
                 reader_eof_flag.store(true, Ordering::Release);
             }
-            if read_tx.send((frame, arrived)).await.is_err() || end {
+            if read_tx.send((frame, pending_input, arrived)).await.is_err() || end {
                 break;
             }
         }
@@ -1960,7 +2055,7 @@ async fn connection_with_limits_inner(
                     }
                 }
                 received = incoming.recv() => {
-                    let (frame, arrived) = received.context("client reader closed")?;
+                    let (frame, pending_input, arrived) = received.context("client reader closed")?;
                     let Some(frame) = frame? else {
                         return Err(CleanClientDisconnect(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
@@ -2188,7 +2283,7 @@ async fn connection_with_limits_inner(
                                 tokio::task::spawn_blocking(move || core.sessions.graphics_ack(&session, ack));
                             }
                         }
-                        wire::INPUT | wire::RESIZE => { input_tx.send(frame)?; }
+                        wire::INPUT | wire::RESIZE => { input_tx.send((frame, pending_input))?; }
                         _ => anyhow::bail!("unexpected client frame"),
                     }
                 }

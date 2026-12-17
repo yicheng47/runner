@@ -99,6 +99,13 @@ pub(crate) enum LocalInputClass {
     ActivityOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentInputReadiness {
+    Idle,
+    Working,
+    Unknown,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Now {
     pub monotonic: Instant,
@@ -353,6 +360,10 @@ pub(crate) struct SessionModel {
     observed_input: Option<ObservedInput>,
     native_input: Option<ObservedInput>,
     last_local_input_at: Option<Instant>,
+    /// Separate desktop key/paste observation timestamp for CLI write admission so a
+    /// `Drafting -> Idle` clear echo (which resets `last_local_input_at` for router holds)
+    /// cannot bypass the recent-typing settle window without extending router holds.
+    last_desktop_input_observed_at: Option<Instant>,
     completion_armed: bool,
     compaction_failed_since: Option<Option<i64>>,
     key: Option<PersistKey>,
@@ -398,6 +409,9 @@ impl SessionModel {
         if shell {
             self.sanitize_shell_status();
         }
+    }
+    pub fn is_shell(&self) -> bool {
+        self.shell
     }
     fn sanitize_shell_status(&mut self) {
         self.status.unread_since = None;
@@ -540,6 +554,7 @@ impl SessionModel {
             && self.observed_input.is_none()
             && self.native_input.is_none()
             && self.last_local_input_at.is_none()
+            && self.last_desktop_input_observed_at.is_none()
             && !self.completion_armed
             && self.compaction_failed_since.is_none()
     }
@@ -591,6 +606,74 @@ impl SessionModel {
     pub fn typing_delay(&self, now: Instant) -> Option<Duration> {
         let elapsed = now.saturating_duration_since(self.last_local_input_at?);
         (elapsed < RECENT_LOCAL_INPUT_WINDOW).then(|| RECENT_LOCAL_INPUT_WINDOW - elapsed)
+    }
+
+    /// Record local desktop key/paste observation immediately so CLI admission treats
+    /// typing as recent from runnerd's first observation through the full settle window,
+    /// without extending router draft/typing holds.
+    pub fn note_local_input_observed(&mut self, now: Instant) {
+        self.last_desktop_input_observed_at = Some(now);
+    }
+
+    /// Underlying draft check for checked CLI writes: unlike `draft_hold`, a detected
+    /// screen-observed draft remains a draft even after `OBSERVED_DRAFT_HOLD_CAP` expires.
+    pub fn has_detected_draft(&self, terminal_obs: Option<InputObservation>) -> bool {
+        if let Some(native) = self.native_input {
+            return native.state == InputState::Drafting;
+        }
+        if terminal_obs.is_some_and(|obs| obs.state == InputState::Drafting) {
+            return true;
+        }
+        match self.observed_input {
+            Some(observed) => observed.state == InputState::Drafting,
+            None => self.local_input_pending,
+        }
+    }
+
+    pub fn has_recent_local_input(
+        &self,
+        now: Instant,
+        terminal_obs: Option<InputObservation>,
+    ) -> bool {
+        if self.typing_delay(now).is_some()
+            || self
+                .last_desktop_input_observed_at
+                .is_some_and(|last| now.saturating_duration_since(last) < RECENT_LOCAL_INPUT_WINDOW)
+        {
+            return true;
+        }
+        if let Some(observed) = self.native_input.or(self.observed_input) {
+            if observed.state == InputState::Submitted
+                && now.saturating_duration_since(observed.since) < RECENT_LOCAL_INPUT_WINDOW
+            {
+                return true;
+            }
+        }
+        if let Some(obs) = terminal_obs {
+            if obs.state == InputState::Submitted
+                && now.saturating_duration_since(obs.since) < RECENT_LOCAL_INPUT_WINDOW
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn agent_input_readiness(&self) -> AgentInputReadiness {
+        if self.activity == Some(SessionActivityState::Busy)
+            || self.status.observation.activity == Activity::Working
+        {
+            return AgentInputReadiness::Working;
+        }
+        if self.activity == Some(SessionActivityState::Idle)
+            && matches!(
+                self.status.observation.activity,
+                Activity::Idle | Activity::Ready
+            )
+        {
+            return AgentInputReadiness::Idle;
+        }
+        AgentInputReadiness::Unknown
     }
 
     pub fn draft_hold(&self, now: Instant) -> Option<crate::router::DeliveryReservation> {
@@ -670,6 +753,7 @@ impl SessionModel {
                 self.observed_input = None;
                 self.native_input = None;
                 self.last_local_input_at = None;
+                self.last_desktop_input_observed_at = None;
                 self.status = AgentStatus {
                     unread_since: (!self.shell).then_some(self.status.unread_since).flatten(),
                     ..Default::default()
@@ -741,6 +825,7 @@ impl SessionModel {
                 self.observed_input = None;
                 self.native_input = None;
                 self.last_local_input_at = None;
+                self.last_desktop_input_observed_at = None;
                 self.completion_armed = false;
             }
             SessionEvent::Transition {

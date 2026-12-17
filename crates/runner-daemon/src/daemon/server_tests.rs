@@ -7095,3 +7095,450 @@ async fn non_app_client_close_during_gated_event_write_logs_debug_not_warn_1626(
         );
     }
 }
+
+#[tokio::test]
+async fn desktop_input_paused_in_server_handoff_blocks_cli_writes_and_cleans_up_on_disconnect() {
+    use crate::session::runtime::{
+        BoundInput, OutputStream, RuntimeOutput, RuntimeResult, RuntimeSession, SessionRuntime,
+        SessionStatus as RuntimeSessionStatus, SpawnSpec,
+    };
+    use runner_core::protocol::session::{
+        SessionCaller, SessionOpError, SessionSendArgs, SessionSendKeyArgs, SessionSendPayload,
+    };
+
+    #[derive(Default)]
+    struct RecordingRuntime {
+        outputs: Mutex<HashMap<String, std::sync::mpsc::Sender<RuntimeOutput>>>,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl SessionRuntime for RecordingRuntime {
+        fn spawn(&self, spec: SpawnSpec) -> RuntimeResult<(RuntimeSession, OutputStream)> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.outputs
+                .lock()
+                .unwrap()
+                .insert(spec.session_id.clone(), tx);
+            Ok((
+                RuntimeSession {
+                    runtime: "recording".into(),
+                    session_id: spec.session_id,
+                },
+                OutputStream::new(rx, Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            ))
+        }
+        fn stop(&self, session: &RuntimeSession) -> RuntimeResult<()> {
+            self.outputs.lock().unwrap().remove(&session.session_id);
+            Ok(())
+        }
+        fn send_bytes(&self, _session: &RuntimeSession, bytes: &[u8]) -> RuntimeResult<()> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }
+        fn send_key(&self, _session: &RuntimeSession, key: &str) -> RuntimeResult<()> {
+            self.writes.lock().unwrap().push(key.as_bytes().to_vec());
+            Ok(())
+        }
+        fn bind_input(&self, _session: &RuntimeSession) -> Option<BoundInput> {
+            let writes = Arc::clone(&self.writes);
+            Some(Box::new(move |bytes: &[u8]| {
+                writes.lock().unwrap().push(bytes.to_vec());
+                Ok(())
+            }))
+        }
+        fn resize(
+            &self,
+            _session: &RuntimeSession,
+            _cols: u16,
+            _rows: u16,
+            _pw: u16,
+            _ph: u16,
+        ) -> RuntimeResult<()> {
+            Ok(())
+        }
+        fn status(&self, _session: &RuntimeSession) -> RuntimeResult<Option<RuntimeSessionStatus>> {
+            Ok(Some(RuntimeSessionStatus {
+                alive: false,
+                exit_code: Some(0),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut core = crate::test_support::test_core_in(root.path().to_owned());
+    let runtime = Arc::new(RecordingRuntime::default());
+    core.sessions = crate::session::SessionManager::new(
+        core.runtime_shell_env.clone(),
+        core.runtime_discovery.clone(),
+        runtime.clone(),
+    );
+
+    let shell = crate::ops::session::session_start_shell_in(
+        &core,
+        runner_core::protocol::ProjectScope::Root,
+        Some(root.path().to_string_lossy().into_owned()),
+        Some(80),
+        Some(24),
+        None,
+    )
+    .unwrap()
+    .id;
+    let caller = SessionCaller::Operator { session_id: None };
+    let target = crate::ops::session::session_resolve_live(&core, caller.clone(), &shell)
+        .unwrap()
+        .unwrap();
+
+    // Part 1: Desktop wire::INPUT paused in server handoff blocks CLI writes immediately;
+    // releasing it delivers desktop bytes first, clears the pending count, then CLI succeeds.
+    {
+        #[cfg(unix)]
+        let endpoint = IpcEndpoint(root.path().join("handoff-a.sock"));
+        #[cfg(windows)]
+        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+            r"\\.\pipe\runner-handoff-a-{}",
+            root.path().file_name().unwrap().to_string_lossy()
+        )));
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let (gate, entered_rx, _exited_rx) = InputHandoffGate::new();
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let server_core = core.clone();
+        let server_gate = Arc::clone(&gate);
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let windows = Arc::new(ConnectionWindows {
+                core: server_core.clone(),
+                owners: Arc::new(Mutex::default()),
+                id: 101,
+                closed: CancellationToken::new(),
+            });
+            let (_report, resume_report) = tokio::sync::watch::channel(None);
+            connection_with_limits(
+                stream,
+                server_core,
+                wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+                Default::default(),
+                server_shutdown,
+                true,
+                windows,
+                resume_report,
+                ConnectionRequestLimits {
+                    input_handoff_gate: Some(server_gate),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+
+        let shell_for_client = shell.clone();
+        let socket = tokio::task::spawn_blocking(move || {
+            let socket = runner_core::protocol::socket::SocketTransport::connect(
+                &endpoint,
+                wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "app".into(),
+                },
+            )
+            .unwrap();
+            socket
+                .client()
+                .input(&shell_for_client, b"desktop-first")
+                .unwrap();
+            socket
+        })
+        .await
+        .unwrap();
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("input thread entered handoff gate");
+        })
+        .await
+        .unwrap();
+
+        assert!(core.sessions.has_pending_desktop_input(&shell));
+        assert!(runtime.writes.lock().unwrap().is_empty());
+
+        let send_err = crate::ops::session::session_send(
+            &core,
+            SessionSendArgs {
+                caller: caller.clone(),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("cli-blocked".into()),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(send_err, SessionOpError::Refused(ref msg) if msg.contains("desktop input")),
+            "{send_err:?}"
+        );
+        let key_err = crate::ops::session::session_send_key(
+            &core,
+            SessionSendKeyArgs {
+                caller: caller.clone(),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                key: "Enter".into(),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(key_err, SessionOpError::Refused(ref msg) if msg.contains("desktop input")),
+            "{key_err:?}"
+        );
+        assert!(runtime.writes.lock().unwrap().is_empty());
+
+        gate.release();
+
+        // Wait for desktop-first to land in the PTY and both server handoff and terminal-input queue to drain.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while runtime.writes.lock().unwrap().is_empty()
+            || core.sessions.has_pending_terminal_input(&shell)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for desktop input handoff completion"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Now CLI write succeeds and lands after desktop-first.
+        crate::ops::session::session_send(
+            &core,
+            SessionSendArgs {
+                caller: caller.clone(),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("cli-second".into()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            *runtime.writes.lock().unwrap(),
+            vec![b"desktop-first".to_vec(), b"cli-second".to_vec()]
+        );
+
+        drop(socket);
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap();
+    }
+
+    // Part 2: Disconnect while paused in handoff AND desktop_input error both release pending count cleanly.
+    {
+        #[cfg(unix)]
+        let endpoint = IpcEndpoint(root.path().join("handoff-b.sock"));
+        #[cfg(windows)]
+        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+            r"\\.\pipe\runner-handoff-b-{}",
+            root.path().file_name().unwrap().to_string_lossy()
+        )));
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let (gate, entered_rx, exited_rx) = InputHandoffGate::new();
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let server_core = core.clone();
+        let server_gate = Arc::clone(&gate);
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let windows = Arc::new(ConnectionWindows {
+                core: server_core.clone(),
+                owners: Arc::new(Mutex::default()),
+                id: 102,
+                closed: CancellationToken::new(),
+            });
+            let (_report, resume_report) = tokio::sync::watch::channel(None);
+            connection_with_limits(
+                stream,
+                server_core,
+                wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+                Default::default(),
+                server_shutdown,
+                true,
+                windows,
+                resume_report,
+                ConnectionRequestLimits {
+                    input_handoff_gate: Some(server_gate),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+
+        let shell_for_client = shell.clone();
+        let socket = tokio::task::spawn_blocking(move || {
+            let socket = runner_core::protocol::socket::SocketTransport::connect(
+                &endpoint,
+                wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "app".into(),
+                },
+            )
+            .unwrap();
+            socket
+                .client()
+                .input(&shell_for_client, b"dropped-on-disconnect")
+                .unwrap();
+            socket
+        })
+        .await
+        .unwrap();
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second input entered handoff gate");
+        })
+        .await
+        .unwrap();
+        assert!(core.sessions.has_pending_desktop_input(&shell));
+
+        // Disconnect client and cancel connection while paused in the handoff gate without releasing it.
+        drop(socket);
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || {
+            exited_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cancelled input worker exited and dropped pending guard");
+        })
+        .await
+        .unwrap();
+        drop(gate);
+
+        assert!(
+            !core.sessions.has_pending_terminal_input(&shell),
+            "disconnect during handoff must not leak pending desktop input count"
+        );
+        assert!(
+            !runtime
+                .writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|w| w == b"dropped-on-disconnect"),
+            "cancelled desktop input must not be delivered after disconnect"
+        );
+        crate::ops::session::session_send(
+            &core,
+            SessionSendArgs {
+                caller: caller.clone(),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("after-disconnect".into()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    // Error exit path: desktop_input fails when browser controls the terminal, count must return to 0.
+    {
+        core.sessions
+            .browser_resize(&shell, 9, "Remote", 80, 24, 0, 0, true, false, &core.db)
+            .unwrap();
+        #[cfg(unix)]
+        let endpoint = IpcEndpoint(root.path().join("handoff-c.sock"));
+        #[cfg(windows)]
+        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
+            r"\\.\pipe\runner-handoff-c-{}",
+            root.path().file_name().unwrap().to_string_lossy()
+        )));
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let server_core = core.clone();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let windows = Arc::new(ConnectionWindows {
+                core: server_core.clone(),
+                owners: Arc::new(Mutex::default()),
+                id: 103,
+                closed: CancellationToken::new(),
+            });
+            let (_report, resume_report) = tokio::sync::watch::channel(None);
+            connection(
+                stream,
+                server_core,
+                wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+                Default::default(),
+                server_shutdown,
+                true,
+                windows,
+                resume_report,
+            )
+            .await
+        });
+
+        let mut errors = core.events.subscribe();
+        let shell_for_client = shell.clone();
+        let socket = tokio::task::spawn_blocking(move || {
+            let socket = runner_core::protocol::socket::SocketTransport::connect(
+                &endpoint,
+                wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "app".into(),
+                },
+            )
+            .unwrap();
+            socket
+                .client()
+                .input(&shell_for_client, b"rejected-by-controller")
+                .unwrap();
+            socket
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = errors.recv().await.unwrap();
+                if ev.name == "session/input-error" && ev.payload["session_id"] == shell {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while core.sessions.has_pending_terminal_input(&shell) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "error path leaked pending desktop input count"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(socket);
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap();
+    }
+
+    crate::ops::session::session_stop(&core, &shell).unwrap();
+    core.sessions.drain_terminal_workers();
+}

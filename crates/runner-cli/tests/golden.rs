@@ -562,6 +562,8 @@ cli_cases! {
     session_list => vec!["session", "list"],
     session_list_filtered => vec!["session", "list", "--project", "Runner"],
     session_capture => vec!["session", "capture", SESSION],
+    session_send => vec!["session", "send", SESSION, "hello"],
+    session_send_key => vec!["session", "send-key", SESSION, "Enter"],
     session_show => vec!["session", "show", SESSION],
     session_stop => vec!["session", "stop", SESSION],
     session_archive => vec!["session", "archive", SESSION],
@@ -882,6 +884,8 @@ offline_goldens! {
     chat_start => vec!["chat", "start", "--help"],
     session_list => vec!["session", "list", "--help"],
     session_capture => vec!["session", "capture", "--help"],
+    session_send => vec!["session", "send", "--help"],
+    session_send_key => vec!["session", "send-key", "--help"],
     session_show => vec!["session", "show", "--help"],
     session_stop => vec!["session", "stop", "--help"],
     session_archive => vec!["session", "archive", "--help"],
@@ -2271,4 +2275,286 @@ fn session_show_without_argument_uses_session_env_and_refuses_off_bus() {
     assert_eq!(parsed["session_id"], SESSION);
     assert_eq!(parsed["project_id"], "project-fixture");
     assert_eq!(parsed["project_name"], "Runner");
+}
+
+#[cfg(unix)]
+#[test]
+fn built_cli_checked_write_lost_reply_and_refused_errors_keep_stdout_empty_and_exit_one() {
+    use runner_core::protocol::{wire, Request, Response, SessionOpError, SessionTarget};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let fixture = Fixture::new();
+    let listener = std::os::unix::net::UnixListener::bind(&fixture.endpoint.0).unwrap();
+    let writes_seen = Arc::new(AtomicUsize::new(0));
+    let server_writes = Arc::clone(&writes_seen);
+
+    let server = std::thread::spawn(move || {
+        // Serve 3 CLI invocations:
+        // 0: session send --json -> drop reply after accepting write (unknown)
+        // 1: session send-key --json -> return SessionOpError::Refused (refused)
+        // 2: session send -q -> return SessionOpError::Refused (refused)
+        for case in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _hello: wire::Hello = wire::Frame::read(&mut stream).unwrap().decode().unwrap();
+            wire::Frame::json(
+                wire::WELCOME,
+                &wire::Welcome {
+                    exe_sha256: "test".into(),
+                    pid: 1,
+                    started_at: STAMP.into(),
+                    app_clients: 0,
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+
+            // 1. app_version
+            let probe: wire::Call = wire::Frame::read(&mut stream).unwrap().decode().unwrap();
+            assert!(matches!(probe.request, Request::app_version { .. }));
+            wire::Frame::json(
+                wire::RESPONSE,
+                &wire::Reply {
+                    id: probe.id,
+                    response: Response::app_version(Ok("0.0.0-test".into())),
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+
+            // 2. session_resolve_live
+            let resolve: wire::Call = wire::Frame::read(&mut stream).unwrap().decode().unwrap();
+            assert!(matches!(
+                resolve.request,
+                Request::session_resolve_live { .. }
+            ));
+            wire::Frame::json(
+                wire::RESPONSE,
+                &wire::Reply {
+                    id: resolve.id,
+                    response: Response::session_resolve_live(Ok(Ok(SessionTarget {
+                        session_id: "01S_LIVE_00000000000000001".into(),
+                        started_at: STAMP.parse().unwrap(),
+                    }))),
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+
+            // 3. session_send or session_send_key
+            let write_call: wire::Call = wire::Frame::read(&mut stream).unwrap().decode().unwrap();
+            if case == 0 {
+                assert!(matches!(write_call.request, Request::session_send { .. }));
+                server_writes.fetch_add(1, Ordering::AcqRel);
+                // Simulate PTY accepting bytes, then socket dying before reply reaches client.
+                drop(stream);
+            } else if case == 1 {
+                assert!(matches!(
+                    write_call.request,
+                    Request::session_send_key { .. }
+                ));
+                wire::Frame::json(
+                    wire::RESPONSE,
+                    &wire::Reply {
+                        id: write_call.id,
+                        response: Response::session_send_key(Ok(Err(SessionOpError::Refused(
+                            "agent is working".into(),
+                        )))),
+                    },
+                )
+                .unwrap()
+                .write(&mut stream)
+                .unwrap();
+            } else {
+                assert!(matches!(write_call.request, Request::session_send { .. }));
+                wire::Frame::json(
+                    wire::RESPONSE,
+                    &wire::Reply {
+                        id: write_call.id,
+                        response: Response::session_send(Ok(Err(SessionOpError::Refused(
+                            "the agent has an unsent draft".into(),
+                        )))),
+                    },
+                )
+                .unwrap()
+                .write(&mut stream)
+                .unwrap();
+            }
+        }
+    });
+
+    // Case 0: lost reply after PTY write -> exit 1, empty stdout even with --json, `unknown  ` on stderr, no input echo.
+    let secret = "SENSITIVE_INPUT_TEXT_NEVER_ECHO";
+    let lost = fixture
+        .command(false)
+        .args(["session", "send", "01S_LIVE", secret, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(lost.status.code(), Some(1));
+    assert!(
+        lost.stdout.is_empty(),
+        "stdout must be empty on write error: {:?}",
+        String::from_utf8_lossy(&lost.stdout)
+    );
+    let lost_err = String::from_utf8(lost.stderr).unwrap();
+    assert!(
+        lost_err.starts_with("unknown  "),
+        "expected leading `unknown  ` on stderr, got: {lost_err:?}"
+    );
+    assert!(
+        !lost_err.contains(secret),
+        "stderr leaked input: {lost_err:?}"
+    );
+
+    // Case 1: refused send-key with --json -> exit 1, empty stdout, leading `refused  ` on stderr.
+    let refused_json = fixture
+        .command(false)
+        .args(["session", "send-key", "01S_LIVE", "Enter", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(refused_json.status.code(), Some(1));
+    assert!(refused_json.stdout.is_empty());
+    let refused_err = String::from_utf8(refused_json.stderr).unwrap();
+    assert!(
+        refused_err.starts_with("refused  "),
+        "expected leading `refused  ` on stderr, got: {refused_err:?}"
+    );
+
+    // Case 2: refused send with -q -> exit 1, empty stdout, leading `refused  ` on stderr.
+    let refused_quiet = fixture
+        .command(false)
+        .args(["session", "send", "01S_LIVE", "hi", "-q"])
+        .output()
+        .unwrap();
+    assert_eq!(refused_quiet.status.code(), Some(1));
+    assert!(refused_quiet.stdout.is_empty());
+    let quiet_err = String::from_utf8(refused_quiet.stderr).unwrap();
+    assert!(
+        quiet_err.starts_with("refused  "),
+        "expected leading `refused  ` on stderr, got: {quiet_err:?}"
+    );
+
+    server.join().unwrap();
+    assert_eq!(
+        writes_seen.load(Ordering::Acquire),
+        1,
+        "lost reply must never trigger a retry"
+    );
+}
+
+#[test]
+fn built_cli_checked_write_parse_errors_never_echo_input_and_keep_stdout_empty() {
+    let fixture = Fixture::new();
+    for (args, secret) in [
+        (
+            vec!["session", "send", "01S_LIVE", "--SECRET_FAKE_INPUT"],
+            "SECRET_FAKE_INPUT",
+        ),
+        (
+            vec!["session", "send", "01S_LIVE", "ok", "EXTRA_SECRET_POS"],
+            "EXTRA_SECRET_POS",
+        ),
+        (
+            vec![
+                "session",
+                "send-key",
+                "01S_LIVE",
+                "Enter",
+                "EXTRA_KEY_SECRET",
+            ],
+            "EXTRA_KEY_SECRET",
+        ),
+        (
+            vec!["session", "send-key", "01S_LIVE", "--SECRET_KEY_FLAG"],
+            "SECRET_KEY_FLAG",
+        ),
+    ] {
+        let out = fixture.command(false).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "stdout must be empty for {args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !stderr.contains(secret),
+            "stderr leaked {secret:?} for {args:?}: {stderr:?}"
+        );
+    }
+
+    for args in [
+        vec!["session", "send", "--help"],
+        vec!["session", "send-key", "--help"],
+    ] {
+        let out = fixture.command(false).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(
+            !out.stdout.is_empty(),
+            "help expected on stdout for {args:?}"
+        );
+        assert!(out.stderr.is_empty(), "stderr must be empty for {args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn built_cli_checked_write_connect_probe_failure_prefixes_refused() {
+    use runner_core::protocol::{wire, Request};
+
+    let fixture = Fixture::new();
+    let listener = std::os::unix::net::UnixListener::bind(&fixture.endpoint.0).unwrap();
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _hello: wire::Hello = wire::Frame::read(&mut stream).unwrap().decode().unwrap();
+            wire::Frame::json(
+                wire::WELCOME,
+                &wire::Welcome {
+                    exe_sha256: "test".into(),
+                    pid: 1,
+                    started_at: STAMP.into(),
+                    app_clients: 0,
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+            let probe: wire::Call = wire::Frame::read(&mut stream).unwrap().decode().unwrap();
+            assert!(matches!(probe.request, Request::app_version { .. }));
+            // Drop before replying to app_version probe -> ClientError::Protocol before dispatch.
+            drop(stream);
+        }
+    });
+
+    for (args, secret) in [
+        (
+            vec![
+                "session",
+                "send",
+                "01S_LIVE",
+                "CONNECT_SECRET_TEXT",
+                "--json",
+            ],
+            "CONNECT_SECRET_TEXT",
+        ),
+        (
+            vec!["session", "send-key", "01S_LIVE", "Enter", "--json"],
+            "Enter",
+        ),
+    ] {
+        let out = fixture.command(false).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "stdout must be empty for {args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.starts_with("refused  "),
+            "expected leading `refused  ` on connect probe failure for {args:?}, got {stderr:?}"
+        );
+        if args[1] == "send" {
+            assert!(!stderr.contains(secret), "stderr leaked secret: {stderr:?}");
+        }
+    }
+
+    server.join().unwrap();
 }

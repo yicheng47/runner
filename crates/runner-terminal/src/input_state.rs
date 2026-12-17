@@ -41,10 +41,17 @@ struct Composer {
 }
 
 #[derive(Clone, Debug)]
+struct RawProbe {
+    line: Vec<u8>,
+    truncated: bool,
+}
+
+#[derive(Clone, Debug)]
 struct Probe {
     typed: String,
     full_text: String,
     paste_tail: String,
+    raw_bytes: Option<RawProbe>,
     rows_before: Vec<String>,
     styles_before: Vec<Vec<CellStyle>>,
     cursor: Option<(usize, usize)>,
@@ -95,6 +102,7 @@ struct RecheckHoldDiagnostic {
     cursor_empty: bool,
 }
 
+#[derive(Clone)]
 pub struct InputTracker {
     session_id: String,
     state: TrackerState,
@@ -205,6 +213,54 @@ impl InputTracker {
         }
     }
 
+    /// Observe raw PTY bytes without UTF-8 decoding: printable single- or multi-byte
+    /// payloads (including non-ASCII Unicode, with or without bracketed paste markers)
+    /// arm a byte-compared echo probe against rendered screen rows, while control or
+    /// binary payloads never fabricate replacement text or synthetic submissions.
+    pub fn observe_raw_bytes(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        screen: &ScreenView<'_>,
+    ) -> Option<InputObservation> {
+        self.input_revision = self.input_revision.wrapping_add(1);
+        self.expire_probe(now);
+        if let Some((raw_probe, weak_match)) = extract_raw_probe(bytes) {
+            self.content_at = Some(now);
+            let state = std::mem::replace(&mut self.state, TrackerState::Idle);
+            self.state = match state {
+                TrackerState::Idle => {
+                    TrackerState::Probing(new_raw_probe(raw_probe, weak_match, now, screen))
+                }
+                TrackerState::Probing(mut probe) => {
+                    append_probe_raw(&mut probe, raw_probe, weak_match, now);
+                    TrackerState::Probing(probe)
+                }
+                TrackerState::Reprobing {
+                    mut probe,
+                    composer,
+                } => {
+                    append_probe_raw(&mut probe, raw_probe, weak_match, now);
+                    TrackerState::Reprobing { probe, composer }
+                }
+                TrackerState::Drafting(mut composer) => {
+                    if self.delivery_revision.is_none() {
+                        composer.submitted_form = None;
+                    }
+                    TrackerState::Drafting(composer)
+                }
+                TrackerState::Submitted(composer) if self.delivery_revision.is_some() => {
+                    TrackerState::Drafting(composer)
+                }
+                TrackerState::Submitted(composer) => TrackerState::Reprobing {
+                    probe: new_raw_probe(raw_probe, weak_match, now, screen),
+                    composer,
+                },
+            };
+        }
+        self.emit_if_changed(now, "person input")
+    }
+
     pub fn track_delivery_input(&mut self, text: &str, now: Instant, screen: &ScreenView<'_>) {
         self.expire_probe(now);
         self.delivery_held = false;
@@ -246,6 +302,10 @@ impl InputTracker {
 
     /// The router's latest line was held here as its own after its Enter, even if it has since
     /// been let go of, which tells a line that left the composer from one never located (#1225).
+    pub fn input_revision(&self) -> u64 {
+        self.input_revision
+    }
+
     pub fn delivery_held(&self) -> bool {
         self.delivery_held
     }
@@ -831,6 +891,7 @@ fn new_probe(text: &str, pasted: bool, now: Instant, screen: &ScreenView<'_>) ->
         typed: probe_text(text),
         full_text: text.to_owned(),
         paste_tail: String::new(),
+        raw_bytes: None,
         rows_before: visible_rows(screen),
         styles_before: visible_row_styles(screen),
         cursor: cursor_position(screen),
@@ -840,10 +901,201 @@ fn new_probe(text: &str, pasted: bool, now: Instant, screen: &ScreenView<'_>) ->
     }
 }
 
+fn new_raw_probe(
+    raw_probe: RawProbe,
+    weak_match: bool,
+    now: Instant,
+    screen: &ScreenView<'_>,
+) -> Probe {
+    Probe {
+        typed: String::new(),
+        full_text: String::new(),
+        paste_tail: String::new(),
+        raw_bytes: Some(raw_probe),
+        rows_before: visible_rows(screen),
+        styles_before: visible_row_styles(screen),
+        cursor: cursor_position(screen),
+        started: now,
+        weak_match,
+        submitted: None,
+    }
+}
+
+const RAW_PROBE_MAX_BYTES: usize = 4096;
+
+/// Extracts a byte-only echo probe from raw bytes without decoding UTF-8.
+/// Control/escape/binary/CR payloads return `None` so they never fabricate text or drafts.
+fn extract_raw_probe(bytes: &[u8]) -> Option<(RawProbe, bool)> {
+    let (inner, bracketed) =
+        if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") && bytes.len() >= 12 {
+            (&bytes[6..bytes.len() - 6], true)
+        } else {
+            if bytes.starts_with(b"\x1b") || bytes.iter().any(|&b| matches!(b, 0x00 | 0x1b | b'\r'))
+            {
+                return None;
+            }
+            (bytes, false)
+        };
+    if inner.is_empty() {
+        return None;
+    }
+    let has_disallowed_control = inner.iter().any(|&b| {
+        b == 0x7f || (b < 0x20 && !matches!(b, b'\t' | b'\n') && !(bracketed && b == b'\r'))
+    });
+    if has_disallowed_control {
+        return None;
+    }
+    let has_visible = |slice: &[u8]| {
+        slice
+            .iter()
+            .any(|&b| matches!(b, 0x21..=0x7e | 0x80..=0xff))
+    };
+    let first_line = inner
+        .split(|&b| b == b'\n' || b == b'\r')
+        .find(|line| has_visible(line))?;
+    let (line, truncated) = if first_line.len() > RAW_PROBE_MAX_BYTES {
+        let mut end = RAW_PROBE_MAX_BYTES;
+        while end > 0 && (first_line[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        (&first_line[..end], true)
+    } else {
+        (first_line, false)
+    };
+    if line.is_empty() {
+        return None;
+    }
+    let weak_match = inner.iter().any(|&b| matches!(b, b'\n' | b'\r')) || inner.len() > 40;
+    Some((
+        RawProbe {
+            line: line.to_vec(),
+            truncated,
+        },
+        weak_match,
+    ))
+}
+
+fn find_byte_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn append_raw_bytes_bounded(raw: &mut RawProbe, extra: &[u8]) {
+    if raw.truncated || extra.is_empty() {
+        return;
+    }
+    let remaining = RAW_PROBE_MAX_BYTES.saturating_sub(raw.line.len());
+    if extra.len() <= remaining {
+        raw.line.extend_from_slice(extra);
+    } else {
+        let mut end = remaining;
+        while end > 0 && (extra[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        raw.line.extend_from_slice(&extra[..end]);
+        raw.truncated = true;
+    }
+}
+
+fn append_probe_raw(probe: &mut Probe, raw_probe: RawProbe, weak_match: bool, now: Instant) {
+    if let Some(existing) = probe.raw_bytes.as_mut() {
+        append_raw_bytes_bounded(existing, &raw_probe.line);
+        existing.truncated |= raw_probe.truncated;
+    } else if !probe.typed.is_empty() {
+        let mut combined = RawProbe {
+            line: Vec::new(),
+            truncated: false,
+        };
+        append_raw_bytes_bounded(&mut combined, probe.typed.as_bytes());
+        append_raw_bytes_bounded(&mut combined, &raw_probe.line);
+        combined.truncated |= raw_probe.truncated;
+        probe.typed.clear();
+        probe.full_text.clear();
+        probe.paste_tail.clear();
+        probe.raw_bytes = Some(combined);
+    } else {
+        probe.raw_bytes = Some(raw_probe);
+    }
+    probe.weak_match |= weak_match;
+    probe.started = now;
+    probe.submitted = None;
+}
+
+fn match_raw_probe_text<'a>(
+    before: &[String],
+    after: &'a [String],
+    raw: &RawProbe,
+    columns: usize,
+) -> Option<&'a str> {
+    if !raw.truncated {
+        for (row_idx, row_after) in after.iter().enumerate() {
+            if before.get(row_idx).map(String::as_str) == Some(row_after.as_str()) {
+                continue;
+            }
+            let bytes = row_after.as_bytes();
+            let mut offset = 0;
+            while let Some(rel) = find_byte_subslice(&bytes[offset..], &raw.line) {
+                let start = offset + rel;
+                let end = start + raw.line.len();
+                if row_after.is_char_boundary(start) && row_after.is_char_boundary(end) {
+                    return Some(&row_after[start..end]);
+                }
+                offset = start + 1;
+            }
+        }
+    }
+    for (row_idx, row_after) in after.iter().enumerate() {
+        if before.get(row_idx).map(String::as_str) == Some(row_after.as_str()) {
+            continue;
+        }
+        let row_trimmed = row_after.trim_end();
+        let has_ellipsis = row_trimmed.ends_with('…');
+        let row_stem = row_trimmed
+            .strip_suffix('…')
+            .unwrap_or(row_trimmed)
+            .trim_end();
+        for (start, _) in row_stem.char_indices() {
+            if start == 0 {
+                continue;
+            }
+            let prefix = &row_stem[..start];
+            if !looks_like_prompt_prefix(prefix) {
+                continue;
+            }
+            let candidate = &row_stem[start..];
+            if candidate.is_empty()
+                || (!raw.truncated && candidate.len() >= raw.line.len())
+                || !raw.line.starts_with(candidate.as_bytes())
+            {
+                continue;
+            }
+            let available = columns.saturating_sub(prefix.width());
+            let max_cell_fit = available.saturating_sub(1).max(1);
+            let word_wrapped = raw
+                .line
+                .get(candidate.len())
+                .is_some_and(u8::is_ascii_whitespace)
+                && candidate.width() >= (max_cell_fit / 2).max(1);
+            if has_ellipsis || candidate.width() >= max_cell_fit || word_wrapped {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn append_probe_content(probe: &mut Probe, text: &str, pasted: bool, now: Instant) {
     let piece = probe_text(text);
-    probe.typed.push_str(&piece);
-    probe.full_text.push_str(text);
+    if let Some(raw) = probe.raw_bytes.as_mut() {
+        append_raw_bytes_bounded(raw, piece.as_bytes());
+    } else {
+        probe.typed.push_str(&piece);
+        probe.full_text.push_str(text);
+    }
     if pasted && weak_paste_match(text) {
         probe.weak_match = true;
         probe.paste_tail.clear();
@@ -984,6 +1236,28 @@ fn locate_probe_echo(
     after: &[String],
     screen: &ScreenView<'_>,
 ) -> Option<EchoMatch> {
+    if let Some(raw) = probe.raw_bytes.as_ref() {
+        let matched_text = match_raw_probe_text(&probe.rows_before, after, raw, screen.cols());
+        let (typed, full_text) = match matched_text {
+            Some(text) => (text, text),
+            None if probe.weak_match => ("", ""),
+            None => return None,
+        };
+        return locate_echo_for_probe(
+            &probe.rows_before,
+            after,
+            &EchoProbeContext {
+                typed,
+                full_text,
+                paste_tail: "",
+                weak_match: probe.weak_match,
+                columns: screen.cols(),
+                cursor_before: probe.cursor,
+                cursor_after: cursor_position(screen),
+                submitted: probe.submitted.is_some(),
+            },
+        );
+    }
     locate_echo_for_probe(
         &probe.rows_before,
         after,

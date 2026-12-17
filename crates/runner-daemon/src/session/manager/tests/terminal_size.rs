@@ -985,6 +985,7 @@ fn settle_and_install_handle_drop_locks_before_db_and_reject_stale_resize_writes
         forwarder: None,
         input: Default::default(),
         system_prompt_path: None,
+        started_at: None,
         stop: Default::default(),
     };
     let check_mgr = Arc::clone(&mgr);
@@ -1076,6 +1077,7 @@ fn install_handle_stalled_pool_checkout_keeps_terminal_control_free_1377() {
         forwarder: None,
         input: Default::default(),
         system_prompt_path: None,
+        started_at: None,
         stop: Default::default(),
     };
     let install_mgr = Arc::clone(&mgr);
@@ -1358,6 +1360,7 @@ fn install_handle_and_prepare_unlisted_revalidate_control_group_after_tab_move_1
             forwarder: None,
             input: Default::default(),
             system_prompt_path: None,
+            started_at: None,
             stop: Default::default(),
         };
         install_mgr.install_handle(

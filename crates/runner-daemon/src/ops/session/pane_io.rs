@@ -8,16 +8,25 @@ use runner_core::pane_layout::{MissionLayout, PaneLayout};
 use runner_core::protocol::node::NodeType;
 use runner_core::protocol::project::ProjectRow;
 use runner_core::protocol::session::{
-    ScopedSessionEntry, SessionCaller, SessionCaptureArgs, SessionCaptureFormat,
-    SessionCaptureOutput, SessionCaptureScreen, SessionKind, SessionListFilter, SessionOpError,
-    SessionTarget, CAPTURE_MAX_BYTES,
+    parse_key_chord, validate_raw_input, validate_text_input, ScopedSessionEntry, SessionCaller,
+    SessionCaptureArgs, SessionCaptureFormat, SessionCaptureOutput, SessionCaptureScreen,
+    SessionKind, SessionListFilter, SessionOpError, SessionSendArgs, SessionSendKeyArgs,
+    SessionSendPayload, SessionTarget, SessionWriteOutput, CAPTURE_MAX_BYTES,
 };
 use runner_core::protocol::{session_title, wire};
 use runner_terminal::terminal::{CaptureError, CaptureFormat, CaptureOptions, CaptureScreen};
 
 use crate::error::Result;
 use crate::model::{Mission, Runtime, SessionStatus, Timestamp};
+use crate::session::manager::{CliWriteKind, WriteAdmissionRevisions};
 use crate::{repo, AppCore};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetAccess {
+    CapturePreRead,
+    CapturePostRead,
+    Write,
+}
 
 struct PermittedSession {
     entry: ScopedSessionEntry,
@@ -227,12 +236,12 @@ fn session_capture_inner(
         )));
     }
 
-    if let Err(err) = verify_capture_target(
+    if let Err(err) = verify_target(
         state,
         &args.caller,
         &args.session_id,
         args.started_at,
-        false,
+        TargetAccess::CapturePreRead,
     )? {
         return Ok(Err(err));
     }
@@ -280,9 +289,13 @@ fn session_capture_inner(
 
     // `terminal_model` retains the same actor across ordinary stop and resume,
     // so recheck scope, liveness and persisted `started_at` after the read.
-    if let Err(err) =
-        verify_capture_target(state, &args.caller, &args.session_id, args.started_at, true)?
-    {
+    if let Err(err) = verify_target(
+        state,
+        &args.caller,
+        &args.session_id,
+        args.started_at,
+        TargetAccess::CapturePostRead,
+    )? {
         return Ok(Err(err));
     }
 
@@ -306,22 +319,141 @@ fn session_capture_inner(
     Ok(Ok(output))
 }
 
-/// Strictly read-only target verification for capture admission and post-read
-/// recheck. Avoids walking unrelated missions or touching any `roster.json` on
-/// disk for direct-chat captures.
-fn verify_capture_target(
+pub fn session_send(
+    state: &AppCore,
+    args: SessionSendArgs,
+) -> Result<std::result::Result<SessionWriteOutput, SessionOpError>> {
+    session_send_with_hooks(state, args, || {}, || {})
+}
+
+#[cfg(test)]
+fn session_send_inner(
+    state: &AppCore,
+    args: SessionSendArgs,
+    before_admission: impl FnOnce(),
+) -> Result<std::result::Result<SessionWriteOutput, SessionOpError>> {
+    session_send_with_hooks(state, args, before_admission, || {})
+}
+
+fn session_send_with_hooks(
+    state: &AppCore,
+    args: SessionSendArgs,
+    before_admission: impl FnOnce(),
+    before_final_push: impl FnOnce(),
+) -> Result<std::result::Result<SessionWriteOutput, SessionOpError>> {
+    if let Err(err) = validate_session_reference(&args.session_id) {
+        return Ok(Err(err));
+    }
+    let kind = match args.payload {
+        SessionSendPayload::Text(text) => {
+            if let Err(err) = validate_text_input(&text) {
+                return Ok(Err(SessionOpError::Usage(err)));
+            }
+            CliWriteKind::Text(text)
+        }
+        SessionSendPayload::Raw(raw) => {
+            if let Err(err) = validate_raw_input(&raw.0) {
+                return Ok(Err(SessionOpError::Usage(err)));
+            }
+            CliWriteKind::Raw(raw.0)
+        }
+    };
+    let rev_snap = state.sessions.write_admission_snapshot(&args.session_id);
+    if let Err(err) = verify_target(
+        state,
+        &args.caller,
+        &args.session_id,
+        args.started_at,
+        TargetAccess::Write,
+    )? {
+        return Ok(Err(err));
+    }
+    let revisions = WriteAdmissionRevisions {
+        layout_rev: matches!(args.caller, SessionCaller::Mission { .. })
+            .then_some(rev_snap.layout_rev),
+        expected_controller_rev: rev_snap.controller_rev,
+    };
+    let events = state.session_events();
+    Ok(state.sessions.cli_write_checked_with_hooks(
+        &args.session_id,
+        args.started_at,
+        revisions,
+        kind,
+        &events,
+        before_admission,
+        before_final_push,
+    ))
+}
+
+pub fn session_send_key(
+    state: &AppCore,
+    args: SessionSendKeyArgs,
+) -> Result<std::result::Result<SessionWriteOutput, SessionOpError>> {
+    session_send_key_with_hooks(state, args, || {}, || {})
+}
+
+#[cfg(test)]
+fn session_send_key_inner(
+    state: &AppCore,
+    args: SessionSendKeyArgs,
+    before_admission: impl FnOnce(),
+) -> Result<std::result::Result<SessionWriteOutput, SessionOpError>> {
+    session_send_key_with_hooks(state, args, before_admission, || {})
+}
+
+fn session_send_key_with_hooks(
+    state: &AppCore,
+    args: SessionSendKeyArgs,
+    before_admission: impl FnOnce(),
+    before_final_push: impl FnOnce(),
+) -> Result<std::result::Result<SessionWriteOutput, SessionOpError>> {
+    if let Err(err) = validate_session_reference(&args.session_id) {
+        return Ok(Err(err));
+    }
+    let parsed = match parse_key_chord(&args.key) {
+        Ok(parsed) => parsed,
+        Err(err) => return Ok(Err(SessionOpError::Usage(err))),
+    };
+    let rev_snap = state.sessions.write_admission_snapshot(&args.session_id);
+    if let Err(err) = verify_target(
+        state,
+        &args.caller,
+        &args.session_id,
+        args.started_at,
+        TargetAccess::Write,
+    )? {
+        return Ok(Err(err));
+    }
+    let revisions = WriteAdmissionRevisions {
+        layout_rev: matches!(args.caller, SessionCaller::Mission { .. })
+            .then_some(rev_snap.layout_rev),
+        expected_controller_rev: rev_snap.controller_rev,
+    };
+    let events = state.session_events();
+    Ok(state.sessions.cli_write_checked_with_hooks(
+        &args.session_id,
+        args.started_at,
+        revisions,
+        CliWriteKind::Key(parsed),
+        &events,
+        before_admission,
+        before_final_push,
+    ))
+}
+
+/// Strictly read-only target verification shared by capture and checked writes.
+/// Checks caller scope, liveness, and persisted `started_at` without scanning
+/// unrelated sessions or touching `roster.json` on disk for direct chats.
+fn verify_target(
     state: &AppCore,
     caller: &SessionCaller,
     session_id: &str,
     expected_started_at: Timestamp,
-    post_read: bool,
+    access: TargetAccess,
 ) -> Result<std::result::Result<(), SessionOpError>> {
-    // Snapshot live process IDs before checking out SQLite to keep lock order.
-    let is_live = state
-        .sessions
-        .live_session_ids()
-        .iter()
-        .any(|live| live == session_id);
+    let post_read = access == TargetAccess::CapturePostRead;
+    // Snapshot target liveness before checking out SQLite to keep lock order.
+    let is_live = state.sessions.session_live(session_id);
 
     let conn = state.db.get()?;
     let target_row = repo::session::get_row(&conn, session_id)?;
@@ -408,10 +540,20 @@ fn verify_capture_target(
                 }));
             };
 
-            let in_scope = if row.mission_id.as_deref() == Some(mission.id.as_str()) {
-                row.slot_id
+            let is_own_member = row.mission_id.as_deref() == Some(mission.id.as_str())
+                && row
+                    .slot_id
                     .as_deref()
-                    .is_some_and(|slot_id| roster.slots.iter().any(|slot| slot.id == slot_id))
+                    .is_some_and(|slot_id| roster.slots.iter().any(|slot| slot.id == slot_id));
+            if is_own_member && access == TargetAccess::Write {
+                return Ok(Err(SessionOpError::Refused(
+                    "mission members cannot write to another member's terminal; use `runner msg post` instead"
+                        .into(),
+                )));
+            }
+
+            let in_scope = if is_own_member {
+                true
             } else if row.mission_id.is_none()
                 && row.slot_id.is_none()
                 && row

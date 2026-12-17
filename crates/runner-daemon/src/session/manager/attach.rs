@@ -5,7 +5,7 @@ impl SessionManager {
     pub(super) fn install_handle(
         self: &Arc<Self>,
         session_id: &str,
-        handle: SessionHandle,
+        mut handle: SessionHandle,
         mission_status_sink: Option<ForwarderEmitCtx>,
         initial_size: Option<(u16, u16)>,
         initial_cell_size: Option<(u16, u16)>,
@@ -49,6 +49,8 @@ impl SessionManager {
             control_group = Self::control_group_on_conn(&conn, session_id)
                 .expect("refresh terminal control group before handle install");
         };
+        handle.started_at = binding.started_at_ts;
+        let is_shell_runtime = binding.runtime.is_some_and(Runtime::is_shell);
         let prepared = self.session_state(session_id).and_then(|state| {
             let state = state.lock().unwrap();
             state
@@ -101,6 +103,7 @@ impl SessionManager {
                 }
             }
             state.last_exit_was_killed = false;
+            state.is_shell_runtime = is_shell_runtime;
             control.set_session_controller(session_id, &mut state, controller);
             state.terminal = Some(terminal);
             state.terminal_started_at = Some(terminal_started_at);

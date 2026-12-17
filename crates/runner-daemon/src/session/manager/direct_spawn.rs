@@ -429,6 +429,7 @@ impl SessionManager {
                 stop: output.stop_flag(),
                 system_prompt_path: prompt_file
                     .and_then(crate::session::system_prompt::PromptFile::into_path),
+                started_at: None,
             },
             None,
             initial_size,

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Barrier, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::model::{Mission, MissionStatus, Role, SessionStatus};
 use chrono::Utc;
@@ -11,7 +11,8 @@ use runner_core::protocol::node::{NodeRow, NodeType};
 use runner_core::protocol::session::{
     ScopedSessionEntry, SessionCaller, SessionCaptureArgs, SessionCaptureFormat,
     SessionCaptureOutput, SessionCaptureScreen, SessionKind, SessionListFilter, SessionOpError,
-    CAPTURE_MAX_BYTES,
+    SessionRawBytes, SessionSendArgs, SessionSendKeyArgs, SessionSendPayload, SessionWriteOutcome,
+    CAPTURE_MAX_BYTES, INPUT_MAX_BYTES,
 };
 use runner_core::protocol::{wire, Response};
 use tokio_util::sync::CancellationToken;
@@ -19,19 +20,25 @@ use tokio_util::sync::CancellationToken;
 use crate::ops::project::ProjectScope;
 use crate::ops::session::{self, DirectLaunch};
 use crate::session::runtime::{
-    OutputStream, RuntimeOutput, RuntimeResult, RuntimeSession, SessionRuntime,
-    SessionStatus as RuntimeSessionStatus, SpawnSpec,
+    BoundInput, OutputStream, RuntimeError, RuntimeOutput, RuntimeResult, RuntimeSession,
+    SessionRuntime, SessionStatus as RuntimeSessionStatus, SpawnSpec,
 };
 use crate::{repo, AppCore};
 
 use super::{
     check_capture_wire_size, session_capture, session_capture_inner, session_list_scoped,
-    session_resolve_live,
+    session_resolve_live, session_send, session_send_inner, session_send_key,
+    session_send_key_inner, session_send_with_hooks,
 };
+
+type WriteGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 #[derive(Default)]
 struct ControlledRuntime {
     outputs: Mutex<HashMap<String, std::sync::mpsc::Sender<RuntimeOutput>>>,
+    writes: Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>,
+    write_gates: Arc<Mutex<HashMap<String, VecDeque<WriteGate>>>>,
+    write_errors: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
 }
 
 impl ControlledRuntime {
@@ -39,6 +46,61 @@ impl ControlledRuntime {
         let guard = self.outputs.lock().unwrap();
         let tx = guard.get(session_id).expect("live session output sender");
         tx.send(RuntimeOutput::Stream(bytes.to_vec())).unwrap();
+    }
+
+    fn send_runtime_output(&self, session_id: &str, output: RuntimeOutput) {
+        let guard = self.outputs.lock().unwrap();
+        let tx = guard.get(session_id).expect("live session output sender");
+        tx.send(output).unwrap();
+    }
+
+    fn send_agent_event_sync(
+        &self,
+        session_id: &str,
+        event: crate::session::state::agent::AgentEvent,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send_runtime_output(
+            session_id,
+            RuntimeOutput::AgentEvent {
+                event,
+                feedback: Some(tx),
+            },
+        );
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("forwarder processed agent event");
+    }
+
+    fn take_writes(&self, session_id: &str) -> Vec<Vec<u8>> {
+        self.writes
+            .lock()
+            .unwrap()
+            .remove(session_id)
+            .unwrap_or_default()
+    }
+
+    fn block_next_write(
+        &self,
+        session_id: &str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        self.write_gates
+            .lock()
+            .unwrap()
+            .entry(session_id.to_owned())
+            .or_default()
+            .push_back((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    fn fail_next_write(&self, session_id: &str, message: &str) {
+        self.write_errors
+            .lock()
+            .unwrap()
+            .entry(session_id.to_owned())
+            .or_default()
+            .push_back(message.to_owned());
     }
 }
 
@@ -62,12 +124,56 @@ impl SessionRuntime for ControlledRuntime {
         Ok(())
     }
 
-    fn send_bytes(&self, _session: &RuntimeSession, _bytes: &[u8]) -> RuntimeResult<()> {
+    fn send_bytes(&self, session: &RuntimeSession, bytes: &[u8]) -> RuntimeResult<()> {
+        self.writes
+            .lock()
+            .unwrap()
+            .entry(session.session_id.clone())
+            .or_default()
+            .push(bytes.to_vec());
         Ok(())
     }
 
-    fn send_key(&self, _session: &RuntimeSession, _key: &str) -> RuntimeResult<()> {
-        Ok(())
+    fn send_key(&self, session: &RuntimeSession, key: &str) -> RuntimeResult<()> {
+        let bytes = if key == "Enter" {
+            b"\r".to_vec()
+        } else {
+            key.as_bytes().to_vec()
+        };
+        self.send_bytes(session, &bytes)
+    }
+
+    fn bind_input(&self, session: &RuntimeSession) -> Option<BoundInput> {
+        let session_id = session.session_id.clone();
+        let writes = Arc::clone(&self.writes);
+        let gates = Arc::clone(&self.write_gates);
+        let errors = Arc::clone(&self.write_errors);
+        Some(Box::new(move |bytes: &[u8]| {
+            let gate = gates
+                .lock()
+                .unwrap()
+                .get_mut(&session_id)
+                .and_then(VecDeque::pop_front);
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            let err = errors
+                .lock()
+                .unwrap()
+                .get_mut(&session_id)
+                .and_then(VecDeque::pop_front);
+            if let Some(msg) = err {
+                return Err(RuntimeError::Msg(msg));
+            }
+            writes
+                .lock()
+                .unwrap()
+                .entry(session_id.clone())
+                .or_default()
+                .push(bytes.to_vec());
+            Ok(())
+        }))
     }
 
     fn resize(
@@ -360,7 +466,16 @@ impl crate::session::SessionManager {
         )?;
         drop(conn);
         let _ = (mission, slot_id, role, handle);
-        let _ = session::session_restart(core, session_id, Some(40), Some(6))?;
+        // Spawn via `SessionManager::restart` directly so test seeding does not append
+        // `slot_restarted` bus notices that trigger router deliveries to sibling members.
+        let _ = core.sessions.restart(
+            session_id,
+            Some(40),
+            Some(6),
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::new(core.session_events()),
+        )?;
         Ok(())
     }
 }
@@ -1604,4 +1719,2327 @@ fn read_only_ops_never_overwrite_missing_or_corrupt_roster_and_direct_capture_st
     // Both sidecar paths remain completely untouched on disk.
     assert_eq!(std::fs::read(&corrupt_path).unwrap(), corrupt_bytes);
     assert!(!missing_path.exists());
+}
+
+impl Fixture {
+    fn make_agent_idle(&self, session_id: &str) {
+        self.runtime.send_agent_event_sync(
+            session_id,
+            crate::session::state::agent::AgentEvent::ProgramTurnFinished,
+        );
+        self.runtime
+            .send_agent_event_sync(session_id, crate::session::state::agent::AgentEvent::Ready);
+    }
+
+    fn make_agent_working(&self, session_id: &str) {
+        self.runtime.send_agent_event_sync(
+            session_id,
+            crate::session::state::agent::AgentEvent::TurnStarted,
+        );
+    }
+
+    fn wait_for_mode(
+        &self,
+        session_id: &str,
+        flag: runner_terminal::TerminalModeFlags,
+        expected: bool,
+    ) {
+        let model = self.core.sessions.terminal_model(session_id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if model
+                .try_mode()
+                .is_some_and(|mode| mode.contains(flag) == expected)
+            {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("timed out waiting for mode {flag:?} == {expected} in {session_id}");
+    }
+}
+
+#[test]
+fn write_access_matrix_enforces_operator_and_drawer_only_mission_scope() {
+    let fx = Fixture::new();
+    let proj_a = fx.create_project("Alpha");
+    let proj_b = fx.create_project("Beta");
+
+    let direct_chat = fx.start_live_chat("role-coder", Some(&proj_b));
+    let direct_shell = fx.start_live_shell(Some(&proj_b));
+    let m1_drawer = fx.start_live_shell(Some(&proj_a));
+    let stale_tab_shell = fx.start_live_shell(Some(&proj_a));
+    let stale_other_proj_shell = fx.start_live_shell(Some(&proj_b));
+    let non_shell_in_drawer = fx.start_live_chat("role-coder", Some(&proj_a));
+
+    let tab_id = ulid::Ulid::new().to_string();
+    fx.insert_tab(&tab_id, None, &[&stale_tab_shell]);
+
+    let m1 = "01MISSION_W_A_000000000001";
+    let m1_coder = "01MEM_W_A_CODER_0000000001";
+    let m1_rev = "01MEM_W_A_REV_000000000002";
+    fx.seed_mission(
+        m1,
+        Some(&proj_a),
+        false,
+        &[
+            (m1_coder, "slot-wa1", "role-coder", "coder", true),
+            (m1_rev, "slot-wa2", "role-reviewer", "reviewer", true),
+        ],
+        Some(&[
+            &m1_drawer,
+            &stale_tab_shell,
+            &stale_other_proj_shell,
+            &non_shell_in_drawer,
+        ]),
+    );
+
+    let m2 = "01MISSION_W_B_000000000002";
+    let m2_coder = "01MEM_W_B_CODER_0000000001";
+    fx.seed_mission(
+        m2,
+        Some(&proj_b),
+        false,
+        &[(m2_coder, "slot-wb1", "role-coder", "coder", true)],
+        None,
+    );
+
+    fx.make_agent_idle(&direct_chat);
+    fx.make_agent_idle(m1_rev);
+    fx.make_agent_idle(m2_coder);
+    fx.make_agent_idle(&non_shell_in_drawer);
+
+    let m1_caller = member_caller(m1, "coder", Some(m1_coder));
+
+    // Mission caller CAN write (text, raw, key) to its own mission's verified drawer shell.
+    let drawer_target = session_resolve_live(&fx.core, m1_caller.clone(), &m1_drawer)
+        .unwrap()
+        .unwrap();
+    let out = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: m1_caller.clone(),
+            session_id: drawer_target.session_id.clone(),
+            started_at: drawer_target.started_at,
+            payload: SessionSendPayload::Text("echo hi".into()),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.session_id, m1_drawer);
+    assert_eq!(out.outcome, SessionWriteOutcome::Written);
+    assert_eq!(out.bytes_written, 7);
+
+    let out = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: m1_caller.clone(),
+            session_id: drawer_target.session_id.clone(),
+            started_at: drawer_target.started_at,
+            payload: SessionSendPayload::Raw(SessionRawBytes(vec![0x00, 0xff])),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.bytes_written, 2);
+
+    let out = session_send_key(
+        &fx.core,
+        SessionSendKeyArgs {
+            caller: m1_caller.clone(),
+            session_id: drawer_target.session_id.clone(),
+            started_at: drawer_target.started_at,
+            key: "Ctrl+C".into(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.bytes_written, 1);
+    assert_eq!(
+        fx.runtime.take_writes(&m1_drawer),
+        vec![b"echo hi".to_vec(), vec![0x00, 0xff], vec![0x03]]
+    );
+
+    // Mission caller is REFUSED on its own mission's member (text, raw, key), pointing to `runner msg post`.
+    let rev_target = session_resolve_live(&fx.core, m1_caller.clone(), m1_rev)
+        .unwrap()
+        .unwrap();
+    for res in [
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: m1_caller.clone(),
+                session_id: rev_target.session_id.clone(),
+                started_at: rev_target.started_at,
+                payload: SessionSendPayload::Text("hello".into()),
+            },
+        )
+        .unwrap(),
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: m1_caller.clone(),
+                session_id: rev_target.session_id.clone(),
+                started_at: rev_target.started_at,
+                payload: SessionSendPayload::Raw(SessionRawBytes(b"raw".to_vec())),
+            },
+        )
+        .unwrap(),
+        session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: m1_caller.clone(),
+                session_id: rev_target.session_id.clone(),
+                started_at: rev_target.started_at,
+                key: "Enter".into(),
+            },
+        )
+        .unwrap(),
+    ] {
+        assert!(
+            matches!(res, Err(SessionOpError::Refused(ref msg)) if msg.contains("runner msg post")),
+            "expected drawer-only refusal pointing to runner msg post, got {res:?}"
+        );
+    }
+    assert!(fx.runtime.take_writes(m1_rev).is_empty());
+
+    // Mission caller gets not-found (no leak, zero writes) for out-of-scope targets even with real started_at.
+    for forbidden in [
+        direct_chat.as_str(),
+        direct_shell.as_str(),
+        m2_coder,
+        stale_tab_shell.as_str(),
+        stale_other_proj_shell.as_str(),
+        non_shell_in_drawer.as_str(),
+    ] {
+        let real = session_resolve_live(&fx.core, operator(None), forbidden)
+            .unwrap()
+            .unwrap();
+        let send_err = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: m1_caller.clone(),
+                session_id: real.session_id.clone(),
+                started_at: real.started_at,
+                payload: SessionSendPayload::Text("nope".into()),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(send_err, SessionOpError::Usage(ref msg) if msg.contains("not found")),
+            "{forbidden}: {send_err:?}"
+        );
+        let key_err = session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: m1_caller.clone(),
+                session_id: real.session_id,
+                started_at: real.started_at,
+                key: "Enter".into(),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(key_err, SessionOpError::Usage(ref msg) if msg.contains("not found")),
+            "{forbidden}: {key_err:?}"
+        );
+        assert!(fx.runtime.take_writes(forbidden).is_empty());
+    }
+
+    // Incomplete or mismatched mission caller context is REFUSED.
+    for bad_caller in [
+        member_caller("", "coder", None),
+        member_caller(m1, "unknown-handle", None),
+        member_caller(m1, "coder", Some(m2_coder)),
+    ] {
+        let err = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: bad_caller,
+                session_id: drawer_target.session_id.clone(),
+                started_at: drawer_target.started_at,
+                payload: SessionSendPayload::Text("x".into()),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(err, SessionOpError::Refused(_)), "{err:?}");
+    }
+    assert!(fx.runtime.take_writes(&m1_drawer).is_empty());
+
+    // Operator CAN write to direct chat, direct shell, drawer shell, and mission member.
+    for target_id in [
+        direct_chat.as_str(),
+        direct_shell.as_str(),
+        m1_drawer.as_str(),
+        m1_rev,
+    ] {
+        let target = session_resolve_live(&fx.core, operator(None), target_id)
+            .unwrap()
+            .unwrap();
+        let out = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id,
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("ok".into()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.outcome, SessionWriteOutcome::Written);
+        assert_eq!(fx.runtime.take_writes(target_id), vec![b"ok".to_vec()]);
+    }
+
+    // Checked write never re-resolves a prefix passed directly in session_id.
+    let err = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: direct_shell[..8].to_owned(),
+            started_at: session_resolve_live(&fx.core, operator(None), &direct_shell)
+                .unwrap()
+                .unwrap()
+                .started_at,
+            payload: SessionSendPayload::Text("prefix".into()),
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(err, SessionOpError::Usage(ref msg) if msg.contains("not found")));
+    assert!(fx.runtime.take_writes(&direct_shell).is_empty());
+}
+
+#[test]
+fn write_admission_races_recheck_controller_process_paste_mode_composition_and_delivery_gate() {
+    let fx = Fixture::new();
+    let shell = fx.start_live_shell(None);
+    let target = session_resolve_live(&fx.core, operator(None), &shell)
+        .unwrap()
+        .unwrap();
+
+    // 1. Desktop control with zero attached viewers ("Keep running") stays writable.
+    let out = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            payload: SessionSendPayload::Text("keep-running".into()),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.bytes_written, 12);
+    assert_eq!(
+        fx.runtime.take_writes(&shell),
+        vec![b"keep-running".to_vec()]
+    );
+
+    // 2. Controller changes to browser right before admission: refused, no takeover, zero bytes.
+    let err = session_send_inner(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            payload: SessionSendPayload::Text("blocked-by-remote".into()),
+        },
+        || {
+            fx.core
+                .sessions
+                .browser_resize(&shell, 42, "Phone", 80, 24, 0, 0, true, false, &fx.core.db)
+                .unwrap();
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(err, SessionOpError::Refused(ref msg) if msg.contains("desktop control")),
+        "{err:?}"
+    );
+    let key_err = session_send_key(
+        &fx.core,
+        SessionSendKeyArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            key: "Ctrl+C".into(),
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(key_err, SessionOpError::Refused(_)));
+    assert!(fx.runtime.take_writes(&shell).is_empty());
+    // Controller was NOT taken over by the CLI.
+    assert_eq!(
+        fx.core.sessions.browser_controller(&shell, 42),
+        runner_core::companion::Controller::You
+    );
+
+    // Take control back on desktop -> writes succeed again.
+    fx.core
+        .sessions
+        .take_back_terminal(&shell, 80, 24, 0, 0, &fx.core.db)
+        .unwrap();
+    session_send_key(
+        &fx.core,
+        SessionSendKeyArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            key: "Enter".into(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(fx.runtime.take_writes(&shell), vec![b"\r".to_vec()]);
+
+    // 3. Active IME composition refuses writes; clearing composition allows them.
+    fx.core
+        .sessions
+        .observe_terminal_input(
+            &shell,
+            7,
+            runner_core::protocol::terminal::InputEvent::Composing { composing: true },
+        )
+        .unwrap();
+    assert!(matches!(
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("during-ime".into()),
+            },
+        )
+        .unwrap(),
+        Err(SessionOpError::Refused(ref msg)) if msg.contains("composition")
+    ));
+    assert!(matches!(
+        session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                key: "Enter".into(),
+            },
+        )
+        .unwrap(),
+        Err(SessionOpError::Refused(ref msg)) if msg.contains("composition")
+    ));
+    assert!(fx.runtime.take_writes(&shell).is_empty());
+    fx.core
+        .sessions
+        .observe_terminal_input(
+            &shell,
+            7,
+            runner_core::protocol::terminal::InputEvent::Composing { composing: false },
+        )
+        .unwrap();
+
+    // 4. Conflicting delivery reservation refuses immediately without waiting.
+    let chat = fx.start_live_chat("role-coder", None);
+    fx.make_agent_idle(&chat);
+    let chat_target = session_resolve_live(&fx.core, operator(None), &chat)
+        .unwrap()
+        .unwrap();
+    let token = match fx.core.sessions.reserve_delivery(&chat).unwrap() {
+        crate::router::DeliveryReservation::Ready(token) => token,
+        other => panic!("expected Ready reservation, got {other:?}"),
+    };
+    let err = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: chat_target.session_id.clone(),
+            started_at: chat_target.started_at,
+            payload: SessionSendPayload::Text("while-delivering".into()),
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(err, SessionOpError::Refused(ref msg) if msg.contains("in flight")),
+        "{err:?}"
+    );
+    assert!(fx.runtime.take_writes(&chat).is_empty());
+    fx.core.sessions.finish_delivery(&chat, token);
+
+    // 5. Bracketed paste mode toggled right before admission.
+    fx.runtime.send_output(&shell, b"\x1b[?2004h");
+    fx.wait_for_mode(
+        &shell,
+        runner_terminal::TerminalModeFlags::BRACKETED_PASTE,
+        true,
+    );
+    // Multiline text succeeds while bracketed paste is ON, counting paste markers in bytes_written.
+    let bp_out = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            payload: SessionSendPayload::Text("line1\nline2\t!".into()),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let expected_bp = b"\x1b[200~line1\nline2\t!\x1b[201~".to_vec();
+    assert_eq!(bp_out.bytes_written, expected_bp.len());
+    assert_eq!(fx.runtime.take_writes(&shell), vec![expected_bp]);
+
+    // Turn bracketed paste OFF between preparation and admission: multiline/tab/newline refused.
+    let err = session_send_inner(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            payload: SessionSendPayload::Text("cmd\n".into()),
+        },
+        || {
+            fx.runtime.send_output(&shell, b"\x1b[?2004l");
+            fx.wait_for_mode(
+                &shell,
+                runner_terminal::TerminalModeFlags::BRACKETED_PASTE,
+                false,
+            );
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(err, SessionOpError::Refused(ref msg) if msg.contains("bracketed paste")),
+        "{err:?}"
+    );
+    assert!(fx.runtime.take_writes(&shell).is_empty());
+
+    // Single-line text when bracketed paste switches OFF before admission is sent unbracketed.
+    fx.runtime.send_output(&shell, b"\x1b[?2004h");
+    fx.wait_for_mode(
+        &shell,
+        runner_terminal::TerminalModeFlags::BRACKETED_PASTE,
+        true,
+    );
+    let plain_out = session_send_inner(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            payload: SessionSendPayload::Text("plain text".into()),
+        },
+        || {
+            fx.runtime.send_output(&shell, b"\x1b[?2004l");
+            fx.wait_for_mode(
+                &shell,
+                runner_terminal::TerminalModeFlags::BRACKETED_PASTE,
+                false,
+            );
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plain_out.bytes_written, 10);
+    assert_eq!(fx.runtime.take_writes(&shell), vec![b"plain text".to_vec()]);
+
+    // 6. Process replaced (stop + resume) right before admission: refused, zero bytes to new process.
+    let replaced_err = session_send_inner(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: chat_target.session_id.clone(),
+            started_at: chat_target.started_at,
+            payload: SessionSendPayload::Text("old-generation".into()),
+        },
+        || {
+            session::session_stop(&fx.core, &chat).unwrap();
+            session::session_resume(&fx.core, &chat, Some(40), Some(6), false).unwrap();
+            fx.make_agent_idle(&chat);
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(replaced_err, SessionOpError::Refused(ref msg) if msg.contains("restarted")),
+        "{replaced_err:?}"
+    );
+    assert!(fx.runtime.take_writes(&chat).is_empty());
+
+    // Same for send-key with stale started_at.
+    let key_replaced = session_send_key_inner(
+        &fx.core,
+        SessionSendKeyArgs {
+            caller: operator(None),
+            session_id: chat_target.session_id,
+            started_at: chat_target.started_at,
+            key: "Enter".into(),
+        },
+        || {},
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(key_replaced, SessionOpError::Refused(_)));
+    assert!(fx.runtime.take_writes(&chat).is_empty());
+}
+
+#[test]
+fn managed_agent_input_policy_and_draft_inbox_tracking() {
+    use crate::session::state::agent::AgentEvent;
+    use runner_core::protocol::status::{TurnOutcome, WaitReason};
+
+    let fx = Fixture::new();
+    let chat = fx.start_live_chat("role-coder", None);
+    let target = session_resolve_live(&fx.core, operator(None), &chat)
+        .unwrap()
+        .unwrap();
+
+    // 1. Startup gate refuses text, raw, and keys.
+    for res in [
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("early".into()),
+            },
+        )
+        .unwrap(),
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Raw(SessionRawBytes(b"early".to_vec())),
+            },
+        )
+        .unwrap(),
+        session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                key: "Ctrl+C".into(),
+            },
+        )
+        .unwrap(),
+    ] {
+        assert!(
+            matches!(res, Err(SessionOpError::Refused(ref msg)) if msg.contains("starting up")),
+            "expected startup refusal, got {res:?}"
+        );
+    }
+    assert!(fx.runtime.take_writes(&chat).is_empty());
+
+    // Bring agent to Idle and render an empty composer prompt.
+    fx.make_agent_idle(&chat);
+    fx.feed_and_wait(&chat, b"> ");
+
+    // 2. Human interaction (needs_you) refuses text, raw, AND Ctrl+C / Escape / Enter.
+    fx.runtime.send_agent_event_sync(
+        &chat,
+        AgentEvent::InteractionOpened {
+            reason: WaitReason::Approval,
+            owners: vec!["tool-1".into()],
+        },
+    );
+    for key in ["Ctrl+C", "Escape", "Enter"] {
+        assert!(matches!(
+            session_send_key(
+                &fx.core,
+                SessionSendKeyArgs {
+                    caller: operator(None),
+                    session_id: target.session_id.clone(),
+                    started_at: target.started_at,
+                    key: key.into(),
+                },
+            )
+            .unwrap(),
+            Err(SessionOpError::Refused(ref msg)) if msg.contains("human interaction")
+        ));
+    }
+    assert!(matches!(
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("nope".into()),
+            },
+        )
+        .unwrap(),
+        Err(SessionOpError::Refused(ref msg)) if msg.contains("human interaction")
+    ));
+    assert!(fx.runtime.take_writes(&chat).is_empty());
+    fx.runtime.send_agent_event_sync(
+        &chat,
+        AgentEvent::InteractionClosed {
+            owner: "tool-1".into(),
+            reason: None,
+        },
+    );
+
+    // 3. Pending Feed ask_human alone does NOT restrict terminal input.
+    let m1 = "01MISSION_ASK_000000000001";
+    let m1_coder = "01MEM_ASK_CODER_0000000001";
+    fx.seed_mission(
+        m1,
+        None,
+        false,
+        &[(m1_coder, "slot-ask", "role-coder", "coder", true)],
+        None,
+    );
+    fx.make_agent_idle(m1_coder);
+    let m1_dir = event_log::mission_dir(&fx.core.app_data_dir, None, m1);
+    let log = event_log::EventLog::open(&m1_dir).unwrap();
+    log.append(runner_core::model::EventDraft::signal(
+        None,
+        m1,
+        "coder",
+        runner_core::model::SignalType::new("human_question"),
+        serde_json::json!({"prompt": "Ship?", "choices": ["yes", "no"]}),
+    ))
+    .unwrap();
+    let m1_target = session_resolve_live(&fx.core, operator(None), m1_coder)
+        .unwrap()
+        .unwrap();
+    session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: m1_target.session_id.clone(),
+            started_at: m1_target.started_at,
+            payload: SessionSendPayload::Text("still writable".into()),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        fx.runtime.take_writes(m1_coder),
+        vec![b"still writable".to_vec()]
+    );
+
+    // 4. Recent human typing observed immediately (even while probe still Idle) refuses writes.
+    let t0 = Instant::now();
+    crate::session::clock::at(t0, 1_000, || {
+        fx.core
+            .sessions
+            .observe_terminal_input(
+                &chat,
+                1,
+                runner_core::protocol::terminal::InputEvent::Key {
+                    kind: runner_core::protocol::terminal::InputKind::Navigate,
+                },
+            )
+            .unwrap();
+        let err = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("too-soon".into()),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(err, SessionOpError::Refused(ref msg) if msg.contains("settling")),
+            "{err:?}"
+        );
+    });
+    assert!(fx.runtime.take_writes(&chat).is_empty());
+
+    // 5. CLI paste counts as user input for draft & inbox tracking; second paste/raw refused even past OBSERVED_DRAFT_HOLD_CAP;
+    //    explicit key still allowed once typing settles; refused write changes no draft.
+    let t1 = t0 + Duration::from_secs(10);
+    crate::session::clock::at(t1, 11_000, || {
+        // Paste into empty composer succeeds.
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("my draft".into()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fx.runtime.take_writes(&chat), vec![b"my draft".to_vec()]);
+
+        // Immediately after paste, inbox delivery is blocked (RecentlyTyping) before echo even arrives.
+        assert!(matches!(
+            fx.core.sessions.delivery_readiness(&chat),
+            crate::router::DeliveryReadiness::RecentlyTyping(_)
+        ));
+    });
+
+    // Echo the pasted text into the terminal composer so InputTracker enters Drafting.
+    fx.feed_and_wait(&chat, b"my draft");
+
+    // Jump well past OBSERVED_DRAFT_HOLD_CAP (> 20 minutes): router hold expires,
+    // yet checked CLI text and raw writes MUST still see the draft and refuse!
+    let t_expired = t1 + Duration::from_secs(30 * 60);
+    crate::session::clock::at(t_expired, 2_000_000, || {
+        for payload in [
+            SessionSendPayload::Text("second paste".into()),
+            SessionSendPayload::Raw(SessionRawBytes(b"raw over draft".to_vec())),
+        ] {
+            let err = session_send(
+                &fx.core,
+                SessionSendArgs {
+                    caller: operator(None),
+                    session_id: target.session_id.clone(),
+                    started_at: target.started_at,
+                    payload,
+                },
+            )
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                matches!(err, SessionOpError::Refused(ref msg) if msg.contains("draft")),
+                "expected draft refusal past hold cap, got {err:?}"
+            );
+        }
+        assert!(fx.runtime.take_writes(&chat).is_empty());
+
+        // Explicit send-key CAN submit the idle draft once typing has settled!
+        let submit = session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                key: "Enter".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(submit.bytes_written, 1);
+        assert_eq!(fx.runtime.take_writes(&chat), vec![b"\r".to_vec()]);
+    });
+
+    // 6. Working turn: refuses text, raw, and all keys except exact Ctrl+C and Escape.
+    fx.make_agent_working(&chat);
+    let t_work = t_expired + Duration::from_secs(10);
+    crate::session::clock::at(t_work, 2_010_000, || {
+        assert!(matches!(
+            session_send(
+                &fx.core,
+                SessionSendArgs {
+                    caller: operator(None),
+                    session_id: target.session_id.clone(),
+                    started_at: target.started_at,
+                    payload: SessionSendPayload::Text("mid-turn".into()),
+                },
+            )
+            .unwrap(),
+            Err(SessionOpError::Refused(ref msg)) if msg.contains("working")
+        ));
+        assert!(matches!(
+            session_send(
+                &fx.core,
+                SessionSendArgs {
+                    caller: operator(None),
+                    session_id: target.session_id.clone(),
+                    started_at: target.started_at,
+                    payload: SessionSendPayload::Raw(SessionRawBytes(b"\x03".to_vec())),
+                },
+            )
+            .unwrap(),
+            Err(SessionOpError::Refused(ref msg)) if msg.contains("working")
+        ));
+        for forbidden_key in [
+            "Enter",
+            "Shift+Enter",
+            "Ctrl+Enter",
+            "Ctrl+Shift+C",
+            "Alt+Escape",
+            "Up",
+        ] {
+            let err = session_send_key(
+                &fx.core,
+                SessionSendKeyArgs {
+                    caller: operator(None),
+                    session_id: target.session_id.clone(),
+                    started_at: target.started_at,
+                    key: forbidden_key.into(),
+                },
+            )
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                matches!(err, SessionOpError::Refused(ref msg) if msg.contains("Ctrl+C or Escape")),
+                "{forbidden_key}: {err:?}"
+            );
+        }
+        assert!(fx.runtime.take_writes(&chat).is_empty());
+
+        // Exact Ctrl+C and Escape ARE allowed during a working turn.
+        session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                key: "Ctrl+C".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    });
+    let t_work2 = t_work + Duration::from_secs(10);
+    crate::session::clock::at(t_work2, 2_020_000, || {
+        session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                key: "Escape".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    });
+    assert_eq!(fx.runtime.take_writes(&chat), vec![vec![0x03], vec![0x1b]]);
+
+    // 7. Return to Idle -> arbitrary binary raw does NOT synthesize submission (stays Idle),
+    //    and unsent inbox notice refuses all input.
+    fx.runtime.send_agent_event_sync(
+        &chat,
+        AgentEvent::TurnEnded {
+            outcome: TurnOutcome::Completed,
+        },
+    );
+    // Clear composer screen to a fresh empty prompt and wait for both screen and tracker to settle.
+    let chat_model = fx.core.sessions.terminal_model(&chat).unwrap();
+    fx.runtime.send_output(&chat, b"\x1b[2J\x1b[H");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !chat_model
+            .visible_lines()
+            .iter()
+            .any(|line| line.contains("my draft"))
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    fx.feed_and_wait(&chat, b"> ");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if chat_model
+            .try_input_snapshot()
+            .is_some_and(|s| s.observation.state == runner_terminal::input_state::InputState::Idle)
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        chat_model.try_input_snapshot().unwrap().observation.state,
+        runner_terminal::input_state::InputState::Idle
+    );
+    let t_bin = t_work2 + Duration::from_secs(10);
+    crate::session::clock::at(t_bin, 2_030_000, || {
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Raw(SessionRawBytes(vec![0x00, 0x01, 0xff])),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fx.runtime.take_writes(&chat), vec![vec![0x00, 0x01, 0xff]]);
+        // Arbitrary binary did not arm submit-busy (agent stays Idle).
+        assert_eq!(
+            fx.core.sessions.activity_snapshot().get(&chat).copied(),
+            Some(runner_core::protocol::session::SessionActivityState::Idle)
+        );
+    });
+
+    // Unsubmitted inbox notice in composer refuses text, raw, and keys.
+    let t_unsent = t_bin + Duration::from_secs(10);
+    crate::session::clock::at(t_unsent, 2_040_000, || {
+        let model = fx.core.sessions.terminal_model(&chat).unwrap();
+        model.track_delivery_input("notice text");
+        fx.feed_and_wait(&chat, b"notice text");
+        model.track_delivery_submit();
+        // Wait for Unsent observation to propagate.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if model.try_input_snapshot().is_some_and(|s| s.unsent_notice) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        for res in [
+            session_send(
+                &fx.core,
+                SessionSendArgs {
+                    caller: operator(None),
+                    session_id: target.session_id.clone(),
+                    started_at: target.started_at,
+                    payload: SessionSendPayload::Text("after-notice".into()),
+                },
+            )
+            .unwrap(),
+            session_send_key(
+                &fx.core,
+                SessionSendKeyArgs {
+                    caller: operator(None),
+                    session_id: target.session_id.clone(),
+                    started_at: target.started_at,
+                    key: "Enter".into(),
+                },
+            )
+            .unwrap(),
+        ] {
+            assert!(
+                matches!(res, Err(SessionOpError::Refused(ref msg)) if msg.contains("inbox notice")),
+                "expected unsent-notice refusal, got {res:?}"
+            );
+        }
+        assert!(fx.runtime.take_writes(&chat).is_empty());
+    });
+
+    // 8. Unknown readiness (StatusBridgeFailed -> Activity::Unavailable) refuses all writes.
+    let chat_unknown = fx.start_live_chat("role-coder", None);
+    fx.make_agent_idle(&chat_unknown);
+    fx.runtime
+        .send_runtime_output(&chat_unknown, RuntimeOutput::StatusBridgeFailed);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if fx
+            .core
+            .sessions
+            .agent_status(&chat_unknown)
+            .observation
+            .activity
+            == runner_core::protocol::status::Activity::Unavailable
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let unk_target = session_resolve_live(&fx.core, operator(None), &chat_unknown)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: unk_target.session_id.clone(),
+                started_at: unk_target.started_at,
+                payload: SessionSendPayload::Text("unknown".into()),
+            },
+        )
+        .unwrap(),
+        Err(SessionOpError::Refused(ref msg)) if msg.contains("readiness is unknown")
+    ));
+    assert!(matches!(
+        session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: unk_target.session_id,
+                started_at: unk_target.started_at,
+                key: "Ctrl+C".into(),
+            },
+        )
+        .unwrap(),
+        Err(SessionOpError::Refused(ref msg)) if msg.contains("readiness is unknown")
+    ));
+    assert!(fx.runtime.take_writes(&chat_unknown).is_empty());
+
+    // 9. Shells accept text, raw, and keys even while busy/running a command.
+    let shell = fx.start_live_shell(None);
+    fx.runtime.send_runtime_output(
+        &shell,
+        RuntimeOutput::StatusTransition {
+            state: runner_core::protocol::session::SessionActivityState::Busy,
+            source: crate::session::state::StatusSource::Forwarder,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fx.core.sessions.activity_snapshot().get(&shell).copied()
+        != Some(runner_core::protocol::session::SessionActivityState::Busy)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for shell Busy status transition"
+        );
+        std::thread::yield_now();
+    }
+    let shell_target = session_resolve_live(&fx.core, operator(None), &shell)
+        .unwrap()
+        .unwrap();
+    session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: shell_target.session_id.clone(),
+            started_at: shell_target.started_at,
+            payload: SessionSendPayload::Text("shell-while-busy".into()),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    session_send_key(
+        &fx.core,
+        SessionSendKeyArgs {
+            caller: operator(None),
+            session_id: shell_target.session_id,
+            started_at: shell_target.started_at,
+            key: "Ctrl+C".into(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        fx.runtime.take_writes(&shell),
+        vec![b"shell-while-busy".to_vec(), vec![0x03]]
+    );
+}
+
+#[test]
+fn send_key_encodes_live_terminal_modes_and_matches_desktop_bytes() {
+    use runner_terminal::mappings::encode_key;
+    use runner_terminal::TerminalModeFlags;
+
+    let fx = Fixture::new();
+    let shell = fx.start_live_shell(None);
+    let target = session_resolve_live(&fx.core, operator(None), &shell)
+        .unwrap()
+        .unwrap();
+
+    let send_k = |key: &str| {
+        let out = session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                key: key.into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let writes = fx.runtime.take_writes(&shell);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(out.bytes_written, writes[0].len());
+        writes.into_iter().next().unwrap()
+    };
+
+    // Legacy mode (APP_CURSOR off, Kitty off).
+    let legacy = TerminalModeFlags::empty();
+    assert_eq!(
+        send_k("up"),
+        encode_key("up", false, false, false, None, legacy).unwrap()
+    );
+    assert_eq!(
+        send_k("Enter"),
+        encode_key("enter", false, false, false, None, legacy).unwrap()
+    );
+    assert_eq!(
+        send_k("Shift+Enter"),
+        encode_key("enter", false, false, true, None, legacy).unwrap()
+    );
+    assert_eq!(
+        send_k("Ctrl+Enter"),
+        encode_key("enter", true, false, false, None, legacy).unwrap()
+    );
+    assert_eq!(
+        send_k("Ctrl+C"),
+        encode_key("c", true, false, false, None, legacy).unwrap()
+    );
+    assert_eq!(
+        send_k("Escape"),
+        encode_key("escape", false, false, false, None, legacy).unwrap()
+    );
+    assert_eq!(
+        send_k("Shift+A"),
+        encode_key("a", false, false, true, Some("A"), legacy).unwrap()
+    );
+    assert_eq!(send_k("shift+z"), b"Z");
+
+    // Toggle APP_CURSOR ON -> Up switches from \x1b[A to \x1bOA.
+    fx.runtime.send_output(&shell, b"\x1b[?1h");
+    fx.wait_for_mode(&shell, TerminalModeFlags::APP_CURSOR, true);
+    assert_eq!(send_k("Up"), b"\x1bOA");
+
+    // Toggle APP_CURSOR OFF -> Up reverts to \x1b[A.
+    fx.runtime.send_output(&shell, b"\x1b[?1l");
+    fx.wait_for_mode(&shell, TerminalModeFlags::APP_CURSOR, false);
+    assert_eq!(send_k("Up"), b"\x1b[A");
+
+    // Toggle Kitty keyboard DISAMBIGUATE_ESC_CODES ON -> Escape, Ctrl+C, Shift+Enter, Ctrl+Enter use CSI u.
+    fx.runtime.send_output(&shell, b"\x1b[>1u");
+    fx.wait_for_mode(&shell, TerminalModeFlags::DISAMBIGUATE_ESC_CODES, true);
+    let kitty = TerminalModeFlags::DISAMBIGUATE_ESC_CODES;
+    assert_eq!(
+        send_k("Escape"),
+        encode_key("escape", false, false, false, None, kitty).unwrap()
+    );
+    assert_eq!(
+        send_k("Ctrl+C"),
+        encode_key("c", true, false, false, None, kitty).unwrap()
+    );
+    assert_eq!(
+        send_k("Shift+Enter"),
+        encode_key("enter", false, false, true, None, kitty).unwrap()
+    );
+    assert_eq!(
+        send_k("Ctrl+Enter"),
+        encode_key("enter", true, false, false, None, kitty).unwrap()
+    );
+    assert_eq!(
+        send_k("Shift+A"),
+        encode_key("a", false, false, true, Some("A"), kitty).unwrap()
+    );
+    assert_eq!(send_k("shift+z"), b"Z");
+
+    // Pop Kitty keyboard stack -> reverts to legacy encoding.
+    fx.runtime.send_output(&shell, b"\x1b[<u");
+    fx.wait_for_mode(&shell, TerminalModeFlags::DISAMBIGUATE_ESC_CODES, false);
+    assert_eq!(send_k("Escape"), b"\x1b");
+    assert_eq!(send_k("Ctrl+C"), b"\x03");
+}
+
+#[test]
+fn write_outcomes_overdue_stop_in_flight_sink_error_boundaries_and_healthy_sibling() {
+    let fx = Fixture::new();
+    fx.core
+        .sessions
+        .set_input_deadline(Duration::from_millis(80));
+
+    let shell_a = fx.start_live_shell(None);
+    let shell_b = fx.start_live_shell(None);
+    let shell_c = fx.start_live_shell(None);
+    let shell_d = fx.start_live_shell(None);
+
+    let target_a = session_resolve_live(&fx.core, operator(None), &shell_a)
+        .unwrap()
+        .unwrap();
+    let target_b = session_resolve_live(&fx.core, operator(None), &shell_b)
+        .unwrap()
+        .unwrap();
+    let target_c = session_resolve_live(&fx.core, operator(None), &shell_c)
+        .unwrap()
+        .unwrap();
+    let target_d = session_resolve_live(&fx.core, operator(None), &shell_d)
+        .unwrap()
+        .unwrap();
+
+    // 1. Boundary sizes and disallowed controls (zero echo of secret input, zero PTY writes).
+    let exact_raw = vec![b'a'; INPUT_MAX_BYTES];
+    let exact_out = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target_b.session_id.clone(),
+            started_at: target_b.started_at,
+            payload: SessionSendPayload::Raw(SessionRawBytes(exact_raw.clone())),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(exact_out.bytes_written, INPUT_MAX_BYTES);
+    assert_eq!(fx.runtime.take_writes(&shell_b), vec![exact_raw]);
+
+    let secret = "TOP_SECRET_INPUT_VALUE";
+    for bad in [
+        SessionSendPayload::Text(String::new()),
+        SessionSendPayload::Text("x".repeat(INPUT_MAX_BYTES + 1)),
+        SessionSendPayload::Text(format!("{secret}\x1b[31m")),
+        SessionSendPayload::Text(format!("{secret}\x00")),
+        SessionSendPayload::Text(format!("{secret}\x07")),
+        SessionSendPayload::Text(format!("{secret}\x7f")),
+        SessionSendPayload::Raw(SessionRawBytes(Vec::new())),
+        SessionSendPayload::Raw(SessionRawBytes(vec![0; INPUT_MAX_BYTES + 1])),
+    ] {
+        let err = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target_b.session_id.clone(),
+                started_at: target_b.started_at,
+                payload: bad,
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(err, SessionOpError::Usage(ref msg) if !msg.contains(secret)),
+            "{err:?}"
+        );
+    }
+    let bad_key = session_send_key(
+        &fx.core,
+        SessionSendKeyArgs {
+            caller: operator(None),
+            session_id: target_b.session_id.clone(),
+            started_at: target_b.started_at,
+            key: format!("Ctrl+{secret}"),
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(bad_key, SessionOpError::Usage(ref msg) if !msg.contains(secret)));
+    assert!(fx.runtime.take_writes(&shell_b).is_empty());
+
+    // 2. Overdue write returns Unknown (no session/input-error, no retry) while healthy sibling stays usable.
+    let mut events_rx = fx.core.events.subscribe();
+    let (entered_a, release_a) = fx.runtime.block_next_write(&shell_a);
+    let core_a = fx.core.clone();
+    let target_a_clone = target_a.clone();
+    let overdue_thread = std::thread::spawn(move || {
+        session_send(
+            &core_a,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target_a_clone.session_id,
+                started_at: target_a_clone.started_at,
+                payload: SessionSendPayload::Text("slow-write".into()),
+            },
+        )
+        .unwrap()
+    });
+    entered_a
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer entered blocked sink");
+
+    // While shell_a is stalled in flight:
+    // (a) healthy sibling shell_b succeeds immediately.
+    let sibling_out = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target_b.session_id.clone(),
+            started_at: target_b.started_at,
+            payload: SessionSendPayload::Text("healthy-sibling".into()),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(sibling_out.outcome, SessionWriteOutcome::Written);
+    assert_eq!(
+        fx.runtime.take_writes(&shell_b),
+        vec![b"healthy-sibling".to_vec()]
+    );
+
+    // (b) a second write to stalled shell_a is refused immediately.
+    let busy_err = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target_a.session_id.clone(),
+            started_at: target_a.started_at,
+            payload: SessionSendPayload::Text("queued-behind".into()),
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(busy_err, SessionOpError::Refused(_)),
+        "{busy_err:?}"
+    );
+
+    // Wait for the overdue call to return Unknown.
+    let overdue_err = overdue_thread.join().unwrap().unwrap_err();
+    assert!(
+        matches!(overdue_err, SessionOpError::Unknown(ref msg) if msg.contains("timed out")),
+        "{overdue_err:?}"
+    );
+    // CLI overdue write must NOT emit desktop `session/input-error`.
+    while let Ok(ev) = events_rx.try_recv() {
+        assert_ne!(
+            ev.name, "session/input-error",
+            "CLI overdue write must not emit session/input-error"
+        );
+    }
+
+    // Release blocked writer -> exactly ONE write landed in shell_a (never retried).
+    release_a.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut landed = Vec::new();
+    while Instant::now() < deadline {
+        landed = fx.runtime.take_writes(&shell_a);
+        if !landed.is_empty() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(landed, vec![b"slow-write".to_vec()]);
+
+    // 3. Stop during write in flight -> Unknown (never Refused).
+    let (entered_c, release_c) = fx.runtime.block_next_write(&shell_c);
+    let core_c = fx.core.clone();
+    let stop_thread = std::thread::spawn(move || {
+        session_send(
+            &core_c,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target_c.session_id,
+                started_at: target_c.started_at,
+                payload: SessionSendPayload::Text("in-flight-stop".into()),
+            },
+        )
+        .unwrap()
+    });
+    entered_c
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shell_c writer entered sink");
+    session::session_stop(&fx.core, &shell_c).unwrap();
+    let stop_err = stop_thread.join().unwrap().unwrap_err();
+    let _ = release_c.send(());
+    assert!(
+        matches!(stop_err, SessionOpError::Unknown(_)),
+        "stop during write in flight must be Unknown, got {stop_err:?}"
+    );
+
+    // 4. Sink write error after admission -> Unknown.
+    fx.runtime.fail_next_write(&shell_d, "broken pipe");
+    let sink_err = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target_d.session_id,
+            started_at: target_d.started_at,
+            payload: SessionSendPayload::Text("sink-fail".into()),
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(sink_err, SessionOpError::Unknown(_)),
+        "sink error after admission must be Unknown, got {sink_err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_pty_raw_byte_equality_over_64kib_and_mode_toggling() {
+    let temp = tempfile::tempdir().unwrap();
+    let app_data_dir = temp.path().join("app-data");
+    std::fs::create_dir_all(&app_data_dir).unwrap();
+    let mut core = crate::test_support::test_core_in(app_data_dir);
+    core.sessions = crate::session::SessionManager::new(
+        Arc::clone(&core.runtime_shell_env),
+        Arc::clone(&core.runtime_discovery),
+        Arc::new(crate::session::pty_runtime::PtyRuntime::new()),
+    );
+
+    let shell = session::session_start_shell_in(
+        &core,
+        ProjectScope::Root,
+        Some(temp.path().to_string_lossy().into_owned()),
+        Some(80),
+        Some(24),
+        None,
+    )
+    .unwrap()
+    .id;
+
+    let wait_screen = |needle: &str| {
+        let model = core.sessions.terminal_model(&shell).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if model
+                .visible_lines()
+                .iter()
+                .any(|line| line.contains(needle))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "timed out waiting for {needle:?}; screen:\n{}",
+            model.visible_lines().join("\n")
+        );
+    };
+
+    let target = session_resolve_live(&core, operator(None), &shell)
+        .unwrap()
+        .unwrap();
+
+    // 1. Raw-mode byte-for-byte equality > 64 KiB including NUL, invalid UTF-8, CR, LF, ESC, Ctrl+C.
+    let out_file = temp.path().join("raw-capture.bin");
+    let mut payload = Vec::with_capacity(70_000);
+    // Include every byte 0x00..=0xFF explicitly, including NUL, Ctrl+C, Ctrl+D, CR, LF, ESC, 0x80, 0xFE, 0xFF.
+    for i in 0..70_000usize {
+        payload.push((i % 256) as u8);
+    }
+    let cmd = format!(
+        "stty raw -echo -isig -ixon -ixoff; printf 'RAW_%s\\r\\n' READY; dd bs=1 count={} of='{}' 2>/dev/null; stty sane; printf 'RAW_%s\\r\\n' DONE\n",
+        payload.len(),
+        out_file.display()
+    );
+    session_send(
+        &core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            payload: SessionSendPayload::Raw(SessionRawBytes(cmd.into_bytes())),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    wait_screen("RAW_READY");
+
+    let raw_out = session_send(
+        &core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            payload: SessionSendPayload::Raw(SessionRawBytes(payload.clone())),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(raw_out.outcome, SessionWriteOutcome::Written);
+    assert_eq!(raw_out.bytes_written, payload.len());
+    wait_screen("RAW_DONE");
+
+    let received = std::fs::read(&out_file).unwrap();
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(received, payload);
+
+    // 2. Mode-aware send-key on the live PTY: enable APP_CURSOR + Kitty, read exact key bytes.
+    let key_file = temp.path().join("key-capture.bin");
+    let key_cmd = format!(
+        "stty raw -echo -isig -ixon -ixoff; printf '\\033[?1h\\033[>1uKEY_%s\\r\\n' READY; dd bs=1 count=15 of='{}' 2>/dev/null; printf '\\033[?1l\\033[<u'; stty sane; printf 'KEY_%s\\r\\n' DONE\n",
+        key_file.display()
+    );
+    session_send(
+        &core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            payload: SessionSendPayload::Raw(SessionRawBytes(key_cmd.into_bytes())),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    wait_screen("KEY_READY");
+    // Wait until TerminalModel has applied both APP_CURSOR and DISAMBIGUATE_ESC_CODES.
+    let model = core.sessions.terminal_model(&shell).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if model.try_mode().is_some_and(|m| {
+            m.contains(runner_terminal::TerminalModeFlags::APP_CURSOR)
+                && m.contains(runner_terminal::TerminalModeFlags::DISAMBIGUATE_ESC_CODES)
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Up in APP_CURSOR = "\x1bOA" (3 bytes), Escape in Kitty = "\x1b[27u" (5 bytes), Ctrl+C in Kitty = "\x1b[99;5u" (7 bytes) => 15 bytes total.
+    let mut expected_keys = Vec::new();
+    for (key, expected) in [
+        ("Up", b"\x1bOA".as_slice()),
+        ("Escape", b"\x1b[27u".as_slice()),
+        ("Ctrl+C", b"\x1b[99;5u".as_slice()),
+    ] {
+        let out = session_send_key(
+            &core,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                key: key.into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.bytes_written, expected.len(), "{key}");
+        expected_keys.extend_from_slice(expected);
+    }
+    wait_screen("KEY_DONE");
+    assert_eq!(std::fs::read(&key_file).unwrap(), expected_keys);
+
+    session::session_stop(&core, &shell).unwrap();
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
+fn desktop_frame_registered_between_snapshot_and_final_push_refuses_cli_write_cleanly() {
+    let fx = Fixture::new();
+    let chat = fx.start_live_chat("role-coder", None);
+    fx.make_agent_idle(&chat);
+    fx.feed_and_wait(&chat, b"> ");
+    let target = session_resolve_live(&fx.core, operator(None), &chat)
+        .unwrap()
+        .unwrap();
+
+    let model = fx.core.sessions.terminal_model(&chat).unwrap();
+    let before_guard = model.input_reset_guard();
+    let before_readiness = fx.core.sessions.delivery_readiness(&chat);
+    let held_desktop_guard = Mutex::new(None);
+
+    let err = session_send_with_hooks(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id.clone(),
+            started_at: target.started_at,
+            payload: SessionSendPayload::Text("cli-must-not-overtake".into()),
+        },
+        || {},
+        || {
+            // Simulate a desktop wire::INPUT frame arriving on the server reader thread
+            // after `try_input_snapshot` succeeded and right before `push_when_idle`.
+            *held_desktop_guard.lock().unwrap() =
+                Some(fx.core.sessions.begin_pending_desktop_input(&chat));
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(err, SessionOpError::Refused(ref msg) if msg.contains("desktop input")),
+        "expected desktop-input refusal, got {err:?}"
+    );
+    assert!(fx.runtime.take_writes(&chat).is_empty());
+    assert_eq!(model.input_reset_guard(), before_guard);
+    assert_eq!(fx.core.sessions.delivery_readiness(&chat), before_readiness);
+
+    // Once the desktop frame completes and drops its guard, a fresh CLI write succeeds.
+    drop(held_desktop_guard.lock().unwrap().take());
+    let out = session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: target.session_id,
+            started_at: target.started_at,
+            payload: SessionSendPayload::Text("after-desktop".into()),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.outcome, SessionWriteOutcome::Written);
+    assert_eq!(
+        fx.runtime.take_writes(&chat),
+        vec![b"after-desktop".to_vec()]
+    );
+}
+
+#[test]
+fn mission_drawer_move_and_controller_roundtrip_races_are_refused_at_admission() {
+    let fx = Fixture::new();
+    let m1 = "01MISSION_RACE_00000000001";
+    let m1_coder = "01MEMBER_RACE_000000000001";
+    let drawer = fx.start_live_shell(None);
+    fx.seed_mission(
+        m1,
+        None,
+        false,
+        &[(m1_coder, "slot-1", "role-coder", "coder", true)],
+        Some(&[&drawer]),
+    );
+    let mission_node_id = {
+        let conn = fx.core.db.get().unwrap();
+        repo::node::find_by_ref(&conn, NodeType::Mission, m1)
+            .unwrap()
+            .expect("mission node")
+            .id
+    };
+
+    let caller = member_caller(m1, "coder", Some(m1_coder));
+    let drawer_target = session_resolve_live(&fx.core, caller.clone(), &drawer)
+        .unwrap()
+        .unwrap();
+
+    // 1a. Drawer shell removed from mission layout between verify_target and admission -> send refused.
+    let move_send_err = session_send_inner(
+        &fx.core,
+        SessionSendArgs {
+            caller: caller.clone(),
+            session_id: drawer_target.session_id.clone(),
+            started_at: drawer_target.started_at,
+            payload: SessionSendPayload::Text("moved-out".into()),
+        },
+        || {
+            let empty_layout = MissionLayout::default().serialize().unwrap();
+            crate::ops::node::node_mission_layout_set(&fx.core, &mission_node_id, empty_layout)
+                .unwrap();
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(move_send_err, SessionOpError::Refused(ref msg) if msg.contains("scope or layout changed")),
+        "expected layout/scope refusal for send, got {move_send_err:?}"
+    );
+    assert!(fx.runtime.take_writes(&drawer).is_empty());
+
+    // 1b. Restore drawer shell, then verify send-key refuses the same race too.
+    let mut restored = MissionLayout::default();
+    restored.drawer.add(drawer.clone());
+    crate::ops::node::node_mission_layout_set(
+        &fx.core,
+        &mission_node_id,
+        restored.serialize().unwrap(),
+    )
+    .unwrap();
+    let move_key_err = session_send_key_inner(
+        &fx.core,
+        SessionSendKeyArgs {
+            caller,
+            session_id: drawer_target.session_id,
+            started_at: drawer_target.started_at,
+            key: "Enter".into(),
+        },
+        || {
+            let empty_layout = MissionLayout::default().serialize().unwrap();
+            crate::ops::node::node_mission_layout_set(&fx.core, &mission_node_id, empty_layout)
+                .unwrap();
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(move_key_err, SessionOpError::Refused(ref msg) if msg.contains("scope or layout changed")),
+        "expected layout/scope refusal for send-key, got {move_key_err:?}"
+    );
+    assert!(fx.runtime.take_writes(&drawer).is_empty());
+
+    // 2. Desktop -> Browser -> Desktop controller round-trip before admission is detected via controller_revision.
+    let shell = fx.start_live_shell(None);
+    let shell_target = session_resolve_live(&fx.core, operator(None), &shell)
+        .unwrap()
+        .unwrap();
+    let roundtrip_err = session_send_inner(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: shell_target.session_id.clone(),
+            started_at: shell_target.started_at,
+            payload: SessionSendPayload::Text("roundtrip".into()),
+        },
+        || {
+            fx.core
+                .sessions
+                .browser_resize(&shell, 7, "Remote", 80, 24, 0, 0, true, false, &fx.core.db)
+                .unwrap();
+            fx.core
+                .sessions
+                .take_back_terminal(&shell, 80, 24, 0, 0, &fx.core.db)
+                .unwrap();
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(roundtrip_err, SessionOpError::Refused(ref msg) if msg.contains("control changed")),
+        "expected controller-changed refusal on Desktop->Browser->Desktop roundtrip, got {roundtrip_err:?}"
+    );
+    assert!(fx.runtime.take_writes(&shell).is_empty());
+
+    // A fresh call after control settles on Desktop succeeds.
+    session_send(
+        &fx.core,
+        SessionSendArgs {
+            caller: operator(None),
+            session_id: shell_target.session_id,
+            started_at: shell_target.started_at,
+            payload: SessionSendPayload::Text("fresh-desktop".into()),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        fx.runtime.take_writes(&shell),
+        vec![b"fresh-desktop".to_vec()]
+    );
+}
+
+#[test]
+fn desktop_clear_edit_retains_recent_typing_protection_until_window_expires() {
+    use runner_core::protocol::terminal::{InputEvent, InputKind};
+    use runner_terminal::input_state::InputState;
+
+    let fx = Fixture::new();
+    let chat = fx.start_live_chat("role-coder", None);
+    fx.make_agent_idle(&chat);
+    fx.feed_and_wait(&chat, b"> ");
+    let target = session_resolve_live(&fx.core, operator(None), &chat)
+        .unwrap()
+        .unwrap();
+    let model = fx.core.sessions.terminal_model(&chat).unwrap();
+
+    // Desktop user types a draft and sees it echoed into Drafting.
+    let t0 = Instant::now();
+    crate::session::clock::at(t0, 10_000, || {
+        fx.core
+            .sessions
+            .observe_terminal_input(
+                &chat,
+                1,
+                InputEvent::Key {
+                    kind: InputKind::Content { text: "a".into() },
+                },
+            )
+            .unwrap();
+        fx.feed_and_wait(&chat, b"a");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if model
+                .try_input_snapshot()
+                .is_some_and(|s| s.observation.state == InputState::Drafting)
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            model.try_input_snapshot().unwrap().observation.state,
+            InputState::Drafting
+        );
+    });
+
+    // Desktop user clears the draft with Backspace; prompt redraws empty and InputTracker returns Idle.
+    let t1 = t0 + Duration::from_secs(10);
+    crate::session::clock::at(t1, 20_000, || {
+        fx.core
+            .sessions
+            .observe_terminal_input(
+                &chat,
+                1,
+                InputEvent::Key {
+                    kind: InputKind::Edit,
+                },
+            )
+            .unwrap();
+        fx.runtime.send_output(&chat, b"\x1b[2J\x1b[H");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !model.visible_lines().iter().any(|l| l.contains("> a")) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        fx.feed_and_wait(&chat, b"> ");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if model
+                .try_input_snapshot()
+                .is_some_and(|s| s.observation.state == InputState::Idle)
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            model.try_input_snapshot().unwrap().observation.state,
+            InputState::Idle
+        );
+
+        // Router delivery readiness is NOT artificially held by the clear edit.
+        assert_eq!(
+            fx.core.sessions.delivery_readiness(&chat),
+            crate::router::DeliveryReadiness::Ready { idle: true }
+        );
+    });
+
+    // Inside RECENT_LOCAL_INPUT_WINDOW after the clear edit, both CLI verbs are still refused.
+    let t_soon = t1 + Duration::from_millis(500);
+    crate::session::clock::at(t_soon, 20_500, || {
+        let send_err = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("too-soon-after-clear".into()),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(send_err, SessionOpError::Refused(ref msg) if msg.contains("settling")),
+            "expected settling refusal after clear edit, got {send_err:?}"
+        );
+        let key_err = session_send_key(
+            &fx.core,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                key: "Enter".into(),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(key_err, SessionOpError::Refused(ref msg) if msg.contains("settling")),
+            "expected settling refusal for key after clear edit, got {key_err:?}"
+        );
+        assert!(fx.runtime.take_writes(&chat).is_empty());
+    });
+
+    // Once RECENT_LOCAL_INPUT_WINDOW expires, CLI write succeeds cleanly.
+    let t_after = t1 + Duration::from_secs(3);
+    crate::session::clock::at(t_after, 23_000, || {
+        session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id,
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("after-window".into()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fx.runtime.take_writes(&chat),
+            vec![b"after-window".to_vec()]
+        );
+    });
+}
+
+#[test]
+fn stopped_in_flight_enter_suppresses_stale_effects_and_not_started_rolls_back_tracker() {
+    use runner_terminal::input_state::InputState;
+
+    let fx = Fixture::new();
+
+    // Part A: Stopping a mission member while Enter is in flight returns Unknown and suppresses
+    // all post-stop `session/status` events and `events.ndjson` `input-submit` writes.
+    let m_stop = "01MISSION_STOP_00000000001";
+    let m_baseline = "01MEMBER_BASE_000000000001";
+    let m_coder = "01MEMBER_STOP_000000000002";
+    fx.seed_mission(
+        m_stop,
+        None,
+        false,
+        &[
+            (m_baseline, "slot-0", "role-coder", "baseline", true),
+            (m_coder, "slot-1", "role-coder", "coder", true),
+        ],
+        None,
+    );
+    fx.make_agent_idle(m_baseline);
+    fx.feed_and_wait(m_baseline, b"> ");
+    let baseline_target = session_resolve_live(&fx.core, operator(None), m_baseline)
+        .unwrap()
+        .unwrap();
+    fx.make_agent_idle(m_coder);
+    fx.feed_and_wait(m_coder, b"> ");
+    let member_target = session_resolve_live(&fx.core, operator(None), m_coder)
+        .unwrap()
+        .unwrap();
+
+    let events_path = event_log::events_path(&fx.core.app_data_dir, None, m_stop);
+    let log = event_log::EventLog::open(events_path.parent().unwrap()).unwrap();
+    let submit_source = crate::session::state::StatusSource::InputSubmit.as_str();
+    let has_submit_in_log = |entries: &[runner_core::event_log::LogEntry], handle: &str| {
+        entries.iter().any(|entry| {
+            entry.event.from == handle
+                && entry
+                    .event
+                    .signal_type
+                    .as_ref()
+                    .is_some_and(|t| t.is_session_status())
+                && entry.event.payload.get("source").and_then(|v| v.as_str()) == Some(submit_source)
+        })
+    };
+    let drain_submit_in_channel =
+        |rx: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>, session_id: &str| {
+            let mut saw = false;
+            while let Ok(ev) = rx.try_recv() {
+                if ev.name == "session/status"
+                    && ev.payload.get("session_id").and_then(|v| v.as_str()) == Some(session_id)
+                    && ev.payload.get("source").and_then(|v| v.as_str()) == Some(submit_source)
+                {
+                    saw = true;
+                }
+            }
+            saw
+        };
+
+    // Baseline: verify a normal live member Enter matches BOTH the log and channel predicates.
+    let before_normal_entries = log.read_from(0).unwrap().len();
+    let mut channel_rx = fx.core.events.subscribe();
+    session_send_key(
+        &fx.core,
+        SessionSendKeyArgs {
+            caller: operator(None),
+            session_id: baseline_target.session_id,
+            started_at: baseline_target.started_at,
+            key: "Enter".into(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(fx.runtime.take_writes(m_baseline), vec![b"\r".to_vec()]);
+    let after_normal_entries = log.read_from(0).unwrap();
+    assert!(
+        has_submit_in_log(&after_normal_entries[before_normal_entries..], "baseline"),
+        "normal member Enter must append `{submit_source}` session_status to events.ndjson"
+    );
+    assert!(
+        drain_submit_in_channel(&mut channel_rx, m_baseline),
+        "normal member Enter must emit `{submit_source}` session/status on channel"
+    );
+
+    let before_entries = log.read_from(0).unwrap().len();
+    let _ = drain_submit_in_channel(&mut channel_rx, m_coder);
+
+    let (entered_rx, release_tx) = fx.runtime.block_next_write(m_coder);
+    let core_t = fx.core.clone();
+    let target_t = member_target.clone();
+    let handle = std::thread::spawn(move || {
+        session_send_key(
+            &core_t,
+            SessionSendKeyArgs {
+                caller: operator(None),
+                session_id: target_t.session_id,
+                started_at: target_t.started_at,
+                key: "Enter".into(),
+            },
+        )
+        .unwrap()
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Enter entered blocked PTY writer");
+
+    session::session_stop(&fx.core, m_coder).unwrap();
+    let _ = release_tx.send(());
+    let stop_res = handle.join().unwrap();
+    assert!(
+        matches!(stop_res, Err(SessionOpError::Unknown(_))),
+        "expected Unknown after stopping in-flight Enter, got {stop_res:?}"
+    );
+
+    let after_entries = log.read_from(0).unwrap();
+    assert!(
+        !has_submit_in_log(&after_entries[before_entries..], "coder"),
+        "stopped in-flight Enter must not append stale `{submit_source}` to events.ndjson: {:?}",
+        after_entries[before_entries..]
+            .iter()
+            .map(|entry| &entry.event)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !drain_submit_in_channel(&mut channel_rx, m_coder),
+        "stopped in-flight Enter must not emit stale session/status `{submit_source}`"
+    );
+
+    // Part B: Write closed before dequeue (`WriteFailure::NotStarted`) returns Refused and rolls back
+    // BOTH `SessionModel` and `TerminalModel`'s `InputTracker`.
+    let chat = fx.start_live_chat("role-coder", None);
+    fx.make_agent_idle(&chat);
+    fx.feed_and_wait(&chat, b"> ");
+    let chat_target = session_resolve_live(&fx.core, operator(None), &chat)
+        .unwrap()
+        .unwrap();
+    let model = fx.core.sessions.terminal_model(&chat).unwrap();
+    let before_guard = model.input_reset_guard();
+
+    fx.core.sessions.set_hold_input_dequeue(&chat, true);
+    let core_b = fx.core.clone();
+    let target_b = chat_target.clone();
+    let handle_b = std::thread::spawn(move || {
+        session_send(
+            &core_b,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target_b.session_id,
+                started_at: target_b.started_at,
+                payload: SessionSendPayload::Text("never-started".into()),
+            },
+        )
+        .unwrap()
+    });
+    fx.core.sessions.wait_for_queued_input(&chat, 1);
+    fx.core.sessions.close_input_writer_for_test(&chat);
+
+    let not_started_res = handle_b.join().unwrap();
+    assert!(
+        matches!(not_started_res, Err(SessionOpError::Refused(_))),
+        "queued write closed before dequeue must return Refused, got {not_started_res:?}"
+    );
+    assert!(fx.runtime.take_writes(&chat).is_empty());
+    assert_eq!(
+        model.input_reset_guard(),
+        before_guard,
+        "NotStarted must roll back TerminalModel InputTracker"
+    );
+    assert_eq!(
+        fx.core.sessions.delivery_readiness(&chat),
+        crate::router::DeliveryReadiness::Ready { idle: true },
+        "NotStarted must roll back SessionModel input hold"
+    );
+    // Subsequent output must not falsely enter Drafting from a leaked pending paste.
+    fx.feed_and_wait(&chat, b"unrelated output");
+    assert_eq!(
+        model.try_input_snapshot().unwrap().observation.state,
+        InputState::Idle
+    );
+}
+
+#[test]
+fn raw_writes_stay_byte_only_including_invalid_bytes_inside_paste_markers() {
+    use runner_core::protocol::session::SessionActivityState;
+    use runner_terminal::input_state::InputState;
+
+    let fx = Fixture::new();
+    let chat = fx.start_live_chat("role-coder", None);
+    fx.make_agent_idle(&chat);
+    fx.feed_and_wait(&chat, b"> ");
+    let target = session_resolve_live(&fx.core, operator(None), &chat)
+        .unwrap()
+        .unwrap();
+    let model = fx.core.sessions.terminal_model(&chat).unwrap();
+
+    // 1. Invalid UTF-8 + NUL inside bracketed paste markers: exact bytes written, no UTF-8 decode,
+    //    no synthesized submit (agent stays Idle), draft/typing hold engaged.
+    let invalid_bracketed = b"\x1b[200~abc\xff\x00def\x1b[201~".to_vec();
+    let t0 = Instant::now();
+    crate::session::clock::at(t0, 30_000, || {
+        let out = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Raw(SessionRawBytes(invalid_bracketed.clone())),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.outcome, SessionWriteOutcome::Written);
+        assert_eq!(out.bytes_written, invalid_bracketed.len());
+        assert_eq!(
+            fx.runtime.take_writes(&chat),
+            vec![invalid_bracketed.clone()]
+        );
+        assert_eq!(
+            fx.core.sessions.activity_snapshot().get(&chat).copied(),
+            Some(SessionActivityState::Idle)
+        );
+        assert!(matches!(
+            fx.core.sessions.delivery_readiness(&chat),
+            crate::router::DeliveryReadiness::RecentlyTyping(_)
+        ));
+    });
+
+    // Follow-up write right after binary bracketed paste is refused while typing settles,
+    // without fabricating UTF-8 replacement text into InputTracker.
+    let t0_soon = t0 + Duration::from_millis(500);
+    crate::session::clock::at(t0_soon, 30_500, || {
+        let err = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("too-soon-after-binary-paste".into()),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(err, SessionOpError::Refused(ref msg) if msg.contains("settling")),
+            "expected settling refusal after binary bracketed paste, got {err:?}"
+        );
+        assert!(fx.runtime.take_writes(&chat).is_empty());
+    });
+
+    // 2. Raw payload containing CR still writes exact bytes and never synthesizes Busy/submission.
+    let raw_cr = b"echo hi\r".to_vec();
+    let t1 = t0 + Duration::from_secs(10);
+    let t2 = t1 + Duration::from_secs(10);
+    crate::session::clock::at(t2, 50_000, || {
+        let out = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Raw(SessionRawBytes(raw_cr.clone())),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.bytes_written, raw_cr.len());
+        assert_eq!(fx.runtime.take_writes(&chat), vec![raw_cr.clone()]);
+        assert_eq!(
+            fx.core.sessions.activity_snapshot().get(&chat).copied(),
+            Some(SessionActivityState::Idle)
+        );
+    });
+
+    // 3. Pure printable ASCII raw preserves draft tracking once echoed so follow-up text paste is refused.
+    let t3 = t2 + Duration::from_secs(10);
+    crate::session::clock::at(t3, 60_000, || {
+        let out = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id.clone(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Raw(SessionRawBytes(b"plain raw".to_vec())),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.bytes_written, 9);
+        assert_eq!(fx.runtime.take_writes(&chat), vec![b"plain raw".to_vec()]);
+    });
+    fx.feed_and_wait(&chat, b"plain raw");
+    let t4 = t3 + Duration::from_secs(10);
+    crate::session::clock::at(t4, 70_000, || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if model
+                .try_input_snapshot()
+                .is_some_and(|s| s.observation.state == InputState::Drafting)
+                && fx.core.sessions.delivery_readiness(&chat)
+                    == crate::router::DeliveryReadiness::Drafting
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            model.try_input_snapshot().unwrap().observation.state,
+            InputState::Drafting
+        );
+        assert_eq!(
+            fx.core.sessions.delivery_readiness(&chat),
+            crate::router::DeliveryReadiness::Drafting
+        );
+        let err = session_send(
+            &fx.core,
+            SessionSendArgs {
+                caller: operator(None),
+                session_id: target.session_id,
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("over-raw-draft".into()),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(err, SessionOpError::Refused(ref msg) if msg.contains("draft")),
+            "expected draft refusal after echoed printable raw, got {err:?}"
+        );
+        assert!(fx.runtime.take_writes(&chat).is_empty());
+    });
+
+    // 4. Printable non-ASCII Unicode raw (both unbracketed "你好" and bracketed "café") preserves
+    //    Drafting, delivery hold, and follow-up refusal past the 2-second typing window without
+    //    decoding raw payloads as UTF-8.
+    for (raw_payload, echoed_bytes, label) in [
+        (
+            "你好".as_bytes().to_vec(),
+            "你好".as_bytes(),
+            "plain-unicode",
+        ),
+        (
+            b"\x1b[200~caf\xc3\xa9\x1b[201~".to_vec(),
+            "café".as_bytes(),
+            "bracketed-unicode",
+        ),
+    ] {
+        let uchat = fx.start_live_chat("role-coder", None);
+        fx.make_agent_idle(&uchat);
+        fx.feed_and_wait(&uchat, b"> ");
+        let utarget = session_resolve_live(&fx.core, operator(None), &uchat)
+            .unwrap()
+            .unwrap();
+        let umodel = fx.core.sessions.terminal_model(&uchat).unwrap();
+
+        let tu0 = t4 + Duration::from_secs(10);
+        crate::session::clock::at(tu0, 80_000, || {
+            let out = session_send(
+                &fx.core,
+                SessionSendArgs {
+                    caller: operator(None),
+                    session_id: utarget.session_id.clone(),
+                    started_at: utarget.started_at,
+                    payload: SessionSendPayload::Raw(SessionRawBytes(raw_payload.clone())),
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(out.bytes_written, raw_payload.len(), "{label}");
+            assert_eq!(
+                fx.runtime.take_writes(&uchat),
+                vec![raw_payload.clone()],
+                "{label}"
+            );
+            assert_eq!(
+                fx.core.sessions.activity_snapshot().get(&uchat).copied(),
+                Some(SessionActivityState::Idle),
+                "{label}"
+            );
+        });
+        fx.feed_and_wait(&uchat, echoed_bytes);
+        let tu1 = tu0 + Duration::from_secs(10);
+        crate::session::clock::at(tu1, 90_000, || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if umodel
+                    .try_input_snapshot()
+                    .is_some_and(|s| s.observation.state == InputState::Drafting)
+                    && fx.core.sessions.delivery_readiness(&uchat)
+                        == crate::router::DeliveryReadiness::Drafting
+                {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                umodel.try_input_snapshot().unwrap().observation.state,
+                InputState::Drafting,
+                "{label} should enter Drafting"
+            );
+            assert_eq!(
+                fx.core.sessions.delivery_readiness(&uchat),
+                crate::router::DeliveryReadiness::Drafting,
+                "{label} must hold inbox delivery past typing window"
+            );
+            let err = session_send(
+                &fx.core,
+                SessionSendArgs {
+                    caller: operator(None),
+                    session_id: utarget.session_id,
+                    started_at: utarget.started_at,
+                    payload: SessionSendPayload::Text("over-unicode-raw".into()),
+                },
+            )
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                matches!(err, SessionOpError::Refused(ref msg) if msg.contains("draft")),
+                "{label}: expected draft refusal past typing window, got {err:?}"
+            );
+            assert!(fx.runtime.take_writes(&uchat).is_empty(), "{label}");
+        });
+    }
 }

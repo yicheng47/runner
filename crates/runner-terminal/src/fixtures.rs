@@ -124,11 +124,19 @@ impl FixtureRecorder {
         };
         let mut output_path = path;
         output_path.push(format!(".{session_id}.ndjson"));
-        let path = PathBuf::from(output_path);
+        Self::create_at(&PathBuf::from(output_path), session_id, cols, rows).map(Some)
+    }
+
+    pub(crate) fn create_at(
+        path: &std::path::Path,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<Self> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
+            .open(path)
             .with_context(|| format!("create input fixture {}", path.display()))?;
         let header = FixtureHeader {
             v: 1,
@@ -141,10 +149,10 @@ impl FixtureRecorder {
         serde_json::to_writer(&mut file, &header).context("serialize input fixture header")?;
         file.write_all(b"\n")
             .context("write input fixture header")?;
-        Ok(Some(Self {
+        Ok(Self {
             started: Instant::now(),
             file: Mutex::new(file),
-        }))
+        })
     }
 
     pub fn record_output(&self, bytes: &[u8]) {

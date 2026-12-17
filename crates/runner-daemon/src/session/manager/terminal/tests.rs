@@ -3935,6 +3935,7 @@ fn kitty_atomic_transfer_and_detach_cancel_fences_without_promoting_text() {
             initial_title: "rebound".into(),
             initial_conversation_id: None,
             started_at: None,
+            started_at_ts: None,
         },
     );
     assert!(matches!(

@@ -297,6 +297,8 @@ pub(crate) fn project_delete_keep_members_impl(
         return Err(Error::msg(format!("project not found: {id}")));
     }
     tx.commit()?;
+    drop(conn);
+    state.sessions.note_control_layout_changed();
     Ok(ProjectDeleteOutcome {
         archived_mission_ids: Vec::new(),
         archived_session_ids: Vec::new(),

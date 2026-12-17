@@ -260,6 +260,7 @@ impl SessionManager {
             input: Default::default(),
             stop: Default::default(),
             system_prompt_path: None,
+            started_at: None,
         });
     }
 

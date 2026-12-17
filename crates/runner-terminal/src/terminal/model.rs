@@ -60,6 +60,14 @@ pub struct CapturedTerminal {
     pub content: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalInputSnapshot {
+    pub mode: TerminalModeFlags,
+    pub observation: InputObservation,
+    pub unsent_notice: bool,
+    pub reset_guard: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureError {
     Stopped,
@@ -106,6 +114,18 @@ impl ClipboardTarget {
             _ => None,
         }
     }
+}
+
+#[derive(Clone)]
+pub enum CliInput {
+    Event(InputEvent),
+    RawBytes(Vec<u8>),
+}
+
+#[derive(Clone)]
+pub struct CliInputRollback {
+    before: Box<InputTracker>,
+    applied_revision: u64,
 }
 
 #[derive(Default)]
@@ -193,6 +213,19 @@ enum ModelCommand {
         input: InputEvent,
         reply: Sender<Option<InputObservation>>,
     },
+    RecordCliInput {
+        input: CliInput,
+        reply: Sender<(Option<InputObservation>, CliInputRollback)>,
+    },
+    RollbackCliInput {
+        rollback: CliInputRollback,
+        reply: Sender<()>,
+    },
+    #[cfg(test)]
+    SetFixtureRecorder {
+        recorder: FixtureRecorder,
+        reply: Sender<()>,
+    },
     TrackDeliveryInput {
         text: String,
         reply: Sender<()>,
@@ -230,6 +263,9 @@ enum ModelCommand {
     },
     Mode {
         reply: Sender<TerminalModeFlags>,
+    },
+    InputSnapshot {
+        reply: Sender<TerminalInputSnapshot>,
     },
     ClearProgramStatus {
         reply: Sender<()>,
@@ -318,11 +354,29 @@ impl TerminalModel {
     }
 
     pub fn mode(&self) -> TerminalModeFlags {
-        let (tx, rx) = mpsc::channel();
-        if self.cmd_tx.send(ModelCommand::Mode { reply: tx }).is_err() {
-            return TerminalModeFlags::empty();
+        self.try_mode().unwrap_or_default()
+    }
+
+    pub fn try_mode(&self) -> Option<TerminalModeFlags> {
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return None;
         }
-        rx.recv().unwrap_or_default()
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx.send(ModelCommand::Mode { reply: tx }).ok()?;
+        rx.recv().ok()
+    }
+
+    /// Reads current terminal modes, input-tracker observation, unsent-notice state,
+    /// and input reset guard in one FIFO actor turn. Returns `None` once stopped.
+    pub fn try_input_snapshot(&self) -> Option<TerminalInputSnapshot> {
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(ModelCommand::InputSnapshot { reply: tx })
+            .ok()?;
+        rx.recv().ok()
     }
 
     pub fn cursor_point(&self) -> GridPoint {
@@ -931,7 +985,46 @@ impl TerminalModel {
         }
     }
 
+    /// Records CLI user input in the actor without calling `host.report_input_state` or
+    /// persisting to `RUNNER_RECORD_INPUT_FIXTURE`, returning a rollback token in case
+    /// the write is later dropped before starting (`WriteFailure::NotStarted`).
+    pub fn record_cli_input(
+        &self,
+        input: CliInput,
+    ) -> Option<(Option<InputObservation>, CliInputRollback)> {
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(ModelCommand::RecordCliInput { input, reply: tx })
+            .ok()?;
+        rx.recv().ok()
+    }
+
+    /// Restores the `InputTracker` to the state before `record_cli_input` when no
+    /// newer input has superseded its revision.
+    pub fn rollback_cli_input(&self, rollback: CliInputRollback) {
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(ModelCommand::RollbackCliInput {
+                rollback,
+                reply: tx,
+            })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
     pub fn observe_input(&self, input: &InputEvent) {
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         if self
             .cmd_tx
@@ -1682,6 +1775,42 @@ impl ModelActor {
                 self.sync_tracker_cache();
                 let _ = reply.send(obs);
             }
+            ModelCommand::RecordCliInput { input, reply } => {
+                // Deliberately skip `fixture_recorder` so CLI input is never persisted to disk.
+                let before = Box::new(self.input_tracker.clone());
+                let data = self.active_screen_data();
+                let obs = match &input {
+                    CliInput::Event(event) => {
+                        self.input_tracker
+                            .observe_input(event, Instant::now(), &data.view())
+                    }
+                    CliInput::RawBytes(bytes) => {
+                        self.input_tracker
+                            .observe_raw_bytes(bytes, Instant::now(), &data.view())
+                    }
+                };
+                let applied_revision = self.input_tracker.input_revision();
+                self.sync_tracker_cache();
+                let _ = reply.send((
+                    obs,
+                    CliInputRollback {
+                        before,
+                        applied_revision,
+                    },
+                ));
+            }
+            ModelCommand::RollbackCliInput { rollback, reply } => {
+                if self.input_tracker.input_revision() == rollback.applied_revision {
+                    self.input_tracker = *rollback.before;
+                    self.sync_tracker_cache();
+                }
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
+            ModelCommand::SetFixtureRecorder { recorder, reply } => {
+                self.fixture_recorder = Some(recorder);
+                let _ = reply.send(());
+            }
             ModelCommand::TrackDeliveryInput { text, reply } => {
                 let data = self.active_screen_data();
                 self.input_tracker
@@ -1771,6 +1900,20 @@ impl ModelActor {
             }
             ModelCommand::Mode { reply } => {
                 let _ = reply.send(TerminalModeFlags::from_vt(&self.term));
+            }
+            ModelCommand::InputSnapshot { reply } => {
+                let mode = TerminalModeFlags::from_vt(&self.term);
+                let observation = self.input_tracker.latest_observation();
+                let data = self.active_screen_data();
+                let unsent_notice = observation.state == crate::input_state::InputState::Unsent
+                    || self.input_tracker.unsent_notice(&data.view());
+                let reset_guard = self.input_tracker.reset_guard();
+                let _ = reply.send(TerminalInputSnapshot {
+                    mode,
+                    observation,
+                    unsent_notice,
+                    reset_guard,
+                });
             }
             ModelCommand::ClearProgramStatus { reply } => {
                 self.program_status.clear();
@@ -3128,6 +3271,124 @@ mod capture_tests {
         model.feed_output(1, b"live");
         stop(&model);
         assert_eq!(model.capture(default_opts()), Err(CaptureError::Stopped));
+    }
+
+    #[test]
+    fn try_mode_and_input_snapshot_fail_closed_when_stopped() {
+        let model = new_model(20, 4);
+        model.feed_output(1, b"\x1b[?2004h\x1b[?1h");
+        let mode = model.try_mode().expect("live mode");
+        assert!(mode.contains(TerminalModeFlags::BRACKETED_PASTE));
+        assert!(mode.contains(TerminalModeFlags::APP_CURSOR));
+
+        let snap = model.try_input_snapshot().expect("live snapshot");
+        assert_eq!(snap.mode, mode);
+        assert!(!snap.observation.composing);
+        assert!(!snap.unsent_notice);
+
+        stop(&model);
+        assert!(model.try_mode().is_none());
+        assert!(model.try_input_snapshot().is_none());
+        assert!(model
+            .record_cli_input(CliInput::Event(InputEvent::Paste { text: "hi".into() }))
+            .is_none());
+    }
+
+    #[test]
+    fn cli_input_skips_fixture_recorder_and_rollback_restores_tracker() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture_path = dir.path().join("recorded.ndjson");
+        let model = new_model(40, 6);
+        let recorder = FixtureRecorder::create_at(&fixture_path, "test", 40, 6).unwrap();
+        let (tx, rx) = mpsc::channel();
+        model
+            .cmd_tx
+            .send(ModelCommand::SetFixtureRecorder {
+                recorder,
+                reply: tx,
+            })
+            .unwrap();
+        rx.recv().unwrap();
+
+        model.feed_output(1, b"> ");
+        let guard_before = model.input_reset_guard();
+
+        // CLI paste updates tracker without persisting secret text to fixture_recorder.
+        let secret = "CLI_SECRET_MUST_NOT_BE_RECORDED";
+        let (_obs, rollback) = model
+            .record_cli_input(CliInput::Event(InputEvent::Paste {
+                text: secret.into(),
+            }))
+            .expect("live actor");
+        assert!(model.input_reset_guard() > guard_before);
+
+        // Rollback on NotStarted restores input_tracker cleanly so echo does not become Drafting.
+        model.rollback_cli_input(rollback);
+        assert_eq!(model.input_reset_guard(), guard_before);
+        model.feed_output(2, secret.as_bytes());
+        let snap = model.try_input_snapshot().unwrap();
+        assert_eq!(snap.observation.state, crate::input_state::InputState::Idle);
+
+        // Raw non-ASCII Unicode bytes arm byte-compared echo tracking without decoding UTF-8
+        // and without recording to fixture_recorder.
+        model.feed_output(3, b"\x1b[2J\x1b[H> ");
+        let (_raw_obs, _raw_rb) = model
+            .record_cli_input(CliInput::RawBytes("你好".as_bytes().to_vec()))
+            .expect("live actor");
+        model.feed_output(4, "你好".as_bytes());
+        assert_eq!(
+            model.try_input_snapshot().unwrap().observation.state,
+            crate::input_state::InputState::Drafting
+        );
+        // Clear screen back to empty prompt; binary raw bytes with NUL must NOT enter Drafting.
+        model.feed_output(5, b"\x1b[2J\x1b[H> ");
+        assert_eq!(
+            model.try_input_snapshot().unwrap().observation.state,
+            crate::input_state::InputState::Idle
+        );
+        let (_bin_obs, _bin_rb) = model
+            .record_cli_input(CliInput::RawBytes(
+                b"\x1b[200~abc\xff\x00def\x1b[201~".to_vec(),
+            ))
+            .expect("live actor");
+        model.feed_output(6, b"abcdef");
+        assert_eq!(
+            model.try_input_snapshot().unwrap().observation.state,
+            crate::input_state::InputState::Idle
+        );
+
+        // Desktop observe_input DOES record to fixture_recorder.
+        model.observe_input(&InputEvent::Paste {
+            text: "DESKTOP_RECORDED".into(),
+        });
+
+        // A second CLI input whose revision is superseded by desktop input is NOT rolled back.
+        let (_obs2, stale_rollback) = model
+            .record_cli_input(CliInput::Event(InputEvent::Paste {
+                text: "CLI_SUPERSEDED".into(),
+            }))
+            .unwrap();
+        let guard_after_cli = model.input_reset_guard();
+        model.observe_input(&InputEvent::Key {
+            kind: crate::mappings::InputKind::Navigate,
+        });
+        let guard_after_desktop = model.input_reset_guard();
+        assert!(guard_after_desktop > guard_after_cli);
+        model.rollback_cli_input(stale_rollback);
+        assert_eq!(model.input_reset_guard(), guard_after_desktop);
+
+        stop(&model);
+        let recorded = std::fs::read_to_string(&fixture_path).unwrap();
+        assert!(
+            recorded.contains("DESKTOP_RECORDED"),
+            "desktop observe_input should still record fixtures: {recorded}"
+        );
+        assert!(
+            !recorded.contains(secret)
+                && !recorded.contains("CLI_SUPERSEDED")
+                && !recorded.contains("你好"),
+            "CLI input must never be persisted to RUNNER_RECORD_INPUT_FIXTURE: {recorded}"
+        );
     }
 
     #[test]

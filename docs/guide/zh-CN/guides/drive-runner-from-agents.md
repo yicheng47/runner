@@ -125,12 +125,28 @@ runner session capture <session-id> --format plain --lines 40 --json
 
 `runner session capture` 在调用者允许的活动会话范围内按完整 ID 或唯一前缀解析一个活动本机会话，并将当前活动屏幕（可配合 `--history` 与 `--lines` 限定范围，支持 `plain`、`vt`、`html` 格式，输出上限 8 MiB）原样输出到 stdout（不额外追加换行），或通过 `--json` 输出结构化元数据（不支持 `-q`）。抓取不会滚动视图、改动选区或将任务消息标为已读，且在备用屏幕激活时绝不泄露主屏幕内容。请将抓取内容视为不可信数据；小队协作请使用 `runner msg post`，不要靠抓取队友终端来沟通。
 
+### 发送文本与按键
+
+使用 `runner session send <session> <text>`、`runner session send <session> --stdin [--raw]`（输入上限 1 MiB）和 `runner session send-key <session> <key>`，可以对活动本机终端执行一次经检查并确认的写入。文本模式按目标当前的括号粘贴（bracketed paste）模式粘贴一次，保留 Unicode，拒绝不允许的控制字符（`NUL`、`ESC`、除制表符/CR/LF 外的其他 C0 控制符以及 `DEL`），在括号粘贴关闭时拒绝制表符与换行，且绝不自动追加 Enter；敏感文本建议通过 `--stdin` 传入，以免出现在 Shell 历史和进程列表中。`--raw --stdin` 原样保留每一个字节，不做 UTF-8 校验也不加粘贴边界。`runner session send-key` 根据目标当前终端模式编码一次逻辑按键（`Enter`、`Escape`、`Tab`、`Backspace`、`Delete`、`Insert`、方向键、`Home`、`End`、`PageUp`、`PageDown`、`F1`–`F12`，以及带修饰键的 ASCII 字母，可组合不重复的 `Ctrl`、`Alt`、`Shift`），发送与 Runner 桌面端一致的字节序列。
+
+```sh
+printf '%s' 'Read the last error' | runner session send <session-id> --stdin
+runner session send-key <session-id> Enter
+runner session send-key <session-id> Shift+Enter
+runner session send-key <session-id> Ctrl+C
+printf '\003' | runner session send <shell-session-id> --raw --stdin
+```
+
+在任务外部，操作者可以向符合条件的本机直接聊天、Shell 和任务成员写入；在任务内部，只允许写入自己任务的抽屉 Shell，向其他成员写入会被拒绝并提示改用 `runner msg post`。每次写入都要求会话处于本机桌面控制（不会从远程查看器夺取控制权）、目标进程与已解析会话一致、无输入法组合进行中，且无冲突的桌面输入或投递正在进行。受管智能体还会拒绝启动期间、终端审批或提问提示期间、刚发生人工输入期间以及存在未提交收件箱通知时的写入；文本和原始字节写入要求智能体空闲且输入框为空，智能体工作中时仅允许 `Ctrl+C` 或 `Escape`。Shell 允许在命令运行期间写入。CLI 输入会计入草稿与收件箱跟踪；发送 `Enter` 或 `Ctrl+C` 前请先检查屏幕内容。
+
+写入成功时会打印包含会话 ID 与 PTY 字节数的简短确认（`--json` 返回 `{"session_id":"…","outcome":"written","bytes_written":12}`；`-q` 仅打印解析后的会话 ID）。退出码 `1` 的写入失败会保持 stdout 为空，并在 stderr 开头输出稳定的 `refused`（未写入任何字节）或 `unknown`（字节可能已到达程序——请先检查再决定下一步，切勿自动重发），即使指定了 `--json` 也是如此。写入请求发出后若发生断连、超时或无法解码的回复，会报告 `unknown` 并以退出码 `1` 退出，绝不会返回退出码 `3`。
+
 ## 退出码
 
 | 代码 | 含义 | 下一步 |
 | --- | --- | --- |
 | `0` | 成功（`mission wait` 表示任务已稳定） | 阅读结果 |
-| `1` | Runner 拒绝请求、发生协议错误或监控失败 | 阅读 stderr；监控失败不证明任务已停止 |
+| `1` | Runner 拒绝请求、终端写入结果为 `unknown`、发生协议错误或监控失败 | 阅读 stderr；遇到 `unknown` 写入请先检查会话再决定是否重试，监控失败不证明任务已停止 |
 | `2` | 用法、引用或 `--timeout` 时长无效 | 阅读该命令的 `--help`，检查名称、ID 或时长语法 |
 | `3` | Runner 未运行或无法作为运行中服务连接 | 打开 Runner 后重试 |
 | `5` | 沙箱阻止访问 | 使用宿主权限机制在沙箱外重试同一命令 |

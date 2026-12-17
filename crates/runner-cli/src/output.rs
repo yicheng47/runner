@@ -30,6 +30,7 @@ pub enum View {
     SessionList,
     FilteredSessionList,
     SessionCapture,
+    SessionWrite,
     SessionShow,
     SessionArchive,
     RoleChange(&'static str),
@@ -158,6 +159,7 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
         View::SessionList => render_session_list(value),
         View::FilteredSessionList => render_filtered_session_list(value),
         View::SessionCapture => vec![text(value.get("content"))],
+        View::SessionWrite => render_session_write(value),
         View::SessionShow => render_session_show(value),
         View::SessionArchive => render_session_archive(value),
         View::RoleChange(action) => vec![format!("{action} {}", cell(value.get("handle")))],
@@ -957,6 +959,18 @@ fn render_session_show(value: &Value) -> Vec<String> {
         ("CWD", value.get("cwd")),
     ]);
     key_values(&fields)
+}
+
+fn render_session_write(value: &Value) -> Vec<String> {
+    let bytes = value
+        .get("bytes_written")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let noun = if bytes == 1 { "byte" } else { "bytes" };
+    vec![format!(
+        "Wrote {bytes} {noun} to {}",
+        text(value.get("session_id"))
+    )]
 }
 
 fn render_confirmation(action: &str, value: &Value) -> Vec<String> {
@@ -2029,5 +2043,47 @@ mod role_change_tests {
         });
         let shown = render_default(View::Project, &unbound);
         assert!(shown.iter().any(|line| line == "PATH  —"), "{shown:?}");
+    }
+
+    #[test]
+    fn session_write_view_renders_human_json_and_quiet_formats() {
+        let single = serde_json::json!({
+            "session_id": "01S1",
+            "outcome": "written",
+            "bytes_written": 1
+        });
+        assert_eq!(
+            render_default(View::SessionWrite, &single),
+            vec!["Wrote 1 byte to 01S1"]
+        );
+
+        let multi = serde_json::json!({
+            "session_id": "01S2",
+            "outcome": "written",
+            "bytes_written": 12
+        });
+        let resp = ToolResponse {
+            raw_json: multi.to_string(),
+            value: multi,
+        };
+        assert_eq!(
+            render_default(View::SessionWrite, &resp.value),
+            vec!["Wrote 12 bytes to 01S2"]
+        );
+        assert_eq!(
+            machine_lines(&resp, false, true, View::SessionWrite).unwrap(),
+            vec!["01S2"]
+        );
+        let json_lines = machine_lines(&resp, true, false, View::SessionWrite).unwrap();
+        assert_eq!(json_lines.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "session_id": "01S2",
+                "outcome": "written",
+                "bytes_written": 12
+            })
+        );
     }
 }

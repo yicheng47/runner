@@ -187,6 +187,9 @@ pub struct StartDirectSessionArgs {
 /// Maximum formatted byte length returned by `runner session capture`.
 pub const CAPTURE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum input byte length accepted by `runner session send` before encoding.
+pub const INPUT_MAX_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionCaller {
@@ -293,4 +296,467 @@ pub struct SessionCaptureOutput {
 pub enum SessionOpError {
     Usage(String),
     Refused(String),
+    Unknown(String),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionRawBytes(pub Vec<u8>);
+
+impl std::fmt::Debug for SessionRawBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SessionRawBytes({} bytes)", self.0.len())
+    }
+}
+
+impl Serialize for SessionRawBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionRawBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use base64::Engine as _;
+        let encoded = String::deserialize(deserializer)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum SessionSendPayload {
+    Text(String),
+    Raw(SessionRawBytes),
+}
+
+impl std::fmt::Debug for SessionSendPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(text) => write!(f, "SessionSendPayload::Text({} bytes)", text.len()),
+            Self::Raw(bytes) => write!(f, "SessionSendPayload::Raw({} bytes)", bytes.0.len()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSendArgs {
+    pub caller: SessionCaller,
+    pub session_id: String,
+    pub started_at: Timestamp,
+    pub payload: SessionSendPayload,
+}
+
+impl std::fmt::Debug for SessionSendArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSendArgs")
+            .field("caller", &self.caller)
+            .field("session_id", &self.session_id)
+            .field("started_at", &self.started_at)
+            .field("payload", &self.payload)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSendKeyArgs {
+    pub caller: SessionCaller,
+    pub session_id: String,
+    pub started_at: Timestamp,
+    pub key: String,
+}
+
+impl std::fmt::Debug for SessionSendKeyArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSendKeyArgs")
+            .field("caller", &self.caller)
+            .field("session_id", &self.session_id)
+            .field("started_at", &self.started_at)
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionWriteOutcome {
+    Written,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWriteOutput {
+    pub session_id: String,
+    pub outcome: SessionWriteOutcome,
+    pub bytes_written: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedKey {
+    pub key: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl ParsedKey {
+    /// Keys allowed while a managed agent is actively working: exact Ctrl+C or Escape.
+    pub fn is_working_agent_allowed(&self) -> bool {
+        (self.ctrl && !self.alt && !self.shift && self.key == "c")
+            || (!self.ctrl && !self.alt && !self.shift && self.key == "escape")
+    }
+
+    /// The shifted ASCII letter text for Shift-only letter chords (e.g. `Shift+A` -> `"A"`),
+    /// matching GPUI's `key_char` passed to `encode_key` and `classify_key`.
+    pub fn key_char(&self) -> Option<String> {
+        if self.shift
+            && !self.ctrl
+            && !self.alt
+            && self.key.len() == 1
+            && self.key.as_bytes()[0].is_ascii_alphabetic()
+        {
+            Some(self.key.to_ascii_uppercase())
+        } else {
+            None
+        }
+    }
+}
+
+pub fn validate_text_input(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("input must not be empty".into());
+    }
+    if text.len() > INPUT_MAX_BYTES {
+        return Err(format!(
+            "input exceeds the {} MiB limit",
+            INPUT_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    if text
+        .as_bytes()
+        .iter()
+        .any(|&b| b == 0x7F || (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')))
+    {
+        return Err(
+            "text input contains disallowed control characters; use send-key or --raw --stdin"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_raw_input(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("input must not be empty".into());
+    }
+    if bytes.len() > INPUT_MAX_BYTES {
+        return Err(format!(
+            "input exceeds the {} MiB limit",
+            INPUT_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+pub fn text_has_control_whitespace(text: &str) -> bool {
+    text.as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\t' | b'\r' | b'\n'))
+}
+
+/// Upper bound on any valid key chord (longest valid is `Shift+Ctrl+Alt+PageDown`, 23 bytes).
+const MAX_KEY_CHORD_LEN: usize = 64;
+
+pub fn parse_key_chord(input: &str) -> Result<ParsedKey, String> {
+    if input.is_empty()
+        || input.len() > MAX_KEY_CHORD_LEN
+        || input
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ',' | ';'))
+    {
+        return Err("invalid key chord; pass one key such as Enter, Shift+Enter, or Ctrl+C".into());
+    }
+    let mut parts = [""; 4];
+    let mut count = 0usize;
+    for part in input.split('+') {
+        if part.is_empty() || count >= parts.len() {
+            return Err(
+                "invalid key chord; pass one key such as Enter, Shift+Enter, or Ctrl+C".into(),
+            );
+        }
+        parts[count] = part;
+        count += 1;
+    }
+    let raw_key = parts[count - 1];
+    let modifiers = &parts[..count - 1];
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    for modifier in modifiers {
+        if !modifier.is_ascii() {
+            return Err(
+                "invalid key modifier; supported modifiers are Ctrl, Alt, and Shift".into(),
+            );
+        }
+        match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" => {
+                if ctrl {
+                    return Err("repeated modifier in key chord".into());
+                }
+                ctrl = true;
+            }
+            "alt" => {
+                if alt {
+                    return Err("repeated modifier in key chord".into());
+                }
+                alt = true;
+            }
+            "shift" => {
+                if shift {
+                    return Err("repeated modifier in key chord".into());
+                }
+                shift = true;
+            }
+            _ => {
+                return Err(
+                    "invalid key modifier; supported modifiers are Ctrl, Alt, and Shift".into(),
+                );
+            }
+        }
+    }
+    if !raw_key.is_ascii() {
+        return Err("unsupported key name; use session send for text input".into());
+    }
+    let key = raw_key.to_ascii_lowercase();
+    let named = matches!(
+        key.as_str(),
+        "enter"
+            | "escape"
+            | "tab"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    );
+    if !named {
+        let is_ascii_letter = key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic();
+        if !is_ascii_letter {
+            return Err("unsupported key name; use --help to see supported keys".into());
+        }
+        if !ctrl && !alt && !shift {
+            return Err(
+                "unmodified letters are not supported by send-key; use session send".into(),
+            );
+        }
+    }
+    if ctrl && matches!(key.as_str(), "tab" | "backspace" | "escape") {
+        return Err("unsupported key combination".into());
+    }
+    Ok(ParsedKey {
+        key,
+        ctrl,
+        alt,
+        shift,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_text_input_enforces_bounds_and_controls() {
+        assert!(validate_text_input("").is_err());
+        assert!(validate_text_input(&"a".repeat(INPUT_MAX_BYTES)).is_ok());
+        assert!(validate_text_input(&"a".repeat(INPUT_MAX_BYTES + 1)).is_err());
+        assert!(validate_text_input("hello\tworld\r\n你好 🚀").is_ok());
+
+        for bad in ["\0", "\x1b", "\x01", "\x07", "\x1f", "\x7f", "ok\x1b[31m"] {
+            let err = validate_text_input(bad).unwrap_err();
+            assert!(!err.contains(bad), "error must not echo input: {err}");
+        }
+        assert!(text_has_control_whitespace("a\nb"));
+        assert!(text_has_control_whitespace("a\r"));
+        assert!(text_has_control_whitespace("a\tb"));
+        assert!(!text_has_control_whitespace("plain text 你好"));
+    }
+
+    #[test]
+    fn validate_raw_input_allows_arbitrary_bytes_within_limit() {
+        assert!(validate_raw_input(b"").is_err());
+        assert!(validate_raw_input(&[0x00, 0x1b, 0xff, 0x80, 0x7f, b'\r', b'\n']).is_ok());
+        assert!(validate_raw_input(&vec![0xaa; INPUT_MAX_BYTES]).is_ok());
+        assert!(validate_raw_input(&vec![0xaa; INPUT_MAX_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn parse_key_chord_accepts_supported_keys_and_modifiers() {
+        assert_eq!(
+            parse_key_chord("Enter").unwrap(),
+            ParsedKey {
+                key: "enter".into(),
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }
+        );
+        assert_eq!(
+            parse_key_chord("shift+ctrl+c").unwrap(),
+            ParsedKey {
+                key: "c".into(),
+                ctrl: true,
+                alt: false,
+                shift: true,
+            }
+        );
+        assert_eq!(
+            parse_key_chord("ALT+Shift+PageUp").unwrap(),
+            ParsedKey {
+                key: "pageup".into(),
+                ctrl: false,
+                alt: true,
+                shift: true,
+            }
+        );
+        assert_eq!(
+            parse_key_chord("Ctrl+Alt+F12").unwrap(),
+            ParsedKey {
+                key: "f12".into(),
+                ctrl: true,
+                alt: true,
+                shift: false,
+            }
+        );
+        assert!(parse_key_chord("Ctrl+C")
+            .unwrap()
+            .is_working_agent_allowed());
+        assert!(parse_key_chord("Escape")
+            .unwrap()
+            .is_working_agent_allowed());
+        assert!(!parse_key_chord("Ctrl+Shift+C")
+            .unwrap()
+            .is_working_agent_allowed());
+        assert!(!parse_key_chord("Alt+Escape")
+            .unwrap()
+            .is_working_agent_allowed());
+        assert!(!parse_key_chord("Ctrl+Enter")
+            .unwrap()
+            .is_working_agent_allowed());
+        assert!(!parse_key_chord("Enter").unwrap().is_working_agent_allowed());
+    }
+
+    #[test]
+    fn parse_key_chord_rejects_invalid_and_unsupported_inputs_without_echoing() {
+        for bad in [
+            "",
+            " ",
+            "Enter Up",
+            "Enter,Up",
+            "Enter;Up",
+            "Ctrl+",
+            "+Enter",
+            "Ctrl++C",
+            "Ctrl+Ctrl+C",
+            "Shift+Shift+Enter",
+            "Meta+C",
+            "Cmd+C",
+            "UnknownKey",
+            "F13",
+            "a",
+            "Z",
+            "Ctrl+Tab",
+            "Ctrl+Backspace",
+            "Ctrl+Escape",
+            "Ctrl+Alt+Tab",
+            "Enter+Up",
+            "Ctrl+1",
+            "Ctrl+你",
+            "Ctrl+Alt+Shift+Extra+A",
+        ] {
+            let err = parse_key_chord(bad).unwrap_err();
+            if bad.contains("Unknown")
+                || bad.contains("Meta")
+                || bad.contains("Cmd")
+                || bad.contains("F13")
+                || bad.contains('你')
+            {
+                assert!(
+                    !err.contains(bad),
+                    "error for {bad:?} must not echo raw input: {err}"
+                );
+            }
+        }
+        // Shift-only ASCII letters are valid modified letters and expose key_char.
+        let shift_a = parse_key_chord("Shift+A").unwrap();
+        assert_eq!(shift_a.key, "a");
+        assert!(shift_a.shift && !shift_a.ctrl && !shift_a.alt);
+        assert_eq!(shift_a.key_char().as_deref(), Some("A"));
+        assert!(!shift_a.is_working_agent_allowed());
+
+        let ctrl_shift_a = parse_key_chord("Ctrl+Shift+A").unwrap();
+        assert_eq!(ctrl_shift_a.key_char(), None);
+
+        // Near-frame-limit '+' spam is rejected upfront without allocating slices.
+        let huge = "+".repeat(1024 * 1024);
+        assert!(parse_key_chord(&huge).is_err());
+    }
+
+    #[test]
+    fn debug_impls_redact_input_payloads_and_keys() {
+        let send = SessionSendArgs {
+            caller: SessionCaller::Operator { session_id: None },
+            session_id: "s1".into(),
+            started_at: chrono::Utc::now(),
+            payload: SessionSendPayload::Text("super-secret-token".into()),
+        };
+        let send_dbg = format!("{send:?}");
+        assert!(!send_dbg.contains("super-secret-token"), "{send_dbg}");
+
+        let raw = SessionSendArgs {
+            caller: SessionCaller::Operator { session_id: None },
+            session_id: "s1".into(),
+            started_at: chrono::Utc::now(),
+            payload: SessionSendPayload::Raw(SessionRawBytes(b"raw-secret".to_vec())),
+        };
+        let raw_dbg = format!("{raw:?}");
+        assert!(!raw_dbg.contains("raw-secret"), "{raw_dbg}");
+
+        let key = SessionSendKeyArgs {
+            caller: SessionCaller::Operator { session_id: None },
+            session_id: "s1".into(),
+            started_at: chrono::Utc::now(),
+            key: "Ctrl+SecretKey".into(),
+        };
+        let key_dbg = format!("{key:?}");
+        assert!(!key_dbg.contains("SecretKey"), "{key_dbg}");
+    }
+
+    #[test]
+    fn raw_bytes_roundtrip_via_base64_preserving_arbitrary_bytes() {
+        let original = SessionRawBytes(vec![0x00, 0x1b, 0xff, 0x80, 0x7f, b'\r', b'\n']);
+        let json = serde_json::to_string(&original).unwrap();
+        let decoded: SessionRawBytes = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, original);
+    }
 }

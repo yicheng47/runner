@@ -100,6 +100,125 @@ fn coalesced_native_input_holds_across_the_prompt_wrap_boundary() {
 }
 
 #[test]
+fn raw_probe_preserves_coalesced_desktop_content_and_narrow_wrapped_echoes() {
+    use crate::replay::screen_snapshot;
+
+    // 1. Raw "abc" followed by desktop "x" before the first echo, painted as "abcx" in one frame.
+    {
+        let start = Instant::now();
+        let mut term = new_term(40, 4);
+        feed(&mut term, b"> ");
+        let mut tracker = InputTracker::new(start);
+        tracker.initial_observation(start);
+
+        tracker.observe_raw_bytes(b"abc", start + Duration::from_millis(5), &term.screen());
+        tracker.observe_input(
+            &InputEvent::Key {
+                kind: InputKind::Content { text: "x".into() },
+            },
+            start + Duration::from_millis(10),
+            &term.screen(),
+        );
+        feed(&mut term, b"abcx");
+        tracker.observe_output(start + Duration::from_millis(30), &term.screen());
+        assert_eq!(
+            tracker.current_reported_state().state,
+            InputState::Drafting,
+            "raw + coalesced desktop echo must enter Drafting\n{}",
+            screen_snapshot(&term)
+        );
+    }
+
+    // 2. Desktop "a" followed by raw "bc" before the first echo, painted as "abc" in one frame.
+    {
+        let start = Instant::now();
+        let mut term = new_term(40, 4);
+        feed(&mut term, b"> ");
+        let mut tracker = InputTracker::new(start);
+        tracker.initial_observation(start);
+
+        tracker.observe_input(
+            &InputEvent::Key {
+                kind: InputKind::Content { text: "a".into() },
+            },
+            start + Duration::from_millis(5),
+            &term.screen(),
+        );
+        tracker.observe_raw_bytes(b"bc", start + Duration::from_millis(10), &term.screen());
+        feed(&mut term, b"abc");
+        tracker.observe_output(start + Duration::from_millis(30), &term.screen());
+        assert_eq!(
+            tracker.current_reported_state().state,
+            InputState::Drafting,
+            "desktop + coalesced raw echo must enter Drafting\n{}",
+            screen_snapshot(&term)
+        );
+    }
+
+    // 3. Narrow 12-column terminal wrapping short raw payloads (<=20 bytes), including wide Unicode.
+    for (prefix, prompt_width) in [("› ", 2), ("界› ", 4)] {
+        let available = 12 - prompt_width;
+        for length in [available, available + 1, 12, 13] {
+            let start = Instant::now();
+            let mut term = new_term(12, 4);
+            feed(&mut term, format!("{prefix}Ask").as_bytes());
+            let mut tracker = InputTracker::new(start);
+            tracker.initial_observation(start);
+
+            let text = &"abcdefghijklm"[..length];
+            tracker.observe_raw_bytes(
+                text.as_bytes(),
+                start + Duration::from_millis(5),
+                &term.screen(),
+            );
+
+            let split = text.len().min(available);
+            feed(
+                &mut term,
+                format!("\x1b[H\x1b[J{prefix}{}", &text[..split]).as_bytes(),
+            );
+            if split < text.len() {
+                feed(
+                    &mut term,
+                    format!("\r\n{}{}", " ".repeat(prompt_width), &text[split..]).as_bytes(),
+                );
+            }
+            tracker.observe_output(start + Duration::from_millis(30), &term.screen());
+            tracker.observe_output(start + Duration::from_secs(3), &term.screen());
+            assert_eq!(
+                tracker.current_reported_state().state,
+                InputState::Drafting,
+                "raw narrow wrap prefix={prefix:?} length={length}\n{}",
+                screen_snapshot(&term)
+            );
+        }
+    }
+
+    // 4. Wide CJK raw payload wrapping on 12 columns ("› " + "你好世界啊" + "哦").
+    {
+        let start = Instant::now();
+        let mut term = new_term(12, 4);
+        feed(&mut term, "› Ask".as_bytes());
+        let mut tracker = InputTracker::new(start);
+        tracker.initial_observation(start);
+
+        tracker.observe_raw_bytes(
+            "你好世界啊哦".as_bytes(),
+            start + Duration::from_millis(5),
+            &term.screen(),
+        );
+        feed(&mut term, "\x1b[H\x1b[J› 你好世界啊\r\n  哦".as_bytes());
+        tracker.observe_output(start + Duration::from_millis(30), &term.screen());
+        assert_eq!(
+            tracker.current_reported_state().state,
+            InputState::Drafting,
+            "raw CJK narrow wrap must enter Drafting\n{}",
+            screen_snapshot(&term)
+        );
+    }
+}
+
+#[test]
 fn transcript_repaint_cannot_steal_the_composer_echo() {
     let start = Instant::now();
     let mut term = new_term(40, 5);

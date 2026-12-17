@@ -215,6 +215,8 @@ pub fn node_move(
         .map_err(|error| Error::msg(format!("move node: {error}")))?;
     let rows = repo::node::list(&tx)?;
     tx.commit()?;
+    drop(conn);
+    state.sessions.note_control_layout_changed();
     emit_layout_changed(state);
     if moved_type != NodeType::Mission {
         emit_unlinked(state, unlinked);
