@@ -272,7 +272,7 @@ impl NativeRoot {
             .size_full()
             .overflow_hidden()
             .track_focus(&self.root_focus)
-            .font(crate::app_settings::app_font())
+            .font(crate::app_settings::app_font(self.settings(cx)))
             .bg(theme::chrome())
             .map(|root| {
                 #[cfg(target_os = "linux")]

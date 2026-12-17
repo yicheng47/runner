@@ -184,6 +184,8 @@ impl SettingsPane {
                 "appearance.mode",
                 "ui.theme",
                 "ui.window_material",
+                #[cfg(target_os = "macos")]
+                "appearance.font_smoothing",
                 "appearance.light_mode_theme",
                 "appearance.dark_mode_theme",
                 "ui.light_theme",

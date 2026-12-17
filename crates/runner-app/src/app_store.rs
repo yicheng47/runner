@@ -257,6 +257,8 @@ impl From<&AppSettings> for ShellSettingsSnapshot {
         std::mem::discriminant(&settings.light_app_theme).hash(&mut hasher);
         std::mem::discriminant(&settings.dark_app_theme).hash(&mut hasher);
         settings.app_zoom.to_bits().hash(&mut hasher);
+        #[cfg(target_os = "macos")]
+        settings.ui_font_smoothing.hash(&mut hasher);
         settings.terminal_font_family.hash(&mut hasher);
         settings.terminal_fallback_font_families.hash(&mut hasher);
         settings.terminal_font_size.hash(&mut hasher);

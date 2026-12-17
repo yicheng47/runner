@@ -643,6 +643,18 @@ fn font_family_names_invalidate_terminal_and_shell_settings() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn interface_font_smoothing_invalidates_shell_but_not_terminal_settings() {
+    let base = AppSettings::default();
+    let terminal = TerminalSettingsSnapshot::from(&base);
+    let shell = ShellSettingsSnapshot::from(&base);
+    let mut changed = base;
+    changed.ui_font_smoothing = false;
+    assert_ne!(shell, ShellSettingsSnapshot::from(&changed));
+    assert_eq!(terminal, TerminalSettingsSnapshot::from(&changed));
+}
+
+#[test]
 fn terminal_settings_snapshot_ignores_unrelated_preferences() {
     let before = AppSettings {
         dark_app_theme: DarkTheme::CatppuccinMocha,
