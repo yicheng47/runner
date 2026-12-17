@@ -6288,11 +6288,11 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
         })
         .unwrap();
 
-    // 3c. Turning off Relay while Test relay is in flight invalidates the UI probe immediately
-    //     so the late Reachable result cannot display after switching Relay off.
+    // 3c. Turning off Relay while Test relay is in flight cancels that attempt ID and invalidates
+    //     the UI probe immediately so the late Reachable result cannot display after switching off.
     *requests.next_test_result.lock().unwrap() =
         Some(DirectEndpointTestResult::Reachable { rtt_ms: 17 });
-    window
+    let relay_attempt_id = window
         .update(&mut cx, |root, window, cx| {
             root.remote_client
                 .expand_route_row(RouteKind::Relay, false, window, cx);
@@ -6302,6 +6302,8 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
                 page.relay_probe,
                 crate::surfaces::remote_client::route_controls::RelayProbeState::Testing
             );
+            let attempt_id = page.relay_probe_attempt_id;
+            assert_ne!(attempt_id, 0);
             root.remote_client.save_computer_routes_policy(
                 ComputerRoutePolicy {
                     use_default: false,
@@ -6317,9 +6319,18 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
                 crate::surfaces::remote_client::route_controls::RelayProbeState::Idle
             );
             assert_eq!(page.relay_probe_attempt_id, 0);
+            attempt_id
         })
         .unwrap();
     cx.run_until_parked();
+    assert!(
+        requests
+            .cancel_endpoint_test_requests
+            .lock()
+            .unwrap()
+            .contains(&(active_studio.id.clone(), RouteKind::Relay, relay_attempt_id)),
+        "switching off Relay during Test relay must send attempt-specific cancellation"
+    );
     window
         .read_with(&cx, |root, _| {
             let page = root.remote_client.ui.computer_page.as_ref().unwrap();
@@ -6330,6 +6341,191 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
             );
         })
         .unwrap();
+
+    // 3d. Unconfigured direct route Test & Save:
+    //     - Reordering while already Turned off preserves the attempt ID so Back cancels it cleanly.
+    //     - First transitioning from on -> Turned off sends attempt-specific cancellation immediately.
+    let mut relay_only_off = active_studio.clone();
+    relay_only_off.lan_endpoint = None;
+    relay_only_off.tailscale_endpoint = None;
+    relay_only_off.route_override = Some(ComputerRoutePolicy {
+        use_default: true,
+        order: vec![],
+        disabled: vec![RouteKind::Relay],
+        turned_off: true,
+    });
+    *requests.computers.lock().unwrap() = vec![relay_only_off.clone()];
+    store.update(&mut cx, |store, cx| {
+        store.remote_clients.update(cx, |clients, cx| {
+            clients.computers = vec![relay_only_off.clone()];
+            cx.notify();
+        });
+    });
+    let off_add_attempt_id = window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_computer_route_page(
+                &relay_only_off,
+                &status,
+                Some(RouteKind::Lan),
+                window,
+                cx,
+            );
+            let editor = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap();
+            editor
+                .address_field
+                .update(cx, |f, fcx| f.set_text("192.168.1.60", fcx));
+            root.remote_client.submit_inline_route_test(window, cx);
+            let attempt_id = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap()
+                .probe_attempt_id;
+            assert_ne!(attempt_id, 0);
+            // Reorder while already Turned off must NOT drop or cancel the unconfigured LAN attempt.
+            root.remote_client.save_computer_routes_policy(
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay],
+                    disabled: vec![RouteKind::Relay],
+                    turned_off: true,
+                },
+                cx,
+            );
+            let editor = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                editor.probe_attempt_id, attempt_id,
+                "order-only save while already turned off must preserve unconfigured probe attempt ID"
+            );
+            assert!(matches!(
+                editor.probe,
+                crate::surfaces::remote_client::route_controls::InlineProbeState::Testing { .. }
+            ));
+            // Navigating Back now cancels that exact preserved attempt ID.
+            root.remote_client
+                .close_computer_route_page(Some(window), cx);
+            attempt_id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        requests
+            .cancel_endpoint_test_requests
+            .lock()
+            .unwrap()
+            .contains(&(
+                relay_only_off.id.clone(),
+                RouteKind::Lan,
+                off_add_attempt_id
+            )),
+        "Back after reorder-while-off must cancel the preserved unconfigured LAN attempt ID"
+    );
+
+    let mut relay_only_on = relay_only_off.clone();
+    relay_only_on.route_override = None;
+    *requests.computers.lock().unwrap() = vec![relay_only_on.clone()];
+    store.update(&mut cx, |store, cx| {
+        store.remote_clients.update(cx, |clients, cx| {
+            clients.computers = vec![relay_only_on.clone()];
+            cx.notify();
+        });
+    });
+    let shutoff_add_attempt_id = window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_computer_route_page(
+                &relay_only_on,
+                &status,
+                Some(RouteKind::Lan),
+                window,
+                cx,
+            );
+            let editor = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap();
+            editor
+                .address_field
+                .update(cx, |f, fcx| f.set_text("192.168.1.61", fcx));
+            root.remote_client.submit_inline_route_test(window, cx);
+            let attempt_id = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap()
+                .probe_attempt_id;
+            assert_ne!(attempt_id, 0);
+            // Switching off the last Relay route (actual transition on -> turned_off) must send
+            // attempt-specific cancellation for the unconfigured LAN probe before clearing its ID.
+            root.remote_client.save_computer_routes_policy(
+                ComputerRoutePolicy {
+                    use_default: true,
+                    order: vec![],
+                    disabled: vec![RouteKind::Relay],
+                    turned_off: true,
+                },
+                cx,
+            );
+            let editor = root
+                .remote_client
+                .ui
+                .computer_page
+                .as_ref()
+                .unwrap()
+                .editor
+                .as_ref()
+                .unwrap();
+            assert_eq!(editor.probe_attempt_id, 0);
+            assert_eq!(
+                editor.probe,
+                crate::surfaces::remote_client::route_controls::InlineProbeState::Idle
+            );
+            assert!(!editor.address_field.read(cx).is_disabled());
+            assert!(!editor.port_field.read(cx).is_disabled());
+            attempt_id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        requests
+            .cancel_endpoint_test_requests
+            .lock()
+            .unwrap()
+            .contains(&(
+                relay_only_on.id.clone(),
+                RouteKind::Lan,
+                shutoff_add_attempt_id
+            )),
+        "transitioning to Turned off during unconfigured LAN Add must cancel that attempt ID"
+    );
 
     // 4. Finding 5 (app side): receiving remote/connection connected on an offline direct-only
     //    peer marks computer.online=true so live state updates and attention follows can attach.

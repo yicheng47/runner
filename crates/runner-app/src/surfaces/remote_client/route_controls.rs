@@ -1779,11 +1779,18 @@ impl RemoteClient {
             page.retry_reachable = None;
         }
         let previous = page.policy.clone();
+        let newly_turned_off = !previous.turned_off && next.turned_off;
         let newly_disabled = |route: RouteKind| {
-            !previous.disabled.contains(&route)
-                && (next.disabled.contains(&route) || next.turned_off)
+            (!previous.disabled.contains(&route) && next.disabled.contains(&route))
+                || newly_turned_off
         };
+        let mut cancel_probes: Vec<(RouteKind, u64)> = Vec::new();
         if newly_disabled(RouteKind::Relay) {
+            if matches!(page.relay_probe, RelayProbeState::Testing)
+                && page.relay_probe_attempt_id != 0
+            {
+                cancel_probes.push((RouteKind::Relay, page.relay_probe_attempt_id));
+            }
             page.relay_probe_attempt_id = 0;
             page.relay_probe = RelayProbeState::Idle;
         }
@@ -1791,6 +1798,9 @@ impl RemoteClient {
             if newly_disabled(editor.route)
                 && matches!(editor.probe, InlineProbeState::Testing { .. })
             {
+                if editor.probe_attempt_id != 0 {
+                    cancel_probes.push((editor.route, editor.probe_attempt_id));
+                }
                 editor.probe_attempt_id = 0;
                 editor.probe = InlineProbeState::Idle;
                 editor.error = None;
@@ -1808,6 +1818,18 @@ impl RemoteClient {
         page.busy = true;
         page.error = None;
         let client = self.core(cx).clone();
+        for (route, attempt_id) in cancel_probes {
+            let cancel_client = client.clone();
+            let cancel_computer = computer_id.clone();
+            cx.background_spawn(async move {
+                let _ = cancel_client.remote_cancel_computer_endpoint_test(
+                    cancel_computer,
+                    route,
+                    attempt_id,
+                );
+            })
+            .detach();
+        }
         let task = cx
             .background_spawn(async move { client.remote_set_computer_routes(computer_id, next) });
         cx.spawn(async move |weak, cx| {
