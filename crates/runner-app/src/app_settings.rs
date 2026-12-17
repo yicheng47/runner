@@ -513,7 +513,7 @@ impl PresetKind {
 
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Projects => "folder.svg",
+            Self::Projects => "panels-top-left.svg",
             Self::Active => "activity.svg",
             Self::AllHosts => "monitor.svg",
         }
@@ -521,7 +521,7 @@ impl PresetKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Projects => crate::i18n::text("ui.projects"),
+            Self::Projects => crate::i18n::text("ui.workspace"),
             Self::Active => crate::i18n::text("ui.active"),
             Self::AllHosts => crate::i18n::text("ui.all_hosts"),
         }

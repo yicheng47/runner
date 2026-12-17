@@ -501,12 +501,7 @@ impl Sidebar {
             );
         } else {
             let projection = self.resolved_active_projection(&session_view, cx);
-            let all_sources = projection
-                .pinned
-                .iter()
-                .chain(projection.rows.iter())
-                .map(|row| row.source.clone())
-                .collect::<Vec<_>>();
+            let all_sources = projection.all_sources();
             let groups = super::link::LinkGroups::of(&all_sources);
             self.drop_hint = self.drop_hint(&all_sources, &groups, cx);
             scroll = scroll.child(self.render_active_groups(projection, cx));

@@ -242,6 +242,7 @@ const TYPE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const ARROW_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>"#;
 const ROWS_2: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/></svg>"#;
 const ACTIVITY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>"#;
+const PANELS_TOP_LEFT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>"#;
 const SQUARE_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>"#;
 
 const ASSETS: &[(&str, &[u8])] = &[
@@ -266,6 +267,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("panel-right-open.svg", PANEL_RIGHT_OPEN),
     ("panel-bottom-hidden.svg", PANEL_BOTTOM_HIDDEN),
     ("panel-bottom-open.svg", PANEL_BOTTOM_OPEN),
+    ("panels-top-left.svg", PANELS_TOP_LEFT),
     ("settings.svg", SETTINGS),
     ("globe.svg", GLOBE),
     ("key-round.svg", KEY_ROUND),
@@ -765,6 +767,7 @@ mod tests {
     #[test]
     fn sidebar_views_icons_are_registered() {
         assert!(Assets.load("activity.svg").unwrap().is_some());
+        assert!(Assets.load("panels-top-left.svg").unwrap().is_some());
         let plus = Assets
             .load("square-plus.svg")
             .unwrap()

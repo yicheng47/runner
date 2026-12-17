@@ -11,9 +11,10 @@ use runner_core::protocol::status::{AgentStatus, Lifecycle};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum ActiveGroup {
-    /// Chats and missions together, in creation order (#748).
-    Agents,
-    Terminals,
+    /// Tabs (chats, splits and terminals) in creation order.
+    Sessions,
+    /// Standalone missions in creation order.
+    Missions,
 }
 
 /// An Active view section or empty-PINNED drop target (#1588).
@@ -46,20 +47,8 @@ impl ActiveDrop {
 
 pub(super) fn active_group_for_row(row: &SidebarRow) -> ActiveGroup {
     match row {
-        SidebarRow::Tab { members, .. } => {
-            let terminals_only = members
-                .iter()
-                .filter(|session| session.archived_at.is_none())
-                .all(|session| {
-                    Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
-                });
-            if terminals_only {
-                ActiveGroup::Terminals
-            } else {
-                ActiveGroup::Agents
-            }
-        }
-        SidebarRow::Mission { .. } => ActiveGroup::Agents,
+        SidebarRow::Tab { .. } => ActiveGroup::Sessions,
+        SidebarRow::Mission { .. } => ActiveGroup::Missions,
     }
 }
 
@@ -70,9 +59,46 @@ pub(super) struct ActiveSidebarRow {
     rollup: StatusRollup,
 }
 
+#[derive(Clone)]
+pub(super) struct ActiveGroupItem {
+    pub(super) head: ActiveSidebarRow,
+    pub(super) missions: Vec<ActiveSidebarRow>,
+}
+
 pub(super) struct ActiveProjection {
-    pub(super) pinned: Vec<ActiveSidebarRow>,
-    pub(super) rows: Vec<ActiveSidebarRow>,
+    pub(super) pinned: Vec<ActiveGroupItem>,
+    pub(super) sessions: Vec<ActiveGroupItem>,
+    pub(super) missions: Vec<ActiveGroupItem>,
+}
+
+impl ActiveProjection {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pinned.is_empty() && self.sessions.is_empty() && self.missions.is_empty()
+    }
+
+    pub(super) fn items(&self, group: ActiveGroup) -> &[ActiveGroupItem] {
+        match group {
+            ActiveGroup::Sessions => &self.sessions,
+            ActiveGroup::Missions => &self.missions,
+        }
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &ActiveSidebarRow> {
+        self.pinned
+            .iter()
+            .chain(self.sessions.iter())
+            .chain(self.missions.iter())
+            .flat_map(|item| std::iter::once(&item.head).chain(item.missions.iter()))
+    }
+
+    pub(super) fn all_sources(&self) -> Vec<SidebarRow> {
+        self.rows().map(|row| row.source.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn flatten_rows(&self) -> Vec<ActiveSidebarRow> {
+        self.rows().cloned().collect()
+    }
 }
 
 struct ActiveRowDrag {
@@ -86,8 +112,8 @@ struct ActiveRowDrag {
 impl ActiveGroup {
     pub(super) fn key(self) -> &'static str {
         match self {
-            Self::Agents => "agents",
-            Self::Terminals => "terminals",
+            Self::Sessions => "sessions",
+            Self::Missions => "missions",
         }
     }
 }
@@ -196,7 +222,8 @@ impl Sidebar {
         let Some(shell) = self.shell.upgrade() else {
             return ActiveProjection {
                 pinned: Vec::new(),
-                rows: Vec::new(),
+                sessions: Vec::new(),
+                missions: Vec::new(),
             };
         };
         let shell = shell.read(cx);
@@ -209,12 +236,7 @@ impl Sidebar {
             .settings(cx)
             .sidebar
             .view(crate::app_settings::PresetKind::Active);
-        let projection = self.resolved_active_projection(&view, cx);
-        projection
-            .pinned
-            .into_iter()
-            .chain(projection.rows)
-            .collect()
+        self.resolved_active_projection(&view, cx).flatten_rows()
     }
 
     #[cfg(test)]
@@ -227,12 +249,8 @@ impl Sidebar {
             .settings(cx)
             .sidebar
             .view(crate::app_settings::PresetKind::Active);
-        let projection = self.resolved_active_projection_for_tabs(tabs, &view, cx);
-        projection
-            .pinned
-            .into_iter()
-            .chain(projection.rows)
-            .collect()
+        self.resolved_active_projection_for_tabs(tabs, &view, cx)
+            .flatten_rows()
     }
 
     pub(super) fn resolved_active_projection_for_tabs(
@@ -269,7 +287,6 @@ impl Sidebar {
                     let is_shell = |session: &SessionDisplay| {
                         Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
                     };
-                    let terminals_only = members.iter().all(|session| is_shell(session));
                     let entries = members
                         .iter()
                         .filter_map(|session| {
@@ -298,11 +315,7 @@ impl Sidebar {
                         .iter()
                         .any(|session| self.archiving_sessions.contains(&session.session_id));
                     (
-                        if terminals_only {
-                            ActiveGroup::Terminals
-                        } else {
-                            ActiveGroup::Agents
-                        },
+                        ActiveGroup::Sessions,
                         StatusRollup { entries },
                         members
                             .iter()
@@ -316,7 +329,7 @@ impl Sidebar {
                         continue;
                     }
                     (
-                        ActiveGroup::Agents,
+                        ActiveGroup::Missions,
                         self.mission_status_rollup(summary),
                         summary.mission.running && summary.any_session_live,
                         self.archiving_missions.contains(&summary.mission.id),
@@ -417,7 +430,48 @@ impl Sidebar {
             )
         });
         sort_active_rows(&mut rows);
-        ActiveProjection { pinned, rows }
+
+        let group_items = |section_rows: &[ActiveSidebarRow],
+                           group_filter: Option<ActiveGroup>|
+         -> Vec<ActiveGroupItem> {
+            let sources = section_rows
+                .iter()
+                .map(|row| row.source.clone())
+                .collect::<Vec<_>>();
+            let section_groups = super::link::LinkGroups::of(&sources);
+            section_rows
+                .iter()
+                .filter(|row| {
+                    group_filter.is_none_or(|g| row.group() == g)
+                        && section_groups.head(&row.source.node().id).is_none()
+                })
+                .map(|head| {
+                    let missions = section_groups
+                        .missions(&head.source.node().id)
+                        .iter()
+                        .filter_map(|id| {
+                            section_rows
+                                .iter()
+                                .find(|row| &row.source.node().id == id)
+                                .cloned()
+                        })
+                        .collect();
+                    ActiveGroupItem {
+                        head: head.clone(),
+                        missions,
+                    }
+                })
+                .collect()
+        };
+
+        let pinned = group_items(&pinned, None);
+        let sessions = group_items(&rows, Some(ActiveGroup::Sessions));
+        let missions = group_items(&rows, Some(ActiveGroup::Missions));
+        ActiveProjection {
+            pinned,
+            sessions,
+            missions,
+        }
     }
 
     pub(super) fn render_active_groups(
@@ -426,7 +480,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut list = div().flex().flex_col();
-        if projection.pinned.is_empty() && projection.rows.is_empty() {
+        if projection.is_empty() {
             return list
                 .child(
                     div()
@@ -453,48 +507,22 @@ impl Sidebar {
                 list = list.child(self.render_active_drop_to_pin(cx));
             }
         } else if !projection.pinned.is_empty() {
-            let sources = projection
-                .pinned
-                .iter()
-                .map(|row| row.source.clone())
-                .collect::<Vec<_>>();
-            let link_groups = super::link::LinkGroups::of(&sources);
-            let members = projection
-                .pinned
-                .iter()
-                .filter(|row| link_groups.head(&row.source.node().id).is_none())
-                .collect::<Vec<_>>();
-            if !members.is_empty() {
-                list = list.child(self.render_active_section(
-                    "pinned",
-                    "heading.pinned",
-                    None,
-                    &members,
-                    &projection.pinned,
-                    &link_groups,
-                    true,
-                    pinned_section,
-                    cx,
-                ));
-            }
+            list = list.child(self.render_active_section(
+                "pinned",
+                "heading.pinned",
+                None,
+                &projection.pinned,
+                true,
+                pinned_section,
+                cx,
+            ));
         }
-        let sources = projection
-            .rows
-            .iter()
-            .map(|row| row.source.clone())
-            .collect::<Vec<_>>();
-        let link_groups = super::link::LinkGroups::of(&sources);
         for (group, label) in [
-            (ActiveGroup::Agents, "heading.agents"),
-            (ActiveGroup::Terminals, "heading.terminals"),
+            (ActiveGroup::Sessions, "heading.sessions"),
+            (ActiveGroup::Missions, "heading.missions"),
         ] {
-            let members = projection
-                .rows
-                .iter()
-                .filter(|row| row.group() == group)
-                .filter(|row| link_groups.head(&row.source.node().id).is_none())
-                .collect::<Vec<_>>();
-            if members.is_empty() {
+            let items = projection.items(group);
+            if items.is_empty() {
                 if dragged_id.is_some_and(|id| self.active_section_drop(id, group, cx).is_some()) {
                     list = list.child(self.render_active_empty_section_drop(group, label, cx));
                 }
@@ -504,9 +532,7 @@ impl Sidebar {
                 group.key(),
                 label,
                 Some(group),
-                &members,
-                &projection.rows,
-                &link_groups,
+                items,
                 false,
                 pinned_section,
                 cx,
@@ -787,9 +813,7 @@ impl Sidebar {
         key: &'static str,
         label: &'static str,
         active_group: Option<ActiveGroup>,
-        members: &[&ActiveSidebarRow],
-        section_rows: &[ActiveSidebarRow],
-        link_groups: &super::link::LinkGroups,
+        items: &[ActiveGroupItem],
         in_pinned_section: bool,
         pinned_section: bool,
         cx: &mut Context<Self>,
@@ -842,9 +866,9 @@ impl Sidebar {
             })
             .flatten();
         let visible_pinned = if in_pinned_section {
-            members
+            items
                 .iter()
-                .map(|row| row.source.node().id.clone())
+                .map(|item| item.head.source.node().id.clone())
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -966,20 +990,24 @@ impl Sidebar {
                                     .child(crate::i18n::text(label)),
                             )
                             .when(!has_header_pill, |toggle| {
-                                toggle.child(members.len().to_string()).child(
-                                    gpui::svg()
-                                        .flex_none()
-                                        .path(if collapsed {
-                                            "chevron-right.svg"
-                                        } else {
-                                            "chevron-down.svg"
-                                        })
-                                        .size(rems(10. / 16.))
-                                        .text_color(theme::faint())
-                                        .group_hover("sidebar-active-group-toggle", |icon| {
-                                            icon.text_color(theme::muted())
-                                        }),
-                                )
+                                toggle
+                                    .when(!in_pinned_section, |toggle| {
+                                        toggle.child(items.len().to_string())
+                                    })
+                                    .child(
+                                        gpui::svg()
+                                            .flex_none()
+                                            .path(if collapsed {
+                                                "chevron-right.svg"
+                                            } else {
+                                                "chevron-down.svg"
+                                            })
+                                            .size(rems(10. / 16.))
+                                            .text_color(theme::faint())
+                                            .group_hover("sidebar-active-group-toggle", |icon| {
+                                                icon.text_color(theme::muted())
+                                            }),
+                                    )
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.update_app_settings(cx, true, |settings| {
@@ -1018,18 +1046,13 @@ impl Sidebar {
                                 .bg(theme::with_alpha(theme::accent(), 0.06)),
                         )
                     })
-                    .children(members.iter().copied().map(|row| {
+                    .children(items.iter().map(|item| {
+                        let row = &item.head;
                         let head_id = row.source.node().id.clone();
                         let head_renaming = self.is_renaming_row(&row.source);
                         let head_pinned = !head_renaming
                             && (row.source.node().pinned_position.is_some() || in_pinned_section);
-                        let missions = link_groups
-                            .missions(&head_id)
-                            .iter()
-                            .filter_map(|id| {
-                                section_rows.iter().find(|row| &row.source.node().id == id)
-                            })
-                            .collect::<Vec<_>>();
+                        let missions = &item.missions;
                         if missions.is_empty() {
                             return self.render_active_row(
                                 row,
@@ -1048,7 +1071,7 @@ impl Sidebar {
                                 cx,
                             );
                         }
-                        // One collapse state per group, shared with Projects.
+                        // One collapse state per group, shared with Workspace.
                         let group_collapsed = self
                             .settings(cx)
                             .sidebar_collapsed_link_groups
@@ -1095,7 +1118,7 @@ impl Sidebar {
                         } else {
                             let last = missions.len().saturating_sub(1);
                             missions
-                                .into_iter()
+                                .iter()
                                 .enumerate()
                                 .map(|(position, row)| {
                                     self.render_active_row(
@@ -1728,46 +1751,30 @@ impl Sidebar {
             }
             crate::app_settings::PresetKind::Active | crate::app_settings::PresetKind::AllHosts => {
                 let projection = self.resolved_active_projection_for_tabs(tabs, view, cx);
-                let build_list = |rows: &[ActiveSidebarRow],
-                                  group_filter: Option<ActiveGroup>,
-                                  mark_pinned: bool|
-                 -> Vec<SidebarPreviewRow> {
-                    let sources: Vec<SidebarRow> =
-                        rows.iter().map(|row| row.source.clone()).collect();
-                    let groups = super::link::LinkGroups::of(&sources);
-                    let by_id: HashMap<&str, &SidebarRow> = rows
-                        .iter()
-                        .map(|row| (row.source.node().id.as_str(), &row.source))
-                        .collect();
-                    rows.iter()
-                        .filter(|row| {
-                            group_filter.is_none_or(|g| row.group() == g)
-                                && groups.head(&row.source.node().id).is_none()
-                        })
-                        .map(|row| {
-                            let node_id = &row.source.node().id;
-                            let subtitle = row
-                                .source
-                                .node()
-                                .parent_id
-                                .as_deref()
-                                .and_then(|parent| project_name_by_node.get(parent).cloned());
-                            let missions = groups
-                                .missions(node_id)
-                                .iter()
-                                .filter_map(|id| {
-                                    by_id.get(id.as_str()).copied().and_then(to_mission)
-                                })
-                                .collect();
-                            let pinned = mark_pinned || row.source.node().pinned_position.is_some();
-                            to_row(&row.source, pinned, subtitle, missions)
-                        })
-                        .collect()
-                };
+                let build_list =
+                    |items: &[ActiveGroupItem], mark_pinned: bool| -> Vec<SidebarPreviewRow> {
+                        items
+                            .iter()
+                            .map(|item| {
+                                let subtitle =
+                                    item.head.source.node().parent_id.as_deref().and_then(
+                                        |parent| project_name_by_node.get(parent).cloned(),
+                                    );
+                                let missions = item
+                                    .missions
+                                    .iter()
+                                    .filter_map(|child| to_mission(&child.source))
+                                    .collect();
+                                let pinned = mark_pinned
+                                    || item.head.source.node().pinned_position.is_some();
+                                to_row(&item.head.source, pinned, subtitle, missions)
+                            })
+                            .collect()
+                    };
                 Some(SidebarPreviewData::Active {
-                    pinned: build_list(&projection.pinned, None, true),
-                    agents: build_list(&projection.rows, Some(ActiveGroup::Agents), false),
-                    terminals: build_list(&projection.rows, Some(ActiveGroup::Terminals), false),
+                    pinned: build_list(&projection.pinned, true),
+                    sessions: build_list(&projection.sessions, false),
+                    missions: build_list(&projection.missions, false),
                 })
             }
         }
@@ -1802,7 +1809,7 @@ pub(crate) enum SidebarPreviewData {
     },
     Active {
         pinned: Vec<SidebarPreviewRow>,
-        agents: Vec<SidebarPreviewRow>,
-        terminals: Vec<SidebarPreviewRow>,
+        sessions: Vec<SidebarPreviewRow>,
+        missions: Vec<SidebarPreviewRow>,
     },
 }

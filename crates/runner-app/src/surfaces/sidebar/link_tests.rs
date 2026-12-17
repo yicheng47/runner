@@ -627,10 +627,23 @@ fn active_lists_chats_and_missions_under_agents_with_the_linked_group() {
     let sidebar = cx.new(|cx| Sidebar::new(WeakEntity::new_invalid(), store.clone(), None, cx));
     sidebar.update(&mut cx, |sidebar, cx| {
         let tabs = TabSet::from_rows(&sidebar.app_store.read(cx).nodes);
+        let view = sidebar
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::Active);
+        let projection = sidebar.resolved_active_projection_for_tabs(&tabs, &view, cx);
+        assert_eq!(projection.sessions.len(), 1, "one chat tab in Sessions");
+        assert_eq!(
+            projection.sessions[0].missions.len(),
+            1,
+            "one linked mission nested under the chat"
+        );
+        assert_eq!(
+            projection.missions.len(),
+            2,
+            "two standalone missions in Missions"
+        );
         let rows = sidebar.resolved_active_rows_for_tabs(&tabs, cx);
-        assert!(rows
-            .iter()
-            .all(|row| row.group() == super::active::ActiveGroup::Agents));
         assert_eq!(rows.len(), 4, "the chat and its three missions");
     });
     let host = cx.add_window(|_, _| ActiveRender {
@@ -647,10 +660,12 @@ fn active_lists_chats_and_missions_under_agents_with_the_linked_group() {
     let title = |id: &str| leak(format!("ACTIVE_TITLE {id}"));
     assert!(group.contains(&visual.debug_bounds(title(&m2)).unwrap().center()));
     assert!(!group.contains(&visual.debug_bounds(title(&m1)).unwrap().center()));
-    assert!(visual.debug_bounds("ACTIVE_GROUP_TOGGLE agents").is_some());
+    assert!(visual
+        .debug_bounds("ACTIVE_GROUP_TOGGLE sessions")
+        .is_some());
     assert!(visual
         .debug_bounds("ACTIVE_GROUP_TOGGLE missions")
-        .is_none());
+        .is_some());
     // The same line and alignment as Projects: from the chat's mark, flags 20 px right.
     let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= px(1.);
     let row = |visual: &mut VisualTestContext, id: &str| {
@@ -778,8 +793,8 @@ fn active_lists_chats_and_missions_under_agents_with_the_linked_group() {
     let m3 = mission_node(&store, &mut visual, "m3");
     assert_eq!(
         order,
-        [m1, m2, m3, tab],
-        "chats and missions in creation order"
+        [tab, m2, m1, m3],
+        "Sessions (tab + linked mission) then standalone Missions in creation order"
     );
 }
 
@@ -4057,66 +4072,80 @@ fn active_pinned_reorder_pin_at_index_and_option_a1_unpin_including_all_pinned_a
     let expected = [f.tab_b.clone(), f.tab_shell.clone(), f.tab_a.clone()];
     f.wait_pinned_ids(&expected, "unpinned row pins at exact dropped index");
 
-    // 3. Option A1 Unpin: dragging pinned agent tab_a over AGENTS shows outline + Unpin pill
-    //    with ZERO layout shift of rows in AGENTS, and dropping unpins it.
-    let agents_row_before = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents));
+    // 3. Option A1 Unpin: dragging pinned tab_a over SESSIONS shows outline + Unpin pill
+    //    with ZERO layout shift of rows in SESSIONS, and dropping unpins it.
+    let sessions_row_before = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents));
     let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
     f.begin_pointer_drag(tab_a_bounds.center());
-    f.drag_move_to(agents_row_before.center());
-    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
-    assert!(f.has_bounds("ACTIVE_SECTION_PILL agents Unpin"));
-    let agents_row_during = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents));
+    f.drag_move_to(sessions_row_before.center());
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE sessions"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL sessions Unpin"));
+    let sessions_row_during = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents));
     assert_eq!(
-        agents_row_before, agents_row_during,
+        sessions_row_before, sessions_row_during,
         "Option A1 section outline and header pill must cause zero layout shift"
     );
-    f.drop_at(agents_row_before.center());
+    f.drop_at(sessions_row_before.center());
     let expected = [f.tab_b.clone(), f.tab_shell.clone()];
-    f.wait_pinned_ids(&expected, "dropping on AGENTS unpins the agent tab");
+    f.wait_pinned_ids(&expected, "dropping on SESSIONS unpins the tab");
 
-    // 4. All terminals are currently pinned (tab_shell is the only terminal):
-    //    TERMINALS is hidden at rest, reveals fallback drop zone while dragging tab_shell,
-    //    and rejects AGENTS while accepting TERMINALS to unpin.
-    assert!(!f.has_bounds("ACTIVE_GROUP_TOGGLE terminals"));
-    let shell_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_shell));
-    let agents_row = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents));
-    f.begin_pointer_drag(shell_bounds.center());
+    // 4. All standalone missions are pinned: MISSIONS is hidden at rest, reveals fallback drop
+    //    zone while dragging a pinned mission, and rejects SESSIONS while accepting MISSIONS.
+    f.pin_node(&f.m_a.clone(), true);
+    f.pin_node(&f.m_b1.clone(), true);
+    f.pin_node(&f.m_b2.clone(), true);
+    f.pin_node(&f.m_recents.clone(), true);
+    assert!(!f.has_bounds("ACTIVE_GROUP_TOGGLE missions"));
+    let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
+    let sessions_row = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents));
+    f.begin_pointer_drag(m_a_bounds.center());
     assert!(
-        f.has_bounds("ACTIVE_EMPTY_SECTION_DROP terminals"),
-        "when all terminals are pinned, dragging a pinned terminal reveals a fallback TERMINALS unpin target"
+        f.has_bounds("ACTIVE_EMPTY_SECTION_DROP missions"),
+        "when all missions are pinned, dragging a pinned mission reveals a fallback MISSIONS unpin target"
     );
-    f.drag_move_to(agents_row.center());
+    f.drag_move_to(sessions_row.center());
     assert!(
-        !f.has_bounds("ACTIVE_SECTION_OUTLINE agents"),
-        "a pinned terminal does not unpin onto AGENTS"
+        !f.has_bounds("ACTIVE_SECTION_OUTLINE sessions"),
+        "a pinned mission does not unpin onto SESSIONS"
     );
-    let term_drop = f.bounds("ACTIVE_EMPTY_SECTION_DROP terminals");
-    f.drag_move_to(term_drop.center());
-    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE terminals"));
-    assert!(f.has_bounds("ACTIVE_SECTION_PILL terminals Unpin"));
-    f.drop_at(term_drop.center());
-    let expected = [f.tab_b.clone()];
+    let missions_drop = f.bounds("ACTIVE_EMPTY_SECTION_DROP missions");
+    f.drag_move_to(missions_drop.center());
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE missions"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL missions Unpin"));
+    f.drop_at(missions_drop.center());
+    let expected = [
+        f.tab_b.clone(),
+        f.tab_shell.clone(),
+        f.m_b1.clone(),
+        f.m_b2.clone(),
+        f.m_recents.clone(),
+    ];
     f.wait_pinned_ids(
         &expected,
-        "dropping on fallback TERMINALS target unpins the terminal",
+        "dropping on fallback MISSIONS target unpins the mission",
     );
-    assert!(f.has_bounds("ACTIVE_GROUP_TOGGLE terminals"));
+    assert!(f.has_bounds("ACTIVE_GROUP_TOGGLE missions"));
+    f.pin_node(&f.m_b1.clone(), false);
+    f.pin_node(&f.m_b2.clone(), false);
+    f.pin_node(&f.m_recents.clone(), false);
+    f.pin_node(&f.tab_shell.clone(), false);
+    f.wait_pinned_ids(&[f.tab_b.clone()], "only tab_b remains pinned");
 
-    // 5. Collapsed AGENTS section still accepts unpin drops on its header.
-    let agents_toggle = f.bounds("ACTIVE_GROUP_TOGGLE agents");
+    // 5. Collapsed SESSIONS section still accepts unpin drops on its header.
+    let sessions_toggle = f.bounds("ACTIVE_GROUP_TOGGLE sessions");
     f.visual
-        .simulate_click(agents_toggle.center(), gpui::Modifiers::default());
+        .simulate_click(sessions_toggle.center(), gpui::Modifiers::default());
     f.visual.run_until_parked();
     f.refresh_ui();
     assert!(!f.has_bounds(&format!("SIDEBAR_ROW active-{}", f.tab_recents)));
     let tab_b_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_b));
-    let collapsed_header = f.bounds("ACTIVE_SECTION agents");
+    let collapsed_header = f.bounds("ACTIVE_SECTION sessions");
     f.begin_pointer_drag(tab_b_bounds.center());
     f.drag_move_to(collapsed_header.center());
-    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
-    assert!(f.has_bounds("ACTIVE_SECTION_PILL agents Unpin"));
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE sessions"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL sessions Unpin"));
     f.drop_at(collapsed_header.center());
-    f.wait_pinned_ids(&[], "dropping onto collapsed AGENTS header unpins tab_b");
+    f.wait_pinned_ids(&[], "dropping onto collapsed SESSIONS header unpins tab_b");
     // 6. Dragging a linked mission into populated PINNED shows "Unlink from <chat>"
     //    on the reorder line, unlinks it, and pins it at the exact dropped index.
     f.pin_node(&f.tab_a.clone(), true);
@@ -4214,17 +4243,18 @@ fn active_link_full_row_in_agents_split_zones_in_pinned_and_option_a1_unlink() {
         "top edge of chat in AGENTS links mission",
     );
 
-    // 2. Linked mission m_a inside AGENTS:
+    // 2. Linked mission m_a inside SESSIONS:
     //    - Hovering over its OWN group shows NO unlink outline and NO link target.
-    //    - Hovering over AGENTS outside its group (e.g. another mission row m_recents) shows
-    //      Option A1 outline + "Unlink from Chat A" pill with zero layout shift.
+    //    - Hovering over MISSIONS (m_recents) shows Option A1 outline + "Unlink from Chat A"
+    //      pill with zero layout shift.
     let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
     let tab_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.tab_a));
     let m_recents_before = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_recents));
     f.begin_pointer_drag(m_a_bounds.center());
     f.drag_move_to(tab_a_bounds.center());
     assert!(
-        !f.has_bounds("ACTIVE_SECTION_OUTLINE agents"),
+        !f.has_bounds("ACTIVE_SECTION_OUTLINE sessions")
+            && !f.has_bounds("ACTIVE_SECTION_OUTLINE missions"),
         "hovering own group must not trigger unlink"
     );
     assert!(
@@ -4232,8 +4262,8 @@ fn active_link_full_row_in_agents_split_zones_in_pinned_and_option_a1_unlink() {
         "own linked chat rejects link drop"
     );
     f.drag_move_to(m_recents_before.center());
-    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
-    assert!(f.has_bounds("ACTIVE_SECTION_PILL agents Unlink from Chat A"));
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE missions"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL missions Unlink from Chat A"));
     assert_eq!(
         f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_recents)),
         m_recents_before,
@@ -4246,7 +4276,7 @@ fn active_link_full_row_in_agents_split_zones_in_pinned_and_option_a1_unlink() {
         Some(&f.proj_a_id.clone()),
         None,
         Some(&f.proj_a_node.clone()),
-        "dropping linked mission on AGENTS unlinks it",
+        "dropping linked mission on MISSIONS unlinks it",
     );
 
     // 3. In PINNED, agent chat tab_b keeps #748's chat_row_zone split:
@@ -4276,13 +4306,13 @@ fn active_link_full_row_in_agents_split_zones_in_pinned_and_option_a1_unlink() {
         "middle of pinned chat moves and links mission",
     );
 
-    // 4. Dragging m-a out of the PINNED group onto AGENTS unlinks it and leaves it unpinned!
+    // 4. Dragging m-a out of the PINNED group onto MISSIONS unlinks it and leaves it unpinned!
     let m_a_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_a));
     let m_recents_bounds = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_recents));
     f.begin_pointer_drag(m_a_bounds.center());
     f.drag_move_to(m_recents_bounds.center());
-    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
-    assert!(f.has_bounds("ACTIVE_SECTION_PILL agents Unlink from Chat B"));
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE missions"));
+    assert!(f.has_bounds("ACTIVE_SECTION_PILL missions Unlink from Chat B"));
     f.drop_at(m_recents_bounds.center());
     f.wait_mission_state(
         "m-a",
@@ -4447,13 +4477,13 @@ fn active_a1_unlink_pill_fits_ordinary_chat_title_at_220px_without_overlap_or_sh
     let m_recents_before = f.bounds(&format!("SIDEBAR_ROW active-{}", f.m_recents));
     f.begin_pointer_drag(m_a_bounds.center());
     f.drag_move_to(m_recents_before.center());
-    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE agents"));
-    let toggle = f.bounds("ACTIVE_GROUP_TOGGLE agents");
-    let pill = f.bounds("ACTIVE_SECTION_PILL agents Unlink from Alpha Chat");
-    let section = f.bounds("ACTIVE_SECTION agents");
+    assert!(f.has_bounds("ACTIVE_SECTION_OUTLINE missions"));
+    let toggle = f.bounds("ACTIVE_GROUP_TOGGLE missions");
+    let pill = f.bounds("ACTIVE_SECTION_PILL missions Unlink from Alpha Chat");
+    let section = f.bounds("ACTIVE_SECTION missions");
     assert!(
         toggle.right() <= pill.left(),
-        "AGENTS toggle ({toggle:?}) and unlink pill ({pill:?}) must not overlap at 220px"
+        "MISSIONS toggle ({toggle:?}) and unlink pill ({pill:?}) must not overlap at 220px"
     );
     assert!(
         pill.right() <= section.right(),
@@ -5516,13 +5546,13 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
         );
         assert!(
             sidebar
-                .active_section_drop("pinned-tab", super::active::ActiveGroup::Agents, cx)
+                .active_section_drop("pinned-tab", super::active::ActiveGroup::Sessions, cx)
                 .is_none(),
             "Unpin rejects when pin is missing"
         );
         assert!(
             sidebar
-                .active_section_drop("m-linked", super::active::ActiveGroup::Agents, cx)
+                .active_section_drop("m-linked", super::active::ActiveGroup::Missions, cx)
                 .is_none(),
             "Unlink rejects when unlinkMission is missing"
         );
@@ -5550,7 +5580,7 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
         );
         assert!(
             sidebar
-                .active_section_drop("pinned-tab", super::active::ActiveGroup::Agents, cx)
+                .active_section_drop("pinned-tab", super::active::ActiveGroup::Sessions, cx)
                 .is_some(),
             "Unpin only needs pin"
         );
@@ -5990,9 +6020,9 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
     visual.update(|window, cx| {
         sidebar.update(cx, |sidebar, cx| {
             let unpin = sidebar
-                .active_section_drop("pinned-tab", super::active::ActiveGroup::Agents, cx)
-                .expect("pinned agent tab can unpin onto AGENTS");
-            sidebar.set_active_drop("pinned-tab", unpin, "active:agents".into(), cx);
+                .active_section_drop("pinned-tab", super::active::ActiveGroup::Sessions, cx)
+                .expect("pinned tab can unpin onto SESSIONS");
+            sidebar.set_active_drop("pinned-tab", unpin, "active:sessions".into(), cx);
             sidebar.commit_sidebar_drop("pinned-tab", window, cx);
         });
     });
@@ -6005,9 +6035,9 @@ fn remote_active_drag_and_cross_project_link_enforce_capability_gates_and_move_b
     visual.update(|window, cx| {
         sidebar.update(cx, |sidebar, cx| {
             let unlink = sidebar
-                .active_section_drop("m-linked", super::active::ActiveGroup::Agents, cx)
-                .expect("linked mission can unlink onto AGENTS");
-            sidebar.set_active_drop("m-linked", unlink, "active:agents".into(), cx);
+                .active_section_drop("m-linked", super::active::ActiveGroup::Missions, cx)
+                .expect("linked mission can unlink onto MISSIONS");
+            sidebar.set_active_drop("m-linked", unlink, "active:missions".into(), cx);
             sidebar.commit_sidebar_drop("m-linked", window, cx);
         });
     });

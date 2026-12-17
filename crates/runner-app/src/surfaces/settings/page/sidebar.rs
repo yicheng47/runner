@@ -135,7 +135,7 @@ pub(crate) fn view_summary_text(view: &SidebarView) -> String {
 struct SamplePreviewItem {
     row: SidebarPreviewRow,
     pinned_order: Option<i64>,
-    is_terminal: bool,
+    is_mission: bool,
     project: Option<(&'static str, &'static str)>,
 }
 
@@ -172,7 +172,7 @@ fn sample_item(id: &str, title: &str, icon: ChatIcon) -> SamplePreviewItem {
             missions: Vec::new(),
         },
         pinned_order: None,
-        is_terminal: false,
+        is_mission: false,
         project: None,
     }
 }
@@ -228,6 +228,7 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
     windows.row.subtitle = Some("runner · fix/1365".into());
     windows.row.live = true;
     windows.row.attention = AttentionState::Working;
+    windows.is_mission = true;
 
     let mut docs = sample_item("sample-docs", "Docs sweep", ChatIcon::for_runtime("codex"));
     docs.project = Some(("sample-proj-runner", "runner"));
@@ -241,7 +242,6 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
     nextest.row.subtitle = Some("runner · feat/1330".into());
     nextest.row.live = true;
     nextest.row.attention = AttentionState::Working;
-    nextest.is_terminal = true;
 
     let items = [frontman, release, epub, windows, docs, nextest];
     let mut pinned = if view.pinned_section {
@@ -281,28 +281,28 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
             }
         }
         PresetKind::Active | PresetKind::AllHosts => {
-            let agents = items
+            let sessions = items
                 .iter()
                 .filter(|i| {
                     !pinned_ids.contains(i.row.id.as_str())
-                        && !i.is_terminal
+                        && !i.is_mission
                         && i.matches_status(view.statuses)
                 })
                 .map(|i| i.row.clone())
                 .collect();
-            let terminals = items
+            let missions = items
                 .iter()
                 .filter(|i| {
                     !pinned_ids.contains(i.row.id.as_str())
-                        && i.is_terminal
+                        && i.is_mission
                         && i.matches_status(view.statuses)
                 })
                 .map(|i| i.row.clone())
                 .collect();
             SidebarPreviewData::Active {
                 pinned: pinned_rows,
-                agents,
-                terminals,
+                sessions,
+                missions,
             }
         }
     }
@@ -1345,10 +1345,10 @@ fn render_preview_data(data: &SidebarPreviewData) -> AnyElement {
     match data {
         SidebarPreviewData::Active {
             pinned,
-            agents,
-            terminals,
+            sessions,
+            missions,
         } => {
-            if pinned.is_empty() && agents.is_empty() && terminals.is_empty() {
+            if pinned.is_empty() && sessions.is_empty() && missions.is_empty() {
                 return div()
                     .px(rems(6. / 16.))
                     .py(rems(4. / 16.))
@@ -1366,21 +1366,21 @@ fn render_preview_data(data: &SidebarPreviewData) -> AnyElement {
                     crate::i18n::text("heading.pinned"),
                     pinned,
                     4,
-                    true,
+                    false,
                     true,
                 ))
                 .children(render_preview_list_section(
-                    "agents",
-                    crate::i18n::text("heading.agents"),
-                    agents,
+                    "sessions",
+                    crate::i18n::text("heading.sessions"),
+                    sessions,
                     4,
                     true,
                     true,
                 ))
                 .children(render_preview_list_section(
-                    "terminals",
-                    crate::i18n::text("heading.terminals"),
-                    terminals,
+                    "missions",
+                    crate::i18n::text("heading.missions"),
+                    missions,
                     3,
                     true,
                     true,

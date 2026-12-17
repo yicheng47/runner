@@ -431,6 +431,70 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
 }
 
 #[test]
+fn saved_0_22_projects_settings_load_as_workspace_without_resetting_selections() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ui-settings.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "sidebar": {
+                "current": {"view": "projects"},
+                "lastView": "projects",
+                "views": [
+                    {
+                        "preset": "active",
+                        "enabled": true,
+                        "pinnedSection": true,
+                        "statuses": {"running": true, "attention": true, "stopped": true}
+                    },
+                    {
+                        "preset": "projects",
+                        "enabled": true,
+                        "pinnedSection": false,
+                        "statuses": {"running": true, "attention": false, "stopped": false}
+                    }
+                ]
+            },
+            "sidebarCollapsedProjects": ["proj-folded"],
+            "sidebarCollapsedActiveGroups": ["agents", "terminals"]
+        }"#,
+    )
+    .unwrap();
+
+    let loaded = AppSettings::load(&path).unwrap();
+    assert_eq!(
+        loaded.sidebar.current,
+        SidebarSelection::View(PresetKind::Projects)
+    );
+    assert_eq!(loaded.sidebar.last_view, PresetKind::Projects);
+    assert_eq!(PresetKind::Projects.key(), "projects");
+    assert_eq!(PresetKind::Projects.label(), "Workspace");
+    assert_eq!(PresetKind::Projects.icon(), "panels-top-left.svg");
+    assert_eq!(
+        loaded
+            .sidebar
+            .phase_1a_views()
+            .map(|view| view.preset)
+            .collect::<Vec<_>>(),
+        vec![PresetKind::Active, PresetKind::Projects]
+    );
+    let workspace = loaded.sidebar.view(PresetKind::Projects);
+    assert!(!workspace.pinned_section);
+    assert_eq!(
+        workspace.statuses,
+        StatusFlags {
+            running: true,
+            attention: false,
+            stopped: false,
+        }
+    );
+    assert!(loaded.sidebar_collapsed_projects.contains("proj-folded"));
+    // Old Agents/Terminals folds never collapse the new Sessions/Missions headings.
+    assert!(!loaded.sidebar_collapsed_active_groups.contains("sessions"));
+    assert!(!loaded.sidebar_collapsed_active_groups.contains("missions"));
+}
+
+#[test]
 fn list_page_sizes_default_and_persist_independently() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("ui-settings.json");

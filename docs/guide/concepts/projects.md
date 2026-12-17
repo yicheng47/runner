@@ -2,7 +2,7 @@
 
 A project groups chats and missions in the left sidebar, with an optional default working directory. Bind a project to a folder when you work in one repository repeatedly, or leave the directory blank to organize a topic, research thread, or multi-repo effort like a folder.
 
-The left sidebar defaults to Projects. The list-filter button beside Search switches to Active, which gathers running chats and terminals, missions with live members, and work needing attention across projects; switching views preserves your project organization.
+The left sidebar defaults to **Workspace**, where **PROJECTS** sits alongside **PINNED** and **RECENTS**. Switch to **Active** to gather running sessions, standalone missions and work needing attention across projects; switching views preserves your project organization.
 
 Click **+** beside **PROJECTS** in the left sidebar—or run **New project** from the command palette (**⇧⌘P** / **Ctrl+Shift+P**)—to add a project inline at the end of the **PROJECTS** list. Type a name and press **Enter** to create a project with no default directory, or click **Browse** (or press **Tab** then **Space**) to attach a directory; picking a folder while the name is blank fills the folder name automatically, and **×** clears it back to optional. On a remote computer, **Browse** opens the remote folder picker. Right-click or click **⋯** on any project and choose **Edit project** to update its name or default directory in place; bound projects also show their path at the top of the **⋯** menu and in their row tooltip. New chats and missions started in a bound project use its directory, and you can still supply a different working directory when starting work.
 

@@ -526,8 +526,8 @@ impl Sidebar {
         })
     }
 
-    /// What dropping `dragged_id` onto an Active section (`AGENTS`/`TERMINALS`)
-    /// does: unlinking a linked mission onto `AGENTS`, or unpinning a pinned
+    /// What dropping `dragged_id` onto an Active section (`SESSIONS`/`MISSIONS`)
+    /// does: unlinking a linked mission onto `MISSIONS`, or unpinning a pinned
     /// row onto its matching section (#1588, Option A1).
     pub(super) fn active_section_drop(
         &self,
@@ -543,7 +543,7 @@ impl Sidebar {
         let row = rows.iter().find(|row| row.node().id == dragged_id)?;
         let groups = super::link::LinkGroups::of(&rows);
 
-        if group == super::active::ActiveGroup::Agents {
+        if group == super::active::ActiveGroup::Missions {
             if let SidebarRow::Mission { node, summary, .. } = row {
                 if groups.head(&node.id).is_some() {
                     if !self.front_page.supports(&["unlinkMission"]) {
@@ -874,12 +874,7 @@ impl Sidebar {
                 let tabs = TabSet::from_rows(&self.app_store.read(cx).nodes);
                 self.resolved_active_projection_for_tabs(&tabs, &view, cx)
             };
-            projection
-                .pinned
-                .into_iter()
-                .chain(projection.rows)
-                .map(|row| row.source)
-                .collect::<Vec<_>>()
+            projection.all_sources()
         } else {
             self.projected_projects_rows(&view, cx)
         };

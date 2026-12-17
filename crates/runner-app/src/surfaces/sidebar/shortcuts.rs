@@ -102,46 +102,30 @@ impl Sidebar {
             };
             let push_section =
                 |walk: &mut Vec<crate::surfaces::sidebar::logic::VisibleSidebarRow>,
-                 section_rows: &[super::active::ActiveSidebarRow],
-                 filter_group: Option<super::active::ActiveGroup>| {
-                    let sources = section_rows
-                        .iter()
-                        .map(|row| row.source.clone())
-                        .collect::<Vec<_>>();
-                    let groups = super::link::LinkGroups::of(&sources);
-                    for row in section_rows
-                        .iter()
-                        .filter(|row| filter_group.is_none_or(|group| row.group() == group))
-                    {
-                        if groups.head(&row.source.node().id).is_some() {
+                 items: &[super::active::ActiveGroupItem]| {
+                    for item in items {
+                        walk.push(activatable(&item.head));
+                        if collapsed_links.contains(&item.head.source.node().id) {
                             continue;
                         }
-                        walk.push(activatable(row));
-                        if collapsed_links.contains(&row.source.node().id) {
-                            continue;
-                        }
-                        for id in groups.missions(&row.source.node().id) {
-                            if let Some(child) =
-                                section_rows.iter().find(|row| &row.source.node().id == id)
-                            {
-                                walk.push(activatable(child));
-                            }
+                        for child in &item.missions {
+                            walk.push(activatable(child));
                         }
                     }
                 };
             // Each heading in the order it draws, a group's missions under its chat.
             let mut walk = Vec::new();
             if !projection.pinned.is_empty() && !collapsed.contains("pinned") {
-                push_section(&mut walk, &projection.pinned, None);
+                push_section(&mut walk, &projection.pinned);
             }
             for group in [
-                super::active::ActiveGroup::Agents,
-                super::active::ActiveGroup::Terminals,
+                super::active::ActiveGroup::Sessions,
+                super::active::ActiveGroup::Missions,
             ] {
                 if collapsed.contains(group.key()) {
                     continue;
                 }
-                push_section(&mut walk, &projection.rows, Some(group));
+                push_section(&mut walk, projection.items(group));
             }
             walk
         } else {
