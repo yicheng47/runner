@@ -11,13 +11,14 @@ Snapshot for 2026-12-17. See [GitHub milestones](https://github.com/yicheng47/ru
 
 ## Release plan
 
-Of 108 open issues, 33 have a milestone, 74 are in the [backlog](#backlog) and one awaits triage ([#1738](https://github.com/yicheng47/runner/issues/1738)). None carries the `release-blocker` label. Each milestone has a main theme. Supporting work can ship in patches after the first release.
+Of 109 open issues, 35 have a milestone, 73 are in the [backlog](#backlog) and one awaits triage ([#1738](https://github.com/yicheng47/runner/issues/1738)). None carries the `release-blocker` label. Each milestone has a main theme. Supporting work can ship in patches after the first release.
 
 | Milestone | Focus | Goal | Open issues |
 | --- | --- | --- | ---: |
 | [0.22](https://github.com/yicheng47/runner/milestone/18) | **Remote control and agent coordination** | Work across computers, let agents exchange messages and alert the operator when a mission stalls. | 31 |
 | [0.23](https://github.com/yicheng47/runner/milestone/19) | **Uninterrupted sessions** ([#1136](https://github.com/yicheng47/runner/issues/1136)) | Keep the same agents, shells and commands running through Runner updates and `runnerd` crashes. Local and remote clients reconnect without replaying input. | 1 |
 | [0.24](https://github.com/yicheng47/runner/milestone/20) | **Persistent context for roles and crews** ([#1418](https://github.com/yicheng47/runner/issues/1418)) | Carry useful context into a new chat or mission across runtimes. Decide what belongs to a role, crew or project and how users inspect, update and clear it. | 1 |
+| [0.25](https://github.com/yicheng47/runner/milestone/21) | **Passive analytics for chats and missions** ([#1759](https://github.com/yicheng47/runner/issues/1759)) | Compare activity, questions, response times, failures and [token use](https://github.com/yicheng47/runner/issues/630) from everyday work. Keep measurements on the host and let people inspect the runs behind each comparison. | 2 |
 
 ### Remaining work in 0.22.x
 
@@ -29,6 +30,8 @@ Of 108 open issues, 33 have a milestone, 74 are in the [backlog](#backlog) and o
 ### Milestone changes
 
 On 2026-12-17, [0.21](https://github.com/yicheng47/runner/milestone/13) closed with all 30 issues complete. Agent coordination joined 0.22. Custom art and character packs ([#1558](https://github.com/yicheng47/runner/issues/1558)) closed as not planned, freeing 0.23 for uninterrupted sessions. Persistent role and crew context moved to 0.24.
+
+Also on 2026-12-17, [0.25](https://github.com/yicheng47/runner/milestone/21) opened for [passive analytics](product/vision.md#410-passive-analytics-planned). The token ledger ([#630](https://github.com/yicheng47/runner/issues/630)) moved out of the backlog with a narrower scope. Runner will count tokens automatically per session and mission where supported. Task replay and manual scoring are outside the milestone.
 
 <details>
 <summary>Earlier milestone changes</summary>
@@ -77,7 +80,7 @@ New runtimes follow the [integration checklist](./arch/runtime-integration.md). 
 
 ## Backlog
 
-The [backlog](https://github.com/yicheng47/runner/issues?q=is%3Aissue%20state%3Aopen%20label%3Abacklog) holds issues without a release commitment, including the token ledger ([#630](https://github.com/yicheng47/runner/issues/630)). Each open issue should have a milestone or the `backlog` label. The issue records scope and priority until development starts and the feature gets a spec.
+The [backlog](https://github.com/yicheng47/runner/issues?q=is%3Aissue%20state%3Aopen%20label%3Abacklog) holds issues without a release commitment. Each open issue should have a milestone or the `backlog` label. The issue records scope and priority until development starts and the feature gets a spec.
 
 ## Releases
 

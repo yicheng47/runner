@@ -111,6 +111,14 @@ The user-facing surfaces, described by the value they deliver, not by their impl
 - **One way in.** The MCP integration — the `runner-mcp` bridge and the entries Runner wrote into each agent's config — was removed in 0.11.0, the release that shipped the CLI; mission coordination has one CLI surface. The internal optional Codex status helper is separate from this retired workspace API. The CLI uses the same `runnerd.sock` client protocol as the app, with typed requests and pushed mission events. The old MCP endpoint remains only as an accept-and-close guard against a 0.12 app replacing the daemon. Settings → MCP remains as the catalog of the user's own servers.
 - `runnerd` owns state; the app and CLI are local clients. Planned [web remote control](https://github.com/yicheng47/runner/issues/836) adds host enrollment, an outbound relay connection and a versioned encrypted client protocol. A person first reaches existing sessions from a desktop or phone browser; the [iOS companion](https://github.com/yicheng47/runner/issues/912) reuses that foundation, followed by [desktop-to-desktop SSH](https://github.com/yicheng47/runner/issues/808). The relay cannot read session traffic, and rejecting a remote client must leave the host's agents running.
 
+### 4.10 Passive analytics (planned)
+
+When choosing a crew for a project, you should be able to look back at similar work. How often did each crew need your input? How long did questions go unanswered? [Analytics](https://github.com/yicheng47/runner/issues/1759) will use ordinary chats and missions to answer these questions without asking you to replay tasks or score results.
+
+Compare activity, session failures and [token use](https://github.com/yicheng47/runner/issues/630) by project, period, role, crew, runtime, model or effort. Each comparison should show how many runs contributed, identify missing data and let you open the underlying runs. If Runner cannot tell who answered a question, it should show the question count and leave human involvement unknown. A mission settling or being archived says nothing about whether the work passed review.
+
+Measurements stay on the host, separate from the anonymous install heartbeat. Analytics should keep counts and timings without copying prompts, messages or terminal output. Subscription limits and remaining credits stay in Usage.
+
 ## 5. The demo loop
 
 The concrete user flow the product must support end-to-end:
@@ -135,7 +143,7 @@ These are intentionally out of scope — they belong to a different product or a
 - Automatically sharing entire mission histories across sessions. [Role and crew context](https://github.com/yicheng47/runner/issues/1418) will define which working context users can carry forward.
 - A distributed coordination bus. The shipped daemon owns local sessions. Browser access, the iOS companion and desktop-to-desktop SSH are separate planned remote tracks; the mission bus remains host-local.
 - Sandboxing beyond the child process's own permissions.
-- Observability dashboards. The unscheduled token ledger ([#630](https://github.com/yicheng47/runner/issues/630)) proposes per-session tokens and subscription quota; it has not shipped.
+- General-purpose observability dashboards and automatic quality scores. [Passive analytics](#410-passive-analytics-planned) focuses on the person's own chats and missions.
 - Marketplace of roles.
 - Multi-human collaboration on the same mission.
 - Thread/fact primitives for mission coordination.
