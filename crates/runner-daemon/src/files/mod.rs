@@ -716,6 +716,31 @@ pub(crate) mod fixture {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    pub fn bounded_git(dir: &Path, args: &[&str]) -> String {
+        let git = Git::find(std::env::var("PATH").unwrap_or_default()).expect("git on PATH");
+        let mut command = git.command(dir);
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "user.name=Runner",
+                "-c",
+                "user.email=runner@example.com",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args);
+        let output = git
+            .run_command(dir, args[0], command)
+            .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", dir.display()));
+        assert!(
+            output.status.success(),
+            "git {args:?} in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
     pub struct Repo {
         pub dir: tempfile::TempDir,
         pub git: Git,

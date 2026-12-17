@@ -1,4 +1,4 @@
-use crate::files::fixture::git;
+use crate::files::fixture::bounded_git as git;
 use crate::model::SessionStatus;
 use crate::ops::{mission, project, session};
 use crate::repo;
@@ -168,6 +168,17 @@ fn wait_mission_spawns(core: &AppCore, mission_id: &str) {
     );
 }
 
+fn stop_single_slot_mission(core: &AppCore, mission_id: &str) {
+    // Stop cancels pending spawns without waiting for them and leaves the watcher mounted.
+    wait_mission_spawns(core, mission_id);
+    assert_eq!(core.sessions.live_session_ids().len(), 1);
+    crate::daemon::block_on(mission::mission_stop_impl(core, mission_id.to_owned())).unwrap();
+    assert!(core.sessions.live_session_ids().is_empty());
+    core.buses.unmount(mission_id);
+    core.routers.unregister(mission_id);
+    core.sessions.drain_terminal_workers();
+}
+
 #[test]
 fn git_aware_project_membership_and_precedence_across_chat_terminal_and_mission() {
     let root = tempfile::Builder::new()
@@ -325,7 +336,7 @@ fn git_aware_project_membership_and_precedence_across_chat_terminal_and_mission(
         started.mission.project_id.as_deref(),
         Some(main_project.id.as_str())
     );
-    crate::daemon::block_on(mission::mission_stop_impl(&core, started.mission.id)).unwrap();
+    stop_single_slot_mission(&core, &started.mission.id);
 }
 
 #[test]
@@ -462,7 +473,7 @@ fn create_and_start_idempotent_failed_add_and_spawn_failure_retention() {
     ));
     session::session_kill(&core, &shell.id).unwrap();
 
-    // Mission create-and-start with retry reusing the same worktree.
+    // Mission create-and-start.
     let expected_mission_wt = normalize_checkout_path(&main_repo)
         .join(".worktrees")
         .join("feat-mission-wt");
@@ -489,7 +500,7 @@ fn create_and_start_idempotent_failed_add_and_spawn_failure_retention() {
         Path::new(m1.mission.cwd.as_deref().unwrap()),
         &expected_mission_wt
     ));
-    crate::daemon::block_on(mission::mission_stop_impl(&core, m1.mission.id)).unwrap();
+    stop_single_slot_mission(&core, &m1.mission.id);
 
     // Spawn failure after add keeps the newly created worktree.
     let fail_app = root.path().join("app-data-fail");
@@ -655,6 +666,7 @@ fn restore_unarchive_resume_restart_add_role_and_boot_resume_on_missing_worktree
         None,
     ))
     .unwrap();
+    wait_mission_spawns(&core, &started.mission.id);
     let mission_wt = normalize_checkout_path(&main_repo)
         .join(".worktrees")
         .join("feat-mission-rec");
@@ -775,6 +787,7 @@ fn restore_unarchive_resume_restart_add_role_and_boot_resume_on_missing_worktree
         },
     )
     .unwrap();
+    wait_mission_spawns(&core, &started.mission.id);
     assert!(mission_wt.is_dir());
 
     // Archive chat & mission, remove worktrees, then test `session_unarchive` and `mission_unarchive_impl`.
@@ -1082,7 +1095,7 @@ fn worktree_remove_synchronizes_with_concurrent_starts_and_unarchive() {
             .join(".worktrees")
             .join("feat-race-mission");
         assert!(mwt.is_dir());
-        crate::daemon::block_on(mission::mission_stop_impl(&core, started.mission.id)).unwrap();
+        stop_single_slot_mission(&core, &started.mission.id);
     }
 }
 
