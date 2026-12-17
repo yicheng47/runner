@@ -592,6 +592,57 @@ record!(Session {
     stopped_at
 });
 variant!(SessionActivityState => Self::Busy);
+variant!(SessionCaller => Self::Mission {
+    mission_id: Sample::sample(),
+    handle: Sample::sample(),
+    session_id: Sample::sample(),
+});
+variant!(SessionKind => Self::Member);
+record!(SessionListFilter {
+    live,
+    project,
+    mission,
+    tab,
+    search
+});
+record!(ScopedSessionEntry {
+    session_id,
+    status,
+    kind,
+    title,
+    runtime,
+    project_id,
+    tab_id,
+    pane_id,
+    mission_id,
+    handle
+});
+record!(SessionTarget {
+    session_id,
+    started_at
+});
+variant!(SessionCaptureFormat => Self::Plain);
+variant!(SessionCaptureScreen => Self::Primary);
+record!(SessionCaptureArgs {
+    caller,
+    session_id,
+    started_at,
+    history,
+    lines,
+    format,
+    trim,
+    unwrap
+});
+record!(SessionCaptureOutput {
+    session_id,
+    screen,
+    cols,
+    rows,
+    history_rows,
+    format,
+    content
+});
+variant!(SessionOpError => Self::Usage(Sample::sample()));
 record!(SessionRow {
     role_handle,
     session,

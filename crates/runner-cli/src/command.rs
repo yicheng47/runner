@@ -75,12 +75,16 @@ pub fn run(cli: Cli) -> i32 {
         return code;
     }
     let session = env::session_id();
-    if let Err(error) = validate_remote_with(&cli, &context, runner_cli::client::mission_title)
-        .and_then(|()| match &cli.command {
-            Command::Mission { command } => require_chat(command, session.as_deref()),
-            _ => Ok(()),
-        })
-    {
+    if let Err(error) = validate_remote_with(
+        &cli,
+        &context,
+        session.as_deref(),
+        runner_cli::client::mission_title,
+    )
+    .and_then(|()| match &cli.command {
+        Command::Mission { command } => require_chat(command, session.as_deref()),
+        _ => Ok(()),
+    }) {
         eprintln!("{}", error.message);
         return error.code;
     }
@@ -96,9 +100,10 @@ pub fn run(cli: Cli) -> i32 {
     };
     let code = match runtime.block_on(run_remote(&cli, &context, session.as_deref())) {
         Ok(CommandOutcome::Output { response, code }) => {
-            let response = postprocess_response(&cli, response);
-            output::print(&response, cli.json, cli.quiet, output_view(&cli.command));
-            code
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            let mut err = std::io::stderr();
+            emit_output(&cli, response, code, &mut out, &mut err)
         }
         Ok(CommandOutcome::Done) => 0,
         Err(error) => {
@@ -108,6 +113,29 @@ pub fn run(cli: Cli) -> i32 {
     };
     finish_runtime(runtime);
     code
+}
+
+fn emit_output(
+    cli: &Cli,
+    response: ToolResponse,
+    code: i32,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+) -> i32 {
+    let response = postprocess_response(cli, response);
+    match output::write_output(
+        stdout,
+        &response,
+        cli.json,
+        cli.quiet,
+        output_view(&cli.command),
+    ) {
+        Ok(()) => code,
+        Err(error) => {
+            let _ = writeln!(stderr, "runner: failed to write output: {error}");
+            1
+        }
+    }
 }
 
 fn finish_runtime(runtime: tokio::runtime::Runtime) {
@@ -238,14 +266,21 @@ fn cross_mission_error(
 
 #[cfg(test)]
 fn validate_remote(cli: &Cli, context: &BusContext) -> Result<(), CliError> {
-    validate_remote_with(cli, context, |_| None)
+    validate_remote_with(cli, context, None, |_| None)
 }
 
 fn validate_remote_with(
     cli: &Cli,
     context: &BusContext,
+    session: Option<&str>,
     lookup_title: impl FnOnce(&str) -> Option<String>,
 ) -> Result<(), CliError> {
+    if let BusContext::Partial { missing } = context {
+        return Err(CliError::usage(format!(
+            "runner: missing required env var(s): {}",
+            missing.join(", ")
+        )));
+    }
     if let Some((command, action, mission)) = cross_mission_write(cli, context) {
         let title = lookup_title(&mission.mission_id);
         return Err(cross_mission_error(
@@ -443,6 +478,9 @@ fn validate_remote_with(
                 "runner: a mission reference is required outside a mission",
             ))
         }
+        Command::Session { command } => {
+            validate_session_command(command, cli.quiet, context, session)
+        }
         _ => Ok(()),
     }
 }
@@ -522,7 +560,7 @@ async fn run_connected(
         Command::Crew { command } => run_crew(client, command).await,
         Command::Mission { command } => run_mission(client, command, context, session).await,
         Command::Chat { command } => run_chat(client, command).await,
-        Command::Session { command } => run_session(client, command).await,
+        Command::Session { command } => run_session(client, command, context, session).await,
         Command::Msg { command } => run_msg(client, command, context).await,
         Command::Signal {
             r#type,

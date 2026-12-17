@@ -28,28 +28,43 @@ pub enum View {
     MissionLink,
     MissionFeed,
     SessionList,
+    FilteredSessionList,
+    SessionCapture,
     SessionShow,
     SessionArchive,
     RoleChange(&'static str),
     Confirmation(&'static str),
 }
 
-pub fn print(response: &ToolResponse, json: bool, quiet: bool, view: View) {
+pub(crate) fn write_output(
+    writer: &mut impl std::io::Write,
+    response: &ToolResponse,
+    json: bool,
+    quiet: bool,
+    view: View,
+) -> std::io::Result<()> {
     if let Some(lines) = machine_lines(response, json, quiet, view) {
         for line in lines {
-            println!("{line}");
+            writeln!(writer, "{line}")?;
         }
-        return;
+        return writer.flush();
+    }
+    if matches!(view, View::SessionCapture) {
+        if let Some(content) = response.value.get("content").and_then(Value::as_str) {
+            writer.write_all(content.as_bytes())?;
+            return writer.flush();
+        }
     }
     if matches!(view, View::TemplateExport { to_file: false }) {
         if let Some(toml) = response.value.get("toml").and_then(Value::as_str) {
-            print!("{toml}");
-            return;
+            writer.write_all(toml.as_bytes())?;
+            return writer.flush();
         }
     }
     for line in render_default(view, &response.value) {
-        println!("{line}");
+        writeln!(writer, "{line}")?;
     }
+    writer.flush()
 }
 
 fn machine_lines(
@@ -141,6 +156,8 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
         View::MissionLink => render_mission_link(value),
         View::MissionFeed => render_mission_feed(value),
         View::SessionList => render_session_list(value),
+        View::FilteredSessionList => render_filtered_session_list(value),
+        View::SessionCapture => vec![text(value.get("content"))],
         View::SessionShow => render_session_show(value),
         View::SessionArchive => render_session_archive(value),
         View::RoleChange(action) => vec![format!("{action} {}", cell(value.get("handle")))],
@@ -850,6 +867,46 @@ fn render_session_list(value: &Value) -> Vec<String> {
         &[
             "ID", "RUNTIME", "ROLE", "TITLE", "STATUS", "ACTIVITY", "CWD",
         ],
+        rows,
+    )
+}
+
+fn render_filtered_session_list(value: &Value) -> Vec<String> {
+    let rows = array(value)
+        .iter()
+        .map(|row| {
+            let title = row
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let handle = row
+                .get("handle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let label = match (handle, title) {
+                (Some(h), Some(t)) => Value::String(format!("{h} — {t}")),
+                (None, Some(t)) => Value::String(t.to_owned()),
+                (Some(h), None) => Value::String(h.to_owned()),
+                (None, None) => Value::Null,
+            };
+            let scope = row
+                .get("tab_id")
+                .filter(|value| !value.is_null())
+                .or_else(|| row.get("mission_id").filter(|value| !value.is_null()));
+            vec![
+                cell(row.get("session_id")),
+                cell(row.get("status")),
+                cell(row.get("kind")),
+                cell(Some(&label)),
+                cell(row.get("project_id")),
+                cell(scope),
+            ]
+        })
+        .collect();
+    table(
+        &["ID", "STATUS", "KIND", "TITLE", "PROJECT", "TAB / MISSION"],
         rows,
     )
 }
@@ -1663,6 +1720,182 @@ mod tests {
             ),
             vec!["Deleted project project-fixture"]
         );
+    }
+
+    #[test]
+    fn filtered_session_list_and_capture_views_match_spec() {
+        let rows = json!([
+            {
+                "session_id": "01CHAT",
+                "status": "running",
+                "kind": "chat",
+                "title": "Fix parser",
+                "runtime": "codex",
+                "project_id": "proj-1",
+                "tab_id": "tab-1",
+                "pane_id": "p1",
+                "mission_id": null,
+                "handle": null
+            },
+            {
+                "session_id": "01MEM",
+                "status": "running",
+                "kind": "member",
+                "title": null,
+                "runtime": "claude-code",
+                "project_id": "proj-1",
+                "tab_id": null,
+                "pane_id": null,
+                "mission_id": "m-1",
+                "handle": "reviewer"
+            },
+            {
+                "session_id": "01SHELL",
+                "status": "running",
+                "kind": "shell",
+                "title": "zsh",
+                "runtime": "shell",
+                "project_id": null,
+                "tab_id": null,
+                "pane_id": null,
+                "mission_id": "m-1",
+                "handle": null
+            }
+        ]);
+        let table_lines = render_default(View::FilteredSessionList, &rows);
+        assert_eq!(
+            table_lines,
+            vec![
+                "ID       STATUS   KIND    TITLE       PROJECT  TAB / MISSION",
+                "01CHAT   running  chat    Fix parser  proj-1   tab-1",
+                "01MEM    running  member  reviewer    proj-1   m-1",
+                "01SHELL  running  shell   zsh         -        m-1",
+            ]
+        );
+        let list_response = ToolResponse {
+            raw_json: rows.to_string(),
+            value: rows,
+        };
+        assert_eq!(
+            machine_lines(&list_response, false, true, View::FilteredSessionList).unwrap(),
+            vec!["01CHAT", "01MEM", "01SHELL"]
+        );
+        assert!(render_default(View::FilteredSessionList, &json!([])).is_empty());
+
+        // Plain capture writes raw bytes directly with no added newline.
+        let cap_val = json!({
+            "session_id": "01CHAT",
+            "screen": "primary",
+            "cols": 80,
+            "rows": 24,
+            "history_rows": 0,
+            "format": "plain",
+            "content": "line 1\nline 2"
+        });
+        let cap_resp = ToolResponse {
+            raw_json: cap_val.to_string(),
+            value: cap_val,
+        };
+        let mut plain_out = FlushTrackingWriter::default();
+        write_output(
+            &mut plain_out,
+            &cap_resp,
+            false,
+            false,
+            View::SessionCapture,
+        )
+        .unwrap();
+        assert_eq!(plain_out.bytes, b"line 1\nline 2");
+        assert_eq!(plain_out.flushes, 1);
+
+        // Empty screen writes zero bytes.
+        let empty_val = json!({
+            "session_id": "01CHAT",
+            "screen": "primary",
+            "cols": 80,
+            "rows": 24,
+            "history_rows": 0,
+            "format": "plain",
+            "content": ""
+        });
+        let empty_resp = ToolResponse {
+            raw_json: empty_val.to_string(),
+            value: empty_val,
+        };
+        let mut empty_out = FlushTrackingWriter::default();
+        write_output(
+            &mut empty_out,
+            &empty_resp,
+            false,
+            false,
+            View::SessionCapture,
+        )
+        .unwrap();
+        assert!(empty_out.bytes.is_empty());
+
+        // --json writes one JSON line.
+        let mut json_out = FlushTrackingWriter::default();
+        write_output(&mut json_out, &cap_resp, true, false, View::SessionCapture).unwrap();
+        let parsed: Value = serde_json::from_slice(&json_out.bytes).unwrap();
+        assert_eq!(parsed["content"], "line 1\nline 2");
+        assert_eq!(parsed["screen"], "primary");
+
+        // Failing writer and failing flush both propagate io::Error without leaking content.
+        struct FailingWriter {
+            fail_on_write: bool,
+            fail_on_flush: bool,
+        }
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_on_write {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "disk full",
+                    ))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_on_flush {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "broken pipe",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        for (json_mode, view) in [
+            (false, View::SessionCapture),
+            (true, View::SessionCapture),
+            (false, View::FilteredSessionList),
+        ] {
+            let payload = if matches!(view, View::SessionCapture) {
+                &cap_resp
+            } else {
+                &list_response
+            };
+            let mut fail_write = FailingWriter {
+                fail_on_write: true,
+                fail_on_flush: false,
+            };
+            let write_err =
+                write_output(&mut fail_write, payload, json_mode, false, view).unwrap_err();
+            assert_eq!(write_err.kind(), std::io::ErrorKind::WriteZero);
+            assert!(!write_err.to_string().contains("line 1"));
+
+            let mut fail_flush = FailingWriter {
+                fail_on_write: false,
+                fail_on_flush: true,
+            };
+            let flush_err =
+                write_output(&mut fail_flush, payload, json_mode, false, view).unwrap_err();
+            assert_eq!(flush_err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(!flush_err.to_string().contains("line 1"));
+        }
     }
 }
 

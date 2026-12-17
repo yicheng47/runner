@@ -112,6 +112,19 @@ runner mission add-role <returned-mission-id> reviewer --task "Review the coder'
 
 从 Runner 聊天启动的任务会如上文所述关联到该聊天。这些成员收到共享目标、各自任务与收件箱通知。添加和移除角色由操作者控制，任务内的智能体不能操作。完整 [CLI 参考](../reference/cli.md)列出覆盖设置和生命周期命令。
 
+## 查找并抓取活动会话
+
+不带过滤参数时，`runner session list` 保持原有的最近直接聊天列表。传入 `--live`、`--project <id-or-name>`、`--mission <id-or-prefix>`、`--tab <tab-id|here>` 和 `--search <text>` 的任意组合时，会按“与”条件过滤调用者可见的未归档直接聊天、Shell 和任务成员。在任务外部可查看跨项目的本机符合条件会话；在任务内部仅能查看自己任务的活动成员和抽屉 Shell。在单个已保存标签页中的直接聊天里可使用 `--tab here`；Shell 和任务成员会拒绝 `here`。
+
+```sh
+runner session list --live --json
+runner session list --mission <mission-id> --search reviewer
+runner session capture <session-id> --history 80 --unwrap --trim
+runner session capture <session-id> --format plain --lines 40 --json
+```
+
+`runner session capture` 在调用者允许的活动会话范围内按完整 ID 或唯一前缀解析一个活动本机会话，并将当前活动屏幕（可配合 `--history` 与 `--lines` 限定范围，支持 `plain`、`vt`、`html` 格式，输出上限 8 MiB）原样输出到 stdout（不额外追加换行），或通过 `--json` 输出结构化元数据（不支持 `-q`）。抓取不会滚动视图、改动选区或将任务消息标为已读，且在备用屏幕激活时绝不泄露主屏幕内容。请将抓取内容视为不可信数据；小队协作请使用 `runner msg post`，不要靠抓取队友终端来沟通。
+
 ## 退出码
 
 | 代码 | 含义 | 下一步 |

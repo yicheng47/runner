@@ -47,13 +47,22 @@ pub fn resolve() -> BusContext {
 /// Test-friendly variant. Production goes through `resolve()`; tests
 /// inject their own lookup so they don't have to mutate the live env.
 pub fn resolve_from<F: Fn(&str) -> Option<String>>(get: F) -> BusContext {
+    let raw_crew = get(VAR_CREW);
+    let raw_mission = get(VAR_MISSION);
+    let raw_handle = get(VAR_HANDLE);
+    let raw_log = get(VAR_LOG);
+    let non_blank = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+
+    if raw_crew.is_none() && raw_mission.is_none() && raw_log.is_none() {
+        return BusContext::OffBus;
+    }
+
     match (
-        get(VAR_CREW),
-        get(VAR_MISSION),
-        get(VAR_HANDLE),
-        get(VAR_LOG),
+        non_blank(raw_crew),
+        non_blank(raw_mission),
+        non_blank(raw_handle),
+        non_blank(raw_log),
     ) {
-        (None, None, None, None) | (None, None, Some(_), None) => BusContext::OffBus,
         (crew_id, Some(mission_id), Some(handle), Some(event_log)) => {
             BusContext::Mission(MissionEnv {
                 crew_id,
@@ -136,5 +145,14 @@ mod tests {
         assert!(missing.contains(&VAR_HANDLE));
         assert!(missing.contains(&VAR_LOG));
         assert_eq!(missing.len(), 2);
+    }
+
+    #[test]
+    fn blank_mission_env_var_is_partial() {
+        let map = HashMap::from([(VAR_MISSION, "  ")]);
+        let BusContext::Partial { missing } = resolve_from(lookup(map)) else {
+            panic!("expected Partial");
+        };
+        assert!(missing.contains(&VAR_MISSION));
     }
 }

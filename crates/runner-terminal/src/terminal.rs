@@ -19,7 +19,10 @@ pub mod find;
 mod links;
 mod model;
 pub use links::{FileLinkContext, LinkTarget, TerminalLink};
-pub use model::{ClipboardTarget, ModelOptions, TerminalHost, TerminalModel, MAX_CLIPBOARD_BYTES};
+pub use model::{
+    CaptureError, CaptureFormat, CaptureOptions, CaptureScreen, CapturedTerminal, ClipboardTarget,
+    ModelOptions, TerminalHost, TerminalModel, MAX_CLIPBOARD_BYTES,
+};
 
 #[cfg(any(test, windows))]
 use links::strip_drive_slash;

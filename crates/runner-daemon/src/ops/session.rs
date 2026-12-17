@@ -2001,6 +2001,9 @@ pub fn session_list_with_activity(state: &AppCore) -> Result<Vec<serde_json::Val
         .collect())
 }
 
+mod pane_io;
+pub use pane_io::{session_capture, session_list_scoped, session_resolve_live};
+
 #[cfg(test)]
 mod tests;
 

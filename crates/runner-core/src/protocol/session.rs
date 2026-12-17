@@ -183,3 +183,114 @@ pub struct StartDirectSessionArgs {
     #[serde(default)]
     pub initial_prompt: Option<String>,
 }
+
+/// Maximum formatted byte length returned by `runner session capture`.
+pub const CAPTURE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionCaller {
+    Operator {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    Mission {
+        mission_id: String,
+        handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionKind {
+    Chat,
+    Shell,
+    Member,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListFilter {
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSessionEntry {
+    pub session_id: String,
+    pub status: SessionStatus,
+    pub kind: SessionKind,
+    pub title: Option<String>,
+    pub runtime: String,
+    pub project_id: Option<String>,
+    pub tab_id: Option<String>,
+    pub pane_id: Option<String>,
+    pub mission_id: Option<String>,
+    pub handle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTarget {
+    pub session_id: String,
+    pub started_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionCaptureFormat {
+    #[default]
+    Plain,
+    Vt,
+    Html,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionCaptureScreen {
+    Primary,
+    Alternate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCaptureArgs {
+    pub caller: SessionCaller,
+    pub session_id: String,
+    pub started_at: Timestamp,
+    #[serde(default)]
+    pub history: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+    #[serde(default)]
+    pub format: SessionCaptureFormat,
+    #[serde(default)]
+    pub trim: bool,
+    #[serde(default)]
+    pub unwrap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCaptureOutput {
+    pub session_id: String,
+    pub screen: SessionCaptureScreen,
+    pub cols: u16,
+    pub rows: u16,
+    pub history_rows: usize,
+    pub format: SessionCaptureFormat,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
+pub enum SessionOpError {
+    Usage(String),
+    Refused(String),
+}

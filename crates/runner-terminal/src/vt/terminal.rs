@@ -746,6 +746,20 @@ pub(crate) enum FormatKind {
     Html,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FormatBoundedError {
+    TooLarge { needed: usize, limit: usize },
+    Vt(VtError),
+}
+
+struct FormatterGuard(sys::GhosttyFormatter);
+
+impl Drop for FormatterGuard {
+    fn drop(&mut self) {
+        unsafe { sys::ghostty_formatter_free(self.0) };
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FormatOptions {
     pub(crate) kind: FormatKind,
@@ -3046,6 +3060,82 @@ impl Terminal {
         self.format_raw(opts, Some(&selection.raw))
     }
 
+    pub(crate) fn format_selection_bounded(
+        &self,
+        opts: FormatOptions,
+        selection: &Selection<'_>,
+        max_bytes: usize,
+    ) -> std::result::Result<Vec<u8>, FormatBoundedError> {
+        self.verify_selection(selection)
+            .map_err(FormatBoundedError::Vt)?;
+        let formatter = self
+            .new_formatter(opts, Some(&selection.raw))
+            .map_err(FormatBoundedError::Vt)?;
+
+        const INITIAL_BUF_CAP: usize = 64 * 1024;
+        let initial = max_bytes.min(INITIAL_BUF_CAP);
+        let mut written = 0usize;
+        if initial == 0 {
+            let rc = unsafe {
+                sys::ghostty_formatter_format_buf(formatter.0, ptr::null_mut(), 0, &mut written)
+            };
+            return match rc {
+                sys::GHOSTTY_SUCCESS => Ok(Vec::new()),
+                sys::GHOSTTY_OUT_OF_SPACE => Err(FormatBoundedError::TooLarge {
+                    needed: written,
+                    limit: max_bytes,
+                }),
+                other => Err(FormatBoundedError::Vt(check(other).unwrap_err())),
+            };
+        }
+
+        let mut buf = vec![0u8; initial];
+        let rc = unsafe {
+            sys::ghostty_formatter_format_buf(
+                formatter.0,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            )
+        };
+        match rc {
+            sys::GHOSTTY_SUCCESS => {
+                buf.truncate(written);
+                Ok(buf)
+            }
+            sys::GHOSTTY_OUT_OF_SPACE => {
+                if written > max_bytes {
+                    return Err(FormatBoundedError::TooLarge {
+                        needed: written,
+                        limit: max_bytes,
+                    });
+                }
+                buf.resize(written, 0);
+                let mut written2 = 0usize;
+                let rc2 = unsafe {
+                    sys::ghostty_formatter_format_buf(
+                        formatter.0,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut written2,
+                    )
+                };
+                match rc2 {
+                    sys::GHOSTTY_SUCCESS => {
+                        buf.truncate(written2);
+                        Ok(buf)
+                    }
+                    sys::GHOSTTY_OUT_OF_SPACE => Err(FormatBoundedError::TooLarge {
+                        needed: written2,
+                        limit: max_bytes,
+                    }),
+                    other => Err(FormatBoundedError::Vt(check(other).unwrap_err())),
+                }
+            }
+            other => Err(FormatBoundedError::Vt(check(other).unwrap_err())),
+        }
+    }
+
     pub(crate) fn format_active_selection(&self, opts: FormatOptions) -> Result<Option<Vec<u8>>> {
         let Some(selection) = self.selection() else {
             return Ok(None);
@@ -3053,22 +3143,16 @@ impl Terminal {
         self.format_raw(opts, Some(&selection.raw)).map(Some)
     }
 
-    fn format_raw(
+    fn new_formatter(
         &self,
         opts: FormatOptions,
         selection: Option<&sys::GhosttySelection>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<FormatterGuard> {
         let mut fmt_handle: sys::GhosttyFormatter = ptr::null_mut();
         check(unsafe {
             sys::ghostty_formatter_terminal_new(ptr::null(), &mut fmt_handle, self.raw)
         })?;
-        struct FormatterGuard(sys::GhosttyFormatter);
-        impl Drop for FormatterGuard {
-            fn drop(&mut self) {
-                unsafe { sys::ghostty_formatter_free(self.0) };
-            }
-        }
-        let _guard = FormatterGuard(fmt_handle);
+        let guard = FormatterGuard(fmt_handle);
 
         let emit = match opts.kind {
             FormatKind::Plain => sys::GHOSTTY_FORMATTER_FORMAT_PLAIN,
@@ -3077,38 +3161,47 @@ impl Terminal {
         };
         unsafe {
             check(sys::ghostty_formatter_set(
-                fmt_handle,
+                guard.0,
                 sys::GHOSTTY_FORMATTER_OPT_EMIT,
                 (&raw const emit).cast(),
             ))?;
             check(sys::ghostty_formatter_set(
-                fmt_handle,
+                guard.0,
                 sys::GHOSTTY_FORMATTER_OPT_UNWRAP,
                 (&raw const opts.unwrap).cast(),
             ))?;
             check(sys::ghostty_formatter_set(
-                fmt_handle,
+                guard.0,
                 sys::GHOSTTY_FORMATTER_OPT_TRIM,
                 (&raw const opts.trim).cast(),
             ))?;
             if opts.kind == FormatKind::Vt {
                 check(sys::ghostty_formatter_set(
-                    fmt_handle,
+                    guard.0,
                     sys::GHOSTTY_FORMATTER_OPT_EXTRAS,
                     (&raw const opts.extras).cast(),
                 ))?;
             }
             if let Some(sel) = selection {
                 check(sys::ghostty_formatter_set(
-                    fmt_handle,
+                    guard.0,
                     sys::GHOSTTY_FORMATTER_OPT_SELECTION,
                     (sel as *const sys::GhosttySelection).cast(),
                 ))?;
             }
         }
+        Ok(guard)
+    }
+
+    fn format_raw(
+        &self,
+        opts: FormatOptions,
+        selection: Option<&sys::GhosttySelection>,
+    ) -> Result<Vec<u8>> {
+        let guard = self.new_formatter(opts, selection)?;
         unsafe {
             take_ghostty_alloc(|ptr, len| {
-                sys::ghostty_formatter_format_alloc(fmt_handle, ptr::null(), ptr, len)
+                sys::ghostty_formatter_format_alloc(guard.0, ptr::null(), ptr, len)
             })
         }
     }

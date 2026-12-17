@@ -28,6 +28,65 @@ pub trait TerminalHost: Send + Sync + 'static {
 pub const MAX_CLIPBOARD_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureFormat {
+    Plain,
+    Vt,
+    Html,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureScreen {
+    Primary,
+    Alternate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureOptions {
+    pub history: usize,
+    pub lines: Option<usize>,
+    pub format: CaptureFormat,
+    pub trim: bool,
+    pub unwrap: bool,
+    pub max_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedTerminal {
+    pub screen: CaptureScreen,
+    pub cols: u16,
+    pub rows: u16,
+    pub history_rows: usize,
+    pub format: CaptureFormat,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    Stopped,
+    InvalidLines,
+    InvalidRange(String),
+    TooLarge { needed: usize, limit: usize },
+    FormatFailed(String),
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("terminal model is stopped"),
+            Self::InvalidLines => f.write_str("--lines must be greater than zero"),
+            Self::InvalidRange(msg) => write!(f, "invalid capture range: {msg}"),
+            Self::TooLarge { needed, limit } => write!(
+                f,
+                "captured output is too large ({needed} bytes, limit {limit} bytes); request fewer --history or --lines rows"
+            ),
+            Self::FormatFailed(msg) => write!(f, "terminal formatting failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipboardTarget {
     Clipboard,
     /// The primary selection on Linux; the clipboard elsewhere.
@@ -120,6 +179,10 @@ enum ModelCommand {
         seq: u64,
         history: usize,
         reply: Sender<TerminalSnapshot>,
+    },
+    Capture {
+        opts: CaptureOptions,
+        reply: Sender<std::result::Result<CapturedTerminal, CaptureError>>,
     },
     SyncSessionTitle {
         initial_title: String,
@@ -749,6 +812,26 @@ impl TerminalModel {
         self.request_snapshot_with_history(seq, history)
             .recv()
             .unwrap_or_else(|_| self.unavailable_snapshot(seq, SnapshotFormat::Vt))
+    }
+
+    /// Reads dimensions, active screen, retained history and the formatted range
+    /// in a single actor turn on the FIFO queue without attaching a viewer or
+    /// encoding a restore snapshot.
+    pub fn capture(
+        &self,
+        opts: CaptureOptions,
+    ) -> std::result::Result<CapturedTerminal, CaptureError> {
+        if opts.lines == Some(0) {
+            return Err(CaptureError::InvalidLines);
+        }
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return Err(CaptureError::Stopped);
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(ModelCommand::Capture { opts, reply: tx })
+            .map_err(|_| CaptureError::Stopped)?;
+        rx.recv().map_err(|_| CaptureError::Stopped)?
     }
 
     pub fn write_input(&self, bytes: &[u8]) -> Result<()> {
@@ -1541,6 +1624,9 @@ impl ModelActor {
                 };
                 let _ = reply.send(snapshot);
             }
+            ModelCommand::Capture { opts, reply } => {
+                let _ = reply.send(capture_terminal(&self.term, opts));
+            }
             ModelCommand::SyncSessionTitle {
                 initial_title,
                 apply,
@@ -1706,6 +1792,101 @@ impl ModelActor {
         }
         true
     }
+}
+
+fn capture_terminal(
+    term: &vt::Terminal,
+    opts: CaptureOptions,
+) -> std::result::Result<CapturedTerminal, CaptureError> {
+    if opts.lines == Some(0) {
+        return Err(CaptureError::InvalidLines);
+    }
+    let cols = term.cols();
+    let rows = term.rows();
+    if cols == 0 || rows == 0 {
+        return Err(CaptureError::InvalidRange(
+            "terminal has empty dimensions".into(),
+        ));
+    }
+    let rows_usize = usize::from(rows);
+    let total = term.total_rows();
+    let raw_scrollback = term.scrollback_rows();
+    if total < rows_usize {
+        return Err(CaptureError::InvalidRange(
+            "terminal row count is smaller than grid height".into(),
+        ));
+    }
+    let grid_start = total - rows_usize;
+    let (screen, available_history) = match term.active_screen() {
+        vt::ActiveScreen::Primary => (CaptureScreen::Primary, raw_scrollback.min(grid_start)),
+        vt::ActiveScreen::Alternate => (CaptureScreen::Alternate, 0),
+    };
+    let requested_history = opts.history.min(available_history);
+    let range_len = requested_history.saturating_add(rows_usize);
+    let kept = match opts.lines {
+        Some(lines) => lines.min(range_len),
+        None => range_len,
+    };
+    let start_y_usize = total - kept;
+    let end_y_usize = total - 1;
+    let history_rows = grid_start.saturating_sub(start_y_usize);
+    let start_y = u32::try_from(start_y_usize)
+        .map_err(|_| CaptureError::InvalidRange("capture start row exceeds grid range".into()))?;
+    let end_y = u32::try_from(end_y_usize)
+        .map_err(|_| CaptureError::InvalidRange("capture end row exceeds grid range".into()))?;
+
+    let start_ref = term
+        .grid_ref(vt::GridPointTag::Screen, 0, start_y)
+        .ok_or_else(|| {
+            CaptureError::InvalidRange("capture start coordinate is out of range".into())
+        })?;
+    let end_ref = term
+        .grid_ref(vt::GridPointTag::Screen, cols - 1, end_y)
+        .ok_or_else(|| {
+            CaptureError::InvalidRange("capture end coordinate is out of range".into())
+        })?;
+    let selection = vt::Selection::new(start_ref, end_ref, false)
+        .map_err(|err| CaptureError::InvalidRange(err.to_string()))?;
+
+    let fmt_opts = vt::FormatOptions {
+        kind: match opts.format {
+            CaptureFormat::Plain => vt::FormatKind::Plain,
+            CaptureFormat::Vt => vt::FormatKind::Vt,
+            CaptureFormat::Html => vt::FormatKind::Html,
+        },
+        unwrap: opts.unwrap,
+        trim: opts.trim,
+        extras: ghostty_vt_sys::GHOSTTY_FORMATTER_EXTRAS_NONE,
+    };
+    let bytes = term
+        .format_selection_bounded(fmt_opts, &selection, opts.max_bytes)
+        .map_err(|err| match err {
+            vt::FormatBoundedError::TooLarge { needed, limit } => {
+                CaptureError::TooLarge { needed, limit }
+            }
+            vt::FormatBoundedError::Vt(err) => CaptureError::FormatFailed(err.to_string()),
+        })?;
+    let content = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            let lossy = String::from_utf8_lossy(err.as_bytes()).into_owned();
+            if lossy.len() > opts.max_bytes {
+                return Err(CaptureError::TooLarge {
+                    needed: lossy.len(),
+                    limit: opts.max_bytes,
+                });
+            }
+            lossy
+        }
+    };
+    Ok(CapturedTerminal {
+        screen,
+        cols,
+        rows,
+        history_rows,
+        format: opts.format,
+        content,
+    })
 }
 
 /// Mask Ghostty's `CSI ? <flags> u` reply down to bit 0 (`DISAMBIGUATE_ESC_CODES`)
@@ -2626,5 +2807,352 @@ mod clipboard_tests {
         for worker in model.stop_workers() {
             worker.join().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    struct NoopHost;
+
+    impl TerminalHost for NoopHost {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    fn new_model(cols: u16, rows: u16) -> Arc<TerminalModel> {
+        TerminalModel::new(
+            Arc::new(NoopHost),
+            "capture-test".into(),
+            cols,
+            rows,
+            ModelOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn stop(model: &TerminalModel) {
+        for worker in model.stop_workers() {
+            worker.join().unwrap();
+        }
+    }
+
+    fn default_opts() -> CaptureOptions {
+        CaptureOptions {
+            history: 0,
+            lines: None,
+            format: CaptureFormat::Plain,
+            trim: false,
+            unwrap: false,
+            max_bytes: 8 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn empty_and_short_screens_succeed() {
+        let model = new_model(20, 6);
+        let empty = model.capture(default_opts()).unwrap();
+        assert_eq!(empty.screen, CaptureScreen::Primary);
+        assert_eq!((empty.cols, empty.rows), (20, 6));
+        assert_eq!(empty.history_rows, 0);
+        assert_eq!(empty.format, CaptureFormat::Plain);
+        assert_eq!(empty.content, "");
+
+        model.feed_output(1, b"hello   \r\nworld");
+        let untrimmed = model.capture(default_opts()).unwrap();
+        assert_eq!(untrimmed.content, "hello   \nworld");
+
+        let trimmed = model
+            .capture(CaptureOptions {
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert_eq!(trimmed.content, "hello\nworld");
+        stop(&model);
+    }
+
+    #[test]
+    fn soft_wrap_unwrap_and_clipped_wrap_behave_as_specified() {
+        let model = new_model(8, 3);
+        // Line 1 wraps across 2 rows ("12345678" + "abcd"), explicit break, then "tail".
+        model.feed_output(1, b"12345678abcd\r\ntail");
+
+        let wrapped = model.capture(default_opts()).unwrap();
+        assert_eq!(wrapped.content, "12345678\nabcd\ntail");
+
+        let unwrapped = model
+            .capture(CaptureOptions {
+                unwrap: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert_eq!(unwrapped.content, "12345678abcd\ntail");
+
+        // Clipped wrap: last 2 rows start on the continuation row "abcd".
+        let clipped_unwrapped = model
+            .capture(CaptureOptions {
+                lines: Some(2),
+                unwrap: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert_eq!(clipped_unwrapped.content, "abcd\ntail");
+        stop(&model);
+    }
+
+    #[test]
+    fn wide_and_combining_characters_format_cleanly() {
+        let model = new_model(10, 4);
+        // Wide CJK right up to column 9 (cols - 1 is spacer tail), plus combining acute.
+        model.feed_output(1, "ab测试中文\r\ne\u{0301} ok".as_bytes());
+        let cap = model
+            .capture(CaptureOptions {
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert_eq!(cap.content, "ab测试中文\ne\u{0301} ok");
+        stop(&model);
+    }
+
+    #[test]
+    fn styles_in_plain_vt_and_html_formats_omit_restoration_extras() {
+        let model = new_model(40, 4);
+        model.feed_output(1, b"\x1b[1;31m<err & \"warn\">\x1b[0m\r\nplain");
+
+        let plain = model
+            .capture(CaptureOptions {
+                format: CaptureFormat::Plain,
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert_eq!(plain.content, "<err & \"warn\">\nplain");
+        assert!(!plain.content.contains('\x1b'));
+
+        let vt = model
+            .capture(CaptureOptions {
+                format: CaptureFormat::Vt,
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert!(vt.content.contains("<err & \"warn\">"));
+        assert!(vt.content.contains("\x1b["));
+        // GHOSTTY_FORMATTER_EXTRAS_NONE: no palette (OSC 4) or cursor-restore extras.
+        assert!(!vt.content.contains("\x1b]4;"));
+
+        let html = model
+            .capture(CaptureOptions {
+                format: CaptureFormat::Html,
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert!(html.content.contains("&lt;err &amp; &quot;warn&quot;&gt;"));
+        assert!(!html.content.contains("<err"));
+        stop(&model);
+    }
+
+    #[test]
+    fn alternate_screen_hides_primary_content_and_history() {
+        let model = new_model(30, 4);
+        let mut seq = 1u64;
+        for i in 1..=10 {
+            model.feed_output(seq, format!("PRIMARY_SECRET_{i:02}\r\n").as_bytes());
+            seq += 1;
+        }
+        // Enter alternate screen and draw pager text.
+        model.feed_output(seq, b"\x1b[?1049h\x1b[2J\x1b[HPAGER_LINE_1\r\nPAGER_LINE_2");
+        seq += 1;
+
+        for format in [CaptureFormat::Plain, CaptureFormat::Vt, CaptureFormat::Html] {
+            let cap = model
+                .capture(CaptureOptions {
+                    history: 50,
+                    format,
+                    trim: true,
+                    ..default_opts()
+                })
+                .unwrap();
+            assert_eq!(cap.screen, CaptureScreen::Alternate);
+            assert_eq!(cap.history_rows, 0);
+            assert!(cap.content.contains("PAGER_LINE_1"), "{format:?}");
+            assert!(
+                !cap.content.contains("PRIMARY_SECRET"),
+                "primary screen leaked into alternate capture ({format:?}): {:?}",
+                cap.content
+            );
+        }
+
+        // Leave alternate screen; primary history is accessible again.
+        model.feed_output(seq, b"\x1b[?1049l");
+        let back = model
+            .capture(CaptureOptions {
+                history: 10,
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert_eq!(back.screen, CaptureScreen::Primary);
+        assert!(back.history_rows > 0);
+        assert!(back.content.contains("PRIMARY_SECRET_01"));
+        stop(&model);
+    }
+
+    #[test]
+    fn history_and_lines_bounding_matches_spec_and_eviction() {
+        // Spec example: 24-row grid with 8 rows of history and --lines 26 includes 2 history rows.
+        let model = new_model(20, 24);
+        let mut out = String::new();
+        for i in 1..=32 {
+            if i > 1 {
+                out.push_str("\r\n");
+            }
+            out.push_str(&format!("row-{i:02}"));
+        }
+        model.feed_output(1, out.as_bytes());
+
+        let cap = model
+            .capture(CaptureOptions {
+                history: 8,
+                lines: Some(26),
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert_eq!(cap.rows, 24);
+        assert_eq!(cap.history_rows, 2);
+        let lines: Vec<&str> = cap.content.lines().collect();
+        assert_eq!(lines.len(), 26);
+        assert_eq!(lines.first().copied(), Some("row-07"));
+        assert_eq!(lines.last().copied(), Some("row-32"));
+
+        // --lines larger than available range returns available rows.
+        let oversized_lines = model
+            .capture(CaptureOptions {
+                history: 8,
+                lines: Some(100),
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert_eq!(oversized_lines.history_rows, 8);
+        assert_eq!(oversized_lines.content.lines().count(), 32);
+
+        // --lines 0 is rejected.
+        assert_eq!(
+            model.capture(CaptureOptions {
+                lines: Some(0),
+                ..default_opts()
+            }),
+            Err(CaptureError::InvalidLines)
+        );
+        stop(&model);
+
+        // History eviction: Ghostty prunes scrollback by whole pages; push past a 500-line budget.
+        let small = new_model(80, 24);
+        small.configure(500, CursorShape::Block);
+        let mut many = String::new();
+        for i in 1..=3_000 {
+            many.push_str(&format!("evict-{i:04} payload\r\n"));
+        }
+        small.feed_output(1, many.as_bytes());
+        let cap = small
+            .capture(CaptureOptions {
+                history: 10_000,
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert!(cap.history_rows > 0 && cap.history_rows < 2_500);
+        assert!(!cap.content.contains("evict-0001"));
+        assert!(cap.content.contains("evict-3000"));
+        stop(&small);
+    }
+
+    #[test]
+    fn bounded_limit_rejects_oversized_capture_and_keeps_model_usable() {
+        let model = new_model(40, 4);
+        model.feed_output(
+            1,
+            b"0123456789abcdefghijklmnopqrstuvwxyz\r\nsecond-line-payload",
+        );
+
+        let err = model
+            .capture(CaptureOptions {
+                max_bytes: 16,
+                ..default_opts()
+            })
+            .unwrap_err();
+        match err {
+            CaptureError::TooLarge { needed, limit } => {
+                assert_eq!(limit, 16);
+                assert!(needed > 16, "needed={needed}");
+            }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+
+        // Subsequent capture on the same model succeeds.
+        let ok = model
+            .capture(CaptureOptions {
+                max_bytes: 1024,
+                trim: true,
+                ..default_opts()
+            })
+            .unwrap();
+        assert!(ok.content.contains("second-line-payload"));
+        stop(&model);
+    }
+
+    #[test]
+    fn stopped_actor_returns_stopped_error() {
+        let model = new_model(20, 4);
+        model.feed_output(1, b"live");
+        stop(&model);
+        assert_eq!(model.capture(default_opts()), Err(CaptureError::Stopped));
+    }
+
+    #[test]
+    fn bad_range_fails_closed_without_whole_screen_fallback() {
+        let cfg = vt::TerminalConfig {
+            cols: 10,
+            rows: 4,
+            ..vt::TerminalConfig::default()
+        };
+        let mut term = vt::Terminal::new(&cfg).unwrap();
+        term.vt_write(b"row0\r\nrow1");
+
+        // Explicitly confirm grid_ref returns None past end and format_selection_bounded
+        // never formats out-of-range coordinates.
+        assert!(term.grid_ref(vt::GridPointTag::Screen, 0, 999).is_none());
+
+        // Also test max_bytes = 0 on non-empty screen rejects without allocating.
+        let err = capture_terminal(
+            &term,
+            CaptureOptions {
+                max_bytes: 0,
+                ..default_opts()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CaptureError::TooLarge { needed, limit: 0 } if needed > 0));
     }
 }
