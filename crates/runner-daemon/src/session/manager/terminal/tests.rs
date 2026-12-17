@@ -253,6 +253,9 @@ fn shell_titles_keep_braille_without_persistence() {
         .unwrap();
     flush_terminal_events(&terminal);
     assert_eq!(terminal.title(), "⠋ shell ⠹");
+    assert!(wait_until(Duration::from_secs(2), || {
+        mirror.title() == "⠋ shell ⠹" && wakes.load(Ordering::Relaxed) > before
+    }));
     assert_eq!(mirror.title(), "⠋ shell ⠹");
     assert_eq!(wakes.load(Ordering::Relaxed), before + 1);
     assert!(matches!(
