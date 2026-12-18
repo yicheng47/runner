@@ -1792,6 +1792,35 @@ fn a_second_close_right_after_a_landing_leaves_the_terminal_it_landed_on() {
 }
 
 #[test]
+fn role_plus_unlocks_the_project_picker_and_keeps_its_destination() {
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let projects = project_fixture(&mut harness);
+    let project = ProjectScope::Project(projects[0].id.clone());
+    harness.act(|root, _, _| root.start_chat_modal = None);
+    open_plus(&mut harness, project.clone());
+    assert_eq!(page_picker(&mut harness), (project.clone(), true));
+    let folder = page_directory(&mut harness);
+    harness.act(|root, window, cx| {
+        root.open_role_chat_launcher(Some(RolePreselect::Id("role".into())), window, cx);
+    });
+    assert_eq!(page_picker(&mut harness), (project, false));
+    assert_eq!(page_directory(&mut harness), folder);
+    harness.act(|root, window, cx| {
+        let page = root.render_launcher(None, true, window, cx);
+        page.update(cx, |launcher, cx| {
+            launcher
+                .project
+                .picked(projects[1].cwd.as_deref().unwrap(), cx);
+            assert_eq!(launcher.step.role_key(), Some("role"));
+        });
+    });
+    assert_eq!(
+        page_picker(&mut harness),
+        (ProjectScope::Project(projects[1].id.clone()), false)
+    );
+}
+
+#[test]
 fn sidebar_plus_keeps_reused_page_project_picker_and_start_scope_in_sync() {
     let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
     let projects = project_fixture(&mut harness);

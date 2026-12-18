@@ -3956,7 +3956,7 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         .debug_bounds("SETTINGS_SIDEBAR_EDITING:projects")
         .is_some());
     // Workspace sample preview uses compact single-line role headers matching project headers,
-    // omits leading marks under Roles, and keeps icons in Pinned and Projects.
+    // with runtime icons on grouped chats.
     let ws_preview_role = visual
         .debug_bounds("SETTINGS_PREVIEW_ROLE:reviewer")
         .expect("Workspace sample preview renders reviewer role header");
@@ -3966,25 +3966,22 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     let ws_preview_avatar = visual
         .debug_bounds("SETTINGS_PREVIEW_ROLE_AVATAR:reviewer")
         .expect("Workspace sample preview renders compact role avatar");
-    let ws_preview_count = visual
-        .debug_bounds("SETTINGS_PREVIEW_ROLE_COUNT:reviewer")
-        .expect("Workspace sample preview renders inline role count");
+    let ws_preview_chevron = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROLE_CHEVRON:reviewer")
+        .expect("Workspace sample preview renders role chevron");
     assert!(
         (f32::from(ws_preview_role.size.height) - f32::from(ws_preview_project.size.height)).abs()
             < 2.0,
         "preview role header must match single-line project header height (role={ws_preview_role:?}, project={ws_preview_project:?})"
     );
     assert!(
-        (ws_preview_avatar.center().y - ws_preview_count.center().y).abs() < px(2.0)
-            && ws_preview_avatar.right() <= ws_preview_count.left(),
-        "preview role count must sit inline beside the name and avatar (avatar={ws_preview_avatar:?}, count={ws_preview_count:?})"
+        (ws_preview_avatar.center().y - ws_preview_chevron.center().y).abs() < px(2.0)
+            && ws_preview_chevron.right() <= ws_preview_avatar.left(),
+        "preview chevron must sit before the avatar (avatar={ws_preview_avatar:?}, chevron={ws_preview_chevron:?})"
     );
-    assert!(
-        visual
-            .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
-            .is_none(),
-        "sample role chat under Roles omits its leading mark"
-    );
+    let sample_mark = visual
+        .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
+        .expect("sample role chat runtime icon");
     let sample_role_row = visual
         .debug_bounds("SETTINGS_PREVIEW_ROW:sample-reviewer")
         .expect("sample role chat row");
@@ -3992,8 +3989,9 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         .debug_bounds("SETTINGS_PREVIEW_TITLE:sample-reviewer")
         .expect("sample role chat title");
     assert!(
-        (f32::from(sample_role_title.left() - sample_role_row.left()) - 6.0).abs() < 1.5,
-        "sample role chat title starts at row padding without empty icon space (row={sample_role_row:?}, title={sample_role_title:?})"
+        (sample_mark.left() - sample_role_row.left() - px(6.)).abs() < px(1.5)
+            && (sample_role_title.left() - sample_mark.right() - px(5.)).abs() < px(1.5),
+        "the preview puts the runtime icon between the row padding and title"
     );
     assert!(
         visual
@@ -4028,8 +4026,8 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     assert!(
         visual
             .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
-            .is_none(),
-        "Active sample preview role chat under Roles omits its leading mark"
+            .is_some(),
+        "Active sample preview shows the chat runtime"
     );
     assert!(
         visual
@@ -4046,6 +4044,34 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_SECTION:missions")
         .is_some());
+
+    let roles_toggle = visual
+        .debug_bounds("SETTINGS_SIDEBAR_ROLES_TOGGLE")
+        .unwrap();
+    visual.simulate_click(roles_toggle.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
+        .is_none());
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
+        .is_some());
+    store.read_with(&visual, |store, _| {
+        assert!(
+            !store
+                .settings
+                .sidebar
+                .view(PresetKind::Active)
+                .roles_section
+        );
+        assert!(
+            store
+                .settings
+                .sidebar
+                .view(PresetKind::Projects)
+                .roles_section
+        );
+    });
 
     // Turning off Pinned section immediately removes PINNED from the live preview.
     let pinned_toggle = visual
@@ -4144,6 +4170,7 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     store.read_with(&visual, |store, _| {
         let active = store.settings.sidebar.view(PresetKind::Active);
         assert!(active.pinned_section);
+        assert!(active.roles_section);
         assert_eq!(active.statuses, StatusFlags::active());
     });
     assert!(visual

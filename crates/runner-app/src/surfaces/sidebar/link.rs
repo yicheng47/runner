@@ -1229,13 +1229,7 @@ impl Sidebar {
         );
         let head_in_roles = matches!(drop_mode, super::rows_render::RowDropMode::RoleChild);
         let shift = if flush { ACTIVE_HEAD_SHIFT } else { HEAD_SHIFT };
-        // Role chats nested under Roles omit their leading runtime icon, so the
-        // connector anchors below the chat's own disclosure chevron instead.
-        let mark = if head_in_roles {
-            disclosure_mark_x(flush)
-        } else {
-            shift + mark_x(head.node().pinned_position.is_some() && !renaming)
-        };
+        let mark = shift + mark_x(head.node().pinned_position.is_some() && !renaming);
         let selected = self.tab_selected(&tab_id, cx)
             || missions.iter().any(|row| {
                 matches!(row, SidebarRow::Mission { summary, .. }
@@ -1548,11 +1542,6 @@ fn mark_x(pinned: bool) -> f32 {
     }
 }
 
-/// Centre of the link-group disclosure chevron in the group's row coordinates.
-fn disclosure_mark_x(flush: bool) -> f32 {
-    let gutter = if flush { 0. } else { GUTTER };
-    CHEVRON_INSET - gutter + 1. + CHEVRON * 0.5
-}
 /// A mission's flag sits 20 px right of the chat's mark: its row's own border and
 /// padding (11) take up the rest of this indent after the mark's centre (17).
 const MISSION_INDENT_FROM_MARK: f32 = 3.;

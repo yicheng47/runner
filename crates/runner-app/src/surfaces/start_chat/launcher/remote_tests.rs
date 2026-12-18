@@ -98,6 +98,98 @@ fn no_tab_remote_terminal_click_and_shortcut_send_a_nonempty_tab_id() {
 }
 
 #[test]
+fn remote_role_launch_reveals_the_destination_only_for_single_pane_tabs() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use runner_core::companion::{Pane, SplitDirection};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for (grouped, split) in [(true, false), (false, false), (true, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, _) = fixture(&mut cx, temp.path());
+        enable_front_page(&fake);
+        let mut data = overview();
+        data.tabs[0].pinned = false;
+        let empty = Pane::Leaf { session: None };
+        data.tabs[0].panes = if split {
+            Pane::Split {
+                split: SplitDirection::Row,
+                sizes: [0.5, 0.5],
+                a: Box::new(empty),
+                b: Box::new(data.tabs[0].panes.clone()),
+            }
+        } else {
+            empty
+        };
+        fake.set_overview(data);
+        store.update(&mut cx, |store, _| {
+            store
+                .settings
+                .sidebar
+                .view_mut(PresetKind::Active)
+                .unwrap()
+                .roles_section = grouped;
+        });
+        let window = add_window(&mut cx, &store, temp.path(), "remote-role-reveal");
+        window.update(&mut cx, choose_host).unwrap();
+        cx.run_until_parked();
+        let (sidebar, view) = window
+            .update(&mut cx, |root, window, cx| {
+                let sidebar = root.front_page_sidebar();
+                sidebar.update(cx, |sidebar, cx| {
+                    let settings = sidebar.remote_settings.as_mut().unwrap();
+                    settings.sidebar.current = SidebarSelection::View(PresetKind::Active);
+                    settings.sidebar_collapsed_roles.insert("host-coder".into());
+                    settings
+                        .sidebar_collapsed_active_groups
+                        .extend(["roles".into(), "sessions".into()]);
+                    cx.notify();
+                });
+                let layout = root.front_page_layout().unwrap();
+                let pane = PaneKey::new(&layout.id, &layout.root.leaves()[0].id);
+                (sidebar, root.render_launcher(Some(pane), true, window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |_, window, cx| {
+                view.update(cx, |launcher, cx| {
+                    assert!(launcher
+                        .roles
+                        .iter()
+                        .any(|role| role.handle == "host-coder"));
+                    launcher.start(
+                        Choice::Chat(EntryKey::Role("host-role".into())),
+                        false,
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(action_trace(&fake, "startChat").len(), 1);
+        assert_eq!(action_trace(&fake, "layout").len(), 1);
+        sidebar.read_with(&cx, |sidebar, cx| {
+            let settings = sidebar.settings(cx);
+            assert_eq!(
+                settings.sidebar_collapsed_roles.contains("host-coder"),
+                !grouped || split
+            );
+            assert_eq!(
+                settings.sidebar_collapsed_active_groups.contains("roles"),
+                !grouped || split
+            );
+            assert_eq!(
+                settings
+                    .sidebar_collapsed_active_groups
+                    .contains("sessions"),
+                grouped
+            );
+        });
+    }
+}
+
+#[test]
 fn host_role_directory_metadata_and_explicit_change_keep_role_settings_without_overrides() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for (metadata, changed) in [(true, false), (true, true), (false, false)] {

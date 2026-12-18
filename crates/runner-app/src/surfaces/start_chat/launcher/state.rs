@@ -70,7 +70,15 @@ impl LauncherState {
         self.entries.retain(|_, cached| cached != launcher);
     }
 
-    /// The project the launcher page's row sits under, Recents when `None`.
+    pub(crate) fn page_role_key<'a>(
+        &self,
+        target: &FrontPageTarget,
+        cx: &'a App,
+    ) -> Option<&'a str> {
+        self.page(target)?.read(cx).step.role_key()
+    }
+
+    /// The project whose + locked the launcher page.
     /// Until a reconnect's new launcher is built, the one it replaces still
     /// says, so the row does not move in between.
     pub(crate) fn page_project(&self, target: &FrontPageTarget, cx: &App) -> Option<String> {

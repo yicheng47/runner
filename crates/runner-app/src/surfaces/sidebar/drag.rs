@@ -207,7 +207,7 @@ impl Sidebar {
         group: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if kind == DropKind::Leaf && self.is_role_chat_node(dragged_id, cx) {
+        if kind == DropKind::Leaf && self.is_grouped_role_chat(dragged_id, cx) {
             self.clear_drop_target(dragged_id, cx);
             return;
         }
@@ -299,7 +299,7 @@ impl Sidebar {
         visible_ids: &[String],
         cx: &mut Context<Self>,
     ) {
-        if self.is_role_chat_node(dragged_id, cx) {
+        if self.is_grouped_role_chat(dragged_id, cx) {
             self.update_role_chat_scope_drop(dragged_id, Some(project_node_id), cx);
             return;
         }
@@ -354,7 +354,7 @@ impl Sidebar {
         visible_ids: &[String],
         cx: &mut Context<Self>,
     ) {
-        if self.is_role_chat_node(dragged_id, cx) {
+        if self.is_grouped_role_chat(dragged_id, cx) {
             self.update_role_chat_scope_drop(dragged_id, None, cx);
             return;
         }
@@ -595,7 +595,7 @@ impl Sidebar {
             && row.node().pinned_position.is_some()
             && groups.head(&row.node().id).is_none()
         {
-            if self.role_identity_for_row(row, cx).is_some() {
+            if view.roles_section && self.role_identity_for_row(row, cx).is_some() {
                 return None;
             }
             let row_group = super::active::active_group_for_row(row);

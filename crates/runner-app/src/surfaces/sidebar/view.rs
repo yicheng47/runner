@@ -41,27 +41,73 @@ pub(crate) fn sidebar_contents(scroll: AnyElement) -> gpui::Div {
         .child(scroll)
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum LauncherRow {
+    Scope(ProjectScope),
+    Role(String),
+}
+
 impl Sidebar {
-    /// Where the launcher page's row is drawn: where the page opened, whatever
-    /// its picker or folder then do. With nowhere visible to draw it, in Active
-    /// or a team view or under a collapsed section, the header New tab button
-    /// keeps the selection.
+    #[cfg(test)]
     pub(crate) fn launcher_row_scope(&self, cx: &App) -> Option<ProjectScope> {
-        let shell = self.shell.upgrade()?;
-        self.launcher_row_scope_for(shell.read(cx), cx)
+        match self.launcher_row_location(cx)? {
+            LauncherRow::Scope(scope) => Some(scope),
+            LauncherRow::Role(_) => None,
+        }
     }
 
-    pub(crate) fn launcher_row_scope_for(
-        &self,
-        shell: &NativeRoot,
-        cx: &App,
-    ) -> Option<ProjectScope> {
+    pub(super) fn launcher_row_location(&self, cx: &App) -> Option<LauncherRow> {
+        let shell = self.shell.upgrade()?;
+        self.launcher_row_location_for(shell.read(cx), cx)
+    }
+
+    pub(crate) fn has_launcher_row_for(&self, shell: &NativeRoot, cx: &App) -> bool {
+        let key = match self.launcher_row_location_for(shell, cx) {
+            Some(LauncherRow::Role(key)) => key,
+            Some(LauncherRow::Scope(_)) => return true,
+            None => return false,
+        };
+        // The current view's status filter may have hidden the role since launch.
+        let view = self.active_session_view(cx);
+        match view.preset {
+            PresetKind::Projects => self
+                .resolved_workspace_projection_for_tabs(&shell.tabs, &view, cx)
+                .roles
+                .iter()
+                .any(|group| group.identity.key == key),
+            PresetKind::Active => self
+                .resolved_active_projection_for_tabs(&shell.tabs, &view, cx)
+                .roles
+                .iter()
+                .any(|group| group.identity.key == key),
+            PresetKind::AllHosts => false,
+        }
+    }
+
+    /// The opening action anchors the row independently of the editable picker.
+    fn launcher_row_location_for(&self, shell: &NativeRoot, cx: &App) -> Option<LauncherRow> {
         if !shell.launcher_page_visible() || shell.launcher_is_empty_state() {
             return None;
         }
         let target = shell.front_page_client(cx).target;
-        let scope = ProjectScope::or_root(shell.launchers.page_project(&target, cx));
         let settings = self.settings(cx);
+        if let Some(key) = shell.launchers.page_role_key(&target, cx) {
+            let SidebarSelection::View(preset) = settings.sidebar.current else {
+                return None;
+            };
+            if settings.sidebar.view(preset).roles_section {
+                let open = match preset {
+                    PresetKind::Projects => settings.sidebar_roles_open,
+                    PresetKind::Active => {
+                        !settings.sidebar_collapsed_active_groups.contains("roles")
+                    }
+                    PresetKind::AllHosts => false,
+                };
+                return (open && !settings.sidebar_collapsed_roles.contains(key))
+                    .then(|| LauncherRow::Role(key.to_owned()));
+            }
+        }
+        let scope = ProjectScope::or_root(shell.launchers.page_project(&target, cx));
         let drawn = settings.sidebar.current == SidebarSelection::View(PresetKind::Projects)
             && match &scope {
                 ProjectScope::Project(id) => {
@@ -74,7 +120,7 @@ impl Sidebar {
                 }
                 _ => settings.sidebar_chats_open,
             };
-        drawn.then_some(scope)
+        drawn.then_some(LauncherRow::Scope(scope))
     }
 
     pub(super) fn launcher_row(&self, cx: &App) -> AnyElement {
@@ -115,7 +161,7 @@ impl Sidebar {
         }
         let session_view = self.active_session_view(cx);
         let is_projects = session_view.preset == PresetKind::Projects;
-        let launcher_row = self.launcher_row_scope(cx);
+        let launcher_row = self.launcher_row_location(cx);
         let mut scroll = sidebar_scroll_container("sidebar-node-scroll", &self.scroll).on_drop(
             cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
                 this.commit_sidebar_drop(&drag.node_id, window, cx);
@@ -209,25 +255,29 @@ impl Sidebar {
                 );
             }
 
-            scroll = scroll.child(self.render_roles_section(
-                &projection.roles,
-                |row| row,
-                super::roles::RolesSectionStyle::Workspace {
-                    top_margin: if has_pinned || show_empty_pin_drop {
-                        rems(20. / 16.)
-                    } else {
-                        rems(0.)
+            if session_view.roles_section {
+                scroll = scroll.child(self.render_roles_section(
+                    &projection.roles,
+                    |row| row,
+                    super::roles::RolesSectionStyle::Workspace {
+                        top_margin: if has_pinned || show_empty_pin_drop {
+                            rems(20. / 16.)
+                        } else {
+                            rems(0.)
+                        },
                     },
-                },
-                cx,
-            ));
-
+                    cx,
+                ));
+            }
             let projects_open = self.settings(cx).sidebar_projects_open;
             let project_header_root = cx.entity();
             let project_add_root = project_header_root.clone();
             scroll = scroll.child(
                 div()
-                    .mt(rems(20. / 16.))
+                    .when(
+                        session_view.roles_section || has_pinned || show_empty_pin_drop,
+                        |el| el.mt(rems(20. / 16.)),
+                    )
                     .flex()
                     .flex_col()
                     .child(self.render_section_header(
@@ -351,8 +401,9 @@ impl Sidebar {
                 .map(|item| item.head.node().id.clone())
                 .collect::<Vec<_>>();
             let recents_header_visible = root_visible.clone();
-            let has_empty_root_drop =
-                chats_open && root_rows.is_empty() && launcher_row != Some(ProjectScope::Root);
+            let has_empty_root_drop = chats_open
+                && root_rows.is_empty()
+                && launcher_row != Some(LauncherRow::Scope(ProjectScope::Root));
             let mut recents_header = div()
                 .id("sidebar-recents-drop-header")
                 .relative()
@@ -430,7 +481,7 @@ impl Sidebar {
                                 }
                                 return;
                             }
-                            if this.is_role_chat_node(&dragged, cx) {
+                            if this.is_grouped_role_chat(&dragged, cx) {
                                 this.update_role_chat_scope_drop(&dragged, None, cx);
                             }
                         },
@@ -457,7 +508,8 @@ impl Sidebar {
                     .children(chats_open.then(|| {
                         let visible = root_visible;
                         let has_rows = !visible.is_empty();
-                        let launcher_here = launcher_row == Some(ProjectScope::Root);
+                        let launcher_here =
+                            launcher_row == Some(LauncherRow::Scope(ProjectScope::Root));
                         div()
                             .id("root-chat-scope")
                             .flex_1()

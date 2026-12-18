@@ -1348,18 +1348,22 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
             runtime: runtime.unwrap_or_default().into(),
             role_handle: Some("architect".into()),
         };
-        assert_eq!(sidebar_tab_icon(1, plain.as_ref()).asset_path(), path);
         assert_eq!(
-            sidebar_tab_icon(1, Some(&role)).role_avatar_seed(),
+            sidebar_tab_icon(1, plain.as_ref(), false).asset_path(),
+            path
+        );
+        assert_eq!(
+            sidebar_tab_icon(1, Some(&role), false).role_avatar_seed(),
             Some("architect")
         );
+        assert_eq!(sidebar_tab_icon(1, Some(&role), true).asset_path(), path);
         for panes in [2, 3, 4] {
             assert_eq!(
-                sidebar_tab_icon(panes, plain.as_ref()).asset_path(),
+                sidebar_tab_icon(panes, plain.as_ref(), false).asset_path(),
                 "columns-2.svg"
             );
             assert_eq!(
-                sidebar_tab_icon(panes, Some(&role)).asset_path(),
+                sidebar_tab_icon(panes, Some(&role), false).asset_path(),
                 "columns-2.svg"
             );
         }
@@ -4974,6 +4978,7 @@ fn crashed_plain_terminal_and_mixed_tab_shell_respect_guardrail_and_dismissal() 
         preset: PresetKind::Projects,
         enabled: true,
         pinned_section: false,
+        roles_section: true,
         statuses: StatusFlags {
             running: false,
             attention: false,
@@ -4985,6 +4990,7 @@ fn crashed_plain_terminal_and_mixed_tab_shell_respect_guardrail_and_dismissal() 
         preset: PresetKind::Active,
         enabled: true,
         pinned_section: false,
+        roles_section: true,
         statuses: StatusFlags {
             running: false,
             attention: false,

@@ -7761,11 +7761,7 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
         })
     });
 
-    // 1. Activate plain chat while sidebar is visible:
-    //    - Unpinned `role_tab` under Roles omits its leading mark (`SIDEBAR_MARK` and
-    //      `CHAT_ROLE_AVATAR:architect` are absent while the compact role header holds the avatar).
-    //    - Once pinned into Pinned, `role_tab` renders `CHAT_ROLE_AVATAR:architect` at 12×12
-    //      inside its `SIDEBAR_MARK`.
+    // Under Roles the chat shows its runtime. Pinning it restores its role avatar.
     host.update(&mut visual, |root, _, cx| {
         root.apply_tab_rows(cx);
         root.set_route(crate::AppRoute::Chat, cx);
@@ -7784,8 +7780,8 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
             && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
     });
     assert!(
-        visual.debug_bounds(sidebar_mark_selector).is_none(),
-        "unpinned role chat under Roles must omit its leading runtime mark"
+        visual.debug_bounds(sidebar_mark_selector).is_some(),
+        "unpinned role chat under Roles shows its runtime"
     );
     assert!(
         visual.debug_bounds("CHAT_ROLE_AVATAR:architect").is_none(),

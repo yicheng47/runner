@@ -276,6 +276,23 @@ pub(crate) fn empty_sidebar_label(label: impl Into<SharedString>) -> AnyElement 
         .into_any_element()
 }
 
+pub(super) fn sidebar_row_chevron(collapsed: bool, selected: bool) -> gpui::Svg {
+    svg()
+        .path(if collapsed {
+            "chevron-right.svg"
+        } else {
+            "chevron-down.svg"
+        })
+        .size(rems(12. / 16.))
+        .flex_none()
+        .text_color(if selected {
+            theme::text()
+        } else {
+            theme::muted()
+        })
+        .group_hover("sidebar-row-actions", |icon| icon.text_color(theme::text()))
+}
+
 /// A sidebar row's corner radius, which its hairline rim follows.
 pub(crate) const SIDEBAR_ROW_RADIUS: f32 = 6.;
 

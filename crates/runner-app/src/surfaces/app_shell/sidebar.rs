@@ -324,11 +324,11 @@ impl NativeRoot {
                 .front_page_client(cx)
                 .supports(&["catalog", "startChat"]);
         let new_tab = show_new_tab.then(|| {
-            let launcher_row = self
-                .front_page_sidebar()
-                .read(cx)
-                .launcher_row_scope_for(self, cx);
-            let selected = self.launcher_page_visible() && launcher_row.is_none();
+            let selected = self.launcher_page_visible()
+                && !self
+                    .front_page_sidebar()
+                    .read(cx)
+                    .has_launcher_row_for(self, cx);
             let new_tab_tooltip =
                 keymap::effective_binding("new-chat", &self.settings(cx).keymap_overrides)
                     .map_or_else(

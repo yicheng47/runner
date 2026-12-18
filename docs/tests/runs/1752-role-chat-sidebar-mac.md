@@ -99,3 +99,29 @@ The worktree was clean at reviewed commit `b377e623d4d770906488674da85fe277eb657
 | Long role name at 230 px | Passed | Resized the sidebar to 230 px and verified the saved width in both themes. In both views the long role name ended with a visible ellipsis before the reserved **+**. The count and **+** remained readable. See the four `*-expanded-hover.png` captures and `width-dark.json` / `width-light.json`. |
 
 Archived only the four fixture chats. CLI evidence confirms these were the only chats after the matrix, no processes were live, and no direct chats remained after archiving. Quit the private wrapper, stopped its daemon, restored the private preferences from the backup, unregistered the wrapper and released the lock. The pre-existing standard development daemon stayed running.
+
+## December 18, 2026 — PR #1767 on `ba15c1f8`
+
+**Failed on chevron hover.** The native macOS 26.6.2 arm64 run used Runner 0.22.1 in Workspace and Active, including 220 px and normal widths, dark and light themes, and a same-Mac relay pair. Evidence and the full test record are under `/private/tmp/q1767.xV3YHh/evidence/` on the test Mac. Native Windows and Linux were outside this run.
+
+| Check | Result | Observation and evidence |
+| --- | --- | --- |
+| WS-SIDEBAR-04/08 and WS-SIDEBAR-06 | Passed for folding and shortcut dispatch | Single, multiple and pinned-only chats had chevrons without counts. Click, Space and Enter each toggled once. Hidden selection and linked attention moved to the folded role. The pinned-only note left the pin selected. Folds and last-viewed selection survived restart. Number shortcuts skipped hidden rows. See `workspace-single-enter-fold-dark-normal.jpg` and `active-mission-selected-folded-urgent.jpg`. |
+| WS-CREATE-17/18 and WS-SIDEBAR-09 | Passed locally | The role’s **+** expanded the group and placed one draft first. Changing roles moved the draft. The folder and project stayed editable. Cancel and launch cleared the draft. Runtime overrides appeared on grouped chats while the role kept its avatar. See `active-pinned-beta-draft-retarget.jpg` and `workspace-override-tooltip-after-hover.jpg`. |
+| SET-SIDEBAR-01, WS-ACTIVE-04/06 and WS-SIDEBAR-01 | Passed for placement and provider errors | Both views defaulted to Roles on and saved changes independently. Reset, preview, pinning, drag and filters passed. On follow-up a real provider error remained visible on the folded role with only Stopped enabled. See `workspace-roles-off-empty-pin-drop-after.jpg` and `follow-up/local-active-provider-error-background-folded.jpg`. |
+| REMOTE-WIN-02 and REMOTE-LINK-01 | Passed for placement | Remote roles, icons, pins, links and selection worked. Launching in an empty single pane revealed the target with grouping on or off. A split stayed outside Roles. See `remote-empty-on-after-settled.jpg` and `remote-real-split-after-settled-workspace.jpg`. |
+| WS-SIDEBAR-08 hover follow-up | Failed | Hover directly over a one-chat role chevron in either view. A second raised square appears behind the icon. Project chevrons only brighten with the row. See `follow-up/chevron-hover-comparison.png`. |
+| Remaining variants | Blocked | The existing provider settings produced no pending approval. Native input rejected a bare Command hold. Chrome failed to load the browser service for renewed relay enrollment, leaving Client tooltip, rename, Info and Search outstanding. Archived is host-local. See `follow-up/local-approval-escalation-status.json` and `follow-up/remote-chrome-bootstrap.txt`. |
+
+QA archived its test chats and missions, restored settings and trust entries, removed the relay pairing, released the lock and preserved the existing development shell and daemon. The follow-up left the development window at a different size after zooming for Settings.
+
+## December 18, 2026 — PR #1767 hover retest on `15153386`
+
+**WS-SIDEBAR-08 passed** on the [reviewed build](https://github.com/yicheng47/runner/pull/1767#issuecomment-7841069801). QA used an isolated development profile on the same Mac. Evidence is under `/private/tmp/q1767.xV3YHh/evidence/hover-fix/`.
+
+- In Workspace and Active, moving the pointer from the chevron to the role name kept a single row highlight and the same bright glyph. Folded and open roles with one, multiple or only pinned chats matched the project chevron. See `chevron-hover-before-and-after.png` for the failed build on the left and the fix on the right.
+- Click, Space and Enter each toggled once. Expanding restored the selected chat. Pinned selection stayed on the pin. Keyboard focus remained visible with the pointer away from the toggle. See `workspace-multi-space-open-no-pointer.jpg` and `active-single-keyboard-ring-no-pointer.jpg`.
+
+Three live checks remain blocked. Chrome still requested a removed browser service before enrollment, leaving remote Client tooltip, inline rename, Info and Search unverified. The previous provider approval and held-Command checks remain open. Keep `needs-live-test` on the PR.
+
+QA archived its five chats, restored the isolated profile and window layout, stopped the isolated app and daemon and released the lock. The ordinary development shell stayed live. Its settings and window state matched their values at the start of this retest.
