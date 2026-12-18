@@ -509,12 +509,24 @@ impl Sidebar {
             .filter(|cwd| !cwd.is_empty())
             .map(|cwd| compact_path(Path::new(cwd), home))
             .filter(|cwd| !cwd.is_empty());
+        let runtime = members
+            .iter()
+            .map(|member| member.identity.runtime.trim())
+            .find(|runtime| !runtime.is_empty())
+            .map(|runtime| {
+                runner_core::protocol::model::Runtime::parse(runtime)
+                    .map(|rt| rt.display_name().to_owned())
+                    .unwrap_or_else(|| runtime.to_owned())
+            });
         let branch = location
             .projects_line
             .as_deref()
             .map(str::trim)
             .filter(|branch| !branch.is_empty());
         let mut parts = Vec::new();
+        if let Some(runtime) = runtime {
+            parts.push(runtime);
+        }
         if let Some(project) = project_name {
             parts.push(project);
         }

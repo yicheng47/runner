@@ -8,8 +8,8 @@ use super::elements::sidebar_row_trailing_slot;
 use super::elements::sidebar_tab_target;
 use super::elements::tab_label_live;
 use super::elements::tab_shortcut_pill;
+use super::menus::sidebar_tab_icon;
 use super::menus::MenuOrigin;
-use super::menus::{sidebar_role_chat_icon, sidebar_tab_icon};
 
 use super::*;
 use crate::surfaces::sidebar::logic::{AttentionState, DropKind};
@@ -372,11 +372,7 @@ impl Sidebar {
         let single_identity = (pane_count == 1)
             .then(|| members.first().map(|member| &member.identity))
             .flatten();
-        let leaf_icon = if is_role_child {
-            sidebar_role_chat_icon(single_identity)
-        } else {
-            sidebar_tab_icon(pane_count, single_identity)
-        };
+        let leaf_icon = (!is_role_child).then(|| sidebar_tab_icon(pane_count, single_identity));
         let location = self.tab_location(&node, &members, cx);
         let menu_node = node.clone();
         let menu_layout = layout.clone();
@@ -390,7 +386,7 @@ impl Sidebar {
                 NodeType::Tab,
                 &node.id,
                 None,
-                (leaf_icon.clone(), live),
+                leaf_icon.clone().map(|icon| (icon, live)),
                 attention,
                 shortcut_index,
                 active,
@@ -519,7 +515,7 @@ impl Sidebar {
             base,
             &node,
             label,
-            Some((leaf_icon, live)),
+            leaf_icon.map(|icon| (icon, live)),
             drop_mode,
             None,
             link_chats,
@@ -592,7 +588,7 @@ impl Sidebar {
                 NodeType::Mission,
                 &summary.mission.id,
                 None,
-                (ChatIcon::mission(), summary.any_session_live),
+                Some((ChatIcon::mission(), summary.any_session_live)),
                 attention,
                 shortcut_index,
                 active,
@@ -640,7 +636,7 @@ impl Sidebar {
                 SharedString::from(format!("sidebar-mission-{}", summary.mission.id)),
                 &SidebarItemView {
                     title: label.clone(),
-                    icon: ChatIcon::mission(),
+                    icon: Some(ChatIcon::mission()),
                     live: summary.any_session_live,
                     selected: active,
                     pinned: node.pinned_position.is_some(),
@@ -1371,7 +1367,7 @@ impl Sidebar {
         kind: NodeType,
         id: &str,
         disclosure_icon: Option<&'static str>,
-        icon: (ChatIcon, bool),
+        icon: Option<(ChatIcon, bool)>,
         attention: AttentionState,
         shortcut_index: Option<u8>,
         shortcut_selected: bool,
@@ -1386,7 +1382,6 @@ impl Sidebar {
         else {
             return div().into_any_element();
         };
-        let (icon, live) = icon;
         let input = rename.input.clone();
         let row_id = SharedString::from(format!("sidebar-rename-{id}"));
         let collapsed_head = group.summary.is_some();
@@ -1404,7 +1399,9 @@ impl Sidebar {
                     .flex_none()
                     .text_color(theme::text())
             }))
-            .child(super::elements::sidebar_mark(row_id, &icon, live))
+            .children(
+                icon.map(|(icon, live)| super::elements::sidebar_mark(row_id.clone(), &icon, live)),
+            )
             .map(|row| match group.summary {
                 Some(summary) => row.child(field.flex().flex_col().child(summary)),
                 None => row.child(field),

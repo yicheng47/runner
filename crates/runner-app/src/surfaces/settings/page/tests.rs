@@ -3955,6 +3955,55 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     assert!(visual
         .debug_bounds("SETTINGS_SIDEBAR_EDITING:projects")
         .is_some());
+    // Workspace sample preview uses compact single-line role headers matching project headers,
+    // omits leading marks under Roles, and keeps icons in Pinned and Projects.
+    let ws_preview_role = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROLE:reviewer")
+        .expect("Workspace sample preview renders reviewer role header");
+    let ws_preview_project = visual
+        .debug_bounds("SETTINGS_PREVIEW_PROJECT:sample-proj-runner")
+        .expect("Workspace sample preview renders runner project header");
+    let ws_preview_avatar = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROLE_AVATAR:reviewer")
+        .expect("Workspace sample preview renders compact role avatar");
+    let ws_preview_count = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROLE_COUNT:reviewer")
+        .expect("Workspace sample preview renders inline role count");
+    assert!(
+        (f32::from(ws_preview_role.size.height) - f32::from(ws_preview_project.size.height)).abs()
+            < 2.0,
+        "preview role header must match single-line project header height (role={ws_preview_role:?}, project={ws_preview_project:?})"
+    );
+    assert!(
+        (ws_preview_avatar.center().y - ws_preview_count.center().y).abs() < px(2.0)
+            && ws_preview_avatar.right() <= ws_preview_count.left(),
+        "preview role count must sit inline beside the name and avatar (avatar={ws_preview_avatar:?}, count={ws_preview_count:?})"
+    );
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
+            .is_none(),
+        "sample role chat under Roles omits its leading mark"
+    );
+    let sample_role_row = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-reviewer")
+        .expect("sample role chat row");
+    let sample_role_title = visual
+        .debug_bounds("SETTINGS_PREVIEW_TITLE:sample-reviewer")
+        .expect("sample role chat title");
+    assert!(
+        (f32::from(sample_role_title.left() - sample_role_row.left()) - 6.0).abs() < 1.5,
+        "sample role chat title starts at row padding without empty icon space (row={sample_role_row:?}, title={sample_role_title:?})"
+    );
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_MARK:sample-frontman")
+            .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_MARK:sample-epub")
+                .is_some(),
+        "Pinned and ordinary sample rows preserve their icons"
+    );
 
     // Selecting Active moves the Editing tag and updates the preview to Active.
     let active_row = visual.debug_bounds("SETTINGS_SIDEBAR_VIEW:active").unwrap();
@@ -3974,7 +4023,22 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         .is_some());
     assert!(
         visual.debug_bounds("CHAT_ROLE_AVATAR:reviewer").is_none(),
-        "sample Route changes under Roles must show its agent logo, not the reviewer avatar"
+        "sample Route changes under Roles must not show the reviewer avatar"
+    );
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
+            .is_none(),
+        "Active sample preview role chat under Roles omits its leading mark"
+    );
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_MARK:sample-frontman")
+            .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_MARK:sample-epub")
+                .is_some(),
+        "Active sample preview keeps Pinned and ordinary session icons"
     );
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_SECTION:sessions")

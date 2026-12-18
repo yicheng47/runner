@@ -602,7 +602,7 @@ fn workspace_projection_places_counts_orders_and_numbers_roles_and_settings_prev
             f.tab_alpha_new
         );
         assert!(proj.roles[0].has_chevron());
-        assert_eq!(proj.roles[0].count_text(), "2 chats");
+        assert_eq!(proj.roles[0].count_text(), "2");
 
         assert!(proj.roles[1].is_pinned_only());
         assert!(!proj.roles[1].has_chevron());
@@ -614,7 +614,7 @@ fn workspace_projection_places_counts_orders_and_numbers_roles_and_settings_prev
 
         assert_eq!(proj.roles[2].visible_items.len(), 1);
         assert!(!proj.roles[2].has_chevron());
-        assert_eq!(proj.roles[2].count_text(), "1 chat");
+        assert_eq!(proj.roles[2].count_text(), "1");
         assert_eq!(proj.roles[2].visible_items[0].missions.len(), 1);
         assert_eq!(
             proj.roles[2].visible_items[0].missions[0].node().id,
@@ -714,8 +714,11 @@ fn workspace_projection_places_counts_orders_and_numbers_roles_and_settings_prev
         };
         assert_eq!(pinned.len(), 1);
         assert_eq!(roles.len(), 3);
-        assert_eq!(roles[0].count_text, "2 chats");
+        assert_eq!(roles[0].count_text, "2");
         assert_eq!(roles[1].count_text, "1 pinned chat");
+        assert_eq!(roles[2].count_text, "1");
+        assert!(roles[0].visible_rows.iter().all(|row| row.icon.is_none()));
+        assert!(pinned[0].icon.is_some());
         assert_eq!(roles[2].visible_rows[0].missions.len(), 1);
         let preview_a = projects
             .iter()
@@ -751,28 +754,82 @@ fn workspace_projection_places_counts_orders_and_numbers_roles_and_settings_prev
         .visual
         .debug_bounds("SIDEBAR_ROLE_NAME:r-alpha")
         .expect("r-alpha role name rendered");
+    let alpha_count = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_COUNT:r-alpha")
+        .expect("r-alpha inline count rendered");
     let alpha_add = f
         .harness
         .visual
         .debug_bounds("SIDEBAR_ROLE_ADD:r-alpha")
         .expect("r-alpha role add button rendered");
+    let pinned_header = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE:r-pinned")
+        .expect("r-pinned role header rendered");
     let pinned_avatar = f
         .harness
         .visual
         .debug_bounds("SIDEBAR_ROLE_AVATAR:r-pinned")
         .expect("r-pinned role avatar rendered");
+    let pinned_name = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:r-pinned")
+        .expect("r-pinned role name rendered");
+    let pinned_count = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_COUNT:r-pinned")
+        .expect("r-pinned inline pinned count rendered");
     let zebra_avatar = f
         .harness
         .visual
         .debug_bounds("SIDEBAR_ROLE_AVATAR:r-zebra")
         .expect("r-zebra role avatar rendered");
+    let proj_row_sel = leak_sel(format!("SIDEBAR_ROW sidebar-project-{}", f.proj_a_id));
+    let proj_row = f
+        .harness
+        .visual
+        .debug_bounds(proj_row_sel)
+        .expect("project header row rendered");
+    assert!(
+        (f32::from(alpha_header.size.height) - 34.).abs() < 0.5,
+        "compact role header must be 34 px tall at default scale (got {alpha_header:?})"
+    );
+    assert!(
+        (f32::from(alpha_header.size.height) - f32::from(proj_row.size.height)).abs() < 1.5,
+        "compact role header height must match single-line project row height (role={alpha_header:?}, project={proj_row:?})"
+    );
+    assert!(
+        (f32::from(pinned_header.size.height) - 34.).abs() < 0.5,
+        "pinned-only role header must also be 34 px tall (got {pinned_header:?})"
+    );
+    assert!(
+        (f32::from(alpha_avatar.size.width) - 16.).abs() < 0.5
+            && (f32::from(alpha_avatar.size.height) - 16.).abs() < 0.5,
+        "compact role avatar must be 16x16 px (got {alpha_avatar:?})"
+    );
     assert!(
         alpha_toggle.right() <= alpha_avatar.left(),
         "role chevron must sit left of its avatar (toggle={alpha_toggle:?}, avatar={alpha_avatar:?})"
     );
     assert!(
-        alpha_avatar.right() <= alpha_name.left() && alpha_name.right() <= alpha_add.left(),
-        "role header order must be chevron -> avatar -> name -> + (avatar={alpha_avatar:?}, name={alpha_name:?}, add={alpha_add:?})"
+        alpha_avatar.right() <= alpha_name.left()
+            && alpha_name.right() <= alpha_count.left()
+            && alpha_count.right() <= alpha_add.left(),
+        "role header order must be chevron -> avatar -> name -> inline count -> + (avatar={alpha_avatar:?}, name={alpha_name:?}, count={alpha_count:?}, add={alpha_add:?})"
+    );
+    assert!(
+        (alpha_name.center().y - alpha_count.center().y).abs() < px(2.0),
+        "role name and inline count must sit on the same line (name={alpha_name:?}, count={alpha_count:?})"
+    );
+    assert!(
+        pinned_name.right() <= pinned_count.left()
+            && (pinned_name.center().y - pinned_count.center().y).abs() < px(2.0),
+        "pinned-only role must place its localized pinned count on the same line (name={pinned_name:?}, count={pinned_count:?})"
     );
     assert!(
         alpha_add.right() <= alpha_header.right(),
@@ -794,7 +851,8 @@ fn workspace_projection_places_counts_orders_and_numbers_roles_and_settings_prev
         .debug_bounds("SIDEBAR_ROLE_TOGGLE:r-zebra")
         .is_none());
 
-    // Long role name still truncates inside the header at 220 px sidebar width without pushing + out.
+    // Long role name truncates at 220 px width while keeping inline count readable with hover +
+    // and when folded with attention, and likewise for pinned-only roles.
     let long_name = "Principal Distributed Systems Architecture Reviewer";
     let core = f
         .store
@@ -803,7 +861,7 @@ fn workspace_projection_places_counts_orders_and_numbers_roles_and_settings_prev
         .get()
         .unwrap()
         .execute(
-            "UPDATE roles SET display_name = ?1 WHERE id = 'r-alpha'",
+            "UPDATE roles SET display_name = ?1 WHERE id IN ('r-alpha', 'r-pinned')",
             [long_name],
         )
         .unwrap();
@@ -838,6 +896,11 @@ fn workspace_projection_places_counts_orders_and_numbers_roles_and_settings_prev
         .visual
         .debug_bounds("SIDEBAR_ROLE_NAME:r-alpha")
         .expect("r-alpha name at 220px");
+    let narrow_count = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_COUNT:r-alpha")
+        .expect("r-alpha count at 220px");
     let narrow_add = f
         .harness
         .visual
@@ -847,9 +910,88 @@ fn workspace_projection_places_counts_orders_and_numbers_roles_and_settings_prev
         narrow_header.size.width <= px(220.0)
             && narrow_toggle.right() <= narrow_avatar.left()
             && narrow_avatar.right() <= narrow_name.left()
-            && narrow_name.right() <= narrow_add.left()
+            && narrow_name.right() <= narrow_count.left()
+            && narrow_count.size.width > px(4.0)
+            && narrow_count.right() <= narrow_add.left()
             && narrow_add.right() <= narrow_header.right(),
-        "long role name must truncate within the 220px sidebar without pushing + past the header (header={narrow_header:?}, toggle={narrow_toggle:?}, avatar={narrow_avatar:?}, name={narrow_name:?}, add={narrow_add:?})"
+        "long role name must truncate within 220px while keeping inline count and hover + intact (header={narrow_header:?}, toggle={narrow_toggle:?}, avatar={narrow_avatar:?}, name={narrow_name:?}, count={narrow_count:?}, add={narrow_add:?})"
+    );
+    let narrow_pinned_header = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE:r-pinned")
+        .expect("r-pinned header at 220px");
+    let narrow_pinned_name = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:r-pinned")
+        .expect("r-pinned name at 220px");
+    let narrow_pinned_count = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_COUNT:r-pinned")
+        .expect("r-pinned count at 220px");
+    let narrow_pinned_add = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_ADD:r-pinned")
+        .expect("r-pinned add at 220px");
+    assert!(
+        narrow_pinned_name.right() <= narrow_pinned_count.left()
+            && narrow_pinned_count.size.width > px(40.0)
+            && narrow_pinned_count.right() <= narrow_pinned_add.left()
+            && narrow_pinned_add.right() <= narrow_pinned_header.right(),
+        "pinned-only role keeps its localized pinned count readable on the same line when name truncates (header={narrow_pinned_header:?}, name={narrow_pinned_name:?}, count={narrow_pinned_count:?}, add={narrow_pinned_add:?})"
+    );
+
+    // Folded role with attention at 220 px keeps the inline count readable beside attention and +.
+    f.store.update(&mut f.harness.visual, |store, cx| {
+        store
+            .session_statuses
+            .get_mut("s-alpha-old")
+            .unwrap()
+            .unread_since = Some(10);
+        store.revisions.sessions += 1;
+        cx.notify();
+    });
+    f.sidebar.update(&mut f.harness.visual, |sidebar, cx| {
+        sidebar.toggle_role("r-alpha", cx);
+    });
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+    let folded_name = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:r-alpha")
+        .expect("folded r-alpha name");
+    let folded_count = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_COUNT:r-alpha")
+        .expect("folded r-alpha count");
+    let folded_attention = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_ATTENTION:r-alpha")
+        .expect("folded r-alpha attention");
+    let folded_add = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_ADD:r-alpha")
+        .expect("folded r-alpha add");
+    let folded_header = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE:r-alpha")
+        .expect("folded r-alpha header");
+    assert!(
+        folded_name.right() <= folded_count.left()
+            && folded_count.size.width > px(4.0)
+            && folded_count.right() <= folded_attention.left()
+            && folded_attention.size.width > px(0.0)
+            && folded_attention.right() <= folded_add.left()
+            && folded_add.right() <= folded_header.right(),
+        "folded role with attention at 220px keeps count, attention, and + readable inside the header (name={folded_name:?}, count={folded_count:?}, attn={folded_attention:?}, add={folded_add:?}, header={folded_header:?})"
     );
 }
 
@@ -880,7 +1022,7 @@ fn active_projection_shares_role_grouping_counts_shortcuts_and_settings_preview(
             f.tab_alpha_old
         );
         assert!(!proj.roles[0].has_chevron());
-        assert_eq!(proj.roles[0].count_text(), "1 chat");
+        assert_eq!(proj.roles[0].count_text(), "1");
         assert!(proj.roles[1].is_pinned_only());
         assert_eq!(proj.roles[2].visible_items.len(), 1);
         assert_eq!(proj.roles[2].visible_items[0].missions.len(), 1);
@@ -941,7 +1083,8 @@ fn active_projection_shares_role_grouping_counts_shortcuts_and_settings_preview(
             panic!("expected Active preview");
         };
         assert_eq!(roles.len(), 3);
-        assert_eq!(roles[0].count_text, "1 chat");
+        assert_eq!(roles[0].count_text, "1");
+        assert!(roles[0].visible_rows.iter().all(|row| row.icon.is_none()));
         assert_eq!(sessions.len(), 3);
         assert_eq!(missions.len(), 2);
     });
@@ -1736,8 +1879,8 @@ fn role_chat_project_and_recents_drops_move_scope_update_tooltip_and_unlink_miss
             let loc = sidebar.tab_location(node, members, cx);
             let tip = sidebar.role_chat_tooltip(node, members, &loc, cx).unwrap();
             assert!(
-                tip.contains("Repo A"),
-                "initial tooltip {tip:?} names Repo A"
+                tip.contains("Codex") && tip.contains("Repo A"),
+                "initial tooltip {tip:?} names Codex and Repo A"
             );
         } else {
             panic!("expected tab row");
@@ -1794,7 +1937,10 @@ fn role_chat_project_and_recents_drops_move_scope_update_tooltip_and_unlink_miss
         if let SidebarRow::Tab { node, members, .. } = &proj.roles[0].visible_items[0].head {
             let loc = sidebar.tab_location(node, members, cx);
             let tip = sidebar.role_chat_tooltip(node, members, &loc, cx).unwrap();
-            assert!(tip.contains("Repo B"), "moved tooltip {tip:?} names Repo B");
+            assert!(
+                tip.contains("Codex") && tip.contains("Repo B"),
+                "moved tooltip {tip:?} names Codex and Repo B"
+            );
         } else {
             panic!("expected tab row");
         }
@@ -2460,7 +2606,7 @@ impl RemoteRolesFixture {
 }
 
 #[test]
-fn remote_roles_group_by_handle_sort_by_ulid_render_agent_logos_and_prune_per_host_history() {
+fn remote_roles_group_by_handle_sort_by_ulid_omit_child_marks_and_prune_per_host_history() {
     let mut f = RemoteRolesFixture::new("remote-roles-projection");
 
     f.sidebar.read_with(&f.visual, |sidebar, cx| {
@@ -2497,8 +2643,6 @@ fn remote_roles_group_by_handle_sort_by_ulid_render_agent_logos_and_prune_per_ho
             "remote Active sorts role chats oldest-first by ULID even when newer tab comes first"
         );
 
-        let codex_asset = crate::chat_icon::ChatIcon::for_runtime("codex").asset_path();
-        let claude_asset = crate::chat_icon::ChatIcon::for_runtime("claude-code").asset_path();
         let SidebarPreviewData::Projects {
             roles: ws_preview_roles,
             ..
@@ -2508,22 +2652,9 @@ fn remote_roles_group_by_handle_sort_by_ulid_render_agent_logos_and_prune_per_ho
         else {
             panic!("expected remote Projects preview");
         };
-        assert_eq!(
-            ws_preview_roles[0].visible_rows[0].icon.asset_path(),
-            codex_asset
-        );
-        assert_eq!(
-            ws_preview_roles[0].visible_rows[1].icon.asset_path(),
-            claude_asset
-        );
-        assert_eq!(
-            ws_preview_roles[0].visible_rows[0].icon.role_avatar_seed(),
-            None
-        );
-        assert_eq!(
-            ws_preview_roles[0].visible_rows[1].icon.role_avatar_seed(),
-            None
-        );
+        assert_eq!(ws_preview_roles[0].count_text, "2");
+        assert_eq!(ws_preview_roles[0].visible_rows[0].icon, None);
+        assert_eq!(ws_preview_roles[0].visible_rows[1].icon, None);
 
         let SidebarPreviewData::Active {
             roles: active_preview_roles,
@@ -2534,14 +2665,27 @@ fn remote_roles_group_by_handle_sort_by_ulid_render_agent_logos_and_prune_per_ho
         else {
             panic!("expected remote Active preview");
         };
-        assert_eq!(
-            active_preview_roles[0].visible_rows[0].icon.asset_path(),
-            codex_asset
-        );
-        assert_eq!(
-            active_preview_roles[0].visible_rows[1].icon.asset_path(),
-            claude_asset
-        );
+        assert_eq!(active_preview_roles[0].count_text, "2");
+        assert_eq!(active_preview_roles[0].visible_rows[0].icon, None);
+        assert_eq!(active_preview_roles[0].visible_rows[1].icon, None);
+
+        // Remote role chat tooltips include each chat's actual runtime, including overrides.
+        if let SidebarRow::Tab { node, members, .. } = &proj.roles[0].visible_items[0].head {
+            let loc = sidebar.tab_location(node, members, cx);
+            let tip = sidebar.role_chat_tooltip(node, members, &loc, cx).unwrap();
+            assert!(
+                tip.contains("Codex"),
+                "remote role chat tooltip includes Codex: {tip:?}"
+            );
+        }
+        if let SidebarRow::Tab { node, members, .. } = &proj.roles[0].visible_items[1].head {
+            let loc = sidebar.tab_location(node, members, cx);
+            let tip = sidebar.role_chat_tooltip(node, members, &loc, cx).unwrap();
+            assert!(
+                tip.contains("Claude Code") && !tip.contains("Codex"),
+                "remote overridden role chat tooltip includes actual runtime Claude Code: {tip:?}"
+            );
+        }
 
         let p1 = proj
             .projects
@@ -2560,27 +2704,29 @@ fn remote_roles_group_by_handle_sort_by_ulid_render_agent_logos_and_prune_per_ho
         assert_eq!(p2_ids, vec!["rtab-legacy", "rtab-split"]);
     });
 
-    let remote_r1_codex_sel = leak_sel(format!(
-        "SIDEBAR_MARK_ICON sidebar-tab-rtab-role-1 asset:{}",
-        crate::chat_icon::ChatIcon::for_runtime("codex").asset_path()
-    ));
-    let remote_r2_claude_sel = leak_sel(format!(
-        "SIDEBAR_MARK_ICON sidebar-tab-rtab-role-2 asset:{}",
-        crate::chat_icon::ChatIcon::for_runtime("claude-code").asset_path()
-    ));
     assert!(
-        f.visual.debug_bounds(remote_r1_codex_sel).is_some(),
-        "remote role chat under Roles renders its codex logo"
+        f.visual
+            .debug_bounds("SIDEBAR_MARK sidebar-tab-rtab-role-1")
+            .is_none(),
+        "remote role chat under Roles omits its leading runtime mark"
     );
     assert!(
-        f.visual.debug_bounds(remote_r2_claude_sel).is_some(),
-        "remote role chat with runtime override shows claude-code logo under Roles"
+        f.visual
+            .debug_bounds("SIDEBAR_MARK sidebar-tab-rtab-role-2")
+            .is_none(),
+        "remote role chat with runtime override omits its leading runtime mark under Roles"
+    );
+    assert!(
+        f.visual
+            .debug_bounds("SIDEBAR_MARK sidebar-tab-rtab-legacy")
+            .is_some(),
+        "ordinary remote row outside Roles preserves its leading mark"
     );
     assert!(
         f.visual
             .debug_bounds("CHAT_ROLE_AVATAR:architect")
             .is_none(),
-        "remote unpinned role chats under Roles show running agent logos, never CHAT_ROLE_AVATAR"
+        "remote unpinned role chats under Roles omit leading marks and CHAT_ROLE_AVATAR"
     );
 
     f.store.read_with(&f.visual, |store, _| {
@@ -3833,18 +3979,20 @@ fn non_ulid_session_id_falls_back_to_node_created_at_for_order_and_target() {
 
 struct RoleIconFixture {
     harness: crate::surfaces::start_chat::tests::ModalHarness,
+    core: runner_daemon::AppCore,
     store: Entity<AppStore>,
     sidebar: Entity<Sidebar>,
     tab_codex: String,
     tab_claude: String,
-    codex_asset: &'static str,
-    claude_asset: &'static str,
+    tab_pinned: String,
+    tab_plain: String,
     pinned_role_icon_sel: &'static str,
-    pinned_pi_icon_sel: &'static str,
-    codex_icon_sel: &'static str,
-    claude_icon_sel: &'static str,
-    rename_claude_icon_sel: &'static str,
+    codex_mark_sel: &'static str,
+    claude_mark_sel: &'static str,
     pinned_mark_sel: &'static str,
+    plain_mark_sel: &'static str,
+    rename_claude_mark_sel: &'static str,
+    rename_codex_mark_sel: &'static str,
 }
 
 impl RoleIconFixture {
@@ -3867,7 +4015,7 @@ impl RoleIconFixture {
             "Route changes",
             Some("r-rev"),
             None,
-            None,
+            Some("/tmp/repo-routes"),
         );
         insert_chat_session(
             &core.db,
@@ -3877,7 +4025,7 @@ impl RoleIconFixture {
             "Runtime override",
             Some("r-rev"),
             None,
-            None,
+            Some("/tmp/repo-override"),
         );
         insert_chat_session(
             &core.db,
@@ -3887,7 +4035,17 @@ impl RoleIconFixture {
             "Pinned review",
             Some("r-rev"),
             None,
+            Some("/tmp/repo-pinned"),
+        );
+        insert_chat_session(
+            &core.db,
+            "s-plain",
+            "running",
+            "codex",
+            "Ordinary chat",
             None,
+            None,
+            Some("/tmp/repo-plain"),
         );
         let tab_codex = create_tab_at(
             &core.db,
@@ -3916,6 +4074,15 @@ impl RoleIconFixture {
             "2026-12-17T03:00:00Z",
             None,
         );
+        let tab_plain = create_tab_at(
+            &core.db,
+            None,
+            "Ordinary chat",
+            &["s-plain"],
+            3,
+            "2026-12-17T04:00:00Z",
+            None,
+        );
         set_pinned(&core.db, &tab_pinned.id, true);
         insert_mission(
             &core.db,
@@ -3934,6 +4101,7 @@ impl RoleIconFixture {
                     && s.sessions.iter().any(|chat| chat.session_id == "s-codex")
                     && s.sessions.iter().any(|chat| chat.session_id == "s-claude")
                     && s.sessions.iter().any(|chat| chat.session_id == "s-pinned")
+                    && s.sessions.iter().any(|chat| chat.session_id == "s-plain")
                     && s.missions.iter().any(|m| m.mission.id == "m-link")
             },
         );
@@ -3945,7 +4113,10 @@ impl RoleIconFixture {
             store
                 .session_statuses
                 .insert("s-claude".into(), idle.clone());
-            store.session_statuses.insert("s-pinned".into(), idle);
+            store
+                .session_statuses
+                .insert("s-pinned".into(), idle.clone());
+            store.session_statuses.insert("s-plain".into(), idle);
             if let Some(m) = store.missions.iter_mut().find(|m| m.mission.id == "m-link") {
                 m.phase = Some(MissionPhase::Working);
                 m.any_session_live = true;
@@ -3967,61 +4138,49 @@ impl RoleIconFixture {
         harness.visual.update(|window, _| window.refresh());
         harness.visual.run_until_parked();
 
-        let codex_asset = crate::chat_icon::ChatIcon::for_runtime("codex").asset_path();
-        let claude_asset = crate::chat_icon::ChatIcon::for_runtime("claude-code").asset_path();
-        let pi_asset = crate::chat_icon::ChatIcon::for_runtime("pi").asset_path();
-        assert_ne!(codex_asset, claude_asset);
-        assert_ne!(codex_asset, pi_asset);
-
         let pinned_role_icon_sel = leak_sel(format!(
             "SIDEBAR_MARK_ICON sidebar-tab-{} role:reviewer",
             tab_pinned.id
         ));
-        let pinned_pi_icon_sel = leak_sel(format!(
-            "SIDEBAR_MARK_ICON sidebar-tab-{} asset:{pi_asset}",
-            tab_pinned.id
-        ));
-        let codex_icon_sel = leak_sel(format!(
-            "SIDEBAR_MARK_ICON sidebar-tab-{} asset:{codex_asset}",
-            tab_codex.id
-        ));
-        let claude_icon_sel = leak_sel(format!(
-            "SIDEBAR_MARK_ICON sidebar-tab-{} asset:{claude_asset}",
-            tab_claude.id
-        ));
-        let rename_claude_icon_sel = leak_sel(format!(
-            "SIDEBAR_MARK_ICON sidebar-rename-{} asset:{claude_asset}",
-            tab_claude.id
-        ));
+        let codex_mark_sel = leak_sel(format!("SIDEBAR_MARK sidebar-tab-{}", tab_codex.id));
+        let claude_mark_sel = leak_sel(format!("SIDEBAR_MARK sidebar-tab-{}", tab_claude.id));
         let pinned_mark_sel = leak_sel(format!("SIDEBAR_MARK sidebar-tab-{}", tab_pinned.id));
+        let plain_mark_sel = leak_sel(format!("SIDEBAR_MARK sidebar-tab-{}", tab_plain.id));
+        let rename_claude_mark_sel =
+            leak_sel(format!("SIDEBAR_MARK sidebar-rename-{}", tab_claude.id));
+        let rename_codex_mark_sel =
+            leak_sel(format!("SIDEBAR_MARK sidebar-rename-{}", tab_codex.id));
 
         Self {
             harness,
+            core,
             store,
             sidebar,
             tab_codex: tab_codex.id,
             tab_claude: tab_claude.id,
-            codex_asset,
-            claude_asset,
+            tab_pinned: tab_pinned.id,
+            tab_plain: tab_plain.id,
             pinned_role_icon_sel,
-            pinned_pi_icon_sel,
-            codex_icon_sel,
-            claude_icon_sel,
-            rename_claude_icon_sel,
+            codex_mark_sel,
+            claude_mark_sel,
             pinned_mark_sel,
+            plain_mark_sel,
+            rename_claude_mark_sel,
+            rename_codex_mark_sel,
         }
     }
 }
 
 #[test]
-fn role_chat_rows_under_roles_render_agent_logos_across_linked_collapsed_and_rename() {
+fn role_chat_rows_under_roles_omit_leading_marks_align_titles_and_anchor_linked_elbows() {
     let mut f = RoleIconFixture::new();
 
+    // Pinned role chat and ordinary chat keep their marks outside Roles.
     let pinned_mark = f
         .harness
         .visual
         .debug_bounds(f.pinned_mark_sel)
-        .expect("pinned role chat mark");
+        .expect("pinned role chat keeps its mark");
     let pinned_avatar = f
         .harness
         .visual
@@ -4039,30 +4198,245 @@ fn role_chat_rows_under_roles_render_agent_logos_across_linked_collapsed_and_ren
             .is_some(),
         "pinned role chat mark renders reviewer role avatar"
     );
+    let plain_row_sel = leak_sel(format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_plain));
+    let plain_row = f
+        .harness
+        .visual
+        .debug_bounds(plain_row_sel)
+        .expect("ordinary chat row rendered");
+    let plain_mark = f
+        .harness
+        .visual
+        .debug_bounds(f.plain_mark_sel)
+        .expect("ordinary chat keeps its runtime mark");
+    let plain_title = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ITEM_TITLE:Ordinary chat")
+        .expect("ordinary chat title");
     assert!(
-        f.harness.visual.debug_bounds(f.codex_icon_sel).is_some(),
-        "linked head under Roles renders codex logo inside its mark"
-    );
-    assert!(
-        f.harness.visual.debug_bounds(f.claude_icon_sel).is_some(),
-        "runtime-override chat under Roles renders claude-code logo inside its mark"
+        plain_title.left() >= plain_mark.right() + px(5.0),
+        "ordinary chat title sits after its runtime mark (mark={plain_mark:?}, title={plain_title:?})"
     );
 
+    // Role chats nested under Roles omit both the leading mark and its empty space.
+    assert!(
+        f.harness.visual.debug_bounds(f.codex_mark_sel).is_none(),
+        "linked role chat head under Roles must omit leading runtime mark"
+    );
+    assert!(
+        f.harness.visual.debug_bounds(f.claude_mark_sel).is_none(),
+        "role chat with runtime override under Roles must omit leading runtime mark"
+    );
+    let claude_row_sel = leak_sel(format!("SIDEBAR_ROW sidebar-tab-{}", f.tab_claude));
+    let claude_row = f
+        .harness
+        .visual
+        .debug_bounds(claude_row_sel)
+        .expect("role child row rendered");
+    let claude_title = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ITEM_TITLE:Runtime override")
+        .expect("role child title rendered");
+    assert!(
+        (f32::from(claude_title.left() - claude_row.left()) - 11.0).abs() < 1.0,
+        "role child title starts at left padding with zero empty icon space (row={claude_row:?}, title={claude_title:?}, plain_row={plain_row:?})"
+    );
+
+    // Linked mission under a role chat anchors its elbow directly below the chat disclosure.
+    let assert_linked_geometry = |f: &mut RoleIconFixture, context: &str| {
+        let toggle_sel = leak_sel(format!("LINK_GROUP_TOGGLE {}", f.tab_codex));
+        let stub_sel = leak_sel(format!("LINK_STUB {}", f.tab_codex));
+        let branch_sel = leak_sel(format!("LINK_BRANCH {} 0", f.tab_codex));
+        let toggle = f
+            .harness
+            .visual
+            .debug_bounds(toggle_sel)
+            .expect("chat disclosure toggle rendered");
+        let stub = f
+            .harness
+            .visual
+            .debug_bounds(stub_sel)
+            .expect("linked connector stub rendered");
+        let branch = f
+            .harness
+            .visual
+            .debug_bounds(branch_sel)
+            .expect("linked mission elbow branch rendered");
+        let head_title = f
+            .harness
+            .visual
+            .debug_bounds("SIDEBAR_ITEM_TITLE:Route changes")
+            .expect("linked role chat title rendered");
+        let mission_flag = f
+            .harness
+            .visual
+            .debug_bounds("SIDEBAR_MARK sidebar-mission-m-link")
+            .expect("linked mission flag rendered");
+        assert!(
+            (stub.center().x - toggle.center().x).abs() <= px(1.0),
+            "{context}: connector stub must align horizontally under the chat disclosure (toggle={toggle:?}, stub={stub:?})"
+        );
+        assert!(
+            stub.top() >= toggle.center().y - px(0.5),
+            "{context}: connector stub begins below the disclosure chevron (toggle={toggle:?}, stub={stub:?})"
+        );
+        assert!(
+            (branch.left() - stub.left()).abs() <= px(0.5),
+            "{context}: mission elbow continues directly from the disclosure stub (stub={stub:?}, branch={branch:?})"
+        );
+        assert!(
+            (f32::from(mission_flag.left() - branch.right()) - 3.0).abs() <= 1.5,
+            "{context}: mission elbow stops cleanly ~3px before the mission flag (branch={branch:?}, flag={mission_flag:?})"
+        );
+        assert!(
+            (f32::from(head_title.left() - toggle.right()) - 6.0).abs() <= 1.5,
+            "{context}: linked role chat title starts 6px after the disclosure with no icon gap (toggle={toggle:?}, title={head_title:?})"
+        );
+    };
+    assert_linked_geometry(&mut f, "Workspace");
+
+    // Verify independent toggles and click hit targets for role chevron, chat disclosure, chat title and mission.
+    let toggle_sel = leak_sel(format!("LINK_GROUP_TOGGLE {}", f.tab_codex));
+    let toggle_bounds = f.harness.visual.debug_bounds(toggle_sel).unwrap();
+    f.harness
+        .visual
+        .simulate_click(toggle_bounds.center(), gpui::Modifiers::default());
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+    assert!(
+        f.harness
+            .visual
+            .debug_bounds("SIDEBAR_ROW sidebar-mission-m-link")
+            .is_none()
+            && f.harness
+                .visual
+                .debug_bounds("SIDEBAR_ROLE_CHILDREN:r-rev")
+                .is_some(),
+        "clicking the chat disclosure folds only its linked missions while keeping the role open"
+    );
+    assert!(
+        f.harness.visual.debug_bounds(f.codex_mark_sel).is_none(),
+        "collapsed linked role chat head still omits its leading mark"
+    );
+    // Unfold missions again, then verify Active view matches the same disclosure-aligned elbow.
+    let toggle_bounds = f.harness.visual.debug_bounds(toggle_sel).unwrap();
+    f.harness
+        .visual
+        .simulate_click(toggle_bounds.center(), gpui::Modifiers::default());
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+    assert!(f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROW sidebar-mission-m-link")
+        .is_some());
+
+    // Clicking the linked chat title selects the chat; clicking the mission selects the mission.
+    let head_title = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ITEM_TITLE:Route changes")
+        .unwrap();
+    f.harness
+        .visual
+        .simulate_click(head_title.center(), gpui::Modifiers::default());
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+    assert_eq!(
+        f.harness
+            .read_root(|root, _| root.tabs.active().map(|t| t.id.clone()))
+            .as_deref(),
+        Some(f.tab_codex.as_str()),
+        "clicking linked role chat title selects the chat without folding"
+    );
+    let mission_row = f
+        .harness
+        .visual
+        .debug_bounds("SIDEBAR_ROW sidebar-mission-m-link")
+        .unwrap();
+    f.harness
+        .visual
+        .simulate_click(mission_row.center(), gpui::Modifiers::default());
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+    assert!(
+        f.sidebar
+            .read_with(&f.harness.visual, |s, cx| s.mission_selected("m-link", cx)),
+        "clicking linked mission selects the mission"
+    );
+
+    // Switch to Active view and check the same icon removal and disclosure-aligned connector geometry.
+    f.sidebar.update(&mut f.harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+    assert!(f.harness.visual.debug_bounds(f.codex_mark_sel).is_none());
+    assert!(f.harness.visual.debug_bounds(f.claude_mark_sel).is_none());
+    assert_linked_geometry(&mut f, "Active");
+
+    // Add a second linked mission and verify multi-mission vertical line + elbow alignment.
+    insert_mission(
+        &f.core.db,
+        "m-link-2",
+        "Verify second route",
+        "2026-12-17T01:06:00Z",
+        None,
+        Some("s-codex"),
+    );
+    refresh_and_wait_store(&mut f.harness, "second linked mission loaded", |s| {
+        s.missions.iter().any(|m| m.mission.id == "m-link-2")
+            && s.nodes
+                .iter()
+                .any(|n| n.ref_id.as_deref() == Some("m-link-2"))
+    });
     f.store.update(&mut f.harness.visual, |store, cx| {
-        store
-            .settings
-            .sidebar_collapsed_link_groups
-            .insert(f.tab_codex.clone());
-        store.revisions.settings += 1;
+        if let Some(m) = store
+            .missions
+            .iter_mut()
+            .find(|m| m.mission.id == "m-link-2")
+        {
+            m.phase = Some(MissionPhase::Working);
+            m.any_session_live = true;
+            m.mission.linked_chat = Some(LinkedChat {
+                session_id: "s-codex".into(),
+                title: "Route changes".into(),
+                archived: false,
+                reports: true,
+            });
+            m.session_statuses = vec![("ml2-slot".into(), running_status(Activity::Working))];
+        }
+        store.revisions.missions += 1;
         cx.notify();
     });
     f.harness.visual.update(|window, _| window.refresh());
     f.harness.visual.run_until_parked();
+    let stub_sel = leak_sel(format!("LINK_STUB {}", f.tab_codex));
+    let line_sel = leak_sel(format!("LINK_LINE {} 0", f.tab_codex));
+    let branch_1_sel = leak_sel(format!("LINK_BRANCH {} 1", f.tab_codex));
+    let stub = f.harness.visual.debug_bounds(stub_sel).unwrap();
+    let line = f
+        .harness
+        .visual
+        .debug_bounds(line_sel)
+        .expect("multi-mission trunk line");
+    let branch_1 = f
+        .harness
+        .visual
+        .debug_bounds(branch_1_sel)
+        .expect("second mission elbow");
     assert!(
-        f.harness.visual.debug_bounds(f.codex_icon_sel).is_some(),
-        "collapsed linked role chat head keeps its running agent logo"
+        (line.left() - stub.left()).abs() <= px(0.5)
+            && (branch_1.left() - stub.left()).abs() <= px(0.5),
+        "multi-mission vertical trunk and last elbow stay aligned with disclosure stub (stub={stub:?}, line={line:?}, branch1={branch_1:?})"
     );
 
+    // Inline rename on both ordinary and linked role chats under Roles omits leading mark.
+    f.sidebar.update(&mut f.harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), cx);
+    });
     f.harness.visual.update(|window, cx| {
         f.sidebar.update(cx, |sidebar, cx| {
             sidebar.begin_sidebar_rename(
@@ -4080,17 +4454,130 @@ fn role_chat_rows_under_roles_render_agent_logos_across_linked_collapsed_and_ren
     });
     f.harness.visual.update(|window, _| window.refresh());
     f.harness.visual.run_until_parked();
+    let rename_claude_row_sel = leak_sel(format!("SIDEBAR_ROW sidebar-rename-{}", f.tab_claude));
     assert!(
         f.harness
             .visual
-            .debug_bounds(f.rename_claude_icon_sel)
+            .debug_bounds(rename_claude_row_sel)
             .is_some(),
-        "inline rename row under Roles keeps its running agent logo"
+        "inline rename row under Roles must render"
+    );
+    assert!(
+        f.harness
+            .visual
+            .debug_bounds(f.rename_claude_mark_sel)
+            .is_none(),
+        "inline rename row under Roles must omit leading runtime mark"
+    );
+    f.harness.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.begin_sidebar_rename(
+                super::SidebarRenameTarget::Tab {
+                    node_id: f.tab_codex.clone(),
+                    original: "Route changes".into(),
+                    session_id: Some("s-codex".into()),
+                },
+                "Route changes".into(),
+                crate::i18n::text("sidebar.rename_chat_placeholder").into(),
+                window,
+                cx,
+            );
+        });
+    });
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+    let rename_codex_row_sel = leak_sel(format!("SIDEBAR_ROW sidebar-rename-{}", f.tab_codex));
+    assert!(
+        f.harness
+            .visual
+            .debug_bounds(rename_codex_row_sel)
+            .is_some(),
+        "linked role chat inline rename row under Roles must render"
+    );
+    assert!(
+        f.harness
+            .visual
+            .debug_bounds(f.rename_codex_mark_sel)
+            .is_none(),
+        "linked role chat inline rename row under Roles must omit leading runtime mark"
     );
 }
 
 #[test]
-fn pinned_off_uses_agent_logo_in_roles_while_pane_header_keeps_role_avatar() {
+fn role_chat_tooltip_reports_actual_runtime_including_override_project_branch_and_directory() {
+    let mut f = DragFixture::new(true);
+
+    // Add a runtime-override chat (Claude Code on a Codex role) in Repo A with a linked worktree branch.
+    let wt_dir = f.proj_a_dir.join(".worktrees/feat-runtime-tip");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    insert_chat_session(
+        &f.core.db,
+        "s-override",
+        "running",
+        "claude-code",
+        "Override chat",
+        Some("r-rev"),
+        Some(&f.proj_a_id),
+        Some(wt_dir.to_str().unwrap()),
+    );
+    let tab_override = create_tab_at(
+        &f.core.db,
+        Some(&f.proj_a_node),
+        "Override chat",
+        &["s-override"],
+        5,
+        "2026-12-17T03:00:00Z",
+        None,
+    );
+    refresh_and_wait_store(&mut f.harness, "override chat loaded", |s| {
+        s.nodes.iter().any(|n| n.id == tab_override.id)
+            && s.sessions
+                .iter()
+                .any(|chat| chat.session_id == "s-override")
+    });
+
+    f.sidebar.read_with(&f.harness.visual, |sidebar, cx| {
+        let ws = f.store.read(cx).settings.sidebar.view(PresetKind::Projects);
+        let proj = sidebar.resolved_workspace_projection(&ws, cx);
+        let items = &proj.roles[0].visible_items;
+
+        let SidebarRow::Tab { node, members, .. } = &items[0].head else {
+            panic!("expected codex tab");
+        };
+        let loc = sidebar.tab_location(node, members, cx);
+        let codex_tip = sidebar.role_chat_tooltip(node, members, &loc, cx).unwrap();
+        assert!(
+            codex_tip.contains("Codex")
+                && codex_tip.contains("Repo A")
+                && codex_tip.contains("repo-a"),
+            "default runtime tooltip must include Codex, project and cwd: {codex_tip:?}"
+        );
+
+        let override_item = items
+            .iter()
+            .find(|item| item.head.node().id == tab_override.id)
+            .expect("override role chat item");
+        let SidebarRow::Tab { node, members, .. } = &override_item.head else {
+            panic!("expected override tab");
+        };
+        // Set the branch on a local RowLocation rather than writing into the live store's
+        // worktree_checkouts map while background checkout resolution may also populate it.
+        let mut loc = sidebar.tab_location(node, members, cx);
+        loc.projects_line = Some("feat/runtime-tip".into());
+        let override_tip = sidebar.role_chat_tooltip(node, members, &loc, cx).unwrap();
+        assert!(
+            override_tip.contains("Claude Code")
+                && !override_tip.contains("Codex")
+                && override_tip.contains("Repo A")
+                && override_tip.contains("feat/runtime-tip")
+                && override_tip.contains("feat-runtime-tip"),
+            "override tooltip must report actual runtime Claude Code plus project, branch and directory: {override_tip:?}"
+        );
+    });
+}
+
+#[test]
+fn pinned_off_omits_mark_in_roles_while_pane_header_keeps_role_avatar() {
     let mut f = RoleIconFixture::new();
 
     f.store.update(&mut f.harness.visual, |store, cx| {
@@ -4115,19 +4602,21 @@ fn pinned_off_uses_agent_logo_in_roles_while_pane_header_keeps_role_avatar() {
     });
     f.harness.visual.update(|window, _| window.refresh());
     f.harness.visual.run_until_parked();
+    let pinned_pin_sel = leak_sel(format!("SIDEBAR_PIN sidebar-tab-{}", f.tab_pinned));
     assert!(
         f.harness
             .visual
             .debug_bounds("CHAT_ROLE_AVATAR:reviewer")
             .is_none(),
-        "with Pinned off, pinned role chat inside Roles shows its agent logo, not role avatar"
+        "with Pinned off, pinned role chat inside Roles must not render CHAT_ROLE_AVATAR"
     );
     assert!(
-        f.harness
-            .visual
-            .debug_bounds(f.pinned_pi_icon_sel)
-            .is_some(),
-        "pinned role chat shown inside Roles renders its running agent logo"
+        f.harness.visual.debug_bounds(f.pinned_mark_sel).is_none(),
+        "with Pinned off, pinned role chat inside Roles omits its leading runtime mark"
+    );
+    assert!(
+        f.harness.visual.debug_bounds(pinned_pin_sel).is_some(),
+        "with Pinned off, pinned role chat inside Roles keeps its leading pin glyph"
     );
     assert!(f
         .harness
@@ -4145,15 +4634,18 @@ fn pinned_off_uses_agent_logo_in_roles_while_pane_header_keeps_role_avatar() {
             .visual
             .debug_bounds("CHAT_ROLE_AVATAR:reviewer")
             .is_none(),
-        "Active role chats under Roles show agent logos, never CHAT_ROLE_AVATAR"
+        "Active role chats under Roles omit CHAT_ROLE_AVATAR"
     );
-    assert!(f
-        .harness
-        .visual
-        .debug_bounds(f.pinned_pi_icon_sel)
-        .is_some());
-    assert!(f.harness.visual.debug_bounds(f.codex_icon_sel).is_some());
-    assert!(f.harness.visual.debug_bounds(f.claude_icon_sel).is_some());
+    assert!(f.harness.visual.debug_bounds(f.pinned_mark_sel).is_none());
+    assert!(f.harness.visual.debug_bounds(f.codex_mark_sel).is_none());
+    assert!(f.harness.visual.debug_bounds(f.claude_mark_sel).is_none());
+    assert!(
+        f.harness
+            .visual
+            .debug_bounds(leak_sel(format!("SIDEBAR_MARK active-{}", f.tab_plain)))
+            .is_some(),
+        "Active ordinary session renders its runtime mark"
+    );
 
     let tab_claude = f.tab_claude.clone();
     f.harness.act(|root, window, cx| {
@@ -4170,12 +4662,12 @@ fn pinned_off_uses_agent_logo_in_roles_while_pane_header_keeps_role_avatar() {
         (f32::from(pane_avatar.size.width) - 15.).abs() < 0.5,
         "pane header role avatar stays 15×15, got {pane_avatar:?}"
     );
-    assert!(f.harness.visual.debug_bounds(f.claude_icon_sel).is_some());
+    assert!(f.harness.visual.debug_bounds(f.claude_mark_sel).is_none());
 }
 
 #[test]
-fn settings_preview_uses_agent_logo_under_roles_and_role_avatar_in_pinned() {
-    let f = RoleIconFixture::new();
+fn settings_preview_omits_role_child_icons_and_keeps_pinned_avatars_and_ordinary_marks() {
+    let mut f = RoleIconFixture::new();
     let tabs = f.store.read_with(&f.harness.visual, |store, _| {
         TabSet::from_rows(&store.nodes)
     });
@@ -4187,32 +4679,116 @@ fn settings_preview_uses_agent_logo_under_roles_and_role_avatar_in_pinned() {
     });
 
     f.sidebar.read_with(&f.harness.visual, |sidebar, cx| {
-        let SidebarPreviewData::Projects { pinned, roles, .. } = sidebar
+        let SidebarPreviewData::Projects {
+            pinned,
+            roles,
+            recents,
+            ..
+        } = sidebar
             .preview_for_tabs(&tabs, &ws_view, |_| None, cx)
             .unwrap()
         else {
             panic!("expected Projects preview");
         };
         assert_eq!(pinned.len(), 1);
-        assert_eq!(pinned[0].icon.role_avatar_seed(), Some("reviewer"));
+        assert_eq!(
+            pinned[0]
+                .icon
+                .as_ref()
+                .and_then(|icon| icon.role_avatar_seed()),
+            Some("reviewer")
+        );
+        assert_eq!(roles[0].count_text, "2");
         assert_eq!(roles[0].visible_rows.len(), 2);
-        assert_eq!(roles[0].visible_rows[0].icon.role_avatar_seed(), None);
-        assert_eq!(roles[0].visible_rows[0].icon.asset_path(), f.codex_asset);
-        assert_eq!(roles[0].visible_rows[1].icon.role_avatar_seed(), None);
-        assert_eq!(roles[0].visible_rows[1].icon.asset_path(), f.claude_asset);
+        assert_eq!(roles[0].visible_rows[0].icon, None);
+        assert_eq!(roles[0].visible_rows[1].icon, None);
+        assert_eq!(recents.len(), 1);
+        assert!(recents[0].icon.is_some());
 
-        let SidebarPreviewData::Active { pinned, roles, .. } = sidebar
+        let SidebarPreviewData::Active {
+            pinned,
+            roles,
+            sessions,
+            ..
+        } = sidebar
             .preview_for_tabs(&tabs, &active_view, |_| None, cx)
             .unwrap()
         else {
             panic!("expected Active preview");
         };
         assert_eq!(pinned.len(), 1);
-        assert_eq!(pinned[0].icon.role_avatar_seed(), Some("reviewer"));
+        assert_eq!(
+            pinned[0]
+                .icon
+                .as_ref()
+                .and_then(|icon| icon.role_avatar_seed()),
+            Some("reviewer")
+        );
+        assert_eq!(roles[0].count_text, "2");
         assert_eq!(roles[0].visible_rows.len(), 2);
-        assert_eq!(roles[0].visible_rows[0].icon.role_avatar_seed(), None);
-        assert_eq!(roles[0].visible_rows[0].icon.asset_path(), f.codex_asset);
-        assert_eq!(roles[0].visible_rows[1].icon.role_avatar_seed(), None);
-        assert_eq!(roles[0].visible_rows[1].icon.asset_path(), f.claude_asset);
+        assert_eq!(roles[0].visible_rows[0].icon, None);
+        assert_eq!(roles[0].visible_rows[1].icon, None);
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].icon.is_some());
     });
+
+    // Also render Settings -> Left sidebar populated live preview for both Workspace and Active.
+    f.harness.act(|root, window, cx| {
+        root.enter_settings_route(Some("sidebar"), window, cx);
+    });
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+
+    let role_codex_mark = leak_sel(format!("SETTINGS_PREVIEW_MARK:{}", f.tab_codex));
+    let role_claude_mark = leak_sel(format!("SETTINGS_PREVIEW_MARK:{}", f.tab_claude));
+    let pinned_mark = leak_sel(format!("SETTINGS_PREVIEW_MARK:{}", f.tab_pinned));
+    let plain_mark = leak_sel(format!("SETTINGS_PREVIEW_MARK:{}", f.tab_plain));
+    let role_claude_row = leak_sel(format!("SETTINGS_PREVIEW_ROW:{}", f.tab_claude));
+    let role_claude_title = leak_sel(format!("SETTINGS_PREVIEW_TITLE:{}", f.tab_claude));
+
+    let assert_populated_preview = |visual: &mut VisualTestContext, label: &str| {
+        let preview_role = visual
+            .debug_bounds("SETTINGS_PREVIEW_ROLE:r-rev")
+            .expect("populated preview role header");
+        let preview_avatar = visual
+            .debug_bounds("SETTINGS_PREVIEW_ROLE_AVATAR:r-rev")
+            .expect("populated preview role avatar");
+        let preview_count = visual
+            .debug_bounds("SETTINGS_PREVIEW_ROLE_COUNT:r-rev")
+            .expect("populated preview inline role count");
+        assert!(
+            (preview_avatar.center().y - preview_count.center().y).abs() < px(2.0)
+                && preview_avatar.right() <= preview_count.left()
+                && preview_role.size.height < px(26.0),
+            "{label}: populated preview role header stays single-line compact with inline count (role={preview_role:?}, avatar={preview_avatar:?}, count={preview_count:?})"
+        );
+        assert!(
+            visual.debug_bounds(role_codex_mark).is_none()
+                && visual.debug_bounds(role_claude_mark).is_none(),
+            "{label}: populated preview omits leading marks on role children"
+        );
+        let child_row = visual.debug_bounds(role_claude_row).unwrap();
+        let child_title = visual.debug_bounds(role_claude_title).unwrap();
+        assert!(
+            (f32::from(child_title.left() - child_row.left()) - 6.0).abs() < 1.5,
+            "{label}: populated preview role child title starts without empty icon space (row={child_row:?}, title={child_title:?})"
+        );
+        assert!(
+            visual.debug_bounds(pinned_mark).is_some() && visual.debug_bounds(plain_mark).is_some(),
+            "{label}: populated preview preserves icons in Pinned and ordinary rows"
+        );
+    };
+
+    assert_populated_preview(&mut f.harness.visual, "Workspace");
+    let active_view_row = f
+        .harness
+        .visual
+        .debug_bounds("SETTINGS_SIDEBAR_VIEW:active")
+        .unwrap();
+    f.harness
+        .visual
+        .simulate_click(active_view_row.center(), gpui::Modifiers::default());
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+    assert_populated_preview(&mut f.harness.visual, "Active");
 }

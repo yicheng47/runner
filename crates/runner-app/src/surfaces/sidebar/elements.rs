@@ -72,7 +72,7 @@ pub(crate) fn sidebar_section_header(
 
 pub(crate) struct SidebarItemView {
     pub(crate) title: String,
-    pub(crate) icon: ChatIcon,
+    pub(crate) icon: Option<ChatIcon>,
     pub(crate) live: bool,
     pub(crate) selected: bool,
     pub(crate) pinned: bool,
@@ -102,7 +102,11 @@ pub(crate) fn sidebar_item_row_with(
                 .flex_none()
                 .child(pin_indicator())
         }))
-        .child(sidebar_mark(id, &item.icon, item.live))
+        .children(
+            item.icon
+                .as_ref()
+                .map(|icon| sidebar_mark(id.clone(), icon, item.live)),
+        )
         .map(|row| match subtitle {
             Some(subtitle) => row.child(
                 div()

@@ -59,7 +59,7 @@ impl<R> ProjectedRoleGroup<R> {
         if self.is_pinned_only() {
             crate::i18n::tn("sidebar.role_pinned_chats_count", self.pinned_items.len())
         } else {
-            crate::i18n::tn("sidebar.role_chats_count", self.visible_items.len())
+            self.visible_items.len().to_string()
         }
     }
 }
@@ -681,7 +681,7 @@ impl Sidebar {
                 };
                 body.flex()
                     .flex_col()
-                    .gap(rems(4. / 16.))
+                    .gap(rems(2. / 16.))
                     .when(section_drop_active, |body| {
                         body.child(super::active::active_section_drop_outline("roles", false))
                     })
@@ -738,11 +738,19 @@ impl Sidebar {
                                 .chain(item.missions.iter().map(&as_row))
                         })
                         .collect();
-                    self.render_status_attention(
-                        hidden_rows,
-                        SharedString::from(format!("role-attention-{role_key}")),
-                        cx,
-                    )
+                    let attention_key = role_key.clone();
+                    div()
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(move || {
+                                format!("SIDEBAR_ROLE_ATTENTION:{attention_key}")
+                            })
+                        })
+                        .flex_none()
+                        .child(self.render_status_attention(
+                            hidden_rows,
+                            SharedString::from(format!("role-attention-{role_key}")),
+                            cx,
+                        ))
                 });
                 let add_button = can_add.then(|| {
                     let add_root = cx.entity();
@@ -813,7 +821,7 @@ impl Sidebar {
                                 } else {
                                     "chevron-down.svg"
                                 })
-                                .size(rems(13. / 16.))
+                                .size(rems(12. / 16.))
                                 .text_color(theme::muted()),
                         )
                         .into_any_element()
@@ -840,11 +848,11 @@ impl Sidebar {
                     .tab_index(0)
                     .tab_stop(true)
                     .w_full()
-                    .h(rems(46. / 16.))
-                    .px(rems(8. / 16.))
+                    .h(rems(34. / 16.))
+                    .px(rems(9. / 16.))
                     .flex()
                     .items_center()
-                    .gap(rems(8. / 16.))
+                    .gap(rems(6. / 16.))
                     .rounded(rems(6. / 16.))
                     .cursor_pointer()
                     .hover(|row| row.bg(theme::chrome_hover()))
@@ -854,15 +862,15 @@ impl Sidebar {
                         div()
                             .debug_selector(move || format!("SIDEBAR_ROLE_AVATAR:{avatar_key}"))
                             .flex_none()
-                            .child(RoleAvatar::new(handle, 28.)),
+                            .child(RoleAvatar::new(handle, 16.)),
                     )
                     .child(
                         div()
                             .min_w(px(0.))
                             .flex_1()
                             .flex()
-                            .flex_col()
-                            .gap(rems(3. / 16.))
+                            .items_center()
+                            .gap(rems(6. / 16.))
                             .child(
                                 div()
                                     .debug_selector(move || format!("SIDEBAR_ROLE_NAME:{name_key}"))
@@ -878,9 +886,10 @@ impl Sidebar {
                                     .debug_selector(move || {
                                         format!("SIDEBAR_ROLE_COUNT:{count_key}")
                                     })
-                                    .min_w(px(0.))
-                                    .truncate()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .text_size(theme::text_meta())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::muted())
                                     .child(count_text),
                             ),

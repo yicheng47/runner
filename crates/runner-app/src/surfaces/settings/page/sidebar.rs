@@ -168,7 +168,7 @@ fn sample_item(id: &str, title: &str, icon: ChatIcon) -> SamplePreviewItem {
             id: id.into(),
             title: title.into(),
             subtitle: None,
-            icon,
+            icon: Some(icon),
             live: false,
             pinned: false,
             attention: AttentionState::None,
@@ -278,9 +278,11 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
         if !is_pinned && !item.matches_status(view.statuses) {
             continue;
         }
+        let mut child_row = item.row.clone();
+        child_row.icon = None;
         if let Some(group) = role_groups.iter_mut().find(|group| group.handle == handle) {
             if !is_pinned {
-                group.visible_rows.push(item.row.clone());
+                group.visible_rows.push(child_row);
             }
         } else {
             role_groups.push(SidebarPreviewRoleGroup {
@@ -291,7 +293,7 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
                 visible_rows: if is_pinned {
                     Vec::new()
                 } else {
-                    vec![item.row.clone()]
+                    vec![child_row]
                 },
             });
         }
@@ -300,7 +302,7 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
         group.count_text = if group.visible_rows.is_empty() {
             crate::i18n::tn("sidebar.role_pinned_chats_count", 1)
         } else {
-            crate::i18n::tn("sidebar.role_chats_count", group.visible_rows.len())
+            group.visible_rows.len().to_string()
         };
     }
 
@@ -1287,6 +1289,9 @@ fn render_preview_attention(attention: AttentionState) -> Option<AnyElement> {
 
 fn render_preview_item(item: &SidebarPreviewRow, show_subtitle: bool) -> AnyElement {
     let id = item.id.clone();
+    let mark_id = item.id.clone();
+    let title_id = item.id.clone();
+    let has_icon = item.icon.is_some();
     let row = div()
         .debug_selector(move || format!("SETTINGS_PREVIEW_ROW:{id}"))
         .px(rems(6. / 16.))
@@ -1308,18 +1313,33 @@ fn render_preview_item(item: &SidebarPreviewRow, show_subtitle: bool) -> AnyElem
                 .flex_none()
                 .text_color(theme::faint())
         }))
-        .child(item.icon.render(
-            rems(11. / 16.),
-            theme::with_alpha(theme::text(), if item.live { 0.9 } else { 0.45 }),
-            item.live,
-        ))
+        .children(item.icon.as_ref().map(|icon| {
+            div()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(move || format!("SETTINGS_PREVIEW_MARK:{mark_id}"))
+                })
+                .flex()
+                .flex_none()
+                .child(icon.render(
+                    rems(11. / 16.),
+                    theme::with_alpha(theme::text(), if item.live { 0.9 } else { 0.45 }),
+                    item.live,
+                ))
+        }))
         .child(
             div()
                 .min_w(px(0.))
                 .flex_1()
                 .flex()
                 .flex_col()
-                .child(div().truncate().child(item.title.clone()))
+                .child(
+                    div()
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(move || format!("SETTINGS_PREVIEW_TITLE:{title_id}"))
+                        })
+                        .truncate()
+                        .child(item.title.clone()),
+                )
                 .children(
                     show_subtitle
                         .then(|| item.subtitle.clone())
@@ -1337,6 +1357,11 @@ fn render_preview_item(item: &SidebarPreviewRow, show_subtitle: bool) -> AnyElem
     if item.missions.is_empty() {
         return row.into_any_element();
     }
+    let mission_indent = if has_icon {
+        rems(20. / 16.)
+    } else {
+        rems(14. / 16.)
+    };
     div()
         .rounded_sm()
         .border_1()
@@ -1348,7 +1373,7 @@ fn render_preview_item(item: &SidebarPreviewRow, show_subtitle: bool) -> AnyElem
             let mission_id = m.id.clone();
             div()
                 .debug_selector(move || format!("SETTINGS_PREVIEW_ROW:{mission_id}"))
-                .pl(rems(20. / 16.))
+                .pl(mission_indent)
                 .pr(rems(6. / 16.))
                 .py(rems(3. / 16.))
                 .flex()
@@ -1423,6 +1448,8 @@ fn render_preview_roles_section(roles: &[SidebarPreviewRoleGroup]) -> Option<gpu
             ))
             .children(roles.iter().take(3).map(|role| {
                 let key = role.key.clone();
+                let avatar_key = role.key.clone();
+                let count_key = role.key.clone();
                 div()
                     .flex()
                     .flex_col()
@@ -1436,16 +1463,27 @@ fn render_preview_roles_section(roles: &[SidebarPreviewRoleGroup]) -> Option<gpu
                             .py(rems(3. / 16.))
                             .flex()
                             .items_center()
-                            .gap(rems(6. / 16.))
-                            .child(RoleAvatar::new(role.handle.clone(), 18.))
+                            .gap(rems(5. / 16.))
+                            .child(
+                                div()
+                                    .when(cfg!(test), |el| {
+                                        el.debug_selector(move || {
+                                            format!("SETTINGS_PREVIEW_ROLE_AVATAR:{avatar_key}")
+                                        })
+                                    })
+                                    .flex_none()
+                                    .child(RoleAvatar::new(role.handle.clone(), 14.)),
+                            )
                             .child(
                                 div()
                                     .min_w(px(0.))
                                     .flex_1()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap(rems(5. / 16.))
                                     .child(
                                         div()
+                                            .min_w(px(0.))
                                             .truncate()
                                             .text_size(theme::text_meta())
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -1454,9 +1492,18 @@ fn render_preview_roles_section(roles: &[SidebarPreviewRoleGroup]) -> Option<gpu
                                     )
                                     .child(
                                         div()
-                                            .truncate()
+                                            .when(cfg!(test), |el| {
+                                                el.debug_selector(move || {
+                                                    format!(
+                                                        "SETTINGS_PREVIEW_ROLE_COUNT:{count_key}"
+                                                    )
+                                                })
+                                            })
+                                            .flex_none()
+                                            .whitespace_nowrap()
                                             .text_size(theme::text_caption())
-                                            .text_color(theme::faint())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::muted())
                                             .child(role.count_text.clone()),
                                     ),
                             ),
