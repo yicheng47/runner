@@ -20083,6 +20083,30 @@ fn remote_raw_osc2_titles_isolate_sibling_panes_skip_agent_spinners_and_coalesce
 }
 
 #[test]
+fn route_pill_highlights_only_the_live_outgoing_route() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for variant in theme::ThemeVariant::ALL {
+        theme::set_active_variant(variant);
+        for route in RouteKind::ALL {
+            assert_eq!(
+                route_pill_tint(LinkState::Active, Some(route)),
+                Some(theme::accent())
+            );
+        }
+        assert_eq!(route_pill_tint(LinkState::Active, None), None);
+        assert_eq!(route_pill_tint(LinkState::Online, None), None);
+        assert_eq!(
+            route_pill_tint(LinkState::Degraded, Some(RouteKind::Tailscale)),
+            Some(theme::info())
+        );
+        assert_eq!(
+            route_pill_tint(LinkState::Degraded, Some(RouteKind::Relay)),
+            None
+        );
+    }
+}
+
+#[test]
 fn topology_merges_both_directions_and_does_not_borrow_latency_from_another_route() {
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();

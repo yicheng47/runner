@@ -81,7 +81,7 @@ struct Edge {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EdgeStyle {
-    Link(RouteKind, LinkState),
+    Link(LinkState),
     Pair,
     Add,
 }
@@ -280,7 +280,7 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
                 layout.edges.push(Edge {
                     from,
                     to,
-                    style: EdgeStyle::Link(link.route, link.state),
+                    style: EdgeStyle::Link(link.state),
                     direction: Some(link.access),
                 });
             }
@@ -295,18 +295,14 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
     layout
 }
 
-fn tone(route: RouteKind, state: LinkState) -> Hsla {
+fn tone(state: LinkState) -> Hsla {
     match state {
         LinkState::Revoked => theme::danger(),
         LinkState::Reconnecting | LinkState::Degraded => theme::warning(),
         LinkState::Online | LinkState::Unpaired | LinkState::TurnedOff | LinkState::Offline => {
             theme::faint()
         }
-        LinkState::Active => match route {
-            RouteKind::Lan => theme::accent(),
-            RouteKind::Tailscale => theme::info(),
-            RouteKind::Relay => theme::muted(),
-        },
+        LinkState::Active => theme::accent(),
     }
 }
 
@@ -334,16 +330,16 @@ fn paint_graph(
     for edge in &layout.edges {
         let ((x, y), (u, v)) = (edge.from, edge.to);
         let color = match edge.style {
-            EdgeStyle::Link(route, state) => tone(route, state),
+            EdgeStyle::Link(state) => tone(state),
             EdgeStyle::Pair if can_pair => theme::accent(),
             EdgeStyle::Pair | EdgeStyle::Add => theme::muted(),
         };
         let mut path = PathBuilder::stroke(px(1.55 * scale));
         path = match edge.style {
-            EdgeStyle::Pair | EdgeStyle::Add | EdgeStyle::Link(_, LinkState::Reconnecting) => {
+            EdgeStyle::Pair | EdgeStyle::Add | EdgeStyle::Link(LinkState::Reconnecting) => {
                 path.dash_array(&[px(6. * scale), px(4. * scale)])
             }
-            EdgeStyle::Link(_, LinkState::Revoked | LinkState::Unpaired | LinkState::Online) => {
+            EdgeStyle::Link(LinkState::Revoked | LinkState::Unpaired | LinkState::Online) => {
                 path.dash_array(&[px(1.8 * scale), px(3.2 * scale)])
             }
             _ => path,
@@ -537,7 +533,7 @@ fn peer_label(link: PeerLink) -> String {
 
 fn peer_node(root: &NativeRoot, peer: &SettingsPeer, cx: &Context<NativeRoot>) -> AnyElement {
     let link = peer.link;
-    let color = tone(link.route, link.state);
+    let color = tone(link.state);
     let pair = matches!(link.state, LinkState::Revoked | LinkState::Unpaired);
     let action = if link.state == LinkState::Revoked {
         "remote.repair"
@@ -575,12 +571,7 @@ fn peer_node(root: &NativeRoot, peer: &SettingsPeer, cx: &Context<NativeRoot>) -
         .text_size(theme::text_caption())
         .text_color(color)
         .child(div().flex_none().size(rems(5. / 16.)).rounded_full().bg(
-            if link.state == LinkState::TurnedOff {
-                theme::faint()
-            } else if !link.attention()
-                && (link.route == RouteKind::Relay
-                    || matches!(link.state, LinkState::Online | LinkState::Unpaired))
-            {
+            if matches!(link.state, LinkState::Online | LinkState::Unpaired) {
                 theme::accent()
             } else {
                 color
@@ -676,17 +667,14 @@ fn host_card(status: &RemoteStatus, name: &str, small: bool) -> gpui::Div {
         (
             "LAN",
             matches!(status.lan, LanListenerStatus::Listening { .. }),
-            theme::accent(),
         ),
         (
             "TS",
             matches!(status.tailscale, TailscaleListenerStatus::Listening { .. }),
-            theme::info(),
         ),
         (
             short_route_text(RouteKind::Relay),
             matches!(status.state, RemoteState::Connected { .. }),
-            theme::accent(),
         ),
     ];
     div()
@@ -735,8 +723,8 @@ fn host_card(status: &RemoteStatus, name: &str, small: bool) -> gpui::Div {
                     .pt_1()
                     .border_t_1()
                     .border_color(theme::border())
-                    .children(chips.map(|(label, on, tint)| {
-                        let color = if on { tint } else { theme::faint() };
+                    .children(chips.map(|(label, on)| {
+                        let color = if on { theme::accent() } else { theme::faint() };
                         div()
                             .rounded_sm()
                             .px_1()
@@ -861,7 +849,7 @@ impl NativeRoot {
             }
             graph = graph.child(node.rect.place(div()).child(peer_node(self, peer, cx)));
             if let (Some(rect), Some(ms)) = (node.pill, peer.link.graph_rtt()) {
-                let color = tone(peer.link.route, peer.link.state);
+                let color = tone(peer.link.state);
                 let route_key = peer.link.route.as_str();
                 graph = graph.child(
                     rect.place(div())
@@ -1260,19 +1248,10 @@ mod tests {
             assert!(wing[..3].iter().all(|n| links[n.peer].attention()));
         }
         assert_eq!(layout.edges.len(), 6);
-        for (edges, route) in layout
-            .edges
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip([RouteKind::Lan, RouteKind::Relay])
-        {
-            assert_eq!(edges[0].style, EdgeStyle::Link(route, LinkState::Degraded));
-            assert_eq!(
-                edges[1].style,
-                EdgeStyle::Link(route, LinkState::Reconnecting)
-            );
-            assert_eq!(edges[2].style, EdgeStyle::Link(route, LinkState::Revoked));
+        for edges in layout.edges.as_chunks::<3>().0 {
+            assert_eq!(edges[0].style, EdgeStyle::Link(LinkState::Degraded));
+            assert_eq!(edges[1].style, EdgeStyle::Link(LinkState::Reconnecting));
+            assert_eq!(edges[2].style, EdgeStyle::Link(LinkState::Revoked));
         }
     }
 
@@ -1512,6 +1491,26 @@ mod tests {
     }
 
     #[test]
+    fn link_colors_follow_connection_state_in_every_theme() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        for variant in theme::ThemeVariant::ALL {
+            theme::set_active_variant(variant);
+            assert_eq!(tone(LinkState::Active), theme::accent());
+            assert_eq!(tone(LinkState::Degraded), theme::warning());
+            assert_eq!(tone(LinkState::Reconnecting), theme::warning());
+            assert_eq!(tone(LinkState::Revoked), theme::danger());
+            for state in [
+                LinkState::Online,
+                LinkState::Unpaired,
+                LinkState::TurnedOff,
+                LinkState::Offline,
+            ] {
+                assert_eq!(tone(state), theme::faint());
+            }
+        }
+    }
+
+    #[test]
     fn relay_and_idle_connections_use_line_pill_and_card_labels() {
         let relay_out = link(RouteKind::Relay, Access::Outgoing, LinkState::Active);
         let layout = compute_topology_layout(&[relay_out], 760.);
@@ -1520,16 +1519,12 @@ mod tests {
         assert_eq!(layout.edges.len(), 1);
         assert_eq!(layout.edges[0].from.0, layout.host.right());
         assert_eq!(layout.edges[0].to.0, layout.nodes[0].rect.x);
-        assert_eq!(
-            layout.edges[0].style,
-            EdgeStyle::Link(RouteKind::Relay, LinkState::Active)
-        );
+        assert_eq!(layout.edges[0].style, EdgeStyle::Link(LinkState::Active));
         assert_eq!(layout.edges[0].direction, Some(Access::Outgoing));
         assert!(
             layout.nodes[0].pill.is_some(),
             "connected outbound relay draws its latency pill"
         );
-        assert_eq!(tone(RouteKind::Relay, LinkState::Active), theme::muted());
         assert_eq!(route_icon_path(RouteKind::Relay), "cloud.svg");
         assert_eq!(peer_label(relay_out), short_route_text(RouteKind::Relay));
 
@@ -1554,10 +1549,9 @@ mod tests {
             assert_eq!(idle_layout.edges.len(), 1);
             assert_eq!(
                 idle_layout.edges[0].style,
-                EdgeStyle::Link(route, LinkState::Online)
+                EdgeStyle::Link(LinkState::Online)
             );
             assert!(idle_layout.nodes[0].pill.is_none());
-            assert_eq!(tone(route, LinkState::Online), theme::faint());
             assert_eq!(peer_label(idle), crate::i18n::text("client.online"));
         }
     }

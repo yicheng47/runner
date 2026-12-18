@@ -396,6 +396,14 @@ pub(crate) fn route_icon_path(route: RouteKind) -> &'static str {
     }
 }
 
+fn route_pill_tint(state: LinkState, outgoing: Option<RouteKind>) -> Option<gpui::Hsla> {
+    match (state, outgoing) {
+        (LinkState::Active, Some(_)) | (_, Some(RouteKind::Lan)) => Some(theme::accent()),
+        (_, Some(RouteKind::Tailscale)) => Some(theme::info()),
+        _ => None,
+    }
+}
+
 fn row_warning_diagnostic<'a>(
     computer: &'a Computer,
     active_route: Option<RouteKind>,
@@ -1042,33 +1050,24 @@ impl RemoteClient {
                 )
                 .into_any_element();
         }
-        let Some(computer) = peer.row.computer.filter(|c| c.paired) else {
-            return controls
-                .child(crate::i18n::tf(
-                    "remote.route_incoming_text",
-                    &[("route", short_route_text(link.route).to_owned())],
-                ))
-                .into_any_element();
-        };
         if link.state == LinkState::TurnedOff {
             return controls.into_any_element();
         }
-        if link.turned_off {
+        let Some(computer) = peer.row.computer.filter(|c| c.paired && !link.turned_off) else {
             return controls
+                .when(link.state == LinkState::Active, |el| {
+                    el.text_color(theme::accent())
+                })
                 .child(crate::i18n::tf(
                     "remote.route_incoming_text",
                     &[("route", short_route_text(link.route).to_owned())],
                 ))
                 .into_any_element();
-        }
+        };
         let route = link
             .outgoing
             .unwrap_or_else(|| primary_display_route(computer, &status.route_priority));
-        let direct = match link.outgoing {
-            Some(RouteKind::Lan) => Some(theme::accent()),
-            Some(RouteKind::Tailscale) => Some(theme::info()),
-            _ => None,
-        };
+        let tint = route_pill_tint(link.state, link.outgoing);
         let pill = |key: &str, expand: Option<RouteKind>| {
             let action = Self::peer_action_with_route(peer, false, expand, cx);
             div()
@@ -1108,7 +1107,7 @@ impl RemoteClient {
                     .child(crate::i18n::text("remote.add_lan_ts")),
             );
         }
-        let tone = direct.unwrap_or_else(theme::muted);
+        let tone = tint.unwrap_or_else(theme::muted);
         controls
             .children(link.outgoing_rtt.map(|ms| {
                 div()
@@ -1123,8 +1122,8 @@ impl RemoteClient {
             .child(
                 pill("pill", None)
                     .debug_selector(|| "REMOTE_COMPUTER_ROUTE_PILL".into())
-                    .bg(direct.map_or_else(theme::raised, theme::surface_bg))
-                    .border_color(direct.map_or_else(theme::border, theme::surface_border))
+                    .bg(tint.map_or_else(theme::raised, theme::surface_bg))
+                    .border_color(tint.map_or_else(theme::border, theme::surface_border))
                     .text_color(tone)
                     .hover(move |el| el.border_color(tone))
                     .child(icon(route_icon_path(route), tone))
@@ -1185,6 +1184,7 @@ impl RemoteClient {
                 LinkState::Revoked => theme::danger(),
                 LinkState::Reconnecting => theme::warning(),
                 LinkState::Offline | LinkState::TurnedOff => theme::faint(),
+                LinkState::Active => theme::accent(),
                 _ if link.route == RouteKind::Tailscale => theme::info(),
                 _ => theme::accent(),
             };
