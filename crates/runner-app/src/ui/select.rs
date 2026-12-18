@@ -2467,6 +2467,7 @@ mod tests {
             default_effort: None,
             models: Vec::new(),
             efforts: Vec::new(),
+            wsl_distro: None,
         }];
         assert!(runtime_select_options(&catalog).is_empty());
         catalog[0].available = true;

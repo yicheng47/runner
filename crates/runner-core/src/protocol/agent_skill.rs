@@ -36,12 +36,6 @@ pub fn sidecar_path(app_data_dir: &Path) -> PathBuf {
 }
 
 pub fn render(debug: bool, sidecar: &Path) -> String {
-    let name = skill_name(debug);
-    let description = if debug {
-        "Development build of Runner (the `make run` app, separate data from the installed app): operate its local cockpit for CLI coding agents through the `runner-dev` skill. Use when the user says dev, development build, `make run` or `runner-dev`."
-    } else {
-        "Operate Runner, the local cockpit for CLI coding agents, through the `runner` CLI: start, follow and steer missions, list crews and roles, start chats. Use when the user mentions Runner, a mission, a crew or a role, or asks to hand work to another agent such as Codex, Claude Code or pi."
-    };
     let session_cli = super::SESSION_CLI_ENV;
     let invocation = if debug {
         format!(
@@ -58,6 +52,37 @@ pub fn render(debug: bool, sidecar: &Path) -> String {
         format!("{session_cli}= \"{}\"", sidecar.display())
     } else {
         "runner".to_owned()
+    };
+    render_body(debug, &invocation, &command)
+}
+
+/// Renders the managed `runner` / `runner-dev` skill for WSL2 Linux sessions (#988).
+/// Always invokes the `runner` wrapper prepended to `PATH` by Runner's WSL2
+/// bootstrap so `RUNNER_WSL_DISTRO`, `RUNNER_WSL_PWD`, `RUNNER_WSL_AUTOMOUNT_ROOT`,
+/// and `WSLENV` are exported before handing off to Windows `runner.exe`.
+pub fn render_for_wsl(debug: bool) -> String {
+    let session_cli = super::SESSION_CLI_ENV;
+    let invocation = if debug {
+        format!(
+            "This is Runner's development build inside a WSL2 session. It talks only to the development app through the session's `runner` wrapper on PATH.\n\nAlways invoke `runner` with `{session_cli}` empty, as below (never bypass the wrapper by calling `runner.exe` directly, or relative WSL paths and interop environment forwarding will be lost).\n\nRun `{session_cli}= runner help agents` for the version-matched command guide."
+        )
+    } else {
+        "Use `runner` from PATH (provided by Runner's WSL2 session wrapper so Linux paths and mission environment forward to Windows). Do not bypass it by calling `runner.exe` directly.\n\nRun `runner help agents` for the version-matched command guide.".to_owned()
+    };
+    let command = if debug {
+        format!("{session_cli}= runner")
+    } else {
+        "runner".to_owned()
+    };
+    render_body(debug, &invocation, &command)
+}
+
+fn render_body(debug: bool, invocation: &str, command: &str) -> String {
+    let name = skill_name(debug);
+    let description = if debug {
+        "Development build of Runner (the `make run` app, separate data from the installed app): operate its local cockpit for CLI coding agents through the `runner-dev` skill. Use when the user says dev, development build, `make run` or `runner-dev`."
+    } else {
+        "Operate Runner, the local cockpit for CLI coding agents, through the `runner` CLI: start, follow and steer missions, list crews and roles, start chats. Use when the user mentions Runner, a mission, a crew or a role, or asks to hand work to another agent such as Codex, Claude Code or pi."
     };
     format!(
         r#"---

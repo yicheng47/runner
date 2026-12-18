@@ -715,7 +715,7 @@ fn overview_with_cache(
             {
                 continue;
             }
-            let Some(row) = repo::session::get_row(&conn, &id)? else {
+            let Some(row) = repo::session::get_row_tolerant(&conn, &id)? else {
                 continue;
             };
             if row.archived_at.is_some() {
@@ -844,11 +844,13 @@ fn overview_with_cache(
                 None
             };
             let resumable = (!shell).then(|| {
-                row.agent_session_key.is_some()
+                row.unsupported_launch_definition_version.is_none()
+                    && row.agent_session_key.is_some()
                     && runtime.as_deref().is_some_and(|key| {
                         crate::runtimes::for_key(key).capabilities().supports_resume
                     })
             });
+            let execution_target = row.execution_target();
             pending_sessions.push((
                 id,
                 row.project_id,
@@ -865,6 +867,7 @@ fn overview_with_cache(
                     resumable,
                     title_pinned,
                     default_title,
+                    execution_target,
                 },
             ));
         }
@@ -928,6 +931,44 @@ fn overview_with_cache(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn overview_keeps_future_launch_versions_read_only_alongside_wsl_sessions() {
+        let core = crate::test_support::test_core();
+        let conn = core.db.get().unwrap();
+        let target = runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+        };
+        for (position, id) in ["future", "wsl"].into_iter().enumerate() {
+            let mut row = repo::session::SessionRowDb::new_running(id.into());
+            row.status = crate::model::SessionStatus::Stopped;
+            row.agent_runtime = Some("codex".into());
+            row.agent_session_key = Some("key".into());
+            let mut definition = crate::test_support::session_definition("codex", "codex");
+            definition.execution_target = target.clone();
+            row.launch_definition = Some(definition);
+            repo::session::insert(&conn, &row).unwrap();
+            repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                position as i64,
+                &serde_json::json!({"slots":[id]}).to_string(),
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE sessions SET launch_definition_json = ?1 WHERE id = 'future'",
+            [r#"{"version":99}"#],
+        )
+        .unwrap();
+        drop(conn);
+        let ov = overview(&core).unwrap();
+        assert_eq!(ov.sessions["future"].resumable, Some(false));
+        assert_eq!(ov.sessions["wsl"].resumable, Some(true));
+        assert_eq!(ov.sessions["wsl"].execution_target, target);
+    }
 
     #[test]
     fn overview_session_titles_follow_the_latest_name() {

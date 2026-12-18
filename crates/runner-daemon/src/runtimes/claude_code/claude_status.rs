@@ -161,15 +161,32 @@ pub(crate) struct ClaudeStatusWatcher {
     session: String,
     parser: ClaudeParser,
     transcript: Option<TranscriptTail>,
+    execution_target: runner_core::wsl_paths::ExecutionTarget,
+    automount_root: String,
 }
 
 impl ClaudeStatusWatcher {
+    #[allow(dead_code)]
     pub(crate) fn from_receiver(receiver: crate::session::hook_queue::HookReceiver) -> Self {
+        Self::from_receiver_for_target(
+            receiver,
+            runner_core::wsl_paths::ExecutionTarget::Native,
+            runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned(),
+        )
+    }
+
+    pub(crate) fn from_receiver_for_target(
+        receiver: crate::session::hook_queue::HookReceiver,
+        execution_target: runner_core::wsl_paths::ExecutionTarget,
+        automount_root: String,
+    ) -> Self {
         Self {
             session: receiver.session().to_owned(),
             feed: HookFeed::from_receiver(receiver),
             parser: Default::default(),
             transcript: None,
+            execution_target,
+            automount_root,
         }
     }
 
@@ -181,7 +198,15 @@ impl ClaudeStatusWatcher {
     ) -> Result<()> {
         let session = &self.session;
         self.feed.drain(|report| {
-            if let Ok(report) = serde_json::from_value::<StatusReport>(report) {
+            if let Ok(mut report) = serde_json::from_value::<StatusReport>(report) {
+                if let Some(path) = report.transcript_path.take() {
+                    report.transcript_path =
+                        Some(crate::runtimes::translate_target_transcript_path(
+                            &self.execution_target,
+                            &self.automount_root,
+                            path,
+                        ));
+                }
                 let is_start = report.hook_event_name == "SessionStart";
                 let is_compact = report.source.as_deref() == Some("compact");
                 if is_start && report.agent_id.is_none() {

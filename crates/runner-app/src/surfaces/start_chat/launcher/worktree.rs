@@ -1276,6 +1276,7 @@ impl ChatLauncher {
             .unwrap_or_else(|| self.field().read(cx).focus_handle().clone());
         self.new_worktree = None;
         self.error = None;
+        self.error_wsl_hint = false;
         self.project.picked(&next_str, cx);
         if self.client.is_remote()
             && let Some(main_checkout) = known_main_checkout.as_deref()
@@ -1305,6 +1306,7 @@ impl ChatLauncher {
         };
         self.checkout_picker = None;
         self.error = None;
+        self.error_wsl_hint = false;
         if let Some(wt) = &self.new_worktree {
             wt.branch_field.read(cx).focus_handle().focus(window, cx);
             self.reveal_stop_in_column(super::LauncherStop::Branch);
@@ -1340,6 +1342,7 @@ impl ChatLauncher {
             });
             if changed {
                 this.error = None;
+                this.error_wsl_hint = false;
                 this.run_worktree_check(cx);
             }
         });
@@ -1412,6 +1415,7 @@ impl ChatLauncher {
     pub(super) fn exit_new_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.new_worktree = None;
         self.error = None;
+        self.error_wsl_hint = false;
         self.focus(window, cx);
         self.reveal_stop_in_column(super::LauncherStop::PrimaryField);
         cx.notify();

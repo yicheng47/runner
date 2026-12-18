@@ -70,6 +70,14 @@ pub struct SpawnSpec {
     /// Initial cell size in device pixels (width, height), remembered from the
     /// last desktop pane that reported one. `None` opens the PTY with zero pixels.
     pub initial_cell_size: Option<(u16, u16)>,
+    /// Execution target (`Native` or `Wsl2 { distro, user }`, #988).
+    pub execution_target: runner_core::wsl_paths::ExecutionTarget,
+    /// Staged WSL2 session metadata for graceful PGID stop and cleanup after
+    /// `wsl.exe` exits (#988).
+    pub wsl_stop_meta: Option<crate::wsl::WslStopMeta>,
+    /// Unified target context for WSL2 runtime adapters, transcript path
+    /// watchers, rollout capture, and headless forks (#988).
+    pub wsl_target: Option<crate::runtimes::RuntimeTargetContext>,
 }
 
 /// Computes the PTY's `(pixel_width, pixel_height)` from its grid size and

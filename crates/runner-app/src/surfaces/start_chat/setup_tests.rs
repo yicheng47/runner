@@ -39,6 +39,9 @@ fn runtime_exec(
         min_version: None,
         below_minimum: false,
         sign_in,
+        execution_preference: Default::default(),
+        wsl_supported: runner_core::wsl_paths::wsl_v1_supported(name),
+        wsl: None,
     }
 }
 
@@ -57,6 +60,7 @@ fn runtime_status(
         },
         npm_available,
         runtimes,
+        wsl: None,
     }
 }
 
@@ -83,6 +87,7 @@ fn test_catalog() -> Vec<RuntimeCatalogEntry> {
                 models: Vec::new(),
                 efforts: Vec::new(),
                 capabilities: entry.capabilities,
+                wsl_distro: None,
             }
         })
         .collect()
@@ -2218,4 +2223,72 @@ fn setup_closing_window_during_pending_opt_out_aborts_finish_without_completing_
         0,
         "heartbeat worker must not send while opt-out write was unacknowledged"
     );
+}
+
+#[test]
+fn setup_wsl_ignores_windows_sign_in_and_install_tasks() {
+    use runner_core::protocol::runtime::{WslDistroState, WslRuntimeProbe, WslStatusSnapshot};
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (_store, handle, mut visual) = open_test_root(&temp, &mut cx, |root, _| {
+        let mut pi = runtime_exec(
+            Runtime::Pi,
+            "pi",
+            RuntimeRowState::Detected,
+            RuntimeSignInStatus::SignInNeeded,
+            None,
+        );
+        pi.execution_preference = runner_core::wsl_paths::ExecutionPreference::Wsl2;
+        pi.wsl = Some(WslRuntimeProbe {
+            runtime: Runtime::Pi,
+            probed: true,
+            detected_path: None,
+            installed_version: None,
+            min_version: None,
+            below_minimum: false,
+            default_model: None,
+            default_effort: None,
+            error: None,
+        });
+        pi.installed_version = Some("windows".into());
+        assert!(!setup_row_installed(&pi));
+        assert_eq!(setup_row_version(&pi), None);
+        let mut status = runtime_status(true, vec![pi]);
+        status.wsl = Some(WslStatusSnapshot {
+            available: true,
+            distro: Some("Ubuntu".into()),
+            state: WslDistroState::Running,
+            ..Default::default()
+        });
+        root.setup.status = Some(status);
+        root.setup.proposal = Some(two_slot_proposal());
+        root.agent_tasks
+            .apply(vec![install_task(Runtime::Pi, RuntimeUpdateState::Failed)]);
+    });
+    for selector in [
+        "SETUP_INSTALL_pi",
+        "SETUP_INSTALL_RETRY_pi",
+        "SETUP_OPEN_TERMINAL_pi",
+        "SETUP_COPY_pi",
+    ] {
+        assert!(visual.debug_bounds(selector).is_none(), "{selector}");
+    }
+    assert!(visual.debug_bounds("SETUP_WSL_INSTALL_pi").is_some());
+    assert!(visual.debug_bounds("SETUP_WSL_GUIDE_pi").is_some());
+    handle
+        .update(&mut visual, |root, _, cx| {
+            let pi = &mut root.setup.status.as_mut().unwrap().runtimes[0];
+            pi.state = RuntimeRowState::NotFound;
+            pi.wsl.as_mut().unwrap().detected_path = Some("/bin/pi".into());
+            pi.wsl.as_mut().unwrap().installed_version = Some("linux".into());
+            assert!(setup_row_installed(pi));
+            assert_eq!(setup_row_version(pi), Some("linux"));
+            pi.wsl.as_mut().unwrap().below_minimum = true;
+            assert!(!setup_row_installed(pi));
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SETUP_WSL_INSTALL_pi").is_none());
+    assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_pi").is_none());
 }

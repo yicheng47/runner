@@ -3,6 +3,7 @@ use gpui::{div, rems, AnyElement, App, SharedString, WeakEntity, Window};
 use runner_app::ui::{
     Button, ButtonSize, ButtonVariant, CopyValueButton, IconButton, IconButtonSize,
 };
+use runner_core::protocol::runtime::{WslDistroState, WslStatusSnapshot};
 use runner_core::protocol::{
     Runtime, RuntimeCatalogEntry, RuntimeExecutableStatus, RuntimeTaskKind,
     RuntimeUpdateState as State, RuntimeUpdateTask,
@@ -10,6 +11,75 @@ use runner_core::protocol::{
 
 use crate::i18n::{text, tf};
 use crate::NativeRoot;
+
+pub(super) fn runtime_uses_wsl(runtime: &RuntimeExecutableStatus) -> bool {
+    runtime.wsl_supported
+        && runtime.execution_preference == runner_core::wsl_paths::ExecutionPreference::Wsl2
+}
+
+pub(super) fn runtime_wsl_ready(runtime: &RuntimeExecutableStatus) -> bool {
+    runtime_uses_wsl(runtime)
+        && runtime
+            .wsl
+            .as_ref()
+            .is_some_and(|probe| probe.detected_path.is_some() && !probe.below_minimum)
+}
+
+pub(super) fn wsl_host_ready(wsl: Option<&WslStatusSnapshot>) -> bool {
+    wsl.is_some_and(|w| {
+        w.available && matches!(w.state, WslDistroState::Running | WslDistroState::Stopped)
+    })
+}
+
+pub(super) fn wsl_missing(
+    runtime: &RuntimeExecutableStatus,
+    wsl: Option<&WslStatusSnapshot>,
+) -> bool {
+    wsl_host_ready(wsl)
+        && runtime.wsl.as_ref().is_some_and(|p| {
+            p.probed
+                && p.detected_path.is_none()
+                && p.error.as_deref().is_none_or(|e| e.trim().is_empty())
+        })
+}
+
+pub(super) fn wsl_actions(
+    prefix: &'static str,
+    name: Runtime,
+    catalog: Option<&RuntimeCatalogEntry>,
+) -> AnyElement {
+    let guide = catalog
+        .map(|entry| entry.install_url.clone())
+        .filter(|url| !url.is_empty());
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            Button::new(
+                SharedString::from(format!("wsl-install-{name}")),
+                crate::i18n::text("wsl.install_linux"),
+            )
+            .debug_selector(format!("{prefix}_WSL_INSTALL_{name}"))
+            .icon("download.svg")
+            .size(ButtonSize::Sm)
+            .variant(ButtonVariant::Secondary)
+            .disabled(true),
+        )
+        .children(guide.map(|url| {
+            Button::new(
+                SharedString::from(format!("wsl-guide-{name}")),
+                crate::i18n::text("onboarding.install_guide"),
+            )
+            .debug_selector(format!("{prefix}_WSL_GUIDE_{name}"))
+            .icon("external-link.svg")
+            .size(ButtonSize::Sm)
+            .variant(ButtonVariant::Ghost)
+            .on_press(move |_, cx| cx.open_url(&url))
+        }))
+        .into_any_element()
+}
 
 pub(super) fn pending_install(
     tasks: &[RuntimeUpdateTask],
@@ -84,9 +154,9 @@ impl RenderOnce for CopyCommand {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Surface {
-    Setup,
-    List,
-    Detail,
+    Setup { windows: bool },
+    List { windows: bool },
+    Detail { windows: bool },
 }
 
 pub(super) fn actions(
@@ -97,7 +167,12 @@ pub(super) fn actions(
     root: WeakEntity<NativeRoot>,
 ) -> AnyElement {
     let name = runtime.name;
-    let setup = surface == Surface::Setup;
+    let setup = matches!(surface, Surface::Setup { .. });
+    let windows = match surface {
+        Surface::Setup { windows } | Surface::List { windows } | Surface::Detail { windows } => {
+            windows
+        }
+    };
     let prefix = if setup { "SETUP" } else { "AGENT" };
     let mut row = div().flex_none().flex().items_center().gap(rems(6. / 16.));
     if let Some(task) = task.filter(|task| task.state.active() || task.state == State::Succeeded) {
@@ -186,7 +261,7 @@ pub(super) fn actions(
         .filter(|url| !url.is_empty())
     {
         let id = SharedString::from(format!("install-guide-{name}"));
-        let guide = if runtime.can_install && surface != Surface::Detail {
+        let guide = if runtime.can_install && !matches!(surface, Surface::Detail { .. }) {
             IconButton::new(id, "external-link.svg")
                 .size(IconButtonSize::Sm)
                 .tooltip(text("onboarding.install_guide"))
@@ -218,10 +293,11 @@ pub(super) fn actions(
         row = row.child(
             Button::new(
                 SharedString::from(format!("install-{name}")),
-                text(if retry {
-                    "onboarding.retry"
-                } else {
-                    "onboarding.install"
+                text(match (windows, retry) {
+                    (true, false) => "wsl.install_windows",
+                    (true, true) => "wsl.retry_windows",
+                    (_, true) => "onboarding.retry",
+                    (_, false) => "onboarding.install",
                 }),
             )
             .debug_selector(format!("{selector}_{name}"))

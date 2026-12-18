@@ -265,6 +265,9 @@ pub fn same_lexical_checkout_path(a: &Path, b: &Path) -> bool {
 /// `git`, `std::fs::canonicalize`, and session/settings strings share one
 /// identity on every platform.
 pub fn normalize_checkout_path(path: &Path) -> PathBuf {
+    if crate::wsl_paths::parse_wsl_unc(&path.to_string_lossy()).is_some() {
+        return normalize_checkout_path_lexical(path);
+    }
     #[cfg(any(test, feature = "test-support"))]
     test_hooks::record_fs_syscall("normalize_checkout_path", path);
     if let Ok(canon) = path.canonicalize() {
@@ -293,6 +296,11 @@ pub fn normalize_checkout_path(path: &Path) -> PathBuf {
 }
 
 pub fn same_checkout_path(a: &Path, b: &Path) -> bool {
+    if crate::wsl_paths::parse_wsl_unc(&a.to_string_lossy()).is_some()
+        || crate::wsl_paths::parse_wsl_unc(&b.to_string_lossy()).is_some()
+    {
+        return same_lexical_checkout_path(a, b);
+    }
     #[cfg(any(test, feature = "test-support"))]
     test_hooks::record_fs_syscall("same_checkout_path", a);
     if a == b {
@@ -605,6 +613,16 @@ fn normalize_windows_lexical_inner(raw: &str, collapse_parent: bool) -> String {
         let mut parts = after_slashes.split(['/', '\\']).filter(|p| !p.is_empty());
         let Some(server) = parts.next() else {
             return r"\\".to_owned();
+        };
+        // Canonicalize legacy `\\wsl$\<distro>\…` and mixed-case `\\WSL.LOCALHOST\…`
+        // to `\\wsl.localhost\…` so lexical prefix/equality checks match WSL git
+        // outputs and worktree listings (#988).
+        let server = if server.eq_ignore_ascii_case("wsl$")
+            || server.eq_ignore_ascii_case("wsl.localhost")
+        {
+            "wsl.localhost"
+        } else {
+            server
         };
         let Some(share) = parts.next() else {
             return format!(r"\\{server}");

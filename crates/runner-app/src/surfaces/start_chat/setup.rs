@@ -70,10 +70,21 @@ pub(crate) fn partition_setup_runtimes(
 }
 
 pub(crate) fn setup_row_installed(runtime: &RuntimeExecutableStatus) -> bool {
+    if agent_install::runtime_uses_wsl(runtime) {
+        return agent_install::runtime_wsl_ready(runtime);
+    }
     matches!(
         runtime.state,
         RuntimeRowState::Detected | RuntimeRowState::Override
     )
+}
+
+fn setup_row_version(runtime: &RuntimeExecutableStatus) -> Option<&str> {
+    if agent_install::runtime_uses_wsl(runtime) {
+        runtime.wsl.as_ref()?.installed_version.as_deref()
+    } else {
+        runtime.installed_version.as_deref()
+    }
 }
 
 fn enabled_chat_runtimes(settings: &AppSettings) -> Vec<Runtime> {
@@ -702,7 +713,8 @@ impl SetupState {
             .iter()
             .filter(|runtime| {
                 setup_row_installed(runtime)
-                    && agent_install::pending_install(tasks, runtime.name).is_none()
+                    && (agent_install::runtime_uses_wsl(runtime)
+                        || agent_install::pending_install(tasks, runtime.name).is_none())
             })
             .count();
         let count_label = if installed_count > 0 {
@@ -1163,7 +1175,12 @@ impl SetupState {
         let name = runtime.name;
         let installed = setup_row_installed(runtime);
         let catalog = self.catalog.iter().find(|entry| entry.name == name);
-        let install_task = active_setup_install_task(task, installed);
+        let wsl = self.status.as_ref().and_then(|s| s.wsl.as_ref());
+        let surface = Surface::Setup {
+            windows: wsl.is_some(),
+        };
+        let uses_wsl = agent_install::runtime_uses_wsl(runtime);
+        let install_task = active_setup_install_task(task.filter(|_| !uses_wsl), installed);
         let (dot_color, badge_text, badge_color, detail_text, detail_mono, right_actions): (
             Option<gpui::Hsla>,
             Option<String>,
@@ -1171,7 +1188,51 @@ impl SetupState {
             Option<String>,
             bool,
             Vec<AnyElement>,
-        ) = if let Some(task) = install_task {
+        ) = if uses_wsl {
+            let distro = wsl.and_then(|s| s.distro.as_deref()).unwrap_or("WSL2");
+            let missing = agent_install::wsl_missing(runtime, wsl);
+            let (key, color) = if !agent_install::wsl_host_ready(wsl)
+                || runtime
+                    .wsl
+                    .as_ref()
+                    .is_some_and(|p| p.error.as_deref().is_some_and(|e| !e.trim().is_empty()))
+            {
+                ("wsl.state_unavailable", theme::warning())
+            } else if installed {
+                ("wsl.chip_ready", theme::accent())
+            } else if missing {
+                ("wsl.chip_missing", theme::muted())
+            } else if runtime.wsl.as_ref().is_some_and(|p| p.below_minimum) {
+                ("wsl.chip_below_min", theme::warning())
+            } else {
+                ("wsl.chip_unknown", theme::muted())
+            };
+            let badge = crate::i18n::tf(key, &[("runtime", "WSL2".to_owned())]);
+            let detail = if missing {
+                crate::i18n::tf(
+                    "wsl.setup_manual",
+                    &[
+                        ("runtime", runtime.display_name.clone()),
+                        ("distro", distro.to_owned()),
+                    ],
+                )
+            } else {
+                distro.to_owned()
+            };
+            let actions = if missing {
+                vec![agent_install::wsl_actions("SETUP", name, catalog)]
+            } else {
+                Vec::new()
+            };
+            (
+                Some(color),
+                Some(badge),
+                color,
+                Some(detail),
+                false,
+                actions,
+            )
+        } else if let Some(task) = install_task {
             let failed = matches!(
                 task.state,
                 RuntimeUpdateState::Failed | RuntimeUpdateState::BrokenAfterStop
@@ -1203,7 +1264,7 @@ impl SetupState {
                 detail,
                 !failed,
                 vec![agent_install::actions(
-                    Surface::Setup,
+                    surface,
                     runtime,
                     catalog,
                     Some(task),
@@ -1272,11 +1333,7 @@ impl SetupState {
                 agent_install::command(runtime, catalog),
                 true,
                 vec![agent_install::actions(
-                    Surface::Setup,
-                    runtime,
-                    catalog,
-                    None,
-                    root_weak,
+                    surface, runtime, catalog, None, root_weak,
                 )],
             )
         };
@@ -1358,9 +1415,7 @@ impl SetupState {
             .children(
                 (installed && install_task.is_none())
                     .then(|| {
-                        runtime
-                            .installed_version
-                            .as_ref()
+                        setup_row_version(runtime)
                             .filter(|v| !v.is_empty())
                             .map(|version| {
                                 div()
@@ -1368,7 +1423,7 @@ impl SetupState {
                                     .font_family(theme::UI_MONOSPACE_FONT)
                                     .text_size(rems(11. / 16.))
                                     .text_color(theme::muted())
-                                    .child(version.clone())
+                                    .child(version.to_owned())
                             })
                     })
                     .flatten(),

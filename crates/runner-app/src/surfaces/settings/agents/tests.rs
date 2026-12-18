@@ -85,7 +85,40 @@ fn runtime(state: RuntimeRowState) -> RuntimeExecutableStatus {
         min_version: Some("0.149.0".into()),
         below_minimum: false,
         sign_in: Default::default(),
+        execution_preference: Default::default(),
+        wsl_supported: true,
+        wsl: None,
     }
+}
+
+#[test]
+fn wsl_usage_uses_linux_detection_even_without_a_windows_install() {
+    use crate::surfaces::app_shell::usage_installed_from_status;
+    let mut row = runtime(RuntimeRowState::NotFound);
+    row.execution_preference = runner_core::wsl_paths::ExecutionPreference::Wsl2;
+    row.wsl = Some(runner_core::protocol::runtime::WslRuntimeProbe {
+        runtime: Runtime::Codex,
+        probed: true,
+        detected_path: Some("/usr/bin/codex".into()),
+        installed_version: None,
+        min_version: None,
+        below_minimum: false,
+        default_model: None,
+        default_effort: None,
+        error: None,
+    });
+    assert_eq!(
+        usage_installed_from_status(&status(row.clone(), false)),
+        vec![Runtime::Codex]
+    );
+    row.effective_source = Some(runner_core::protocol::RuntimeCommandSource::Detected);
+    row.wsl = None;
+    assert!(usage_installed_from_status(&status(row.clone(), false)).is_empty());
+    row.execution_preference = Default::default();
+    assert_eq!(
+        usage_installed_from_status(&status(row, false)),
+        vec![Runtime::Codex]
+    );
 }
 
 fn status(runtime: RuntimeExecutableStatus, checking: bool) -> RuntimeStatusResponse {
@@ -100,6 +133,7 @@ fn status(runtime: RuntimeExecutableStatus, checking: bool) -> RuntimeStatusResp
         },
         npm_available: true,
         runtimes: vec![runtime],
+        wsl: None,
     }
 }
 
@@ -114,7 +148,7 @@ fn partitions_all_six_states_in_catalog_order() {
         RuntimeRowState::ProbeTimedOut,
     ]
     .map(runtime);
-    let (installed, not_installed) = partition_runtimes(&rows, &[]);
+    let (installed, not_installed) = partition_runtimes(&rows, &[], None);
     assert_eq!(
         installed.iter().map(|row| row.state).collect::<Vec<_>>(),
         [
@@ -148,7 +182,7 @@ fn partition_tracks_probe_and_override_transitions_without_stored_state() {
         (RuntimeRowState::NotFound, 0),
     ] {
         rows[0].state = state;
-        let (installed, not_installed) = partition_runtimes(&rows, &[]);
+        let (installed, not_installed) = partition_runtimes(&rows, &[], None);
         assert_eq!(installed.len(), installed_count, "{state:?}");
         assert_eq!(not_installed.len(), 1 - installed_count, "{state:?}");
         assert_eq!(
@@ -575,6 +609,7 @@ fn test_catalog() -> Vec<RuntimeCatalogEntry> {
             default_effort: None,
             models: Vec::new(),
             efforts: Vec::new(),
+            wsl_distro: None,
         })
         .collect()
 }
@@ -1154,6 +1189,7 @@ fn unavailable_default_waits_for_discovery_then_clears() {
         default_effort: None,
         models: Vec::new(),
         efforts: Vec::new(),
+        wsl_distro: None,
     }];
     let mut settings = AppSettings {
         default_runtime: "codex".into(),
@@ -2353,6 +2389,47 @@ fn settings_agents_renders_open_setup_and_not_installed_install_states() {
     assert!(window.debug_bounds("AGENT_TASK_RETRY_codex").is_some());
     assert!(window.debug_bounds("AGENT_COPY_codex").is_some());
     assert!(window.debug_bounds("AGENT_GUIDE_codex").is_some());
+
+    // A failed Windows task must not expose its retry button in WSL.
+    open_test_page(pane, Runtime::Codex, &mut window);
+    pane.update(&mut window, |pane, _, cx| {
+        let mut snap = pane.status.clone().unwrap();
+        snap.wsl = Some(WslStatusSnapshot {
+            available: true,
+            distro: Some("Ubuntu".into()),
+            state: WslDistroState::Running,
+            ..Default::default()
+        });
+        let row = &mut snap.runtimes[0];
+        row.execution_preference = ExecutionPreference::Wsl2;
+        row.wsl = Some(runner_core::protocol::runtime::WslRuntimeProbe {
+            runtime: Runtime::Codex,
+            probed: true,
+            detected_path: None,
+            installed_version: None,
+            min_version: None,
+            below_minimum: false,
+            default_model: None,
+            default_effort: None,
+            error: None,
+        });
+        pane.apply_status(snap, cx);
+    })
+    .unwrap();
+    window.run_until_parked();
+    assert!(window.debug_bounds("AGENT_WSL_INSTALL_codex").is_some());
+    assert!(window.debug_bounds("AGENT_WSL_GUIDE_codex").is_some());
+    assert!(window.debug_bounds("AGENT_WSL_REFRESH_codex").is_some());
+    assert!(window.debug_bounds("AGENT_TASK_RETRY_codex").is_none());
+    assert!(window.debug_bounds("AGENT_COPY_codex").is_none());
+    pane.update(&mut window, |pane, _, cx| {
+        let mut snap = pane.status.clone().unwrap();
+        snap.runtimes[0].wsl.as_mut().unwrap().probed = false;
+        pane.apply_status(snap, cx);
+    })
+    .unwrap();
+    window.run_until_parked();
+    assert!(window.debug_bounds("AGENT_WSL_INSTALL_codex").is_none());
 }
 
 #[test]

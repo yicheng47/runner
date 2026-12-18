@@ -174,10 +174,20 @@ fn eligible_ranked_runtimes<'a>(
     let mut eligible = statuses
         .iter()
         .filter(|entry| {
-            matches!(
-                entry.state,
-                RuntimeRowState::Detected | RuntimeRowState::Override
-            ) && !entry.below_minimum
+            let ready = if entry.wsl_supported
+                && entry.execution_preference == runner_core::wsl_paths::ExecutionPreference::Wsl2
+            {
+                entry
+                    .wsl
+                    .as_ref()
+                    .is_some_and(|probe| probe.detected_path.is_some() && !probe.below_minimum)
+            } else {
+                matches!(
+                    entry.state,
+                    RuntimeRowState::Detected | RuntimeRowState::Override
+                ) && !entry.below_minimum
+            };
+            ready
                 && args
                     .enabled_runtimes
                     .as_ref()
@@ -311,6 +321,9 @@ mod tests {
             min_version: None,
             below_minimum,
             sign_in,
+            execution_preference: Default::default(),
+            wsl_supported: runner_core::wsl_paths::wsl_v1_supported(runtime),
+            wsl: None,
         }
     }
 

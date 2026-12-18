@@ -18,6 +18,7 @@ pub(crate) fn from_effective(role: &Role) -> LaunchDefinition {
         system_prompt: role.system_prompt.clone(),
         prompt_delivery: PromptDelivery::Legacy,
         native_member_instructions: None,
+        execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
     }
 }
 

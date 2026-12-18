@@ -210,4 +210,72 @@ impl ChangesView {
             Some(actions),
         )
     }
+
+    pub(super) fn render_wsl_stopped(
+        &self,
+        path: &Path,
+        distro: &str,
+        waking: bool,
+        error: Option<&SharedString>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let wake_root = cx.entity();
+        let choose_root = cx.entity();
+        let buttons = div()
+            .flex()
+            .gap_2()
+            .justify_center()
+            .child(
+                Button::new(
+                    "changes-wake-wsl",
+                    if waking {
+                        crate::i18n::text("wsl.waking")
+                    } else {
+                        crate::i18n::text("wsl.wake_button")
+                    },
+                )
+                .variant(ButtonVariant::Secondary)
+                .loading(waking)
+                .disabled(waking)
+                .debug_selector("CHANGES_WAKE_WSL")
+                .on_press(move |_, cx| {
+                    wake_root.update(cx, |this, cx| this.wake_wsl_root(cx));
+                }),
+            )
+            .child(
+                Button::new(
+                    "changes-choose-root",
+                    crate::i18n::text("ui.choose_ellipsis"),
+                )
+                .variant(ButtonVariant::Outline)
+                .disabled(waking)
+                .on_press(move |_, cx| {
+                    choose_root.update(cx, |this, cx| this.show_choose_screen(cx));
+                }),
+            );
+        let actions = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(buttons)
+            .children(error.map(|message| {
+                div()
+                    .text_size(theme::text_meta())
+                    .text_color(theme::danger())
+                    .child(message.clone())
+            }))
+            .into_any_element();
+        let shown = compact_missing_path(path);
+        self.render_message(
+            "CHANGES_WSL_STOPPED",
+            "folder.svg",
+            crate::i18n::text("wsl.files_stopped_title"),
+            crate::i18n::tf(
+                "wsl.changes_stopped_body",
+                &[("distro", distro.to_owned()), ("path", shown)],
+            ),
+            Some(actions),
+        )
+    }
 }

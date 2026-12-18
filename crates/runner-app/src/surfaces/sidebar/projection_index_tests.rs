@@ -154,6 +154,7 @@ fn make_session(
         agent_session_key: None,
         pinned,
         archived_at: None,
+        execution_target: Default::default(),
     }
 }
 
@@ -937,6 +938,7 @@ impl RemoteScaleFixture {
                         resumable: Some(true),
                         role_handle: Some("architect".into()),
                         cwd: Some(wt_a.clone()),
+                        execution_target: Default::default(),
                         checkout: Some(Checkout::Git {
                             top: wt_a.clone(),
                             main_checkout: main_cwd.clone(),
@@ -1045,6 +1047,7 @@ impl RemoteScaleFixture {
                             resumable: Some(true),
                             role_handle: None,
                             cwd: Some(cwd.clone()),
+                            execution_target: Default::default(),
                             checkout: Some(Checkout::Git {
                                 top: cwd.clone(),
                                 main_checkout: main_cwd.clone(),
@@ -1122,6 +1125,7 @@ impl RemoteScaleFixture {
                         resumable: Some(true),
                         role_handle: None,
                         cwd: Some(main_cwd.clone()),
+                        execution_target: Default::default(),
                         checkout: None,
                         status: CompanionSessionStatus {
                             startup_error: None,
@@ -1170,6 +1174,7 @@ impl RemoteScaleFixture {
                         resumable: Some(true),
                         role_handle: None,
                         cwd: Some(format!("/srv/remote/scratch-{i:04}")),
+                        execution_target: Default::default(),
                         checkout: None,
                         status: CompanionSessionStatus {
                             startup_error: None,
@@ -2738,6 +2743,7 @@ fn remote_sidebar_index_enforces_strict_isolation_across_online_offline_missing_
         resumable: Some(true),
         role_handle: Some("architect".into()),
         cwd: Some(shared_cwd.into()),
+        execution_target: Default::default(),
         checkout: Some(Checkout::Git {
             top: shared_cwd.into(),
             main_checkout: "/srv/remote/main-repo".into(),
@@ -2770,6 +2776,7 @@ fn remote_sidebar_index_enforces_strict_isolation_across_online_offline_missing_
         resumable: Some(true),
         role_handle: None,
         cwd: Some(shared_cwd.into()),
+        execution_target: Default::default(),
         checkout: None,
         status: CompanionSessionStatus {
             startup_error: None,
@@ -3049,6 +3056,7 @@ fn remote_projects_preserves_unrecognized_compatible_tab_kinds_across_projection
         resumable: Some(true),
         role_handle: None,
         cwd: Some("/srv/remote/repo".into()),
+        execution_target: Default::default(),
         checkout: None,
         status: CompanionSessionStatus {
             startup_error: None,

@@ -102,3 +102,10 @@ Runner supports **OpenCode v2 (2.1.0 or newer)** and launches `opencode --standa
 ## An agent cannot use the microphone on macOS
 
 Runner does not request microphone access at startup or during ordinary text chats. When a local coding agent or terminal program running inside Runner starts a voice feature on macOS, macOS prompts for microphone access for **Runner**. Allow it to let local voice input reach the agent; if you previously declined it, re-enable **Runner** in **System Settings → Privacy & Security → Microphone** and restart the agent's voice session.
+
+## Windows WSL2 agent fails to start or is not found
+
+1. **WSL1 detected:** Runner requires WSL2. Upgrade your default distribution with `wsl --set-version <distro> 2`, then click **Wake & refresh** on the **WSL2** card in **Settings → Agents**.
+2. **Windows interop disabled:** Runner bridges `runner` CLI calls and hooks from WSL2 to Windows `runnerd` through WSL interop. Ensure `[interop] enabled=true` is set in `/etc/wsl.conf`, run `wsl --shutdown`, and click **Wake & refresh**.
+3. **Agent CLI not found in login `PATH` (e.g., `nvm`, `fnm`, `mise`, `volta`):** Runner probes your default WSL user’s login shell (`PATH` from `~/.profile`, `~/.bash_profile`, or `~/.zprofile`). Ensure your version manager initializes in a login shell profile, verify `command -v <agent>` in a login shell inside WSL, and click **Wake & refresh** in **Settings → Agents**.
+4. **Stopped WSL2 folder in Files or Changes:** Runner does not auto-boot a stopped WSL2 distribution when opening side panels. Click **Wake WSL2** in the Files or Changes panel (or start a WSL2 session) to browse `\\wsl.localhost\<distro>\…` folders.

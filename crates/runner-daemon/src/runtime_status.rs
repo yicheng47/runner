@@ -82,6 +82,16 @@ pub(crate) fn status_list_with_events(
     discovery: &SharedDiscoveryState,
     events: Option<&crate::events::EventChannel>,
 ) -> Result<RuntimeStatusResponse> {
+    status_list_with_wsl(pool, shell_env, discovery, events, None)
+}
+
+pub(crate) fn status_list_with_wsl(
+    pool: &DbPool,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+    events: Option<&crate::events::EventChannel>,
+    wsl: Option<runner_core::protocol::runtime::WslStatusSnapshot>,
+) -> Result<RuntimeStatusResponse> {
     let shell_env_arc = shell_env;
     let discovery_arc = discovery;
     let shell_env = shell_env
@@ -96,6 +106,7 @@ pub(crate) fn status_list_with_events(
         crate::runtimes::claude_code::accounts::sharing::config_env(pool, shell_env.vars.clone());
     let overrides = db::runtime_overrides(pool)?;
     let launch_options = db::runtime_launch_options(pool)?;
+    let execution_preferences = db::runtime_execution_preferences(pool)?;
     let path = direct_chat_path(&shell_env);
     let mut tools = std::collections::HashMap::new();
     let mut find_tool = |tool: &'static str| {
@@ -222,6 +233,22 @@ pub(crate) fn status_list_with_events(
                     .err()
                     .map(str::to_owned)
             });
+            let wsl_supported = runner_core::wsl_paths::wsl_v1_supported(runtime.name);
+            let execution_preference = if wsl_supported {
+                execution_preferences
+                    .get(runtime.name.key())
+                    .copied()
+                    .unwrap_or_default()
+            } else {
+                runner_core::wsl_paths::ExecutionPreference::Native
+            };
+            let wsl_probe = wsl.as_ref().and_then(|snapshot| {
+                snapshot
+                    .runtimes
+                    .iter()
+                    .find(|probe| probe.runtime == runtime.name)
+                    .cloned()
+            });
             RuntimeExecutableStatus {
                 install_command: runtime
                     .installer
@@ -251,6 +278,9 @@ pub(crate) fn status_list_with_events(
                 installed_version,
                 available_version,
                 sign_in: runner_core::protocol::RuntimeSignInStatus::Unknown,
+                execution_preference,
+                wsl_supported,
+                wsl: wsl_probe,
             }
         })
         .collect();
@@ -269,6 +299,7 @@ pub(crate) fn status_list_with_events(
             last_known_good_captured_at: discovery.last_known_good_captured_at,
         },
         runtimes,
+        wsl,
     })
 }
 

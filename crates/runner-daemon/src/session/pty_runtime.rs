@@ -58,7 +58,13 @@ const HUP_GRACE: Duration = Duration::from_millis(250);
 #[cfg(unix)]
 const KILL_GRACE: Duration = Duration::from_millis(250);
 #[cfg(windows)]
-const WINDOWS_KILL_GRACE: Duration = Duration::from_secs(2);
+const WINDOWS_KILL_GRACE: Duration = Duration::from_secs(1);
+/// Graceful SIGHUP→SIGKILL budget inside WSL2 before Win32 Job termination.
+/// With `is_distro_running` (≤ 2 s), `signal_process_group` (≤ 5 s: 3 s grace
+/// plus 2 s headroom), and `WINDOWS_KILL_GRACE` (1 s), worst-case teardown
+/// stays within 8 s (#988).
+#[cfg(windows)]
+const WSL_PGID_GRACE: Duration = Duration::from_secs(3);
 pub(super) const STOP_POLL: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 const ORPHAN_SWEEP_CONFIRM: Duration = Duration::from_secs(1);
@@ -151,6 +157,8 @@ struct SessionHandle {
     pid: Option<i32>,
     process_tree: Option<ProcessTree>,
     command: String,
+    /// Staged WSL2 session metadata for graceful PGID stop and post-exit cleanup (#988).
+    wsl_stop_meta: Mutex<Option<crate::wsl::WslStopMeta>>,
 }
 
 const EXIT_UNSET: i32 = i32::MIN;
@@ -158,38 +166,47 @@ const EXIT_UNSET: i32 = i32::MIN;
 fn apply_command_env(
     cmd: &mut CommandBuilder,
     spec: &SpawnSpec,
-    composed_path: &str,
+    composed_path: Option<&str>,
     cols: u16,
     rows: u16,
     fold_case: bool,
 ) -> RuntimeResult<()> {
-    // Reserved env names (PATH) come from the composed result, not
-    // from spec.env.
-    for (k, v) in &spec.env {
-        if launch::is_reserved_env_name(k) {
-            continue;
-        }
-        if !launch::is_valid_env_name(k) {
-            return Err(RuntimeError::Msg(format!(
-                "invalid env var name {k:?}: must match [A-Za-z_][A-Za-z0-9_]*"
-            )));
-        }
-        cmd.env(k, v);
-    }
-    for name in &spec.env_remove {
-        if fold_case {
-            let matching: Vec<String> = cmd
-                .iter_full_env_as_str()
-                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(k, _)| k.to_owned())
-                .collect();
-            for key in matching {
-                cmd.env_remove(&key);
+    // For WSL2 launches, `bootstrap.sh` exports every Linux env var inside the
+    // distro; applying Linux `role.env` or Linux colon-separated `PATH` onto
+    // Windows `wsl.exe` would corrupt the host process environment (#988).
+    if spec.execution_target.is_wsl() {
+        cmd.env("WSL_UTF8", "1");
+    } else {
+        // Reserved env names (PATH) come from the composed result, not
+        // from spec.env.
+        for (k, v) in &spec.env {
+            if launch::is_reserved_env_name(k) {
+                continue;
             }
+            if !launch::is_valid_env_name(k) {
+                return Err(RuntimeError::Msg(format!(
+                    "invalid env var name {k:?}: must match [A-Za-z_][A-Za-z0-9_]*"
+                )));
+            }
+            cmd.env(k, v);
         }
-        cmd.env_remove(name);
+        for name in &spec.env_remove {
+            if fold_case {
+                let matching: Vec<String> = cmd
+                    .iter_full_env_as_str()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(k, _)| k.to_owned())
+                    .collect();
+                for key in matching {
+                    cmd.env_remove(&key);
+                }
+            }
+            cmd.env_remove(name);
+        }
+        if let Some(composed_path) = composed_path {
+            cmd.env("PATH", composed_path);
+        }
     }
-    cmd.env("PATH", composed_path);
     // Shells keep a symlinked cwd's own path only when PWD names it;
     // otherwise they print the resolved path.
     #[cfg(unix)]
@@ -211,16 +228,19 @@ impl PtyRuntime {
     ) -> RuntimeResult<(RuntimeSession, OutputStream)> {
         // `launch::compose_path` is the canonical place for shim_dir /
         // bundled_bin_dir / shell_path / HOME / inherited PATH
-        // precedence rules.
-        let inherited_path = std::env::var("PATH").ok();
-        let home_path: Option<PathBuf> = runner_core::app_paths::home_dir();
-        let composed_path = launch::compose_path(
-            spec.shim_dir.as_deref(),
-            spec.bundled_bin_dir.as_deref(),
-            spec.shell_path.as_deref(),
-            home_path.as_deref(),
-            inherited_path.as_deref(),
-        );
+        // precedence rules. Skip for WSL2 launches so `wsl.exe` keeps the
+        // clean Windows host PATH (Linux PATH lives in `bootstrap.sh`).
+        let composed_path = (!spec.execution_target.is_wsl()).then(|| {
+            let inherited_path = std::env::var("PATH").ok();
+            let home_path: Option<PathBuf> = runner_core::app_paths::home_dir();
+            launch::compose_path(
+                spec.shim_dir.as_deref(),
+                spec.bundled_bin_dir.as_deref(),
+                spec.shell_path.as_deref(),
+                home_path.as_deref(),
+                inherited_path.as_deref(),
+            )
+        });
 
         let (cols, rows) = spec
             .initial_size
@@ -262,7 +282,14 @@ impl PtyRuntime {
             cmd.cwd(cwd);
         }
 
-        apply_command_env(&mut cmd, &spec, &composed_path, cols, rows, cfg!(windows))?;
+        apply_command_env(
+            &mut cmd,
+            &spec,
+            composed_path.as_deref(),
+            cols,
+            rows,
+            cfg!(windows),
+        )?;
 
         #[cfg(windows)]
         launch::adapt_windows_batch_command(&mut cmd)
@@ -380,6 +407,7 @@ impl PtyRuntime {
             pid,
             process_tree,
             command: format_command_summary(&spec.command, &spec.args),
+            wsl_stop_meta: Mutex::new(spec.wsl_stop_meta.clone()),
         });
 
         self.sessions
@@ -525,8 +553,25 @@ impl SessionRuntime for PtyRuntime {
         let Ok(handle) = lookup(self, &session.session_id) else {
             return Ok(());
         };
+        let wsl_meta = handle
+            .wsl_stop_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(meta) = wsl_meta.as_ref() {
+            if let Err(error) = crate::wsl::WslService::stop_session_pgid_static(
+                &meta.target,
+                &meta.pgid_unc_path,
+                WSL_PGID_GRACE,
+            ) {
+                log::warn!(
+                    "WSL2 PGID teardown warning for session {}: {error}",
+                    session.session_id
+                );
+            }
+        }
         let child = handle.child.lock().expect("child slot poisoned").take();
-        match child {
+        let result = match child {
             Some(mut child) => {
                 match stop_and_reap_child(
                     &session.session_id,
@@ -548,7 +593,11 @@ impl SessionRuntime for PtyRuntime {
                 }
             }
             None => stop_child_owned_by_reader(&session.session_id, &handle),
+        };
+        if result.is_ok() {
+            cleanup_wsl_session_dir(&handle);
         }
+        result
     }
 
     fn send_bytes(&self, session: &RuntimeSession, bytes: &[u8]) -> RuntimeResult<()> {
@@ -1330,6 +1379,7 @@ fn reader_thread(
         }
     }
     drop(child_slot);
+    cleanup_wsl_session_dir(&handle);
     release_pty(&handle);
     drop(entry);
     // tx dropped on scope exit → OutputStream::recv_timeout sees
@@ -1338,6 +1388,46 @@ fn reader_thread(
 }
 
 // --- Helpers ------------------------------------------------------------
+
+pub(crate) fn remove_wsl_staged_dir(
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    session_dir_unc: &std::path::Path,
+) {
+    // Never touch `\\wsl.localhost\<distro>\…` after `wsl --terminate` or
+    // `wsl --shutdown`: Win32 `remove_dir_all` over P9NP would cold-boot the
+    // stopped distro (#988). Per-incarnation directories isolate restarts.
+    #[cfg(windows)]
+    if let Some(distro) = target.wsl_distro() {
+        if !crate::wsl::WslService::is_distro_running_static(distro) {
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = target;
+    if let Err(error) = std::fs::remove_dir_all(session_dir_unc) {
+        if error.kind() != ErrorKind::NotFound {
+            log::debug!(
+                "cleanup WSL2 staged session dir {} skipped: {error}",
+                session_dir_unc.display()
+            );
+        }
+    } else if let Some(parent) = session_dir_unc.parent() {
+        // Best-effort prune of empty `<session_id>/` parent dir once all
+        // incarnations under it are cleaned up.
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+fn cleanup_wsl_session_dir(handle: &SessionHandle) {
+    let meta = handle
+        .wsl_stop_meta
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(meta) = meta {
+        remove_wsl_staged_dir(&meta.target, &meta.session_dir_unc);
+    }
+}
 
 fn release_pty(handle: &SessionHandle) {
     drop(handle.writer.lock().expect("writer poisoned").take());

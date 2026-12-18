@@ -2228,6 +2228,7 @@ mod remote_tests {
                     message: "raw dirty detail".into(),
                     version_gate: None,
                     worktree_error: Some(Box::new(runner_core::protocol::WorktreeError::dirty())),
+                    wsl_settings_hint: false,
                 }),
             );
             window

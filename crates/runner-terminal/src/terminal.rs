@@ -18,7 +18,7 @@ use runner_core::protocol::{ClientError, ClientEvent, DaemonClient};
 pub mod find;
 mod links;
 mod model;
-pub use links::{FileLinkContext, LinkTarget, TerminalLink};
+pub use links::{FileLinkContext, LinkTarget, TerminalLink, WslLinkContext};
 pub use model::{
     CaptureError, CaptureFormat, CaptureOptions, CaptureScreen, CapturedTerminal, CliInput,
     CliInputRollback, ClipboardTarget, ModelOptions, TerminalHost, TerminalInputSnapshot,
@@ -29,13 +29,12 @@ pub use model::{
 use links::strip_drive_slash;
 #[cfg(test)]
 use links::{
-    candidate_paths, file_target_from_editor_uri_with_platform, file_target_from_uri_with_platform,
-    scan_plain_file_candidates, stripped_prefix_candidates, terminal_link_at_with_prober,
+    candidate_paths, candidate_paths_with_wsl, file_target_from_editor_uri_with_platform,
+    file_target_from_uri_with_platform, scan_plain_file_candidates, stripped_prefix_candidates,
+    terminal_link_at, terminal_link_at_with_prober, terminal_link_at_with_prober_and_wsl,
     MAX_LINK_PATH_PROBES,
 };
-use links::{
-    percent_decode, percent_decode_bytes, strip_file_scheme, terminal_link_at, MAX_WRAP_JOIN_ROWS,
-};
+use links::{percent_decode, percent_decode_bytes, strip_file_scheme, MAX_WRAP_JOIN_ROWS};
 
 use crate::kitty::{CellSize, KITTY_PER_SCREEN_LIMIT};
 use crate::palette;
@@ -147,8 +146,13 @@ pub(crate) fn parse_cwd_report(
     let path = String::from_utf8(percent_decode_bytes(path.split(['?', '#']).next()?)).ok()?;
     #[cfg(windows)]
     let path = strip_drive_slash(&path).to_owned();
+    let posix_absolute = path.starts_with('/');
     let path = PathBuf::from(path);
-    path.is_absolute().then_some(path)
+    // On Windows, WSL2 shells emit POSIX OSC 7 URIs (`file://<host>/home/...`)
+    // whose decoded path starts with `/`, where `Path::is_absolute()` is false.
+    // Accept them here and resolve via `WslLinkContext` in `resolve_link_cwds`
+    // (dropping bare `/` paths for native Windows sessions).
+    (path.is_absolute() || posix_absolute).then_some(path)
 }
 
 /// A remote mirror receives an agent's full-history reprint, sent when its
@@ -5583,7 +5587,24 @@ impl TerminalMirror {
             .unwrap()
             .current
             .live_cwd
-            .clone();
+            .clone()
+            .and_then(|cwd| {
+                let raw = cwd.to_string_lossy();
+                if let Some(wsl) = &context.wsl {
+                    if raw.starts_with('/') {
+                        return Some(PathBuf::from(runner_core::wsl_paths::linux_to_host_path(
+                            &wsl.distro,
+                            &raw,
+                            &wsl.automount_root,
+                        )));
+                    }
+                    return Some(cwd);
+                }
+                if cfg!(windows) && raw.starts_with('/') && !cwd.is_absolute() {
+                    return None;
+                }
+                Some(cwd)
+            });
         let spawn = self.link_cwd.get_or_init(|| {
             self.shared
                 .client
@@ -5708,7 +5729,12 @@ impl TerminalMirror {
 
         let cwds = self.resolve_link_cwds(context);
         let cwd_refs: Vec<&Path> = cwds.iter().map(PathBuf::as_path).collect();
-        LinkLookup::Ready(terminal_link_at(&view, point, &cwd_refs))
+        LinkLookup::Ready(links::terminal_link_at_with_wsl(
+            &view,
+            point,
+            &cwd_refs,
+            context.wsl.as_ref(),
+        ))
     }
 
     /// Relative paths try the shell's live cwd, then the spawn cwd, then any
@@ -5734,7 +5760,7 @@ impl TerminalMirror {
         } else {
             snap.view().data().clone()
         };
-        terminal_link_at(&data.view(), point, &cwd_refs)
+        links::terminal_link_at_with_wsl(&data.view(), point, &cwd_refs, context.wsl.as_ref())
     }
 
     /// Anchor the top-left visible viewport cell via `TrackedGridRef` so find

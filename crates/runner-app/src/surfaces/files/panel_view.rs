@@ -64,7 +64,15 @@ enum Body {
     Loading,
     Remote,
     Choose,
-    Missing { path: PathBuf },
+    Missing {
+        path: PathBuf,
+    },
+    WslStopped {
+        path: PathBuf,
+        distro: String,
+        waking: bool,
+        error: Option<SharedString>,
+    },
     Root(Box<RootState>),
     Failed(SharedString),
 }
@@ -113,6 +121,7 @@ pub(crate) struct FilesView {
     root_change: u64,
     pub(super) shown: bool,
     watched: Option<PathBuf>,
+    watched_wsl_stopped: bool,
     /// The last watch or unwatch sent; each waits for the one before, so an
     /// unwatch never overtakes the watch it undoes.
     watch_chain: Option<Task<()>>,
@@ -263,6 +272,7 @@ impl FilesView {
             root_change: 0,
             shown: false,
             watched: None,
+            watched_wsl_stopped: false,
             watch_chain: None,
             root_chain: None,
             #[cfg(test)]
@@ -450,14 +460,24 @@ impl FilesView {
 
     /// Authoritative live git-status dirty flag while this view is watching.
     pub(crate) fn fresh_dirty_changes(&self) -> Option<bool> {
-        if !self.shown || self.status_stale {
+        if !self.shown {
+            return None;
+        }
+        if matches!(self.body, Body::WslStopped { .. }) {
+            return Some(false);
+        }
+        if self.status_stale {
             return None;
         }
         match &self.body {
             Body::Root(state) if state.root.git.is_some() => {
                 state.tree.status().map(|status| status.changed > 0)
             }
-            Body::Root(_) | Body::Choose | Body::Missing { .. } | Body::Remote => Some(false),
+            Body::Root(_)
+            | Body::Choose
+            | Body::Missing { .. }
+            | Body::WslStopped { .. }
+            | Body::Remote => Some(false),
             Body::Loading | Body::Failed(_) => None,
         }
     }
@@ -588,6 +608,7 @@ impl FilesView {
             Body::Remote => "remote",
             Body::Choose => "choose",
             Body::Missing { .. } => "missing",
+            Body::WslStopped { .. } => "wsl_stopped",
             Body::Root(_) => "root",
             Body::Failed(_) => "failed",
         }
@@ -743,6 +764,18 @@ impl Render for FilesView {
             Body::Missing { path } => {
                 let path = path.clone();
                 self.render_missing(&path, cx)
+            }
+            Body::WslStopped {
+                path,
+                distro,
+                waking,
+                error,
+            } => {
+                let path = path.clone();
+                let distro = distro.clone();
+                let waking = *waking;
+                let error = error.clone();
+                self.render_wsl_stopped(&path, &distro, waking, error.as_ref(), cx)
             }
             Body::Root(_) => self.render_tree(window, cx),
             Body::Failed(error) => {

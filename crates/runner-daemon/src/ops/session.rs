@@ -48,6 +48,7 @@ pub fn list_for_mission(
             role_handle: String::new(),
             lead: false,
             agent_session_key: row.agent_session_key,
+            execution_target: row.execution_target,
         })
         .collect();
     let mission = super::mission::get(conn, mission_id)?;
@@ -338,6 +339,7 @@ fn direct_entry_from_repo(
     let has_key = d.row.agent_session_key.is_some();
     let is_direct = d.row.mission_id.is_none();
     let is_archived = d.row.archived_at.is_some();
+    let unsupported = d.row.unsupported_launch_definition_version.is_some();
     let agent_runtime = d
         .row
         .agent_runtime
@@ -348,6 +350,7 @@ fn direct_entry_from_repo(
         .as_ref()
         .map(|definition| definition.command.clone())
         .or(d.row.agent_command)
+        .or_else(|| unsupported.then(|| agent_runtime.clone()))
         .ok_or_else(|| Error::msg(format!("session {} has no agent_command", d.row.id)))?;
     let display_name = d
         .role_display_name
@@ -361,8 +364,17 @@ fn direct_entry_from_repo(
     let native_fork = crate::runtimes::for_key(&agent_runtime)
         .catalog()
         .is_some_and(|catalog| catalog.native_fork);
+    let execution_target = d
+        .row
+        .launch_definition
+        .as_ref()
+        .map(|definition| definition.execution_target.clone())
+        .unwrap_or_default();
     Ok(DirectSessionEntry {
         claude_account: d.row.launch_definition.as_ref().and_then(|definition| {
+            if definition.execution_target.is_wsl() {
+                return None;
+            }
             definition.claude_account.clone().or_else(|| {
                 (agent_runtime == "claude-code")
                     .then(|| definition.env.get("CLAUDE_CONFIG_DIR"))
@@ -398,11 +410,12 @@ fn direct_entry_from_repo(
         title: d.row.title,
         live_title: d.row.live_title,
         cwd: d.row.cwd,
+        execution_target,
         started_at: d.row.started_at,
         stopped_at: d.row.stopped_at,
-        resumable: has_key,
+        resumable: !unsupported && has_key,
         native_fork,
-        forkable: native_fork && has_key && is_direct && !is_archived,
+        forkable: !unsupported && native_fork && has_key && is_direct && !is_archived,
         agent_session_key: if ship_key {
             d.row.agent_session_key
         } else {
@@ -449,7 +462,7 @@ pub fn session_get(state: &AppCore, session_id: &str) -> Result<Option<DirectSes
 pub fn session_get_with_status(state: &AppCore, session_id: &str) -> Result<serde_json::Value> {
     let (mut row, session, project_id, project_name) = {
         let conn = state.db.get()?;
-        let session = repo::session::get_row(&conn, session_id)?
+        let session = repo::session::get_row_tolerant(&conn, session_id)?
             .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
         let row = if let Some(direct) = get_direct(&conn, session_id)? {
             serde_json::to_value(direct)?
@@ -766,11 +779,24 @@ pub(crate) fn acquire_mission_relocation_claims(
 }
 
 pub fn session_unarchive(state: &AppCore, session_id: &str, restore_in_main: bool) -> Result<()> {
+    // Pre-flight any stopped WSL2 cwd BEFORE acquiring `worktree_gate` so a
+    // 30 s cold boot never stalls concurrent worktree operations (#988).
+    let preflight_cwd = {
+        let conn = state.db.get()?;
+        repo::session::get_row_tolerant(&conn, session_id)?
+            .filter(|row| {
+                row.archived_at.is_some() && row.mission_id.is_none() && row.slot_id.is_none()
+            })
+            .and_then(|row| row.cwd)
+    };
+    state
+        .wsl
+        .preflight_for_cwd(&state.db, preflight_cwd.as_deref())?;
     {
         let _reg_guard = state.files.worktree_gate().read();
         let preflight = {
             let conn = state.db.get()?;
-            match repo::session::get_row(&conn, session_id)? {
+            match repo::session::get_row_tolerant(&conn, session_id)? {
                 None => {
                     return Err(Error::msg(format!("session not found: {session_id}")));
                 }
@@ -809,7 +835,7 @@ pub fn session_unarchive(state: &AppCore, session_id: &str, restore_in_main: boo
             repo::session::set_cwd(&tx, session_id, cwd)?;
         }
         let updated = repo::session::unarchive_direct(&tx, session_id)?;
-        if updated == 0 && repo::session::get_row(&tx, session_id)?.is_none() {
+        if updated == 0 && repo::session::get_row_tolerant(&tx, session_id)?.is_none() {
             return Err(Error::msg(format!("session not found: {session_id}")));
         }
         tx.commit()?;
@@ -887,7 +913,7 @@ pub(crate) fn remove_deleted_captures(state: &AppCore, captures: &[DeletedSessio
 pub fn session_delete(state: &AppCore, session_id: &str) -> Result<()> {
     let mut conn = state.db.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let capture = match repo::session::get_row(&tx, session_id)? {
+    let capture = match repo::session::get_row_tolerant(&tx, session_id)? {
         None => return Err(Error::msg(format!("session not found: {session_id}"))),
         Some(row) if row.mission_id.is_some() || row.slot_id.is_some() => {
             return Err(Error::msg(format!(
@@ -1216,6 +1242,28 @@ pub fn session_resume(
         .sessions
         .try_claim_resume(session_id)
         .ok_or_else(|| Error::msg(format!("session {session_id} is already being resumed")))?;
+    // Run WSL2 pre-flight boot BEFORE acquiring `worktree_gate().write()` so
+    // a 30 s cold boot never blocks concurrent launches/worktree ops (#988).
+    {
+        let wsl_preflight = {
+            let conn = state.db.get()?;
+            if let Some(row) = repo::session::get_row(&conn, session_id)? {
+                if row.archived_at.is_none() && row.status != SessionStatus::Running {
+                    let (cwd, _, mission_archived) =
+                        effective_session_cwd_and_project(&conn, &row)?;
+                    (!mission_archived).then(|| (cwd, row.execution_target()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((cwd, execution_target)) = wsl_preflight {
+            preflight_session(state, &execution_target, cwd.as_deref())
+                .map_err(|e| e.context("session_resume"))?;
+        }
+    }
     let mission_changed = {
         let _write_guard = restore_in_main.then(|| state.files.worktree_gate().write());
         let _read_guard = (!restore_in_main).then(|| state.files.worktree_gate().read());
@@ -1422,6 +1470,8 @@ pub fn session_restart(
         }
     };
     if let Some((cwd, project_id)) = restore_target {
+        preflight_session(state, &row.execution_target(), cwd.as_deref())
+            .map_err(|e| e.context("session_restart"))?;
         restore_missing_worktree_for_cwd(state, cwd.as_deref(), project_id.as_deref())
             .map_err(|e| e.context("session_restart"))?;
     }
@@ -1470,6 +1520,13 @@ pub fn session_fork(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<SpawnedSession> {
+    if let Some((target, cwd)) = {
+        let conn = state.db.get()?;
+        repo::session::get_row(&conn, source_session_id)?
+            .map(|row| (row.execution_target(), row.cwd))
+    } {
+        preflight_session(state, &target, cwd.as_deref())?;
+    }
     let reg_guard = state.files.worktree_gate().read();
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
     let spawned = state
@@ -1579,6 +1636,7 @@ pub(crate) fn session_resume_on_launch_with_permit(
         let worktree_check = {
             let conn = state.db.get()?;
             if let Some(row) = repo::session::get_row(&conn, session_id)? {
+                let target = row.execution_target();
                 let (cwd, project_id, _) = effective_session_cwd_and_project(&conn, &row)?;
                 let project_cwd = match project_id.as_deref() {
                     Some(id) => repo::project::get(&conn, id)?
@@ -1586,17 +1644,29 @@ pub(crate) fn session_resume_on_launch_with_permit(
                         .map(std::path::PathBuf::from),
                     None => None,
                 };
-                cwd.filter(|cwd| !cwd.trim().is_empty())
-                    .map(|cwd| (cwd, project_cwd))
+                Some((
+                    target,
+                    cwd.filter(|cwd| !cwd.trim().is_empty()),
+                    project_cwd,
+                ))
             } else {
                 None
             }
         };
         let missing_worktree_cwd = match worktree_check {
-            Some((cwd, project_cwd)) => state
-                .files
-                .check_missing_worktree_path(std::path::Path::new(&cwd), project_cwd.as_deref())?
-                .then_some(cwd),
+            Some((target, cwd, project_cwd)) => {
+                preflight_session(state, &target, cwd.as_deref())?;
+                match cwd {
+                    Some(cwd) => state
+                        .files
+                        .check_missing_worktree_path(
+                            std::path::Path::new(&cwd),
+                            project_cwd.as_deref(),
+                        )?
+                        .then_some(cwd),
+                    None => None,
+                }
+            }
             None => None,
         };
         if state.sessions.is_shutting_down() {
@@ -1739,6 +1809,8 @@ pub struct DirectLaunch {
     pub cols: Option<u16>,
     pub rows: Option<u16>,
     pub initial_prompt: Option<String>,
+    /// Optional explicit execution-target override (CLI `--target`, #988).
+    pub execution_target: Option<runner_core::wsl_paths::TargetOverride>,
 }
 
 impl Default for DirectLaunch {
@@ -1755,8 +1827,67 @@ impl Default for DirectLaunch {
             cols: None,
             rows: None,
             initial_prompt: None,
+            execution_target: None,
         }
     }
+}
+
+pub(crate) fn reject_cross_distro_cwd(
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    cwd: Option<&str>,
+) -> Result<()> {
+    let Some(target_distro) = target.wsl_distro() else {
+        return Ok(());
+    };
+    let Some(cwd) = cwd.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(());
+    };
+    if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(cwd) {
+        if !unc.distro.eq_ignore_ascii_case(target_distro) {
+            return Err(Error::wsl(format!(
+                "Project folder `{cwd}` belongs to WSL distribution `{}`, not `{target_distro}`.",
+                unc.distro
+            )));
+        }
+    }
+    Ok(())
+}
+
+// A WSL target already boots the distro owning its UNC cwd. Probing that cwd
+// again as the current default user would run the wrong user's login scripts.
+fn preflight_session(
+    state: &AppCore,
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    cwd: Option<&str>,
+) -> Result<()> {
+    reject_cross_distro_cwd(target, cwd)?;
+    if target.is_wsl() {
+        state.wsl.preflight_for_target(&state.db, target)?;
+        Ok(())
+    } else {
+        state.wsl.preflight_for_cwd(&state.db, cwd)
+    }
+}
+
+fn preflight_scope_cwd(
+    state: &AppCore,
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    scope: &ProjectScope,
+    cwd: Option<&str>,
+) -> Result<()> {
+    reject_cross_distro_cwd(target, cwd)?;
+    state.wsl.preflight_for_cwd(&state.db, cwd)?;
+    if let ProjectScope::Project(project_id) = scope {
+        let project_cwd = {
+            let conn = state.db.get()?;
+            repo::project::get(&conn, project_id)?.and_then(|project| project.cwd)
+        };
+        reject_cross_distro_cwd(target, project_cwd.as_deref())?;
+        state
+            .wsl
+            .preflight_for_cwd(&state.db, project_cwd.as_deref())?;
+    }
+    Ok(())
 }
 
 pub fn session_start_direct(
@@ -1775,9 +1906,44 @@ pub fn session_start_direct(
         cols,
         rows,
         initial_prompt,
+        execution_target,
     } = launch;
     match (role_id, runtime) {
         (Some(role_id), runtime) => {
+            let (effective_runtime, role_working_dir) = {
+                let conn = state.db.get()?;
+                let role = role::get(&conn, &role_id)?;
+                let rt_key = runtime
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&role.runtime)
+                    .to_owned();
+                (rt_key, role.working_dir)
+            };
+            let resolved_target = if let Some(rt) = Runtime::parse(&effective_runtime) {
+                state
+                    .wsl
+                    .resolve_launch_target(&state.db, rt, execution_target)?
+                    .0
+            } else {
+                runner_core::wsl_paths::ExecutionTarget::Native
+            };
+            let preflight_cwd = match &scope {
+                ProjectScope::Project(project_id) if cwd.is_none() => {
+                    let conn = state.db.get()?;
+                    let has_project_cwd = repo::project::get(&conn, project_id)?
+                        .and_then(|project| project.cwd)
+                        .is_some();
+                    if has_project_cwd {
+                        None
+                    } else {
+                        role_working_dir.as_deref()
+                    }
+                }
+                _ => cwd.as_deref().or(role_working_dir.as_deref()),
+            };
+            preflight_scope_cwd(state, &resolved_target, &scope, preflight_cwd)?;
             let reg_guard = state.files.worktree_gate().read();
             let (role, project_id, cwd) =
                 resolve_direct_start_in_with_worktree(state, &role_id, &scope, cwd, worktree)?;
@@ -1802,6 +1968,7 @@ pub fn session_start_direct(
                         first_turn,
                         initial_prompt,
                         runtime_direct: false,
+                        execution_target: resolved_target,
                     },
                     &state.app_data_dir,
                     state.db.clone(),
@@ -1825,6 +1992,15 @@ pub fn session_start_direct(
             {
                 role.codex_speed = speed;
             }
+            let resolved_target = if let Some(rt) = Runtime::parse(&role.runtime) {
+                state
+                    .wsl
+                    .resolve_launch_target(&state.db, rt, execution_target)?
+                    .0
+            } else {
+                runner_core::wsl_paths::ExecutionTarget::Native
+            };
+            preflight_scope_cwd(state, &resolved_target, &scope, cwd.as_deref())?;
             let reg_guard = state.files.worktree_gate().read();
             let cwd = resolve_worktree_before_start(state, &scope, cwd, worktree)?;
             let (project_id, cwd) = project::resolve_scope(&state.db, &state.files, &scope, cwd)?;
@@ -1842,6 +2018,7 @@ pub fn session_start_direct(
                         rows,
                         initial_prompt,
                         runtime_direct: true,
+                        execution_target: resolved_target,
                         ..Default::default()
                     },
                     &state.app_data_dir,
@@ -1959,6 +2136,12 @@ pub fn session_start_shell_in(
 ) -> Result<SpawnedSession> {
     let command = resolve_shell_command(std::env::var("SHELL").ok())?;
     let role = runtime_direct_role(Runtime::Shell.key(), Some(&command), None, None)?;
+    preflight_scope_cwd(
+        state,
+        &runner_core::wsl_paths::ExecutionTarget::Native,
+        &scope,
+        cwd.as_deref(),
+    )?;
     let reg_guard = state.files.worktree_gate().read();
     let cwd = resolve_worktree_before_start(state, &scope, cwd, worktree)?;
     let (project_id, cwd) = project::resolve_scope(&state.db, &state.files, &scope, cwd)?;
@@ -1992,7 +2175,7 @@ pub fn session_start_shell_in(
 
 pub fn session_stop(state: &AppCore, session_id: &str) -> Result<()> {
     let conn = state.db.get()?;
-    if crate::repo::session::get_row(&conn, session_id)?.is_none() {
+    if crate::repo::session::get_row_tolerant(&conn, session_id)?.is_none() {
         return Err(Error::msg(format!("session not found: {session_id}")));
     }
     drop(conn);
@@ -2012,7 +2195,7 @@ pub fn session_archive_direct_with_missions(
         Some(direct) => direct,
         None => {
             let conn = state.db.get()?;
-            return match crate::repo::session::get_row(&conn, session_id)? {
+            return match crate::repo::session::get_row_tolerant(&conn, session_id)? {
                 Some(_) => Err(crate::error::Error::msg(format!(
                     "session {session_id} is mission-scoped; only direct chats can be archived"
                 ))),
@@ -2044,7 +2227,7 @@ pub fn session_archive_direct_with_missions(
             .any(|live| live == session_id)
         {
             let conn = state.db.get()?;
-            if crate::repo::session::get_row(&conn, session_id)?
+            if crate::repo::session::get_row_tolerant(&conn, session_id)?
                 .is_some_and(|row| row.status == crate::model::SessionStatus::Running)
             {
                 crate::repo::session::set_exit_status(
@@ -2103,6 +2286,7 @@ pub fn session_start_chat(
             cols: args.cols,
             rows: args.rows,
             initial_prompt: args.initial_prompt,
+            execution_target: args.execution_target,
         },
     )
 }
