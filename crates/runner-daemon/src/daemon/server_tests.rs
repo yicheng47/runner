@@ -1283,7 +1283,7 @@ async fn slow_stage_warnings_fire_past_two_seconds_for_initialize_status_and_dis
     let adapter_probe =
         crate::slow_stage::SlowStageProbeGuard::install(format!("adapter:{channel_id}"));
     let arc_core = Arc::new(core.clone());
-    let daemon_core = Arc::new(crate::companion::core::DaemonCore(Arc::downgrade(
+    let daemon_core = Arc::new(crate::companion::core::DaemonCore::new(Arc::downgrade(
         &arc_core,
     )));
     let mut adapter =

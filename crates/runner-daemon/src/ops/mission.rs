@@ -1767,13 +1767,13 @@ pub(super) fn note_log_open_stage(mission_dir: &std::path::Path) {
 }
 
 #[cfg(test)]
-pub(super) struct LogOpenStageProbeGuard {
+pub(crate) struct LogOpenStageProbeGuard {
     mission_dir: std::path::PathBuf,
 }
 
 #[cfg(test)]
 impl LogOpenStageProbeGuard {
-    pub(super) fn install(
+    pub(crate) fn install(
         mission_dir: std::path::PathBuf,
     ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<()>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

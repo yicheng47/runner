@@ -117,10 +117,24 @@ pub enum Control {
     Viewport,
 }
 
-pub struct DaemonCore(pub Weak<AppCore>);
+#[derive(Clone)]
+pub struct DaemonCore {
+    core: Weak<AppCore>,
+    mission_logs: Arc<crate::ops::mission::feed::MissionLogCache>,
+}
 impl DaemonCore {
+    pub fn new(core: Weak<AppCore>) -> Self {
+        Self {
+            core,
+            mission_logs: Arc::new(crate::ops::mission::feed::MissionLogCache::default()),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn mission_logs(&self) -> &crate::ops::mission::feed::MissionLogCache {
+        &self.mission_logs
+    }
     pub(super) fn core(&self) -> Result<std::sync::Arc<AppCore>> {
-        self.0
+        self.core
             .upgrade()
             .ok_or(Failure(ErrorCode::Failed, "The host has stopped.", None))
     }
@@ -194,7 +208,7 @@ impl Core for DaemonCore {
         self.post_message(request)
     }
     fn overview(&self) -> Result<Overview> {
-        overview(self.core()?.as_ref()).map_err(failed)
+        overview_with_cache(self.core()?.as_ref(), Some(&self.mission_logs)).map_err(failed)
     }
     fn subscribe(&self) -> Result<broadcast::Receiver<AppEvent>> {
         Ok(self.core()?.events.subscribe())
@@ -552,8 +566,17 @@ fn derive_overview_checkout(
     derived
 }
 
+#[cfg(test)]
 fn overview(core: &AppCore) -> crate::error::Result<Overview> {
+    overview_with_cache(core, None)
+}
+
+fn overview_with_cache(
+    core: &AppCore,
+    mission_logs: Option<&crate::ops::mission::feed::MissionLogCache>,
+) -> crate::error::Result<Overview> {
     let scan_deadline = Instant::now() + core.files.overview_deadline();
+    let build_generation = mission_logs.map(|cache| cache.begin_build());
     let nodes = crate::ops::node::node_list(core)?;
     let statuses = crate::ops::session::session_status_snapshot(core)?;
     let mut overview = Overview {
@@ -566,6 +589,7 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
     };
     let mut checkout_cache = std::collections::HashMap::new();
     let mut auto_base_cache = std::collections::HashMap::new();
+    let mut active_missions = std::collections::HashSet::new();
     let mut ids = Vec::new();
     for node in sidebar_order(&nodes) {
         match node.node_type {
@@ -606,10 +630,18 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
                 let Some(id) = node.ref_id.as_deref() else {
                     continue;
                 };
-                let snapshot = crate::ops::mission::feed::mission_status(core, id)?;
+                let snapshot = match (mission_logs, build_generation) {
+                    (Some(cache), Some(generation)) => {
+                        crate::ops::mission::feed::mission_status_cached_for_build(
+                            core, id, cache, generation,
+                        )?
+                    }
+                    _ => crate::ops::mission::feed::mission_status(core, id)?,
+                };
                 if snapshot.mission.archived_at.is_some() {
                     continue;
                 }
+                active_missions.insert(id.to_owned());
                 let layout: Layout = node
                     .layout
                     .as_deref()
@@ -883,6 +915,9 @@ fn overview(core: &AppCore) -> crate::error::Result<Overview> {
             })
             .collect(),
     );
+    if let (Some(cache), Some(generation)) = (mission_logs, build_generation) {
+        cache.finish_build(generation, &active_missions);
+    }
     Ok(overview)
 }
 
@@ -1034,7 +1069,7 @@ mod tests {
         let node = repo::node::NodeRow { id: "tab".into(), parent_id: Some(parent.id), position: 0, node_type: repo::node::NodeType::Tab, name: Some("Split".into()), ref_id: None, layout: Some(serde_json::json!({"slots":["a","b"],"tree":{"kind":"split","id":"s1","orientation":"column","sizes":[30,70],"a":{"kind":"leaf","id":"p1","session_id":"a"},"b":{"kind":"leaf","id":"p2","session_id":"b"}}}).to_string()), pinned_position: Some(0), last_completed_at: None, last_viewed_at: None, created_at: chrono::Utc::now().to_rfc3339() };
         repo::node::upsert(&conn, &node).unwrap();
         drop(conn);
-        let backend = DaemonCore(Arc::downgrade(&core));
+        let backend = DaemonCore::new(Arc::downgrade(&core));
         let overview = backend.overview().unwrap();
         assert_eq!(
             overview.projects,
@@ -1073,11 +1108,11 @@ mod tests {
         }));
         assert_eq!(Arc::strong_count(&core), 1);
         assert!(matches!(
-            Arc::new(DaemonCore(backend.0.clone())).attach("missing", 0, 1),
+            Arc::new(backend.clone()).attach("missing", 0, 1),
             Err(Failure(ErrorCode::NotFound, _, _))
         ));
         assert!(matches!(
-            Arc::new(DaemonCore(backend.0.clone())).attach("a", 0, 1),
+            Arc::new(backend.clone()).attach("a", 0, 1),
             Err(Failure(ErrorCode::NotRunning, _, _))
         ));
         crate::ops::node::mark_direct_sessions_viewed(&core, &["a".into()]).unwrap();
@@ -1354,7 +1389,7 @@ mod tests {
             repo::session_attention::any_unread(&core.db.get().unwrap(), &session_ids).unwrap()
         );
 
-        let backend = DaemonCore(Arc::downgrade(&core));
+        let backend = DaemonCore::new(Arc::downgrade(&core));
         assert!(backend.statuses().unwrap()["s1"].unread);
         assert!(overview(&core).unwrap().sessions["s1"].status.unread);
 
@@ -1849,5 +1884,956 @@ mod tests {
         live_model.flush_events();
         let ov_after = overview(&core).unwrap();
         assert_eq!(ov_after.sessions["s-live"].title, "zsh");
+    }
+
+    fn seed_cached_mission_fixture(
+        core: &Arc<AppCore>,
+        mission_id: &str,
+        crew_id: &str,
+        agent_session_id: &str,
+    ) -> std::path::PathBuf {
+        let conn = core.db.get().unwrap();
+        let now = chrono::Utc::now();
+        if repo::role::get(&conn, "r-coder").unwrap().is_none() {
+            crate::test_support::insert_test_role(&conn, "r-coder", "coder", "codex", "codex");
+        }
+        if repo::crew::get(&conn, crew_id).unwrap().is_none() {
+            repo::crew::insert(
+                &conn,
+                &repo::crew::CrewRow {
+                    id: crew_id.into(),
+                    name: "Crew".into(),
+                    system_prompt_addendum: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .unwrap();
+            crate::test_support::insert_test_slot(
+                &conn,
+                &format!("slot-{crew_id}"),
+                crew_id,
+                "r-coder",
+                "coder",
+                0,
+                true,
+            );
+        }
+        repo::mission::insert(
+            &conn,
+            &repo::mission::MissionRow {
+                id: mission_id.into(),
+                crew_id: Some(crew_id.into()),
+                project_id: None,
+                title: format!("Mission {mission_id}"),
+                status: crate::model::MissionStatus::Running,
+                goal_override: None,
+                cwd: None,
+                started_at: now,
+                stopped_at: None,
+                pinned_at: None,
+                archived_at: None,
+                linked_session_id: None,
+                report_to_chat: true,
+            },
+        )
+        .unwrap();
+        let mut agent = repo::session::SessionRowDb::new_running(agent_session_id.into());
+        agent.mission_id = Some(mission_id.into());
+        agent.slot_id = Some(format!("slot-{crew_id}"));
+        agent.role_id = Some("r-coder".into());
+        agent.agent_runtime = Some("codex".into());
+        repo::session::insert(&conn, &agent).unwrap();
+        repo::node::ensure_mission_node(&conn, mission_id, None).unwrap();
+        runner_core::event_log::mission_dir(&core.app_data_dir, Some(crew_id), mission_id)
+    }
+
+    fn append_event_line(events_path: &std::path::Path, event: &runner_core::model::Event) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(events_path)
+            .unwrap();
+        let mut line = serde_json::to_vec(event).unwrap();
+        line.push(b'\n');
+        file.write_all(&line).unwrap();
+        file.flush().unwrap();
+    }
+
+    fn assert_cached_matches_fresh_mission_status(
+        core: &AppCore,
+        mission_id: &str,
+        cache: &crate::ops::mission::feed::MissionLogCache,
+    ) -> runner_core::protocol::MissionStatusSnapshot {
+        let cached =
+            crate::ops::mission::feed::mission_status_cached(core, mission_id, cache).unwrap();
+        let fresh = crate::ops::mission::feed::mission_status(core, mission_id).unwrap();
+        assert_eq!(
+            serde_json::to_value(&cached).unwrap(),
+            serde_json::to_value(&fresh).unwrap(),
+            "cached mission_status must equal fresh mission_status field by field"
+        );
+        cached
+    }
+
+    #[test]
+    fn mission_log_cache_rebuilds_10002_events_with_zero_opens_and_field_parity() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+        let mission_dir = seed_cached_mission_fixture(&core, "m-rich", "crew-rich", "agent-rich");
+        let conn = core.db.get().unwrap();
+        let mut chat = repo::session::SessionRowDb::new_running("chat-1".into());
+        chat.agent_runtime = Some("codex".into());
+        chat.agent_command = Some("codex".into());
+        repo::session::insert(&conn, &chat).unwrap();
+        let mut shell = repo::session::SessionRowDb::new_running("shell-1".into());
+        shell.agent_runtime = Some("shell".into());
+        shell.agent_command = Some("/bin/zsh".into());
+        shell.launch_definition =
+            Some(crate::test_support::session_definition("shell", "/bin/zsh"));
+        repo::session::insert(&conn, &shell).unwrap();
+        let chat_tab = repo::node::create_tab(
+            &conn,
+            None,
+            "",
+            0,
+            &serde_json::json!({"preset":"single","slots":["chat-1"],"sizes":{}}).to_string(),
+        )
+        .unwrap();
+        repo::node::create_tab(
+            &conn,
+            None,
+            "",
+            1,
+            &serde_json::json!({"preset":"single","slots":["shell-1"],"sizes":{}}).to_string(),
+        )
+        .unwrap();
+        let mission_node = repo::node::find_by_ref(&conn, repo::node::NodeType::Mission, "m-rich")
+            .unwrap()
+            .unwrap();
+        drop(conn);
+
+        let events: Arc<dyn crate::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("shell-1", (80, 24), &core.db, &events)
+            .unwrap();
+
+        let log = runner_core::event_log::EventLog::open(&mission_dir).unwrap();
+        let now = chrono::Utc::now();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-rich"),
+            "m-rich",
+            "system",
+            "mission_start",
+            serde_json::json!({
+                "title": "Mission m-rich",
+                "started_by": { "session_id": "chat-1", "title": "Starter chat" }
+            }),
+        ))
+        .unwrap();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-rich"),
+            "m-rich",
+            "human",
+            "mission_goal",
+            serde_json::json!({"text": "big mission"}),
+        ))
+        .unwrap();
+        let answered_ask = log
+            .append(runner_core::model::EventDraft::signal(
+                Some("crew-rich"),
+                "m-rich",
+                "coder",
+                "ask_human",
+                serde_json::json!({"prompt": "answered?"}),
+            ))
+            .unwrap();
+        let answered_q = log
+            .append(runner_core::model::EventDraft::signal(
+                Some("crew-rich"),
+                "m-rich",
+                "router",
+                "human_question",
+                serde_json::json!({
+                    "triggered_by": answered_ask.id,
+                    "prompt": "answered?",
+                    "choices": ["yes", "no"],
+                    "on_behalf_of": "coder"
+                }),
+            ))
+            .unwrap();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-rich"),
+            "m-rich",
+            "human",
+            "human_response",
+            serde_json::json!({"question_id": answered_q.id, "choice": "yes"}),
+        ))
+        .unwrap();
+        let pending_ask = log
+            .append(runner_core::model::EventDraft::signal(
+                Some("crew-rich"),
+                "m-rich",
+                "coder",
+                "ask_human",
+                serde_json::json!({"prompt": "ship?"}),
+            ))
+            .unwrap();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-rich"),
+            "m-rich",
+            "router",
+            "human_question",
+            serde_json::json!({
+                "triggered_by": pending_ask.id,
+                "prompt": "ship?",
+                "choices": ["yes", "no"],
+                "on_behalf_of": "coder"
+            }),
+        ))
+        .unwrap();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-rich"),
+            "m-rich",
+            "coder",
+            "session_status",
+            serde_json::json!({"state": "idle", "source": "forwarder"}),
+        ))
+        .unwrap();
+        for w in 0..7 {
+            log.append(runner_core::model::EventDraft::signal(
+                Some("crew-rich"),
+                "m-rich",
+                "router",
+                "mission_warning",
+                serde_json::json!({"message": format!("warn-{w}")}),
+            ))
+            .unwrap();
+        }
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-rich"),
+            "m-rich",
+            "human",
+            "role_removed",
+            serde_json::json!({"handle": "old-role"}),
+        ))
+        .unwrap();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-rich"),
+            "m-rich",
+            "coder",
+            "role_removed",
+            serde_json::json!({"handle": "spoofed"}),
+        ))
+        .unwrap();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-rich"),
+            "m-rich",
+            "coder",
+            crate::router::SESSION_INTERRUPTED,
+            serde_json::json!({"at": now.to_rfc3339()}),
+        ))
+        .unwrap();
+        // Seed remaining messages up to 10,002 valid events plus one malformed line.
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(log.path())
+                .unwrap();
+            file.write_all(b"{not valid json\n").unwrap();
+            let mut buf = Vec::with_capacity(10_000 * 180);
+            for i in 18..10_002 {
+                let event = runner_core::model::Event {
+                    id: ulid::Ulid::new().to_string(),
+                    ts: now,
+                    crew_id: Some("crew-rich".into()),
+                    mission_id: "m-rich".into(),
+                    kind: runner_core::model::EventKind::Message,
+                    from: "coder".into(),
+                    to: runner_core::model::Recipients::new(vec!["reviewer".into()]),
+                    signal_type: None,
+                    payload: serde_json::json!({"text": format!("message {i}")}),
+                };
+                serde_json::to_writer(&mut buf, &event).unwrap();
+                buf.push(b'\n');
+            }
+            file.write_all(&buf).unwrap();
+            file.flush().unwrap();
+        }
+
+        let backend = DaemonCore::new(Arc::downgrade(&core));
+        let (_guard, mut opens) =
+            crate::ops::mission::LogOpenStageProbeGuard::install(mission_dir.clone());
+        let first = backend.overview().unwrap();
+        assert_eq!(first.missions.len(), 1);
+        assert_eq!(first.missions[0].asks.len(), 1);
+        assert!(opens.try_recv().is_ok(), "first overview opens mission log");
+        assert!(opens.try_recv().is_err());
+
+        // 1. Live shell title change (OSC 2 -> terminal/metadata-changed path).
+        let shell_model = core.sessions.terminal_model("shell-1").unwrap();
+        shell_model.feed_output(1, b"\x1b]2;htop\x1b\\");
+        shell_model.flush_events();
+        let rebuilt = backend.overview().unwrap();
+        assert_eq!(rebuilt.sessions["shell-1"].title, "htop");
+        assert!(
+            opens.try_recv().is_err(),
+            "shell title change must not reopen unchanged mission log"
+        );
+
+        // 2. Agent live title change.
+        repo::session::set_live_title(&core.db.get().unwrap(), "chat-1", Some("Agent topic"), None)
+            .unwrap();
+        let rebuilt = backend.overview().unwrap();
+        assert_eq!(rebuilt.sessions["chat-1"].title, "Agent topic");
+        assert!(
+            opens.try_recv().is_err(),
+            "agent title change must not reopen unchanged mission log"
+        );
+
+        // 3. Manual rename (session and tab).
+        {
+            let conn = core.db.get().unwrap();
+            repo::session::set_title(&conn, "chat-1", Some("Manual chat")).unwrap();
+            repo::node::rename(&conn, &chat_tab.id, "Manual tab").unwrap();
+        }
+        let rebuilt = backend.overview().unwrap();
+        assert_eq!(rebuilt.sessions["chat-1"].title, "Manual chat");
+        assert_eq!(
+            rebuilt
+                .tabs
+                .iter()
+                .find(|t| t.id == chat_tab.id)
+                .unwrap()
+                .name,
+            "Manual tab"
+        );
+        assert!(
+            opens.try_recv().is_err(),
+            "manual rename must not reopen unchanged mission log"
+        );
+
+        // 4. Pin change on tab and mission.
+        {
+            let conn = core.db.get().unwrap();
+            repo::node::set_pinned(&conn, &chat_tab.id, true).unwrap();
+            repo::node::set_pinned(&conn, &mission_node.id, true).unwrap();
+        }
+        let rebuilt = backend.overview().unwrap();
+        assert!(
+            rebuilt
+                .tabs
+                .iter()
+                .find(|t| t.id == chat_tab.id)
+                .unwrap()
+                .pinned
+        );
+        assert!(rebuilt.missions[0].pinned);
+        assert!(
+            opens.try_recv().is_err(),
+            "pin change must not reopen unchanged mission log"
+        );
+
+        // Full field-by-field parity against fresh mission_status.
+        let cached = crate::ops::mission::feed::mission_status_cached(
+            &core,
+            "m-rich",
+            backend.mission_logs(),
+        )
+        .unwrap();
+        assert!(
+            opens.try_recv().is_err(),
+            "cached mission_status must not open unchanged log"
+        );
+        let fresh = crate::ops::mission::feed::mission_status(&core, "m-rich").unwrap();
+        assert!(
+            opens.try_recv().is_ok(),
+            "fresh mission_status opens the log once"
+        );
+        assert_eq!(
+            serde_json::to_value(&cached).unwrap(),
+            serde_json::to_value(&fresh).unwrap()
+        );
+        assert_eq!(
+            cached.started_by.as_ref().map(|s| s.title.as_str()),
+            Some("Starter chat")
+        );
+        assert_eq!(cached.pending_ask_count, 1);
+        assert_eq!(cached.recent_warnings.len(), 5);
+        assert_eq!(cached.removed_handles, vec!["old-role".to_string()]);
+        assert_eq!(cached.skipped_event_count, 1);
+        assert_eq!(
+            cached.latest_session_status_by_handle["coder"].state,
+            "interrupted"
+        );
+        assert!(cached.last_event_id.is_some());
+        assert!(cached.last_event_offset.is_some());
+    }
+
+    #[test]
+    fn mission_log_cache_detects_direct_appends_mid_read_race_truncate_replace_and_unreadable() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+        let mission_dir = seed_cached_mission_fixture(&core, "m1", "crew1", "agent-1");
+        let log = runner_core::event_log::EventLog::open(&mission_dir).unwrap();
+        let events_path = log.path().to_path_buf();
+        let now = chrono::Utc::now();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew1"),
+            "m1",
+            "system",
+            "mission_start",
+            serde_json::json!({"title": "Mission m1"}),
+        ))
+        .unwrap();
+
+        let backend = DaemonCore::new(Arc::downgrade(&core));
+        let (_guard, mut opens) =
+            crate::ops::mission::LogOpenStageProbeGuard::install(mission_dir.clone());
+        let _ = backend.overview().unwrap();
+        assert!(opens.try_recv().is_ok());
+        assert!(backend.mission_logs().contains("m1"));
+
+        // 1. Direct file appends without emitting event/appended: post, ask, answer, interruption.
+        let post_ev = runner_core::model::Event {
+            id: ulid::Ulid::new().to_string(),
+            ts: now,
+            crew_id: Some("crew1".into()),
+            mission_id: "m1".into(),
+            kind: runner_core::model::EventKind::Message,
+            from: "coder".into(),
+            to: runner_core::model::Recipients::default(),
+            signal_type: None,
+            payload: serde_json::json!({"text": "external CLI post"}),
+        };
+        append_event_line(&events_path, &post_ev);
+        let _ = backend.overview().unwrap();
+        assert!(
+            opens.try_recv().is_ok(),
+            "direct post append must reread log"
+        );
+        let snap = assert_cached_matches_fresh_mission_status(&core, "m1", backend.mission_logs());
+        assert_eq!(snap.last_event_id.as_deref(), Some(post_ev.id.as_str()));
+        while opens.try_recv().is_ok() {}
+
+        let ask_id = ulid::Ulid::new().to_string();
+        let q_id = ulid::Ulid::new().to_string();
+        append_event_line(
+            &events_path,
+            &runner_core::model::Event {
+                id: ask_id.clone(),
+                ts: now,
+                crew_id: Some("crew1".into()),
+                mission_id: "m1".into(),
+                kind: runner_core::model::EventKind::Signal,
+                from: "coder".into(),
+                to: runner_core::model::Recipients::default(),
+                signal_type: Some(runner_core::model::SignalType::new("ask_human")),
+                payload: serde_json::json!({"prompt": "continue?"}),
+            },
+        );
+        append_event_line(
+            &events_path,
+            &runner_core::model::Event {
+                id: q_id.clone(),
+                ts: now,
+                crew_id: Some("crew1".into()),
+                mission_id: "m1".into(),
+                kind: runner_core::model::EventKind::Signal,
+                from: "router".into(),
+                to: runner_core::model::Recipients::default(),
+                signal_type: Some(runner_core::model::SignalType::new("human_question")),
+                payload: serde_json::json!({
+                    "triggered_by": ask_id,
+                    "prompt": "continue?",
+                    "on_behalf_of": "coder"
+                }),
+            },
+        );
+        let ov = backend.overview().unwrap();
+        assert!(
+            opens.try_recv().is_ok(),
+            "direct ask append must reread log"
+        );
+        assert_eq!(ov.missions[0].asks.len(), 1);
+        assert_cached_matches_fresh_mission_status(&core, "m1", backend.mission_logs());
+        while opens.try_recv().is_ok() {}
+
+        append_event_line(
+            &events_path,
+            &runner_core::model::Event {
+                id: ulid::Ulid::new().to_string(),
+                ts: now,
+                crew_id: Some("crew1".into()),
+                mission_id: "m1".into(),
+                kind: runner_core::model::EventKind::Signal,
+                from: "human".into(),
+                to: runner_core::model::Recipients::default(),
+                signal_type: Some(runner_core::model::SignalType::new("human_response")),
+                payload: serde_json::json!({"question_id": q_id, "answer": "yes"}),
+            },
+        );
+        let ov = backend.overview().unwrap();
+        assert!(
+            opens.try_recv().is_ok(),
+            "direct answer append must reread log"
+        );
+        assert!(ov.missions[0].asks.is_empty());
+        assert_cached_matches_fresh_mission_status(&core, "m1", backend.mission_logs());
+        while opens.try_recv().is_ok() {}
+
+        append_event_line(
+            &events_path,
+            &runner_core::model::Event {
+                id: ulid::Ulid::new().to_string(),
+                ts: now,
+                crew_id: Some("crew1".into()),
+                mission_id: "m1".into(),
+                kind: runner_core::model::EventKind::Signal,
+                from: "coder".into(),
+                to: runner_core::model::Recipients::default(),
+                signal_type: Some(runner_core::model::SignalType::new(
+                    crate::router::SESSION_INTERRUPTED,
+                )),
+                payload: serde_json::json!({"at": now.to_rfc3339()}),
+            },
+        );
+        let _ = backend.overview().unwrap();
+        assert!(
+            opens.try_recv().is_ok(),
+            "direct interruption append must reread log"
+        );
+        let snap = assert_cached_matches_fresh_mission_status(&core, "m1", backend.mission_logs());
+        assert_eq!(
+            snap.latest_session_status_by_handle["coder"].state,
+            "interrupted"
+        );
+        while opens.try_recv().is_ok() {}
+
+        // 2. Append between the before-stamp and the end of a read leaves the mission uncached.
+        let trigger_ev = runner_core::model::Event {
+            id: ulid::Ulid::new().to_string(),
+            ts: now,
+            crew_id: Some("crew1".into()),
+            mission_id: "m1".into(),
+            kind: runner_core::model::EventKind::Message,
+            from: "coder".into(),
+            to: runner_core::model::Recipients::default(),
+            signal_type: None,
+            payload: serde_json::json!({"text": "trigger miss"}),
+        };
+        append_event_line(&events_path, &trigger_ev);
+        let raced_ev = runner_core::model::Event {
+            id: ulid::Ulid::new().to_string(),
+            ts: now,
+            crew_id: Some("crew1".into()),
+            mission_id: "m1".into(),
+            kind: runner_core::model::EventKind::Message,
+            from: "coder".into(),
+            to: runner_core::model::Recipients::default(),
+            signal_type: None,
+            payload: serde_json::json!({"text": "raced during read"}),
+        };
+        let raced_clone = raced_ev.clone();
+        backend
+            .mission_logs()
+            .set_after_read_hook(move |_mission_id, path| {
+                append_event_line(path, &raced_clone);
+            });
+        let _ = backend.overview().unwrap();
+        assert!(opens.try_recv().is_ok());
+        assert!(
+            !backend.mission_logs().contains("m1"),
+            "an append during a read must leave the mission uncached"
+        );
+        let _ = backend.overview().unwrap();
+        assert!(
+            opens.try_recv().is_ok(),
+            "next build after mid-read append must reread the log"
+        );
+        assert!(backend.mission_logs().contains("m1"));
+        let snap = assert_cached_matches_fresh_mission_status(&core, "m1", backend.mission_logs());
+        assert_eq!(snap.last_event_id.as_deref(), Some(raced_ev.id.as_str()));
+        while opens.try_recv().is_ok() {}
+
+        // 3. Truncate the log.
+        let first_line = std::fs::read_to_string(&events_path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        std::fs::write(&events_path, format!("{first_line}\n")).unwrap();
+        let _ = backend.overview().unwrap();
+        assert!(opens.try_recv().is_ok(), "truncated log must reread");
+        assert_cached_matches_fresh_mission_status(&core, "m1", backend.mission_logs());
+        while opens.try_recv().is_ok() {}
+
+        // 4. Replace the log via temp file + rename with identical byte length.
+        let replaced_ev = runner_core::model::Event {
+            id: ulid::Ulid::new().to_string(),
+            ts: now,
+            crew_id: Some("crew1".into()),
+            mission_id: "m1".into(),
+            kind: runner_core::model::EventKind::Message,
+            from: "coder".into(),
+            to: runner_core::model::Recipients::default(),
+            signal_type: None,
+            payload: serde_json::json!({"text": "aaaa"}),
+        };
+        let mut line_a = serde_json::to_vec(&replaced_ev).unwrap();
+        line_a.push(b'\n');
+        std::fs::write(&events_path, &line_a).unwrap();
+        let _ = backend.overview().unwrap();
+        while opens.try_recv().is_ok() {}
+
+        let replaced_ev_b = runner_core::model::Event {
+            id: ulid::Ulid::new().to_string(),
+            payload: serde_json::json!({"text": "bbbb"}),
+            ..replaced_ev
+        };
+        let mut line_b = serde_json::to_vec(&replaced_ev_b).unwrap();
+        line_b.push(b'\n');
+        assert_eq!(line_a.len(), line_b.len());
+        let tmp_path = mission_dir.join("events.ndjson.tmp");
+        std::fs::write(&tmp_path, &line_b).unwrap();
+        std::fs::rename(&tmp_path, &events_path).unwrap();
+        let _ = backend.overview().unwrap();
+        assert!(
+            opens.try_recv().is_ok(),
+            "same-length replaced log must reread"
+        );
+        let snap = assert_cached_matches_fresh_mission_status(&core, "m1", backend.mission_logs());
+        assert_eq!(
+            snap.last_event_id.as_deref(),
+            Some(replaced_ev_b.id.as_str())
+        );
+        while opens.try_recv().is_ok() {}
+
+        // 5. Unreadable / invalid log path returns error and drops cache entry.
+        std::fs::remove_file(&events_path).unwrap();
+        std::fs::create_dir(&events_path).unwrap();
+        assert!(crate::ops::mission::feed::mission_status_cached(
+            &core,
+            "m1",
+            backend.mission_logs()
+        )
+        .is_err());
+        assert!(crate::ops::mission::feed::mission_status(&core, "m1").is_err());
+        assert!(
+            !backend.mission_logs().contains("m1"),
+            "failed read must evict cached mission entry"
+        );
+    }
+
+    #[test]
+    fn mission_log_cache_reflects_db_only_member_status_and_interrupted_overlay_without_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+        let mission_dir = seed_cached_mission_fixture(&core, "m-db", "crew-db", "agent-db");
+        let log = runner_core::event_log::EventLog::open(&mission_dir).unwrap();
+        let now = chrono::Utc::now();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-db"),
+            "m-db",
+            "system",
+            "mission_start",
+            serde_json::json!({"title": "Mission m-db"}),
+        ))
+        .unwrap();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-db"),
+            "m-db",
+            "coder",
+            "session_status",
+            serde_json::json!({"state": "idle"}),
+        ))
+        .unwrap();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew-db"),
+            "m-db",
+            "coder",
+            crate::router::SESSION_INTERRUPTED,
+            serde_json::json!({"at": now.to_rfc3339()}),
+        ))
+        .unwrap();
+
+        let backend = DaemonCore::new(Arc::downgrade(&core));
+        let (_guard, mut opens) = crate::ops::mission::LogOpenStageProbeGuard::install(mission_dir);
+        let _ = backend.overview().unwrap();
+        assert!(opens.try_recv().is_ok());
+
+        // Initially Running: interrupted overlay is active.
+        let running =
+            crate::ops::mission::feed::mission_status_cached(&core, "m-db", backend.mission_logs())
+                .unwrap();
+        assert!(opens.try_recv().is_err());
+        assert_eq!(
+            running.latest_session_status_by_handle["coder"].state,
+            "interrupted"
+        );
+        assert_eq!(running.live_session_count, 1);
+
+        // Transition DB session Running -> Stopped -> Crashed -> Running + rename mission in DB,
+        // with zero log appends.
+        for (status, expected_state, expected_live, expected_stopped, expected_crashed, title) in [
+            ("stopped", "idle", 0usize, 1usize, 0usize, "Mission stopped"),
+            ("crashed", "idle", 0, 0, 1, "Mission crashed"),
+            ("running", "interrupted", 1, 0, 0, "Mission running again"),
+        ] {
+            {
+                let conn = core.db.get().unwrap();
+                conn.execute(
+                    "UPDATE sessions SET status = ?1 WHERE id = 'agent-db'",
+                    rusqlite::params![status],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE missions SET title = ?1 WHERE id = 'm-db'",
+                    rusqlite::params![title],
+                )
+                .unwrap();
+            }
+            let ov = backend.overview().unwrap();
+            assert!(
+                opens.try_recv().is_err(),
+                "DB-only session/mission update must not reopen unchanged mission log"
+            );
+            assert_eq!(ov.missions[0].title, title);
+            let cached = crate::ops::mission::feed::mission_status_cached(
+                &core,
+                "m-db",
+                backend.mission_logs(),
+            )
+            .unwrap();
+            assert!(opens.try_recv().is_err());
+            assert_eq!(
+                cached.latest_session_status_by_handle["coder"].state,
+                expected_state
+            );
+            assert_eq!(cached.live_session_count, expected_live);
+            assert_eq!(cached.stopped_session_count, expected_stopped);
+            assert_eq!(cached.crashed_session_count, expected_crashed);
+            let fresh = crate::ops::mission::feed::mission_status(&core, "m-db").unwrap();
+            assert!(opens.try_recv().is_ok());
+            assert_eq!(
+                serde_json::to_value(&cached).unwrap(),
+                serde_json::to_value(&fresh).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn mission_log_cache_overlapping_builds_keep_eviction_and_new_mission() {
+        // Part A: Build A pauses in set_after_read_hook on a cache miss for stopped mission X ->
+        // archive X without appending, add Y, and complete Build B -> Build A resumes with an
+        // unchanged stamp for X. X must stay absent and Y must stay cached with zero opens on the
+        // next rebuild.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+            let x_dir = seed_cached_mission_fixture(&core, "m-x", "crew-x", "agent-x");
+            {
+                let conn = core.db.get().unwrap();
+                let now = chrono::Utc::now().to_rfc3339();
+                conn.execute(
+                    "UPDATE missions SET status = 'completed', stopped_at = ?1 WHERE id = 'm-x'",
+                    rusqlite::params![now],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE sessions SET status = 'stopped' WHERE id = 'agent-x'",
+                    [],
+                )
+                .unwrap();
+                let mut chat = repo::session::SessionRowDb::new_running("chat-1".into());
+                chat.agent_runtime = Some("codex".into());
+                chat.agent_command = Some("codex".into());
+                repo::session::insert(&conn, &chat).unwrap();
+                repo::node::create_tab(
+                    &conn,
+                    None,
+                    "",
+                    0,
+                    &serde_json::json!({"preset": "single", "slots": ["chat-1"], "sizes": {}})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+            let x_log = runner_core::event_log::EventLog::open(&x_dir).unwrap();
+            x_log
+                .append(runner_core::model::EventDraft::signal(
+                    Some("crew-x"),
+                    "m-x",
+                    "system",
+                    "mission_start",
+                    serde_json::json!({"title": "Mission m-x"}),
+                ))
+                .unwrap();
+            let x_len_before = std::fs::metadata(x_log.path()).unwrap().len();
+
+            let backend = Arc::new(DaemonCore::new(Arc::downgrade(&core)));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            backend
+                .mission_logs()
+                .set_after_read_hook(move |mission_id, _path| {
+                    assert_eq!(mission_id, "m-x");
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+
+            let backend_a = backend.clone();
+            let build_a = std::thread::spawn(move || backend_a.overview().unwrap());
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("build A must pause after reading m-x log");
+
+            // Archive stopped X without appending to its log, then create new mission Y.
+            {
+                let mut conn = core.db.get().unwrap();
+                crate::ops::mission::stop(&mut conn, &core.app_data_dir, "m-x").unwrap();
+            }
+            assert_eq!(
+                std::fs::metadata(x_log.path()).unwrap().len(),
+                x_len_before,
+                "archiving a stopped mission must not append to its log"
+            );
+
+            let y_dir = seed_cached_mission_fixture(&core, "m-y", "crew-y", "agent-y");
+            let y_log = runner_core::event_log::EventLog::open(&y_dir).unwrap();
+            y_log
+                .append(runner_core::model::EventDraft::signal(
+                    Some("crew-y"),
+                    "m-y",
+                    "system",
+                    "mission_start",
+                    serde_json::json!({"title": "Mission m-y"}),
+                ))
+                .unwrap();
+            let (_guard_y, mut y_opens) =
+                crate::ops::mission::LogOpenStageProbeGuard::install(y_dir);
+
+            // Complete Build B while Build A is still paused.
+            let ov_b = backend.overview().unwrap();
+            assert_eq!(
+                ov_b.missions
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["m-y"]
+            );
+            assert!(y_opens.try_recv().is_ok(), "build B opens m-y log once");
+            assert!(y_opens.try_recv().is_err());
+            assert!(!backend.mission_logs().contains("m-x"));
+            assert!(backend.mission_logs().contains("m-y"));
+
+            // Release Build A: it must not reinsert archived X or prune Y.
+            release_tx.send(()).unwrap();
+            let _ov_a = build_a.join().unwrap();
+            assert!(
+                !backend.mission_logs().contains("m-x"),
+                "stale build A must not reinsert archived mission X"
+            );
+            assert!(
+                backend.mission_logs().contains("m-y"),
+                "stale build A must not prune newly cached mission Y"
+            );
+
+            // Next title-change rebuild must serve Y from cache with zero log opens.
+            repo::session::set_live_title(
+                &core.db.get().unwrap(),
+                "chat-1",
+                Some("Updated after overlap"),
+                None,
+            )
+            .unwrap();
+            let ov_next = backend.overview().unwrap();
+            assert_eq!(ov_next.sessions["chat-1"].title, "Updated after overlap");
+            assert_eq!(
+                ov_next
+                    .missions
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["m-y"]
+            );
+            assert!(
+                y_opens.try_recv().is_err(),
+                "next rebuild must reuse cached m-y with zero log opens"
+            );
+            assert!(!backend.mission_logs().contains("m-x"));
+            assert!(backend.mission_logs().contains("m-y"));
+        }
+
+        // Part B: Reverse finish order — Build B caches Y before Build A finishes, then older
+        // Build A calls finish_build first and newer Build B calls finish_build second.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+            let x_dir = seed_cached_mission_fixture(&core, "m-x", "crew-x", "agent-x");
+            let x_log = runner_core::event_log::EventLog::open(&x_dir).unwrap();
+            x_log
+                .append(runner_core::model::EventDraft::signal(
+                    Some("crew-x"),
+                    "m-x",
+                    "system",
+                    "mission_start",
+                    serde_json::json!({"title": "Mission m-x"}),
+                ))
+                .unwrap();
+
+            let backend = DaemonCore::new(Arc::downgrade(&core));
+            let cache = backend.mission_logs();
+            let gen_a = cache.begin_build();
+            let _ = crate::ops::mission::feed::mission_status_cached_for_build(
+                &core, "m-x", cache, gen_a,
+            )
+            .unwrap();
+            assert!(cache.contains("m-x"));
+
+            let y_dir = seed_cached_mission_fixture(&core, "m-y", "crew-y", "agent-y");
+            let y_log = runner_core::event_log::EventLog::open(&y_dir).unwrap();
+            y_log
+                .append(runner_core::model::EventDraft::signal(
+                    Some("crew-y"),
+                    "m-y",
+                    "system",
+                    "mission_start",
+                    serde_json::json!({"title": "Mission m-y"}),
+                ))
+                .unwrap();
+            let (_guard_y, mut y_opens) =
+                crate::ops::mission::LogOpenStageProbeGuard::install(y_dir);
+
+            let gen_b = cache.begin_build();
+            let _ = crate::ops::mission::feed::mission_status_cached_for_build(
+                &core, "m-y", cache, gen_b,
+            )
+            .unwrap();
+            assert!(y_opens.try_recv().is_ok());
+
+            // Older Build A finishes pruning first: must NOT evict newer Build B's Y.
+            cache.finish_build(gen_a, &std::collections::HashSet::from(["m-x".to_owned()]));
+            assert!(
+                cache.contains("m-y"),
+                "older build finish_build must not evict mission cached by newer build"
+            );
+
+            // Newer Build B finishes pruning second: evicts X and keeps Y.
+            cache.finish_build(gen_b, &std::collections::HashSet::from(["m-y".to_owned()]));
+            assert!(!cache.contains("m-x"));
+            assert!(cache.contains("m-y"));
+
+            // Subsequent build hits Y with zero opens.
+            let gen_c = cache.begin_build();
+            let _ = crate::ops::mission::feed::mission_status_cached_for_build(
+                &core, "m-y", cache, gen_c,
+            )
+            .unwrap();
+            assert!(y_opens.try_recv().is_err());
+        }
     }
 }
