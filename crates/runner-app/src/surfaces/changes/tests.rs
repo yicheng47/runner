@@ -146,8 +146,9 @@ struct Harness {
 
 fn setup_repo(dir: &Path) {
     std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/config"), "[core]\n\tautocrlf = false\n").unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "core.autocrlf", "false"]);
     std::fs::write(dir.join(".gitignore"), ".worktrees/\n").unwrap();
     std::fs::write(
         dir.join("src/lib.rs"),
@@ -175,8 +176,7 @@ fn harness(context: Option<PanelContext>) -> Harness {
         "/*\nfn alpha() {\n    let a = 1;\n}\n*/\nfn alpha_v2() {\n    let a = 10;\n}\n\nfn beta() {\n    let b = 2;\n}\n",
     )
     .unwrap();
-    git(&worktree, &["add", "-A"]);
-    git(&worktree, &["commit", "-q", "-m", "feat: rewrite alpha"]);
+    git(&worktree, &["commit", "-q", "-am", "feat: rewrite alpha"]);
 
     std::fs::write(
         worktree.join("src/sub/added.rs"),
@@ -3055,8 +3055,10 @@ fn code_mode_diff_reloads_fresh_hunks_after_base_change() {
         "fn alpha_v3() {\n    let a = 99;\n}\n\nfn beta() {\n    let b = 2;\n}\n",
     )
     .unwrap();
-    git(&h.worktree, &["add", "src/lib.rs"]);
-    git(&h.worktree, &["commit", "-q", "-m", "feat: alpha v3"]);
+    git(
+        &h.worktree,
+        &["commit", "-q", "-m", "feat: alpha v3", "--", "src/lib.rs"],
+    );
     std::fs::write(
         h.worktree.join("src/sub/extra.rs"),
         "pub fn extra() -> i32 { 3 }\n",
@@ -3286,8 +3288,7 @@ fn keyboard_stepping_in_compact_changes_opens_and_swaps_preview_tab() {
 fn historical_commit_deletion_allows_code_and_open_in_when_file_was_recreated() {
     let mut h = harness(None);
     std::fs::remove_file(h.worktree.join("README.md")).unwrap();
-    git(&h.worktree, &["add", "-A"]);
-    git(&h.worktree, &["commit", "-q", "-m", "delete readme"]);
+    git(&h.worktree, &["commit", "-q", "-am", "delete readme"]);
     let del_short = String::from_utf8(
         Command::new("git")
             .current_dir(&h.worktree)
@@ -3755,8 +3756,10 @@ fn stale_non_uncommitted_refresh_does_not_overwrite_newer_base_selection() {
         "fn alpha_v3() {\n    let a = 99;\n}\n\nfn beta() {\n    let b = 2;\n}\n",
     )
     .unwrap();
-    git(&h.worktree, &["add", "src/lib.rs"]);
-    git(&h.worktree, &["commit", "-q", "-m", "feat: alpha v3"]);
+    git(
+        &h.worktree,
+        &["commit", "-q", "-m", "feat: alpha v3", "--", "src/lib.rs"],
+    );
     std::fs::write(
         h.worktree.join("src/sub/extra.rs"),
         "pub fn extra() -> i32 { 3 }\n",

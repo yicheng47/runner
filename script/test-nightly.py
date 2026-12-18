@@ -336,11 +336,102 @@ class NightlyTests(unittest.TestCase):
                 else:
                     self.assertEqual(outputs, {})
 
-    def test_merges_still_cut_nightly_from_main_only(self):
-        self.assertEqual(ON_MERGE[True]['push']['branches'], ['main'])
-        merge_dispatch = ON_MERGE['jobs']['dispatch']['steps'][0]['run']
-        self.assertIn('--ref main -f platform=all', merge_dispatch)
-        self.assertNotIn('channel', merge_dispatch)
+    def test_merge_timer_ignores_direct_pushes_and_only_cancels_older_runs(self):
+        self.assertEqual(ON_MERGE[True], {'push': {'branches': ['main'], 'paths-ignore': ['docs/**', '**/*.md']}})
+        self.assertNotIn('concurrency', ON_MERGE)
+        job = ON_MERGE['jobs']['dispatch']
+        self.assertNotIn('concurrency', job)
+        self.assertEqual(job['runs-on'], 'ubuntu-latest')
+        self.assertEqual(job['if'], 'github.run_attempt == 1')
+        check, delay, checkout, dispatch = job['steps']
+        self.assertEqual(check['id'], 'merge')
+        for step in (delay, checkout, dispatch):
+            self.assertEqual(step['if'], "steps.merge.outputs.eligible == 'true'")
+        self.assertEqual(delay['run'], 'sleep 1200')
+        self.assertEqual(checkout['with']['ref'], 'main')
+        self.assertEqual(checkout['with']['fetch-depth'], 0)
+        mock = r'''
+gh() {
+  case "$1 $2" in
+    "api repos/test/runner/commits/$GITHUB_SHA")
+      jq -r "$4" <<< "$COMMIT" ;;
+    "api --paginate")
+      case "$3" in
+        'repos/test/runner/actions/workflows/nightly-on-merge.yml/runs?branch=main&event=push&status=queued&per_page=100')
+          jq -r "$5" <<< "$QUEUED" ;;
+        'repos/test/runner/actions/workflows/nightly-on-merge.yml/runs?branch=main&event=push&status=in_progress&per_page=100')
+          jq -r "$5" <<< "$RUNNING" ;;
+        *) return 90 ;;
+      esac ;;
+    "run cancel")
+      echo "$*" >> "$CALLS"
+      [[ "$3" != "$FAIL_CANCEL" ]] ;;
+    *) return 90 ;;
+  esac
+}
+'''
+        def runs(*numbers):
+            return json.dumps({'workflow_runs': [{'id': n * 10, 'run_number': n} for n in numbers]})
+
+        self.env.update(GITHUB_REPOSITORY='test/runner', GITHUB_RUN_NUMBER='3',
+                        QUEUED=runs(5, 2), RUNNING=runs(4, 3, 1))
+        for parents, fail in [(1, ''), (2, ''), (2, '20')]:
+            with self.subTest(parents=parents, fail=fail):
+                self.env.update(COMMIT=json.dumps({'parents': list(range(parents))}), FAIL_CANCEL=fail)
+                Path(self.env['CALLS']).write_text('')
+                output = Path(self.env['GITHUB_OUTPUT'])
+                output.write_text('')
+                result = self.shell(mock + check['run'])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(), 'eligible=true\n' if parents == 2 else '')
+                self.assertEqual('::warning::Could not cancel run 20' in result.stdout, bool(fail))
+                self.assertEqual(self.calls(), ['run cancel 20 --repo test/runner',
+                                                'run cancel 10 --repo test/runner'] if parents == 2 else [])
+
+    def test_only_latest_eligible_merge_dispatches_even_if_cancellation_loses_the_race(self):
+        def git(*args):
+            return subprocess.check_output(['git', '-c', 'user.name=Runner', '-c', 'user.email=runner@example.com',
+                                            '-c', 'commit.gpgsign=false', *args], cwd=self.root, text=True).strip()
+
+        def push(path, merge=True):
+            if merge:
+                git('switch', '-q', '-c', 'topic-' + path.replace('/', '-'))
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(path)
+            git('add', '--', path)
+            git('commit', '-qm', path)
+            if merge:
+                git('switch', '-q', 'main')
+                git('merge', '-q', '--no-ff', '--no-edit', '-')
+            return git('rev-parse', 'HEAD')
+
+        def dispatch(sha, expected):
+            self.env.update(GITHUB_REPOSITORY='test/runner', GITHUB_SHA=sha)
+            Path(self.env['CALLS']).write_text('')
+            mock = 'unset -f git\ngh() { echo "$*" >> "$CALLS"; }\n'
+            result = self.shell(mock + ON_MERGE['jobs']['dispatch']['steps'][-1]['run'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.calls(), ['workflow run nightly.yml --repo test/runner --ref main -f platform=all']
+                             if expected else [])
+
+        git('init', '-q', '-b', 'main')
+        push('initial', merge=False)
+        first = push('src/one.rs')
+        dispatch(first, True)
+        second = push('src/two.rs')
+        third = push('Cargo.toml')
+        push('README.md')
+        push('nested/notes.md')
+        push('docs/guide/example.txt')
+        push('version', merge=False)
+        dispatch(first, False)
+        dispatch(second, False)
+        dispatch(third, True)
+
+    def test_manual_nightly_bypasses_the_merge_timer(self):
+        self.assertEqual(list(WORKFLOW[True]), ['workflow_dispatch'])
+        self.assertNotIn('needs', JOBS['prepare'])
+        self.assertEqual(WORKFLOW['concurrency']['group'], '${{ inputs.channel }}')
 
     def test_preview_pushes_dispatch_an_all_platform_preview_cut_of_the_preview_branch(self):
         preview = yaml.safe_load(PREVIEW_PATH.read_text())

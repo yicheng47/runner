@@ -183,8 +183,9 @@ fn git(dir: &Path, args: &[&str]) {
 /// `.gitignore` of `target/`, `.worktrees/` and `*.log`.
 fn repo(dir: &Path) {
     std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/config"), "[core]\n\tautocrlf = false\n").unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
-    git(dir, &["config", "core.autocrlf", "false"]);
     std::fs::write(dir.join(".gitignore"), "target/\n.worktrees/\n*.log\n").unwrap();
     std::fs::write(dir.join("src/deep/x.rs"), "fn x() {}\n").unwrap();
     std::fs::write(dir.join("a.txt"), "a\n").unwrap();
@@ -229,21 +230,29 @@ fn sql(path: &Path) -> String {
     path.to_string_lossy().replace('\'', "''")
 }
 
-/// A store whose database holds the project `runner` on a fixture repository,
-/// a chat `in-project` working in its `src`, a chat `outside` with no project
-/// and a mission `on-worktree` working in a linked worktree of it.
 fn harness(context: Option<PanelContext>) -> Harness {
+    let linked = matches!(
+        context.as_ref().map(|c| &c.subject),
+        Some(PanelSubject::Mission(id)) if id == "on-worktree"
+    );
+    build_harness(context, linked)
+}
+
+/// The in-project chat starts in src. Only tests that visit feat/x need a second checkout.
+fn build_harness(context: Option<PanelContext>, linked: bool) -> Harness {
     let temp = tempfile::tempdir().unwrap();
     let repo_path = temp.path().join("runner");
     repo(&repo_path);
-    let worktree = repo_path.join(".worktrees/feat-x");
-    git(
-        &repo_path,
-        &["worktree", "add", "-q", "-b", "feat/x", ".worktrees/feat-x"],
-    );
-    // Canonical, as git reports it and as the daemon resolves roots.
     let repo_path = real(&repo_path);
-    let worktree = real(&worktree);
+    let worktree = repo_path.join(".worktrees/feat-x");
+    if linked {
+        git(
+            &repo_path,
+            &["worktree", "add", "-q", "-b", "feat/x", ".worktrees/feat-x"],
+        );
+    } else {
+        std::fs::create_dir(repo_path.join(".worktrees")).unwrap();
+    }
     let mut cx = TestAppContext::single();
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     store.update(&mut cx, |store, cx| {
@@ -831,7 +840,7 @@ fn a_plain_folder_has_no_status() {
 
 #[test]
 fn the_watch_follows_the_shown_view_and_its_root() {
-    let mut h = harness(Some(chat("in-project")));
+    let mut h = build_harness(Some(chat("in-project")), true);
     h.wait("the root", |h| h.has("FILES_ROW a.txt"));
     let repo = h.repo.clone();
     assert_same(h.read(|view| view.watched().map(Path::to_path_buf)), &repo);
@@ -4662,18 +4671,30 @@ fn the_select_all_key_selects_the_file() {
 
 #[test]
 fn select_all_copies_the_file_with_its_line_endings() {
-    for text in [
+    let mut h = viewer(chat("in-project"));
+    for (index, text) in [
         "one\ntwo\n",
         "one\r\ntwo\r\n",
         "one\ntwo",
         "one\n\n",
         "\n\n",
         "\n",
-    ] {
-        let mut h = viewer(chat("in-project"));
-        std::fs::write(h.repo.join("whole.txt"), text).unwrap();
-        h.open("whole.txt");
-        h.wait("the file", |h| h.has("FILE_CODE"));
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = format!("whole-{index}.txt");
+        std::fs::write(h.repo.join(&path), text).unwrap();
+        h.open(&path);
+        h.wait("the new file and its exact line endings", |h| {
+            h.has("FILE_CODE")
+                && h.read(|view| {
+                    view.active_tab().as_deref() == Some(path.as_str())
+                        && view
+                            .code_view()
+                            .is_some_and(|code| code.read(view.cx).document().text() == text)
+                })
+        });
         h.focus_code();
         h.visual.simulate_keystrokes(&primary("a"));
         h.visual.simulate_keystrokes(&primary("c"));
@@ -5241,7 +5262,7 @@ fn changed_filter_virtualizes_large_lists_and_preserves_truncated_notice() {
 
 #[test]
 fn open_file_survives_eviction_past_kept_views_without_active_watches() {
-    let mut h = harness(Some(chat("in-project")));
+    let mut h = build_harness(Some(chat("in-project")), true);
     h.wait("initial project tree loaded", |h| h.has("FILES_ROW a.txt"));
     h.click("FILES_ROW a.txt");
     h.wait("a.txt opened", |h| {
