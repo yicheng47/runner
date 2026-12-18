@@ -47,14 +47,16 @@ The relay-only layout, the mixed direct and relay layout, the Relay box and its 
 
 ### Connections
 
+Healthy connections use the current theme's accent for the line, arrows, peer details and latency pill. The same accent marks enabled chips on this computer, listening or connected incoming routes and active routes in the device list. The label and icon identify the route.
+
 | Connection | Line | Card |
 | --- | --- | --- |
-| LAN, Tailscale | Green or cyan, with the route's icon and latency, as today | As today |
-| Relay | Solid gray, with a cloud icon and the latency in the same pill | **Relay** and the direction, where the latency used to be |
+| LAN, Tailscale | Solid, with a Wi-Fi or network icon beside the latency | **LAN** or **Tailscale** and the direction |
+| Relay | Solid, with a cloud icon beside the latency | **Relay** and the direction |
 | Online, not connected | Dotted gray, no pill | **Online** and the direction. No route is named, because none is in use |
 | Online, not paired | Dotted gray, no pill | **Online** and **Pair**, as today |
 
-An incoming relay link has no latency, so it has no pill, as with an incoming LAN link. Slow, reconnecting, revoked and turned-off devices, warning badges, arrows, **+N more** after three cards and the offline tray work as they do today.
+Incoming links without a latency measurement have no pill. Slow, reconnecting, revoked and turned-off devices, warning badges, arrows, **+N more** after three cards and the offline tray work as they do today.
 
 ### Sizes
 
@@ -73,14 +75,14 @@ Remove the strings that only the old layouts used: `remote.direct_heading`, `rem
 - `crates/runner-app/src/surfaces/settings/remote/topology.rs`: `Mode`, `compute_topology_layout`, `TopologyLayout::headings`, the relay badge and `peer_node`. `Balanced`, `RelayOnly` and `DirectOnly` become one mode, and the wide row form of `peer_node` goes with the relay-only layout.
 - `PeerLink::resolve` in `crates/runner-app/src/surfaces/remote_client/mod.rs` stays as it is. The device list already shows an idle computer's first route without it.
 
-Nothing changes in the device list, `runnerd`, the CLI, the client protocol or storage.
+The accent change also applies to `listener_tile` in `settings/remote/routes.rs` and the device list in `remote_client/mod.rs`. Nothing changes in `runnerd`, the CLI, the client protocol or storage.
 
 ## Guide
 
 Update [Remote access](../guide/guides/remote-access.md) in English and Chinese:
 
 - The computer page's back link becomes a breadcrumb.
-- In the map paragraph, relay connections are gray lines with a cloud instead of passing through the cloud, a dotted line is a computer that is online but not connected, and the sides show who can open whom. Links on one side only are drawn as a centered pair of columns.
+- Explain how the theme accent marks healthy connections, how the labels and icons identify each route and how a dotted line marks an online computer with no active connection. The sides show who can open whom. Links on one side only are drawn as a centered pair of columns.
 
 ## Tests
 
@@ -88,7 +90,7 @@ Update [Remote access](../guide/guides/remote-access.md) in English and Chinese:
 | --- | --- |
 | Layout, every width from 560 to 792 px, zero to six devices on each side, every route | Three columns with devices on both sides. Equal space on both sides and two headings with devices on one. Nothing overlaps or leaves the map, and edges end on the right cards |
 | Sides | Each access type lands on its side over LAN, Tailscale and Relay, and when online but not connected. A computer keeps its side when its connection closes or changes route |
-| Relay | A connected relay link has a gray line, a cloud pill with its latency and **Relay** on the card. No box is drawn |
+| Active routes | LAN, Tailscale and Relay share the theme accent. A Relay link shows **Relay** on the card and a cloud in the latency pill when available. No box is drawn |
 | Computer page | The breadcrumb shows the name. Click, Enter and Space each return to the overview with focus on the settings page. A long name stays on one line at a narrow width |
 
 Existing overlap and geometry tests keep their assertions, apart from those that encode the removed layouts.
@@ -98,7 +100,7 @@ Existing overlap and geometry tests keep their assertions, apart from those that
 QA runs these on macOS in the development app, with the [same-Mac two-host fixture](../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos), signed in to the hosted relay and paired over LAN.
 
 1. **Two-way LAN link.** The map is centered in Carbon and Runner Light, at a wide window and near the narrowest width that still shows the map. The latency pill, arrows and device card match the design, and clicking the card opens the computer's page.
-2. **Relay link.** With the computer's LAN and Tailscale routes off, the same card stays in the same place. Its line is gray with a cloud and latency, and there is no Relay box.
+2. **Tailscale and Relay links.** Switch from LAN to Tailscale and then to Relay. In Carbon and Runner Light, the same card stays in place and the line keeps the theme accent. Check the route label and the network or cloud icon beside the latency. There is no Relay box.
 3. **Idle.** After the remote workspace closes and the connection ends, the card stays on its side with a dotted line and **Online**, naming no route.
 4. **Incoming only.** With the link limited to incoming access, the map stays centered under **Opens this computer** and the arrow points at this computer.
 5. **Breadcrumb.** On the computer's page, go back once by clicking **Remote access** and once with Tab and Enter. The hover and focus states match the design in both themes.

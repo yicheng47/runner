@@ -263,14 +263,13 @@ impl ListenerState {
         })
     }
 
-    fn color(self, route: RouteKind) -> Hsla {
+    fn color(self) -> Hsla {
         match self {
             Self::Conflict(_) | Self::Error => theme::danger(),
             Self::Reconnecting | Self::Missing | Self::Waiting | Self::Disconnected => {
                 theme::warning()
             }
-            Self::Listening if route == RouteKind::Tailscale => theme::info(),
-            Self::Listening | Self::SignedOut => theme::accent(),
+            Self::Listening | Self::Connected | Self::SignedOut => theme::accent(),
             _ => theme::muted(),
         }
     }
@@ -394,7 +393,7 @@ impl NativeRoot {
             .popover
             .as_ref()
             .is_some_and(|open| open.target == target);
-        let color = state.color(route);
+        let color = state.color();
         let rim = if route == RouteKind::Relay && trust.pin_locked && account::signed_in(status) {
             theme::surface_border(theme::warning())
         } else if active && color != theme::muted() {
@@ -454,16 +453,7 @@ impl NativeRoot {
                 el.text_size(theme::text_micro())
             })
             .when(matches!(state, Listening | Connected), |el| {
-                el.child(
-                    div()
-                        .size(rems(5. / 16.))
-                        .rounded_full()
-                        .bg(if state == Connected {
-                            theme::accent()
-                        } else {
-                            color
-                        }),
-                )
+                el.child(div().size(rems(5. / 16.)).rounded_full().bg(color))
             })
             .when(matches!(state, Connecting | Waiting), |el| {
                 el.child(runner_app::ui::button::spinner(selector, 10., color))
@@ -1860,5 +1850,23 @@ impl NativeRoot {
             )
             .map(crate::platform_ui::window_scrim)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listening_and_connected_tiles_share_the_theme_accent() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        for variant in theme::ThemeVariant::ALL {
+            theme::set_active_variant(variant);
+            assert_eq!(ListenerState::Listening.color(), theme::accent());
+            assert_eq!(ListenerState::Connected.color(), theme::accent());
+            assert_eq!(ListenerState::Off.color(), theme::muted());
+            assert_eq!(ListenerState::Reconnecting.color(), theme::warning());
+            assert_eq!(ListenerState::Error.color(), theme::danger());
+        }
     }
 }
