@@ -372,7 +372,7 @@ impl Sidebar {
         let single_identity = (pane_count == 1)
             .then(|| members.first().map(|member| &member.identity))
             .flatten();
-        let leaf_icon = (!is_role_child).then(|| sidebar_tab_icon(pane_count, single_identity));
+        let leaf_icon = sidebar_tab_icon(pane_count, single_identity, is_role_child);
         let location = self.tab_location(&node, &members, cx);
         let menu_node = node.clone();
         let menu_layout = layout.clone();
@@ -386,7 +386,7 @@ impl Sidebar {
                 NodeType::Tab,
                 &node.id,
                 None,
-                leaf_icon.clone().map(|icon| (icon, live)),
+                Some((leaf_icon.clone(), live)),
                 attention,
                 shortcut_index,
                 active,
@@ -452,7 +452,7 @@ impl Sidebar {
                 SharedString::from(format!("sidebar-tab-{}", node.id)),
                 &SidebarItemView {
                     title: label.clone(),
-                    icon: leaf_icon.clone(),
+                    icon: Some(leaf_icon.clone()),
                     live,
                     selected: active,
                     pinned: node.pinned_position.is_some(),
@@ -515,7 +515,7 @@ impl Sidebar {
             base,
             &node,
             label,
-            leaf_icon.map(|icon| (icon, live)),
+            Some((leaf_icon, live)),
             drop_mode,
             None,
             link_chats,
@@ -716,7 +716,7 @@ impl Sidebar {
         _attention: AttentionState,
         visible_projects: Vec<String>,
         tab_index_by_node: &HashMap<String, u8>,
-        launcher_row: Option<&ProjectScope>,
+        launcher_row: Option<&super::view::LauncherRow>,
         rows: &[SidebarRow],
         groups: &super::link::LinkGroups,
         cx: &mut Context<Self>,
@@ -726,8 +726,7 @@ impl Sidebar {
             .sidebar_collapsed_projects
             .contains(&project.id);
         let live = nested.iter().any(SidebarRow::is_live);
-        let launcher_here =
-            matches!(launcher_row, Some(ProjectScope::Project(id)) if *id == project.id);
+        let launcher_here = matches!(launcher_row, Some(super::view::LauncherRow::Scope(ProjectScope::Project(id))) if *id == project.id);
         let selected = launcher_row.is_none()
             && self.active_project_id.as_deref() == Some(project.id.as_str());
         let editing = self.is_editing_project(&project.id);
@@ -980,7 +979,7 @@ impl Sidebar {
                         }
                         return;
                     }
-                    if this.is_role_chat_node(&dragged, cx) {
+                    if this.is_grouped_role_chat(&dragged, cx) {
                         this.update_role_chat_scope_drop(
                             &dragged,
                             Some(&role_scope_project_id),
@@ -1280,7 +1279,7 @@ impl Sidebar {
                     return;
                 }
                 let dragged = event.drag(cx).node_id.clone();
-                let is_role_chat = this.is_role_chat_node(&dragged, cx);
+                let is_role_chat = this.is_grouped_role_chat(&dragged, cx);
                 let is_mission = !is_role_chat && this.is_mission_node(&dragged, cx);
                 let action = drop_mode.resolve_hover(
                     is_role_chat,

@@ -356,11 +356,17 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
         );
         let projects = loaded.sidebar.view(PresetKind::Projects);
         assert!(
-            projects.enabled && projects.pinned_section && projects.statuses == StatusFlags::all()
+            projects.enabled
+                && projects.pinned_section
+                && projects.roles_section
+                && projects.statuses == StatusFlags::all()
         );
         let active = loaded.sidebar.view(PresetKind::Active);
         assert!(
-            active.enabled && active.pinned_section && active.statuses == StatusFlags::active()
+            active.enabled
+                && active.pinned_section
+                && active.roles_section
+                && active.statuses == StatusFlags::active()
         );
         loaded.save(&path).unwrap();
         let saved: serde_json::Value =
@@ -372,6 +378,11 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
     // Order, enable flags, pinned_section, statuses and team selection survive restart.
     let mut custom = AppSettings::default();
     assert!(custom.sidebar.move_view(PresetKind::Active, 0));
+    custom
+        .sidebar
+        .view_mut(PresetKind::Projects)
+        .unwrap()
+        .roles_section = false;
     custom
         .sidebar
         .view_mut(PresetKind::Projects)
@@ -404,6 +415,8 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
     );
     let projects = reloaded.sidebar.view(PresetKind::Projects);
     assert!(!projects.pinned_section);
+    assert!(!projects.roles_section);
+    assert!(reloaded.sidebar.view(PresetKind::Active).roles_section);
     assert_eq!(
         projects.statuses,
         StatusFlags {
@@ -426,6 +439,7 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
     assert!(guarded.reset_view_defaults(PresetKind::Projects));
     let reset_projects = guarded.view(PresetKind::Projects);
     assert!(reset_projects.pinned_section);
+    assert!(reset_projects.roles_section);
     assert_eq!(reset_projects.statuses, StatusFlags::all());
     assert!(!reset_projects.enabled);
 }

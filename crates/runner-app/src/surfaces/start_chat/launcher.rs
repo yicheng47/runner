@@ -56,6 +56,15 @@ pub(crate) enum Step {
     Goal(Option<String>),
 }
 
+impl Step {
+    fn role_key(&self) -> Option<&str> {
+        match self {
+            Self::Roles(Some(RolePreselect::Id(key) | RolePreselect::Handle(key))) => Some(key),
+            _ => None,
+        }
+    }
+}
+
 struct Row {
     choice: Choice,
     name: String,
@@ -346,9 +355,7 @@ impl ChatLauncher {
         }
     }
 
-    /// Points a page at `project`, also when it is already showing. Locked, the
-    /// row sits under the project and the picker stays on it; otherwise the row
-    /// is in Recents and the picker is free. No project starts over from the
+    /// Only a project's + locks the picker. No project starts over from the
     /// default folder, as a new page does.
     fn retarget_page(&mut self, project: Option<&str>, locked: bool, cx: &mut Context<Self>) {
         self.initial_project = project.map(str::to_owned);
@@ -395,8 +402,7 @@ impl ChatLauncher {
             .unwrap_or_else(|| self.default_directory(cx))
     }
 
-    /// Frees a page from a project's +: the row goes to Recents, and the picker
-    /// stays on the project and folder it shows, now editable.
+    /// Keep the displayed project and folder editable when leaving a project's +.
     fn release_page_lock(&mut self, cx: &mut Context<Self>) {
         if self.pending.is_none() && self.page_project.take().is_some() {
             self.project.set_locked(false, cx);
@@ -3628,9 +3634,8 @@ impl NativeRoot {
         crate::surfaces::sidebar::node_project_id(nodes, node)
     }
 
-    /// The launcher page in `scope`. `locked` is a project's +, where the row
-    /// sits under the project and the picker stays on it; every other entry
-    /// draws the row in Recents and leaves the picker free.
+    /// A project's + locks the picker. A role's + anchors the row to that
+    /// role while keeping the picker free.
     pub(crate) fn open_launcher_page(
         &mut self,
         scope: ProjectScope,
@@ -4049,9 +4054,10 @@ impl NativeRoot {
                         launcher.finish_remote_chat_launch(&key, launch.started, &result, cx);
                     });
                     if let Ok(output) = result {
-                        let single_pane_role = launch
-                            .placement
-                            .is_none()
+                        let single_pane_role = output
+                            .layout
+                            .as_ref()
+                            .is_none_or(|layout| layout.root.leaves().len() == 1)
                             .then(|| match &key {
                                 EntryKey::Role(id) => launcher
                                     .read(cx)
@@ -4069,11 +4075,7 @@ impl NativeRoot {
                             cx,
                         );
                         root.sync_remote_state(cx);
-                        if let Some(role_handle) = single_pane_role {
-                            root.reveal_started_role(&role_handle, cx);
-                        } else {
-                            root.reveal_started_scope(&scope, cx);
-                        }
+                        root.reveal_started_chat(single_pane_role, &scope, cx);
                     }
                 } else {
                     launcher.update(cx, |launcher, cx| {

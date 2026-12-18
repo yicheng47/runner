@@ -151,7 +151,7 @@ impl ActiveSidebarRow {
                     .flatten();
                 (
                     super::elements::tab_label_live(layout, members, live_title),
-                    super::menus::sidebar_tab_icon(pane_count, single_identity),
+                    super::menus::sidebar_tab_icon(pane_count, single_identity, false),
                 )
             }
             SidebarRow::Mission { summary, .. } => {
@@ -503,13 +503,8 @@ impl Sidebar {
 
         let pinned = group_items(&pinned, None);
         let raw_sessions = group_items(&rows, Some(ActiveGroup::Sessions));
-        let (roles, sessions) = self.partition_role_groups(
-            &pinned,
-            raw_sessions,
-            view.pinned_section,
-            |row| &row.source,
-            cx,
-        );
+        let (roles, sessions) =
+            self.partition_role_groups(&pinned, raw_sessions, view, |row| &row.source, cx);
         let missions = group_items(&rows, Some(ActiveGroup::Missions));
         ActiveProjection {
             pinned,
@@ -1754,15 +1749,13 @@ impl Sidebar {
                     let single_identity = (pane_count == 1)
                         .then(|| members.first().map(|member| &member.identity))
                         .flatten();
-                    let icon = (!in_role_group)
-                        .then(|| super::menus::sidebar_tab_icon(pane_count, single_identity));
                     (
                         super::elements::tab_label_live(layout, members, &live_title),
-                        icon,
+                        super::menus::sidebar_tab_icon(pane_count, single_identity, in_role_group),
                     )
                 }
                 SidebarRow::Mission { summary, .. } => {
-                    (summary.mission.title.clone(), Some(ChatIcon::mission()))
+                    (summary.mission.title.clone(), ChatIcon::mission())
                 }
             };
             SidebarPreviewRow {
@@ -1800,7 +1793,6 @@ impl Sidebar {
                         key: group.identity.key.clone(),
                         handle: group.identity.handle.clone(),
                         label: group.identity.label.clone(),
-                        count_text: group.count_text(),
                         visible_rows: build_items(&group.visible_items, false, true),
                     })
                     .collect();
@@ -1858,7 +1850,6 @@ impl Sidebar {
                         key: group.identity.key.clone(),
                         handle: group.identity.handle.clone(),
                         label: group.identity.label.clone(),
-                        count_text: group.count_text(),
                         visible_rows: build_list(&group.visible_items, false, false, true),
                     })
                     .collect();
@@ -1886,7 +1877,7 @@ pub(crate) struct SidebarPreviewRow {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) subtitle: Option<String>,
-    pub(crate) icon: Option<ChatIcon>,
+    pub(crate) icon: ChatIcon,
     pub(crate) live: bool,
     pub(crate) pinned: bool,
     pub(crate) attention: AttentionState,
@@ -1898,7 +1889,6 @@ pub(crate) struct SidebarPreviewRoleGroup {
     pub(crate) key: String,
     pub(crate) handle: String,
     pub(crate) label: String,
-    pub(crate) count_text: String,
     pub(crate) visible_rows: Vec<SidebarPreviewRow>,
 }
 

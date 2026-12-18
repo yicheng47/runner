@@ -873,11 +873,13 @@ pub(super) fn tab_menu_entries(
 pub(super) fn sidebar_tab_icon(
     pane_count: usize,
     single_identity: Option<&ChatIdentity>,
+    in_role_group: bool,
 ) -> ChatIcon {
-    if pane_count > 1 {
-        ChatIcon::split()
-    } else {
-        single_identity.map_or_else(|| ChatIcon::for_runtime(""), ChatIdentity::icon)
+    match single_identity {
+        _ if pane_count > 1 => ChatIcon::split(),
+        Some(chat) if in_role_group => ChatIcon::for_runtime(&chat.runtime),
+        Some(chat) => chat.icon(),
+        None => ChatIcon::for_runtime(""),
     }
 }
 

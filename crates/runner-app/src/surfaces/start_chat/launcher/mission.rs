@@ -202,6 +202,9 @@ impl ChatLauncher {
                 query.set_placeholder(crate::i18n::message(placeholder), cx);
             });
         }
+        if self.step.role_key() != step.role_key() {
+            self.redraw_page_row(cx);
+        }
         self.step = step;
         self.settle_goal_crew(cx);
         self.apply_role_preselect(cx);
@@ -622,6 +625,10 @@ impl NativeRoot {
         }
         let scope = ProjectScope::or_root(self.new_tab_project_id(cx));
         let step = Step::Roles(role);
+        if let Some(key) = step.role_key() {
+            self.front_page_sidebar()
+                .update(cx, |sidebar, cx| sidebar.expand_role(key, cx));
+        }
         let visible =
             self.launcher_page_visible() && !self.launchers.page_has_update_retry(&target, cx);
         if visible {

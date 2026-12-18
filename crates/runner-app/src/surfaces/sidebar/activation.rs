@@ -19,13 +19,30 @@ impl NativeRoot {
         });
     }
 
-    pub(crate) fn reveal_started_role(&mut self, role_key: &str, cx: &mut Context<Self>) {
-        let role_key = role_key.to_owned();
+    pub(crate) fn reveal_started_chat(
+        &mut self,
+        role_key: Option<String>,
+        scope: &ProjectScope,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(role_key) = role_key else {
+            self.reveal_started_scope(scope, cx);
+            return;
+        };
+        let view = self.front_page_sidebar().read(cx).active_session_view(cx);
+        if !view.roles_section && view.preset == crate::app_settings::PresetKind::Projects {
+            self.reveal_started_scope(scope, cx);
+            return;
+        }
         self.front_page_sidebar().update(cx, |sidebar, cx| {
             sidebar.update_app_settings(cx, true, |settings| {
-                settings.sidebar_roles_open = true;
-                settings.sidebar_collapsed_active_groups.remove("roles");
-                settings.sidebar_collapsed_roles.remove(&role_key);
+                if view.roles_section {
+                    settings.sidebar_roles_open = true;
+                    settings.sidebar_collapsed_active_groups.remove("roles");
+                    settings.sidebar_collapsed_roles.remove(&role_key);
+                } else {
+                    settings.sidebar_collapsed_active_groups.remove("sessions");
+                }
                 true
             });
             cx.notify();

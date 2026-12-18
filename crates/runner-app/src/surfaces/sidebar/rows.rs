@@ -373,7 +373,10 @@ impl Sidebar {
             if head_pinned {
                 settings.sidebar_collapsed_active_groups.remove("pinned");
             }
-            if let Some(role_key) = &role_key {
+            if let Some(role_key) = role_key
+                .as_ref()
+                .filter(|_| settings.sidebar.active_session_view().roles_section)
+            {
                 settings.sidebar_roles_open = true;
                 settings.sidebar_collapsed_active_groups.remove("roles");
                 settings.sidebar_collapsed_roles.remove(role_key);

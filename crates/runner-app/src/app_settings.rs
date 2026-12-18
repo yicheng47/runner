@@ -614,6 +614,7 @@ pub struct SidebarView {
     pub preset: PresetKind,
     pub enabled: bool,
     pub pinned_section: bool,
+    pub roles_section: bool,
     pub statuses: StatusFlags,
     pub hosts: HostScope,
 }
@@ -631,6 +632,7 @@ impl SidebarView {
                 preset,
                 enabled: true,
                 pinned_section: true,
+                roles_section: true,
                 statuses: StatusFlags::all(),
                 hosts: HostScope::AllConnected,
             },
@@ -638,6 +640,7 @@ impl SidebarView {
                 preset,
                 enabled: true,
                 pinned_section: true,
+                roles_section: true,
                 statuses: StatusFlags::active(),
                 hosts: HostScope::AllConnected,
             },
@@ -645,6 +648,7 @@ impl SidebarView {
                 preset,
                 enabled: true,
                 pinned_section: false,
+                roles_section: true,
                 statuses: StatusFlags::active(),
                 hosts: HostScope::AllConnected,
             },
@@ -2014,6 +2018,7 @@ fn role_sidebar_settings_and_view_history_round_trip_migrate_and_prune() {
     );
     assert_eq!(loaded.sidebar.views[0].preset, PresetKind::Active);
     assert!(!loaded.sidebar.views[0].pinned_section);
+    assert!(loaded.sidebar.views.iter().all(|view| view.roles_section));
     assert_eq!(loaded.sidebar.views[1].preset, PresetKind::Projects);
     assert!(loaded.sidebar.views[1].statuses.running);
     assert!(!loaded.sidebar.views[1].statuses.stopped);
