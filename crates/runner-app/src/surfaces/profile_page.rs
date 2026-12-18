@@ -75,6 +75,16 @@ pub(crate) fn breadcrumb(
     on_back: ClickHandler,
     current: impl IntoElement,
 ) -> Div {
+    breadcrumb_with_selector(back_id, None, back_label, on_back, current)
+}
+
+pub(crate) fn breadcrumb_with_selector(
+    back_id: &'static str,
+    back_selector: Option<&'static str>,
+    back_label: &'static str,
+    on_back: ClickHandler,
+    current: impl IntoElement,
+) -> Div {
     let key_back = Rc::clone(&on_back);
     div()
         .flex()
@@ -85,6 +95,9 @@ pub(crate) fn breadcrumb(
         .child(
             div()
                 .id(back_id)
+                .when_some(back_selector, |el, selector| {
+                    el.debug_selector(move || selector.into())
+                })
                 .flex_none()
                 .tab_index(0)
                 .cursor_pointer()

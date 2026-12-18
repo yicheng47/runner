@@ -7,11 +7,29 @@ use gpui::{canvas, point, px, Bounds, Hsla, PathBuilder, Pixels, Window};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
-    Balanced,
-    RelayOnly,
-    DirectOnly,
+    Links,
     AllOffline,
     Empty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadingAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Heading {
+    rect: Rect,
+    label: &'static str,
+    align: HeadingAlign,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,10 +88,10 @@ enum EdgeStyle {
 
 struct TopologyLayout {
     mode: Mode,
+    centered: Option<Side>,
     width: f32,
     height: f32,
     host: Rect,
-    relay: Option<Rect>,
     slots: Option<[Rect; 2]>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
@@ -81,63 +99,117 @@ struct TopologyLayout {
 }
 
 impl TopologyLayout {
-    fn headings(&self) -> [Rect; 3] {
-        let (left_width, middle) = if self.mode == Mode::RelayOnly {
-            (self.host.w, self.relay.unwrap())
-        } else {
-            (156., self.host)
+    fn headings(&self) -> Vec<Heading> {
+        if self.width < 560. || self.mode == Mode::AllOffline {
+            return Vec::new();
+        }
+        let heading = |x, w, label, align| Heading {
+            rect: Rect {
+                x,
+                y: 10.,
+                w,
+                h: 18.,
+            },
+            label,
+            align,
         };
-        let heading = |x, w| Rect {
-            x,
-            y: 10.,
-            w,
-            h: 18.,
+        if let Some(side) = self.centered {
+            let Some(peer) = self.nodes.first().map(|node| node.rect) else {
+                return Vec::new();
+            };
+            let peer_label = if side == Side::Incoming {
+                "remote.incoming_direct"
+            } else {
+                "remote.outgoing_direct"
+            };
+            return vec![
+                heading(
+                    self.host.x,
+                    self.host.w,
+                    "remote.host_heading",
+                    HeadingAlign::Left,
+                ),
+                heading(peer.x, peer.w, peer_label, HeadingAlign::Left),
+            ];
+        }
+        let labels = if self.mode == Mode::Empty {
+            [
+                "remote.incoming_direct",
+                "remote.host_heading",
+                "remote.connect_to_another",
+            ]
+        } else {
+            [
+                "remote.incoming_direct",
+                "remote.host_heading",
+                "remote.outgoing_direct",
+            ]
         };
         let [left, right] = match self.slots {
-            Some(slots) => slots.map(|slot| heading(slot.x, slot.w)),
-            None => [heading(14., left_width), heading(self.width - 170., 156.)],
+            Some(slots) => [
+                heading(slots[0].x, slots[0].w, labels[0], HeadingAlign::Left),
+                heading(slots[1].x, slots[1].w, labels[2], HeadingAlign::Right),
+            ],
+            None => [
+                heading(14., 156., labels[0], HeadingAlign::Left),
+                heading(self.width - 170., 156., labels[2], HeadingAlign::Right),
+            ],
         };
-        [left, heading(middle.x + middle.w / 2. - 55., 110.), right]
+        vec![
+            left,
+            heading(
+                self.host.x + self.host.w / 2. - 55.,
+                110.,
+                labels[1],
+                HeadingAlign::Center,
+            ),
+            right,
+        ]
     }
 }
 
 fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
-    let mut direct = Vec::new();
-    let mut relay = Vec::new();
+    let mut incoming = Vec::new();
+    let mut outgoing = Vec::new();
     let mut offline = Vec::new();
     for (i, link) in links.iter().enumerate() {
         if link.state == LinkState::Offline {
             offline.push(i);
-        } else if link.route == RouteKind::Relay {
-            relay.push(i);
+        } else if link.access == Access::Incoming {
+            incoming.push(i);
         } else {
-            direct.push(i);
+            outgoing.push(i);
         }
     }
-    let mode = match (direct.is_empty(), relay.is_empty()) {
-        (false, false) => Mode::Balanced,
-        (true, false) => Mode::RelayOnly,
-        (false, true) => Mode::DirectOnly,
-        (true, true) if offline.is_empty() => Mode::Empty,
-        _ => Mode::AllOffline,
+    let (mode, centered, left_wing, right_wing) = match (incoming.is_empty(), outgoing.is_empty()) {
+        (false, false) => (Mode::Links, None, incoming, outgoing),
+        (false, true) => (Mode::Links, Some(Side::Incoming), Vec::new(), incoming),
+        (true, false) => (Mode::Links, Some(Side::Outgoing), Vec::new(), outgoing),
+        (true, true) if offline.is_empty() => (Mode::Empty, None, Vec::new(), Vec::new()),
+        (true, true) => (Mode::AllOffline, None, Vec::new(), Vec::new()),
     };
     let (height, center) = match mode {
         _ if width < 560. => (32., 16.),
         Mode::Empty => (172., 94.),
         Mode::AllOffline => (62., 31.),
-        _ => (248., 132.),
+        Mode::Links => (248., 132.),
     };
     let compact = width < 720.;
     let margin = if compact { 12. } else { 18. };
     let host_w = if compact { 126. } else { 146. };
     let host_h = if mode == Mode::AllOffline { 50. } else { 96. };
-    let peer_w = (width * 0.2).clamp(116., 160.);
+    let one_sided = centered.is_some();
+    let peer_w = if one_sided {
+        (width * 0.25).clamp(140., 200.)
+    } else {
+        (width * 0.2).clamp(116., 160.)
+    };
     let mut layout = TopologyLayout {
         mode,
+        centered,
         width,
         height,
         host: Rect::centered(width / 2., center, host_w, host_h),
-        relay: None,
         slots: None,
         nodes: Vec::new(),
         edges: Vec::new(),
@@ -165,33 +237,11 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
         });
         return layout;
     }
-    if mode == Mode::DirectOnly {
-        (direct, relay) = direct
-            .into_iter()
-            .partition(|i| links[*i].access == Access::Incoming);
-    } else {
-        let relay_w = if compact { 36. } else { 78. };
-        let host = &mut layout.host;
-        host.x = if mode == Mode::RelayOnly {
-            margin
-        } else {
-            margin + peer_w + width * 0.145
-        };
-        let badge_x = if mode == Mode::RelayOnly {
-            width * 0.38
-        } else {
-            (host.right() + width - margin - peer_w) / 2.
-        };
-        let badge = Rect::centered(badge_x, center, relay_w, if compact { 36. } else { 64. });
-        layout.relay = Some(badge);
-        layout.edges.push(Edge {
-            from: (host.right(), center),
-            to: (badge.x, center),
-            style: EdgeStyle::Link(RouteKind::Relay, LinkState::Active),
-            direction: None,
-        });
+    let gap = width * 0.24;
+    if one_sided {
+        layout.host.x = (width - host_w - gap - peer_w) / 2.;
     }
-    for (left, mut wing) in [(true, direct), (false, relay)] {
+    for (left, mut wing) in [(true, left_wing), (false, right_wing)] {
         wing.sort_by_key(|&i| match links[i].state {
             LinkState::Active => 1,
             LinkState::Online => 2,
@@ -199,32 +249,20 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
             LinkState::TurnedOff => 4,
             _ => 0,
         });
-        let hub = if left {
-            layout.host
-        } else {
-            layout.relay.unwrap_or(layout.host)
-        };
-        let wide = mode == Mode::RelayOnly;
+        let hub = layout.host;
         let count = wing.len().min(4);
-        let w = if wide {
-            width - margin - hub.right() - width * 0.10
-        } else {
-            peer_w
-        };
         let step = if count == 4 { 50. } else { 64. };
         for (slot, &peer) in wing.iter().take(count).enumerate() {
             let offset = slot as f32 - (count as f32 - 1.) / 2.;
             let y = center + offset * step;
-            let rect = Rect::centered(
-                if left {
-                    margin + w / 2.
-                } else {
-                    width - margin - w / 2.
-                },
-                y,
-                w,
-                if wide { 36. } else { 44. },
-            );
+            let x = if one_sided {
+                layout.host.right() + gap + peer_w / 2.
+            } else if left {
+                margin + peer_w / 2.
+            } else {
+                width - margin - peer_w / 2.
+            };
+            let rect = Rect::centered(x, y, peer_w, 44.);
             let more = if slot == 3 && wing.len() > 4 {
                 wing.len() - 3
             } else {
@@ -236,11 +274,8 @@ fn compute_topology_layout(links: &[PeerLink], width: f32) -> TopologyLayout {
                 center + offset * (hub.h / 4.).min(20.),
             );
             let to = (if left { rect.right() } else { rect.x }, y);
-            let pill = (more == 0
-                && link.state != LinkState::TurnedOff
-                && link.route != RouteKind::Relay
-                && link.graph_rtt().is_some())
-            .then(|| Rect::centered((from.0 + to.0) / 2., (from.1 + to.1) / 2., 62., 17.));
+            let pill = (more == 0 && link.connected() && link.graph_rtt().is_some())
+                .then(|| Rect::centered((from.0 + to.0) / 2., (from.1 + to.1) / 2., 62., 17.));
             if more == 0 && link.state != LinkState::TurnedOff {
                 layout.edges.push(Edge {
                     from,
@@ -486,12 +521,21 @@ fn empty_slot(pair: bool, can_pair: bool, cx: &Context<NativeRoot>) -> gpui::Sta
         })
 }
 
-fn peer_node(
-    root: &NativeRoot,
-    peer: &SettingsPeer,
-    wide: bool,
-    cx: &Context<NativeRoot>,
-) -> AnyElement {
+fn peer_label(link: PeerLink) -> String {
+    if link.turned_off {
+        crate::i18n::text("remote.turned_off").into()
+    } else {
+        match link.state {
+            LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
+            LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
+            LinkState::TurnedOff => crate::i18n::text("remote.turned_off").into(),
+            LinkState::Online | LinkState::Unpaired => crate::i18n::text("client.online").into(),
+            _ => short_route_text(link.route).to_owned(),
+        }
+    }
+}
+
+fn peer_node(root: &NativeRoot, peer: &SettingsPeer, cx: &Context<NativeRoot>) -> AnyElement {
     let link = peer.link;
     let color = tone(link.route, link.state);
     let pair = matches!(link.state, LinkState::Revoked | LinkState::Unpaired);
@@ -506,24 +550,10 @@ fn peer_node(
         Access::Outgoing => "↗",
         _ => "",
     };
-    let label = if link.turned_off {
-        crate::i18n::text("remote.turned_off").into()
-    } else {
-        match link.state {
-            LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
-            LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
-            LinkState::TurnedOff => crate::i18n::text("remote.turned_off").into(),
-            LinkState::Online | LinkState::Unpaired => crate::i18n::text("client.online").into(),
-            _ if link.route == RouteKind::Relay => link
-                .graph_rtt()
-                .map(|ms| format!("{ms} ms"))
-                .unwrap_or_else(|| crate::i18n::text("remote.link_connected").to_owned()),
-            _ => short_route_text(link.route).to_owned(),
-        }
-    };
+    let label = peer_label(link);
+    let debug_label = label.clone();
     let name = div()
         .min_w_0()
-        .when(wide, |el| el.flex_1())
         .flex()
         .items_center()
         .gap_1()
@@ -539,7 +569,6 @@ fn peer_node(
     let details = div()
         .debug_selector(|| "REMOTE_TOPOLOGY_DETAILS".into())
         .min_w_0()
-        .when(wide, |el| el.flex_none())
         .flex()
         .items_center()
         .gap_1()
@@ -548,13 +577,24 @@ fn peer_node(
         .child(div().flex_none().size(rems(5. / 16.)).rounded_full().bg(
             if link.state == LinkState::TurnedOff {
                 theme::faint()
-            } else if !link.attention() && link.route == RouteKind::Relay {
+            } else if !link.attention()
+                && (link.route == RouteKind::Relay
+                    || matches!(link.state, LinkState::Online | LinkState::Unpaired))
+            {
                 theme::accent()
             } else {
                 color
             },
         ))
-        .child(div().min_w_0().truncate().child(label))
+        .child(
+            div()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(move || format!("REMOTE_TOPOLOGY_LABEL:{debug_label}"))
+                })
+                .min_w_0()
+                .truncate()
+                .child(label),
+        )
         .when(!pair && link.state != LinkState::TurnedOff, |el| {
             el.child(direction)
         })
@@ -605,16 +645,10 @@ fn peer_node(
         .debug_selector(|| "REMOTE_TOPOLOGY_PEER".into())
         .size_full()
         .flex()
+        .flex_col()
         .justify_center()
         .px_2()
         .gap_0p5()
-        .map(|el| {
-            if wide {
-                el.items_center().justify_between().gap_2()
-            } else {
-                el.flex_col()
-            }
-        })
         .rounded_md()
         .border_1()
         .border_color(theme::surface_border(color))
@@ -797,72 +831,26 @@ impl NativeRoot {
                 .child(left.place(empty_slot(true, can_pair, cx)))
                 .child(right.place(empty_slot(false, can_pair, cx)));
         }
-        if mode != Mode::AllOffline {
-            let labels = match mode {
-                Mode::Empty => [
-                    "remote.incoming_direct",
-                    "remote.host_heading",
-                    "remote.connect_to_another",
-                ],
-                Mode::DirectOnly => [
-                    "remote.incoming_direct",
-                    "remote.host_heading",
-                    "remote.outgoing_direct",
-                ],
-                Mode::RelayOnly => [
-                    "remote.host_heading",
-                    "remote.cloud_hop",
-                    "remote.via_relay",
-                ],
-                _ => [
-                    "remote.direct_heading",
-                    "remote.host_heading",
-                    "remote.via_relay",
-                ],
+        for (i, heading) in layout.headings().into_iter().enumerate() {
+            let color = if i == 0 && mode == Mode::Empty && can_pair {
+                theme::accent()
+            } else {
+                theme::muted()
             };
-            for (i, (rect, label)) in layout.headings().into_iter().zip(labels).enumerate() {
-                let color =
-                    if i == 0 && (mode == Mode::Balanced || (mode == Mode::Empty && can_pair)) {
-                        theme::accent()
-                    } else {
-                        theme::muted()
-                    };
-                graph = graph.child(
-                    rect.place(div())
-                        .truncate()
-                        .when(i == 1, |el| el.text_center())
-                        .when(i == 2, |el| el.text_right())
-                        .text_size(theme::text_micro())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color)
-                        .child(crate::i18n::text(label)),
-                );
-            }
-        }
-        if let Some(badge) = layout.relay {
             graph = graph.child(
-                badge.place(
-                    div()
-                        .debug_selector(|| "REMOTE_TOPOLOGY_RELAY".into())
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme::border_strong())
-                        .bg(theme::raised())
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .text_size(theme::text_meta())
-                        .child(glyph("cloud.svg", 15., theme::text()))
-                        .when(w >= 720., |el| {
-                            el.child(short_route_text(RouteKind::Relay)).child(
-                                div()
-                                    .text_size(theme::text_micro())
-                                    .text_color(theme::muted())
-                                    .child(crate::i18n::text("remote.encrypted")),
-                            )
-                        }),
-                ),
+                heading
+                    .rect
+                    .place(div())
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(move || format!("REMOTE_TOPOLOGY_HEADING_{i}"))
+                    })
+                    .truncate()
+                    .when(heading.align == HeadingAlign::Center, |el| el.text_center())
+                    .when(heading.align == HeadingAlign::Right, |el| el.text_right())
+                    .text_size(theme::text_micro())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(crate::i18n::text(heading.label)),
             );
         }
         for node in &layout.nodes {
@@ -871,14 +859,10 @@ impl NativeRoot {
                 graph = graph.child(node.rect.place(overflow(peer, node.more, false)));
                 continue;
             }
-            graph = graph.child(node.rect.place(div()).child(peer_node(
-                self,
-                peer,
-                mode == Mode::RelayOnly,
-                cx,
-            )));
+            graph = graph.child(node.rect.place(div()).child(peer_node(self, peer, cx)));
             if let (Some(rect), Some(ms)) = (node.pill, peer.link.graph_rtt()) {
                 let color = tone(peer.link.route, peer.link.state);
+                let route_key = peer.link.route.as_str();
                 graph = graph.child(
                     rect.place(div())
                         .flex()
@@ -897,7 +881,18 @@ impl NativeRoot {
                                 .border_color(theme::surface_border(color))
                                 .text_color(color)
                                 .text_size(theme::text_micro())
-                                .child(glyph(route_icon_path(peer.link.route), 10., color))
+                                .child(
+                                    div()
+                                        .when(cfg!(test), |el| {
+                                            el.debug_selector(move || {
+                                                format!("REMOTE_TOPOLOGY_RTT_ROUTE:{route_key}")
+                                            })
+                                        })
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .child(glyph(route_icon_path(peer.link.route), 10., color)),
+                                )
                                 .child(div().min_w_0().truncate().child(format!("{ms} ms"))),
                         ),
                 );
@@ -1194,7 +1189,7 @@ mod tests {
         for width in [560., 640., 719., 720., 760., 792.] {
             let empty = compute_topology_layout(&[], width);
             assert_eq!(empty.mode, Mode::Empty);
-            assert!(empty.nodes.is_empty() && empty.relay.is_none() && empty.offline.is_empty());
+            assert!(empty.nodes.is_empty() && empty.centered.is_none() && empty.offline.is_empty());
             assert_eq!(empty.height, 172.);
             assert_eq!((empty.host.y, empty.host.h), (46., 96.));
             let [pair, add] = empty.slots.unwrap();
@@ -1230,61 +1225,33 @@ mod tests {
         peer.state = LinkState::Active;
         let small = compute_topology_layout(&[peer], 559.);
         assert_eq!(small.height, 32.);
-        assert!(small.nodes.is_empty() && small.edges.is_empty() && small.relay.is_none());
-    }
-
-    #[test]
-    fn direct_relay_and_balanced_graphs_use_only_host_and_relay_hops() {
-        let incoming = link(RouteKind::Lan, Access::Incoming, LinkState::Active);
-        let outgoing = link(RouteKind::Tailscale, Access::Outgoing, LinkState::Active);
-        let both = link(RouteKind::Lan, Access::Both, LinkState::Active);
-        let cloud = link(RouteKind::Relay, Access::Both, LinkState::Active);
-        let direct = compute_topology_layout(&[incoming, outgoing, both], 760.);
-        assert_eq!(direct.mode, Mode::DirectOnly);
-        assert!(direct.relay.is_none());
-        assert!(direct.nodes[0].rect.right() < direct.host.x);
-        assert!(direct.nodes[1..]
-            .iter()
-            .all(|n| n.rect.x > direct.host.right()));
-        assert_eq!(direct.edges.len(), 3);
-        assert_eq!(direct.edges[2].direction, Some(Access::Both));
-        let relay = compute_topology_layout(&[cloud], 760.);
-        assert_eq!(relay.mode, Mode::RelayOnly);
-        assert!(relay.host.x < 24.);
-        assert!(relay.nodes[0].rect.w > 300.);
-        assert_eq!(relay.edges.len(), 2);
-        let mixed = compute_topology_layout(&[outgoing, cloud], 760.);
-        assert_eq!(mixed.mode, Mode::Balanced);
-        assert_eq!(mixed.edges.len(), 3);
-        assert_eq!(mixed.edges[0].from.0, mixed.host.right());
-        assert_eq!(mixed.edges[0].to.0, mixed.relay.unwrap().x);
-        assert_eq!(mixed.edges[1].from.0, mixed.host.x);
-        assert_eq!(mixed.edges[2].from.0, mixed.relay.unwrap().right());
-        assert_eq!(
-            mixed.edges[1].style,
-            EdgeStyle::Link(RouteKind::Tailscale, LinkState::Active)
-        );
+        assert!(small.nodes.is_empty() && small.edges.is_empty());
     }
 
     #[test]
     fn both_wings_cap_and_promote_degraded_reconnecting_and_revoked_above_unpaired() {
-        let links: Vec<_> = [RouteKind::Lan, RouteKind::Relay]
-            .into_iter()
-            .flat_map(|route| {
-                [
-                    LinkState::Unpaired,
-                    LinkState::Online,
-                    LinkState::Active,
-                    LinkState::Active,
-                    LinkState::Degraded,
-                    LinkState::Reconnecting,
-                    LinkState::Revoked,
-                    LinkState::Offline,
-                ]
-                .map(|state| link(route, Access::Outgoing, state))
-            })
-            .collect();
+        let links: Vec<_> = [
+            (Access::Incoming, RouteKind::Lan),
+            (Access::Outgoing, RouteKind::Relay),
+        ]
+        .into_iter()
+        .flat_map(|(access, route)| {
+            [
+                LinkState::Unpaired,
+                LinkState::Online,
+                LinkState::Active,
+                LinkState::Active,
+                LinkState::Degraded,
+                LinkState::Reconnecting,
+                LinkState::Revoked,
+                LinkState::Offline,
+            ]
+            .map(|state| link(route, access, state))
+        })
+        .collect();
         let layout = compute_topology_layout(&links, 760.);
+        assert_eq!(layout.mode, Mode::Links);
+        assert_eq!(layout.centered, None);
         assert_eq!(layout.nodes.len(), 8);
         assert_eq!(layout.offline, vec![7, 15]);
         for wing in layout.nodes.as_chunks::<4>().0 {
@@ -1292,8 +1259,9 @@ mod tests {
             assert_eq!(links[wing[3].peer].state, LinkState::Active);
             assert!(wing[..3].iter().all(|n| links[n.peer].attention()));
         }
-        assert_eq!(layout.edges.len(), 7);
-        for (edges, route) in layout.edges[1..]
+        assert_eq!(layout.edges.len(), 6);
+        for (edges, route) in layout
+            .edges
             .as_chunks::<3>()
             .0
             .iter()
@@ -1309,24 +1277,27 @@ mod tests {
     }
 
     #[test]
-    fn cards_badges_and_rtt_pills_stay_separate_across_breakpoints_and_wing_sizes() {
-        let left = link(RouteKind::Lan, Access::Incoming, LinkState::Active);
+    fn layout_across_widths_wing_sizes_and_every_route_keeps_geometry_and_edges_clean() {
         for width in 560..=792 {
             let width = width as f32;
-            for right in [RouteKind::Relay, RouteKind::Tailscale] {
+            let expected_host_w = if width < 720. { 126. } else { 146. };
+            let expected_centered_peer_w = (width * 0.25).clamp(140., 200.);
+            let expected_gap = width * 0.24;
+            for route in RouteKind::ALL {
+                let mut left = link(route, Access::Incoming, LinkState::Active);
+                left.outgoing_rtt = None;
+                left.outgoing = None;
+                let right = link(route, Access::Both, LinkState::Active);
                 for a in 0..=6 {
                     for b in 0..=6 {
                         let mut links = vec![left; a];
-                        links.extend(vec![link(right, Access::Both, LinkState::Active); b]);
+                        links.extend(vec![right; b]);
                         let layout = compute_topology_layout(&links, width);
+                        let headings = layout.headings();
                         let mut boxes = vec![layout.host];
-                        boxes.extend(layout.headings());
+                        boxes.extend(headings.iter().map(|h| h.rect));
                         boxes.extend(layout.slots.into_iter().flatten());
-                        if let Some(badge) = layout.relay {
-                            assert_eq!(badge.w < 40., width < 720.);
-                            boxes.push(badge);
-                        }
-                        for node in layout.nodes {
+                        for node in &layout.nodes {
                             boxes.push(node.rect);
                             boxes.extend(node.pill);
                         }
@@ -1335,7 +1306,8 @@ mod tests {
                                 rect.x >= 0.
                                     && rect.right() <= width
                                     && rect.y >= 0.
-                                    && rect.y + rect.h <= layout.height
+                                    && rect.y + rect.h <= layout.height,
+                                "width={width} route={route:?} ({a},{b}): {rect:?} leaves map"
                             );
                             for other in &boxes[..i] {
                                 assert!(
@@ -1343,14 +1315,250 @@ mod tests {
                                         || other.x >= rect.right()
                                         || rect.y >= other.y + other.h
                                         || other.y >= rect.y + rect.h,
-                                    "{width} {:?}: {rect:?} overlaps {other:?}",
-                                    layout.mode
+                                    "width={width} route={route:?} ({a},{b}): {rect:?} overlaps {other:?}"
+                                );
+                            }
+                        }
+
+                        if a == 0 && b == 0 {
+                            assert_eq!(layout.mode, Mode::Empty);
+                            assert_eq!(headings.len(), 3);
+                            continue;
+                        }
+                        assert_eq!(layout.mode, Mode::Links);
+                        assert_eq!((layout.host.w, layout.host.h), (expected_host_w, 96.));
+                        let visible_nodes: Vec<_> =
+                            layout.nodes.iter().filter(|n| n.more == 0).collect();
+                        assert_eq!(layout.edges.len(), visible_nodes.len());
+
+                        if a > 0 && b > 0 {
+                            assert_eq!(layout.centered, None);
+                            assert!((layout.host.x + layout.host.w / 2. - width / 2.).abs() < 0.01);
+                            assert_eq!(headings.len(), 3);
+                            assert_eq!(
+                                headings
+                                    .iter()
+                                    .map(|h| (h.label, h.align))
+                                    .collect::<Vec<_>>(),
+                                vec![
+                                    ("remote.incoming_direct", HeadingAlign::Left),
+                                    ("remote.host_heading", HeadingAlign::Center),
+                                    ("remote.outgoing_direct", HeadingAlign::Right),
+                                ]
+                            );
+                            let left_count = a.min(4);
+                            for node in &layout.nodes[..left_count] {
+                                assert!(node.rect.right() < layout.host.x);
+                            }
+                            for node in &layout.nodes[left_count..] {
+                                assert!(node.rect.x > layout.host.right());
+                            }
+                            for (edge, node) in layout.edges.iter().zip(visible_nodes) {
+                                let is_left = node.rect.right() < layout.host.x;
+                                let expected_from_x = if is_left {
+                                    layout.host.x
+                                } else {
+                                    layout.host.right()
+                                };
+                                let expected_to_x = if is_left {
+                                    node.rect.right()
+                                } else {
+                                    node.rect.x
+                                };
+                                assert!((edge.from.0 - expected_from_x).abs() < 0.01);
+                                assert!(
+                                    edge.from.1 >= layout.host.y
+                                        && edge.from.1 <= layout.host.y + layout.host.h
+                                );
+                                assert!((edge.to.0 - expected_to_x).abs() < 0.01);
+                                assert!(
+                                    (edge.to.1 - (node.rect.y + node.rect.h / 2.)).abs() < 0.01
+                                );
+                            }
+                        } else {
+                            let expected_side = if a > 0 {
+                                Side::Incoming
+                            } else {
+                                Side::Outgoing
+                            };
+                            let expected_peer_heading = if a > 0 {
+                                "remote.incoming_direct"
+                            } else {
+                                "remote.outgoing_direct"
+                            };
+                            assert_eq!(layout.centered, Some(expected_side));
+                            assert_eq!(headings.len(), 2);
+                            assert_eq!(headings[0].label, "remote.host_heading");
+                            assert_eq!(headings[0].align, HeadingAlign::Left);
+                            assert!((headings[0].rect.x - layout.host.x).abs() < 0.01);
+                            assert_eq!(headings[1].label, expected_peer_heading);
+                            assert_eq!(headings[1].align, HeadingAlign::Left);
+                            assert!((headings[1].rect.x - layout.nodes[0].rect.x).abs() < 0.01);
+                            for node in &layout.nodes {
+                                assert!((node.rect.w - expected_centered_peer_w).abs() < 0.01);
+                                assert_eq!(node.rect.h, 44.);
+                                assert!(
+                                    (node.rect.x - layout.host.right() - expected_gap).abs() < 0.01
+                                );
+                                assert!(
+                                    (layout.host.x - (width - node.rect.right())).abs() < 0.01,
+                                    "width={width} route={route:?} ({a},{b}): off-center"
+                                );
+                            }
+                            for (edge, node) in layout.edges.iter().zip(visible_nodes) {
+                                assert!((edge.from.0 - layout.host.right()).abs() < 0.01);
+                                assert!(
+                                    edge.from.1 >= layout.host.y
+                                        && edge.from.1 <= layout.host.y + layout.host.h
+                                );
+                                assert!((edge.to.0 - node.rect.x).abs() < 0.01);
+                                assert!(
+                                    (edge.to.1 - (node.rect.y + node.rect.h / 2.)).abs() < 0.01
                                 );
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sides_depend_only_on_access_and_survive_route_and_state_changes() {
+        let incoming_anchor = link(RouteKind::Lan, Access::Incoming, LinkState::Active);
+        let outgoing_anchor = link(RouteKind::Lan, Access::Outgoing, LinkState::Active);
+
+        for route in RouteKind::ALL {
+            for state in [
+                LinkState::Active,
+                LinkState::Degraded,
+                LinkState::Online,
+                LinkState::Unpaired,
+                LinkState::Reconnecting,
+                LinkState::Revoked,
+                LinkState::TurnedOff,
+            ] {
+                for access in [
+                    Access::Incoming,
+                    Access::Outgoing,
+                    Access::Both,
+                    Access::Unpaired,
+                ] {
+                    let peer = link(route, access, state);
+                    let alone = compute_topology_layout(&[peer], 760.);
+                    assert_eq!(alone.mode, Mode::Links);
+                    let expected_side = if access == Access::Incoming {
+                        Side::Incoming
+                    } else {
+                        Side::Outgoing
+                    };
+                    assert_eq!(
+                        alone.centered,
+                        Some(expected_side),
+                        "route={route:?} state={state:?} access={access:?}"
+                    );
+
+                    // With an anchor on the opposite side, the peer lands in its access column.
+                    let anchor = if access == Access::Incoming {
+                        outgoing_anchor
+                    } else {
+                        incoming_anchor
+                    };
+                    let both = compute_topology_layout(&[peer, anchor], 760.);
+                    assert_eq!(both.centered, None);
+                    let peer_node = both.nodes.iter().find(|n| n.peer == 0).unwrap();
+                    if access == Access::Incoming {
+                        assert!(
+                            peer_node.rect.right() < both.host.x,
+                            "incoming peer must stay left for route={route:?} state={state:?}"
+                        );
+                    } else {
+                        assert!(
+                            peer_node.rect.x > both.host.right(),
+                            "non-incoming peer must stay right for route={route:?} state={state:?} access={access:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // A computer keeps the exact same side and card geometry when its route changes or closes.
+        let mut peer_states = [
+            link(RouteKind::Lan, Access::Both, LinkState::Active),
+            link(RouteKind::Tailscale, Access::Both, LinkState::Active),
+            link(RouteKind::Relay, Access::Both, LinkState::Active),
+            link(RouteKind::Relay, Access::Both, LinkState::Online),
+            link(RouteKind::Lan, Access::Both, LinkState::Online),
+        ];
+        peer_states[3].outgoing = None;
+        peer_states[3].outgoing_rtt = None;
+        peer_states[4].outgoing = None;
+        peer_states[4].outgoing_rtt = None;
+
+        let baseline_alone = compute_topology_layout(&[peer_states[0]], 760.);
+        let baseline_both = compute_topology_layout(&[incoming_anchor, peer_states[0]], 760.);
+        for state in &peer_states[1..] {
+            let alone = compute_topology_layout(&[*state], 760.);
+            assert_eq!(alone.centered, baseline_alone.centered);
+            assert_eq!(alone.host.x, baseline_alone.host.x);
+            assert_eq!(alone.nodes[0].rect.x, baseline_alone.nodes[0].rect.x);
+            assert_eq!(alone.nodes[0].rect.y, baseline_alone.nodes[0].rect.y);
+
+            let both = compute_topology_layout(&[incoming_anchor, *state], 760.);
+            assert_eq!(both.centered, None);
+            assert_eq!(both.nodes[1].rect.x, baseline_both.nodes[1].rect.x);
+            assert_eq!(both.nodes[1].rect.y, baseline_both.nodes[1].rect.y);
+        }
+    }
+
+    #[test]
+    fn relay_and_idle_connections_use_line_pill_and_card_labels() {
+        let relay_out = link(RouteKind::Relay, Access::Outgoing, LinkState::Active);
+        let layout = compute_topology_layout(&[relay_out], 760.);
+        assert_eq!(layout.mode, Mode::Links);
+        assert_eq!(layout.centered, Some(Side::Outgoing));
+        assert_eq!(layout.edges.len(), 1);
+        assert_eq!(layout.edges[0].from.0, layout.host.right());
+        assert_eq!(layout.edges[0].to.0, layout.nodes[0].rect.x);
+        assert_eq!(
+            layout.edges[0].style,
+            EdgeStyle::Link(RouteKind::Relay, LinkState::Active)
+        );
+        assert_eq!(layout.edges[0].direction, Some(Access::Outgoing));
+        assert!(
+            layout.nodes[0].pill.is_some(),
+            "connected outbound relay draws its latency pill"
+        );
+        assert_eq!(tone(RouteKind::Relay, LinkState::Active), theme::muted());
+        assert_eq!(route_icon_path(RouteKind::Relay), "cloud.svg");
+        assert_eq!(peer_label(relay_out), short_route_text(RouteKind::Relay));
+
+        // Incoming relay has no outgoing latency pill, keeps Relay label, and points at this computer.
+        let mut relay_in = link(RouteKind::Relay, Access::Incoming, LinkState::Active);
+        relay_in.outgoing = None;
+        relay_in.outgoing_rtt = None;
+        let in_layout = compute_topology_layout(&[relay_in], 760.);
+        assert_eq!(in_layout.centered, Some(Side::Incoming));
+        assert_eq!(in_layout.edges.len(), 1);
+        assert_eq!(in_layout.edges[0].direction, Some(Access::Incoming));
+        assert!(in_layout.nodes[0].pill.is_none());
+        assert_eq!(peer_label(relay_in), short_route_text(RouteKind::Relay));
+
+        // Online but not connected gets a dotted faint line, no pill, and names no route.
+        for route in RouteKind::ALL {
+            let mut idle = link(route, Access::Both, LinkState::Online);
+            idle.outgoing = None;
+            idle.outgoing_rtt = None;
+            let idle_layout = compute_topology_layout(&[idle], 760.);
+            assert_eq!(idle_layout.centered, Some(Side::Outgoing));
+            assert_eq!(idle_layout.edges.len(), 1);
+            assert_eq!(
+                idle_layout.edges[0].style,
+                EdgeStyle::Link(route, LinkState::Online)
+            );
+            assert!(idle_layout.nodes[0].pill.is_none());
+            assert_eq!(tone(route, LinkState::Online), theme::faint());
+            assert_eq!(peer_label(idle), crate::i18n::text("client.online"));
         }
     }
 }
