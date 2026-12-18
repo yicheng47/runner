@@ -2995,6 +2995,7 @@ impl runner_core::protocol::Transport for PromptLaunchFixture {
                                 installed_version: "0.147.0".into(),
                                 min_version: "0.149.0".into(),
                             }),
+                            worktree_error: None,
                         },
                     )));
                 }

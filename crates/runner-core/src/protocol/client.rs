@@ -9,13 +9,20 @@ pub struct ClientError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_gate: Option<super::runtime::RuntimeVersionGate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_error: Option<Box<super::worktree::WorktreeError>>,
 }
 impl ClientError {
     pub fn msg(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             version_gate: None,
+            worktree_error: None,
         }
+    }
+
+    pub fn worktree_error(&self) -> Option<&super::worktree::WorktreeError> {
+        self.worktree_error.as_deref()
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

@@ -59,6 +59,7 @@ impl VersionRange {
             .ok_or_else(|| {
                 Box::new(ErrorMessage {
                     version_gate: None,
+                    worktree_error: None,
                     id: None,
                     code: ErrorCode::UnsupportedVersion,
                     message: "No supported companion protocol version in common.".into(),
@@ -101,6 +102,8 @@ wire_enum!(ErrorCode, Failed, {
 pub struct ErrorMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_gate: Option<crate::protocol::RuntimeVersionGate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_error: Option<crate::protocol::WorktreeError>,
     pub id: Option<u64>,
     pub code: ErrorCode,
     pub message: String,

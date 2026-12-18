@@ -101,3 +101,138 @@ pub enum WorktreeCheckout {
         missing: bool,
     },
 }
+
+/// Typed worktree failure category preserved from the host through Companion and `ClientError`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorktreeErrorKind {
+    #[serde(rename = "branchGone")]
+    BranchGone,
+    #[serde(rename = "branchAmbiguous")]
+    BranchAmbiguous,
+    #[serde(rename = "recreateFailed")]
+    RecreateFailed,
+    #[serde(rename = "checkoutReappeared")]
+    CheckoutReappeared,
+    #[serde(rename = "siblingBusy")]
+    SiblingBusy,
+    #[serde(rename = "invalidInput")]
+    InvalidInput,
+    #[serde(rename = "occupied")]
+    Occupied,
+    #[serde(rename = "dirty")]
+    Dirty,
+    #[serde(rename = "staleTarget")]
+    StaleTarget,
+    #[serde(untagged)]
+    Unrecognized(String),
+}
+
+/// Structured worktree failure carried over Companion and `ClientError` without raw command output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeError {
+    pub kind: WorktreeErrorKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_branches: Vec<String>,
+}
+
+impl WorktreeError {
+    pub fn branch_gone() -> Self {
+        Self {
+            kind: WorktreeErrorKind::BranchGone,
+            candidate_branches: Vec::new(),
+        }
+    }
+
+    pub fn branch_ambiguous(candidate_branches: Vec<String>) -> Self {
+        Self {
+            kind: WorktreeErrorKind::BranchAmbiguous,
+            candidate_branches,
+        }
+    }
+
+    pub fn recreate_failed() -> Self {
+        Self {
+            kind: WorktreeErrorKind::RecreateFailed,
+            candidate_branches: Vec::new(),
+        }
+    }
+
+    pub fn checkout_reappeared() -> Self {
+        Self {
+            kind: WorktreeErrorKind::CheckoutReappeared,
+            candidate_branches: Vec::new(),
+        }
+    }
+
+    pub fn sibling_busy() -> Self {
+        Self {
+            kind: WorktreeErrorKind::SiblingBusy,
+            candidate_branches: Vec::new(),
+        }
+    }
+
+    pub fn invalid_input() -> Self {
+        Self {
+            kind: WorktreeErrorKind::InvalidInput,
+            candidate_branches: Vec::new(),
+        }
+    }
+
+    pub fn occupied() -> Self {
+        Self {
+            kind: WorktreeErrorKind::Occupied,
+            candidate_branches: Vec::new(),
+        }
+    }
+
+    pub fn dirty() -> Self {
+        Self {
+            kind: WorktreeErrorKind::Dirty,
+            candidate_branches: Vec::new(),
+        }
+    }
+
+    pub fn stale_target() -> Self {
+        Self {
+            kind: WorktreeErrorKind::StaleTarget,
+            candidate_branches: Vec::new(),
+        }
+    }
+
+    pub fn safe_message(&self) -> String {
+        match &self.kind {
+            WorktreeErrorKind::BranchGone => {
+                "The worktree's branch no longer exists on the host.".into()
+            }
+            WorktreeErrorKind::BranchAmbiguous => {
+                "Multiple local branches match the missing worktree on the host.".into()
+            }
+            WorktreeErrorKind::RecreateFailed => {
+                "The host could not recreate the missing worktree.".into()
+            }
+            WorktreeErrorKind::CheckoutReappeared => {
+                "That worktree checkout exists again on the host; try resuming normally.".into()
+            }
+            WorktreeErrorKind::SiblingBusy => {
+                "Stop all mission members and wait until they are idle before restoring in the main checkout.".into()
+            }
+            WorktreeErrorKind::InvalidInput => {
+                "Choose a valid branch name, base, and Git checkout on the host.".into()
+            }
+            WorktreeErrorKind::Occupied => {
+                "The worktree is still in use by another chat, terminal, or mission on the host."
+                    .into()
+            }
+            WorktreeErrorKind::Dirty => {
+                "The worktree has uncommitted changes on the host and was not removed.".into()
+            }
+            WorktreeErrorKind::StaleTarget => {
+                "The worktree changed, is locked, or is no longer eligible on the host.".into()
+            }
+            WorktreeErrorKind::Unrecognized(_) => {
+                "The remote computer refused the worktree request.".into()
+            }
+        }
+    }
+}

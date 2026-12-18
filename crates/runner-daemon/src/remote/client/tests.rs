@@ -25,6 +25,7 @@ enum RelayCommand {
     Frame(u32, Option<Vec<u8>>),
     Host(HostCommand, oneshot::Sender<()>),
     PushClosing(c::ClosingReason, oneshot::Sender<()>),
+    SetFeatures(Vec<&'static str>, oneshot::Sender<()>),
     Drop(oneshot::Sender<()>),
 }
 struct Relay {
@@ -421,6 +422,10 @@ impl Fixture {
                                 }
                                 let _ = reply.send(());
                             }
+                            RelayCommand::SetFeatures(features, reply) => {
+                                channels.features = features;
+                                let _ = reply.send(());
+                            }
                             RelayCommand::Drop(reply) => { for socket in sockets.values_mut() { let _ = socket.send(Message::Close(None)).await; }
                                     sockets.clear(); for id in 1..next { channels.closed(id); } let _ = reply.send(()); }
                         }
@@ -489,6 +494,14 @@ impl Fixture {
     async fn drop_route(&self) {
         let (tx, rx) = oneshot::channel();
         self.relay.tx.send(RelayCommand::Drop(tx)).unwrap();
+        rx.await.unwrap();
+    }
+    async fn set_features(&self, features: Vec<&'static str>) {
+        let (tx, rx) = oneshot::channel();
+        self.relay
+            .tx
+            .send(RelayCommand::SetFeatures(features, tx))
+            .unwrap();
         rx.await.unwrap();
     }
     async fn push_closing(&self, reason: c::ClosingReason) {

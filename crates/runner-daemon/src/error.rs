@@ -84,6 +84,12 @@ pub enum Error {
         message: String,
     },
 
+    #[error("{message}")]
+    Worktree {
+        error: runner_core::protocol::WorktreeError,
+        message: String,
+    },
+
     #[error("{0}")]
     Msg(String),
 }
@@ -96,24 +102,40 @@ impl Error {
         }
     }
 
+    pub fn worktree(
+        error: runner_core::protocol::WorktreeError,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Worktree {
+            error,
+            message: message.into(),
+        }
+    }
+
     pub fn context(self, context: &str) -> Self {
         match self {
             Self::RuntimeVersionGate(_)
             | Self::PathUnavailable { .. }
             | Self::GitTimeout { .. } => self,
+            Self::Worktree { error, message } => Self::Worktree {
+                error,
+                message: format!("{context}: {message}"),
+            },
             error => Self::msg(format!("{context}: {error}")),
         }
     }
 
     pub fn into_client_error(self) -> runner_core::protocol::ClientError {
         let message = self.to_string();
-        let version_gate = match self {
-            Self::RuntimeVersionGate(gate) => Some(gate),
-            _ => None,
+        let (version_gate, worktree_error) = match self {
+            Self::RuntimeVersionGate(gate) => (Some(gate), None),
+            Self::Worktree { error, .. } => (None, Some(error)),
+            _ => (None, None),
         };
         runner_core::protocol::ClientError {
             message,
             version_gate,
+            worktree_error: worktree_error.map(Box::new),
         }
     }
 
@@ -158,9 +180,15 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl From<runner_core::protocol::ClientError> for Error {
     fn from(error: runner_core::protocol::ClientError) -> Self {
-        match error.version_gate {
-            Some(gate) => Self::RuntimeVersionGate(gate),
-            None => Self::msg(error.message),
+        if let Some(gate) = error.version_gate {
+            Self::RuntimeVersionGate(gate)
+        } else if let Some(worktree_error) = error.worktree_error {
+            Self::Worktree {
+                error: *worktree_error,
+                message: error.message,
+            }
+        } else {
+            Self::msg(error.message)
         }
     }
 }

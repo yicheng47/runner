@@ -3,13 +3,14 @@ use crate::error::{Error, Result};
 use crate::repo;
 use crate::AppCore;
 use runner_core::app_paths::{
-    is_existing_dir, normalize_checkout_path, normalized_checkout_starts_with, same_checkout_path,
+    is_existing_dir, normalize_checkout_path, normalize_checkout_path_lexical,
+    normalized_checkout_starts_with, path_contains_parent_dir, same_checkout_path,
     same_normalized_checkout_path,
 };
 use runner_core::protocol::files::{WorktreeEntry, WorktreeKind};
 use runner_core::protocol::worktree::{
     MissingWorktreeBranchState, WorktreeCheckout, WorktreeCreated, WorktreeDefaultBase,
-    WorktreeItem, WorktreeList, WorktreeNameCheck, WorktreeRemoved,
+    WorktreeError, WorktreeItem, WorktreeList, WorktreeNameCheck, WorktreeRemoved,
 };
 use rusqlite::Connection;
 use std::path::{Component, Path, PathBuf};
@@ -74,18 +75,24 @@ fn run_git_checked(git: &Git, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 fn validate_branch_name(git: &Git, dir: &Path, branch: &str) -> Result<()> {
     if branch.is_empty() {
-        return Err(Error::msg("branch name cannot be empty"));
+        return Err(Error::worktree(
+            WorktreeError::invalid_input(),
+            "branch name cannot be empty",
+        ));
     }
     let output = run_git_status(git, dir, &["check-ref-format", "--branch", branch])?;
     if !output.status.success() {
-        return Err(Error::msg(git_error_message(
-            &output,
-            "invalid branch name",
-        )));
+        return Err(Error::worktree(
+            WorktreeError::invalid_input(),
+            git_error_message(&output, "invalid branch name"),
+        ));
     }
     let normalized = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if normalized != branch || normalized == "HEAD" {
-        return Err(Error::msg(format!("'{branch}' is not a valid branch name")));
+        return Err(Error::worktree(
+            WorktreeError::invalid_input(),
+            format!("'{branch}' is not a valid branch name"),
+        ));
     }
     Ok(())
 }
@@ -94,30 +101,39 @@ struct RepoContext {
     main_checkout: PathBuf,
     common_dir: PathBuf,
     entries: Vec<WorktreeEntry>,
+    full_commits: Vec<Option<String>>,
 }
 
 fn repo_context(git: &Git, dir: &Path) -> Result<RepoContext> {
     if !is_existing_dir(dir) {
-        return Err(Error::msg(format!(
-            "directory does not exist: {}",
-            dir.display()
-        )));
+        return Err(Error::worktree(
+            WorktreeError::invalid_input(),
+            format!("directory does not exist: {}", dir.display()),
+        ));
     }
     let Some(repo) = git.try_rev_parse(dir)? else {
-        return Err(Error::msg(format!(
-            "{} is not inside a git repository",
-            dir.display()
-        )));
+        return Err(Error::worktree(
+            WorktreeError::invalid_input(),
+            format!("{} is not inside a git repository", dir.display()),
+        ));
     };
-    let entries = git.worktrees(&repo.top)?;
+    let paired = git.worktrees_with_full_commits(&repo.top)?;
+    let (entries, full_commits): (Vec<WorktreeEntry>, Vec<Option<String>>) =
+        paired.into_iter().unzip();
     let main = entries
         .iter()
         .find(|entry| entry.kind == WorktreeKind::Main)
-        .ok_or_else(|| Error::msg("bare git repositories are not supported for worktrees"))?;
+        .ok_or_else(|| {
+            Error::worktree(
+                WorktreeError::invalid_input(),
+                "bare git repositories are not supported for worktrees",
+            )
+        })?;
     Ok(RepoContext {
         main_checkout: normalize_checkout_path(&main.path),
         common_dir: normalize_checkout_path(&repo.common_dir),
         entries,
+        full_commits,
     })
 }
 
@@ -240,14 +256,25 @@ fn resolve_default_base_in_main(git: &Git, main_checkout: &Path) -> Result<Optio
 fn verify_explicit_base(git: &Git, main_checkout: &Path, base: &str) -> Result<String> {
     let trimmed = base.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
-        return Err(Error::msg(format!("invalid base ref: '{base}'")));
+        return Err(Error::worktree(
+            WorktreeError::invalid_input(),
+            format!("invalid base ref: '{base}'"),
+        ));
     }
     let spec = format!("{trimmed}^{{commit}}");
-    run_git_checked(
+    if let Err(error) = run_git_checked(
         git,
         main_checkout,
         &["rev-parse", "--verify", "--end-of-options", &spec],
-    )?;
+    ) {
+        if error.is_timeout() {
+            return Err(error);
+        }
+        return Err(Error::worktree(
+            WorktreeError::invalid_input(),
+            error.to_string(),
+        ));
+    }
     Ok(trimmed.to_owned())
 }
 
@@ -348,6 +375,39 @@ fn unavailable_registration_reason(entry: &WorktreeEntry) -> String {
             entry.path.display()
         )
     }
+}
+
+fn safe_unavailable_registration_reason(entry: &WorktreeEntry) -> String {
+    if entry.locked {
+        "That branch is registered to a locked missing worktree; unlock or prune it first."
+            .to_owned()
+    } else {
+        "That branch is registered to a missing worktree; prune it first.".to_owned()
+    }
+}
+
+fn path_has_non_prunable_collision_safe(
+    entries: &[WorktreeEntry],
+    target_path: &Path,
+) -> Option<String> {
+    if let Some(existing) = entries
+        .iter()
+        .find(|entry| !entry.prunable && same_normalized_checkout_path(&entry.path, target_path))
+    {
+        if !is_existing_dir(&existing.path) {
+            return Some(safe_unavailable_registration_reason(existing));
+        }
+        return Some(
+            "The target worktree path is already checked out by another branch.".to_owned(),
+        );
+    }
+    let has_prunable = entries
+        .iter()
+        .any(|entry| entry.prunable && same_normalized_checkout_path(&entry.path, target_path));
+    if !has_prunable && target_path.exists() {
+        return Some("A folder or file already exists at the target worktree path.".to_owned());
+    }
+    None
 }
 
 fn path_has_non_prunable_collision(
@@ -726,6 +786,9 @@ pub(crate) struct WorktreeGate {
     before_git_remove:
         std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     #[cfg(test)]
+    during_restore_resolution:
+        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(test)]
     read_contended: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
     write_contended: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -783,6 +846,15 @@ impl WorktreeGate {
     }
 
     #[cfg(test)]
+    pub(crate) fn pause_next_restore_resolution(
+        &self,
+        ready: std::sync::mpsc::Sender<()>,
+        proceed: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.during_restore_resolution.lock().unwrap() = Some((ready, proceed));
+    }
+
+    #[cfg(test)]
     pub(crate) fn notify_write_contended(&self, tx: std::sync::mpsc::Sender<()>) {
         *self.write_contended.lock().unwrap() = Some(tx);
     }
@@ -807,6 +879,121 @@ impl WorktreeGate {
             let _ = proceed.recv();
         }
     }
+
+    #[cfg(test)]
+    fn fire_during_restore_resolution(&self) {
+        if let Some((ready, proceed)) = self.during_restore_resolution.lock().unwrap().take() {
+            let _ = ready.send(());
+            let _ = proceed.recv();
+        }
+    }
+}
+
+pub(crate) struct DetailedWorktreeEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) kind: WorktreeKind,
+    pub(crate) managed: bool,
+    pub(crate) branch: Option<String>,
+    pub(crate) commit: Option<String>,
+    pub(crate) locked: bool,
+    pub(crate) prunable: bool,
+    pub(crate) uncommitted: Option<usize>,
+    pub(crate) launch_cwd: PathBuf,
+}
+
+pub(crate) struct DetailedWorktreeList {
+    pub(crate) main_checkout: PathBuf,
+    pub(crate) entries: Vec<DetailedWorktreeEntry>,
+}
+
+fn worktree_check_inner(
+    git: &Git,
+    dir: &Path,
+    branch: &str,
+    base: Option<&str>,
+    safe_reasons: bool,
+) -> Result<WorktreeNameCheck> {
+    let ctx = repo_context(git, dir)?;
+    if let Err(error) = validate_branch_name(git, &ctx.main_checkout, branch) {
+        if error.is_timeout() {
+            return Err(error);
+        }
+        let reason = if safe_reasons {
+            if branch.is_empty() {
+                "Branch name cannot be empty.".to_owned()
+            } else {
+                "Invalid branch name.".to_owned()
+            }
+        } else {
+            error.to_string()
+        };
+        return Ok(WorktreeNameCheck::Invalid { reason });
+    }
+    if let Some(existing) = find_live_branch_worktree(&ctx.entries, branch) {
+        return Ok(WorktreeNameCheck::AlreadyCheckedOut {
+            path: normalize_checkout_path(&existing.path),
+        });
+    }
+    if let Some(unavailable) = find_unavailable_branch_worktree(&ctx.entries, branch) {
+        return Ok(WorktreeNameCheck::Invalid {
+            reason: if safe_reasons {
+                safe_unavailable_registration_reason(unavailable)
+            } else {
+                unavailable_registration_reason(unavailable)
+            },
+        });
+    }
+
+    let target_path = managed_worktrees_root(&ctx.main_checkout).join(flatten_branch_name(branch));
+    let collision = if safe_reasons {
+        path_has_non_prunable_collision_safe(&ctx.entries, &target_path)
+    } else {
+        path_has_non_prunable_collision(&ctx.entries, &target_path)
+    };
+    if let Some(reason) = collision {
+        return Ok(WorktreeNameCheck::Invalid { reason });
+    }
+
+    if let Some(commit) = local_branch_commit(git, &ctx.main_checkout, branch)? {
+        return Ok(WorktreeNameCheck::ExistingBranch {
+            commit,
+            path: target_path,
+        });
+    }
+
+    let resolved_base = match base {
+        Some(raw) => match verify_explicit_base(git, &ctx.main_checkout, raw) {
+            Ok(b) => b,
+            Err(error) => {
+                if error.is_timeout() {
+                    return Err(error);
+                }
+                return Ok(WorktreeNameCheck::Invalid {
+                    reason: if safe_reasons {
+                        "That base ref could not be resolved on the host.".to_owned()
+                    } else {
+                        error.to_string()
+                    },
+                });
+            }
+        },
+        None => match resolve_default_base_in_main(git, &ctx.main_checkout)? {
+            Some(b) => b,
+            None => {
+                return Ok(WorktreeNameCheck::Invalid {
+                    reason: if safe_reasons {
+                        "This repository has no commits yet.".to_owned()
+                    } else {
+                        "repository has no commits yet".to_owned()
+                    },
+                });
+            }
+        },
+    };
+    Ok(WorktreeNameCheck::NewBranch {
+        base: resolved_base,
+        path: target_path,
+    })
 }
 
 impl FilesService {
@@ -839,6 +1026,32 @@ impl FilesService {
         )
     }
 
+    pub(crate) fn worktree_default_base_bounded(
+        &self,
+        dir: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<WorktreeDefaultBase>> {
+        let git_lookup = self.git_lookup();
+        let dir_owned = dir.to_path_buf();
+        self.path_lookup
+            .run_with_deadline(dir, deadline, move |budget| {
+                let op_deadline = std::time::Instant::now() + budget;
+                let git = git_lookup
+                    .find()
+                    .ok_or_else(|| Error::msg("git executable was not found"))?
+                    .with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
+                let ctx = repo_context(&git, &dir_owned)?;
+                Ok(
+                    resolve_default_base_in_main(&git, &ctx.main_checkout)?.map(|branch| {
+                        WorktreeDefaultBase {
+                            branch,
+                            main_checkout: ctx.main_checkout,
+                        }
+                    }),
+                )
+            })
+    }
+
     pub fn worktree_check(
         &self,
         dir: &Path,
@@ -846,58 +1059,131 @@ impl FilesService {
         base: Option<&str>,
     ) -> Result<WorktreeNameCheck> {
         let git = require_git(self)?;
-        let ctx = repo_context(&git, dir)?;
-        if let Err(error) = validate_branch_name(&git, &ctx.main_checkout, branch) {
-            return Ok(WorktreeNameCheck::Invalid {
-                reason: error.to_string(),
-            });
-        }
-        if let Some(existing) = find_live_branch_worktree(&ctx.entries, branch) {
-            return Ok(WorktreeNameCheck::AlreadyCheckedOut {
-                path: normalize_checkout_path(&existing.path),
-            });
-        }
-        if let Some(unavailable) = find_unavailable_branch_worktree(&ctx.entries, branch) {
-            return Ok(WorktreeNameCheck::Invalid {
-                reason: unavailable_registration_reason(unavailable),
-            });
-        }
+        worktree_check_inner(&git, dir, branch, base, false)
+    }
 
-        let target_path =
-            managed_worktrees_root(&ctx.main_checkout).join(flatten_branch_name(branch));
-        if let Some(reason) = path_has_non_prunable_collision(&ctx.entries, &target_path) {
-            return Ok(WorktreeNameCheck::Invalid { reason });
-        }
+    pub(crate) fn worktree_check_bounded_safe(
+        &self,
+        dir: &Path,
+        branch: &str,
+        base: Option<&str>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<WorktreeNameCheck> {
+        let git_lookup = self.git_lookup();
+        let dir_owned = dir.to_path_buf();
+        let branch_owned = branch.to_owned();
+        let base_owned = base.map(str::to_owned);
+        self.path_lookup
+            .run_with_deadline(dir, deadline, move |budget| {
+                let op_deadline = std::time::Instant::now() + budget;
+                let git = git_lookup
+                    .find()
+                    .ok_or_else(|| Error::msg("git executable was not found"))?
+                    .with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
+                worktree_check_inner(&git, &dir_owned, &branch_owned, base_owned.as_deref(), true)
+            })
+    }
 
-        if let Some(commit) = local_branch_commit(&git, &ctx.main_checkout, branch)? {
-            return Ok(WorktreeNameCheck::ExistingBranch {
-                commit,
-                path: target_path,
-            });
-        }
-
-        let resolved_base = match base {
-            Some(raw) => match verify_explicit_base(&git, &ctx.main_checkout, raw) {
-                Ok(b) => b,
-                Err(error) => {
-                    return Ok(WorktreeNameCheck::Invalid {
-                        reason: error.to_string(),
-                    });
+    pub(crate) fn worktree_list_detailed(
+        &self,
+        dir: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<DetailedWorktreeList> {
+        let git_lookup = self.git_lookup();
+        let dir_owned = dir.to_path_buf();
+        self.path_lookup
+            .run_with_deadline(dir, deadline, move |budget| {
+                let op_deadline = std::time::Instant::now() + budget;
+                let git = git_lookup
+                    .find()
+                    .ok_or_else(|| Error::msg("git executable was not found"))?
+                    .with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
+                if !is_existing_dir(&dir_owned) {
+                    return Err(Error::worktree(
+                        WorktreeError::invalid_input(),
+                        format!("directory does not exist: {}", dir_owned.display()),
+                    ));
                 }
-            },
-            None => match resolve_default_base_in_main(&git, &ctx.main_checkout)? {
-                Some(b) => b,
-                None => {
-                    return Ok(WorktreeNameCheck::Invalid {
-                        reason: "repository has no commits yet".to_owned(),
-                    });
+                let Some(repo) = git.try_rev_parse(&dir_owned)? else {
+                    return Err(Error::worktree(
+                        WorktreeError::invalid_input(),
+                        format!("{} is not inside a git repository", dir_owned.display()),
+                    ));
+                };
+                let norm_dir = normalize_checkout_path(&dir_owned);
+                let norm_top = normalize_checkout_path(&repo.top);
+                let rel_sub = norm_dir
+                    .strip_prefix(&norm_top)
+                    .ok()
+                    .filter(|rel| !rel.as_os_str().is_empty())
+                    .map(Path::to_path_buf);
+
+                let mut entries = git.worktrees(&repo.top)?;
+                let main = entries
+                    .iter()
+                    .find(|entry| entry.kind == WorktreeKind::Main)
+                    .ok_or_else(|| {
+                        Error::worktree(
+                            WorktreeError::invalid_input(),
+                            "bare git repositories are not supported for worktrees",
+                        )
+                    })?;
+                let main_checkout = normalize_checkout_path(&main.path);
+
+                let remaining = op_deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    git.with_timeout(remaining)
+                        .populate_worktree_uncommitted(&mut entries);
                 }
-            },
-        };
-        Ok(WorktreeNameCheck::NewBranch {
-            base: resolved_base,
-            path: target_path,
-        })
+
+                let live_roots: Vec<PathBuf> = entries
+                    .iter()
+                    .filter(|entry| !entry.prunable)
+                    .map(|entry| normalize_checkout_path(&entry.path))
+                    .collect();
+
+                let detailed = entries
+                    .into_iter()
+                    .map(|entry| {
+                        let norm_path = normalize_checkout_path(&entry.path);
+                        let launch_cwd = if !entry.prunable
+                            && let Some(rel) = rel_sub.as_deref()
+                        {
+                            let candidate = norm_path.join(rel);
+                            if is_existing_dir(&candidate) {
+                                let resolved = normalize_checkout_path(&candidate);
+                                if resolved_belongs_to_checkout(&resolved, &norm_path, &live_roots)
+                                {
+                                    resolved
+                                } else {
+                                    norm_path.clone()
+                                }
+                            } else {
+                                norm_path.clone()
+                            }
+                        } else {
+                            norm_path.clone()
+                        };
+                        DetailedWorktreeEntry {
+                            managed: entry.kind == WorktreeKind::Linked
+                                && is_managed_worktree(&main_checkout, &norm_path),
+                            path: norm_path,
+                            kind: entry.kind,
+                            branch: entry.branch,
+                            commit: entry.commit,
+                            locked: entry.locked,
+                            prunable: entry.prunable,
+                            uncommitted: entry.uncommitted,
+                            launch_cwd,
+                        }
+                    })
+                    .collect();
+
+                Ok(DetailedWorktreeList {
+                    main_checkout,
+                    entries: detailed,
+                })
+            })
     }
 
     pub fn worktree_create(
@@ -916,7 +1202,17 @@ impl FilesService {
         let ctx = repo_context(&git, &initial_ctx.main_checkout)?;
         let target_path =
             managed_worktrees_root(&ctx.main_checkout).join(flatten_branch_name(branch));
-        clear_prunable_conflicts(&git, &ctx.main_checkout, &ctx.entries, &target_path, branch)?;
+        if let Err(error) =
+            clear_prunable_conflicts(&git, &ctx.main_checkout, &ctx.entries, &target_path, branch)
+        {
+            if error.is_timeout() {
+                return Err(error);
+            }
+            return Err(Error::worktree(
+                WorktreeError::stale_target(),
+                error.to_string(),
+            ));
+        }
 
         let refreshed_entries = git.worktrees(&ctx.main_checkout)?;
         if let Some(existing) = find_live_branch_worktree(&refreshed_entries, branch) {
@@ -928,27 +1224,41 @@ impl FilesService {
             });
         }
         if let Some(unavailable) = find_unavailable_branch_worktree(&refreshed_entries, branch) {
-            return Err(Error::msg(unavailable_registration_reason(unavailable)));
+            return Err(Error::worktree(
+                WorktreeError::stale_target(),
+                unavailable_registration_reason(unavailable),
+            ));
         }
         if let Some(reason) = path_has_non_prunable_collision(&refreshed_entries, &target_path) {
-            return Err(Error::msg(reason));
+            return Err(Error::worktree(WorktreeError::stale_target(), reason));
         }
 
         let target_str = target_path.to_string_lossy().into_owned();
         if local_branch_commit(&git, &ctx.main_checkout, branch)?.is_some() {
-            run_git_checked(
+            if let Err(error) = run_git_checked(
                 &git,
                 &ctx.main_checkout,
                 &["worktree", "add", "--", &target_str, branch],
-            )?;
+            ) {
+                if error.is_timeout() {
+                    return Err(error);
+                }
+                return Err(Error::worktree(
+                    WorktreeError::stale_target(),
+                    error.to_string(),
+                ));
+            }
         } else {
             let base_ref = match base {
                 Some(raw) => verify_explicit_base(&git, &ctx.main_checkout, raw)?,
                 None => resolve_default_base_in_main(&git, &ctx.main_checkout)?.ok_or_else(|| {
-                    Error::msg("repository has no commits yet; pass --base or create an initial commit first")
+                    Error::worktree(
+                        WorktreeError::invalid_input(),
+                        "repository has no commits yet; pass --base or create an initial commit first",
+                    )
                 })?,
             };
-            run_git_checked(
+            if let Err(error) = run_git_checked(
                 &git,
                 &ctx.main_checkout,
                 &[
@@ -960,7 +1270,15 @@ impl FilesService {
                     &target_str,
                     &base_ref,
                 ],
-            )?;
+            ) {
+                if error.is_timeout() {
+                    return Err(error);
+                }
+                return Err(Error::worktree(
+                    WorktreeError::stale_target(),
+                    error.to_string(),
+                ));
+            }
         }
 
         ensure_worktrees_excluded(&git, &ctx.main_checkout, &ctx.common_dir)?;
@@ -1026,6 +1344,273 @@ impl FilesService {
         let conn = pool.get()?;
 
         self.remove_checked_with_conn(&git, &conn, &initial_ctx.main_checkout, dir, target)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn worktree_remove_verified_from_pool(
+        &self,
+        pool: &crate::db::DbPool,
+        expected_main_checkout: &Path,
+        expected_path: &Path,
+        expected_branch: Option<&str>,
+        expected_commit: Option<&str>,
+        live_shell_cwd: impl Fn(&str) -> Option<PathBuf>,
+    ) -> Result<WorktreeRemoved> {
+        let expected_branch = expected_branch.filter(|b| !b.is_empty());
+        let expected_commit = expected_commit.filter(|c| !c.is_empty());
+        if expected_branch.is_none() && expected_commit.is_none() {
+            return Err(Error::worktree(
+                WorktreeError::invalid_input(),
+                "expected branch or detached commit is required",
+            ));
+        }
+        if !expected_main_checkout.is_absolute()
+            || path_contains_parent_dir(expected_main_checkout)
+            || !expected_path.is_absolute()
+            || path_contains_parent_dir(expected_path)
+        {
+            return Err(Error::worktree(
+                WorktreeError::stale_target(),
+                "expected worktree path is not canonical",
+            ));
+        }
+        // Preview already emitted canonical host paths; compare lexically so a moved
+        // checkout replaced by a symlink alias can never redirect removal to another checkout.
+        let lexical_expected_main = normalize_checkout_path_lexical(expected_main_checkout);
+        let lexical_expected_path = normalize_checkout_path_lexical(expected_path);
+
+        // Lock order: worktree_gate -> repo_lock -> db pool, matching start/unarchive paths.
+        let _gate = self.worktree_gate.write();
+        let git = require_git(self)?;
+        let initial_ctx = match repo_context(&git, expected_main_checkout) {
+            Ok(ctx) => ctx,
+            Err(error) if error.is_timeout() => return Err(error),
+            Err(error) => {
+                return Err(Error::worktree(
+                    WorktreeError::stale_target(),
+                    error.to_string(),
+                ));
+            }
+        };
+        if !same_normalized_checkout_path(&initial_ctx.main_checkout, &lexical_expected_main) {
+            return Err(Error::worktree(
+                WorktreeError::stale_target(),
+                "target repository main checkout changed",
+            ));
+        }
+
+        let lock = self.repo_lock(&initial_ctx.main_checkout);
+        let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        let ctx = match repo_context(&git, &initial_ctx.main_checkout) {
+            Ok(ctx) => ctx,
+            Err(error) if error.is_timeout() => return Err(error),
+            Err(error) => {
+                return Err(Error::worktree(
+                    WorktreeError::stale_target(),
+                    error.to_string(),
+                ));
+            }
+        };
+        if !same_normalized_checkout_path(&ctx.main_checkout, &lexical_expected_main) {
+            return Err(Error::worktree(
+                WorktreeError::stale_target(),
+                "target repository main checkout changed",
+            ));
+        }
+
+        let (entry, full_commit, norm_path) = ctx
+            .entries
+            .iter()
+            .zip(ctx.full_commits.iter())
+            .filter_map(|(entry, full)| {
+                let norm = normalize_checkout_path(&entry.path);
+                same_normalized_checkout_path(&norm, &lexical_expected_path)
+                    .then(|| (entry.clone(), full.clone(), norm))
+            })
+            .next()
+            .ok_or_else(|| {
+                Error::worktree(
+                    WorktreeError::stale_target(),
+                    format!("worktree not found: {}", lexical_expected_path.display()),
+                )
+            })?;
+
+        if entry.kind == WorktreeKind::Main
+            || !is_managed_worktree(&ctx.main_checkout, &norm_path)
+            || entry.prunable
+            || entry.locked
+            || !is_existing_dir(&norm_path)
+        {
+            return Err(Error::worktree(
+                WorktreeError::stale_target(),
+                format!(
+                    "worktree {} is locked, unmanaged, or no longer eligible for removal",
+                    norm_path.display()
+                ),
+            ));
+        }
+
+        let identity_matches = match (expected_branch, expected_commit) {
+            (Some(branch), Some(commit)) => {
+                entry.branch.as_deref() == Some(branch) && full_commit.as_deref() == Some(commit)
+            }
+            (Some(branch), None) => entry.branch.as_deref() == Some(branch),
+            (None, Some(commit)) => {
+                entry.branch.is_none() && full_commit.as_deref() == Some(commit)
+            }
+            (None, None) => false,
+        };
+        if !identity_matches {
+            return Err(Error::worktree(
+                WorktreeError::stale_target(),
+                format!(
+                    "worktree {} changed branch or commit since preview",
+                    norm_path.display()
+                ),
+            ));
+        }
+
+        let mut occupant_probes: Vec<(String, PathBuf)> = Vec::new();
+        {
+            let conn = pool.get()?;
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.title,
+                        CASE
+                            WHEN s.cwd IS NOT NULL AND TRIM(s.cwd) != '' THEN s.cwd
+                            WHEN p.cwd IS NOT NULL AND TRIM(p.cwd) != '' THEN p.cwd
+                            ELSE NULL
+                        END,
+                        s.status
+                 FROM sessions s
+                 LEFT JOIN projects p ON p.id = s.project_id
+                 WHERE s.archived_at IS NULL
+                   AND (
+                     s.mission_id IS NULL
+                     OR EXISTS (SELECT 1 FROM missions m WHERE m.id = s.mission_id AND m.archived_at IS NULL)
+                   )",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let title: Option<String> = row.get(1)?;
+                let cwd: Option<String> = row.get(2)?;
+                let status: String = row.get(3)?;
+                let label = title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| id.clone());
+                let desc = format!("active session '{label}' ({id})");
+                if let Some(cwd) = cwd.filter(|c| !c.trim().is_empty()) {
+                    occupant_probes.push((desc.clone(), PathBuf::from(cwd)));
+                }
+                if status == "running"
+                    && let Some(live) = live_shell_cwd(&id)
+                {
+                    occupant_probes.push((desc, live));
+                }
+            }
+
+            let mut m_stmt = conn.prepare(
+                "SELECT id, title, cwd FROM missions WHERE archived_at IS NULL AND cwd IS NOT NULL",
+            )?;
+            let mut m_rows = m_stmt.query([])?;
+            while let Some(row) = m_rows.next()? {
+                let id: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let cwd: String = row.get(2)?;
+                if !cwd.trim().is_empty() {
+                    occupant_probes.push((
+                        format!("active mission '{title}' ({id})"),
+                        PathBuf::from(cwd),
+                    ));
+                }
+            }
+        }
+        if !occupant_probes.is_empty() {
+            let deadline = std::time::Instant::now() + self.overview_deadline();
+            let paths: Vec<PathBuf> = occupant_probes
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect();
+            let resolved = self
+                .path_lookup
+                .run_many(&paths, Some(deadline), 16, |p, _| {
+                    Ok(normalize_checkout_path(p))
+                });
+            for ((desc, _), outcome) in occupant_probes.into_iter().zip(resolved) {
+                match outcome {
+                    Ok(norm_occ) if normalized_checkout_starts_with(&norm_occ, &norm_path) => {
+                        return Err(Error::worktree(
+                            WorktreeError::occupied(),
+                            format!(
+                                "worktree {} is in use by {desc}; archive or close it first",
+                                norm_path.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Err(Error::worktree(
+                            WorktreeError::occupied(),
+                            format!(
+                                "cannot verify whether worktree {} is in use by {desc}",
+                                norm_path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        match git.worktree_uncommitted_count(&norm_path) {
+            Some(0) => {}
+            Some(count) => {
+                return Err(Error::worktree(
+                    WorktreeError::dirty(),
+                    format!(
+                        "worktree {} has {count} uncommitted change(s)",
+                        norm_path.display()
+                    ),
+                ));
+            }
+            None => {
+                return Err(Error::worktree(
+                    WorktreeError::stale_target(),
+                    format!(
+                        "could not verify cleanliness of worktree {}",
+                        norm_path.display()
+                    ),
+                ));
+            }
+        }
+
+        #[cfg(test)]
+        self.worktree_gate.fire_before_git_remove();
+
+        let path_str = norm_path.to_string_lossy().into_owned();
+        if let Err(error) = run_git_checked(
+            &git,
+            &ctx.main_checkout,
+            &["worktree", "remove", "--", &path_str],
+        ) {
+            if error.is_timeout() {
+                return Err(error);
+            }
+            if git
+                .worktree_uncommitted_count(&norm_path)
+                .is_some_and(|count| count > 0)
+            {
+                return Err(Error::worktree(WorktreeError::dirty(), error.to_string()));
+            }
+            return Err(Error::worktree(
+                WorktreeError::stale_target(),
+                error.to_string(),
+            ));
+        }
+
+        Ok(WorktreeRemoved {
+            path: norm_path,
+            branch: entry.branch,
+        })
     }
 
     fn remove_checked_with_conn(
@@ -1276,30 +1861,48 @@ impl FilesService {
         let branch = match info.resolution {
             MissingBranchResolution::Surviving(branch) => branch,
             MissingBranchResolution::Ambiguous(candidates) => {
-                return Err(Error::msg(format!(
-                    "cannot recreate missing worktree {} automatically: multiple local branches ({}) match folder name; restore in main checkout {}",
-                    info.worktree_root.display(),
-                    candidates.join(", "),
-                    info.main_checkout.display()
-                )));
+                return Err(Error::worktree(
+                    WorktreeError::branch_ambiguous(candidates.clone()),
+                    format!(
+                        "cannot recreate missing worktree {} automatically: multiple local branches ({}) match folder name; restore in main checkout {}",
+                        info.worktree_root.display(),
+                        candidates.join(", "),
+                        info.main_checkout.display()
+                    ),
+                ));
             }
             MissingBranchResolution::Gone => {
-                return Err(Error::msg(format!(
-                    "cannot recreate missing worktree {}: branch no longer exists; restore in main checkout {}",
-                    info.worktree_root.display(),
-                    info.main_checkout.display()
-                )));
+                return Err(Error::worktree(
+                    WorktreeError::branch_gone(),
+                    format!(
+                        "cannot recreate missing worktree {}: branch no longer exists; restore in main checkout {}",
+                        info.worktree_root.display(),
+                        info.main_checkout.display()
+                    ),
+                ));
             }
         };
 
         let entries = git.worktrees(&info.main_checkout)?;
-        clear_prunable_conflicts(
+        if let Err(error) = clear_prunable_conflicts(
             &git,
             &info.main_checkout,
             &entries,
             &info.worktree_root,
             &branch,
-        )?;
+        ) {
+            if error.is_timeout() {
+                return Err(error);
+            }
+            return Err(Error::worktree(
+                WorktreeError::recreate_failed(),
+                format!(
+                    "cannot recreate missing worktree {}: {error}; restore in main checkout {}",
+                    info.worktree_root.display(),
+                    info.main_checkout.display()
+                ),
+            ));
+        }
 
         let target_str = info.worktree_root.to_string_lossy().into_owned();
         if let Err(error) = run_git_checked(
@@ -1307,14 +1910,164 @@ impl FilesService {
             &info.main_checkout,
             &["worktree", "add", "--", &target_str, &branch],
         ) {
-            return Err(Error::msg(format!(
-                "cannot recreate missing worktree {}: {error}; restore in main checkout {}",
-                info.worktree_root.display(),
-                info.main_checkout.display()
-            )));
+            if error.is_timeout() {
+                return Err(error);
+            }
+            return Err(Error::worktree(
+                WorktreeError::recreate_failed(),
+                format!(
+                    "cannot recreate missing worktree {}: {error}; restore in main checkout {}",
+                    info.worktree_root.display(),
+                    info.main_checkout.display()
+                ),
+            ));
         }
         ensure_worktrees_excluded(&git, &info.main_checkout, &info.common_dir)?;
         Ok(Some(info.worktree_root))
+    }
+
+    pub(crate) fn worktree_checkout_exists_again(
+        &self,
+        cwd: &Path,
+        project_cwd_hint: Option<&Path>,
+    ) -> Result<bool> {
+        let Some(git) = self.git() else {
+            return Ok(false);
+        };
+        if is_existing_dir(cwd) {
+            let Some(repo) = git.try_rev_parse(cwd)? else {
+                return Ok(false);
+            };
+            let entries = git.worktrees(&repo.top)?;
+            let Some(main) = entries.iter().find(|e| e.kind == WorktreeKind::Main) else {
+                return Ok(false);
+            };
+            let main_checkout = normalize_checkout_path(&main.path);
+            let repo_top = normalize_checkout_path(&repo.top);
+            return Ok(!same_normalized_checkout_path(&main_checkout, &repo_top));
+        }
+        for (main_candidate, wt_root) in find_worktrees_under_main_prefixes(cwd).into_iter().rev() {
+            if is_existing_dir(&wt_root)
+                && let Some(ctx) = ignore_non_timeout(repo_context(&git, &main_candidate))?
+                && same_checkout_path(&ctx.main_checkout, &main_candidate)
+            {
+                return Ok(true);
+            }
+        }
+        if let Some(hint) = project_cwd_hint
+            && let Some(ctx) = ignore_non_timeout(repo_context(&git, hint))?
+        {
+            let norm_cwd = normalize_checkout_path(cwd);
+            if ctx.entries.iter().any(|entry| {
+                entry.kind == WorktreeKind::Linked
+                    && is_existing_dir(&entry.path)
+                    && normalized_checkout_starts_with(
+                        &norm_cwd,
+                        &normalize_checkout_path(&entry.path),
+                    )
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn resolve_main_checkout_fallback_if_missing(
+        &self,
+        cwd: &Path,
+        project_cwd_hint: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
+        if self.worktree_checkout_exists_again(cwd, project_cwd_hint)? {
+            return Err(Error::worktree(
+                WorktreeError::checkout_reappeared(),
+                "worktree checkout exists again; resume normally",
+            ));
+        }
+        if is_existing_dir(cwd) {
+            return Ok(None);
+        }
+        let Some(git) = self.git() else {
+            return Ok(None);
+        };
+
+        let (target, missing_root) = if let Some(info) =
+            detect_missing_worktree(&git, cwd, project_cwd_hint)?
+        {
+            let live_roots: Vec<PathBuf> = git
+                .worktrees(&info.main_checkout)?
+                .into_iter()
+                .filter(|entry| !entry.prunable)
+                .map(|entry| normalize_checkout_path(&entry.path))
+                .collect();
+            (
+                Some(main_checkout_with_safe_subfolder(
+                    &info.main_checkout,
+                    cwd,
+                    &info.worktree_root,
+                    &live_roots,
+                )),
+                Some(info.worktree_root),
+            )
+        } else if let Some(hint) = project_cwd_hint {
+            match repo_context(&git, hint) {
+                Ok(ctx) => {
+                    let live_roots: Vec<PathBuf> = ctx
+                        .entries
+                        .iter()
+                        .filter(|entry| !entry.prunable)
+                        .map(|entry| normalize_checkout_path(&entry.path))
+                        .collect();
+                    let norm_cwd = normalize_checkout_path(cwd);
+                    let mut resolved = ctx.main_checkout.clone();
+                    if !normalized_checkout_starts_with(&norm_cwd, &ctx.main_checkout) {
+                        let missing_ancestors: Vec<PathBuf> = norm_cwd
+                            .ancestors()
+                            .take_while(|ancestor| !is_existing_dir(ancestor))
+                            .map(Path::to_path_buf)
+                            .collect();
+                        for ancestor in missing_ancestors.into_iter().rev() {
+                            if let Ok(rel) = norm_cwd.strip_prefix(&ancestor) {
+                                if !rel.as_os_str().is_empty() {
+                                    let candidate = ctx.main_checkout.join(rel);
+                                    if is_existing_dir(&candidate) {
+                                        let norm_candidate = normalize_checkout_path(&candidate);
+                                        if resolved_belongs_to_checkout(
+                                            &norm_candidate,
+                                            &ctx.main_checkout,
+                                            &live_roots,
+                                        ) {
+                                            resolved = norm_candidate;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (Some(resolved), None)
+                }
+                Err(error) if error.is_timeout() => return Err(error),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        #[cfg(test)]
+        self.worktree_gate.fire_during_restore_resolution();
+
+        if target.is_some()
+            && (is_existing_dir(cwd)
+                || missing_root.as_deref().is_some_and(is_existing_dir)
+                || self.worktree_checkout_exists_again(cwd, project_cwd_hint)?)
+        {
+            return Err(Error::worktree(
+                WorktreeError::checkout_reappeared(),
+                "worktree checkout exists again; resume normally",
+            ));
+        }
+
+        Ok(target)
     }
 
     pub(crate) fn resolve_main_checkout_fallback(
@@ -1381,6 +2134,40 @@ impl FilesService {
     }
 }
 
+fn resolved_belongs_to_checkout(
+    resolved: &Path,
+    target_root: &Path,
+    live_roots: &[PathBuf],
+) -> bool {
+    live_roots
+        .iter()
+        .filter(|root| normalized_checkout_starts_with(resolved, root))
+        .max_by_key(|root| root.components().count())
+        .is_some_and(|deepest| same_normalized_checkout_path(deepest, target_root))
+}
+
+fn main_checkout_with_safe_subfolder(
+    main_checkout: &Path,
+    cwd: &Path,
+    worktree_root: &Path,
+    live_roots: &[PathBuf],
+) -> PathBuf {
+    let norm_cwd = normalize_checkout_path(cwd);
+    let norm_root = normalize_checkout_path(worktree_root);
+    if let Ok(rel) = norm_cwd.strip_prefix(&norm_root) {
+        if !rel.as_os_str().is_empty() {
+            let candidate = main_checkout.join(rel);
+            if is_existing_dir(&candidate) {
+                let resolved = normalize_checkout_path(&candidate);
+                if resolved_belongs_to_checkout(&resolved, main_checkout, live_roots) {
+                    return resolved;
+                }
+            }
+        }
+    }
+    main_checkout.to_path_buf()
+}
+
 fn main_checkout_with_subfolder(main_checkout: &Path, cwd: &Path, worktree_root: &Path) -> PathBuf {
     let norm_cwd = normalize_checkout_path(cwd);
     let norm_root = normalize_checkout_path(worktree_root);
@@ -1388,7 +2175,10 @@ fn main_checkout_with_subfolder(main_checkout: &Path, cwd: &Path, worktree_root:
         if !rel.as_os_str().is_empty() {
             let candidate = main_checkout.join(rel);
             if is_existing_dir(&candidate) {
-                return candidate;
+                let resolved = normalize_checkout_path(&candidate);
+                if normalized_checkout_starts_with(&resolved, main_checkout) {
+                    return resolved;
+                }
             }
         }
     }
@@ -1465,6 +2255,9 @@ pub(crate) fn resolve_worktree_base_dir<'a>(
         .filter(|path| !path.is_empty())
         .map(Path::new)
         .ok_or_else(|| {
-            Error::msg("cannot create a worktree without a folder or project repository")
+            Error::worktree(
+                WorktreeError::invalid_input(),
+                "cannot create a worktree without a folder or project repository",
+            )
         })
 }

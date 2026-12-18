@@ -599,6 +599,35 @@ pub(crate) fn restore_missing_worktree_for_cwd(
     Ok(())
 }
 
+pub(crate) fn checkout_exists_again_for_cwd(
+    state: &AppCore,
+    cwd: Option<&str>,
+    project_id: Option<&str>,
+    extra_repo_hint: Option<&str>,
+) -> Result<bool> {
+    let Some(cwd) = cwd.map(str::trim).filter(|path| !path.is_empty()) else {
+        return Ok(false);
+    };
+    let project_cwd = match project_id {
+        Some(id) => {
+            let conn = state.db.get()?;
+            repo::project::get(&conn, id)?
+                .and_then(|project| project.cwd)
+                .map(std::path::PathBuf::from)
+        }
+        None => None,
+    };
+    let hint = project_cwd.or_else(|| {
+        extra_repo_hint
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    state
+        .files
+        .worktree_checkout_exists_again(std::path::Path::new(cwd), hint.as_deref())
+}
+
 pub(crate) fn restore_main_checkout_for_cwd(
     state: &AppCore,
     cwd: Option<&str>,
@@ -626,6 +655,36 @@ pub(crate) fn restore_main_checkout_for_cwd(
     let resolved = state
         .files
         .resolve_main_checkout_fallback(std::path::Path::new(cwd), hint.as_deref())?;
+    Ok(resolved.map(|path| path.to_string_lossy().into_owned()))
+}
+
+pub(crate) fn restore_main_checkout_if_missing_for_cwd(
+    state: &AppCore,
+    cwd: Option<&str>,
+    project_id: Option<&str>,
+    extra_repo_hint: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(cwd) = cwd.map(str::trim).filter(|path| !path.is_empty()) else {
+        return Ok(None);
+    };
+    let project_cwd = match project_id {
+        Some(id) => {
+            let conn = state.db.get()?;
+            repo::project::get(&conn, id)?
+                .and_then(|project| project.cwd)
+                .map(std::path::PathBuf::from)
+        }
+        None => None,
+    };
+    let hint = project_cwd.or_else(|| {
+        extra_repo_hint
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    let resolved = state
+        .files
+        .resolve_main_checkout_fallback_if_missing(std::path::Path::new(cwd), hint.as_deref())?;
     Ok(resolved.map(|path| path.to_string_lossy().into_owned()))
 }
 
@@ -665,12 +724,14 @@ pub(crate) fn acquire_mission_relocation_claims(
             continue;
         }
         if row.status == SessionStatus::Running {
-            return Err(Error::msg(
+            return Err(Error::worktree(
+                runner_core::protocol::WorktreeError::sibling_busy(),
                 "cannot restore mission checkout to main while another mission member is running",
             ));
         }
         let Some(claim) = state.sessions.try_claim_resume(&row.id) else {
-            return Err(Error::msg(
+            return Err(Error::worktree(
+                runner_core::protocol::WorktreeError::sibling_busy(),
                 "cannot restore mission checkout to main while another mission member is resuming",
             ));
         };
@@ -684,7 +745,8 @@ pub(crate) fn acquire_mission_relocation_claims(
             continue;
         }
         if row.status == SessionStatus::Running {
-            return Err(Error::msg(
+            return Err(Error::worktree(
+                runner_core::protocol::WorktreeError::sibling_busy(),
                 "cannot restore mission checkout to main while another mission member is running",
             ));
         }
@@ -695,7 +757,8 @@ pub(crate) fn acquire_mission_relocation_claims(
         .count()
         != claims.len()
     {
-        return Err(Error::msg(
+        return Err(Error::worktree(
+            runner_core::protocol::WorktreeError::sibling_busy(),
             "cannot restore mission checkout to main while mission members are changing",
         ));
     }
@@ -1189,7 +1252,7 @@ pub fn session_resume(
                     (Vec::new(), Vec::new())
                 };
                 let extra_hint = mission.as_ref().and_then(|m| m.cwd.as_deref());
-                let new_session_cwd = restore_main_checkout_for_cwd(
+                let new_session_cwd = restore_main_checkout_if_missing_for_cwd(
                     state,
                     cwd.as_deref(),
                     project_id.as_deref(),
@@ -1198,27 +1261,30 @@ pub fn session_resume(
                 let mut new_mission_cwd: Option<(String, String)> = None;
                 let mut sibling_updates: Vec<(String, String)> = Vec::new();
                 if let Some(ref m) = mission {
-                    if let Some(target) = restore_main_checkout_for_cwd(
+                    if let Some(target) = restore_main_checkout_if_missing_for_cwd(
                         state,
                         m.cwd.as_deref(),
                         m.project_id.as_deref().or(project_id.as_deref()),
                         None,
                     )? {
-                        let hint = m.cwd.as_deref().or(Some(target.as_str()));
-                        for sibling in sibling_rows {
-                            if sibling.id == session_id {
-                                continue;
-                            }
-                            if let Some(starget) = restore_main_checkout_for_cwd(
-                                state,
-                                sibling.cwd.as_deref(),
-                                sibling.project_id.as_deref().or(m.project_id.as_deref()),
-                                Some(hint.unwrap_or(target.as_str())),
-                            )? {
-                                sibling_updates.push((sibling.id, starget));
-                            }
-                        }
                         new_mission_cwd = Some((m.id.clone(), target));
+                    }
+                    let hint = m
+                        .cwd
+                        .as_deref()
+                        .or_else(|| new_mission_cwd.as_ref().map(|(_, t)| t.as_str()));
+                    for sibling in &sibling_rows {
+                        if sibling.id == session_id {
+                            continue;
+                        }
+                        if let Some(starget) = restore_main_checkout_if_missing_for_cwd(
+                            state,
+                            sibling.cwd.as_deref(),
+                            sibling.project_id.as_deref().or(m.project_id.as_deref()),
+                            hint,
+                        )? {
+                            sibling_updates.push((sibling.id.clone(), starget));
+                        }
                     }
                 }
                 #[cfg(test)]
@@ -1228,6 +1294,49 @@ pub fn session_resume(
                     || new_mission_cwd.is_some()
                     || !sibling_updates.is_empty()
                 {
+                    if new_session_cwd.is_some()
+                        && checkout_exists_again_for_cwd(
+                            state,
+                            cwd.as_deref(),
+                            project_id.as_deref(),
+                            extra_hint,
+                        )?
+                    {
+                        return Err(Error::worktree(
+                            runner_core::protocol::WorktreeError::checkout_reappeared(),
+                            "worktree checkout exists again; resume normally",
+                        ));
+                    }
+                    if let Some(ref m) = mission {
+                        if new_mission_cwd.is_some()
+                            && checkout_exists_again_for_cwd(
+                                state,
+                                m.cwd.as_deref(),
+                                m.project_id.as_deref().or(project_id.as_deref()),
+                                None,
+                            )?
+                        {
+                            return Err(Error::worktree(
+                                runner_core::protocol::WorktreeError::checkout_reappeared(),
+                                "worktree checkout exists again; resume normally",
+                            ));
+                        }
+                        for (sid, _) in &sibling_updates {
+                            if let Some(sibling) = sibling_rows.iter().find(|s| &s.id == sid)
+                                && checkout_exists_again_for_cwd(
+                                    state,
+                                    sibling.cwd.as_deref(),
+                                    sibling.project_id.as_deref().or(m.project_id.as_deref()),
+                                    m.cwd.as_deref(),
+                                )?
+                            {
+                                return Err(Error::worktree(
+                                    runner_core::protocol::WorktreeError::checkout_reappeared(),
+                                    "worktree checkout exists again; resume normally",
+                                ));
+                            }
+                        }
+                    }
                     let mut conn = state.db.get()?;
                     let tx = conn.transaction()?;
                     if let Some(ref target) = new_session_cwd {

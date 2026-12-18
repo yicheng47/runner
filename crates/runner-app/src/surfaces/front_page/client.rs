@@ -367,6 +367,7 @@ impl FrontPageClient {
                 speed,
                 project,
                 cwd,
+                worktree: None,
                 cols: size.0,
                 rows: size.1,
             },
@@ -474,6 +475,7 @@ impl FrontPageClient {
                 id: 0,
                 project,
                 cwd,
+                worktree: None,
                 cols: size.0,
                 rows: size.1,
             },
@@ -594,6 +596,7 @@ impl FrontPageClient {
                 session: session.into(),
                 cols: size.0,
                 rows: size.1,
+                restore_in_main: false,
             },
         )
         .map(|s| s.session)
@@ -1182,6 +1185,7 @@ impl FrontPageClient {
                 mission,
                 cols: size.0,
                 rows: size.1,
+                restore_in_main: false,
             },
         )
         .map(|result| MissionResume {
@@ -1252,6 +1256,7 @@ impl FrontPageClient {
                 goal,
                 project,
                 cwd,
+                worktree: None,
                 cols: size.0,
                 rows: size.1,
             },

@@ -1,4 +1,4 @@
-use super::core::{failed, DaemonCore, Failure, Result};
+use super::core::{failed, DaemonCore, Failure, FailureDetail, Result};
 use crate::{ops, repo, AppCore};
 use runner_core::{companion::*, protocol as p};
 use serde_json::{json, Value};
@@ -11,18 +11,51 @@ fn path_unavailable() -> Failure {
     )
 }
 
+fn worktree_failure(code: ErrorCode, error: p::WorktreeError) -> Failure {
+    Failure(
+        code,
+        "The host could not complete the worktree request.",
+        Some(FailureDetail::Worktree(error)),
+    )
+}
+
 fn launch_failed(error: crate::error::Error) -> Failure {
     match error {
         crate::error::Error::RuntimeVersionGate(gate) => Failure(
             ErrorCode::Failed,
             "The agent is too old for Runner.",
-            Some(gate),
+            Some(FailureDetail::VersionGate(gate)),
         ),
+        crate::error::Error::Worktree { error, .. } => {
+            let code = match error.kind {
+                p::WorktreeErrorKind::InvalidInput => ErrorCode::BadRequest,
+                _ => ErrorCode::Failed,
+            };
+            worktree_failure(code, error)
+        }
         crate::error::Error::PathUnavailable { .. } | crate::error::Error::GitTimeout { .. } => {
             path_unavailable()
         }
         error => failed(error),
     }
+}
+
+fn validate_worktree_spec(spec: &p::WorktreeSpec) -> Result<()> {
+    if spec.branch.trim().is_empty() {
+        return Err(worktree_failure(
+            ErrorCode::BadRequest,
+            p::WorktreeError::invalid_input(),
+        ));
+    }
+    if let Some(base) = spec.base.as_deref()
+        && (base.trim().is_empty() || base.trim().starts_with('-'))
+    {
+        return Err(worktree_failure(
+            ErrorCode::BadRequest,
+            p::WorktreeError::invalid_input(),
+        ));
+    }
+    Ok(())
 }
 
 fn role_failed(error: crate::error::Error) -> Failure {
@@ -338,6 +371,7 @@ fn start_cwd(
     project: Option<&str>,
     role: Option<&str>,
     cwd: Option<String>,
+    require_repo_dir: bool,
 ) -> Result<Option<String>> {
     let project_cwd = if cwd.is_none() {
         match project {
@@ -364,6 +398,12 @@ fn start_cwd(
     };
     let effective = match cwd.or(project_cwd).or(role_cwd) {
         Some(cwd) => cwd,
+        None if require_repo_dir => {
+            return Err(worktree_failure(
+                ErrorCode::BadRequest,
+                p::WorktreeError::invalid_input(),
+            ));
+        }
         None => runner_core::app_paths::home_dir()
             .ok_or_else(bad_request)?
             .to_string_lossy()
@@ -671,11 +711,21 @@ impl DaemonCore {
                 speed,
                 project,
                 cwd,
+                worktree,
                 cols,
                 rows,
                 ..
             } => {
-                let cwd = start_cwd(core, project.as_deref(), role.as_deref(), cwd)?;
+                if let Some(ref spec) = worktree {
+                    validate_worktree_spec(spec)?;
+                }
+                let cwd = start_cwd(
+                    core,
+                    project.as_deref(),
+                    role.as_deref(),
+                    cwd,
+                    worktree.is_some(),
+                )?;
                 let speed = speed
                     .map(|value| {
                         serde_json::from_value::<p::CodexSpeed>(Value::String(value))
@@ -695,6 +745,7 @@ impl DaemonCore {
                         speed,
                         scope: p::ProjectScope::or_root(project),
                         cwd,
+                        worktree,
                         cols: Some(cols),
                         rows: Some(rows),
                         ..Default::default()
@@ -707,18 +758,22 @@ impl DaemonCore {
             StartShell {
                 project,
                 cwd,
+                worktree,
                 cols,
                 rows,
                 ..
             } => {
-                let cwd = start_cwd(core, project.as_deref(), None, cwd)?;
+                if let Some(ref spec) = worktree {
+                    validate_worktree_spec(spec)?;
+                }
+                let cwd = start_cwd(core, project.as_deref(), None, cwd, worktree.is_some())?;
                 ops::session::session_start_shell_in(
                     core,
                     p::ProjectScope::or_root(project),
                     cwd,
                     Some(cols),
                     Some(rows),
-                    None,
+                    worktree,
                 )
                 .map(session_result)
                 .map_err(launch_failed)
@@ -737,10 +792,17 @@ impl DaemonCore {
                 session,
                 cols,
                 rows,
+                restore_in_main,
                 ..
-            } => ops::session::session_resume(core, &session, Some(cols), Some(rows), false)
-                .map(session_result)
-                .map_err(launch_failed),
+            } => ops::session::session_resume(
+                core,
+                &session,
+                Some(cols),
+                Some(rows),
+                restore_in_main,
+            )
+            .map(session_result)
+            .map_err(launch_failed),
             Restart {
                 session,
                 cols,
@@ -953,11 +1015,15 @@ impl DaemonCore {
                 title,
                 goal,
                 cwd,
+                worktree,
                 cols,
                 rows,
                 ..
             } => {
-                let cwd = start_cwd(core, project.as_deref(), None, cwd)?;
+                if let Some(ref spec) = worktree {
+                    validate_worktree_spec(spec)?;
+                }
+                let cwd = start_cwd(core, project.as_deref(), None, cwd, worktree.is_some())?;
                 let output = crate::daemon::block_on(ops::mission::mission_start_impl_with_size(
                     core,
                     p::MissionStart {
@@ -966,7 +1032,7 @@ impl DaemonCore {
                         title,
                         goal_override: goal,
                         cwd,
-                        worktree: None,
+                        worktree,
                         started_by_session_id: None,
                         no_report: false,
                     },
@@ -986,11 +1052,16 @@ impl DaemonCore {
                 mission,
                 cols,
                 rows,
+                restore_in_main,
                 ..
             } => {
-                let output =
-                    ops::mission::mission_resume_with_size(core, &mission, Some((cols, rows)))
-                        .map_err(launch_failed)?;
+                let output = ops::mission::mission_resume_with_size_and_options(
+                    core,
+                    &mission,
+                    Some((cols, rows)),
+                    restore_in_main,
+                )
+                .map_err(launch_failed)?;
                 mission_changed(core, None);
                 Ok(json!({"mission":output.mission_id,"sessions":output.resumed_session_ids}))
             }
@@ -1084,8 +1155,713 @@ impl DaemonCore {
                     "session": output.session_id,
                 }))
             }
+            WorktreeCheckout { cwd, project, .. } => {
+                serde_json::to_value(worktree_checkout(core, &cwd, project.as_deref())?)
+                    .map_err(failed)
+            }
+            WorktreeList { cwd, .. } => {
+                serde_json::to_value(worktree_list(core, &cwd)?).map_err(failed)
+            }
+            WorktreeBranches { cwd, .. } => {
+                serde_json::to_value(worktree_branches(core, &cwd)?).map_err(failed)
+            }
+            WorktreeCheck {
+                cwd, branch, base, ..
+            } => serde_json::to_value(worktree_check(core, &cwd, &branch, base.as_deref())?)
+                .map_err(failed),
+            WorktreeArchivePreview {
+                sessions, missions, ..
+            } => serde_json::to_value(worktree_archive_preview(core, sessions, missions)?)
+                .map_err(failed),
+            WorktreeRemove {
+                main_checkout,
+                path,
+                branch,
+                commit,
+                ..
+            } => serde_json::to_value(worktree_remove(
+                core,
+                &main_checkout,
+                &path,
+                branch.as_deref(),
+                commit.as_deref(),
+            )?)
+            .map_err(failed),
         }
     }
+}
+
+fn worktree_checkout(
+    core: &AppCore,
+    cwd: &str,
+    project: Option<&str>,
+) -> Result<WorktreeCheckoutResult> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return Err(worktree_failure(
+            ErrorCode::BadRequest,
+            p::WorktreeError::invalid_input(),
+        ));
+    }
+    let deadline = std::time::Instant::now() + core.files.overview_deadline();
+    let checkout = crate::files::worktree::worktree_checkout_with_deadline(
+        core,
+        std::path::Path::new(trimmed),
+        project,
+        Some(deadline),
+    )
+    .map_err(launch_failed)?;
+    let default_base = match &checkout {
+        p::WorktreeCheckout::Git {
+            top,
+            missing: false,
+            ..
+        } => match core
+            .files
+            .worktree_default_base_bounded(top, Some(deadline))
+        {
+            Ok(base) => base.map(|base| base.branch),
+            Err(error) if error.is_timeout() => return Err(path_unavailable()),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    let mut wire_checkout = Checkout::from_protocol(&checkout, None);
+    if let Checkout::Git {
+        top, main_checkout, ..
+    } = &mut wire_checkout
+    {
+        *top = shown_path(std::mem::take(top));
+        *main_checkout = shown_path(std::mem::take(main_checkout));
+    }
+    Ok(WorktreeCheckoutResult {
+        checkout: wire_checkout,
+        default_base,
+    })
+}
+
+fn worktree_list(core: &AppCore, cwd: &str) -> Result<WorktreeListResult> {
+    use runner_core::app_paths::{normalize_checkout_path, normalized_checkout_starts_with};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return Err(worktree_failure(
+            ErrorCode::BadRequest,
+            p::WorktreeError::invalid_input(),
+        ));
+    }
+    let deadline = std::time::Instant::now() + core.files.overview_deadline();
+    let listed = core
+        .files
+        .worktree_list_detailed(std::path::Path::new(trimmed), Some(deadline))
+        .map_err(launch_failed)?;
+
+    let mut raw_occupants: Vec<(PathBuf, WorktreeOccupant)> = Vec::new();
+    {
+        let conn = core.db.get().map_err(failed)?;
+        let project_cwds: HashMap<String, String> = repo::project::list(&conn)
+            .map_err(failed)?
+            .into_iter()
+            .filter_map(|project| {
+                let cwd = project.cwd.filter(|c| !c.trim().is_empty())?;
+                Some((project.id, cwd))
+            })
+            .collect();
+
+        for direct in repo::session::list_recent_direct(&conn).map_err(failed)? {
+            let row = &direct.row;
+            if row.archived_at.is_some() || row.status != crate::model::SessionStatus::Running {
+                continue;
+            }
+            let runtime = repo::session::effective_runtime(&conn, &row.id).map_err(failed)?;
+            let is_shell = runtime
+                .as_deref()
+                .and_then(p::Runtime::parse)
+                .is_some_and(p::Runtime::is_shell);
+            let live_cwd = is_shell
+                .then(|| {
+                    core.sessions
+                        .terminal_model(&row.id)
+                        .ok()
+                        .and_then(|model| model.live_cwd())
+                })
+                .flatten();
+            let occ_cwd = live_cwd.or_else(|| {
+                row.cwd
+                    .as_deref()
+                    .filter(|c| !c.trim().is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        row.project_id
+                            .as_deref()
+                            .and_then(|pid| project_cwds.get(pid))
+                            .map(PathBuf::from)
+                    })
+            });
+            if let Some(path) = occ_cwd {
+                raw_occupants.push((
+                    path,
+                    WorktreeOccupant {
+                        kind: if is_shell {
+                            WorktreeOccupantKind::Terminal
+                        } else {
+                            WorktreeOccupantKind::Chat
+                        },
+                        handle: None,
+                    },
+                ));
+            }
+        }
+
+        let missions = repo::mission::list(&conn, None).map_err(failed)?;
+        for mission in missions {
+            if mission.archived_at.is_some() {
+                continue;
+            }
+            let mission_fallback = mission
+                .cwd
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    mission
+                        .project_id
+                        .as_deref()
+                        .and_then(|pid| project_cwds.get(pid))
+                        .map(PathBuf::from)
+                });
+            let rows = ops::session::list_for_mission(&conn, &core.app_data_dir, &mission.id)
+                .map_err(failed)?;
+            for row in rows {
+                if row.session.status != p::SessionStatus::Running {
+                    continue;
+                }
+                let is_shell = p::Runtime::parse(&row.runtime).is_some_and(p::Runtime::is_shell);
+                let live_cwd = is_shell
+                    .then(|| {
+                        core.sessions
+                            .terminal_model(&row.session.id)
+                            .ok()
+                            .and_then(|model| model.live_cwd())
+                    })
+                    .flatten();
+                let occ_cwd = live_cwd
+                    .or_else(|| {
+                        row.session
+                            .cwd
+                            .as_deref()
+                            .filter(|c| !c.trim().is_empty())
+                            .map(PathBuf::from)
+                    })
+                    .or_else(|| mission_fallback.clone());
+                if let Some(path) = occ_cwd {
+                    raw_occupants.push((
+                        path,
+                        if is_shell {
+                            WorktreeOccupant {
+                                kind: WorktreeOccupantKind::Terminal,
+                                handle: None,
+                            }
+                        } else {
+                            WorktreeOccupant {
+                                kind: WorktreeOccupantKind::MissionSlot,
+                                handle: Some(row.handle),
+                            }
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut occupants_by_entry: Vec<Vec<WorktreeOccupant>> = vec![Vec::new(); listed.entries.len()];
+    if !raw_occupants.is_empty() {
+        let raw_paths: Vec<PathBuf> = raw_occupants.iter().map(|(path, _)| path.clone()).collect();
+        let resolved =
+            core.files
+                .path_lookup
+                .run_many(&raw_paths, Some(deadline), 16, |path, _| {
+                    Ok(normalize_checkout_path(path))
+                });
+        for ((_, occupant), outcome) in raw_occupants.into_iter().zip(resolved) {
+            let Ok(occ_path) = outcome else {
+                continue;
+            };
+            let matched = listed
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    !entry.prunable && normalized_checkout_starts_with(&occ_path, &entry.path)
+                })
+                .max_by_key(|(_, entry)| entry.path.components().count())
+                .map(|(index, _)| index);
+            if let Some(index) = matched {
+                occupants_by_entry[index].push(occupant);
+            }
+        }
+    }
+
+    let entries = listed
+        .entries
+        .into_iter()
+        .zip(occupants_by_entry)
+        .map(|(entry, occupants)| WorktreeListEntry {
+            path: shown_path(entry.path.to_string_lossy().into_owned()),
+            kind: match entry.kind {
+                p::files::WorktreeKind::Main => CheckoutKind::Main,
+                p::files::WorktreeKind::Linked => CheckoutKind::Linked,
+            },
+            managed: entry.managed,
+            branch: entry.branch,
+            commit: entry.commit,
+            locked: entry.locked,
+            prunable: entry.prunable,
+            uncommitted: entry.uncommitted,
+            occupants,
+            launch_cwd: shown_path(entry.launch_cwd.to_string_lossy().into_owned()),
+        })
+        .collect();
+
+    Ok(WorktreeListResult {
+        main_checkout: shown_path(listed.main_checkout.to_string_lossy().into_owned()),
+        entries,
+    })
+}
+
+fn worktree_branches(core: &AppCore, cwd: &str) -> Result<WorktreeBranchesResult> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return Err(worktree_failure(
+            ErrorCode::BadRequest,
+            p::WorktreeError::invalid_input(),
+        ));
+    }
+    let deadline = std::time::Instant::now() + core.files.overview_deadline();
+    let branches = crate::files::changes::changes_branches_bounded(
+        &core.files,
+        std::path::Path::new(trimmed),
+        Some(deadline),
+    )
+    .map_err(launch_failed)?;
+    Ok(branches.into())
+}
+
+fn worktree_check(
+    core: &AppCore,
+    cwd: &str,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<WorktreeCheckResult> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return Err(worktree_failure(
+            ErrorCode::BadRequest,
+            p::WorktreeError::invalid_input(),
+        ));
+    }
+    let deadline = std::time::Instant::now() + core.files.overview_deadline();
+    let check = core
+        .files
+        .worktree_check_bounded_safe(std::path::Path::new(trimmed), branch, base, Some(deadline))
+        .map_err(launch_failed)?;
+    Ok(match check {
+        p::WorktreeNameCheck::NewBranch { base, path } => WorktreeCheckResult::NewBranch {
+            base,
+            path: shown_path(path.to_string_lossy().into_owned()),
+        },
+        p::WorktreeNameCheck::ExistingBranch { commit, path } => {
+            WorktreeCheckResult::ExistingBranch {
+                commit,
+                path: shown_path(path.to_string_lossy().into_owned()),
+            }
+        }
+        p::WorktreeNameCheck::AlreadyCheckedOut { path } => {
+            WorktreeCheckResult::AlreadyCheckedOut {
+                path: shown_path(path.to_string_lossy().into_owned()),
+            }
+        }
+        p::WorktreeNameCheck::Invalid { reason } => WorktreeCheckResult::Invalid { reason },
+    })
+}
+
+fn worktree_archive_preview(
+    core: &AppCore,
+    sessions: Vec<WorktreeArchiveSessionTarget>,
+    missions: Vec<String>,
+) -> Result<WorktreeArchivePreviewResult> {
+    use runner_core::app_paths::{
+        checkout_path_lookup_key, is_existing_dir, normalize_checkout_path,
+        normalized_checkout_starts_with, same_normalized_checkout_path,
+    };
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+
+    if sessions.is_empty() && missions.is_empty() {
+        return Ok(WorktreeArchivePreviewResult {
+            linked_missions: Vec::new(),
+            candidates: Vec::new(),
+        });
+    }
+
+    let mut linked_missions: Vec<String> = Vec::new();
+    let mut linked_mission_set: HashSet<String> = HashSet::new();
+    let mut excluded_sessions: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
+    let mut excluded_missions: HashSet<String> = missions.iter().cloned().collect();
+    let mut target_cwds: Vec<(String, Option<String>)> = Vec::new();
+    let mut seen_target_cwds: HashSet<(String, Option<String>)> = HashSet::new();
+    let mut surviving_cwds: Vec<PathBuf> = Vec::new();
+    let mut seen_surviving_cwds: HashSet<PathBuf> = HashSet::new();
+
+    {
+        let conn = core.db.get().map_err(failed)?;
+        let project_cwds: HashMap<String, String> = repo::project::list(&conn)
+            .map_err(failed)?
+            .into_iter()
+            .filter_map(|project| {
+                let cwd = project.cwd.filter(|c| !c.trim().is_empty())?;
+                Some((project.id, cwd))
+            })
+            .collect();
+
+        for target in &sessions {
+            if target.with_missions {
+                for mission in repo::mission::list_linked(&conn, &target.id).map_err(failed)? {
+                    if linked_mission_set.insert(mission.id.clone()) {
+                        linked_missions.push(mission.id.clone());
+                    }
+                    excluded_missions.insert(mission.id);
+                }
+            }
+        }
+
+        let mut mission_rows: HashMap<String, crate::model::Mission> = HashMap::new();
+        for mission in repo::mission::list(&conn, None).map_err(failed)? {
+            if mission.archived_at.is_none() {
+                mission_rows.insert(mission.id.clone(), mission);
+            }
+        }
+
+        for mission_id in &excluded_missions {
+            if let Some(mission) = mission_rows.get(mission_id) {
+                if let Some(cwd) = mission.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+                    let pair = (cwd.to_owned(), mission.project_id.clone());
+                    if seen_target_cwds.insert(pair.clone()) {
+                        target_cwds.push(pair);
+                    }
+                }
+            }
+            if let Some(node) =
+                repo::node::find_by_ref(&conn, repo::node::NodeType::Mission, mission_id)
+                    .map_err(failed)?
+            {
+                for shell_id in repo::node::session_ids(&node) {
+                    if repo::session::effective_runtime(&conn, &shell_id)
+                        .map_err(failed)?
+                        .as_deref()
+                        .and_then(p::Runtime::parse)
+                        .is_some_and(p::Runtime::is_shell)
+                    {
+                        excluded_sessions.insert(shell_id);
+                    }
+                }
+            }
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.mission_id, s.project_id, s.cwd, s.status
+                 FROM sessions s
+                 WHERE s.archived_at IS NULL
+                   AND (
+                     s.mission_id IS NULL
+                     OR EXISTS (SELECT 1 FROM missions m WHERE m.id = s.mission_id AND m.archived_at IS NULL)
+                   )",
+            )
+            .map_err(failed)?;
+        let mut rows = stmt.query([]).map_err(failed)?;
+        while let Some(row) = rows.next().map_err(failed)? {
+            let id: String = row.get(0).map_err(failed)?;
+            let mission_id: Option<String> = row.get(1).map_err(failed)?;
+            let project_id: Option<String> = row.get(2).map_err(failed)?;
+            let cwd: Option<String> = row.get(3).map_err(failed)?;
+            let status: String = row.get(4).map_err(failed)?;
+            let effective_project = project_id.or_else(|| {
+                mission_id
+                    .as_deref()
+                    .and_then(|mid| mission_rows.get(mid))
+                    .and_then(|m| m.project_id.clone())
+            });
+            let effective_cwd = cwd
+                .filter(|c| !c.trim().is_empty())
+                .or_else(|| {
+                    mission_id
+                        .as_deref()
+                        .and_then(|mid| mission_rows.get(mid))
+                        .and_then(|m| m.cwd.clone())
+                        .filter(|c| !c.trim().is_empty())
+                })
+                .or_else(|| {
+                    effective_project
+                        .as_deref()
+                        .and_then(|pid| project_cwds.get(pid))
+                        .cloned()
+                });
+            let is_excluded = excluded_sessions.contains(&id)
+                || mission_id
+                    .as_deref()
+                    .is_some_and(|mid| excluded_missions.contains(mid));
+            if is_excluded {
+                if let Some(cwd) = effective_cwd {
+                    let pair = (cwd, effective_project);
+                    if seen_target_cwds.insert(pair.clone()) {
+                        target_cwds.push(pair);
+                    }
+                }
+            } else {
+                if let Some(cwd) = effective_cwd {
+                    let path = PathBuf::from(cwd);
+                    if seen_surviving_cwds.insert(path.clone()) {
+                        surviving_cwds.push(path);
+                    }
+                }
+                if status == "running"
+                    && repo::session::effective_runtime(&conn, &id)
+                        .map_err(failed)?
+                        .as_deref()
+                        .and_then(p::Runtime::parse)
+                        .is_some_and(p::Runtime::is_shell)
+                    && let Some(live) = core
+                        .sessions
+                        .terminal_model(&id)
+                        .ok()
+                        .and_then(|model| model.live_cwd())
+                    && seen_surviving_cwds.insert(live.clone())
+                {
+                    surviving_cwds.push(live);
+                }
+            }
+        }
+
+        for (mission_id, mission) in &mission_rows {
+            if !excluded_missions.contains(mission_id)
+                && let Some(cwd) = mission.cwd.as_deref().filter(|c| !c.trim().is_empty())
+            {
+                let path = PathBuf::from(cwd);
+                if seen_surviving_cwds.insert(path.clone()) {
+                    surviving_cwds.push(path);
+                }
+            }
+        }
+    }
+
+    let deadline = std::time::Instant::now() + core.files.overview_deadline();
+    let mut seen_tops: HashSet<PathBuf> = HashSet::new();
+    let mut raw_candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    for (cwd, project_id) in target_cwds {
+        let checkout = match crate::files::worktree::worktree_checkout_with_deadline(
+            core,
+            Path::new(&cwd),
+            project_id.as_deref(),
+            Some(deadline),
+        ) {
+            Ok(checkout) => checkout,
+            Err(error) if error.is_timeout() => return Err(path_unavailable()),
+            Err(_) => continue,
+        };
+        if let p::WorktreeCheckout::Git {
+            top,
+            main_checkout,
+            kind: p::files::WorktreeKind::Linked,
+            managed: true,
+            missing: false,
+            ..
+        } = checkout
+        {
+            let key = checkout_path_lookup_key(&top);
+            if seen_tops.insert(key) {
+                raw_candidates.push((main_checkout, top));
+            }
+        }
+    }
+
+    if raw_candidates.is_empty() {
+        return Ok(WorktreeArchivePreviewResult {
+            linked_missions,
+            candidates: Vec::new(),
+        });
+    }
+
+    let mut normalized_survivors: Vec<PathBuf> = Vec::with_capacity(surviving_cwds.len());
+    if !surviving_cwds.is_empty() {
+        let resolved =
+            core.files
+                .path_lookup
+                .run_many(&surviving_cwds, Some(deadline), 16, |path, _| {
+                    Ok(normalize_checkout_path(path))
+                });
+        for outcome in resolved {
+            match outcome {
+                Ok(path) => normalized_survivors.push(path),
+                Err(_) => {
+                    // Fail closed when any surviving occupant's path cannot be resolved within
+                    // the deadline: never offer to remove a checkout whose occupancy is unknown,
+                    // while letting archive alone proceed cleanly with `linked_missions`.
+                    return Ok(WorktreeArchivePreviewResult {
+                        linked_missions,
+                        candidates: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    let unoccupied: Vec<(PathBuf, PathBuf)> = raw_candidates
+        .into_iter()
+        .filter(|(_, top)| {
+            !normalized_survivors
+                .iter()
+                .any(|surviving| normalized_checkout_starts_with(surviving, top))
+        })
+        .collect();
+
+    if unoccupied.is_empty() {
+        return Ok(WorktreeArchivePreviewResult {
+            linked_missions,
+            candidates: Vec::new(),
+        });
+    }
+
+    let mut repos_by_key: BTreeMap<PathBuf, (PathBuf, Vec<PathBuf>)> = BTreeMap::new();
+    for (main_checkout, top) in &unoccupied {
+        repos_by_key
+            .entry(checkout_path_lookup_key(main_checkout))
+            .or_insert_with(|| (main_checkout.clone(), Vec::new()))
+            .1
+            .push(top.clone());
+    }
+
+    let mut entries_by_repo: HashMap<PathBuf, Vec<(p::files::WorktreeEntry, Option<String>)>> =
+        HashMap::new();
+    for (repo_key, (main_checkout, candidate_tops)) in repos_by_key {
+        let git_lookup = core.files.git_lookup();
+        let main_owned = main_checkout.clone();
+        let listed = core.files.path_lookup.run_with_deadline(
+            &main_checkout,
+            Some(deadline),
+            move |budget| {
+                let op_deadline = std::time::Instant::now() + budget;
+                let Some(git) = git_lookup.find() else {
+                    return Ok(Vec::new());
+                };
+                let git = git
+                    .with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
+                let mut entries: Vec<p::files::WorktreeEntry> = Vec::new();
+                let mut full_commits: Vec<Option<String>> = Vec::new();
+                for (mut entry, full_commit) in git.worktrees_with_full_commits(&main_owned)? {
+                    if entry.kind != p::files::WorktreeKind::Linked
+                        || entry.prunable
+                        || entry.locked
+                        || !is_existing_dir(&entry.path)
+                    {
+                        continue;
+                    }
+                    let norm_entry = normalize_checkout_path(&entry.path);
+                    if !crate::files::worktree::is_managed_worktree(&main_owned, &norm_entry)
+                        || !candidate_tops
+                            .iter()
+                            .any(|top| same_normalized_checkout_path(&norm_entry, top))
+                    {
+                        continue;
+                    }
+                    entry.path = norm_entry;
+                    entries.push(entry);
+                    full_commits.push(full_commit);
+                }
+                let remaining = op_deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() && !entries.is_empty() {
+                    git.with_timeout(remaining)
+                        .populate_worktree_uncommitted(&mut entries);
+                }
+                Ok(entries.into_iter().zip(full_commits).collect())
+            },
+        );
+        match listed {
+            Ok(entries) => {
+                entries_by_repo.insert(repo_key, entries);
+            }
+            Err(error) if error.is_timeout() => return Err(path_unavailable()),
+            Err(_) => {}
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for (main_checkout, top) in unoccupied {
+        let repo_key = checkout_path_lookup_key(&main_checkout);
+        let Some(entries) = entries_by_repo.get(&repo_key) else {
+            continue;
+        };
+        let Some((entry, full_commit)) = entries
+            .iter()
+            .find(|(entry, _)| same_normalized_checkout_path(&entry.path, &top))
+        else {
+            continue;
+        };
+        let (branch, commit) = match (&entry.branch, full_commit) {
+            (Some(branch), _) => (Some(branch.clone()), None),
+            (None, Some(commit)) => (None, Some(commit.clone())),
+            (None, None) => continue,
+        };
+        candidates.push(WorktreeArchiveCandidate {
+            main_checkout: shown_path(main_checkout.to_string_lossy().into_owned()),
+            path: shown_path(entry.path.to_string_lossy().into_owned()),
+            branch,
+            commit,
+            uncommitted: entry.uncommitted,
+        });
+    }
+
+    Ok(WorktreeArchivePreviewResult {
+        linked_missions,
+        candidates,
+    })
+}
+
+fn worktree_remove(
+    core: &AppCore,
+    main_checkout: &str,
+    path: &str,
+    branch: Option<&str>,
+    commit: Option<&str>,
+) -> Result<WorktreeRemoveResult> {
+    if main_checkout.is_empty() || path.is_empty() {
+        return Err(worktree_failure(
+            ErrorCode::BadRequest,
+            p::WorktreeError::invalid_input(),
+        ));
+    }
+    let removed = core
+        .files
+        .worktree_remove_verified_from_pool(
+            &core.db,
+            std::path::Path::new(main_checkout),
+            std::path::Path::new(path),
+            branch,
+            commit,
+            |session_id| {
+                core.sessions
+                    .terminal_model(session_id)
+                    .ok()
+                    .and_then(|model| model.live_cwd())
+            },
+        )
+        .map_err(launch_failed)?;
+    Ok(WorktreeRemoveResult {
+        path: shown_path(removed.path.to_string_lossy().into_owned()),
+    })
 }
 
 fn usage_refresh_reason(popover: bool) -> p::usage::RefreshReason {
@@ -2040,7 +2816,7 @@ mod tests {
         let mapped = role_failed(crate::error::Error::RuntimeVersionGate(gate.clone()));
         assert_eq!(mapped.0, ErrorCode::Failed);
         assert_eq!(mapped.1, "The agent is too old for Runner.");
-        assert_eq!(mapped.2, Some(gate));
+        assert_eq!(mapped.2, Some(FailureDetail::VersionGate(gate)));
 
         let generic = role_failed(crate::error::Error::msg("internal /secret/path failure"));
         assert_eq!(generic.0, ErrorCode::Failed);
@@ -2372,5 +3148,2071 @@ mod tests {
             .find(|runtime| runtime.name == "trae")
             .unwrap();
         assert!(trae.enabled);
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed: {}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_test_repo(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir.join("apps/web")).unwrap();
+        git_in(dir, &["init", "-q", "-b", "main"]);
+        git_in(dir, &["config", "user.name", "Runner Test"]);
+        git_in(dir, &["config", "user.email", "test@runner.local"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        std::fs::write(dir.join("apps/web/index.ts"), "export {};\n").unwrap();
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "initial"]);
+    }
+
+    struct MockWorktreeRuntime {
+        senders: std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                std::sync::mpsc::Sender<crate::session::runtime::RuntimeOutput>,
+            >,
+        >,
+    }
+    impl MockWorktreeRuntime {
+        fn new() -> Self {
+            Self {
+                senders: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+    }
+    impl crate::session::runtime::SessionRuntime for MockWorktreeRuntime {
+        fn spawn(
+            &self,
+            spec: crate::session::runtime::SpawnSpec,
+        ) -> crate::session::runtime::RuntimeResult<(
+            crate::session::runtime::RuntimeSession,
+            crate::session::runtime::OutputStream,
+        )> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.senders
+                .lock()
+                .unwrap()
+                .insert(spec.session_id.clone(), tx);
+            Ok((
+                crate::session::runtime::RuntimeSession {
+                    runtime: "fake".into(),
+                    session_id: spec.session_id,
+                },
+                crate::session::runtime::OutputStream::new(rx, Default::default()),
+            ))
+        }
+        fn stop(
+            &self,
+            session: &crate::session::runtime::RuntimeSession,
+        ) -> crate::session::runtime::RuntimeResult<()> {
+            self.senders.lock().unwrap().remove(&session.session_id);
+            Ok(())
+        }
+        fn send_bytes(
+            &self,
+            _: &crate::session::runtime::RuntimeSession,
+            _: &[u8],
+        ) -> crate::session::runtime::RuntimeResult<()> {
+            Ok(())
+        }
+        fn send_key(
+            &self,
+            _: &crate::session::runtime::RuntimeSession,
+            _: &str,
+        ) -> crate::session::runtime::RuntimeResult<()> {
+            Ok(())
+        }
+        fn resize(
+            &self,
+            _: &crate::session::runtime::RuntimeSession,
+            _: u16,
+            _: u16,
+            _: u16,
+            _: u16,
+        ) -> crate::session::runtime::RuntimeResult<()> {
+            Ok(())
+        }
+        fn status(
+            &self,
+            session: &crate::session::runtime::RuntimeSession,
+        ) -> crate::session::runtime::RuntimeResult<Option<crate::session::runtime::SessionStatus>>
+        {
+            let alive = self
+                .senders
+                .lock()
+                .unwrap()
+                .contains_key(&session.session_id);
+            Ok(Some(crate::session::runtime::SessionStatus {
+                alive,
+                exit_code: (!alive).then_some(0),
+                ..Default::default()
+            }))
+        }
+    }
+
+    fn worktree_test_core(dir: &std::path::Path) -> std::sync::Arc<AppCore> {
+        let mut core = crate::test_support::test_core_in(dir.to_path_buf());
+        core.usage = std::sync::Arc::new(crate::usage::UsageService::without_fetch());
+        core.sessions = crate::session::SessionManager::new(
+            core.runtime_shell_env.clone(),
+            core.runtime_discovery.clone(),
+            std::sync::Arc::new(MockWorktreeRuntime::new()),
+        );
+        std::sync::Arc::new(core)
+    }
+
+    fn osc7_cwd(path: &std::path::Path) -> String {
+        let raw = path.to_string_lossy().replace('\\', "/");
+        let prefixed = if raw.starts_with('/') {
+            raw
+        } else {
+            format!("/{raw}")
+        };
+        format!(
+            "\x1b]7;file://localhost{}\x07",
+            prefixed.replace(' ', "%20")
+        )
+    }
+
+    #[test]
+    fn worktree_features_are_all_advertised_in_companion_welcome() {
+        for feature in [
+            "worktreeCheckout",
+            "worktreeList",
+            "worktreeBranches",
+            "worktreeCheck",
+            "worktreeStart",
+            "worktreeArchivePreview",
+            "worktreeRemove",
+            "worktreeRestore",
+        ] {
+            assert!(
+                crate::companion::FEATURES.contains(&feature),
+                "missing FEATURES entry: {feature}"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_read_adapters_cover_checkout_list_occupants_branches_and_safe_check() {
+        use runner_core::app_paths::{normalize_checkout_path, same_normalized_checkout_path};
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let repo = temp.path().join("repo");
+        let plain = temp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        init_test_repo(&repo);
+
+        // Add a local branch and an existing linked worktree without `apps/web`, plus an external one with `apps/web`.
+        git_in(&repo, &["branch", "feat/existing"]);
+        let managed_wt = repo.join(".worktrees/feat-live");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/live",
+                &managed_wt.to_string_lossy(),
+            ],
+        );
+        std::fs::remove_dir_all(managed_wt.join("apps/web")).unwrap();
+        std::fs::write(managed_wt.join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let ext_wt = temp.path().join("ext-wt");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/ext",
+                &ext_wt.to_string_lossy(),
+            ],
+        );
+        #[cfg(unix)]
+        let sym_escape_wt = {
+            let wt = repo.join(".worktrees/feat-sym-escape");
+            git_in(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/sym-escape",
+                    &wt.to_string_lossy(),
+                ],
+            );
+            std::fs::remove_dir_all(wt.join("apps/web")).unwrap();
+            std::os::unix::fs::symlink(repo.join("apps/web"), wt.join("apps/web")).unwrap();
+            wt
+        };
+
+        let core = worktree_test_core(&data_dir);
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r1", "coder", "codex", "codex");
+            let now = chrono::Utc::now();
+            repo::crew::insert(
+                &conn,
+                &repo::crew::CrewRow {
+                    id: "c1".into(),
+                    name: "Team".into(),
+                    system_prompt_addendum: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .unwrap();
+            crate::test_support::insert_test_slot(&conn, "sl1", "c1", "r1", "coder", 0, true);
+            conn.execute(
+                "INSERT INTO missions(id,crew_id,title,status,cwd,started_at) VALUES ('m-live','c1','M Live','running',?1,'2026-11-17T00:00:00Z')",
+                [ext_wt.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            let mut running_chat = crate::test_support::test_session_row(
+                "s-running-chat",
+                crate::model::SessionStatus::Running,
+            );
+            running_chat.role_id = Some("r1".into());
+            running_chat.cwd = Some(managed_wt.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &running_chat).unwrap();
+
+            let mut running_term = crate::test_support::test_session_row(
+                "s-running-term",
+                crate::model::SessionStatus::Running,
+            );
+            running_term.agent_runtime = Some("shell".into());
+            running_term.cwd = Some(managed_wt.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &running_term).unwrap();
+
+            let mut stopped_chat = crate::test_support::test_session_row(
+                "s-stopped-chat",
+                crate::model::SessionStatus::Stopped,
+            );
+            stopped_chat.role_id = Some("r1".into());
+            stopped_chat.cwd = Some(repo.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &stopped_chat).unwrap();
+
+            let mut running_slot = crate::test_support::test_session_row(
+                "s-running-slot",
+                crate::model::SessionStatus::Running,
+            );
+            running_slot.mission_id = Some("m-live".into());
+            running_slot.slot_id = Some("sl1".into());
+            running_slot.role_id = Some("r1".into());
+            running_slot.cwd = Some(ext_wt.join("apps/web").to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &running_slot).unwrap();
+        }
+
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
+
+        // 1. worktreeCheckout on repo subfolder returns Git checkout + defaultBase (autoBase omitted).
+        let checkout_wire = daemon
+            .action(ActionRequest::WorktreeCheckout {
+                id: 1,
+                cwd: repo.join("apps/web").to_string_lossy().into_owned(),
+                project: None,
+            })
+            .unwrap();
+        let checkout_res: WorktreeCheckoutResult = serde_json::from_value(checkout_wire).unwrap();
+        assert_eq!(checkout_res.default_base.as_deref(), Some("main"));
+        match checkout_res.checkout {
+            Checkout::Git {
+                kind,
+                branch,
+                auto_base,
+                ..
+            } => {
+                assert_eq!(kind, CheckoutKind::Main);
+                assert_eq!(branch.as_deref(), Some("main"));
+                assert_eq!(auto_base, None);
+            }
+            other => panic!("expected Git checkout, got {other:?}"),
+        }
+
+        // Plain folder returns Plain.
+        let plain_res: WorktreeCheckoutResult = serde_json::from_value(
+            daemon
+                .action(ActionRequest::WorktreeCheckout {
+                    id: 2,
+                    cwd: plain.to_string_lossy().into_owned(),
+                    project: None,
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plain_res.checkout, Checkout::Plain { missing: false });
+        assert_eq!(plain_res.default_base, None);
+
+        // 2. worktreeList resolves subfolder `launchCwd`, uncommitted counts, and running-only occupants.
+        let list_res: WorktreeListResult = serde_json::from_value(
+            daemon
+                .action(ActionRequest::WorktreeList {
+                    id: 3,
+                    cwd: repo.join("apps/web").to_string_lossy().into_owned(),
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(same_normalized_checkout_path(
+            std::path::Path::new(&list_res.main_checkout),
+            &normalize_checkout_path(&repo),
+        ));
+        let main_entry = list_res
+            .entries
+            .iter()
+            .find(|e| e.kind == CheckoutKind::Main)
+            .unwrap();
+        // Stopped chat on main is NOT included in running occupants.
+        assert!(
+            main_entry.occupants.is_empty(),
+            "{:?}",
+            main_entry.occupants
+        );
+        assert!(same_normalized_checkout_path(
+            std::path::Path::new(&main_entry.launch_cwd),
+            &normalize_checkout_path(&repo.join("apps/web")),
+        ));
+
+        let managed_entry = list_res
+            .entries
+            .iter()
+            .find(|e| e.branch.as_deref() == Some("feat/live"))
+            .unwrap();
+        assert!(managed_entry.managed);
+        assert!(managed_entry.uncommitted.is_some_and(|n| n >= 1));
+        // `apps/web` was removed in `managed_wt`, so launch_cwd falls back to worktree root.
+        assert!(same_normalized_checkout_path(
+            std::path::Path::new(&managed_entry.launch_cwd),
+            &normalize_checkout_path(&managed_wt),
+        ));
+        assert_eq!(managed_entry.occupants.len(), 2);
+        assert!(managed_entry
+            .occupants
+            .iter()
+            .any(|o| o.kind == WorktreeOccupantKind::Chat && o.handle.is_none()));
+        assert!(managed_entry
+            .occupants
+            .iter()
+            .any(|o| o.kind == WorktreeOccupantKind::Terminal && o.handle.is_none()));
+
+        let ext_entry = list_res
+            .entries
+            .iter()
+            .find(|e| e.branch.as_deref() == Some("feat/ext"))
+            .unwrap();
+        assert!(!ext_entry.managed);
+        // `apps/web` exists in `ext_wt`, so host preserves subfolder.
+        assert!(same_normalized_checkout_path(
+            std::path::Path::new(&ext_entry.launch_cwd),
+            &normalize_checkout_path(&ext_wt.join("apps/web")),
+        ));
+        assert_eq!(
+            ext_entry.occupants,
+            vec![WorktreeOccupant {
+                kind: WorktreeOccupantKind::MissionSlot,
+                handle: Some("coder".into()),
+            }]
+        );
+        #[cfg(unix)]
+        {
+            // `apps/web` inside `sym_escape_wt` is a symlink pointing back to `repo/apps/web`:
+            // canonical containment must fall back to `sym_escape_wt` root instead of escaping to main.
+            let escape_entry = list_res
+                .entries
+                .iter()
+                .find(|e| e.branch.as_deref() == Some("feat/sym-escape"))
+                .unwrap();
+            assert!(
+                same_normalized_checkout_path(
+                    std::path::Path::new(&escape_entry.launch_cwd),
+                    &normalize_checkout_path(&sym_escape_wt),
+                ),
+                "escaping symlink subfolder must fall back to worktree root, got {}",
+                escape_entry.launch_cwd
+            );
+
+            // Reverse direction: from `repo/.worktrees/feat-live/apps/sub-link`, pick `main`
+            // when `repo/apps/sub-link` is a symlink pointing into `repo/.worktrees/feat-live/apps/sub-link`.
+            // The resolved path still starts with `repo`, so deepest live root must catch that it
+            // lands in `feat-live` and fall back to `main` root instead of starting on `feat-live`.
+            let wt_sub_link = managed_wt.join("apps/sub-link");
+            std::fs::create_dir_all(&wt_sub_link).unwrap();
+            std::os::unix::fs::symlink(&wt_sub_link, repo.join("apps/sub-link")).unwrap();
+            let rev_list: WorktreeListResult = serde_json::from_value(
+                daemon
+                    .action(ActionRequest::WorktreeList {
+                        id: 301,
+                        cwd: wt_sub_link.to_string_lossy().into_owned(),
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            let rev_main = rev_list
+                .entries
+                .iter()
+                .find(|e| e.kind == CheckoutKind::Main)
+                .unwrap();
+            assert!(
+                same_normalized_checkout_path(
+                    std::path::Path::new(&rev_main.launch_cwd),
+                    &normalize_checkout_path(&repo),
+                ),
+                "reverse symlink into managed worktree must fall back to main root, got {}",
+                rev_main.launch_cwd
+            );
+            std::fs::remove_file(repo.join("apps/sub-link")).unwrap();
+        }
+
+        // 3. worktreeBranches returns local refs.
+        let branches: WorktreeBranchesResult = serde_json::from_value(
+            daemon
+                .action(ActionRequest::WorktreeBranches {
+                    id: 4,
+                    cwd: repo.to_string_lossy().into_owned(),
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(branches.local.contains(&"main".to_owned()));
+        assert!(branches.local.contains(&"feat/existing".to_owned()));
+
+        // 4. worktreeCheck covers newBranch, existingBranch, alreadyCheckedOut, and safe invalid reason.
+        let check_new: WorktreeCheckResult = serde_json::from_value(
+            daemon
+                .action(ActionRequest::WorktreeCheck {
+                    id: 5,
+                    cwd: repo.to_string_lossy().into_owned(),
+                    branch: "feat/brand-new".into(),
+                    base: Some("main".into()),
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_new,
+            WorktreeCheckResult::NewBranch { ref base, .. } if base == "main"
+        ));
+
+        let check_existing: WorktreeCheckResult = serde_json::from_value(
+            daemon
+                .action(ActionRequest::WorktreeCheck {
+                    id: 6,
+                    cwd: repo.to_string_lossy().into_owned(),
+                    branch: "feat/existing".into(),
+                    base: None,
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_existing,
+            WorktreeCheckResult::ExistingBranch { .. }
+        ));
+
+        let check_live: WorktreeCheckResult = serde_json::from_value(
+            daemon
+                .action(ActionRequest::WorktreeCheck {
+                    id: 7,
+                    cwd: repo.to_string_lossy().into_owned(),
+                    branch: "feat/live".into(),
+                    base: None,
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_live,
+            WorktreeCheckResult::AlreadyCheckedOut { .. }
+        ));
+
+        let check_invalid: WorktreeCheckResult = serde_json::from_value(
+            daemon
+                .action(ActionRequest::WorktreeCheck {
+                    id: 8,
+                    cwd: repo.to_string_lossy().into_owned(),
+                    branch: "bad..branch".into(),
+                    base: None,
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        match check_invalid {
+            WorktreeCheckResult::Invalid { reason } => {
+                assert!(
+                    !reason.contains("fatal:"),
+                    "raw git stderr leaked: {reason}"
+                );
+                assert!(!reason.is_empty());
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn worktree_start_creates_worktree_skips_role_dir_override_and_never_falls_back() {
+        use runner_core::app_paths::{normalize_checkout_path, same_normalized_checkout_path};
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let repo_a = temp.path().join("repo-a");
+        let repo_b = temp.path().join("repo-b");
+        let plain = temp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        init_test_repo(&repo_a);
+        init_test_repo(&repo_b);
+
+        let core = worktree_test_core(&data_dir);
+        {
+            let conn = core.db.get().unwrap();
+            let now = chrono::Utc::now();
+            // Role configured for repo B.
+            repo::role::insert(
+                &conn,
+                &repo::role::RoleRow {
+                    id: "r-b".into(),
+                    handle: "coder".into(),
+                    display_name: "Coder".into(),
+                    runtime: "codex".into(),
+                    command: "codex".into(),
+                    args_json: None,
+                    working_dir: Some(repo_b.to_string_lossy().into_owned()),
+                    system_prompt: None,
+                    env_json: None,
+                    model: None,
+                    effort: None,
+                    codex_speed: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .unwrap();
+            repo::crew::insert(
+                &conn,
+                &repo::crew::CrewRow {
+                    id: "c1".into(),
+                    name: "Team".into(),
+                    system_prompt_addendum: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .unwrap();
+            crate::test_support::insert_test_slot(&conn, "sl1", "c1", "r-b", "coder", 0, true);
+        }
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
+
+        // 1. Role bound to B started with cwd = repo_a + worktree creates in repo_a, NOT repo_b.
+        let started = daemon
+            .action(ActionRequest::StartChat {
+                id: 1,
+                role: Some("r-b".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: None,
+                cwd: Some(repo_a.to_string_lossy().into_owned()),
+                worktree: Some(p::WorktreeSpec {
+                    branch: "feat/in-a".into(),
+                    base: Some("main".into()),
+                }),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let chat_id = started["session"].as_str().unwrap();
+        let chat_row = repo::session::get_row(&core.db.get().unwrap(), chat_id)
+            .unwrap()
+            .unwrap();
+        let expected_a_wt = normalize_checkout_path(&repo_a.join(".worktrees/feat-in-a"));
+        assert!(same_normalized_checkout_path(
+            std::path::Path::new(chat_row.cwd.as_deref().unwrap()),
+            &expected_a_wt,
+        ));
+        assert!(!repo_b.join(".worktrees/feat-in-a").exists());
+
+        // 2. Shell start with worktree creates worktree.
+        let shell = daemon
+            .action(ActionRequest::StartShell {
+                id: 2,
+                project: None,
+                cwd: Some(repo_a.to_string_lossy().into_owned()),
+                worktree: Some(p::WorktreeSpec {
+                    branch: "feat/shell-wt".into(),
+                    base: None,
+                }),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let shell_id = shell["session"].as_str().unwrap();
+        let shell_row = repo::session::get_row(&core.db.get().unwrap(), shell_id)
+            .unwrap()
+            .unwrap();
+        assert!(same_normalized_checkout_path(
+            std::path::Path::new(shell_row.cwd.as_deref().unwrap()),
+            &normalize_checkout_path(&repo_a.join(".worktrees/feat-shell-wt")),
+        ));
+
+        // 3. Mission start with worktree shares the created directory across mission and member.
+        let mission_out = daemon
+            .action(ActionRequest::StartMission {
+                id: 3,
+                crew: "c1".into(),
+                project: None,
+                title: "WT Mission".into(),
+                goal: Some("Work in repo A".into()),
+                cwd: Some(repo_a.to_string_lossy().into_owned()),
+                worktree: Some(p::WorktreeSpec {
+                    branch: "feat/mission-a".into(),
+                    base: None,
+                }),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let mission_id = mission_out["mission"].as_str().unwrap().to_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while core.sessions.has_pending_mission_spawns(&mission_id)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let expected_m_wt = normalize_checkout_path(&repo_a.join(".worktrees/feat-mission-a"));
+        {
+            let conn = core.db.get().unwrap();
+            let m = repo::mission::get(&conn, &mission_id).unwrap().unwrap();
+            assert!(same_normalized_checkout_path(
+                std::path::Path::new(m.cwd.as_deref().unwrap()),
+                &expected_m_wt,
+            ));
+            let members =
+                ops::session::list_for_mission(&conn, &core.app_data_dir, &mission_id).unwrap();
+            assert_eq!(members.len(), 1);
+            assert!(same_normalized_checkout_path(
+                std::path::Path::new(members[0].session.cwd.as_deref().unwrap()),
+                &expected_m_wt,
+            ));
+        }
+
+        // 4. Reusing an already-checked-out branch starts in the live worktree without failing.
+        let reused = daemon
+            .action(ActionRequest::StartChat {
+                id: 30,
+                role: Some("r-b".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: None,
+                cwd: Some(repo_a.to_string_lossy().into_owned()),
+                worktree: Some(p::WorktreeSpec {
+                    branch: "feat/in-a".into(),
+                    base: Some("main".into()),
+                }),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let reused_row =
+            repo::session::get_row(&core.db.get().unwrap(), reused["session"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+        assert!(same_normalized_checkout_path(
+            std::path::Path::new(reused_row.cwd.as_deref().unwrap()),
+            &expected_a_wt,
+        ));
+
+        // 5. Invalid branch or plain folder fails with typed WorktreeError and spawns NO session.
+        let sessions_before: i64 = core
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        let invalid_branch_err = daemon
+            .action(ActionRequest::StartChat {
+                id: 4,
+                role: Some("r-b".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: None,
+                cwd: Some(repo_a.to_string_lossy().into_owned()),
+                worktree: Some(p::WorktreeSpec {
+                    branch: "bad..name".into(),
+                    base: None,
+                }),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap_err();
+        assert_eq!(
+            invalid_branch_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::invalid_input()))
+        );
+
+        let plain_err = daemon
+            .action(ActionRequest::StartShell {
+                id: 5,
+                project: None,
+                cwd: Some(plain.to_string_lossy().into_owned()),
+                worktree: Some(p::WorktreeSpec {
+                    branch: "feat/plain".into(),
+                    base: None,
+                }),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap_err();
+        assert_eq!(
+            plain_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::invalid_input()))
+        );
+
+        let sessions_after: i64 = core
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            sessions_before, sessions_after,
+            "failed worktree start must never fall back to original folder"
+        );
+
+        core.routers.unregister(&mission_id);
+        core.buses.unmount(&mission_id);
+    }
+
+    #[test]
+    fn worktree_archive_preview_and_verified_remove_enforce_occupancy_dirty_and_identity_guards() {
+        use runner_core::app_paths::{normalize_checkout_path, same_normalized_checkout_path};
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let repo = temp.path().join("repo");
+        init_test_repo(&repo);
+
+        let wt_clean = repo.join(".worktrees/feat-clean");
+        let wt_shared = repo.join(".worktrees/feat-shared");
+        let wt_dirty = repo.join(".worktrees/feat-dirty");
+        let wt_detached = repo.join(".worktrees/feat-detached");
+        let wt_ext = temp.path().join("ext-only");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/clean",
+                &wt_clean.to_string_lossy(),
+            ],
+        );
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/shared",
+                &wt_shared.to_string_lossy(),
+            ],
+        );
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/dirty",
+                &wt_dirty.to_string_lossy(),
+            ],
+        );
+        std::fs::write(wt_dirty.join("uncommitted.txt"), "dirty\n").unwrap();
+        let head_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt_detached.to_string_lossy(),
+                &head_sha,
+            ],
+        );
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/ext-only",
+                &wt_ext.to_string_lossy(),
+            ],
+        );
+
+        let core = worktree_test_core(&data_dir);
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r1", "coder", "codex", "codex");
+            let now = chrono::Utc::now();
+            repo::crew::insert(
+                &conn,
+                &repo::crew::CrewRow {
+                    id: "c1".into(),
+                    name: "Team".into(),
+                    system_prompt_addendum: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .unwrap();
+            crate::test_support::insert_test_slot(&conn, "sl1", "c1", "r1", "coder", 0, true);
+
+            // Direct chat `chat-main` linked to mission `m-linked` in `wt_clean`, which has a drawer shell with mission_id = NULL!
+            let mut chat = crate::test_support::test_session_row(
+                "chat-main",
+                crate::model::SessionStatus::Stopped,
+            );
+            chat.role_id = Some("r1".into());
+            chat.cwd = Some(wt_dirty.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &chat).unwrap();
+
+            conn.execute(
+                "INSERT INTO missions(id,crew_id,title,status,cwd,linked_session_id,started_at)
+                 VALUES ('m-linked','c1','Linked M','running',?1,'chat-main','2026-11-17T00:00:00Z')",
+                [wt_clean.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            let mut m_slot = crate::test_support::test_session_row(
+                "m-slot-1",
+                crate::model::SessionStatus::Stopped,
+            );
+            m_slot.mission_id = Some("m-linked".into());
+            m_slot.slot_id = Some("sl1".into());
+            m_slot.role_id = Some("r1".into());
+            m_slot.cwd = Some(wt_clean.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &m_slot).unwrap();
+
+            // Drawer shell (mission_id IS NULL!) attached to mission node `m-linked` in `wt_clean`.
+            let mut drawer_shell = crate::test_support::test_session_row(
+                "drawer-shell-1",
+                crate::model::SessionStatus::Running,
+            );
+            drawer_shell.agent_runtime = Some("shell".into());
+            drawer_shell.cwd = Some(wt_clean.join("apps/web").to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &drawer_shell).unwrap();
+            repo::node::upsert(
+                &conn,
+                &repo::node::NodeRow {
+                    id: "node-m-linked".into(),
+                    parent_id: None,
+                    position: 0,
+                    node_type: repo::node::NodeType::Mission,
+                    name: None,
+                    ref_id: Some("m-linked".into()),
+                    layout: Some(json!({"drawer":{"shells":["drawer-shell-1"]}}).to_string()),
+                    pinned_position: None,
+                    last_completed_at: None,
+                    last_viewed_at: None,
+                    created_at: now.to_rfc3339(),
+                },
+            )
+            .unwrap();
+
+            // Two chats in `wt_shared`: archiving only one keeps `wt_shared` occupied by the stopped subfolder survivor.
+            let mut shared_1 = crate::test_support::test_session_row(
+                "chat-shared-1",
+                crate::model::SessionStatus::Stopped,
+            );
+            shared_1.role_id = Some("r1".into());
+            shared_1.cwd = Some(wt_shared.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &shared_1).unwrap();
+
+            let mut shared_2 = crate::test_support::test_session_row(
+                "chat-shared-2",
+                crate::model::SessionStatus::Stopped,
+            );
+            shared_2.role_id = Some("r1".into());
+            shared_2.cwd = Some(wt_shared.join("apps/web").to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &shared_2).unwrap();
+
+            // Detached worktree chat and external worktree chat.
+            let mut detached_chat = crate::test_support::test_session_row(
+                "chat-detached",
+                crate::model::SessionStatus::Stopped,
+            );
+            detached_chat.role_id = Some("r1".into());
+            detached_chat.cwd = Some(wt_detached.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &detached_chat).unwrap();
+
+            #[cfg(unix)]
+            {
+                let wt_sym = repo.join(".worktrees/feat-symlink");
+                git_in(
+                    &repo,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        "feat/symlink",
+                        &wt_sym.to_string_lossy(),
+                    ],
+                );
+                let alias_link = temp.path().join("alias-wt-sym");
+                std::os::unix::fs::symlink(&wt_sym, &alias_link).unwrap();
+                let mut sym_arch = crate::test_support::test_session_row(
+                    "chat-sym-arch",
+                    crate::model::SessionStatus::Stopped,
+                );
+                sym_arch.role_id = Some("r1".into());
+                sym_arch.cwd = Some(wt_sym.to_string_lossy().into_owned());
+                crate::test_support::insert_session_row(&conn, &sym_arch).unwrap();
+                let mut sym_keep = crate::test_support::test_session_row(
+                    "chat-sym-keep",
+                    crate::model::SessionStatus::Stopped,
+                );
+                sym_keep.role_id = Some("r1".into());
+                sym_keep.cwd = Some(alias_link.join("apps/web").to_string_lossy().into_owned());
+                crate::test_support::insert_session_row(&conn, &sym_keep).unwrap();
+            }
+
+            let mut ext_chat = crate::test_support::test_session_row(
+                "chat-ext",
+                crate::model::SessionStatus::Stopped,
+            );
+            ext_chat.role_id = Some("r1".into());
+            ext_chat.cwd = Some(wt_ext.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &ext_chat).unwrap();
+        }
+
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
+
+        // Preview archiving `chat-main` with `withMissions: true`, `chat-shared-1`, `chat-detached`, `chat-ext`
+        // (and on Unix `chat-sym-arch`, whose symlink survivor `chat-sym-keep` must keep `wt_sym` out of candidates).
+        let preview_sessions = vec![
+            WorktreeArchiveSessionTarget {
+                id: "chat-main".into(),
+                with_missions: true,
+            },
+            WorktreeArchiveSessionTarget {
+                id: "chat-shared-1".into(),
+                with_missions: false,
+            },
+            WorktreeArchiveSessionTarget {
+                id: "chat-detached".into(),
+                with_missions: false,
+            },
+            WorktreeArchiveSessionTarget {
+                id: "chat-ext".into(),
+                with_missions: false,
+            },
+            #[cfg(unix)]
+            WorktreeArchiveSessionTarget {
+                id: "chat-sym-arch".into(),
+                with_missions: false,
+            },
+        ];
+        // Start a surviving live shell in the main checkout BEFORE preview; after preview, it will
+        // cd into `wt_clean` via OSC 7 and must block verified removal as `Occupied`.
+        let live_shell_id = daemon
+            .action(ActionRequest::StartShell {
+                id: 100,
+                project: None,
+                cwd: Some(repo.to_string_lossy().into_owned()),
+                worktree: None,
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap()["session"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let preview: WorktreeArchivePreviewResult = serde_json::from_value(
+            daemon
+                .action(ActionRequest::WorktreeArchivePreview {
+                    id: 1,
+                    sessions: preview_sessions,
+                    missions: vec![],
+                })
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(preview.linked_missions, vec!["m-linked"]);
+        // Expect `wt_clean` (uncommitted=0, drawer shell excluded!), `wt_dirty` (uncommitted>=1), and `wt_detached` (full commit, no branch).
+        // `wt_shared` excluded because `chat-shared-2` (stopped, subfolder!) survives; `wt_ext` excluded because external.
+        assert_eq!(preview.candidates.len(), 3, "{:?}", preview.candidates);
+        let clean_cand = preview
+            .candidates
+            .iter()
+            .find(|c| c.branch.as_deref() == Some("feat/clean"))
+            .unwrap();
+        assert_eq!(clean_cand.uncommitted, Some(0));
+        assert_eq!(clean_cand.commit, None);
+
+        let dirty_cand = preview
+            .candidates
+            .iter()
+            .find(|c| c.branch.as_deref() == Some("feat/dirty"))
+            .unwrap();
+        assert!(dirty_cand.uncommitted.is_some_and(|n| n >= 1));
+
+        let detached_cand = preview
+            .candidates
+            .iter()
+            .find(|c| c.branch.is_none())
+            .unwrap();
+        assert_eq!(
+            detached_cand.commit.as_deref(),
+            Some(head_sha.as_str()),
+            "detached preview identity must be the full Git object ID"
+        );
+        assert_eq!(detached_cand.uncommitted, Some(0));
+
+        // Verified removal guards:
+        // 1. Occupied (before archiving `chat-main` + `m-linked`) -> Occupied!
+        let occ_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 2,
+                main_checkout: clean_cand.main_checkout.clone(),
+                path: clean_cand.path.clone(),
+                branch: clean_cand.branch.clone(),
+                commit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            occ_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::occupied()))
+        );
+        assert!(wt_clean.exists());
+
+        // Archive chat-main with missions and chat-detached so both have no persisted occupants left.
+        daemon
+            .action(ActionRequest::Archive {
+                id: 3,
+                target: ActionTarget {
+                    kind: ActionKind::Session,
+                    id: "chat-main".into(),
+                },
+                with_missions: true,
+            })
+            .unwrap();
+        daemon
+            .action(ActionRequest::Archive {
+                id: 4,
+                target: ActionTarget {
+                    kind: ActionKind::Session,
+                    id: "chat-detached".into(),
+                },
+                with_missions: false,
+            })
+            .unwrap();
+
+        // 1b. Surviving live shell started in main reports OSC 7 into `wt_clean` (via subfolder /
+        //     Unix symlink alias) AFTER preview -> removal must fail with `Occupied` and keep checkout!
+        #[cfg(unix)]
+        let live_shell_target = {
+            let alias = temp.path().join("live-shell-clean-alias");
+            std::os::unix::fs::symlink(&wt_clean, &alias).unwrap();
+            alias.join("apps/web")
+        };
+        #[cfg(not(unix))]
+        let live_shell_target = wt_clean.join("apps/web");
+        {
+            let model = core.sessions.terminal_model(&live_shell_id).unwrap();
+            model.feed_output(1, osc7_cwd(&live_shell_target).as_bytes());
+            assert_eq!(model.live_cwd(), Some(live_shell_target.clone()));
+        }
+        let live_occ_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 101,
+                main_checkout: clean_cand.main_checkout.clone(),
+                path: clean_cand.path.clone(),
+                branch: clean_cand.branch.clone(),
+                commit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            live_occ_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::occupied()))
+        );
+        assert!(wt_clean.exists());
+        // Move the live shell back to main checkout so subsequent checks exercise non-occupancy guards.
+        {
+            let model = core.sessions.terminal_model(&live_shell_id).unwrap();
+            model.feed_output(2, osc7_cwd(&repo).as_bytes());
+            assert_eq!(model.live_cwd(), Some(repo.clone()));
+        }
+
+        // 2. Dirty worktree -> Dirty!
+        let dirty_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 5,
+                main_checkout: dirty_cand.main_checkout.clone(),
+                path: dirty_cand.path.clone(),
+                branch: dirty_cand.branch.clone(),
+                commit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            dirty_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::dirty()))
+        );
+        assert!(wt_dirty.exists());
+
+        // 3. Mismatched branch -> StaleTarget!
+        let stale_branch_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 6,
+                main_checkout: clean_cand.main_checkout.clone(),
+                path: clean_cand.path.clone(),
+                branch: Some("feat/wrong".into()),
+                commit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            stale_branch_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::stale_target()))
+        );
+        assert!(wt_clean.exists());
+
+        // 3b. Path with trailing whitespace is NOT trimmed into a valid checkout -> StaleTarget!
+        let padded_path_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 102,
+                main_checkout: clean_cand.main_checkout.clone(),
+                path: format!("{} ", clean_cand.path),
+                branch: clean_cand.branch.clone(),
+                commit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            padded_path_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::stale_target()))
+        );
+        assert!(wt_clean.exists());
+
+        // 4. Abbreviated 7-char detached commit prefix alone (as well as wrong commit) -> StaleTarget!
+        let short_commit_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 7,
+                main_checkout: detached_cand.main_checkout.clone(),
+                path: detached_cand.path.clone(),
+                branch: None,
+                commit: Some(head_sha.chars().take(7).collect()),
+            })
+            .unwrap_err();
+        assert_eq!(
+            short_commit_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::stale_target()))
+        );
+        assert!(wt_detached.exists());
+
+        let wrong_commit_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 103,
+                main_checkout: detached_cand.main_checkout.clone(),
+                path: detached_cand.path.clone(),
+                branch: None,
+                commit: Some("0".repeat(head_sha.len())),
+            })
+            .unwrap_err();
+        assert_eq!(
+            wrong_commit_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::stale_target()))
+        );
+        assert!(wt_detached.exists());
+
+        // 5. Locked worktree -> StaleTarget!
+        git_in(&repo, &["worktree", "lock", &wt_clean.to_string_lossy()]);
+        let locked_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 8,
+                main_checkout: clean_cand.main_checkout.clone(),
+                path: clean_cand.path.clone(),
+                branch: clean_cand.branch.clone(),
+                commit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            locked_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::stale_target()))
+        );
+        assert!(wt_clean.exists());
+        git_in(&repo, &["worktree", "unlock", &wt_clean.to_string_lossy()]);
+
+        // 6. External worktree & main checkout -> StaleTarget!
+        let ext_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 9,
+                main_checkout: clean_cand.main_checkout.clone(),
+                path: wt_ext.to_string_lossy().into_owned(),
+                branch: Some("feat/ext-only".into()),
+                commit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            ext_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::stale_target()))
+        );
+        assert!(wt_ext.exists());
+
+        let main_err = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 10,
+                main_checkout: clean_cand.main_checkout.clone(),
+                path: clean_cand.main_checkout.clone(),
+                branch: Some("main".into()),
+                commit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            main_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::stale_target()))
+        );
+
+        // 7. Missing both branch and commit -> InvalidInput!
+        let missing_identity = daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 11,
+                main_checkout: clean_cand.main_checkout.clone(),
+                path: clean_cand.path.clone(),
+                branch: None,
+                commit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            missing_identity.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::invalid_input()))
+        );
+
+        // 8. Clean, unlocked, matching branch removes checkout AND keeps branch!
+        let removed: WorktreeRemoveResult = serde_json::from_value(
+            daemon
+                .action(ActionRequest::WorktreeRemove {
+                    id: 12,
+                    main_checkout: clean_cand.main_checkout.clone(),
+                    path: clean_cand.path.clone(),
+                    branch: clean_cand.branch.clone(),
+                    commit: None,
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(same_normalized_checkout_path(
+            std::path::Path::new(&removed.path),
+            &normalize_checkout_path(&wt_clean),
+        ));
+        assert!(!wt_clean.exists());
+        let branches_after = git_in(&repo, &["branch", "--list", "feat/clean"]);
+        assert!(
+            branches_after.contains("feat/clean"),
+            "branch must be kept after worktree removal: {branches_after}"
+        );
+
+        // 9. Clean detached worktree removes when exact full detached commit matches!
+        daemon
+            .action(ActionRequest::WorktreeRemove {
+                id: 13,
+                main_checkout: detached_cand.main_checkout.clone(),
+                path: detached_cand.path.clone(),
+                branch: None,
+                commit: detached_cand.commit.clone(),
+            })
+            .unwrap();
+        assert!(!wt_detached.exists());
+
+        // 10. Symlink swap after `git worktree move`: moving `.worktrees/a` to `.worktrees/b` and
+        //     leaving symlink `a -> b` must refuse the old preview row as `StaleTarget` and keep `b`!
+        #[cfg(unix)]
+        {
+            let wt_a = repo.join(".worktrees/feat-move-a");
+            let wt_b = repo.join(".worktrees/feat-move-b");
+            git_in(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/move-a",
+                    &wt_a.to_string_lossy(),
+                ],
+            );
+            {
+                let conn = core.db.get().unwrap();
+                let mut chat_a = crate::test_support::test_session_row(
+                    "chat-move-a",
+                    crate::model::SessionStatus::Stopped,
+                );
+                chat_a.role_id = Some("r1".into());
+                chat_a.cwd = Some(wt_a.to_string_lossy().into_owned());
+                crate::test_support::insert_session_row(&conn, &chat_a).unwrap();
+            }
+            let move_preview: WorktreeArchivePreviewResult = serde_json::from_value(
+                daemon
+                    .action(ActionRequest::WorktreeArchivePreview {
+                        id: 104,
+                        sessions: vec![WorktreeArchiveSessionTarget {
+                            id: "chat-move-a".into(),
+                            with_missions: false,
+                        }],
+                        missions: vec![],
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(move_preview.candidates.len(), 1);
+            let old_row = &move_preview.candidates[0];
+            daemon
+                .action(ActionRequest::Archive {
+                    id: 105,
+                    target: ActionTarget {
+                        kind: ActionKind::Session,
+                        id: "chat-move-a".into(),
+                    },
+                    with_missions: false,
+                })
+                .unwrap();
+
+            git_in(
+                &repo,
+                &[
+                    "worktree",
+                    "move",
+                    &wt_a.to_string_lossy(),
+                    &wt_b.to_string_lossy(),
+                ],
+            );
+            std::os::unix::fs::symlink(&wt_b, &wt_a).unwrap();
+
+            let swap_err = daemon
+                .action(ActionRequest::WorktreeRemove {
+                    id: 106,
+                    main_checkout: old_row.main_checkout.clone(),
+                    path: old_row.path.clone(),
+                    branch: old_row.branch.clone(),
+                    commit: old_row.commit.clone(),
+                })
+                .unwrap_err();
+            assert_eq!(
+                swap_err.2,
+                Some(FailureDetail::Worktree(p::WorktreeError::stale_target()))
+            );
+            assert!(
+                wt_b.exists(),
+                "moved worktree b must survive symlink-swap removal of old preview row a"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_resume_and_restore_in_main_preserve_typed_errors_and_enforce_guards() {
+        use runner_core::app_paths::{normalize_checkout_path, same_normalized_checkout_path};
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let repo = temp.path().join("repo");
+        init_test_repo(&repo);
+
+        let core = worktree_test_core(&data_dir);
+        let project = ops::project::project_create_checked(
+            &core,
+            "Repo".into(),
+            Some(repo.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r1", "coder", "codex", "codex");
+            crate::test_support::insert_test_role(&conn, "r2", "reviewer", "codex", "codex");
+            let now = chrono::Utc::now();
+            repo::crew::insert(
+                &conn,
+                &repo::crew::CrewRow {
+                    id: "c1".into(),
+                    name: "Team".into(),
+                    system_prompt_addendum: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .unwrap();
+            crate::test_support::insert_test_slot(&conn, "sl1", "c1", "r1", "coder", 0, true);
+            crate::test_support::insert_test_slot(&conn, "sl2", "c1", "r2", "reviewer", 1, false);
+        }
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
+
+        // 1. Ambiguous branches -> BranchAmbiguous with candidateBranches; no path change.
+        let wt_ambig = repo.join(".worktrees/feat-a-b");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/a-b",
+                &wt_ambig.to_string_lossy(),
+            ],
+        );
+        git_in(&repo, &["branch", "feat/a/b"]);
+        git_in(&repo, &["worktree", "remove", &wt_ambig.to_string_lossy()]);
+        {
+            let conn = core.db.get().unwrap();
+            let mut row = crate::test_support::test_session_row(
+                "chat-ambig",
+                crate::model::SessionStatus::Stopped,
+            );
+            row.role_id = Some("r1".into());
+            row.project_id = Some(project.id.clone());
+            row.cwd = Some(wt_ambig.join("apps/web").to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &row).unwrap();
+        }
+        let ambig_err = daemon
+            .action(ActionRequest::Resume {
+                id: 1,
+                session: "chat-ambig".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: false,
+            })
+            .unwrap_err();
+        match ambig_err.2 {
+            Some(FailureDetail::Worktree(err)) => {
+                assert_eq!(err.kind, p::WorktreeErrorKind::BranchAmbiguous);
+                assert!(err.candidate_branches.contains(&"feat/a-b".to_owned()));
+                assert!(err.candidate_branches.contains(&"feat/a/b".to_owned()));
+            }
+            other => panic!("expected BranchAmbiguous, got {other:?}"),
+        }
+
+        // 2. Reappeared checkout -> restoreInMain: true refuses with CheckoutReappeared BEFORE relocating!
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &wt_ambig.to_string_lossy(),
+                "feat/a-b",
+            ],
+        );
+        let reappeared_err = daemon
+            .action(ActionRequest::Resume {
+                id: 2,
+                session: "chat-ambig".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: true,
+            })
+            .unwrap_err();
+        assert_eq!(
+            reappeared_err.2,
+            Some(FailureDetail::Worktree(
+                p::WorktreeError::checkout_reappeared()
+            ))
+        );
+        assert!(runner_core::app_paths::same_checkout_path(
+            std::path::Path::new(
+                repo::session::get_row(&core.db.get().unwrap(), "chat-ambig")
+                    .unwrap()
+                    .unwrap()
+                    .cwd
+                    .as_deref()
+                    .unwrap()
+            ),
+            &wt_ambig.join("apps/web"),
+        ));
+
+        // Remove again & delete branches -> BranchGone, then restoreInMain relocates preserving `apps/web`!
+        git_in(&repo, &["worktree", "remove", &wt_ambig.to_string_lossy()]);
+        git_in(&repo, &["branch", "-D", "feat/a-b"]);
+        git_in(&repo, &["branch", "-D", "feat/a/b"]);
+        let gone_err = daemon
+            .action(ActionRequest::Resume {
+                id: 3,
+                session: "chat-ambig".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: false,
+            })
+            .unwrap_err();
+        assert_eq!(
+            gone_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::branch_gone()))
+        );
+        daemon
+            .action(ActionRequest::Resume {
+                id: 4,
+                session: "chat-ambig".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: true,
+            })
+            .unwrap();
+        assert!(same_normalized_checkout_path(
+            std::path::Path::new(
+                repo::session::get_row(&core.db.get().unwrap(), "chat-ambig")
+                    .unwrap()
+                    .unwrap()
+                    .cwd
+                    .as_deref()
+                    .unwrap()
+            ),
+            &normalize_checkout_path(&repo.join("apps/web")),
+        ));
+
+        // 3. Mission with 2 slots: sibling busy refuses without path change; once stopped, whole-mission
+        //    restoreInMain relocates mission + all slots atomically in one transaction and resumes both!
+        let wt_m = repo.join(".worktrees/feat-m-gone");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/m-gone",
+                &wt_m.to_string_lossy(),
+            ],
+        );
+        git_in(&repo, &["worktree", "remove", &wt_m.to_string_lossy()]);
+        git_in(&repo, &["branch", "-D", "feat/m-gone"]);
+        let wt_m_sub = wt_m.join("apps/web");
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO missions(id,crew_id,project_id,title,status,cwd,started_at)
+                 VALUES ('m-gone','c1',?1,'M Gone','running',?2,'2026-11-17T00:00:00Z')",
+                [project.id.as_str(), wt_m_sub.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            for (sid, slot, role, status) in [
+                ("ms-1", "sl1", "r1", crate::model::SessionStatus::Stopped),
+                ("ms-2", "sl2", "r2", crate::model::SessionStatus::Running),
+            ] {
+                let mut row = crate::test_support::test_session_row(sid, status);
+                row.mission_id = Some("m-gone".into());
+                row.slot_id = Some(slot.into());
+                row.role_id = Some(role.into());
+                row.project_id = Some(project.id.clone());
+                row.cwd = Some(wt_m_sub.to_string_lossy().into_owned());
+                crate::test_support::insert_session_row(&conn, &row).unwrap();
+            }
+        }
+        // Normal ResumeMission fails with typed BranchGone.
+        let m_gone_err = daemon
+            .action(ActionRequest::ResumeMission {
+                id: 5,
+                mission: "m-gone".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: false,
+            })
+            .unwrap_err();
+        assert_eq!(
+            m_gone_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::branch_gone()))
+        );
+        // restoreInMain while sibling `ms-2` is Running -> SiblingBusy; no path change!
+        let busy_err = daemon
+            .action(ActionRequest::ResumeMission {
+                id: 6,
+                mission: "m-gone".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: true,
+            })
+            .unwrap_err();
+        assert_eq!(
+            busy_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::sibling_busy()))
+        );
+        assert!(runner_core::app_paths::same_checkout_path(
+            std::path::Path::new(
+                repo::mission::get(&core.db.get().unwrap(), "m-gone")
+                    .unwrap()
+                    .unwrap()
+                    .cwd
+                    .as_deref()
+                    .unwrap()
+            ),
+            &wt_m_sub,
+        ));
+
+        // Stop `ms-2`, then ResumeMission with restoreInMain relocates mission + both slots to `repo/apps/web`.
+        core.db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET status = 'stopped' WHERE id = 'ms-2'",
+                [],
+            )
+            .unwrap();
+        let resumed_m = daemon
+            .action(ActionRequest::ResumeMission {
+                id: 7,
+                mission: "m-gone".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: true,
+            })
+            .unwrap();
+        assert_eq!(resumed_m["sessions"].as_array().unwrap().len(), 2);
+        let expected_main_sub = normalize_checkout_path(&repo.join("apps/web"));
+        {
+            let conn = core.db.get().unwrap();
+            for cwd in [
+                repo::mission::get(&conn, "m-gone")
+                    .unwrap()
+                    .unwrap()
+                    .cwd
+                    .unwrap(),
+                repo::session::get_row(&conn, "ms-1")
+                    .unwrap()
+                    .unwrap()
+                    .cwd
+                    .unwrap(),
+                repo::session::get_row(&conn, "ms-2")
+                    .unwrap()
+                    .unwrap()
+                    .cwd
+                    .unwrap(),
+            ] {
+                assert!(same_normalized_checkout_path(
+                    std::path::Path::new(&cwd),
+                    &expected_main_sub,
+                ));
+            }
+        }
+
+        // 4. Zero-member mission with deleted worktree & branch: ResumeMission(restoreInMain: true)
+        //    bypasses failed recreation preflight and relocates mission cwd cleanly!
+        let wt_zero = repo.join(".worktrees/feat-zero");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/zero",
+                &wt_zero.to_string_lossy(),
+            ],
+        );
+        git_in(&repo, &["worktree", "remove", &wt_zero.to_string_lossy()]);
+        git_in(&repo, &["branch", "-D", "feat/zero"]);
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO missions(id,crew_id,project_id,title,status,cwd,started_at)
+                 VALUES ('m-zero','c1',?1,'Zero M','running',?2,'2026-11-17T00:00:00Z')",
+                [project.id.as_str(), wt_zero.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        }
+        let zero_err = daemon
+            .action(ActionRequest::ResumeMission {
+                id: 8,
+                mission: "m-zero".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: false,
+            })
+            .unwrap_err();
+        assert_eq!(
+            zero_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::branch_gone()))
+        );
+        let zero_ok = daemon
+            .action(ActionRequest::ResumeMission {
+                id: 9,
+                mission: "m-zero".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: true,
+            })
+            .unwrap();
+        assert_eq!(zero_ok["sessions"], json!([]));
+        assert!(runner_core::app_paths::same_checkout_path(
+            std::path::Path::new(
+                repo::mission::get(&core.db.get().unwrap(), "m-zero")
+                    .unwrap()
+                    .unwrap()
+                    .cwd
+                    .as_deref()
+                    .unwrap()
+            ),
+            &repo,
+        ));
+
+        // 5. Whole-mission resume where mission.cwd is valid (main checkout) and only a member's
+        //    worktree is missing still preserves typed WorktreeError without flattening to generic text.
+        let wt_member_only = repo.join(".worktrees/feat-member-only");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/member-only",
+                &wt_member_only.to_string_lossy(),
+            ],
+        );
+        git_in(
+            &repo,
+            &["worktree", "remove", &wt_member_only.to_string_lossy()],
+        );
+        git_in(&repo, &["branch", "-D", "feat/member-only"]);
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO missions(id,crew_id,project_id,title,status,cwd,started_at)
+                 VALUES ('m-member-only','c1',?1,'Member Only','running',?2,'2026-11-17T00:00:00Z')",
+                [project.id.as_str(), repo.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            let mut row = crate::test_support::test_session_row(
+                "ms-member-only",
+                crate::model::SessionStatus::Stopped,
+            );
+            row.mission_id = Some("m-member-only".into());
+            row.slot_id = Some("sl1".into());
+            row.role_id = Some("r1".into());
+            row.project_id = Some(project.id.clone());
+            row.cwd = Some(wt_member_only.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &row).unwrap();
+        }
+        let member_only_err = daemon
+            .action(ActionRequest::ResumeMission {
+                id: 10,
+                mission: "m-member-only".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: false,
+            })
+            .unwrap_err();
+        assert_eq!(
+            member_only_err.2,
+            Some(FailureDetail::Worktree(p::WorktreeError::branch_gone()))
+        );
+        // Relocating the mission when mission.cwd is already main and only a member's worktree is
+        // missing must succeed (not misreport CheckoutReappeared for main!) and move that member to main.
+        let member_only_ok = daemon
+            .action(ActionRequest::ResumeMission {
+                id: 11,
+                mission: "m-member-only".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: true,
+            })
+            .unwrap();
+        assert_eq!(member_only_ok["sessions"], json!(["ms-member-only"]));
+        assert!(runner_core::app_paths::same_checkout_path(
+            std::path::Path::new(
+                repo::session::get_row(&core.db.get().unwrap(), "ms-member-only")
+                    .unwrap()
+                    .unwrap()
+                    .cwd
+                    .as_deref()
+                    .unwrap()
+            ),
+            &repo,
+        ));
+
+        // 6. Reappearance race DURING `restoreInMain: true` resolution (both session and mission):
+        //    if the missing worktree appears on disk mid-resolution, return `CheckoutReappeared`
+        //    without relocating any DB `cwd`!
+        let wt_race_s = repo.join(".worktrees/feat-race-session");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/race-session",
+                &wt_race_s.to_string_lossy(),
+            ],
+        );
+        git_in(&repo, &["worktree", "remove", &wt_race_s.to_string_lossy()]);
+        git_in(&repo, &["branch", "-D", "feat/race-session"]);
+        let wt_race_s_sub = wt_race_s.join("apps/web");
+        {
+            let conn = core.db.get().unwrap();
+            let mut row = crate::test_support::test_session_row(
+                "chat-race",
+                crate::model::SessionStatus::Stopped,
+            );
+            row.role_id = Some("r1".into());
+            row.project_id = Some(project.id.clone());
+            row.cwd = Some(wt_race_s_sub.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &row).unwrap();
+        }
+        {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+            core.files
+                .worktree_gate()
+                .pause_next_restore_resolution(ready_tx, proceed_rx);
+            let core_thread = std::sync::Arc::clone(&core);
+            let handle = std::thread::spawn(move || {
+                let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core_thread));
+                daemon.action(ActionRequest::Resume {
+                    id: 12,
+                    session: "chat-race".into(),
+                    cols: 80,
+                    rows: 24,
+                    restore_in_main: true,
+                })
+            });
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("session restoreInMain must reach resolution pause");
+            git_in(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/race-session",
+                    &wt_race_s.to_string_lossy(),
+                ],
+            );
+            proceed_tx.send(()).unwrap();
+            let race_err = handle.join().unwrap().unwrap_err();
+            assert_eq!(
+                race_err.2,
+                Some(FailureDetail::Worktree(
+                    p::WorktreeError::checkout_reappeared()
+                ))
+            );
+            assert!(runner_core::app_paths::same_checkout_path(
+                std::path::Path::new(
+                    repo::session::get_row(&core.db.get().unwrap(), "chat-race")
+                        .unwrap()
+                        .unwrap()
+                        .cwd
+                        .as_deref()
+                        .unwrap()
+                ),
+                &wt_race_s_sub,
+            ));
+        }
+
+        let wt_race_m = repo.join(".worktrees/feat-race-mission");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/race-mission",
+                &wt_race_m.to_string_lossy(),
+            ],
+        );
+        git_in(&repo, &["worktree", "remove", &wt_race_m.to_string_lossy()]);
+        git_in(&repo, &["branch", "-D", "feat/race-mission"]);
+        let wt_race_m_sub = wt_race_m.join("apps/web");
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO missions(id,crew_id,project_id,title,status,cwd,started_at)
+                 VALUES ('m-race','c1',?1,'M Race','running',?2,'2026-11-17T00:00:00Z')",
+                [
+                    project.id.as_str(),
+                    wt_race_m_sub.to_string_lossy().as_ref(),
+                ],
+            )
+            .unwrap();
+            let mut row = crate::test_support::test_session_row(
+                "ms-race",
+                crate::model::SessionStatus::Stopped,
+            );
+            row.mission_id = Some("m-race".into());
+            row.slot_id = Some("sl1".into());
+            row.role_id = Some("r1".into());
+            row.project_id = Some(project.id.clone());
+            row.cwd = Some(wt_race_m_sub.to_string_lossy().into_owned());
+            crate::test_support::insert_session_row(&conn, &row).unwrap();
+        }
+        {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+            core.files
+                .worktree_gate()
+                .pause_next_restore_resolution(ready_tx, proceed_rx);
+            let core_thread = std::sync::Arc::clone(&core);
+            let handle = std::thread::spawn(move || {
+                let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core_thread));
+                daemon.action(ActionRequest::ResumeMission {
+                    id: 13,
+                    mission: "m-race".into(),
+                    cols: 80,
+                    rows: 24,
+                    restore_in_main: true,
+                })
+            });
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("mission restoreInMain must reach resolution pause");
+            git_in(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/race-mission",
+                    &wt_race_m.to_string_lossy(),
+                ],
+            );
+            proceed_tx.send(()).unwrap();
+            let race_err = handle.join().unwrap().unwrap_err();
+            assert_eq!(
+                race_err.2,
+                Some(FailureDetail::Worktree(
+                    p::WorktreeError::checkout_reappeared()
+                ))
+            );
+            let conn = core.db.get().unwrap();
+            assert!(runner_core::app_paths::same_checkout_path(
+                std::path::Path::new(
+                    repo::mission::get(&conn, "m-race")
+                        .unwrap()
+                        .unwrap()
+                        .cwd
+                        .as_deref()
+                        .unwrap()
+                ),
+                &wt_race_m_sub,
+            ));
+            assert!(runner_core::app_paths::same_checkout_path(
+                std::path::Path::new(
+                    repo::session::get_row(&conn, "ms-race")
+                        .unwrap()
+                        .unwrap()
+                        .cwd
+                        .as_deref()
+                        .unwrap()
+                ),
+                &wt_race_m_sub,
+            ));
+        }
+
+        // 7. Unix restore-in-main subfolder containment: if `main/apps/sub-link` is a symlink
+        //    pointing into another live managed checkout under `.worktrees/`, `restoreInMain`
+        //    must fall back to `main` root instead of relocating into that other managed worktree.
+        #[cfg(unix)]
+        {
+            let other_wt = repo.join(".worktrees/feat-other-target");
+            git_in(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/other-target",
+                    &other_wt.to_string_lossy(),
+                ],
+            );
+            let other_sub = other_wt.join("apps/sub-link");
+            std::fs::create_dir_all(&other_sub).unwrap();
+            std::os::unix::fs::symlink(&other_sub, repo.join("apps/sub-link")).unwrap();
+
+            let wt_gone_link = repo.join(".worktrees/feat-gone-link");
+            git_in(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/gone-link",
+                    &wt_gone_link.to_string_lossy(),
+                ],
+            );
+            let wt_gone_sub = wt_gone_link.join("apps/sub-link");
+            git_in(
+                &repo,
+                &["worktree", "remove", &wt_gone_link.to_string_lossy()],
+            );
+            git_in(&repo, &["branch", "-D", "feat/gone-link"]);
+
+            {
+                let conn = core.db.get().unwrap();
+                let mut row = crate::test_support::test_session_row(
+                    "chat-sym-main",
+                    crate::model::SessionStatus::Stopped,
+                );
+                row.role_id = Some("r1".into());
+                row.project_id = Some(project.id.clone());
+                row.cwd = Some(wt_gone_sub.to_string_lossy().into_owned());
+                crate::test_support::insert_session_row(&conn, &row).unwrap();
+            }
+
+            let ok = daemon
+                .action(ActionRequest::Resume {
+                    id: 14,
+                    session: "chat-sym-main".into(),
+                    cols: 80,
+                    rows: 24,
+                    restore_in_main: true,
+                })
+                .unwrap();
+            assert_eq!(ok["session"], "chat-sym-main");
+            let relocated = repo::session::get_row(&core.db.get().unwrap(), "chat-sym-main")
+                .unwrap()
+                .unwrap()
+                .cwd
+                .unwrap();
+            assert!(
+                same_normalized_checkout_path(
+                    std::path::Path::new(&relocated),
+                    &normalize_checkout_path(&repo),
+                ),
+                "restoreInMain must fall back to main root when destination subfolder symlinks into another managed checkout, got {relocated}"
+            );
+            std::fs::remove_file(repo.join("apps/sub-link")).unwrap();
+        }
     }
 }

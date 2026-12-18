@@ -1982,3 +1982,356 @@ fn welcome_advertises_optional_direct_endpoints_without_breaking_v1() {
     let decoded: HostMessage = serde_json::from_value(encoded).unwrap();
     assert_eq!(decoded, HostMessage::Welcome(with_endpoints));
 }
+
+#[test]
+fn worktree_actions_optional_fields_and_errors_round_trip_with_legacy_compatibility() {
+    for name in [
+        "worktreeCheckout",
+        "worktreeList",
+        "worktreeBranches",
+        "worktreeCheck",
+        "worktreeArchivePreview",
+        "worktreeRemove",
+    ] {
+        assert!(
+            ActionRequest::NAMES.contains(&name),
+            "missing ActionRequest::NAMES entry {name}"
+        );
+    }
+    assert!(!ActionRequest::NAMES.contains(&"worktreeStart"));
+    assert!(!ActionRequest::NAMES.contains(&"worktreeRestore"));
+
+    // Legacy payloads without worktree / restoreInMain decode cleanly, and default serialization omits them.
+    for (fixture_name, expected_omitted_field) in [
+        ("start_chat", "worktree"),
+        ("start_shell", "worktree"),
+        ("start_mission", "worktree"),
+        ("resume", "restoreInMain"),
+        ("resume_mission", "restoreInMain"),
+    ] {
+        let raw = fixture(fixture_name);
+        let decoded = ClientMessage::decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert!(
+            encoded.get(expected_omitted_field).is_none(),
+            "{fixture_name} must omit default {expected_omitted_field}: {encoded}"
+        );
+    }
+
+    // New payloads with worktree and restoreInMain round-trip cleanly.
+    let start_chat = ActionRequest::StartChat {
+        id: 50,
+        role: Some("r1".into()),
+        runtime: None,
+        model: None,
+        effort: None,
+        speed: None,
+        project: None,
+        cwd: Some(r"C:\Users\dev\repo".into()),
+        worktree: Some(crate::protocol::WorktreeSpec {
+            branch: "feat/remote".into(),
+            base: Some("origin/main".into()),
+        }),
+        cols: 80,
+        rows: 24,
+    };
+    let wire = serde_json::to_value(&start_chat).unwrap();
+    assert_eq!(
+        wire["worktree"],
+        json!({"branch": "feat/remote", "base": "origin/main"})
+    );
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&wire).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(start_chat))
+    );
+
+    let start_shell = ActionRequest::StartShell {
+        id: 51,
+        project: None,
+        cwd: Some("/repo".into()),
+        worktree: Some(crate::protocol::WorktreeSpec {
+            branch: "feat/sh".into(),
+            base: None,
+        }),
+        cols: 100,
+        rows: 30,
+    };
+    let wire = serde_json::to_value(&start_shell).unwrap();
+    assert_eq!(wire["worktree"], json!({"branch": "feat/sh"}));
+    assert!(wire["worktree"].get("base").is_none());
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&wire).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(start_shell))
+    );
+
+    let start_mission = ActionRequest::StartMission {
+        id: 52,
+        crew: "crew-1".into(),
+        project: None,
+        title: "Remote WT".into(),
+        goal: Some("Ship it".into()),
+        cwd: Some("/repo".into()),
+        worktree: Some(crate::protocol::WorktreeSpec {
+            branch: "feat/m".into(),
+            base: None,
+        }),
+        cols: 80,
+        rows: 24,
+    };
+    let wire = serde_json::to_value(&start_mission).unwrap();
+    assert_eq!(wire["worktree"], json!({"branch": "feat/m"}));
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&wire).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(start_mission))
+    );
+
+    let resume = ActionRequest::Resume {
+        id: 53,
+        session: "s1".into(),
+        cols: 80,
+        rows: 24,
+        restore_in_main: true,
+    };
+    let wire = serde_json::to_value(&resume).unwrap();
+    assert_eq!(wire["restoreInMain"], json!(true));
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&wire).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(resume))
+    );
+
+    let resume_mission = ActionRequest::ResumeMission {
+        id: 54,
+        mission: "m1".into(),
+        cols: 80,
+        rows: 24,
+        restore_in_main: true,
+    };
+    let wire = serde_json::to_value(&resume_mission).unwrap();
+    assert_eq!(wire["restoreInMain"], json!(true));
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&wire).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(resume_mission))
+    );
+
+    // Invalid field shapes report BadRequest with specific field diagnostics.
+    let bad_worktree = json!({
+        "type": "startChat",
+        "id": 55,
+        "role": "r1",
+        "runtime": null,
+        "model": null,
+        "effort": null,
+        "speed": null,
+        "project": null,
+        "cwd": "/repo",
+        "worktree": "feat/bad",
+        "cols": 80,
+        "rows": 24
+    });
+    let err = ClientMessage::decode(&serde_json::to_vec(&bad_worktree).unwrap()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("field worktree"), "{err:?}");
+
+    let bad_restore = json!({
+        "type": "resume",
+        "id": 56,
+        "session": "s1",
+        "cols": 80,
+        "rows": 24,
+        "restoreInMain": "yes"
+    });
+    let err = ClientMessage::decode(&serde_json::to_vec(&bad_restore).unwrap()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("field restoreInMain"), "{err:?}");
+
+    // New actions round-trip cleanly.
+    let actions = vec![
+        ActionRequest::WorktreeCheckout {
+            id: 60,
+            cwd: r"C:\Users\dev\repo\apps\web".into(),
+            project: Some("proj-1".into()),
+        },
+        ActionRequest::WorktreeList {
+            id: 61,
+            cwd: r"C:\Users\dev\repo".into(),
+        },
+        ActionRequest::WorktreeBranches {
+            id: 62,
+            cwd: "/repo".into(),
+        },
+        ActionRequest::WorktreeCheck {
+            id: 63,
+            cwd: "/repo".into(),
+            branch: "feat/login".into(),
+            base: Some("origin/main".into()),
+        },
+        ActionRequest::WorktreeArchivePreview {
+            id: 64,
+            sessions: vec![
+                WorktreeArchiveSessionTarget {
+                    id: "s1".into(),
+                    with_missions: true,
+                },
+                WorktreeArchiveSessionTarget {
+                    id: "s2".into(),
+                    with_missions: false,
+                },
+            ],
+            missions: vec!["m1".into()],
+        },
+        ActionRequest::WorktreeRemove {
+            id: 65,
+            main_checkout: r"C:\Users\dev\repo".into(),
+            path: r"C:\Users\dev\repo\.worktrees\feat-login".into(),
+            branch: Some("feat/login".into()),
+            commit: None,
+        },
+    ];
+    for action in actions {
+        let wire = serde_json::to_value(&action).unwrap();
+        let decoded = ClientMessage::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(decoded, ClientMessage::Action(Box::new(action)));
+    }
+
+    // Archive preview omits false withMissions on individual targets and accepts omitted lists.
+    let preview_minimal = json!({"type": "worktreeArchivePreview", "id": 66});
+    let ClientMessage::Action(decoded_preview) =
+        ClientMessage::decode(&serde_json::to_vec(&preview_minimal).unwrap()).unwrap()
+    else {
+        panic!("action expected")
+    };
+    assert_eq!(
+        *decoded_preview,
+        ActionRequest::WorktreeArchivePreview {
+            id: 66,
+            sessions: vec![],
+            missions: vec![],
+        }
+    );
+
+    // Result shapes round-trip cleanly, including Windows paths and unknown future variants.
+    let list = WorktreeListResult {
+        main_checkout: r"C:\Users\dev\repo".into(),
+        entries: vec![WorktreeListEntry {
+            path: r"C:\Users\dev\repo\.worktrees\feat-win".into(),
+            kind: CheckoutKind::Linked,
+            managed: true,
+            branch: Some("feat/win".into()),
+            commit: Some("abc1234".into()),
+            locked: false,
+            prunable: false,
+            uncommitted: Some(2),
+            occupants: vec![
+                WorktreeOccupant {
+                    kind: WorktreeOccupantKind::Chat,
+                    handle: None,
+                },
+                WorktreeOccupant {
+                    kind: WorktreeOccupantKind::MissionSlot,
+                    handle: Some("coder".into()),
+                },
+            ],
+            launch_cwd: r"C:\Users\dev\repo\.worktrees\feat-win\apps\web".into(),
+        }],
+    };
+    let list_json = serde_json::to_value(&list).unwrap();
+    assert_eq!(list_json["entries"][0]["occupants"][0]["kind"], "chat");
+    assert!(list_json["entries"][0]["occupants"][0]
+        .get("handle")
+        .is_none());
+    assert_eq!(
+        list_json["entries"][0]["occupants"][1],
+        json!({"kind": "missionSlot", "handle": "coder"})
+    );
+    assert_eq!(
+        serde_json::from_value::<WorktreeListResult>(list_json).unwrap(),
+        list
+    );
+
+    for check in [
+        WorktreeCheckResult::NewBranch {
+            base: "origin/main".into(),
+            path: r"C:\Users\dev\repo\.worktrees\feat-x".into(),
+        },
+        WorktreeCheckResult::ExistingBranch {
+            commit: "deadbee".into(),
+            path: "/repo/.worktrees/feat-x".into(),
+        },
+        WorktreeCheckResult::AlreadyCheckedOut {
+            path: "/repo/.worktrees/feat-x".into(),
+        },
+        WorktreeCheckResult::Invalid {
+            reason: "Invalid branch name.".into(),
+        },
+    ] {
+        let v = serde_json::to_value(&check).unwrap();
+        assert_eq!(
+            serde_json::from_value::<WorktreeCheckResult>(v).unwrap(),
+            check
+        );
+    }
+    let unknown_check: WorktreeCheckResult =
+        serde_json::from_value(json!({"status": "futureVariant", "x": 1})).unwrap();
+    assert!(matches!(unknown_check, WorktreeCheckResult::Unknown(_)));
+
+    // Typed WorktreeError on ErrorMessage & ClientError round-trips for all 9 kinds + future kind.
+    use crate::protocol::{ClientError, WorktreeError, WorktreeErrorKind};
+    for wt_err in [
+        WorktreeError::branch_gone(),
+        WorktreeError::branch_ambiguous(vec!["feat/a-b".into(), "feat/a/b".into()]),
+        WorktreeError::recreate_failed(),
+        WorktreeError::checkout_reappeared(),
+        WorktreeError::sibling_busy(),
+        WorktreeError::invalid_input(),
+        WorktreeError::occupied(),
+        WorktreeError::dirty(),
+        WorktreeError::stale_target(),
+    ] {
+        let msg = HostMessage::Error(ErrorMessage {
+            version_gate: None,
+            worktree_error: Some(wt_err.clone()),
+            id: Some(70),
+            code: ErrorCode::Failed,
+            message: wt_err.safe_message(),
+            versions: None,
+        });
+        let encoded = serde_json::to_value(&msg).unwrap();
+        if wt_err.kind == WorktreeErrorKind::BranchAmbiguous {
+            assert_eq!(
+                encoded["worktreeError"]["candidateBranches"],
+                json!(["feat/a-b", "feat/a/b"])
+            );
+        } else {
+            assert!(encoded["worktreeError"].get("candidateBranches").is_none());
+        }
+        let decoded: HostMessage = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, msg);
+
+        let client_err = ClientError {
+            message: wt_err.safe_message(),
+            version_gate: None,
+            worktree_error: Some(Box::new(wt_err.clone())),
+        };
+        let encoded_ce = serde_json::to_value(&client_err).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ClientError>(encoded_ce).unwrap(),
+            client_err
+        );
+    }
+
+    let future_err: HostMessage = serde_json::from_value(json!({
+        "type": "error",
+        "id": 71,
+        "code": "failed",
+        "message": "Future failure",
+        "worktreeError": { "kind": "futureKind" }
+    }))
+    .unwrap();
+    let HostMessage::Error(future_err) = future_err else {
+        panic!("error expected")
+    };
+    assert_eq!(
+        future_err.worktree_error.unwrap().kind,
+        WorktreeErrorKind::Unrecognized("futureKind".into())
+    );
+}
