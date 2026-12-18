@@ -704,6 +704,17 @@ impl NativeRoot {
         if let Some(tab_id) = tab_id {
             self.tabs.activate(tab_id);
             self.set_route(AppRoute::Chat, cx);
+            if window.is_window_active() {
+                if let Some(chat_session_id) = self
+                    .tabs
+                    .active()
+                    .and_then(|layout| layout.focused_session_id().map(str::to_owned))
+                {
+                    self.app_store.update(cx, |store, cx| {
+                        store.record_chat_viewed(None, &chat_session_id, cx);
+                    });
+                }
+            }
             if let Err(error) = self.ensure_active_tab_attached(window, cx) {
                 self.show_chat_error(error.to_string(), cx);
             }
@@ -758,6 +769,22 @@ impl NativeRoot {
     pub(crate) fn cancel_terminal_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(confirm) = self.panes.take_close_confirm() {
             confirm.restore_focus(window, cx);
+        }
+        if window.is_window_active() {
+            if self.remote_client.is_active() {
+                self.window_active = true;
+                self.record_active_remote_tab_viewed(cx);
+            } else if self.route == AppRoute::Chat {
+                if let Some(chat_session_id) = self
+                    .tabs
+                    .active()
+                    .and_then(|layout| layout.focused_session_id().map(str::to_owned))
+                {
+                    self.app_store.update(cx, |store, cx| {
+                        store.record_chat_viewed(None, &chat_session_id, cx);
+                    });
+                }
+            }
         }
         cx.notify();
     }

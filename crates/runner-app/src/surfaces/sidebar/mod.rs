@@ -15,6 +15,9 @@ mod menus;
 mod model;
 mod project;
 mod project_editor;
+mod roles;
+#[cfg(test)]
+mod roles_tests;
 mod rows;
 mod rows_render;
 mod shortcuts;
@@ -26,7 +29,9 @@ mod worktree_archive;
 
 use elements::sidebar_tab_target;
 
-pub(crate) use active::{SidebarPreviewData, SidebarPreviewMission, SidebarPreviewRow};
+pub(crate) use active::{
+    SidebarPreviewData, SidebarPreviewMission, SidebarPreviewRoleGroup, SidebarPreviewRow,
+};
 pub(crate) use archive::{
     archive_all_confirmation_body, archive_confirmation_counts, archive_targets_for_chats,
     LinkedMissionArchiveItem, LinkedMissionIdleState,
@@ -256,6 +261,7 @@ pub(crate) struct Sidebar {
     remote_layouts: HashMap<String, PaneLayout>,
     remote_sessions: HashMap<String, SessionDisplay>,
     remote_project_paths: HashMap<String, Option<String>>,
+    remote_role_names: HashMap<String, String>,
     remote_project_paths_refreshing: bool,
     remote_selection: Option<crate::surfaces::remote_client::RemoteItem>,
     store_revisions: StoreRevisions,

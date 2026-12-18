@@ -5650,6 +5650,7 @@ dependencies = [
  "tree-sitter-typescript",
  "tree-sitter-yaml",
  "ttf-parser",
+ "ulid",
  "unicode-segmentation",
  "unicode-width",
  "url",

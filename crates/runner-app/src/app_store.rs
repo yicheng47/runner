@@ -263,8 +263,10 @@ impl From<&AppSettings> for ShellSettingsSnapshot {
         std::mem::discriminant(&settings.terminal_cursor_style).hash(&mut hasher);
         settings.sidebar_width.to_bits().hash(&mut hasher);
         settings.sidebar.hash(&mut hasher);
+        settings.sidebar_roles_open.hash(&mut hasher);
         settings.sidebar_projects_open.hash(&mut hasher);
         settings.sidebar_chats_open.hash(&mut hasher);
+        settings.sidebar_collapsed_roles.hash(&mut hasher);
         settings.sidebar_collapsed_projects.hash(&mut hasher);
         settings.show_side_panel.hash(&mut hasher);
         settings.files_view.hash(&mut hasher);
@@ -357,6 +359,7 @@ pub(crate) struct AppStore {
     #[cfg(test)]
     pub(crate) test_core: runner_daemon::AppCore,
     pub(crate) sessions: Vec<DirectSessionEntry>,
+    pub(crate) sessions_loaded: bool,
     pub(crate) session_details: BTreeMap<String, DirectSessionEntry>,
     pub(crate) roles: Vec<Role>,
     pub(crate) crews: Vec<CrewListItem>,
@@ -1023,6 +1026,7 @@ impl AppStore {
             #[cfg(test)]
             test_core: core.clone(),
             sessions: Vec::new(),
+            sessions_loaded: false,
             session_details: BTreeMap::new(),
             roles: Vec::new(),
             crews: Vec::new(),
@@ -1442,8 +1446,10 @@ impl AppStore {
                 Ok((sessions, details)) => {
                     if self.revisions.sessions == started_revisions.sessions {
                         self.sessions = sessions;
+                        self.sessions_loaded = true;
                         self.session_details = details;
                         self.revisions.sessions = self.revisions.sessions.wrapping_add(1);
+                        self.prune_local_chat_view_history(cx);
                     } else {
                         self.queue_retry_refresh(StoreRefreshKind::All, EntityRefreshKind::None);
                     }
@@ -1574,6 +1580,7 @@ impl AppStore {
 
     pub(crate) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
         self.refresh_sessions_inner();
+        self.prune_local_chat_view_history(cx);
         self.sync_worktree_checkouts(cx);
         cx.notify();
     }
@@ -1886,10 +1893,60 @@ impl AppStore {
         written >= requested
     }
 
+    pub(crate) fn record_chat_viewed(
+        &mut self,
+        remote_computer: Option<&str>,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .settings
+            .record_chat_viewed(remote_computer, session_id)
+        {
+            return false;
+        }
+        self.revisions.settings = self.revisions.settings.wrapping_add(1);
+        self.schedule_settings_save(cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn prune_chat_view_history(
+        &mut self,
+        remote_computer: Option<&str>,
+        live_sessions: &std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .settings
+            .prune_chat_view_history(remote_computer, live_sessions)
+        {
+            return false;
+        }
+        self.revisions.settings = self.revisions.settings.wrapping_add(1);
+        self.schedule_settings_save(cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn prune_local_chat_view_history(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.sessions_loaded {
+            return false;
+        }
+        let live: std::collections::HashSet<String> = self
+            .sessions
+            .iter()
+            .filter(|session| session.archived_at.is_none())
+            .map(|session| session.session_id.clone())
+            .collect();
+        self.prune_chat_view_history(None, &live, cx)
+    }
+
     fn refresh_sessions_inner(&mut self) {
         match self.client.session_list_recent_direct() {
             Ok(sessions) => {
                 self.sessions = sessions;
+                self.sessions_loaded = true;
                 self.session_details = self.client.session_details().unwrap_or_default();
                 self.revisions.sessions = self.revisions.sessions.wrapping_add(1);
             }

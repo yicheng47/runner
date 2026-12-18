@@ -193,6 +193,7 @@ impl SettingsPane {
                 "sidebar_settings.views",
                 "sidebar_settings.pinned_section",
                 "sidebar_settings.status",
+                "ui.workspace",
                 "ui.projects",
                 "ui.active",
             ],

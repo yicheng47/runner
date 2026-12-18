@@ -3967,7 +3967,20 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         .debug_bounds("SETTINGS_PREVIEW_SECTION:pinned")
         .is_some());
     assert!(visual
-        .debug_bounds("SETTINGS_PREVIEW_SECTION:agents")
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_ROLE:reviewer")
+        .is_some());
+    assert!(
+        visual.debug_bounds("CHAT_ROLE_AVATAR:reviewer").is_none(),
+        "sample Route changes under Roles must show its agent logo, not the reviewer avatar"
+    );
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:sessions")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:missions")
         .is_some());
 
     // Turning off Pinned section immediately removes PINNED from the live preview.

@@ -318,6 +318,7 @@ impl Sidebar {
                         .iter()
                         .map(|project| (project.id.clone(), project.path.clone()))
                         .collect();
+                    this.remote_role_names = Self::remote_role_names_from_catalog(&catalog);
                     if let Some(shell) = this.shell.upgrade() {
                         shell.update(cx, |root, cx| {
                             root.remote_client.apply_fresh_catalog(&guard, catalog, cx);
@@ -379,6 +380,7 @@ impl Sidebar {
                     .iter()
                     .map(|project| (project.id.clone(), project.path.clone()))
                     .collect();
+                this.remote_role_names = Self::remote_role_names_from_catalog(&catalog);
                 let updated_project = crate::surfaces::front_page::model::ProjectDisplay {
                     id: project_id.clone(),
                     name: catalog
@@ -877,6 +879,16 @@ pub(super) fn sidebar_tab_icon(
     } else {
         single_identity.map_or_else(|| ChatIcon::for_runtime(""), ChatIdentity::icon)
     }
+}
+
+/// Chat rows listed directly beneath a role header show the logo of the agent
+/// running that chat (using its own runtime, not the role's default), since the
+/// role header above already carries the role avatar (#1752).
+pub(super) fn sidebar_role_chat_icon(single_identity: Option<&ChatIdentity>) -> ChatIcon {
+    single_identity.map_or_else(
+        || ChatIcon::for_runtime(""),
+        |identity| ChatIcon::for_runtime(&identity.runtime),
+    )
 }
 
 pub(super) fn mission_menu_entries(

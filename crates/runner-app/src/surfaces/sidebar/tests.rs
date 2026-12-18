@@ -411,7 +411,13 @@ impl Render for SidebarRowTest {
                 .into_iter()
                 .next()
                 .unwrap();
-            sidebar.render_sidebar_row(row, None, None, DropKind::Leaf, None, Vec::new(), cx)
+            sidebar.render_sidebar_row(
+                row,
+                None,
+                None,
+                super::rows_render::RowDropMode::normal(DropKind::Leaf, None, Vec::new()),
+                cx,
+            )
         });
         div().w(px(260.)).child(row)
     }
@@ -913,9 +919,11 @@ impl Render for SidebarContentsRenderTest {
                                 row,
                                 None,
                                 shortcut_index,
-                                DropKind::Leaf,
-                                None,
-                                visible.clone(),
+                                super::rows_render::RowDropMode::normal(
+                                    DropKind::Leaf,
+                                    None,
+                                    visible.clone(),
+                                ),
                                 cx,
                             )
                         }))
@@ -2089,12 +2097,18 @@ fn active_projection_orders_tabs_and_rolls_up_missions_without_drawers() {
         );
         assert_eq!(
             rows.iter()
-                .filter(|row| row.group() == ActiveGroup::Agents)
+                .filter(|row| row.group() == ActiveGroup::Sessions)
                 .count(),
-            9,
-            "chats and missions share the Agents heading"
+            8,
+            "all tabs (chats, splits and terminals) share the Sessions heading"
         );
-        assert!(rows.iter().all(|row| row.group() != ActiveGroup::Terminals));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.group() == ActiveGroup::Missions)
+                .count(),
+            1,
+            "standalone missions sit under the Missions heading"
+        );
         assert_eq!(
             shortcuts[1].target,
             SidebarActivationTarget::Tab {
@@ -2310,9 +2324,15 @@ fn active_includes_live_idle_chats_and_missions_and_removes_stopped_selection() 
         let rows = sidebar.resolved_active_rows_for_tabs(&tabs, cx);
         assert_eq!(
             rows.iter()
-                .filter(|row| row.group() == ActiveGroup::Agents)
+                .filter(|row| row.group() == ActiveGroup::Sessions)
                 .count(),
-            4
+            3
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.group() == ActiveGroup::Missions)
+                .count(),
+            1
         );
         let shortcuts = rows
             .iter()
@@ -2354,7 +2374,7 @@ fn active_includes_live_idle_chats_and_missions_and_removes_stopped_selection() 
     sidebar.update(&mut cx, |sidebar, cx| {
         let rows = sidebar.resolved_active_rows_for_tabs(&tabs, cx);
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row.group() == ActiveGroup::Agents));
+        assert!(rows.iter().all(|row| row.group() == ActiveGroup::Sessions));
         assert!(!active_row_names(&rows, &store.read(cx).nodes).contains(&"idle".into()));
         let ids = rows
             .iter()
@@ -3277,24 +3297,21 @@ fn active_group_collapse_hides_rows_and_skips_their_shortcuts() {
         [chat_node.id.clone(), terminal_node.id.clone()]
     );
 
-    let toggle = visual.debug_bounds("ACTIVE_GROUP_TOGGLE agents").unwrap();
+    let toggle = visual.debug_bounds("ACTIVE_GROUP_TOGGLE sessions").unwrap();
     visual.simulate_click(toggle.center(), gpui::Modifiers::default());
     visual.run_until_parked();
     assert!(visual.debug_bounds(chat_title).is_none());
-    assert!(visual.debug_bounds("SIDEBAR_SHORTCUT_1").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_SHORTCUT_1").is_none());
     assert!(visual.debug_bounds("SIDEBAR_SHORTCUT_2").is_none());
-    assert_eq!(
-        numbered(&mut visual),
-        std::slice::from_ref(&terminal_node.id)
-    );
+    assert!(numbered(&mut visual).is_empty());
     store.read_with(&visual, |store, _| {
         assert!(store
             .settings
             .sidebar_collapsed_active_groups
-            .contains("agents"));
+            .contains("sessions"));
     });
 
-    let toggle = visual.debug_bounds("ACTIVE_GROUP_TOGGLE agents").unwrap();
+    let toggle = visual.debug_bounds("ACTIVE_GROUP_TOGGLE sessions").unwrap();
     visual.simulate_click(toggle.center(), gpui::Modifiers::default());
     visual.run_until_parked();
     assert!(visual.debug_bounds(chat_title).is_some());
@@ -3383,7 +3400,7 @@ fn active_lists_unselected_idle_shells_until_they_exit() {
     sidebar.update(&mut cx, |sidebar, cx| {
         let rows = sidebar.resolved_active_rows_for_tabs(&tabs, cx);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].group(), super::active::ActiveGroup::Agents);
+        assert_eq!(rows[0].group(), super::active::ActiveGroup::Sessions);
         sidebar.refresh_shortcut_rows(&tabs, cx);
         assert_eq!(sidebar.numbered_shortcut_rows.len(), 1);
         assert_eq!(sidebar.numbered_shortcut_rows[0].node_id, chat_node.id);
@@ -3403,9 +3420,9 @@ fn active_lists_unselected_idle_shells_until_they_exit() {
         let rows = sidebar.resolved_active_rows_for_tabs(&tabs, cx);
         assert_eq!(
             rows.iter()
-                .filter(|row| row.group() == super::active::ActiveGroup::Terminals)
+                .filter(|row| row.group() == super::active::ActiveGroup::Sessions)
                 .count(),
-            1
+            2
         );
     });
     store.update(&mut cx, |store, _| {
@@ -3474,7 +3491,7 @@ fn active_mixed_split_is_one_chat_row_targeting_the_working_chat() {
             sidebar.update(&mut cx, |sidebar, cx| {
                 let rows = sidebar.resolved_active_rows_for_tabs(&tabs, cx);
                 assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].group(), super::active::ActiveGroup::Agents);
+                assert_eq!(rows[0].group(), super::active::ActiveGroup::Sessions);
                 for row in &rows {
                     let (label, icon) = row.title_and_icon(|id| {
                         Some(
@@ -3689,14 +3706,7 @@ fn terminal_program_status_and_busy_activity_stay_out_of_classic_and_active_roll
                     1,
                     "running terminal tab must remain visible under Active's Running filter"
                 );
-                assert_eq!(
-                    active[0].group(),
-                    if mixed {
-                        super::active::ActiveGroup::Agents
-                    } else {
-                        super::active::ActiveGroup::Terminals
-                    }
-                );
+                assert_eq!(active[0].group(), super::active::ActiveGroup::Sessions);
                 assert_eq!(
                     active[0].shortcut_row(&store.read(cx).nodes).target,
                     SidebarActivationTarget::Tab {
@@ -3777,10 +3787,13 @@ fn switch_sidebar_view_expands_persists_and_refreshes_local_number_rows() {
     let rows = store.update(&mut cx, |store, cx| {
         let conn = store.test_core.db.get().unwrap();
         conn.execute_batch("INSERT INTO sessions (id, status, agent_runtime, agent_command) VALUES ('busy-shell', 'running', 'shell', 'shell'), ('direct-agent', 'running', 'codex', 'codex');").unwrap();
-        let rows = ["busy-shell", "direct-agent"].map(|id| {
+        let rows = [("busy-shell", 0, "2026-10-19T00:00:02Z"), ("direct-agent", 1, "2026-10-19T00:00:01Z")].map(|(id, pos, created)| {
             let layout = PaneLayout::single(Some(id), &[id.into()]);
-            runner_daemon::repo::node::create_tab(&conn, None, id, 0, &layout.serialize().unwrap())
-                .unwrap()
+            let node = runner_daemon::repo::node::create_tab(&conn, None, id, pos, &layout.serialize().unwrap())
+                .unwrap();
+            conn.execute("UPDATE nodes SET created_at = ?1 WHERE id = ?2", [created, &node.id])
+                .unwrap();
+            node
         });
         drop(conn);
         store.refresh_nodes(cx).unwrap();
@@ -4652,12 +4665,19 @@ fn views_first_projection_enforces_pinned_section_status_guardrail_links_and_sho
     let pinned_ids: Vec<&str> = proj
         .pinned
         .iter()
-        .map(|row| row.source.node().id.as_str())
+        .flat_map(|item| {
+            std::iter::once(item.head.source.node().id.as_str())
+                .chain(item.missions.iter().map(|m| m.source.node().id.as_str()))
+        })
         .collect();
     let active_ids: Vec<&str> = proj
-        .rows
+        .sessions
         .iter()
-        .map(|row| row.source.node().id.as_str())
+        .chain(proj.missions.iter())
+        .flat_map(|item| {
+            std::iter::once(item.head.source.node().id.as_str())
+                .chain(item.missions.iter().map(|m| m.source.node().id.as_str()))
+        })
         .collect();
     assert!(pinned_ids.contains(&pin_live.id.as_str()));
     assert!(pinned_ids.contains(&pin_stop.id.as_str()));
@@ -4668,7 +4688,7 @@ fn views_first_projection_enforces_pinned_section_status_guardrail_links_and_sho
     for id in &pinned_ids {
         assert!(
             !active_ids.contains(id),
-            "pinned row {id} must not repeat in AGENTS/TERMINALS"
+            "pinned row {id} must not repeat in SESSIONS/MISSIONS"
         );
     }
     assert!(active_ids.contains(&run_idle.id.as_str()));
@@ -4679,7 +4699,7 @@ fn views_first_projection_enforces_pinned_section_status_guardrail_links_and_sho
     assert!(!active_ids.contains(&stop_plain.id.as_str()));
 
     // 2. Active with Pinned section OFF: no pinned section, running pinned chat + linked mission
-    // move into AGENTS, stopped pinned chat is hidden when Stopped is off.
+    // move into SESSIONS, stopped pinned chat is hidden when Stopped is off.
     let mut active_off = active_on.clone();
     active_off.pinned_section = false;
     let proj_off = sidebar.read_with(&cx, |s, cx| {
@@ -4687,16 +4707,20 @@ fn views_first_projection_enforces_pinned_section_status_guardrail_links_and_sho
     });
     assert!(proj_off.pinned.is_empty());
     let off_ids: Vec<&str> = proj_off
-        .rows
+        .sessions
         .iter()
-        .map(|row| row.source.node().id.as_str())
+        .chain(proj_off.missions.iter())
+        .flat_map(|item| {
+            std::iter::once(item.head.source.node().id.as_str())
+                .chain(item.missions.iter().map(|m| m.source.node().id.as_str()))
+        })
         .collect();
     assert!(off_ids.contains(&pin_live.id.as_str()));
     assert!(off_ids.contains(&mission_node.id.as_str()));
     assert!(!off_ids.contains(&pin_stop.id.as_str()));
 
     // 3. Attention guardrail: errors and pending approvals stay visible under EVERY Status setting,
-    // including all-unchecked, in both Projects and Active.
+    // including all-unchecked, in both Workspace and Active.
     for running in [false, true] {
         for attention in [false, true] {
             for stopped in [false, true] {
@@ -4710,9 +4734,13 @@ fn views_first_projection_enforces_pinned_section_status_guardrail_links_and_sho
                     s.resolved_active_projection_for_tabs(&tabs, &view, cx)
                 });
                 let ids: Vec<&str> = active_res
-                    .rows
+                    .sessions
                     .iter()
-                    .map(|r| r.source.node().id.as_str())
+                    .chain(active_res.missions.iter())
+                    .flat_map(|item| {
+                        std::iter::once(item.head.source.node().id.as_str())
+                            .chain(item.missions.iter().map(|m| m.source.node().id.as_str()))
+                    })
                     .collect();
                 assert!(
                     ids.contains(&stop_err.id.as_str()),
@@ -4764,10 +4792,12 @@ fn views_first_projection_enforces_pinned_section_status_guardrail_links_and_sho
     visual.simulate_resize(size(px(240.), px(720.)));
     visual.run_until_parked();
     assert!(visual.debug_bounds("ACTIVE_GROUP_TOGGLE pinned").is_some());
-    assert!(visual.debug_bounds("ACTIVE_GROUP_TOGGLE agents").is_some());
     assert!(visual
-        .debug_bounds("ACTIVE_GROUP_TOGGLE terminals")
+        .debug_bounds("ACTIVE_GROUP_TOGGLE sessions")
         .is_some());
+    assert!(visual
+        .debug_bounds("ACTIVE_GROUP_TOGGLE missions")
+        .is_none());
     // Stopped pinned row rendered with theme::faint() text color.
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     visual.refresh().unwrap();
@@ -5006,9 +5036,10 @@ fn crashed_plain_terminal_and_mixed_tab_shell_respect_guardrail_and_dismissal() 
 
         let active_proj = sidebar.resolved_active_projection_for_tabs(&tabs, &active_none, cx);
         let active_plain = active_proj
-            .rows
+            .sessions
             .iter()
-            .find(|row| row.source.node().id == plain_tab.id)
+            .find(|item| item.head.source.node().id == plain_tab.id)
+            .map(|item| &item.head)
             .expect("crashed plain terminal must stay visible under empty Status in Active");
         assert_eq!(
             active_plain.shortcut_row(&nodes).target,
@@ -5018,9 +5049,10 @@ fn crashed_plain_terminal_and_mixed_tab_shell_respect_guardrail_and_dismissal() 
             }
         );
         let active_mixed = active_proj
-            .rows
+            .sessions
             .iter()
-            .find(|row| row.source.node().id == mixed_tab.id)
+            .find(|item| item.head.source.node().id == mixed_tab.id)
+            .map(|item| &item.head)
             .expect("mixed tab with crashed shell must stay visible under empty Status in Active");
         assert_eq!(
             active_mixed.shortcut_row(&nodes).target,
@@ -5068,13 +5100,14 @@ fn crashed_plain_terminal_and_mixed_tab_shell_respect_guardrail_and_dismissal() 
         }
         let active_proj = sidebar.resolved_active_projection_for_tabs(&tabs, &active_none, cx);
         assert!(!active_proj
-            .rows
+            .sessions
             .iter()
-            .any(|row| row.source.node().id == plain_tab.id));
+            .any(|item| item.head.source.node().id == plain_tab.id));
         let active_mixed = active_proj
-            .rows
+            .sessions
             .iter()
-            .find(|row| row.source.node().id == mixed_tab.id)
+            .find(|item| item.head.source.node().id == mixed_tab.id)
+            .map(|item| &item.head)
             .unwrap();
         assert_eq!(
             active_mixed.shortcut_row(&nodes).target,
@@ -5107,7 +5140,6 @@ fn crashed_plain_terminal_and_mixed_tab_shell_respect_guardrail_and_dismissal() 
             .is_empty());
         assert!(sidebar
             .resolved_active_projection_for_tabs(&tabs, &active_none, cx)
-            .rows
             .is_empty());
     });
 }
@@ -7404,4 +7436,235 @@ fn bound_primary_shortcuts_suppress_pills_from_pending_and_shown_without_blockin
     host1
         .update(&mut visual1, |_, window, _| window.remove_window())
         .unwrap();
+}
+
+#[test]
+fn active_sessions_and_missions_sections_counts_empty_states_and_legacy_folds() {
+    use runner_core::protocol::model::MissionStatus;
+    use runner_core::protocol::status::{Activity, AgentStatus, Lifecycle};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (pool, store) = seeded_store(&mut cx, temp.path());
+    let conn = pool.get().unwrap();
+    conn.execute_batch(
+        "INSERT INTO missions(id, crew_id, title, status, started_at) VALUES
+         ('m-linked', 'crew', 'Linked check', 'running', '2026-10-19T00:01:00Z'),
+         ('m-orphan', 'crew', 'Orphan mission', 'running', '2026-10-19T00:02:00Z');",
+    )
+    .unwrap();
+    let chat_layout = PaneLayout::single(Some("chat"), &["chat".into()]);
+    let chat_node = runner_daemon::repo::node::create_tab(
+        &conn,
+        None,
+        "CLI shortcuts",
+        0,
+        &chat_layout.serialize().unwrap(),
+    )
+    .unwrap();
+    let shell_layout = PaneLayout::single(Some("term"), &["term".into()]);
+    let shell_node = runner_daemon::repo::node::create_tab(
+        &conn,
+        None,
+        "cargo nextest",
+        1,
+        &shell_layout.serialize().unwrap(),
+    )
+    .unwrap();
+    let m_linked_node =
+        runner_daemon::repo::node::ensure_mission_node(&conn, "m-linked", None).unwrap();
+    let m_orphan_node =
+        runner_daemon::repo::node::ensure_mission_node(&conn, "m-orphan", None).unwrap();
+    conn.execute(
+        "UPDATE nodes SET created_at = '2026-10-19T00:00:01Z' WHERE id = ?1",
+        [&chat_node.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE nodes SET created_at = '2026-10-19T00:00:02Z' WHERE id = ?1",
+        [&shell_node.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    store.update(&mut cx, |store, cx| {
+        store.refresh_nodes(cx).unwrap();
+        store.missions = store.client.mission_list_summary_impl(None).unwrap();
+        store
+            .settings
+            .sidebar
+            .select(crate::app_settings::SidebarSelection::View(
+                crate::app_settings::PresetKind::Active,
+            ));
+        // Saved 0.22 folds on Agents/Terminals must not collapse Sessions or Missions.
+        store
+            .settings
+            .sidebar_collapsed_active_groups
+            .insert("agents".into());
+        store
+            .settings
+            .sidebar_collapsed_active_groups
+            .insert("terminals".into());
+        store.sessions = vec![
+            direct_session("chat", "codex", SessionStatus::Running),
+            direct_session("term", "shell", SessionStatus::Running),
+        ];
+        let running = AgentStatus {
+            lifecycle: Lifecycle::Running,
+            observation: runner_core::protocol::status::AgentObservation {
+                activity: Activity::Ready,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        store
+            .session_statuses
+            .insert("chat".into(), running.clone());
+        store
+            .session_statuses
+            .insert("term".into(), running.clone());
+        for summary in &mut store.missions {
+            if summary.mission.id == "m-linked" {
+                summary.mission.status = MissionStatus::Running;
+                summary.any_session_live = true;
+                summary.mission.linked_chat = Some(runner_core::protocol::model::LinkedChat {
+                    session_id: "chat".into(),
+                    title: "CLI shortcuts".into(),
+                    archived: false,
+                    reports: true,
+                });
+                summary.session_statuses = vec![("ml-m".into(), running.clone())];
+            } else if summary.mission.id == "m-orphan" {
+                summary.mission.status = MissionStatus::Running;
+                summary.any_session_live = true;
+                summary.mission.linked_chat = Some(runner_core::protocol::model::LinkedChat {
+                    session_id: "archived-chat".into(),
+                    title: "Archived".into(),
+                    archived: true,
+                    reports: true,
+                });
+                summary.session_statuses = vec![("mo-m".into(), running.clone())];
+            }
+        }
+    });
+
+    let sidebar = cx.new(|cx| Sidebar::new(WeakEntity::new_invalid(), store.clone(), None, cx));
+    let tabs = store.read_with(&cx, |store, _| TabSet::from_rows(&store.nodes));
+    let view = store.read_with(&cx, |store, _| {
+        store
+            .settings
+            .sidebar
+            .view(crate::app_settings::PresetKind::Active)
+    });
+
+    // 1. Sessions has both tabs (chat + terminal); linked mission nests under chat without
+    //    adding to Sessions or Missions count; archived-chat mission lands standalone in Missions.
+    sidebar.update(&mut cx, |sidebar, cx| {
+        let proj = sidebar.resolved_active_projection_for_tabs(&tabs, &view, cx);
+        assert_eq!(proj.sessions.len(), 2);
+        assert_eq!(proj.sessions[0].head.source.node().id, chat_node.id);
+        assert_eq!(proj.sessions[0].missions.len(), 1);
+        assert_eq!(
+            proj.sessions[0].missions[0].source.node().id,
+            m_linked_node.id
+        );
+        assert_eq!(proj.sessions[1].head.source.node().id, shell_node.id);
+        assert_eq!(proj.missions.len(), 1);
+        assert_eq!(proj.missions[0].head.source.node().id, m_orphan_node.id);
+
+        sidebar.refresh_shortcut_rows(&tabs, cx);
+        let shortcut_ids: Vec<&str> = sidebar
+            .numbered_shortcut_rows
+            .iter()
+            .map(|r| r.node_id.as_str())
+            .collect();
+        assert_eq!(
+            shortcut_ids,
+            vec![
+                chat_node.id.as_str(),
+                m_linked_node.id.as_str(),
+                shell_node.id.as_str(),
+                m_orphan_node.id.as_str(),
+            ]
+        );
+    });
+
+    // 2. Render confirms old agents/terminals folds leave Sessions and Missions expanded.
+    let host = cx.add_window(|_, _| ActiveListRenderTest {
+        sidebar: sidebar.clone(),
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(300.), px(720.)));
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("ACTIVE_GROUP_TOGGLE sessions")
+        .is_some());
+    assert!(visual
+        .debug_bounds("ACTIVE_GROUP_TOGGLE missions")
+        .is_some());
+    assert!(visual
+        .debug_bounds(Box::leak(
+            format!("ACTIVE_TITLE {}", shell_node.id).into_boxed_str()
+        ))
+        .is_some());
+    assert!(visual
+        .debug_bounds(Box::leak(
+            format!("ACTIVE_TITLE {}", m_orphan_node.id).into_boxed_str()
+        ))
+        .is_some());
+
+    // 3. Stopping everything except the lone terminal leaves Sessions 1 and hides Missions.
+    store.update(&mut visual, |store, cx| {
+        store
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == "chat")
+            .unwrap()
+            .status = SessionStatus::Stopped;
+        store.session_statuses.get_mut("chat").unwrap().lifecycle = Lifecycle::Stopped;
+        for summary in &mut store.missions {
+            summary.mission.status = MissionStatus::Completed;
+            summary.any_session_live = false;
+            summary.phase = Some(runner_core::protocol::MissionPhase::Ended);
+            summary.session_statuses.clear();
+        }
+        store.revisions.sessions += 1;
+        store.revisions.missions += 1;
+        cx.notify();
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    sidebar.read_with(&visual, |sidebar, cx| {
+        let proj = sidebar.resolved_active_projection_for_tabs(&tabs, &view, cx);
+        assert_eq!(proj.sessions.len(), 1);
+        assert_eq!(proj.sessions[0].head.source.node().id, shell_node.id);
+        assert!(proj.missions.is_empty());
+    });
+    assert!(visual
+        .debug_bounds("ACTIVE_GROUP_TOGGLE sessions")
+        .is_some());
+    assert!(visual
+        .debug_bounds("ACTIVE_GROUP_TOGGLE missions")
+        .is_none());
+
+    // 4. Stopping the lone terminal leaves Active empty (all section headings hidden).
+    store.update(&mut visual, |store, cx| {
+        store
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == "term")
+            .unwrap()
+            .status = SessionStatus::Stopped;
+        store.session_statuses.get_mut("term").unwrap().lifecycle = Lifecycle::Stopped;
+        store.revisions.sessions += 1;
+        cx.notify();
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("ACTIVE_GROUP_TOGGLE sessions")
+        .is_none());
+    assert!(visual
+        .debug_bounds("ACTIVE_GROUP_TOGGLE missions")
+        .is_none());
 }

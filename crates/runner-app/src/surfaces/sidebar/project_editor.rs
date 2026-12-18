@@ -288,6 +288,7 @@ impl Sidebar {
                             .map(|project| (project.id.clone(), project.path.clone()))
                             .collect::<HashMap<_, _>>();
                         this.remote_project_paths = paths;
+                        this.remote_role_names = Self::remote_role_names_from_catalog(&catalog);
                         if let Some(shell) = this.shell.upgrade() {
                             let catalog_for_shell = catalog.clone();
                             shell.update(cx, |root, cx| {

@@ -139,6 +139,31 @@ const URGENCY: [MissionPhase; 6] = [
     MissionPhase::Ended,
 ];
 
+fn linked_group_attention_rank(state: AttentionState) -> u8 {
+    match state {
+        AttentionState::NeedsYou => 6,
+        AttentionState::Error => 5,
+        AttentionState::Interrupted => 4,
+        AttentionState::Working => 3,
+        AttentionState::Unread => 2,
+        AttentionState::Unavailable => 1,
+        AttentionState::None => 0,
+    }
+}
+
+/// Chooses the more urgent indicator for a collapsed linked group, matching
+/// `URGENCY` (`NeedsYou` before `Error`/`Failed`).
+pub(super) fn linked_group_urgent_attention(
+    a: AttentionState,
+    b: AttentionState,
+) -> AttentionState {
+    if linked_group_attention_rank(b) > linked_group_attention_rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
 /// The most urgent state among a group's missions, with how many are in it.
 pub(super) fn most_urgent(phases: &[Option<MissionPhase>]) -> Option<(MissionPhase, usize)> {
     URGENCY.into_iter().find_map(|urgent| {
@@ -1100,25 +1125,21 @@ impl Sidebar {
                     .iter()
                     .filter_map(|id| rows.iter().find(|row| &row.node().id == id).cloned())
                     .collect::<Vec<_>>();
+                let drop_mode = super::rows_render::RowDropMode::normal(
+                    drop_kind,
+                    parent_id.clone(),
+                    visible.clone(),
+                );
                 if missions.is_empty() {
-                    self.render_sidebar_row(
-                        row,
-                        project_id.clone(),
-                        shortcut_index,
-                        drop_kind,
-                        parent_id.clone(),
-                        visible.clone(),
-                        cx,
-                    )
+                    self.render_sidebar_row(row, project_id.clone(), shortcut_index, drop_mode, cx)
                 } else {
                     self.render_link_group(
                         row,
                         missions,
                         project_id.clone(),
                         shortcut_index,
-                        drop_kind,
-                        parent_id.clone(),
-                        visible.clone(),
+                        drop_mode,
+                        false,
                         tab_index_by_node,
                         cx,
                     )
@@ -1177,9 +1198,8 @@ impl Sidebar {
         missions: Vec<SidebarRow>,
         project_id: Option<String>,
         shortcut_index: Option<u8>,
-        drop_kind: DropKind,
-        parent_id: Option<String>,
-        visible_ids: Vec<String>,
+        drop_mode: super::rows_render::RowDropMode,
+        in_active_view: bool,
         tab_index_by_node: &HashMap<String, u8>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1199,8 +1219,14 @@ impl Sidebar {
                 .target
                 .matches(runner_core::protocol::node::NodeType::Tab, &tab_id)
         });
-        // Under PINNED there is no project rule to clear, so the group keeps no gutter.
-        let flush = drop_kind == DropKind::Pinned;
+        // Under PINNED there is no project/role rule to clear, so the group keeps no gutter.
+        let flush = matches!(
+            drop_mode,
+            super::rows_render::RowDropMode::Normal {
+                kind: DropKind::Pinned,
+                ..
+            }
+        );
         let shift = if flush { ACTIVE_HEAD_SHIFT } else { HEAD_SHIFT };
         let mark = shift + mark_x(head.node().pinned_position.is_some() && !renaming);
         let selected = self.tab_selected(&tab_id, cx)
@@ -1209,10 +1235,23 @@ impl Sidebar {
                     if self.mission_selected(&summary.mission.id, cx))
             });
         let toggle = self.link_group_toggle(&tab_id, collapsed, flush, cx);
-        let after_marker = format!(
-            "{}:{tab_id}:true",
-            super::rows_render::marker_prefix(drop_kind)
+        let after_marker = match &drop_mode {
+            super::rows_render::RowDropMode::Normal { kind, .. } => Some(format!(
+                "{}:{tab_id}:true",
+                super::rows_render::marker_prefix(*kind)
+            )),
+            super::rows_render::RowDropMode::RoleChild
+            | super::rows_render::RowDropMode::RoleLinkedMission { .. } => None,
+        };
+        let head_in_roles = matches!(drop_mode, super::rows_render::RowDropMode::RoleChild);
+        let head_allows_role_scope = matches!(
+            drop_mode,
+            super::rows_render::RowDropMode::Normal {
+                allow_role_scope: true,
+                ..
+            }
         );
+        let head_attention = head.attention();
         let head = match head {
             SidebarRow::Tab {
                 node,
@@ -1225,11 +1264,12 @@ impl Sidebar {
                 members,
                 attention,
                 shortcut_index,
-                drop_kind,
-                parent_id,
-                visible_ids,
+                drop_mode,
                 super::rows_render::GroupHead {
-                    attention: collapsed.then_some(state.attention),
+                    attention: collapsed.then_some(linked_group_urgent_attention(
+                        state.attention,
+                        head_attention,
+                    )),
                     links: (!collapsed).then_some(missions.len()),
                     summary: collapsed.then(|| state.summary(&tab_id, theme::text_caption())),
                     in_group: true,
@@ -1237,15 +1277,9 @@ impl Sidebar {
                 },
                 cx,
             ),
-            head => self.render_sidebar_row(
-                head,
-                project_id.clone(),
-                shortcut_index,
-                drop_kind,
-                parent_id,
-                visible_ids,
-                cx,
-            ),
+            head => {
+                self.render_sidebar_row(head, project_id.clone(), shortcut_index, drop_mode, cx)
+            }
         };
         // The head's box reaches the outline's inner edge; its own padding holds the chevron.
         let reach = if flush { 0. } else { ROW_REACH };
@@ -1294,15 +1328,28 @@ impl Sidebar {
             };
             let shortcut_index = tab_index_by_node.get(&node.id).copied();
             let mission_parent = node.parent_id.clone();
+            let mission_drop_mode = if in_active_view {
+                super::rows_render::RowDropMode::RoleChild
+            } else if head_in_roles {
+                super::rows_render::RowDropMode::RoleLinkedMission {
+                    parent_id: mission_parent,
+                    visible_ids: group_ids.clone(),
+                }
+            } else {
+                super::rows_render::RowDropMode::Normal {
+                    kind: DropKind::Leaf,
+                    parent_id: mission_parent,
+                    visible_ids: group_ids.clone(),
+                    allow_role_scope: head_allows_role_scope,
+                }
+            };
             let element = self.render_mission_row(
                 node,
                 summary,
                 attention,
                 project_id.clone(),
                 shortcut_index,
-                DropKind::Leaf,
-                mission_parent,
-                group_ids.clone(),
+                mission_drop_mode,
                 Some((
                     tab_id.clone(),
                     if flush {
@@ -1322,8 +1369,10 @@ impl Sidebar {
                 reach,
             ));
         }
-        let line_after = (self.drop_marker.as_deref() == Some(after_marker.as_str()))
-            .then(|| super::rows_render::drop_line(self.drop_hint.as_ref(), true));
+        let line_after = after_marker
+            .as_deref()
+            .filter(|marker| self.drop_marker.as_deref() == Some(*marker))
+            .map(|_| super::rows_render::drop_line(self.drop_hint.as_ref(), true));
         group
             .child(group_outline(&tab_id, self.hairline))
             .children(line_after.into_iter().flatten())
@@ -1371,10 +1420,20 @@ impl Sidebar {
             .collect::<Vec<_>>();
         let urgent = most_urgent(&phases).map(|(phase, _)| phase);
         let unread = missions.iter().any(|summary| self.mission_unread(summary));
+        let phase_state = urgent
+            .map(|phase| phase_attention(phase, unread))
+            .unwrap_or_default();
+        let attention = missions.iter().fold(phase_state, |acc, summary| {
+            let child = linked_group_urgent_attention(
+                self.mission_attention(summary),
+                super::rows::status_attention(
+                    self.mission_status_rollup(*summary).priority_value(),
+                ),
+            );
+            linked_group_urgent_attention(acc, child)
+        });
         GroupState {
-            attention: urgent
-                .map(|phase| phase_attention(phase, unread))
-                .unwrap_or_default(),
+            attention,
             phases,
             urgent,
         }
