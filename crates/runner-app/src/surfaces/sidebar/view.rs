@@ -235,7 +235,6 @@ impl Sidebar {
                                             project_id,
                                             shortcut_index,
                                             drop_mode,
-                                            false,
                                             &tab_index_by_node,
                                             cx,
                                         )
@@ -259,6 +258,7 @@ impl Sidebar {
                 scroll = scroll.child(self.render_roles_section(
                     &projection.roles,
                     |row| row,
+                    |item, cx| self.render_workspace_role_item(item, cx),
                     super::roles::RolesSectionStyle::Workspace {
                         top_margin: if has_pinned || show_empty_pin_drop {
                             rems(20. / 16.)

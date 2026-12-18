@@ -1139,7 +1139,6 @@ impl Sidebar {
                         project_id.clone(),
                         shortcut_index,
                         drop_mode,
-                        false,
                         tab_index_by_node,
                         cx,
                     )
@@ -1199,7 +1198,6 @@ impl Sidebar {
         project_id: Option<String>,
         shortcut_index: Option<u8>,
         drop_mode: super::rows_render::RowDropMode,
-        in_active_view: bool,
         tab_index_by_node: &HashMap<String, u8>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1328,9 +1326,7 @@ impl Sidebar {
             };
             let shortcut_index = tab_index_by_node.get(&node.id).copied();
             let mission_parent = node.parent_id.clone();
-            let mission_drop_mode = if in_active_view {
-                super::rows_render::RowDropMode::RoleChild
-            } else if head_in_roles {
+            let mission_drop_mode = if head_in_roles {
                 super::rows_render::RowDropMode::RoleLinkedMission {
                     parent_id: mission_parent,
                     visible_ids: group_ids.clone(),
@@ -1492,6 +1488,8 @@ impl Sidebar {
 
 /// The Active view's linked group: the chat's row and its active missions in
 /// one outline, joined by link lines, as in Projects; collapsed, the chat's row alone.
+/// `flush` is `true` in top-level sections (`PINNED`, `SESSIONS`) and `false`
+/// inside `ROLES`, where the outline reaches into the 8 px gap clear of the straight guide.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn active_link_group(
     tab_id: &str,
@@ -1500,12 +1498,23 @@ pub(super) fn active_link_group(
     missions: Vec<AnyElement>,
     selected: bool,
     pinned: bool,
+    flush: bool,
     line_after: Option<Vec<AnyElement>>,
     hairline: gpui::Pixels,
 ) -> gpui::Div {
-    let mark = ACTIVE_HEAD_SHIFT + mark_x(pinned);
+    let shift = if flush { ACTIVE_HEAD_SHIFT } else { HEAD_SHIFT };
+    let mark = shift + mark_x(pinned);
+    let reach = if flush { 0. } else { ROW_REACH };
     let last = missions.len().saturating_sub(1);
     let collapsed = missions.is_empty();
+    let head_box = if flush {
+        head
+    } else {
+        gpui::div()
+            .ml(rems(-reach / 16.))
+            .child(head)
+            .into_any_element()
+    };
     group_fill(gpui::div(), selected)
         .debug_selector({
             let id = tab_id.to_owned();
@@ -1515,18 +1524,21 @@ pub(super) fn active_link_group(
         .flex()
         .flex_col()
         .gap(rems(GROUP_GAP / 16.))
+        .when(!flush, |group| {
+            group.ml(rems(-GUTTER / 16.)).pl(rems(GUTTER / 16.))
+        })
         .pt(gpui::px(1.))
         .when(collapsed, |group| group.pb(gpui::px(1.)))
         .when(!collapsed, |group| group.pb(rems(2. / 16.)))
         .child(
             gpui::div()
                 .relative()
-                .child(head)
+                .child(head_box)
                 .children((!missions.is_empty()).then(|| head_stub(tab_id, mark)))
                 .child(toggle),
         )
         .children(missions.into_iter().enumerate().map(|(index, mission)| {
-            linked_mission(mission, tab_id, index, mark, index == last, 0.)
+            linked_mission(mission, tab_id, index, mark, index == last, reach)
         }))
         .child(group_outline(tab_id, hairline))
         .children(line_after.into_iter().flatten())
@@ -1615,6 +1627,11 @@ impl MissionShape {
     /// The same in Active, whose rows lie under the outline itself.
     pub(super) fn active(pinned: bool, last: bool) -> Self {
         Self::flush(ACTIVE_HEAD_SHIFT + mark_x(pinned), last)
+    }
+
+    /// Under a chat in a guttered Active group (inside Roles' straight guide).
+    pub(super) fn role_active(pinned: bool, last: bool) -> Self {
+        Self::projects(HEAD_SHIFT + mark_x(pinned), last)
     }
 
     /// Under a chat whose mark is at `mark` in a group with no gutter.

@@ -442,6 +442,16 @@ impl Sidebar {
         members: &[SessionDisplay],
         cx: &App,
     ) -> RowLocation {
+        self.tab_location_with_live_title(node, members, |id| self.live_title(id, cx), cx)
+    }
+
+    pub(super) fn tab_location_with_live_title(
+        &self,
+        node: &NodeRow,
+        members: &[SessionDisplay],
+        live_title: impl Fn(&str) -> Option<String>,
+        cx: &App,
+    ) -> RowLocation {
         let store = self.app_store.read(cx);
         let fallback_project = members.iter().find_map(|member| member.project_id.clone());
         let project_id = node_project_id(&self.source_nodes(cx), node).or(fallback_project);
@@ -452,7 +462,7 @@ impl Sidebar {
         let (mode, home) = location_mode_and_home(remote, clients, store);
         let pane_labels = members
             .iter()
-            .map(|member| member.label(self.live_title(&member.session_id, cx).as_deref()))
+            .map(|member| member.label(live_title(&member.session_id).as_deref()))
             .collect::<Vec<_>>();
         let panes = members
             .iter()
@@ -494,7 +504,8 @@ impl Sidebar {
         cx: &App,
     ) -> Option<String> {
         let store = self.app_store.read(cx);
-        let project_id = node_project_id(&self.source_nodes(cx), node);
+        let fallback_project = members.iter().find_map(|member| member.project_id.clone());
+        let project_id = node_project_id(&self.source_nodes(cx), node).or(fallback_project);
         let projects = self.source_projects(cx);
         let project_name = project_for_id(&projects, project_id.as_deref())
             .map(|project| project.name)

@@ -161,8 +161,12 @@ pub(super) struct GroupHead {
 }
 
 /// A group head's count of linked missions, shown while the group is expanded.
-fn link_count(count: usize) -> gpui::Div {
+pub(super) fn link_count(node_id: &str, count: usize) -> gpui::Div {
+    let id = node_id.to_owned();
     div()
+        .when(cfg!(test), |el| {
+            el.debug_selector(move || format!("LINK_GROUP_COUNT {id} {count}"))
+        })
         .flex_none()
         .flex()
         .items_center()
@@ -481,7 +485,7 @@ impl Sidebar {
                 };
                 row
             })
-            .children(group.links.map(link_count))
+            .children(group.links.map(|count| link_count(&node.id, count)))
             .child(trailing)
             .on_hover({
                 let id = node.id.clone();
@@ -1391,7 +1395,7 @@ impl Sidebar {
                 Some(summary) => row.child(field.flex().flex_col().child(summary)),
                 None => row.child(field),
             })
-            .children(group.links.map(link_count))
+            .children(group.links.map(|count| link_count(id, count)))
             .child(match group.attention {
                 Some(attention) => group_state_glyph(id, attention).into_any_element(),
                 None => attention_indicator(attention).into_any_element(),

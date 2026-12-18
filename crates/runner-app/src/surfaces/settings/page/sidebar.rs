@@ -197,12 +197,14 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
         SidebarPreviewMission {
             id: "sample-m1".into(),
             title: "#1330 Sidebar spec".into(),
+            subtitle: Some("runner".into()),
             live: true,
             attention: AttentionState::Working,
         },
         SidebarPreviewMission {
             id: "sample-m2".into(),
             title: "#1551 DPI grid".into(),
+            subtitle: Some("runner · feat/1551".into()),
             live: true,
             attention: AttentionState::NeedsYou,
         },
@@ -224,11 +226,11 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
         ChatIcon::for_runtime("codex"),
     );
     reviewer.project = Some(("sample-proj-runner", "runner"));
+    reviewer.row.subtitle = Some("runner".into());
     if view.roles_section {
         reviewer.role = Some(("reviewer", "Reviewer"));
     } else {
         reviewer.row.icon = ChatIcon::for_role_avatar("reviewer");
-        reviewer.row.subtitle = Some("runner".into());
     }
     reviewer.row.live = true;
     reviewer.row.attention = AttentionState::Working;
@@ -1357,7 +1359,13 @@ fn render_preview_item(item: &SidebarPreviewRow, show_subtitle: bool) -> AnyElem
                         .then(|| item.subtitle.clone())
                         .flatten()
                         .map(|sub| {
+                            let sub_id = item.id.clone();
                             div()
+                                .when(cfg!(test), |el| {
+                                    el.debug_selector(move || {
+                                        format!("SETTINGS_PREVIEW_SUBTITLE:{sub_id}")
+                                    })
+                                })
                                 .truncate()
                                 .text_size(theme::text_caption())
                                 .text_color(theme::faint())
@@ -1401,8 +1409,27 @@ fn render_preview_item(item: &SidebarPreviewRow, show_subtitle: bool) -> AnyElem
                     div()
                         .min_w(px(0.))
                         .flex_1()
-                        .truncate()
-                        .child(m.title.clone()),
+                        .flex()
+                        .flex_col()
+                        .child(div().truncate().child(m.title.clone()))
+                        .children(
+                            show_subtitle
+                                .then(|| m.subtitle.clone())
+                                .flatten()
+                                .map(|sub| {
+                                    let sub_id = m.id.clone();
+                                    div()
+                                        .when(cfg!(test), |el| {
+                                            el.debug_selector(move || {
+                                                format!("SETTINGS_PREVIEW_SUBTITLE:{sub_id}")
+                                            })
+                                        })
+                                        .truncate()
+                                        .text_size(theme::text_caption())
+                                        .text_color(theme::faint())
+                                        .child(sub)
+                                }),
+                        ),
                 )
                 .children(render_preview_attention(m.attention))
         }))
@@ -1439,7 +1466,10 @@ fn render_preview_list_section(
     )
 }
 
-fn render_preview_roles_section(roles: &[SidebarPreviewRoleGroup]) -> Option<gpui::Div> {
+fn render_preview_roles_section(
+    roles: &[SidebarPreviewRoleGroup],
+    show_subtitle: bool,
+) -> Option<gpui::Div> {
     if roles.is_empty() {
         return None;
     }
@@ -1530,7 +1560,7 @@ fn render_preview_roles_section(roles: &[SidebarPreviewRoleGroup]) -> Option<gpu
                                 role.visible_rows
                                     .iter()
                                     .take(3)
-                                    .map(|i| render_preview_item(i, false)),
+                                    .map(|i| render_preview_item(i, show_subtitle)),
                             ),
                     )
             })),
@@ -1566,7 +1596,7 @@ fn render_preview_data(data: &SidebarPreviewData) -> AnyElement {
                     false,
                     true,
                 ))
-                .children(render_preview_roles_section(roles))
+                .children(render_preview_roles_section(roles, true))
                 .children(render_preview_list_section(
                     "sessions",
                     crate::i18n::text("heading.sessions"),
@@ -1602,7 +1632,7 @@ fn render_preview_data(data: &SidebarPreviewData) -> AnyElement {
                 false,
                 false,
             ))
-            .children(render_preview_roles_section(roles))
+            .children(render_preview_roles_section(roles, false))
             .children((!projects.is_empty()).then(|| {
                 div()
                     .flex()

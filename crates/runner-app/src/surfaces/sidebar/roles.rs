@@ -538,6 +538,7 @@ impl Sidebar {
         &self,
         roles: &[ProjectedRoleGroup<R>],
         as_row: impl Fn(&R) -> &SidebarRow,
+        render_item: impl Fn(&ProjectedItem<R>, &mut Context<Self>) -> AnyElement,
         style: RolesSectionStyle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -684,13 +685,7 @@ impl Sidebar {
                             "ui.no_role_chats_yet",
                         ))]
                     } else {
-                        self.render_role_groups(
-                            roles,
-                            as_row,
-                            &self.tab_index_by_node,
-                            in_active_view,
-                            cx,
-                        )
+                        self.render_role_groups(roles, as_row, render_item, cx)
                     })
             }))
             .into_any_element()
@@ -700,8 +695,7 @@ impl Sidebar {
         &self,
         roles: &[ProjectedRoleGroup<R>],
         as_row: impl Fn(&R) -> &SidebarRow,
-        tab_index_by_node: &HashMap<String, u8>,
-        in_active_view: bool,
+        render_item: impl Fn(&ProjectedItem<R>, &mut Context<Self>) -> AnyElement,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let collapsed_roles = self.settings(cx).sidebar_collapsed_roles.clone();
@@ -900,35 +894,7 @@ impl Sidebar {
                     let children = group
                         .visible_items
                         .iter()
-                        .map(|item| {
-                            let head_row = as_row(&item.head).clone();
-                            let project_id =
-                                node_project_id(&self.source_nodes(cx), head_row.node());
-                            let shortcut_index =
-                                tab_index_by_node.get(&head_row.node().id).copied();
-                            let missions: Vec<SidebarRow> =
-                                item.missions.iter().map(|m| as_row(m).clone()).collect();
-                            if missions.is_empty() {
-                                self.render_sidebar_row(
-                                    head_row,
-                                    project_id,
-                                    shortcut_index,
-                                    RowDropMode::RoleChild,
-                                    cx,
-                                )
-                            } else {
-                                self.render_link_group(
-                                    head_row,
-                                    missions,
-                                    project_id,
-                                    shortcut_index,
-                                    RowDropMode::RoleChild,
-                                    in_active_view,
-                                    tab_index_by_node,
-                                    cx,
-                                )
-                            }
-                        })
+                        .map(|item| render_item(item, cx))
                         .collect::<Vec<_>>();
                     container = container.child(
                         project_children()
@@ -949,6 +915,35 @@ impl Sidebar {
                 container.into_any_element()
             })
             .collect()
+    }
+
+    pub(super) fn render_workspace_role_item(
+        &self,
+        item: &ProjectedItem<SidebarRow>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let head_row = item.head.clone();
+        let project_id = node_project_id(&self.source_nodes(cx), head_row.node());
+        let shortcut_index = self.tab_index_by_node.get(&head_row.node().id).copied();
+        if item.missions.is_empty() {
+            self.render_sidebar_row(
+                head_row,
+                project_id,
+                shortcut_index,
+                RowDropMode::RoleChild,
+                cx,
+            )
+        } else {
+            self.render_link_group(
+                head_row,
+                item.missions.clone(),
+                project_id,
+                shortcut_index,
+                RowDropMode::RoleChild,
+                &self.tab_index_by_node,
+                cx,
+            )
+        }
     }
 
     pub(super) fn roles_section_unpin_drop(

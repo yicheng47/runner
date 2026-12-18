@@ -3995,6 +3995,19 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     );
     assert!(
         visual
+            .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-reviewer")
+            .is_none()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m1")
+                .is_none()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m2")
+                .is_none(),
+        "Workspace sample preview keeps role chats and linked missions compact without location subtitles"
+    );
+    let ws_sample_role_height = sample_role_row.size.height;
+    assert!(
+        visual
             .debug_bounds("SETTINGS_PREVIEW_MARK:sample-frontman")
             .is_some()
             && visual
@@ -4029,6 +4042,25 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
             .is_some(),
         "Active sample preview shows the chat runtime"
     );
+    let active_sample_role_row = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-reviewer")
+        .expect("Active sample preview renders sample-reviewer row");
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-reviewer")
+            .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-epub")
+                .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m1")
+                .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m2")
+                .is_some()
+            && active_sample_role_row.size.height > ws_sample_role_height + px(4.0),
+        "Active sample preview shows two-line location rows under Roles and linked missions matching Sessions (ws={ws_sample_role_height:?}, active={active_sample_role_row:?})"
+    );
     assert!(
         visual
             .debug_bounds("SETTINGS_PREVIEW_MARK:sample-frontman")
@@ -4056,6 +4088,12 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
         .is_some());
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-reviewer")
+            .is_some(),
+        "Turning Roles off in Active keeps the role chat's location line under Sessions"
+    );
     store.read_with(&visual, |store, _| {
         assert!(
             !store

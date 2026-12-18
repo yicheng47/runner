@@ -34,7 +34,7 @@ A role enters the left sidebar with its first direct chat; saving a role or canc
 
 Click the arrow beside any role to collapse or expand it, even with just one chat. A collapsed role stays highlighted while it hides the selected chat or linked mission. Urgent activity stays visible on the role. If all its chats are in **Pinned**, expanding the role shows **All chats are pinned**.
 
-Hover over a chat title to see its runtime, project, branch and working directory. Under **Roles**, the avatar appears beside the role name and each chat shows the icon of the runtime it uses, even if it differs from the role’s default. Outside that section, including in **Pinned**, each role chat shows its avatar.
+In **Workspace**, chats under **Roles** stay compact and show a second line only for a linked worktree branch. In **Active**, role chats and their expanded linked missions use the two-line session layout with the project, branch or folder below the title (staying visible during inline rename), while folding a linked chat shows its mission summary in place of the location. Hover over a chat title to see its runtime, project, branch and working directory. Under **Roles**, the avatar appears beside the role name and each chat shows the icon of the runtime it uses, even if it differs from the role’s default. Outside that section, including in **Pinned**, each role chat shows its avatar.
 
 In **Settings → Left sidebar**, you can turn the **Roles section** on or off separately for **Workspace** and **Active**. Both default to on. Turn it off to see role chats and their linked missions in their project or **Recents** in Workspace, or under **Sessions** in Active. Chats in **Pinned** stay there.
 
