@@ -114,3 +114,14 @@ Archived only the four fixture chats. CLI evidence confirms these were the only 
 | Remaining variants | Blocked | The existing provider settings produced no pending approval. Native input rejected a bare Command hold. Chrome failed to load the browser service for renewed relay enrollment, leaving Client tooltip, rename, Info and Search outstanding. Archived is host-local. See `follow-up/local-approval-escalation-status.json` and `follow-up/remote-chrome-bootstrap.txt`. |
 
 QA archived its test chats and missions, restored settings and trust entries, removed the relay pairing, released the lock and preserved the existing development shell and daemon. The follow-up left the development window at a different size after zooming for Settings.
+
+## December 18, 2026 — PR #1767 hover retest on `15153386`
+
+**WS-SIDEBAR-08 passed** on the [reviewed build](https://github.com/yicheng47/runner/pull/1767#issuecomment-7841069801). QA used an isolated development profile on the same Mac. Evidence is under `/private/tmp/q1767.xV3YHh/evidence/hover-fix/`.
+
+- In Workspace and Active, moving the pointer from the chevron to the role name kept a single row highlight and the same bright glyph. Folded and open roles with one, multiple or only pinned chats matched the project chevron. See `chevron-hover-before-and-after.png` for the failed build on the left and the fix on the right.
+- Click, Space and Enter each toggled once. Expanding restored the selected chat. Pinned selection stayed on the pin. Keyboard focus remained visible with the pointer away from the toggle. See `workspace-multi-space-open-no-pointer.jpg` and `active-single-keyboard-ring-no-pointer.jpg`.
+
+Three live checks remain blocked. Chrome still requested a removed browser service before enrollment, leaving remote Client tooltip, inline rename, Info and Search unverified. The previous provider approval and held-Command checks remain open. Keep `needs-live-test` on the PR.
+
+QA archived its five chats, restored the isolated profile and window layout, stopped the isolated app and daemon and released the lock. The ordinary development shell stayed live. Its settings and window state matched their values at the start of this retest.
