@@ -139,7 +139,7 @@ impl Host {
         assert!(fixture
             .core
             .backend
-            .set(Arc::new(DaemonCore(Arc::downgrade(&core))))
+            .set(Arc::new(DaemonCore::new(Arc::downgrade(&core))))
             .is_ok());
         fixture.pair().await;
         Self {
@@ -911,7 +911,7 @@ async fn feed_filters_noise_before_paging_and_advances_past_noise_only_tails() {
         .await;
     assert_eq!(page["entries"].as_array().unwrap().len(), 2);
     assert!(!page.to_string().contains("hidden-canary"));
-    let backend = DaemonCore(Arc::downgrade(&host.core));
+    let backend = DaemonCore::new(Arc::downgrade(&host.core));
     let cursor = backend.feed_cursor(&mission).unwrap();
     let mut events = host.fixture.client.0.events.subscribe();
     host.ok(json!({"type":"follow","mission":mission})).await;
@@ -1022,7 +1022,7 @@ async fn large_feed_pages_and_incremental_pushes_keep_the_shared_terminal_route_
     let mut events = host.fixture.client.0.events.subscribe();
     host.ok(json!({"type":"follow","mission":mission})).await;
     let mut adapter = crate::companion::Adapter::new(
-        Arc::new(DaemonCore(Arc::downgrade(&host.core))),
+        Arc::new(DaemonCore::new(Arc::downgrade(&host.core))),
         42,
         "budget probe".into(),
     )
@@ -1332,7 +1332,7 @@ async fn role_and_crew_actions_round_trip_through_the_host_operations_and_emit_e
 async fn role_and_crew_actions_reject_invalid_fields_and_unknown_ids_without_leaking_diagnostics() {
     use crate::companion::core::Core;
     let host = Host::new().await;
-    let backend = DaemonCore(Arc::downgrade(&host.core));
+    let backend = DaemonCore::new(Arc::downgrade(&host.core));
     let mut events = host.core.events.subscribe();
     let reject = |mut value: Value, code: c::ErrorCode, message: &str| {
         value["id"] = json!(7);

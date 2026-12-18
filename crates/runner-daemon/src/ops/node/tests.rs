@@ -1553,7 +1553,7 @@ fn viewed_completion_counts_and_companion_terminal_release_db_before_session_loc
 
     // 3. DaemonCore::terminal drops its row-lookup conn before session_live(wedged).
     let baseline = SQL_TRACE_COUNT.load(Ordering::Acquire);
-    let daemon_core = DaemonCore(Arc::downgrade(&state));
+    let daemon_core = DaemonCore::new(Arc::downgrade(&state));
     let (term_done_tx, term_done_rx) = std::sync::mpsc::channel();
     let term_worker = std::thread::spawn(move || {
         let _ = daemon_core.input("wedged", 1, b"x");

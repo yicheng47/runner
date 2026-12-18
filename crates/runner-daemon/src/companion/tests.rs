@@ -3015,7 +3015,7 @@ async fn files_events_schedule_overview_without_marking_statuses_dirty_and_watch
         .success());
 
     let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
-    let backend = Arc::new(super::core::DaemonCore(Arc::downgrade(&core)));
+    let backend = Arc::new(super::core::DaemonCore::new(Arc::downgrade(&core)));
     let repo_str = repo_dir.to_string_lossy().into_owned();
     let norm_repo = runner_core::app_paths::normalize_checkout_path(&repo_dir);
     backend.sync_overview_watches(99, vec![norm_repo.clone()], vec![]);
@@ -3142,7 +3142,7 @@ async fn disconnect_during_delayed_overview_watch_registration_releases_all_watc
             history: usize,
             channel: u64,
         ) -> core::Result<super::core::Attachment> {
-            Arc::new(super::core::DaemonCore(Arc::downgrade(&self.core)))
+            Arc::new(super::core::DaemonCore::new(Arc::downgrade(&self.core)))
                 .attach(session, history, channel)
         }
         fn resize(
@@ -3197,7 +3197,7 @@ async fn disconnect_during_delayed_overview_watch_registration_releases_all_watc
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let (released_tx, released_rx) = tokio::sync::oneshot::channel();
     let delayed = Arc::new(DelayedWatchCore {
-        inner: super::core::DaemonCore(Arc::downgrade(&core)),
+        inner: super::core::DaemonCore::new(Arc::downgrade(&core)),
         core: core.clone(),
         entered: Mutex::new(Some(entered_tx)),
         release: Mutex::new(Some(release_rx)),
@@ -3258,7 +3258,7 @@ async fn quiet_companion_tracks_missing_worktree_removal_and_external_recreation
     let norm_wt = runner_core::app_paths::normalize_checkout_path(&wt);
 
     let mut events = core.events.subscribe();
-    let backend = Arc::new(super::core::DaemonCore(Arc::downgrade(&core)));
+    let backend = Arc::new(super::core::DaemonCore::new(Arc::downgrade(&core)));
     let mut adapter = Adapter::new(backend, 77, String::new()).unwrap();
     adapter
         .request(serde_json::from_str::<ClientMessage>(r#"{"id":1,"type":"overview"}"#).unwrap())
@@ -4075,8 +4075,7 @@ async fn remote_overview_returns_at_deadline_with_none_for_stalled_project_and_w
             history: usize,
             channel: u64,
         ) -> core::Result<super::core::Attachment> {
-            Arc::new(super::core::DaemonCore(self.inner.0.clone()))
-                .attach(session, history, channel)
+            Arc::new(self.inner.clone()).attach(session, history, channel)
         }
         fn resize(
             &self,
@@ -4122,7 +4121,7 @@ async fn remote_overview_returns_at_deadline_with_none_for_stalled_project_and_w
     let (watch_entered_tx, watch_entered_rx) = tokio::sync::oneshot::channel();
     let (watch_release_tx, watch_release_rx) = std::sync::mpsc::channel();
     let backend = Arc::new(BlockingWatchCore {
-        inner: super::core::DaemonCore(Arc::downgrade(&core)),
+        inner: super::core::DaemonCore::new(Arc::downgrade(&core)),
         watch_entered: Mutex::new(Some(watch_entered_tx)),
         watch_release: Mutex::new(Some(watch_release_rx)),
     });
@@ -4278,8 +4277,7 @@ async fn remote_overview_watch_and_unwatch_stay_in_order_per_channel_1507() {
             history: usize,
             channel: u64,
         ) -> core::Result<super::core::Attachment> {
-            Arc::new(super::core::DaemonCore(self.inner.0.clone()))
-                .attach(session, history, channel)
+            Arc::new(self.inner.clone()).attach(session, history, channel)
         }
         fn resize(
             &self,
@@ -4341,7 +4339,7 @@ async fn remote_overview_watch_and_unwatch_stay_in_order_per_channel_1507() {
     let (first_release_tx, first_release_rx) = std::sync::mpsc::channel();
     let (second_done_tx, mut second_done_rx) = tokio::sync::oneshot::channel();
     let backend = Arc::new(OrderedWatchCore {
-        inner: super::core::DaemonCore(Arc::downgrade(&core)),
+        inner: super::core::DaemonCore::new(Arc::downgrade(&core)),
         first_entered: Mutex::new(Some(first_entered_tx)),
         first_release: Mutex::new(Some(first_release_rx)),
         second_done: Mutex::new(Some(second_done_tx)),
@@ -4455,7 +4453,7 @@ async fn stalled_folders_and_start_chat_actions_fail_at_lookup_deadline_and_next
     core.files
         .path_lookup
         .set_timeout(Duration::from_millis(200));
-    let backend = Arc::new(super::core::DaemonCore(Arc::downgrade(&core)));
+    let backend = Arc::new(super::core::DaemonCore::new(Arc::downgrade(&core)));
     let mut adapter = Adapter::new(backend, 1509, String::new()).unwrap();
 
     // 1. Queue stalled `folders` action (#1) followed by healthy `folders` action (#2).
@@ -4761,7 +4759,7 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
             history: usize,
             channel: u64,
         ) -> core::Result<super::core::Attachment> {
-            Arc::new(super::core::DaemonCore(self.0 .0.clone())).attach(session, history, channel)
+            Arc::new(self.0.clone()).attach(session, history, channel)
         }
         fn resize(
             &self,
@@ -4797,7 +4795,9 @@ async fn remote_overview_auto_base_timeout_degrades_checkout_to_none_while_no_ba
         }
     }
 
-    let backend = Arc::new(NoWatchCore(super::core::DaemonCore(Arc::downgrade(&core))));
+    let backend = Arc::new(NoWatchCore(super::core::DaemonCore::new(Arc::downgrade(
+        &core,
+    ))));
     let mut adapter = Adapter::new(backend, 1510, String::new()).unwrap();
     adapter
         .request(serde_json::from_str::<ClientMessage>(r#"{"id":1,"type":"overview"}"#).unwrap())
@@ -4877,7 +4877,7 @@ async fn create_project_bounds_trimmed_metadata_once_and_lets_next_action_run_15
     core.files
         .path_lookup
         .set_timeout(Duration::from_millis(120));
-    let backend = Arc::new(super::core::DaemonCore(Arc::downgrade(&core)));
+    let backend = Arc::new(super::core::DaemonCore::new(Arc::downgrade(&core)));
     let mut adapter = Adapter::new(backend, 1511, String::new()).unwrap();
 
     // 1. Stalled `CreateProject` with padded whitespace must enter PathLookupGate
@@ -6282,4 +6282,173 @@ async fn terminal_metadata_changed_schedules_overview_push_without_dirtying_stat
         "unattached shell metadata tick must schedule overview push"
     );
     assert!(!adapter.status_dirty);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_channels_share_mission_log_cache_across_title_rebuilds_and_drop_archived_mission() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+    let now = chrono::Utc::now();
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-coder", "coder", "codex", "codex");
+        crate::repo::crew::insert(
+            &conn,
+            &crate::repo::crew::CrewRow {
+                id: "crew".into(),
+                name: "Crew".into(),
+                system_prompt_addendum: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .unwrap();
+        crate::test_support::insert_test_slot(&conn, "slot", "crew", "r-coder", "coder", 0, true);
+        for (mission_id, session_id) in [("m-keep", "s-keep"), ("m-archive", "s-archive")] {
+            crate::repo::mission::insert(
+                &conn,
+                &crate::repo::mission::MissionRow {
+                    id: mission_id.into(),
+                    crew_id: Some("crew".into()),
+                    project_id: None,
+                    title: format!("Title {mission_id}"),
+                    status: crate::model::MissionStatus::Running,
+                    goal_override: None,
+                    cwd: None,
+                    started_at: now,
+                    stopped_at: None,
+                    pinned_at: None,
+                    archived_at: None,
+                    linked_session_id: None,
+                    report_to_chat: true,
+                },
+            )
+            .unwrap();
+            let mut agent = crate::repo::session::SessionRowDb::new_running(session_id.into());
+            agent.mission_id = Some(mission_id.into());
+            agent.slot_id = Some("slot".into());
+            agent.role_id = Some("r-coder".into());
+            agent.agent_runtime = Some("codex".into());
+            crate::repo::session::insert(&conn, &agent).unwrap();
+            crate::repo::node::ensure_mission_node(&conn, mission_id, None).unwrap();
+        }
+        let mut shell = crate::repo::session::SessionRowDb::new_running("shell-live".into());
+        shell.agent_runtime = Some("shell".into());
+        shell.agent_command = Some("/bin/zsh".into());
+        shell.launch_definition =
+            Some(crate::test_support::session_definition("shell", "/bin/zsh"));
+        crate::repo::session::insert(&conn, &shell).unwrap();
+        crate::repo::node::create_tab(
+            &conn,
+            None,
+            "",
+            0,
+            &serde_json::json!({"preset": "single", "slots": ["shell-live"], "sizes": {}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+    let events: Arc<dyn crate::session::manager::SessionEvents> = Arc::new(core.session_events());
+    core.sessions
+        .prepare_unlisted_terminal("shell-live", (80, 24), &core.db, &events)
+        .unwrap();
+
+    let keep_dir = runner_core::event_log::mission_dir(temp.path(), Some("crew"), "m-keep");
+    let archive_dir = runner_core::event_log::mission_dir(temp.path(), Some("crew"), "m-archive");
+    for (dir, id) in [(&keep_dir, "m-keep"), (&archive_dir, "m-archive")] {
+        let log = runner_core::event_log::EventLog::open(dir).unwrap();
+        log.append(runner_core::model::EventDraft::signal(
+            Some("crew"),
+            id,
+            "system",
+            "mission_start",
+            serde_json::json!({"title": format!("Title {id}")}),
+        ))
+        .unwrap();
+    }
+
+    let backend = Arc::new(super::core::DaemonCore::new(Arc::downgrade(&core)));
+    let mut ch1 = Adapter::new(backend.clone(), 1, String::new()).unwrap();
+    let mut ch2 = Adapter::new(backend.clone(), 2, String::new()).unwrap();
+    ch1.initialize().await.unwrap();
+    ch2.initialize().await.unwrap();
+    while ch1.next(true).await.unwrap().is_some() {}
+    while ch2.next(true).await.unwrap().is_some() {}
+
+    // Build overviews on both channels at once through spawn_blocking.
+    ch1.request(request(serde_json::json!({"type": "overview", "id": 1})))
+        .await
+        .unwrap();
+    ch2.request(request(serde_json::json!({"type": "overview", "id": 2})))
+        .await
+        .unwrap();
+    let (msg1, msg2) = tokio::join!(recv_message(&mut ch1), recv_message(&mut ch2));
+    assert_eq!(msg1["type"], "result");
+    assert_eq!(msg2["type"], "result");
+    let ov1: Overview = serde_json::from_value(msg1["result"].clone()).unwrap();
+    let ov2: Overview = serde_json::from_value(msg2["result"].clone()).unwrap();
+    assert_eq!(ov1.missions.len(), 2);
+    assert_eq!(ov2.missions.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&ov1).unwrap(),
+        serde_json::to_value(&ov2).unwrap()
+    );
+    assert!(backend.mission_logs().contains("m-keep"));
+    assert!(backend.mission_logs().contains("m-archive"));
+
+    // Emit terminal/metadata-changed via live OSC 2 title and rebuild on both channels with zero log opens.
+    let (_guard, mut keep_opens) = crate::ops::mission::LogOpenStageProbeGuard::install(keep_dir);
+    let shell_model = core.sessions.terminal_model("shell-live").unwrap();
+    shell_model.feed_output(1, b"\x1b]2;newsboat\x1b\\");
+    shell_model.flush_events();
+    ch1.drain_events().unwrap();
+    ch2.drain_events().unwrap();
+    assert!(ch1.overview_due.is_some());
+    assert!(ch2.overview_due.is_some());
+    tokio::time::advance(Duration::from_millis(260)).await;
+    let (push1, push2) = tokio::join!(recv_message(&mut ch1), recv_message(&mut ch2));
+    assert_eq!(push1["type"], "overview");
+    assert_eq!(push2["type"], "overview");
+    assert_eq!(push1["sessions"]["shell-live"]["title"], "newsboat");
+    assert_eq!(push2["sessions"]["shell-live"]["title"], "newsboat");
+    assert!(
+        keep_opens.try_recv().is_err(),
+        "both channels' metadata-changed rebuilds must reuse the shared mission log cache"
+    );
+
+    // Archive m-archive (sets archived_at and removes its sidebar node) -> rebuild drops its entry.
+    {
+        let conn = core.db.get().unwrap();
+        crate::repo::node::delete_mission_node(&conn, "m-archive").unwrap();
+        conn.execute(
+            "UPDATE missions SET archived_at = ?1 WHERE id = 'm-archive'",
+            rusqlite::params![now.to_rfc3339()],
+        )
+        .unwrap();
+    }
+    ch1.request(request(serde_json::json!({"type": "overview", "id": 3})))
+        .await
+        .unwrap();
+    let after_archive = recv_message(&mut ch1).await;
+    let ov_after: Overview = serde_json::from_value(after_archive["result"].clone()).unwrap();
+    assert_eq!(ov_after.missions.len(), 1);
+    assert_eq!(ov_after.missions[0].id, "m-keep");
+    assert!(
+        !backend.mission_logs().contains("m-archive"),
+        "archived mission must be dropped from mission log cache"
+    );
+    assert!(backend.mission_logs().contains("m-keep"));
+    assert!(
+        keep_opens.try_recv().is_err(),
+        "archiving another mission must not reopen m-keep's log"
+    );
+
+    // Direct read of an archived mission must not repopulate the cache.
+    let _ = crate::ops::mission::feed::mission_status_cached(
+        &core,
+        "m-archive",
+        backend.mission_logs(),
+    )
+    .unwrap();
+    assert!(!backend.mission_logs().contains("m-archive"));
 }

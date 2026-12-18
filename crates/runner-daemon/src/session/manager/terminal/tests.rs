@@ -2446,7 +2446,7 @@ fn browser_input_uses_the_terminal_queue_and_the_desktop_input_observation() {
         .unwrap()
         .terminal_input = Some(super::TerminalInput::new(input));
     let model = core.sessions.terminal_model(&spawned.id).unwrap();
-    let backend = DaemonCore(Arc::downgrade(&core));
+    let backend = DaemonCore::new(Arc::downgrade(&core));
     core.sessions
         .browser_resize(
             &spawned.id,
@@ -2469,7 +2469,9 @@ fn browser_input_uses_the_terminal_queue_and_the_desktop_input_observation() {
     let (input_thread, premature) = model.with_screen(|_| {
         let input_thread = std::thread::spawn(move || {
             start.send(()).unwrap();
-            DaemonCore(input_core).input(&session, 1, b"h").unwrap();
+            DaemonCore::new(input_core)
+                .input(&session, 1, b"h")
+                .unwrap();
         });
         started.recv_timeout(Duration::from_secs(2)).unwrap();
         let premature = queued.recv_timeout(Duration::from_millis(250));
@@ -2660,7 +2662,7 @@ async fn companion_backlog_sends_final_snapshot_after_exit_for_both_queue_limits
                 Arc::new(core.session_events()),
             )
             .unwrap();
-        let backend = Arc::new(DaemonCore(Arc::downgrade(&core)));
+        let backend = Arc::new(DaemonCore::new(Arc::downgrade(&core)));
         let mut adapter =
             crate::companion::Adapter::new(backend.clone(), 77, "test".into()).unwrap();
         adapter
@@ -3543,7 +3545,7 @@ async fn companion_strips_30mib_kitty_transmission_without_empty_frame_or_resync
         .resize_with_cell_size(&spawned.id, 80, 24, 10, 20, &core.db)
         .unwrap();
 
-    let backend = Arc::new(DaemonCore(Arc::downgrade(&core)));
+    let backend = Arc::new(DaemonCore::new(Arc::downgrade(&core)));
     let mut adapter = crate::companion::Adapter::new(backend.clone(), 88, "phone".into()).unwrap();
     adapter
         .request(ClientMessage::Attach(AttachRequest {

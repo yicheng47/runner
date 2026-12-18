@@ -1472,7 +1472,7 @@ mod tests {
         .unwrap();
         core.usage.restore(&core.db);
         core.usage.set_polling_enabled(false);
-        let daemon = DaemonCore(std::sync::Arc::downgrade(&core));
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
         let request = || ActionRequest::Usage {
             id: 1,
             popover: false,
@@ -1541,7 +1541,7 @@ mod tests {
         );
         crate::db::set_runtime_override(&core.db, "codex", executable.to_str()).unwrap();
         let core = Arc::new(core);
-        let daemon = Arc::new(DaemonCore(Arc::downgrade(&core)));
+        let daemon = Arc::new(DaemonCore::new(Arc::downgrade(&core)));
         let start = || ActionRequest::RuntimeTaskStart {
             id: 1,
             runtime: "codex".into(),
@@ -1591,7 +1591,7 @@ mod tests {
     #[test]
     fn chat_drawer_layout_requests_fail_without_mutation() {
         let core = std::sync::Arc::new(crate::test_support::test_core());
-        let daemon = DaemonCore(std::sync::Arc::downgrade(&core));
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
         let request = serde_json::from_value(json!({"type":"layout","id":1,"target":{"kind":"tab","id":"missing"},"name":"","panes":{"id":"p1","session":null},"shells":["shell"]})).unwrap();
         let error = daemon.action(request).unwrap_err();
         assert_eq!(error.0, ErrorCode::BadRequest);
@@ -1670,7 +1670,7 @@ mod tests {
         }
 
         fn daemon(&self) -> DaemonCore {
-            DaemonCore(std::sync::Arc::downgrade(&self.core))
+            DaemonCore::new(std::sync::Arc::downgrade(&self.core))
         }
 
         fn settle(&self) {
@@ -2127,7 +2127,7 @@ mod tests {
 
         let core = Arc::new(crate::test_support::test_core_in(temp.path().to_owned()));
         crate::test_support::isolate_runtime_path(&core, None);
-        let daemon = DaemonCore(Arc::downgrade(&core));
+        let daemon = DaemonCore::new(Arc::downgrade(&core));
 
         // Create unbound project.
         let created = daemon
@@ -2265,7 +2265,7 @@ mod tests {
         crate::test_support::isolate_runtime_path(&core, None);
         core.usage
             .set_enabled(vec![Runtime::Codex, Runtime::ClaudeCode]);
-        let daemon = DaemonCore(std::sync::Arc::downgrade(&core));
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
         let request = || ActionRequest::Usage {
             id: 1,
             popover: false,
@@ -2325,7 +2325,7 @@ mod tests {
             crate::db::set_runtime_override(&core.db, key, executable.to_str()).unwrap();
         }
         crate::test_support::isolate_runtime_path(&core, None);
-        let daemon = DaemonCore(std::sync::Arc::downgrade(&core));
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
 
         let default_wire = daemon.action(ActionRequest::Catalog { id: 1 }).unwrap();
         let find_wire = |wire: &Value, name: &str| {

@@ -595,8 +595,9 @@ impl RemoteHandle {
     pub async fn overview(
         &self,
         computer: String,
+        owner: Option<u64>,
     ) -> Result<runner_core::companion::Overview, String> {
-        self.client()?.overview(computer).await
+        self.client()?.overview_for(computer, owner).await
     }
     pub async fn companion_request(
         &self,

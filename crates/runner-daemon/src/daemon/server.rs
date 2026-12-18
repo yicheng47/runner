@@ -269,7 +269,7 @@ async fn serve_with_listener_and_resume(
     );
     let companion_core = Arc::new(core.clone());
     core.remote
-        .set_companion_core(Arc::new(crate::companion::core::DaemonCore(
+        .set_companion_core(Arc::new(crate::companion::core::DaemonCore::new(
             Arc::downgrade(&companion_core),
         )));
     core.remote
@@ -1079,6 +1079,18 @@ impl ConnectionWindows {
         if let Request::files_unwatch { root } = request {
             self.core.files.unwatch(self.id, &root);
             return Some(Response::files_unwatch(Ok(())));
+        }
+        if let Request::remote_overview { computer } = request {
+            return Some(Response::remote_overview(
+                super::block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = self.closed.cancelled() => Err("Remote overview client disconnected.".into()),
+                        result = self.core.remote.overview(computer, Some(self.id)) => result.map(runner_core::remote::RemoteOverview),
+                    }
+                })
+                .map_err(ClientError::msg),
+            ));
         }
         if let Request::remote_follow { computer, follow } = request {
             return Some(Response::remote_follow(

@@ -1802,7 +1802,7 @@ async fn a_pty_that_stops_reading_its_input_stalls_only_that_sessions_input_1377
     .await
     .expect("both sessions become live");
 
-    let mut relay = Relay::with_core(Arc::new(DaemonCore(Arc::downgrade(&core))));
+    let mut relay = Relay::with_core(Arc::new(DaemonCore::new(Arc::downgrade(&core))));
     let (mut ch22, host_public) = relay.pair_finish(22, "012345").await;
     assert_eq!(
         relay.hello_as(22, &mut ch22, "desktop").await["type"],

@@ -374,6 +374,9 @@ pub(super) struct ClientTestHooks {
     pub test_endpoint_before_open_gate: StdMutex<Option<Arc<TestGate>>>,
     pub test_endpoint_before_save_gate: StdMutex<Option<Arc<TestGate>>>,
     pub route_after_local_resolve_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub shared_overview_joined: StdMutex<Option<Arc<tokio::sync::Notify>>>,
+    pub explicit_overview_sent: StdMutex<Option<Arc<tokio::sync::Notify>>>,
+    pub request_sent: StdMutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -3984,13 +3987,14 @@ impl Client {
         let features = route.features.lock().unwrap().clone();
         Ok(remote::RemoteResult { result, features })
     }
-    pub async fn overview(&self, id: String) -> Result<c::Overview> {
+    pub async fn overview_for(&self, id: String, owner: Option<u64>) -> Result<c::Overview> {
         let route = self.route(&id).await?;
-        let value = route
-            .request(|id| c::ClientMessage::Overview(c::OverviewRequest { id }))
-            .await
-            .map_err(|error| error.message)?;
+        let value = route.overview(owner).await.map_err(|error| error.message)?;
         serde_json::from_value(value).map_err(|_| "Invalid remote overview".into())
+    }
+    #[cfg(test)]
+    pub async fn overview(&self, id: String) -> Result<c::Overview> {
+        self.overview_for(id, None).await
     }
     pub async fn follow(&self, id: String, owner: u64, follow: bool) -> Result<()> {
         if !follow {

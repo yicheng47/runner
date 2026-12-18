@@ -331,6 +331,10 @@ pub(super) enum Command {
         c::ClientMessage,
         oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
     ),
+    Overview {
+        owner: Option<u64>,
+        reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
+    },
     Claim {
         session: String,
         cols: u16,
@@ -641,6 +645,20 @@ impl Handle {
         let message = message(id);
         let timeout = runner_core::protocol::socket::companion_request_timeout(&message);
         self.send(Command::Request(message, reply)).await?;
+        tokio::time::timeout(timeout + Duration::from_secs(5), receive)
+            .await
+            .map_err(|_| "Remote request timed out")?
+            .map_err(|_| self.failure())?
+    }
+    pub async fn overview(
+        &self,
+        owner: Option<u64>,
+    ) -> runner_core::protocol::ClientResult<serde_json::Value> {
+        let (reply, receive) = oneshot::channel();
+        let timeout = runner_core::protocol::socket::companion_request_timeout(
+            &c::ClientMessage::Overview(c::OverviewRequest { id: 0 }),
+        );
+        self.send(Command::Overview { owner, reply }).await?;
         tokio::time::timeout(timeout + Duration::from_secs(5), receive)
             .await
             .map_err(|_| "Remote request timed out")?
@@ -2263,6 +2281,14 @@ struct Pending {
     deadline: Instant,
     delays_upgrade: bool,
 }
+struct FollowerOverview {
+    deadline: Instant,
+    reply: Option<oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>>,
+}
+struct ShareableOverview {
+    id: u64,
+    owners: HashSet<u64>,
+}
 fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
     match message {
         c::ClientMessage::Answer(_) | c::ClientMessage::Post(_) | c::ClientMessage::Unknown(_) => {
@@ -2296,7 +2322,8 @@ pub(super) struct Session {
     outgoing: VecDeque<Outgoing>,
     writing: Option<Input>,
     attachments: HashMap<u64, Instant>,
-    overviews: HashMap<u64, Instant>,
+    overviews: HashMap<u64, FollowerOverview>,
+    shareable_overview: Option<ShareableOverview>,
     queued: usize,
     pending: HashMap<u64, Pending>,
     latency: Latency,
@@ -2312,6 +2339,11 @@ impl Session {
         if let c::ClientMessage::Attach(request) = &message {
             self.attachments
                 .insert(request.id, Instant::now() + Duration::from_secs(30));
+        }
+        // Any non-ping request queued after a follower overview can change host state or order
+        // ahead of a later read, so it ends sharing for that follower overview.
+        if !matches!(message, c::ClientMessage::Ping(_)) {
+            self.shareable_overview = None;
         }
         self.queued += bytes.len();
         self.outgoing.push_back(Outgoing { bytes, input: None });
@@ -2365,6 +2397,7 @@ impl Session {
             data: c::TerminalBytes(std::mem::take(&mut input.bytes)),
         });
         let bytes = serde_json::to_vec(&message).map_err(|_| "Could not encode remote input")?;
+        self.shareable_overview = None;
         self.queued += bytes.len();
         self.outgoing.push_back(Outgoing {
             bytes,
@@ -2372,18 +2405,76 @@ impl Session {
         });
         Ok(())
     }
-    fn overview(&mut self, id: u64) -> Result<()> {
+    fn overview(&mut self, id: u64, share_owners: HashSet<u64>) -> Result<()> {
+        let can_share = !share_owners.is_empty() && !self.has_pending_write();
         self.queue(c::ClientMessage::Overview(c::OverviewRequest { id }))?;
-        self.overviews
-            .insert(id, Instant::now() + Duration::from_secs(30));
+        self.overviews.insert(
+            id,
+            FollowerOverview {
+                deadline: Instant::now() + Duration::from_secs(30),
+                reply: None,
+            },
+        );
+        if can_share {
+            self.shareable_overview = Some(ShareableOverview {
+                id,
+                owners: share_owners,
+            });
+        }
         Ok(())
+    }
+    fn explicit_overview(
+        &mut self,
+        owner: Option<u64>,
+        id: u64,
+        reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
+    ) -> bool {
+        let now = Instant::now();
+        if let Some(owner) = owner {
+            if let Some(shareable) = self.shareable_overview.as_ref() {
+                if shareable.owners.contains(&owner) {
+                    let shared_id = shareable.id;
+                    if let Some(entry) = self.overviews.get_mut(&shared_id) {
+                        if entry.reply.is_none() && entry.deadline > now {
+                            entry.reply = Some(reply);
+                            self.shareable_overview = None;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        self.request(c::ClientMessage::Overview(c::OverviewRequest { id }), reply);
+        false
+    }
+    fn revoke_shareable_owner(&mut self, owner: u64) {
+        if let Some(shareable) = &mut self.shareable_overview {
+            shareable.owners.remove(&owner);
+            if shareable.owners.is_empty() {
+                self.shareable_overview = None;
+            }
+        }
+    }
+    fn has_pending_replies(&self) -> bool {
+        !self.pending.is_empty() || self.overviews.values().any(|entry| entry.reply.is_some())
+    }
+    fn fail_pending(&mut self, error: impl Into<runner_core::protocol::ClientError> + Clone) {
+        for (_, pending) in self.pending.drain() {
+            let _ = pending.reply.send(Err(error.clone().into()));
+        }
+        for (_, overview) in self.overviews.drain() {
+            if let Some(reply) = overview.reply {
+                let _ = reply.send(Err(error.clone().into()));
+            }
+        }
+        self.shareable_overview = None;
     }
     fn deadline(&self) -> Instant {
         self.pending
             .values()
             .map(|p| p.deadline)
             .chain(self.attachments.values().copied())
-            .chain(self.overviews.values().copied())
+            .chain(self.overviews.values().map(|o| o.deadline))
             .min()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(60))
     }
@@ -2409,7 +2500,22 @@ impl Session {
             self.attachments.remove(&id);
             terminals.refused(id, "Remote request timed out");
         }
-        self.overviews.retain(|_, deadline| *deadline > now);
+        let expired: Vec<_> = self
+            .overviews
+            .iter()
+            .filter(|(_, entry)| entry.deadline <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some(entry) = self.overviews.remove(&id) {
+                if self.shareable_overview.as_ref().is_some_and(|s| s.id == id) {
+                    self.shareable_overview = None;
+                }
+                if let Some(reply) = entry.reply {
+                    let _ = reply.send(Err("Remote request timed out".into()));
+                }
+            }
+        }
     }
     fn result(
         &mut self,
@@ -2429,7 +2535,17 @@ impl Session {
                 let _ = pending.reply.send(Ok(result.result));
             }
             _ => {
-                if self.overviews.remove(&result.id).is_some() {
+                if let Some(entry) = self.overviews.remove(&result.id) {
+                    if self
+                        .shareable_overview
+                        .as_ref()
+                        .is_some_and(|s| s.id == result.id)
+                    {
+                        self.shareable_overview = None;
+                    }
+                    if let Some(reply) = entry.reply {
+                        let _ = reply.send(Ok(result.result.clone()));
+                    }
                     return serde_json::from_value(result.result).ok();
                 }
             }
@@ -2482,11 +2598,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        for (_, pending) in self.pending.drain() {
-            let _ = pending
-                .reply
-                .send(Err("Remote route dropped; request was not replayed.".into()));
-        }
+        self.fail_pending("Remote route dropped; request was not replayed.");
     }
 }
 #[derive(Default)]
@@ -2791,6 +2903,22 @@ fn spawn_higher_route_probe(
     })
 }
 
+fn apply_offline_follow(
+    followers: &mut HashSet<u64>,
+    pending_new_followers: &mut HashSet<u64>,
+    owner: u64,
+    follow: bool,
+) {
+    if follow {
+        if followers.insert(owner) {
+            pending_new_followers.insert(owner);
+        }
+    } else {
+        followers.remove(&owner);
+        pending_new_followers.remove(&owner);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_backoff(
     client: &Client,
@@ -2815,6 +2943,7 @@ async fn wait_backoff(
     commands: &mut mpsc::Receiver<QueuedCommand>,
     pending_wake_commands: &mut VecDeque<QueuedCommand>,
     followers: &mut HashSet<u64>,
+    pending_new_followers: &mut HashSet<u64>,
     terminals: &mut terminal::Terminals,
 ) -> BackoffOutcome {
     let sleep = tokio::time::sleep(delay);
@@ -2910,16 +3039,13 @@ async fn wait_backoff(
                 };
                 match queued.command {
                     Command::Follow(owner, follow) => {
-                        if follow {
-                            followers.insert(owner);
-                        } else {
-                            followers.remove(&owner);
-                            if followers.is_empty()
-                                && terminals.is_empty()
-                                && pending_wake_commands.is_empty()
-                            {
-                                return BackoffOutcome::Exit;
-                            }
+                        apply_offline_follow(followers, pending_new_followers, owner, follow);
+                        if !follow
+                            && followers.is_empty()
+                            && terminals.is_empty()
+                            && pending_wake_commands.is_empty()
+                        {
+                            return BackoffOutcome::Exit;
                         }
                     }
                     Command::Detach(target, subscriber) => {
@@ -2933,6 +3059,9 @@ async fn wait_backoff(
                     }
                     Command::Request(message, reply) if respect_retry_after => {
                         terminals.viewport(&message);
+                        let _ = reply.send(Err(handle.failure().into()));
+                    }
+                    Command::Overview { reply, .. } if respect_retry_after => {
                         let _ = reply.send(Err(handle.failure().into()));
                     }
                     Command::Claim { reply, .. } if respect_retry_after => {
@@ -2958,6 +3087,7 @@ fn drain_commands_with_error(
     pending: &mut VecDeque<QueuedCommand>,
     commands: &mut mpsc::Receiver<QueuedCommand>,
     followers: &mut HashSet<u64>,
+    pending_new_followers: &mut HashSet<u64>,
     terminals: &mut terminal::Terminals,
     request_error: &str,
     attach_error: &str,
@@ -2967,6 +3097,9 @@ fn drain_commands_with_error(
             terminals.viewport(&message);
             let _ = reply.send(Err(request_error.to_owned().into()));
         }
+        Command::Overview { reply, .. } => {
+            let _ = reply.send(Err(request_error.to_owned().into()));
+        }
         Command::Claim { reply, .. } => {
             let _ = reply.send(Err(request_error.to_owned().into()));
         }
@@ -2974,11 +3107,7 @@ fn drain_commands_with_error(
             let _ = reply.send(Err(attach_error.to_owned()));
         }
         Command::Follow(owner, follow) => {
-            if follow {
-                followers.insert(owner);
-            } else {
-                followers.remove(&owner);
-            }
+            apply_offline_follow(followers, pending_new_followers, owner, follow);
         }
         Command::Detach(target, subscriber) => terminals.remove(&target, subscriber),
     };
@@ -2993,6 +3122,7 @@ fn drain_commands_with_error(
 fn drain_park_commands_on_wake(
     commands: &mut mpsc::Receiver<QueuedCommand>,
     followers: &mut HashSet<u64>,
+    pending_new_followers: &mut HashSet<u64>,
     terminals: &mut terminal::Terminals,
     pending: &mut VecDeque<QueuedCommand>,
     applied_sleep_gen: u64,
@@ -3001,11 +3131,7 @@ fn drain_park_commands_on_wake(
         let admitted_sleep_gen = queued.admitted_sleep_gen;
         match queued.command {
             Command::Follow(owner, follow) => {
-                if follow {
-                    followers.insert(owner);
-                } else {
-                    followers.remove(&owner);
-                }
+                apply_offline_follow(followers, pending_new_followers, owner, follow);
             }
             Command::Detach(target, subscriber) => {
                 terminals.remove(&target, subscriber);
@@ -3017,6 +3143,16 @@ fn drain_park_commands_on_wake(
                 } else {
                     pending.push_back(QueuedCommand {
                         command: Command::Request(message, reply),
+                        admitted_sleep_gen,
+                    });
+                }
+            }
+            Command::Overview { owner, reply } => {
+                if admitted_sleep_gen < applied_sleep_gen {
+                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
+                } else {
+                    pending.push_back(QueuedCommand {
+                        command: Command::Overview { owner, reply },
                         admitted_sleep_gen,
                     });
                 }
@@ -3114,6 +3250,7 @@ async fn wait_initial_list_refresh(
     commands: &mut mpsc::Receiver<QueuedCommand>,
     pending_wake_commands: &mut VecDeque<QueuedCommand>,
     followers: &mut HashSet<u64>,
+    pending_new_followers: &mut HashSet<u64>,
     terminals: &mut terminal::Terminals,
 ) -> InitialRefreshWait {
     loop {
@@ -3171,17 +3308,14 @@ async fn wait_initial_list_refresh(
                 };
                 match queued.command {
                     Command::Follow(owner, follow) => {
-                        if follow {
-                            followers.insert(owner);
-                        } else {
-                            followers.remove(&owner);
-                            if followers.is_empty()
-                                && terminals.is_empty()
-                                && pending_wake_commands.is_empty()
-                                && commands.is_empty()
-                            {
-                                return InitialRefreshWait::Exit;
-                            }
+                        apply_offline_follow(followers, pending_new_followers, owner, follow);
+                        if !follow
+                            && followers.is_empty()
+                            && terminals.is_empty()
+                            && pending_wake_commands.is_empty()
+                            && commands.is_empty()
+                        {
+                            return InitialRefreshWait::Exit;
                         }
                     }
                     Command::Detach(target, subscriber) => {
@@ -3236,6 +3370,7 @@ async fn run(
         }
     }
     let relay_id = computer.relay_host_id.as_deref().unwrap_or_default();
+    let mut pending_new_followers = followers.clone();
     let mut feeds = HashSet::new();
     let mut terminals = terminal::Terminals::default();
     let mut status = client.0.status.clone();
@@ -3310,6 +3445,7 @@ async fn run(
                 &mut pending_wake_commands,
                 &mut commands,
                 &mut followers,
+                &mut pending_new_followers,
                 &mut terminals,
                 remote::OUTGOING_TURNED_OFF_ERROR,
                 remote::OUTGOING_TURNED_OFF_ERROR,
@@ -3384,17 +3520,23 @@ async fn run(
                         };
                         match queued.command {
                             Command::Follow(owner, follow) => {
-                                if follow {
-                                    followers.insert(owner);
-                                } else {
-                                    followers.remove(&owner);
-                                }
+                                apply_offline_follow(
+                                    &mut followers,
+                                    &mut pending_new_followers,
+                                    owner,
+                                    follow,
+                                );
                             }
                             Command::Detach(target, subscriber) => {
                                 terminals.remove(&target, subscriber);
                             }
                             Command::Request(message, reply) => {
                                 terminals.viewport(&message);
+                                let _ = reply.send(Err(
+                                    remote::OUTGOING_TURNED_OFF_ERROR.to_owned().into(),
+                                ));
+                            }
+                            Command::Overview { reply, .. } => {
                                 let _ = reply.send(Err(
                                     remote::OUTGOING_TURNED_OFF_ERROR.to_owned().into(),
                                 ));
@@ -3448,6 +3590,7 @@ async fn run(
                 &mut pending_wake_commands,
                 &mut commands,
                 &mut followers,
+                &mut pending_new_followers,
                 &mut terminals,
                 SLEEPING_ERROR,
                 SLEEPING_ERROR,
@@ -3460,6 +3603,7 @@ async fn run(
                             &mut pending_wake_commands,
                             &mut commands,
                             &mut followers,
+                            &mut pending_new_followers,
                             &mut terminals,
                             SLEEPING_ERROR,
                             SLEEPING_ERROR,
@@ -3472,6 +3616,7 @@ async fn run(
                     drain_park_commands_on_wake(
                         &mut commands,
                         &mut followers,
+                        &mut pending_new_followers,
                         &mut terminals,
                         &mut pending_wake_commands,
                         applied_sleep_gen,
@@ -3497,6 +3642,7 @@ async fn run(
                         &mut pending_wake_commands,
                         &mut commands,
                         &mut followers,
+                        &mut pending_new_followers,
                         &mut terminals,
                         SLEEPING_ERROR,
                         SLEEPING_ERROR,
@@ -3557,11 +3703,12 @@ async fn run(
                         let admitted_sleep_gen = queued.admitted_sleep_gen;
                         match queued.command {
                             Command::Follow(owner, follow) => {
-                                if follow {
-                                    followers.insert(owner);
-                                } else {
-                                    followers.remove(&owner);
-                                }
+                                apply_offline_follow(
+                                    &mut followers,
+                                    &mut pending_new_followers,
+                                    owner,
+                                    follow,
+                                );
                             }
                             Command::Detach(target, subscriber) => {
                                 terminals.remove(&target, subscriber);
@@ -3573,6 +3720,16 @@ async fn run(
                                 } else {
                                     pending_wake_commands.push_back(QueuedCommand {
                                         command: Command::Request(message, reply),
+                                        admitted_sleep_gen,
+                                    });
+                                }
+                            }
+                            Command::Overview { owner, reply } => {
+                                if fenced {
+                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
+                                } else {
+                                    pending_wake_commands.push_back(QueuedCommand {
+                                        command: Command::Overview { owner, reply },
                                         admitted_sleep_gen,
                                     });
                                 }
@@ -3686,6 +3843,7 @@ async fn run(
                             &mut pending_wake_commands,
                             &mut commands,
                             &mut followers,
+                            &mut pending_new_followers,
                             &mut terminals,
                             SLEEPING_ERROR,
                             SLEEPING_ERROR,
@@ -3704,6 +3862,7 @@ async fn run(
                 drain_park_commands_on_wake(
                     &mut commands,
                     &mut followers,
+                    &mut pending_new_followers,
                     &mut terminals,
                     &mut pending_wake_commands,
                     applied_sleep_gen,
@@ -3791,6 +3950,7 @@ async fn run(
                             &mut commands,
                             &mut pending_wake_commands,
                             &mut followers,
+                            &mut pending_new_followers,
                             &mut terminals,
                         )
                         .await
@@ -3925,6 +4085,7 @@ async fn run(
                         &mut pending_wake_commands,
                         &mut commands,
                         &mut followers,
+                        &mut pending_new_followers,
                         &mut terminals,
                         SLEEPING_ERROR,
                         SLEEPING_ERROR,
@@ -3966,6 +4127,7 @@ async fn run(
                             &mut pending_wake_commands,
                             &mut commands,
                             &mut followers,
+                            &mut pending_new_followers,
                             &mut terminals,
                             &error.message,
                             &error.message,
@@ -3999,6 +4161,7 @@ async fn run(
                         &mut pending_wake_commands,
                         &mut commands,
                         &mut followers,
+                        &mut pending_new_followers,
                         &mut terminals,
                         &error.message,
                         &error.message,
@@ -4046,6 +4209,7 @@ async fn run(
                             &mut commands,
                             &mut pending_wake_commands,
                             &mut followers,
+                            &mut pending_new_followers,
                             &mut terminals,
                         )
                         .await,
@@ -4127,6 +4291,7 @@ async fn run(
                 &mut pending_wake_commands,
                 &mut commands,
                 &mut followers,
+                &mut pending_new_followers,
                 &mut terminals,
                 SLEEPING_ERROR,
                 SLEEPING_ERROR,
@@ -4272,6 +4437,7 @@ async fn run(
             writing: None,
             attachments: HashMap::new(),
             overviews: HashMap::new(),
+            shareable_overview: None,
             queued: 0,
             pending: HashMap::new(),
             latency: Latency::new(Instant::now()),
@@ -4322,9 +4488,10 @@ async fn run(
             log::info!("{}", format_wake_recovered_log(relay_id));
             resumed_from_sleep = false;
         }
+        let connect_new_followers = std::mem::take(&mut pending_new_followers);
         if !followers.is_empty() {
             let id = handle.next.fetch_add(1, Ordering::Relaxed);
-            let _ = session.overview(id);
+            let _ = session.overview(id, connect_new_followers);
         }
         let connected_at = Instant::now();
         let mut clipboards = Clipboards::default();
@@ -4744,7 +4911,7 @@ async fn run(
                             next_higher_probe = Some(Instant::now() + delay);
                         }
                     }
-                    _ = tokio::time::sleep_until(last_use + Duration::from_secs(60)), if followers.is_empty() && feeds.is_empty() && terminals.is_empty() && session.pending.is_empty() => {
+                    _ = tokio::time::sleep_until(last_use + Duration::from_secs(60)), if followers.is_empty() && feeds.is_empty() && terminals.is_empty() && !session.has_pending_replies() => {
                         handle.cancel.cancel();
                         return SessionOutcome::IdleExit;
                     }
@@ -4898,11 +5065,46 @@ async fn run(
                                 terminals.viewport(&message);
                                 if stale_sleep {
                                     let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                                } else if session.request(message, reply)
-                                    && probe_guard.cancel_and_reset(&handle.cancel)
-                                {
-                                    // Never park an in-flight or unread speculative candidate across a pending write.
-                                    next_higher_probe = Some(Instant::now());
+                                } else {
+                                    if session.request(message, reply)
+                                        && probe_guard.cancel_and_reset(&handle.cancel)
+                                    {
+                                        // Never park an in-flight or unread speculative candidate across a pending write.
+                                        next_higher_probe = Some(Instant::now());
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(notify) = client
+                                        .0
+                                        .hooks
+                                        .request_sent
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .as_ref()
+                                    {
+                                        notify.notify_one();
+                                    }
+                                }
+                            }
+                            Command::Overview { owner, reply } => {
+                                if stale_sleep {
+                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
+                                } else {
+                                    let joined =
+                                        session.explicit_overview(owner, handle.next_id(), reply);
+                                    #[cfg(test)]
+                                    {
+                                        let slot = if joined {
+                                            &client.0.hooks.shared_overview_joined
+                                        } else {
+                                            &client.0.hooks.explicit_overview_sent
+                                        };
+                                        if let Some(notify) =
+                                            slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                                        {
+                                            notify.notify_one();
+                                        }
+                                    }
+                                    let _ = joined;
                                 }
                             }
                             Command::Claim {
@@ -4931,11 +5133,16 @@ async fn run(
                             Command::Follow(owner, follow) => {
                                 if follow {
                                     if followers.insert(owner) {
-                                        if let Err(err) = session.overview(handle.next_id()) {
+                                        if let Err(err) = session
+                                            .overview(handle.next_id(), HashSet::from([owner]))
+                                        {
                                             return SessionOutcome::Lost(err.into());
                                         }
                                     }
-                                } else { followers.remove(&owner); }
+                                } else {
+                                    followers.remove(&owner);
+                                    session.revoke_shareable_owner(owner);
+                                }
                             }
                             Command::Attach(config, reply) => {
                                 if stale_sleep {
@@ -5024,7 +5231,14 @@ async fn run(
                             };
                             match message {
                                 c::HostMessage::Result(result) => {
-                                    if session.pending.contains_key(&result.id) { last_use = Instant::now(); }
+                                    if session.pending.contains_key(&result.id)
+                                        || session
+                                            .overviews
+                                            .get(&result.id)
+                                            .is_some_and(|entry| entry.reply.is_some())
+                                    {
+                                        last_use = Instant::now();
+                                    }
                                     if let Err(err) = terminals.attach_result(result.id, &result.result, &mut session, &handle) {
                                         return SessionOutcome::Lost(err.into());
                                     }
@@ -5034,9 +5248,20 @@ async fn run(
                                 }
                                 c::HostMessage::Error(error) => {
                                     if let Some(id) = error.id {
-                                        if let Some(pending) = session.pending.remove(&id) { let _ = pending.reply.send(Err(runner_core::protocol::ClientError { message: error.version_gate.as_ref().map_or_else(|| request_error(&error).into(), ToString::to_string), version_gate: error.version_gate.clone() })); }
+                                        let client_error = || runner_core::protocol::ClientError {
+                                            message: error.version_gate.as_ref().map_or_else(|| request_error(&error).into(), ToString::to_string),
+                                            version_gate: error.version_gate.clone(),
+                                        };
+                                        if let Some(pending) = session.pending.remove(&id) { let _ = pending.reply.send(Err(client_error())); }
                                         session.attachments.remove(&id);
-                                        session.overviews.remove(&id);
+                                        if let Some(entry) = session.overviews.remove(&id) {
+                                            if session.shareable_overview.as_ref().is_some_and(|s| s.id == id) {
+                                                session.shareable_overview = None;
+                                            }
+                                            if let Some(reply) = entry.reply {
+                                                let _ = reply.send(Err(client_error()));
+                                            }
+                                        }
                                         terminals.refused(id, "The remote computer refused terminal attachment.");
                                     } else { return SessionOutcome::Lost(RouteError::protocol("The remote computer refused the channel.")); }
                                 }
@@ -5087,11 +5312,7 @@ async fn run(
                 // #1263 order: new route already completed IK + Welcome. Close old channel
                 // cleanly first so host parks terminals in LingerStore before reattach.
                 terminals.disconnected("Remote route switched");
-                for (_, pending) in session.pending.drain() {
-                    let _ = pending
-                        .reply
-                        .send(Err("Remote route dropped; request was not replayed.".into()));
-                }
+                session.fail_pending("Remote route dropped; request was not replayed.");
                 drop(tx);
                 let _ = session
                     .writer
@@ -5111,11 +5332,7 @@ async fn run(
             }
             SessionOutcome::TurnedOff => {
                 terminals.disconnected(remote::OUTGOING_TURNED_OFF_ERROR);
-                for (_, pending) in session.pending.drain() {
-                    let _ = pending
-                        .reply
-                        .send(Err(remote::OUTGOING_TURNED_OFF_ERROR.into()));
-                }
+                session.fail_pending(remote::OUTGOING_TURNED_OFF_ERROR);
                 drop(tx);
                 let _ = session
                     .writer
@@ -5139,11 +5356,7 @@ async fn run(
                 // Host disabled only this route while another stays on: immediately move
                 // to the next route without emitting RemotePaused or sleeping in backoff.
                 terminals.disconnected("Remote route disabled");
-                for (_, pending) in session.pending.drain() {
-                    let _ = pending
-                        .reply
-                        .send(Err("Remote route dropped; request was not replayed.".into()));
-                }
+                session.fail_pending("Remote route dropped; request was not replayed.");
                 drop(tx);
                 let _ = session
                     .writer
@@ -5181,11 +5394,7 @@ async fn run(
                 reconnect_attempts = 0;
                 resumed_from_sleep = true;
                 *handle.failure.lock().unwrap() = Some(SLEEPING_ERROR.into());
-                for (_, pending) in session.pending.drain() {
-                    let _ = pending
-                        .reply
-                        .send(Err("Remote route dropped; request was not replayed.".into()));
-                }
+                session.fail_pending("Remote route dropped; request was not replayed.");
                 drop((session, incoming));
                 while inputs.try_recv().is_ok() {}
                 feeds.clear();
@@ -5193,6 +5402,7 @@ async fn run(
                     &mut pending_wake_commands,
                     &mut commands,
                     &mut followers,
+                    &mut pending_new_followers,
                     &mut terminals,
                     SLEEPING_ERROR,
                     SLEEPING_ERROR,
@@ -5236,6 +5446,7 @@ async fn run(
                     &mut pending_wake_commands,
                     &mut commands,
                     &mut followers,
+                    &mut pending_new_followers,
                     &mut terminals,
                     "Remote route dropped; request was not replayed.",
                     "Remote route dropped; attach again.",
@@ -5251,9 +5462,7 @@ async fn run(
                 handle.clear_directory_offline();
                 terminals.disconnected(message);
                 *handle.failure.lock().unwrap() = Some(message.into());
-                for (_, pending) in session.pending.drain() {
-                    let _ = pending.reply.send(Err(message.into()));
-                }
+                session.fail_pending(message);
                 drop(tx);
                 handle.clear_writer(None);
                 drop((session, incoming));
@@ -5273,6 +5482,7 @@ async fn run(
                         &mut pending_wake_commands,
                         &mut commands,
                         &mut followers,
+                        &mut pending_new_followers,
                         &mut terminals,
                         message,
                         message,
@@ -5288,6 +5498,7 @@ async fn run(
                     &mut pending_wake_commands,
                     &mut commands,
                     &mut followers,
+                    &mut pending_new_followers,
                     &mut terminals,
                     message,
                     message,
@@ -5330,6 +5541,7 @@ async fn run(
                         &mut commands,
                         &mut pending_wake_commands,
                         &mut followers,
+                        &mut pending_new_followers,
                         &mut terminals,
                     )
                     .await,
@@ -5364,9 +5576,7 @@ async fn run(
                     }
                 }
                 *handle.failure.lock().unwrap() = Some(error.message.clone());
-                for (_, pending) in session.pending.drain() {
-                    let _ = pending.reply.send(Err(error.message.clone().into()));
-                }
+                session.fail_pending(error.message.clone());
                 drop(tx);
                 handle.clear_writer(None);
                 drop((session, incoming));
@@ -5386,6 +5596,7 @@ async fn run(
                         &mut pending_wake_commands,
                         &mut commands,
                         &mut followers,
+                        &mut pending_new_followers,
                         &mut terminals,
                         "Remote route dropped; request was not replayed.",
                         "Remote route dropped; attach again.",
@@ -5409,6 +5620,7 @@ async fn run(
                     &mut pending_wake_commands,
                     &mut commands,
                     &mut followers,
+                    &mut pending_new_followers,
                     &mut terminals,
                     "Remote route dropped; request was not replayed.",
                     "Remote route dropped; attach again.",
@@ -5449,6 +5661,7 @@ async fn run(
                         &mut commands,
                         &mut pending_wake_commands,
                         &mut followers,
+                        &mut pending_new_followers,
                         &mut terminals,
                     )
                     .await,
@@ -5538,6 +5751,7 @@ mod tests {
                 writing: None,
                 attachments: HashMap::new(),
                 overviews: HashMap::new(),
+                shareable_overview: None,
                 queued: 0,
                 pending: HashMap::new(),
                 latency: Latency::new(Instant::now()),
@@ -5585,7 +5799,7 @@ mod tests {
                 )
                 .is_none());
         }
-        session.overview(3).unwrap();
+        session.overview(3, HashSet::new()).unwrap();
         assert!(session
             .result(
                 c::ResultMessage {
@@ -5614,6 +5828,72 @@ mod tests {
             )
             .is_none());
         assert!(other.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_shared_overview_enforces_rules_pings_expiry_and_fail_pending() {
+        let (mut session, handle) = session().await;
+
+        // Ping queued after a shareable follower overview does NOT clear sharing.
+        session.overview(10, HashSet::from([7])).unwrap();
+        session
+            .queue(c::ClientMessage::Ping(c::PingRequest { id: 11 }))
+            .unwrap();
+        assert!(session.shareable_overview.is_some());
+
+        // Expired follower overview cannot be joined even before expire() sweeps it.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let (reply, _rx) = oneshot::channel();
+        assert!(!session.explicit_overview(Some(7), 12, reply));
+        session.expire(&mut terminal::Terminals::default(), Instant::now());
+
+        // Terminal input clears sharing (Rule 3).
+        session.overview(20, HashSet::from([7])).unwrap();
+        let permit = handle.budget.clone().acquire_owned().await.unwrap();
+        session
+            .input(
+                Input {
+                    generation: 1,
+                    target: "s1".into(),
+                    bytes: b"x".to_vec(),
+                    queued: Instant::now(),
+                    delivered: true,
+                    events: handle.events.clone(),
+                    computer: "2".into(),
+                    _permit: permit,
+                },
+                &handle,
+            )
+            .unwrap();
+        assert!(session.shareable_overview.is_none());
+
+        // Unfollow revokes owner from shareable_overview.
+        session.overview(30, HashSet::from([7, 8])).unwrap();
+        session.revoke_shareable_owner(7);
+        assert!(session.shareable_overview.is_some());
+        session.revoke_shareable_owner(8);
+        assert!(session.shareable_overview.is_none());
+
+        // fail_pending fails both pending requests and joined follower overviews identically.
+        session.overview(40, HashSet::from([7])).unwrap();
+        let (ov_tx, ov_rx) = oneshot::channel();
+        assert!(session.explicit_overview(Some(7), 41, ov_tx));
+        assert!(session.has_pending_replies());
+        let (req_tx, req_rx) = oneshot::channel();
+        session.request(
+            c::ClientMessage::Overview(c::OverviewRequest { id: 42 }),
+            req_tx,
+        );
+        session.fail_pending("custom outcome error");
+        assert!(!session.has_pending_replies());
+        assert_eq!(
+            ov_rx.await.unwrap().unwrap_err().message,
+            "custom outcome error"
+        );
+        assert_eq!(
+            req_rx.await.unwrap().unwrap_err().message,
+            "custom outcome error"
+        );
     }
 
     #[tokio::test]

@@ -540,6 +540,9 @@ struct TestCore {
     feed_gate: StdMutex<Option<ActionGate>>,
     attach_gate: StdMutex<Option<ActionGate>>,
     reattach_gate: StdMutex<Option<ActionGate>>,
+    overview_gate: StdMutex<Option<ActionGate>>,
+    overview_capture_before_gate: AtomicBool,
+    overview_error: StdMutex<Option<crate::companion::core::Failure>>,
     resume_notify: tokio::sync::Notify,
     input_notify: tokio::sync::Notify,
     fork_calls: AtomicU32,
@@ -685,6 +688,20 @@ impl crate::companion::core::Core for TestCore {
     }
     fn overview(&self) -> crate::companion::core::Result<c::Overview> {
         self.overviews.fetch_add(1, Ordering::SeqCst);
+        let captured = self
+            .overview_capture_before_gate
+            .load(Ordering::Acquire)
+            .then(|| self.fake.overview());
+        if let Some(gate) = self.overview_gate.lock().unwrap().take() {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
+        if let Some(err) = self.overview_error.lock().unwrap().take() {
+            return Err(err);
+        }
+        if let Some(captured) = captured {
+            return captured;
+        }
         if let Some(core) = self.backend.get() {
             return core.overview();
         }
@@ -17028,5 +17045,1328 @@ mod lan_route_tests {
                 relay_before
             );
         }
+    }
+
+    fn gate_overview(
+        core: &TestCore,
+    ) -> (mpsc::UnboundedReceiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *core.overview_gate.lock().unwrap() = Some(ActionGate {
+            fork_only: false,
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+
+    fn gate_action(core: &TestCore) -> (mpsc::UnboundedReceiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *core.action_gate.lock().unwrap() = Some(ActionGate {
+            fork_only: false,
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+
+    async fn wait_remote_overview(
+        events: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+        computer: &str,
+    ) -> c::Overview {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/overview" && ev.payload["computer"] == computer {
+                    break serde_json::from_value(ev.payload["overview"].clone()).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("expected remote/overview event")
+    }
+
+    fn install_notify(
+        slot: &StdMutex<Option<Arc<tokio::sync::Notify>>>,
+    ) -> Arc<tokio::sync::Notify> {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        *slot.lock().unwrap() = Some(notify.clone());
+        notify
+    }
+
+    #[tokio::test]
+    async fn first_load_shares_initial_follower_overview_cold_and_live() {
+        // 1. Cold open: no route exists yet, follow creates it, host is gated before first build.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            if let Some(route) = fixture.client.0.routes.lock().unwrap().remove(&fp) {
+                route.cancel.cancel();
+            }
+            let mut events = fixture.client.0.events.subscribe();
+            let joined = install_notify(&fixture.client.0.hooks.shared_overview_joined);
+            let (mut entered_rx, release_tx) = gate_overview(&fixture.core);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            let client = fixture.client.clone();
+            let fp_req = fp.clone();
+            let overview_task =
+                tokio::spawn(async move { client.overview_for(fp_req, Some(1)).await });
+
+            tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), joined.notified())
+                .await
+                .expect("cold first load must join follower overview");
+            release_tx.send(()).unwrap();
+
+            let returned = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let pushed = wait_remote_overview(&mut events, &fp).await;
+            assert_eq!(
+                serde_json::to_value(&returned).unwrap(),
+                serde_json::to_value(&pushed).unwrap()
+            );
+            assert_eq!(
+                fixture.core.overviews.load(Ordering::SeqCst),
+                1,
+                "cold first load must run one host overview build"
+            );
+        }
+
+        // 2. Cold open where follow is registered before the route connects (connect overview path).
+        {
+            let fixture = DualFixture::new(false).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Lan],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            fixture.drop_client_routes();
+
+            let mut events = fixture.client.0.events.subscribe();
+            let joined = install_notify(&fixture.client.0.hooks.shared_overview_joined);
+            let (mut entered_rx, release_tx) = gate_overview(&fixture.core);
+
+            // Spawns a parked turned-off route with initial_follower = Some(1).
+            fixture
+                .client
+                .follow(fixture.host_fp.clone(), 1, true)
+                .await
+                .unwrap();
+            fixture
+                .client
+                .set_computer_routes(fixture.host_fp.clone(), ComputerRoutePolicy::default())
+                .await
+                .unwrap();
+
+            // Wait for the connect-time follower overview to hit the host before requesting overview.
+            tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let client = fixture.client.clone();
+            let fp_req = fixture.host_fp.clone();
+            let overview_task =
+                tokio::spawn(async move { client.overview_for(fp_req, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), joined.notified())
+                .await
+                .expect("explicit overview must join connect-time follower overview");
+            release_tx.send(()).unwrap();
+
+            let returned = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let pushed = wait_remote_overview(&mut events, &fixture.host_fp).await;
+            assert_eq!(
+                serde_json::to_value(&returned).unwrap(),
+                serde_json::to_value(&pushed).unwrap()
+            );
+            assert_eq!(
+                fixture.core.overviews.load(Ordering::SeqCst),
+                1,
+                "connect-time follower overview must share with first explicit overview"
+            );
+        }
+
+        // 3. Live route with a new follower.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            let mut events = fixture.client.0.events.subscribe();
+            let joined = install_notify(&fixture.client.0.hooks.shared_overview_joined);
+            let (mut entered_rx, release_tx) = gate_overview(&fixture.core);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            let client = fixture.client.clone();
+            let fp_req = fp.clone();
+            let overview_task =
+                tokio::spawn(async move { client.overview_for(fp_req, Some(1)).await });
+
+            tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), joined.notified())
+                .await
+                .expect("live route new follower must share follower overview");
+            release_tx.send(()).unwrap();
+
+            let returned = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let pushed = wait_remote_overview(&mut events, &fp).await;
+            assert_eq!(
+                serde_json::to_value(&returned).unwrap(),
+                serde_json::to_value(&pushed).unwrap()
+            );
+            assert_eq!(
+                fixture.core.overviews.load(Ordering::SeqCst),
+                1,
+                "live route first load must run one host overview build"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_before_or_after_follow_prevents_stale_shared_overview() {
+        const SESSION_ID: &str = "01M60000000000000000000000";
+
+        // Order A: write held at host BEFORE follow (Rule 2: has_pending_write).
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Before".into();
+
+            let (mut action_entered, action_release) = gate_action(&fixture.core);
+            let rename_client = fixture.client.clone();
+            let rename_fp = fp.clone();
+            let rename_task = tokio::spawn(async move {
+                rename_client
+                    .request(
+                        rename_fp,
+                        c::ClientMessage::Action(Box::new(c::ActionRequest::Rename {
+                            id: 0,
+                            target: c::ActionTarget {
+                                kind: c::ActionKind::Session,
+                                id: SESSION_ID.into(),
+                            },
+                            name: "Renamed".into(),
+                        })),
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), action_entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            fixture
+                .core
+                .overview_capture_before_gate
+                .store(true, Ordering::Release);
+            let (mut overview_entered, overview_release) = gate_overview(&fixture.core);
+            let explicit_sent = install_notify(&fixture.client.0.hooks.explicit_overview_sent);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), overview_entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Renamed".into();
+            action_release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), rename_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            let client = fixture.client.clone();
+            let fp_req = fp.clone();
+            let overview_task =
+                tokio::spawn(async move { client.overview_for(fp_req, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect(
+                    "explicit overview must not share follower scan queued during pending write",
+                );
+
+            overview_release.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.sessions[SESSION_ID].title, "Renamed");
+            assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 2);
+        }
+
+        // Order B: write sent AFTER follow while follower scan is in flight (Rule 3).
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Before".into();
+
+            fixture
+                .core
+                .overview_capture_before_gate
+                .store(true, Ordering::Release);
+            let (mut overview_entered, overview_release) = gate_overview(&fixture.core);
+            let explicit_sent = install_notify(&fixture.client.0.hooks.explicit_overview_sent);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), overview_entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let (mut action_entered, action_release) = gate_action(&fixture.core);
+            let rename_client = fixture.client.clone();
+            let rename_fp = fp.clone();
+            let rename_task = tokio::spawn(async move {
+                rename_client
+                    .request(
+                        rename_fp,
+                        c::ClientMessage::Action(Box::new(c::ActionRequest::Rename {
+                            id: 0,
+                            target: c::ActionTarget {
+                                kind: c::ActionKind::Session,
+                                id: SESSION_ID.into(),
+                            },
+                            name: "Renamed".into(),
+                        })),
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), action_entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Renamed".into();
+            action_release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), rename_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            let client = fixture.client.clone();
+            let fp_req = fp.clone();
+            let overview_task =
+                tokio::spawn(async move { client.overview_for(fp_req, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect("explicit overview must not share follower scan after a subsequent write");
+
+            overview_release.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.sessions[SESSION_ID].title, "Renamed");
+            assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_qualifying_overviews_never_share() {
+        const SESSION_ID: &str = "01M60000000000000000000000";
+
+        // 1. Follower overview completes before the explicit request arrives.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            let mut events = fixture.client.0.events.subscribe();
+            let explicit_sent = install_notify(&fixture.client.0.hooks.explicit_overview_sent);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            let _ = wait_remote_overview(&mut events, &fp).await;
+            assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 1);
+
+            let _ = fixture
+                .client
+                .overview_for(fp.clone(), Some(1))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect("completed follower overview must fall back to a separate request");
+            assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 2);
+        }
+
+        // 2. Capability discovery (remote_request Overview) arrives between follow and explicit overview.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Old".into();
+            fixture
+                .core
+                .overview_capture_before_gate
+                .store(true, Ordering::Release);
+            let (mut entered, release) = gate_overview(&fixture.core);
+            let request_sent = install_notify(&fixture.client.0.hooks.request_sent);
+            let explicit_sent = install_notify(&fixture.client.0.hooks.explicit_overview_sent);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Fresh".into();
+
+            let disc_client = fixture.client.clone();
+            let disc_fp = fp.clone();
+            let discover_task = tokio::spawn(async move {
+                disc_client
+                    .request(
+                        disc_fp,
+                        c::ClientMessage::Overview(c::OverviewRequest { id: 0 }),
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), request_sent.notified())
+                .await
+                .expect("discovery request must queue on route");
+
+            let app_client = fixture.client.clone();
+            let app_fp = fp.clone();
+            let app_task =
+                tokio::spawn(async move { app_client.overview_for(app_fp, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect("discovery request in between must prevent sharing");
+
+            release.send(()).unwrap();
+            let disc_res = tokio::time::timeout(Duration::from_secs(5), discover_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let disc_overview: c::Overview = serde_json::from_value(disc_res.result).unwrap();
+            let app_overview = tokio::time::timeout(Duration::from_secs(5), app_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(disc_overview.sessions[SESSION_ID].title, "Fresh");
+            assert_eq!(app_overview.sessions[SESSION_ID].title, "Fresh");
+            assert!(fixture.core.overviews.load(Ordering::SeqCst) >= 2);
+        }
+
+        // 3. CLI overview (owner: None) and another connection (owner: Some(2)) never share and end Rule 3.
+        for other_owner in [None, Some(2)] {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Old".into();
+            fixture
+                .core
+                .overview_capture_before_gate
+                .store(true, Ordering::Release);
+            let (mut entered, release) = gate_overview(&fixture.core);
+            let explicit_sent = install_notify(&fixture.client.0.hooks.explicit_overview_sent);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Fresh".into();
+
+            let other_client = fixture.client.clone();
+            let other_fp = fp.clone();
+            let other_task =
+                tokio::spawn(async move { other_client.overview_for(other_fp, other_owner).await });
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect("non-following caller must send a separate overview");
+
+            let app_client = fixture.client.clone();
+            let app_fp = fp.clone();
+            let app_task =
+                tokio::spawn(async move { app_client.overview_for(app_fp, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect("intervening overview request must prevent sharing for follower");
+
+            release.send(()).unwrap();
+            let other_overview = tokio::time::timeout(Duration::from_secs(5), other_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let app_overview = tokio::time::timeout(Duration::from_secs(5), app_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(other_overview.sessions[SESSION_ID].title, "Fresh");
+            assert_eq!(app_overview.sessions[SESSION_ID].title, "Fresh");
+            assert!(fixture.core.overviews.load(Ordering::SeqCst) >= 2);
+        }
+
+        // 4. Second overview from the same connection after the first claimed it sends separately.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Old".into();
+            fixture
+                .core
+                .overview_capture_before_gate
+                .store(true, Ordering::Release);
+            let (mut entered, release) = gate_overview(&fixture.core);
+            let joined = install_notify(&fixture.client.0.hooks.shared_overview_joined);
+            let explicit_sent = install_notify(&fixture.client.0.hooks.explicit_overview_sent);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let first_client = fixture.client.clone();
+            let first_fp = fp.clone();
+            let first_task =
+                tokio::spawn(async move { first_client.overview_for(first_fp, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), joined.notified())
+                .await
+                .expect("first caller must claim follower overview");
+
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Fresh".into();
+
+            let second_client = fixture.client.clone();
+            let second_fp = fp.clone();
+            let second_task =
+                tokio::spawn(async move { second_client.overview_for(second_fp, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect("second caller from same connection must send separately");
+
+            release.send(()).unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(5), first_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), second_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.sessions[SESSION_ID].title, "Old");
+            assert_eq!(second.sessions[SESSION_ID].title, "Fresh");
+            assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 2);
+        }
+
+        // 5. Unfollowing before requesting overview revokes sharing eligibility.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Old".into();
+            fixture
+                .core
+                .overview_capture_before_gate
+                .store(true, Ordering::Release);
+            let (mut entered, release) = gate_overview(&fixture.core);
+            let explicit_sent = install_notify(&fixture.client.0.hooks.explicit_overview_sent);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            fixture.client.follow(fp.clone(), 1, false).await.unwrap();
+
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .title = "Fresh".into();
+
+            let app_client = fixture.client.clone();
+            let app_fp = fp.clone();
+            let app_task =
+                tokio::spawn(async move { app_client.overview_for(app_fp, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect("unfollowed connection must not claim follower overview");
+
+            release.send(()).unwrap();
+            let app_overview = tokio::time::timeout(Duration::from_secs(5), app_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(app_overview.sessions[SESSION_ID].title, "Fresh");
+            assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_overview_propagates_host_error() {
+        let fixture = Fixture::new().await;
+        fixture.pair().await;
+        let fp = fixture.fingerprint();
+        fixture.core.overviews.store(0, Ordering::SeqCst);
+        let (mut entered, release) = gate_overview(&fixture.core);
+        *fixture.core.overview_error.lock().unwrap() = Some(crate::companion::core::Failure(
+            c::ErrorCode::Failed,
+            "host overview failure",
+            None,
+        ));
+        let joined = install_notify(&fixture.client.0.hooks.shared_overview_joined);
+
+        fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let client = fixture.client.clone();
+        let fp_req = fp.clone();
+        let task = tokio::spawn(async move { client.overview_for(fp_req, Some(1)).await });
+        tokio::time::timeout(Duration::from_secs(5), joined.notified())
+            .await
+            .expect("explicit overview must join follower overview");
+
+        release.send(()).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "The remote computer refused the request.");
+        assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_overview_timeout_fires_on_follower_deadline() {
+        let fixture = Fixture::new().await;
+        let mut events = fixture.client.0.events.subscribe();
+        fixture.pair().await;
+        let fp = fixture.fingerprint();
+        async fn wait_latency(
+            events: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+        ) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if events.recv().await.unwrap().name == "remote/latency" {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("route keepalive ping/pong must complete during paused-time advance");
+        }
+        // Wait for the connect-time ping/pong to settle so subsequent 5s steps align cleanly.
+        wait_latency(&mut events).await;
+
+        fixture.core.overviews.store(0, Ordering::SeqCst);
+        let (mut entered, release) = gate_overview(&fixture.core);
+        let joined = install_notify(&fixture.client.0.hooks.shared_overview_joined);
+
+        fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Join 10 seconds after the follower overview was queued, keeping the route alive via pongs.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        wait_latency(&mut events).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        wait_latency(&mut events).await;
+        let client = fixture.client.clone();
+        let fp_req = fp.clone();
+        let mut task = tokio::spawn(async move { client.overview_for(fp_req, Some(1)).await });
+        tokio::time::timeout(Duration::from_secs(5), joined.notified())
+            .await
+            .expect("explicit overview must join follower overview");
+
+        // Advance to 30 seconds from follow (10 seconds earlier than an unshared request's 30s
+        // timeout from join). Each 5s step waits for a host pong so the 15s liveness deadline stays fresh.
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            wait_latency(&mut events).await;
+        }
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let err = tokio::time::timeout(Duration::from_secs(1), &mut task)
+            .await
+            .expect("joined overview must time out on the follower overview deadline")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "Remote request timed out");
+        assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 1);
+
+        // Late reply after timeout is ignored cleanly.
+        let _ = release.send(());
+    }
+
+    async fn start_joined_overview_and_pending_role(
+        client: &Client,
+        core: &TestCore,
+        fp: &str,
+        owner: u64,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Sender<()>,
+        tokio::task::JoinHandle<Result<c::Overview>>,
+        tokio::task::JoinHandle<runner_core::protocol::ClientResult<remote::RemoteResult>>,
+    ) {
+        let (mut overview_entered, overview_release) = gate_overview(core);
+        let joined = install_notify(&client.0.hooks.shared_overview_joined);
+        client.follow(fp.to_owned(), owner, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), overview_entered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ov_client = client.clone();
+        let ov_fp = fp.to_owned();
+        let overview_task =
+            tokio::spawn(async move { ov_client.overview_for(ov_fp, Some(owner)).await });
+        tokio::time::timeout(Duration::from_secs(5), joined.notified())
+            .await
+            .expect("explicit overview must join follower overview");
+
+        // Queue a read-only Role action after joining so both requests fail on the same outcome
+        // without delaying route upgrades.
+        let (mut action_entered, action_release) = gate_action(core);
+        let role_client = client.clone();
+        let role_fp = fp.to_owned();
+        let role_task = tokio::spawn(async move {
+            role_client
+                .request(
+                    role_fp,
+                    c::ClientMessage::Action(Box::new(c::ActionRequest::Role {
+                        id: 0,
+                        role: "coder".into(),
+                    })),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), action_entered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        (overview_release, action_release, overview_task, role_task)
+    }
+
+    #[tokio::test]
+    async fn shared_overview_lost_route_matches_pending_request_error() {
+        let fixture = Fixture::new().await;
+        fixture.pair().await;
+        let fp = fixture.fingerprint();
+        fixture.core.overviews.store(0, Ordering::SeqCst);
+
+        let (ov_rel, act_rel, overview_task, role_task) =
+            start_joined_overview_and_pending_role(&fixture.client, &fixture.core, &fp, 1).await;
+
+        fixture.drop_route().await;
+
+        let shared_err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        let pending_err = tokio::time::timeout(Duration::from_secs(5), role_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .message;
+        let _ = ov_rel.send(());
+        let _ = act_rel.send(());
+        assert_eq!(shared_err, pending_err);
+        assert_eq!(shared_err, "Remote route closed: routeClosed (1006).");
+    }
+
+    #[tokio::test]
+    async fn shared_overview_sleep_power_matches_pending_request_error() {
+        let fixture = Fixture::new().await;
+        fixture.pair().await;
+        let fp = fixture.fingerprint();
+        fixture.core.overviews.store(0, Ordering::SeqCst);
+
+        let (ov_rel, act_rel, overview_task, role_task) =
+            start_joined_overview_and_pending_role(&fixture.client, &fixture.core, &fp, 1).await;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let snap =
+            fixture
+                .signal
+                .enter_sleep(liveness::SleepOrigin::WillSleep, None, Some(deadline));
+        let client_snap = fixture.client.begin_sleep(snap.generation, deadline);
+        let _ = fixture
+            .client
+            .wait_parked(client_snap, snap.generation, deadline)
+            .await;
+
+        let shared_err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        let pending_err = tokio::time::timeout(Duration::from_secs(5), role_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .message;
+        assert_eq!(shared_err, pending_err);
+        assert_eq!(
+            shared_err,
+            "Remote route dropped; request was not replayed."
+        );
+        assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 1);
+        let _ = ov_rel.send(());
+        let _ = act_rel.send(());
+    }
+
+    #[tokio::test]
+    async fn shared_overview_paused_turned_off_switched_and_route_disabled_match_pending_request_error(
+    ) {
+        // 1. Paused on host.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            let (ov_rel, act_rel, overview_task, role_task) =
+                start_joined_overview_and_pending_role(&fixture.client, &fixture.core, &fp, 1)
+                    .await;
+
+            fixture.host(HostCommand::Pause(true)).await;
+
+            let shared_err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            let pending_err = tokio::time::timeout(Duration::from_secs(5), role_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .message;
+            assert_eq!(shared_err, pending_err);
+            assert_eq!(shared_err, "Remote access was turned off on the host.");
+            let _ = ov_rel.send(());
+            let _ = act_rel.send(());
+        }
+
+        // 2. TurnedOff on client.
+        {
+            let fixture = DualFixture::new(false).await;
+            let link = fixture.open_link(false, true);
+            fixture.client.pair_link(link).await.unwrap();
+            let mut events = fixture.client.0.events.subscribe();
+            let (ov_rel, act_rel, overview_task, role_task) =
+                start_joined_overview_and_pending_role(
+                    &fixture.client,
+                    &fixture.core,
+                    &fixture.host_fp,
+                    1,
+                )
+                .await;
+
+            fixture
+                .client
+                .set_computer_routes(
+                    fixture.host_fp.clone(),
+                    ComputerRoutePolicy {
+                        disabled: vec![RouteKind::Lan],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            let shared_err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            let pending_err = tokio::time::timeout(Duration::from_secs(5), role_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .message;
+            assert_eq!(shared_err, pending_err);
+            assert_eq!(shared_err, remote::OUTGOING_TURNED_OFF_ERROR);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let ev = events.recv().await.unwrap();
+                    if ev.name == "remote/connection"
+                        && ev.payload["computer"] == fixture.host_fp
+                        && ev.payload["state"] == "turned_off"
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("route must publish turned_off state");
+            let _ = ov_rel.send(());
+            let _ = act_rel.send(());
+        }
+
+        // 3. Switched (Relay -> LAN upgrade while shared overview is in flight).
+        {
+            let fixture = DualFixture::new(true).await;
+            let link = fixture.open_link(true, true);
+            fixture.client.pair_link(link).await.unwrap();
+            fixture.drop_client_routes();
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
+
+            let mut events = fixture.client.0.events.subscribe();
+            let _ = fixture
+                .client
+                .overview(fixture.host_fp.clone())
+                .await
+                .unwrap();
+            fixture.wait_connected(&mut events, RouteKind::Relay).await;
+
+            let (ov_rel, act_rel, overview_task, role_task) =
+                start_joined_overview_and_pending_role(
+                    &fixture.client,
+                    &fixture.core,
+                    &fixture.host_fp,
+                    1,
+                )
+                .await;
+
+            // Bring LAN back and notify network change to trigger an immediate Relay -> LAN switch.
+            *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
+            fixture.network_tx.send_modify(|n| *n += 1);
+
+            let shared_err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            let pending_err = tokio::time::timeout(Duration::from_secs(5), role_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .message;
+            assert_eq!(shared_err, pending_err);
+            assert_eq!(
+                shared_err,
+                "Remote route dropped; request was not replayed."
+            );
+            fixture.wait_connected(&mut events, RouteKind::Lan).await;
+            let _ = ov_rel.send(());
+            let _ = act_rel.send(());
+        }
+
+        // 4. RouteDisabled closing frame from host.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            let (ov_rel, act_rel, overview_task, role_task) =
+                start_joined_overview_and_pending_role(&fixture.client, &fixture.core, &fp, 1)
+                    .await;
+
+            fixture.push_closing(c::ClosingReason::RouteDisabled).await;
+
+            let shared_err = tokio::time::timeout(Duration::from_secs(5), overview_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            let pending_err = tokio::time::timeout(Duration::from_secs(5), role_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .message;
+            assert_eq!(shared_err, pending_err);
+            assert_eq!(
+                shared_err,
+                "Remote route dropped; request was not replayed."
+            );
+            let _ = ov_rel.send(());
+            let _ = act_rel.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn sleep_before_explicit_overview_returns_sleeping_error_without_joining() {
+        let fixture = Fixture::new().await;
+        fixture.pair().await;
+        let fp = fixture.fingerprint();
+        fixture.core.overviews.store(0, Ordering::SeqCst);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let snap =
+            fixture
+                .signal
+                .enter_sleep(liveness::SleepOrigin::WillSleep, None, Some(deadline));
+        let client_snap = fixture.client.begin_sleep(snap.generation, deadline);
+        let _ = fixture
+            .client
+            .wait_parked(client_snap, snap.generation, deadline)
+            .await;
+
+        fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+        let err = fixture
+            .client
+            .overview_for(fp.clone(), Some(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err, SLEEPING_ERROR);
+        assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn workspace_sync_mark_viewed_then_overview_reflects_write() {
+        const SESSION_ID: &str = "01M80000000000000000000000";
+
+        // Order A: markViewed pending when follow queues its overview -> sync sends a separate
+        // overview that reflects unread == false.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .status
+                .unread = true;
+
+            let (mut action_entered, action_release) = gate_action(&fixture.core);
+            let mark_client = fixture.client.clone();
+            let mark_fp = fp.clone();
+            let mark_task = tokio::spawn(async move {
+                mark_client
+                    .request(
+                        mark_fp,
+                        c::ClientMessage::Action(Box::new(c::ActionRequest::MarkViewed {
+                            id: 0,
+                            session: SESSION_ID.into(),
+                        })),
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), action_entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            fixture
+                .core
+                .overview_capture_before_gate
+                .store(true, Ordering::Release);
+            let (mut ov_entered, ov_release) = gate_overview(&fixture.core);
+            let explicit_sent = install_notify(&fixture.client.0.hooks.explicit_overview_sent);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), ov_entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .status
+                .unread = false;
+            action_release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), mark_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            let sync_client = fixture.client.clone();
+            let sync_fp = fp.clone();
+            let sync_task =
+                tokio::spawn(async move { sync_client.overview_for(sync_fp, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect(
+                    "sync overview must not share a follower overview queued during markViewed",
+                );
+
+            ov_release.send(()).unwrap();
+            let overview = tokio::time::timeout(Duration::from_secs(5), sync_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(!overview.sessions[SESSION_ID].status.unread);
+            assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 2);
+        }
+
+        // Order B: markViewed finishes before follow queues its overview -> sync may claim the
+        // follower overview (still reflecting unread == false), and load then sends its own.
+        {
+            let fixture = Fixture::new().await;
+            fixture.pair().await;
+            let fp = fixture.fingerprint();
+            fixture.core.overviews.store(0, Ordering::SeqCst);
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .status
+                .unread = true;
+
+            fixture
+                .client
+                .request(
+                    fp.clone(),
+                    c::ClientMessage::Action(Box::new(c::ActionRequest::MarkViewed {
+                        id: 0,
+                        session: SESSION_ID.into(),
+                    })),
+                )
+                .await
+                .unwrap();
+            fixture
+                .core
+                .fake
+                .overview
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(SESSION_ID)
+                .unwrap()
+                .status
+                .unread = false;
+
+            fixture
+                .core
+                .overview_capture_before_gate
+                .store(true, Ordering::Release);
+            let (mut ov_entered, ov_release) = gate_overview(&fixture.core);
+            let joined = install_notify(&fixture.client.0.hooks.shared_overview_joined);
+            let explicit_sent = install_notify(&fixture.client.0.hooks.explicit_overview_sent);
+
+            fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), ov_entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let sync_client = fixture.client.clone();
+            let sync_fp = fp.clone();
+            let sync_task =
+                tokio::spawn(async move { sync_client.overview_for(sync_fp, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), joined.notified())
+                .await
+                .expect(
+                    "sync overview may claim follower overview queued after markViewed finished",
+                );
+
+            let load_client = fixture.client.clone();
+            let load_fp = fp.clone();
+            let load_task =
+                tokio::spawn(async move { load_client.overview_for(load_fp, Some(1)).await });
+            tokio::time::timeout(Duration::from_secs(5), explicit_sent.notified())
+                .await
+                .expect(
+                    "load overview must send separately after sync claimed the follower overview",
+                );
+
+            ov_release.send(()).unwrap();
+            let sync_overview = tokio::time::timeout(Duration::from_secs(5), sync_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let load_overview = tokio::time::timeout(Duration::from_secs(5), load_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(!sync_overview.sessions[SESSION_ID].status.unread);
+            assert!(!load_overview.sessions[SESSION_ID].status.unread);
+            assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_with_existing_follower_runs_one_build() {
+        let fixture = Fixture::new().await;
+        fixture.pair().await;
+        let fp = fixture.fingerprint();
+        let mut events = fixture.client.0.events.subscribe();
+
+        fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+        let _ = wait_remote_overview(&mut events, &fp).await;
+        fixture.core.overviews.store(0, Ordering::SeqCst);
+
+        // Reload on already-registered follower: follow is a no-op, overview runs once.
+        fixture.client.follow(fp.clone(), 1, true).await.unwrap();
+        let _ = fixture
+            .client
+            .overview_for(fp.clone(), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 1);
     }
 }
