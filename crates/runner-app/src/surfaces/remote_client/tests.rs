@@ -192,6 +192,10 @@ impl Fake {
             .unwrap()
             .retain(|feature| !omit.contains(&feature.as_str()));
     }
+    pub(crate) fn set_fail_overview(&self, error: Option<&str>) {
+        *self.fail_overview_error.lock().unwrap() = error.map(str::to_owned);
+    }
+
     pub(crate) fn queue_result(&self, kind: &str, result: Result<serde_json::Value, ClientError>) {
         self.action_results
             .lock()
@@ -202,6 +206,9 @@ impl Fake {
     }
     pub(crate) fn request_count(&self, kind: &str) -> usize {
         action_trace(self, kind).len()
+    }
+    pub(crate) fn overview_call_count(&self) -> usize {
+        self.overview_calls.load(Ordering::SeqCst)
     }
     pub(crate) fn local_call_count(&self) -> usize {
         self.local_requests.lock().unwrap().len()

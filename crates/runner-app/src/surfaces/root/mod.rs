@@ -96,6 +96,8 @@ pub(crate) struct SidebarVisibilityTransition {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ChatRestoreFallback {
+    pub(crate) offer_id: u64,
+    pub(crate) target: crate::surfaces::front_page::FrontPageTarget,
     pub(crate) pane_id: String,
     pub(crate) session_id: String,
     pub(crate) prompt: crate::surfaces::worktree_restore::RestoreFallbackPrompt,
@@ -249,6 +251,7 @@ pub(crate) struct NativeRoot {
     pub(crate) chat_lifecycle: surfaces::chat::ChatLifecycleState,
     pub(crate) last_chat_attach_error: Option<String>,
     pub(crate) chat_restore_fallback: Option<ChatRestoreFallback>,
+    pub(crate) restore_fallback_seq: u64,
     pub(crate) daemon_retrying: bool,
     pub(crate) chat_warning: Option<String>,
     pub(crate) active_chat_detail: Option<DirectSessionEntry>,
@@ -257,8 +260,13 @@ pub(crate) struct NativeRoot {
     pub(crate) archived_session_key_copy: Entity<CopyValueButton>,
     pub(crate) archived_title_menu: Option<(String, Entity<PopoverMenu>)>,
     pub(crate) panes: surfaces::panes::PaneState,
+    pub(crate) pending_remote_archive_previews: HashMap<String, u64>,
+    pub(crate) remote_archive_preview_seq: u64,
     #[cfg(test)]
     pub(crate) archive_check_gates:
+        std::collections::VecDeque<crate::test_support::StagedReplyGate>,
+    #[cfg(test)]
+    pub(crate) remote_archive_preview_gates:
         std::collections::VecDeque<crate::test_support::StagedReplyGate>,
     pub(crate) runtime_changed_generation: u64,
     pub(crate) runtime_changed_task: Option<gpui::Task<()>>,

@@ -13,6 +13,7 @@ pub(crate) enum TerminalCloseTarget {
         close: PendingPaneClose,
     },
     ArchiveAll {
+        tab_id: Option<String>,
         session_ids: Vec<String>,
         source: ArchiveAllSource,
         confirmation_body: crate::i18n::Text,
@@ -22,6 +23,29 @@ pub(crate) enum TerminalCloseTarget {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RemoteArchivePreviewStatus {
+    /// Initial bounded host preview is in flight; Confirm waits while Cancel stays active.
+    Pending,
+    /// Host returned a verified preview of linked missions and worktree candidates.
+    Verified,
+    /// Preview failed or host downgraded: allow ordinary archive alone without cleanup.
+    ArchiveOnly,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RemoteArchivePreviewState {
+    pub(crate) target: crate::surfaces::front_page::FrontPageTarget,
+    pub(crate) sessions: Vec<runner_core::companion::WorktreeArchiveSessionTarget>,
+    pub(crate) missions: Vec<String>,
+    pub(crate) preview_linked_missions: Vec<String>,
+    pub(crate) status: RemoteArchivePreviewStatus,
+    pub(crate) stale: bool,
+    pub(crate) refreshing: bool,
+    pub(crate) refreshed_notice: bool,
+    pub(crate) overview_fingerprint: u64,
+}
+
 pub(crate) struct TerminalCloseConfirm {
     pub(crate) id: u64,
     pub(crate) target: TerminalCloseTarget,
@@ -29,6 +53,7 @@ pub(crate) struct TerminalCloseConfirm {
     pub(crate) previous_focus: Option<FocusHandle>,
     pub(crate) worktree_options: Vec<crate::surfaces::sidebar::WorktreeRemoveOption>,
     pub(crate) worktree_check_generation: u64,
+    pub(crate) remote_preview: Option<RemoteArchivePreviewState>,
 }
 
 impl TerminalCloseConfirm {
@@ -52,6 +77,7 @@ impl TerminalCloseConfirm {
             previous_focus,
             worktree_options: Vec::new(),
             worktree_check_generation: 0,
+            remote_preview: None,
         });
     }
 

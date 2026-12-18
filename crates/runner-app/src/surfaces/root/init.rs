@@ -446,6 +446,7 @@ impl NativeRoot {
             chat_lifecycle: surfaces::chat::ChatLifecycleState::default(),
             last_chat_attach_error: None,
             chat_restore_fallback: None,
+            restore_fallback_seq: 0,
             daemon_retrying: false,
             chat_warning: None,
             active_chat_detail,
@@ -454,8 +455,12 @@ impl NativeRoot {
             archived_session_key_copy,
             archived_title_menu: None,
             panes: surfaces::panes::PaneState::default(),
+            pending_remote_archive_previews: HashMap::new(),
+            remote_archive_preview_seq: 0,
             #[cfg(test)]
             archive_check_gates: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            remote_archive_preview_gates: std::collections::VecDeque::new(),
             runtime_changed_generation: 0,
             runtime_changed_task: None,
             #[cfg(test)]

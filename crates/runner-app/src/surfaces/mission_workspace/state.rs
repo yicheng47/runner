@@ -345,6 +345,7 @@ impl MissionWorkspace {
             last_render_attach_error: None,
             warning: None,
             restore_fallback: None,
+            restore_fallback_seq: 0,
             active_tab: MissionTab::Feed,
             open_tabs: Vec::new(),
             last_measured_terminal_size: None,

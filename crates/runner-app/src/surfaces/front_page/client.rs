@@ -84,6 +84,11 @@ impl RemoteAccess {
     pub(crate) fn valid(&self) -> bool {
         self.state.read().unwrap().valid
     }
+
+    pub(crate) fn features_discovered(&self) -> bool {
+        let state = self.state.read().unwrap();
+        state.valid && state.features.is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -138,8 +143,22 @@ impl FrontPageClient {
         ])
     }
 
+    pub(crate) fn supports_worktree_archive(&self) -> bool {
+        self.supports(&["worktreeArchivePreview", "worktreeRemove"])
+    }
+
+    pub(crate) fn supports_worktree_restore(&self) -> bool {
+        self.supports(&["worktreeRestore"])
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.access.as_ref().is_none_or(|access| access.valid())
+    }
+
+    pub(crate) fn features_discovered(&self) -> bool {
+        self.access
+            .as_ref()
+            .is_none_or(|access| access.features_discovered())
     }
 
     pub(crate) fn discover(&self) -> ClientResult<()> {
@@ -316,6 +335,45 @@ impl FrontPageClient {
                 cwd,
                 branch,
                 base,
+            },
+        )
+    }
+
+    pub(crate) fn worktree_archive_preview(
+        &self,
+        sessions: Vec<runner_core::companion::WorktreeArchiveSessionTarget>,
+        missions: Vec<String>,
+    ) -> ClientResult<runner_core::companion::WorktreeArchivePreviewResult> {
+        self.action(
+            "worktreeArchivePreview",
+            ActionRequest::WorktreeArchivePreview {
+                id: 0,
+                sessions,
+                missions,
+            },
+        )
+    }
+
+    pub(crate) fn worktree_remove(
+        &self,
+        main_checkout: String,
+        path: String,
+        branch: Option<String>,
+        commit: Option<String>,
+    ) -> ClientResult<runner_core::companion::WorktreeRemoveResult> {
+        if !self.supports_worktree_archive() {
+            return Err(ClientError::msg(crate::i18n::text(
+                "launcher.worktree_host_unsupported",
+            )));
+        }
+        self.action(
+            "worktreeRemove",
+            ActionRequest::WorktreeRemove {
+                id: 0,
+                main_checkout,
+                path,
+                branch,
+                commit,
             },
         )
     }
@@ -662,6 +720,11 @@ impl FrontPageClient {
             }
             .map(|session| session.id);
         }
+        if restore_in_main && !self.supports(&["resume", "worktreeRestore"]) {
+            return Err(ClientError::msg(crate::i18n::text(
+                "launcher.worktree_host_unsupported",
+            )));
+        }
         self.action::<SessionResult>(
             "resume",
             ActionRequest::Resume {
@@ -669,7 +732,7 @@ impl FrontPageClient {
                 session: session.into(),
                 cols: size.0,
                 rows: size.1,
-                restore_in_main: false,
+                restore_in_main,
             },
         )
         .map(|s| s.session)
@@ -1143,11 +1206,12 @@ impl FrontPageClient {
         &self,
         session: &str,
         linked_missions: &[String],
-    ) -> ClientResult<Vec<String>> {
+    ) -> ClientResult<(Vec<String>, bool)> {
         if !self.is_remote() {
             return self
                 .daemon
-                .session_archive_direct_with_missions(session, true);
+                .session_archive_direct_with_missions(session, true)
+                .map(|archived| (archived, true));
         }
         let value: serde_json::Value = self.action(
             "archive",
@@ -1164,55 +1228,70 @@ impl FrontPageClient {
             .get("archivedMissions")
             .and_then(|entry| entry.as_array())
         {
-            return Ok(archived
-                .iter()
-                .filter_map(|id| id.as_str().map(str::to_owned))
-                .collect());
+            let mut ids = Vec::with_capacity(archived.len());
+            let mut valid = true;
+            for entry in archived {
+                if let Some(id) = entry.as_str().filter(|s| !s.trim().is_empty()) {
+                    ids.push(id.to_owned());
+                } else {
+                    valid = false;
+                }
+            }
+            return Ok((ids, valid));
         }
-        // Older remote hosts ignore `withMissions` and return null; archive
-        // each resolved linked mission explicitly so both peers end up matching.
-        let mut archived = Vec::with_capacity(linked_missions.len());
-        for mission_id in linked_missions {
-            self.archive(ActionTarget {
-                kind: ActionKind::Mission,
-                id: mission_id.clone(),
-            })?;
-            archived.push(mission_id.clone());
+        if value.is_null() {
+            // Older remote hosts ignore `withMissions` and return null; archive
+            // each resolved linked mission explicitly so both peers end up matching,
+            // while marking the result unverified so worktree cleanup stays suppressed.
+            let mut archived = Vec::with_capacity(linked_missions.len());
+            for mission_id in linked_missions {
+                self.archive(ActionTarget {
+                    kind: ActionKind::Mission,
+                    id: mission_id.clone(),
+                })?;
+                archived.push(mission_id.clone());
+            }
+            return Ok((archived, false));
         }
-        Ok(archived)
+        Ok((Vec::new(), false))
     }
 
     pub(crate) fn archive_sessions(
         &self,
         plan: Vec<(String, ArchiveSessionOperation)>,
-    ) -> (Vec<String>, Vec<String>, Option<String>) {
+    ) -> (Vec<String>, Vec<String>, bool, Option<String>) {
         let mut removed = Vec::new();
         let mut archived_missions = Vec::new();
+        let mut verified_archived_missions = true;
         for (session, operation) in plan {
             let result = match operation {
-                ArchiveSessionOperation::CloseTerminal => self.close(&session).map(|()| Vec::new()),
-                ArchiveSessionOperation::ArchiveChat { running } => {
-                    self.archive_chat(&session, running).map(|()| Vec::new())
+                ArchiveSessionOperation::CloseTerminal => {
+                    self.close(&session).map(|()| (Vec::new(), true))
                 }
+                ArchiveSessionOperation::ArchiveChat { running } => self
+                    .archive_chat(&session, running)
+                    .map(|()| (Vec::new(), true)),
                 ArchiveSessionOperation::ArchiveChatWithMissions {
                     linked_missions, ..
                 } => self.archive_chat_with_missions(&session, &linked_missions),
             };
             match result {
-                Ok(missions) => {
+                Ok((missions, verified)) => {
                     removed.push(session);
+                    verified_archived_missions &= verified;
                     for mission_id in missions {
                         if !archived_missions.contains(&mission_id) {
                             archived_missions.push(mission_id);
                         }
                     }
                 }
-                Err(error) => return (removed, archived_missions, Some(error.to_string())),
+                Err(error) => return (removed, archived_missions, false, Some(error.to_string())),
             }
         }
-        (removed, archived_missions, None)
+        (removed, archived_missions, verified_archived_missions, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn resume_mission(
         &self,
         mission: String,
@@ -1225,6 +1304,7 @@ impl FrontPageClient {
         Ok(result.sessions)
     }
 
+    #[cfg(test)]
     pub(crate) fn resume_mission_state(
         &self,
         mission: String,
@@ -1247,6 +1327,11 @@ impl FrontPageClient {
                 restore_in_main,
             );
         }
+        if restore_in_main && !self.supports(&["resumeMission", "worktreeRestore"]) {
+            return Err(ClientError::msg(crate::i18n::text(
+                "launcher.worktree_host_unsupported",
+            )));
+        }
         #[derive(serde::Deserialize)]
         struct Resumed {
             sessions: Vec<String>,
@@ -1258,7 +1343,7 @@ impl FrontPageClient {
                 mission,
                 cols: size.0,
                 rows: size.1,
-                restore_in_main: false,
+                restore_in_main,
             },
         )
         .map(|result| MissionResume {

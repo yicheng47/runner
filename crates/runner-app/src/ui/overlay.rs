@@ -443,6 +443,7 @@ pub struct ConfirmDialog {
     confirm_label: SharedString,
     busy_label: SharedString,
     busy: bool,
+    confirm_disabled: bool,
     secondary_action: Option<ConfirmSecondaryAction>,
     focus_handle: Option<FocusHandle>,
     on_confirm: PressHandler,
@@ -514,6 +515,7 @@ impl ConfirmDialog {
             confirm_label: confirm_label.into(),
             busy_label: busy_label.into(),
             busy,
+            confirm_disabled: false,
             secondary_action: None,
             focus_handle: None,
             on_confirm,
@@ -570,6 +572,11 @@ impl ConfirmDialog {
         self.focus_handle = Some(focus_handle);
         self
     }
+
+    pub fn confirm_disabled(mut self, disabled: bool) -> Self {
+        self.confirm_disabled = disabled;
+        self
+    }
 }
 
 impl RenderOnce for ConfirmDialog {
@@ -583,6 +590,7 @@ impl RenderOnce for ConfirmDialog {
                 .secondary_action
                 .as_ref()
                 .is_some_and(|action| action.busy);
+        let confirm_disabled = any_busy || self.confirm_disabled;
         let icon_color = self.icon_color.unwrap_or_else(|| match self.variant {
             ButtonVariant::Danger => theme::danger(),
             ButtonVariant::Primary => theme::accent(),
@@ -616,9 +624,12 @@ impl RenderOnce for ConfirmDialog {
                             cx.stop_propagation();
                             cancel_key(window, cx);
                         }
-                        "enter" => {
+                        "enter" if !confirm_disabled => {
                             cx.stop_propagation();
                             confirm_key(window, cx);
+                        }
+                        "enter" => {
+                            cx.stop_propagation();
                         }
                         _ => {}
                     }
@@ -732,7 +743,7 @@ impl RenderOnce for ConfirmDialog {
                                     self.confirm_label
                                 },
                                 self.variant,
-                                any_busy,
+                                confirm_disabled,
                                 confirm,
                             )),
                     ),

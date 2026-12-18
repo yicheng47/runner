@@ -2611,4 +2611,5 @@
 "worktree.error.remove_stale_target" = "该工作树在移除前已在远程主机上发生变化，因此已保留。"
 "archive.worktree_preview_refreshed" = "远程主机上的工作树清理选项已更新，请在确认前重新检查。"
 "archive.worktree_remove_reply_lost" = "移除工作树 {name} 时连接中断，已刷新主机状态，请确认是否仍存在。"
+"archive.worktree_remove_outcome_uncertain" = "无法确认远程主机上的工作树 {name} 是否已移除，且刷新主机状态失败。请在重新连接后到主机上检查。"
 "restore.remote_recreate_failed_fallback" = "无法在远程主机上重建此缺失的工作树。你可以改为在主检出中恢复（Claude 对话将不带历史记录重新开始）。"

@@ -744,21 +744,74 @@ impl NativeRoot {
         self.resume_chat_with_restore(pane_id, session_id, false, window, cx);
     }
 
+    pub(crate) fn next_restore_offer_id(&mut self) -> u64 {
+        self.restore_fallback_seq = self.restore_fallback_seq.wrapping_add(1);
+        self.restore_fallback_seq
+    }
+
+    #[cfg(test)]
     pub(crate) fn dismiss_chat_restore_fallback(&mut self, cx: &mut Context<Self>) {
         if self.chat_restore_fallback.take().is_some() {
             cx.notify();
         }
     }
 
+    pub(crate) fn dismiss_chat_restore_fallback_offer(
+        &mut self,
+        offer_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .chat_restore_fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.offer_id == offer_id)
+        {
+            self.chat_restore_fallback = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_chat_restore_in_main_offer(
+        &mut self,
+        offer_id: u64,
+        target: crate::surfaces::front_page::FrontPageTarget,
+        pane_id: String,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches_offer = self.chat_restore_fallback.as_ref().is_some_and(|fallback| {
+            fallback.offer_id == offer_id
+                && fallback.target == target
+                && fallback.pane_id == pane_id
+                && fallback.session_id == session_id
+        });
+        if !matches_offer || self.front_page_client(cx).target != target {
+            return;
+        }
+        let Some(fallback) = self.chat_restore_fallback.take() else {
+            return;
+        };
+        self.resume_chat_with_restore(&fallback.pane_id, &fallback.session_id, true, window, cx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn confirm_chat_restore_in_main(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(fallback) = self.chat_restore_fallback.take() else {
+        let Some(fallback) = self.chat_restore_fallback.clone() else {
             return;
         };
-        self.resume_chat_with_restore(&fallback.pane_id, &fallback.session_id, true, window, cx);
+        self.confirm_chat_restore_in_main_offer(
+            fallback.offer_id,
+            fallback.target,
+            fallback.pane_id,
+            fallback.session_id,
+            window,
+            cx,
+        );
     }
 
     fn resume_chat_with_restore(
@@ -800,6 +853,34 @@ impl NativeRoot {
                     self.estimated_terminal_size(layout.as_ref().unwrap(), pane_id, window, cx)
                 })
         };
+        if remote
+            && restore_in_main
+            && !self
+                .front_page_client(cx)
+                .supports(&["resume", "worktreeRestore"])
+        {
+            if self
+                .chat_restore_fallback
+                .as_ref()
+                .is_some_and(|fallback| fallback.session_id == session_id)
+            {
+                self.chat_restore_fallback = None;
+            }
+            self.show_toast(
+                crate::i18n::message("launcher.worktree_host_unsupported"),
+                crate::toast::ToastTone::Error,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if self
+            .chat_restore_fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.session_id == session_id)
+        {
+            self.chat_restore_fallback = None;
+        }
         if !remote {
             self.begin_chat_transition(
                 session_id,
@@ -808,14 +889,18 @@ impl NativeRoot {
                 window,
                 cx,
             );
-            self.chat_restore_fallback = None;
             self.app_store.update(cx, |store, store_cx| {
                 store.remove_session_activity(session_id, store_cx)
             });
             self.chat_lifecycle.clear_exit_code(session_id);
         }
-        let Some(operation) =
-            WorkspaceAction::prepare(self, format!("session:{session_id}"), &["resume"], cx)
+        let required: &[&str] = if remote && restore_in_main {
+            &["resume", "worktreeRestore"]
+        } else {
+            &["resume"]
+        };
+        let Some(mut operation) =
+            WorkspaceAction::prepare(self, format!("session:{session_id}"), required, cx)
         else {
             return;
         };
@@ -827,38 +912,57 @@ impl NativeRoot {
         let target = session_id.to_owned();
         let resume_target = target.clone();
         let resume = cx.background_spawn(async move {
-            let result = core.resume_session_with_options(
-                &resume_target,
-                size,
-                false,
-                restore_in_main && !remote,
-            );
+            let result =
+                core.resume_session_with_options(&resume_target, size, false, restore_in_main);
             let gate = result
                 .as_ref()
                 .err()
                 .and_then(|error| error.version_gate.clone());
-            let fallback = if !remote && !restore_in_main {
+            let worktree_error = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.worktree_error().cloned());
+            let fallback = if !restore_in_main {
                 result.as_ref().err().and_then(|error| {
-                    let (cwd, project_id) = fallback_meta
-                        .as_ref()
-                        .map(|(cwd, pid)| (cwd.as_deref(), pid.as_deref()))
-                        .unwrap_or((None, None));
-                    crate::surfaces::worktree_restore::classify_restore_failure(
-                        core.local_daemon(),
-                        cwd,
-                        project_id,
-                        &error.message,
-                    )
+                    if remote {
+                        crate::surfaces::worktree_restore::classify_remote_restore_failure(
+                            error,
+                            core.supports_worktree_restore(),
+                        )
+                    } else {
+                        let (cwd, project_id) = fallback_meta
+                            .as_ref()
+                            .map(|(cwd, pid)| (cwd.as_deref(), pid.as_deref()))
+                            .unwrap_or((None, None));
+                        crate::surfaces::worktree_restore::classify_restore_failure(
+                            core.local_daemon(),
+                            cwd,
+                            project_id,
+                            &error.message,
+                        )
+                    }
                 })
             } else {
                 None
             };
-            (result.map_err(|error| error.to_string()), gate, fallback)
+            let mapped = result.map_err(|error| {
+                if remote {
+                    crate::surfaces::worktree_restore::format_remote_worktree_error(&error)
+                } else {
+                    error.to_string()
+                }
+            });
+            (mapped, gate, worktree_error, fallback)
         });
         let origin_epoch = self.remote_client.ui.epoch;
         cx.spawn_in(window, async move |weak, cx| {
-            let (result, gate, fallback) = resume.await;
+            let (result, gate, worktree_error, fallback) = resume.await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                if remote && fallback.is_some() {
+                    operation.suppress_non_retry_error_toast = true;
+                }
+                let remote_fallback = remote.then(|| fallback.clone()).flatten();
+                let observe_pane = pane_owned.clone();
                 let Some(result) = WorkspaceAction::complete_observed(
                     this,
                     operation,
@@ -867,7 +971,7 @@ impl NativeRoot {
                         session: Some(session),
                         ..Default::default()
                     },
-                    |root, client, succeeded, _| {
+                    |root, client, succeeded, cx| {
                         root.record_session_gate(
                             &client.target,
                             &target,
@@ -875,6 +979,61 @@ impl NativeRoot {
                             crate::surfaces::agent_recovery::RecoveryAction::Resume,
                             succeeded,
                         );
+                        if client.is_remote()
+                            && root.remote_client.ui.epoch == origin_epoch
+                            && root.front_page_client(cx).target == client.target
+                        {
+                            if succeeded {
+                                if root
+                                    .chat_restore_fallback
+                                    .as_ref()
+                                    .is_some_and(|fb| fb.session_id == target)
+                                {
+                                    root.chat_restore_fallback = None;
+                                }
+                                if restore_in_main
+                                    && let Some(computer_id) = client.target.computer_id()
+                                {
+                                    root.remote_client
+                                        .refresh_overview(computer_id.to_owned(), cx);
+                                }
+                            } else if let Some(prompt) = remote_fallback {
+                                let offer_id = root.next_restore_offer_id();
+                                root.chat_restore_fallback =
+                                    Some(crate::surfaces::root::ChatRestoreFallback {
+                                        offer_id,
+                                        target: client.target.clone(),
+                                        pane_id: observe_pane,
+                                        session_id: target.clone(),
+                                        prompt,
+                                    });
+                            } else if worktree_error.as_ref().is_some_and(|err| {
+                                err.kind
+                                    == runner_core::protocol::WorktreeErrorKind::CheckoutReappeared
+                            }) {
+                                if root
+                                    .chat_restore_fallback
+                                    .as_ref()
+                                    .is_some_and(|fb| fb.session_id == target)
+                                {
+                                    root.chat_restore_fallback = None;
+                                }
+                                if let Some(computer_id) = client.target.computer_id() {
+                                    root.remote_client
+                                        .refresh_overview(computer_id.to_owned(), cx);
+                                }
+                            } else if worktree_error.as_ref().is_some_and(|err| {
+                                err.kind == runner_core::protocol::WorktreeErrorKind::SiblingBusy
+                            }) {
+                                if root
+                                    .chat_restore_fallback
+                                    .as_ref()
+                                    .is_some_and(|fb| fb.session_id == target)
+                                {
+                                    root.chat_restore_fallback = None;
+                                }
+                            }
+                        }
                     },
                     cx,
                 ) else {
@@ -906,8 +1065,11 @@ impl NativeRoot {
                     Err(error) => {
                         this.chat_lifecycle.clear_transition(&target);
                         if let Some(prompt) = fallback {
+                            let offer_id = this.next_restore_offer_id();
                             this.chat_restore_fallback =
                                 Some(crate::surfaces::root::ChatRestoreFallback {
+                                    offer_id,
+                                    target: crate::surfaces::front_page::FrontPageTarget::Local,
                                     pane_id: pane_owned,
                                     session_id: target.clone(),
                                     prompt,

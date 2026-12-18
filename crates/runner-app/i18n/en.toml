@@ -2611,4 +2611,5 @@
 "worktree.error.remove_stale_target" = "That worktree changed on the host before removal, so it was kept."
 "archive.worktree_preview_refreshed" = "Worktree cleanup options changed on the host. Review the updated options before confirming."
 "archive.worktree_remove_reply_lost" = "Lost connection while removing worktree {name}. Refreshed the host; check whether it remains."
+"archive.worktree_remove_outcome_uncertain" = "Could not confirm whether worktree {name} was removed on the host, and refreshing the host failed. Check on the host once reconnected."
 "restore.remote_recreate_failed_fallback" = "Could not recreate this missing worktree on the host. You can restore in the main checkout instead (a Claude chat starts without its history)."

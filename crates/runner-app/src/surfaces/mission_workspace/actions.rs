@@ -519,6 +519,25 @@ impl MissionWorkspace {
             SessionControlKind::Restart => "restart",
             _ => "resume",
         };
+        if remote
+            && restore_in_main
+            && action == SessionControlKind::Resume
+            && !self.remote_supports(&["resume", "worktreeRestore"])
+        {
+            if self
+                .restore_fallback
+                .as_ref()
+                .is_some_and(|fb| fb.slot_session_id.as_deref() == Some(session_id))
+            {
+                self.restore_fallback = None;
+            }
+            self.report_error(
+                crate::i18n::text("launcher.worktree_host_unsupported").to_owned(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         if !self.remote_supports(&[feature])
             || (remote
                 && !self
@@ -544,7 +563,11 @@ impl MissionWorkspace {
         let Some(mission_id) = self.mission_id.clone() else {
             return;
         };
-        if action == SessionControlKind::Resume {
+        if action == SessionControlKind::Resume
+            && self.restore_fallback.as_ref().is_some_and(|fb| {
+                fb.slot_session_id.as_deref() == Some(session_id) || fb.slot_session_id.is_none()
+            })
+        {
             self.restore_fallback = None;
         }
         let slot_cwd = self
@@ -583,12 +606,7 @@ impl MissionWorkspace {
             let result = match action {
                 SessionControlKind::Stop => client.stop(&task_target).map(|()| Vec::new()),
                 SessionControlKind::Resume => client
-                    .resume_session_with_options(
-                        &task_target,
-                        size,
-                        false,
-                        restore_in_main && !remote,
-                    )
+                    .resume_session_with_options(&task_target, size, false, restore_in_main)
                     .map(|id| vec![id]),
                 SessionControlKind::Restart => {
                     client.restart(&task_target, size).map(|id| vec![id])
@@ -599,34 +617,99 @@ impl MissionWorkspace {
                 .as_ref()
                 .err()
                 .and_then(|error| error.version_gate.clone());
-            let fallback = if !remote && !restore_in_main && action == SessionControlKind::Resume {
+            let worktree_error = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.worktree_error().cloned());
+            let fallback = if !restore_in_main && action == SessionControlKind::Resume {
                 result.as_ref().err().and_then(|error| {
-                    crate::surfaces::worktree_restore::classify_restore_failure(
-                        client.local_daemon(),
-                        slot_cwd.as_deref(),
-                        mission_project_id.as_deref(),
-                        &error.message,
-                    )
+                    if remote {
+                        crate::surfaces::worktree_restore::classify_remote_restore_failure(
+                            error,
+                            client.supports_worktree_restore(),
+                        )
+                    } else {
+                        crate::surfaces::worktree_restore::classify_restore_failure(
+                            client.local_daemon(),
+                            slot_cwd.as_deref(),
+                            mission_project_id.as_deref(),
+                            &error.message,
+                        )
+                    }
                 })
             } else {
                 None
             };
-            (result.map_err(|error| error.to_string()), gate, fallback)
+            let mapped = result.map_err(|error| {
+                if remote {
+                    crate::surfaces::worktree_restore::format_remote_worktree_error(&error)
+                } else {
+                    error.to_string()
+                }
+            });
+            (mapped, gate, worktree_error, fallback)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (result, gate, fallback) = task.await;
+            let (result, gate, worktree_error, fallback) = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                let remote_fallback = remote.then(|| fallback.clone()).flatten();
                 let Some(result) = this.complete_mission_action_observed(
                     operation,
                     result,
                     |ids| ids,
                     |workspace, succeeded, cx| {
-                        let target = target.clone();
+                        let target_id = target.clone();
                         let host = workspace.client.target.clone();
+                        let mut refresh_computer = None;
+                        let mut offered_fallback = false;
+                        if workspace.client.is_remote()
+                            && workspace.is_current(&mission_id, generation)
+                        {
+                            if succeeded {
+                                if workspace.restore_fallback.as_ref().is_some_and(|fb| {
+                                    fb.slot_session_id.as_deref() == Some(target_id.as_str())
+                                        || (fb.slot_session_id.is_none()
+                                            && action != SessionControlKind::Stop)
+                                }) {
+                                    workspace.restore_fallback = None;
+                                }
+                                if restore_in_main {
+                                    refresh_computer = host.computer_id().map(str::to_owned);
+                                }
+                            } else if let Some(prompt) = remote_fallback {
+                                let offer_id = workspace.next_restore_offer_id();
+                                workspace.restore_fallback = Some(MissionRestoreFallback {
+                                    offer_id,
+                                    target: host.clone(),
+                                    mission_id: mission_id.clone(),
+                                    slot_session_id: Some(target_id.clone()),
+                                    prompt,
+                                });
+                                offered_fallback = true;
+                            } else if worktree_error.as_ref().is_some_and(|err| {
+                                err.kind
+                                    == runner_core::protocol::WorktreeErrorKind::CheckoutReappeared
+                            }) {
+                                if workspace.restore_fallback.as_ref().is_some_and(|fb| {
+                                    fb.slot_session_id.as_deref() == Some(target_id.as_str())
+                                }) {
+                                    workspace.restore_fallback = None;
+                                }
+                                refresh_computer = host.computer_id().map(str::to_owned);
+                            } else if worktree_error.as_ref().is_some_and(|err| {
+                                err.kind == runner_core::protocol::WorktreeErrorKind::SiblingBusy
+                            }) {
+                                if workspace.restore_fallback.as_ref().is_some_and(|fb| {
+                                    fb.slot_session_id.as_deref() == Some(target_id.as_str())
+                                }) {
+                                    workspace.restore_fallback = None;
+                                }
+                            }
+                        }
                         let _ = workspace.shell.update(cx, |root, cx| {
                             root.record_session_gate(
                                 &host,
-                                &target,
+                                &target_id,
                                 gate,
                                 if action == SessionControlKind::Restart {
                                     crate::surfaces::agent_recovery::RecoveryAction::Restart
@@ -635,8 +718,12 @@ impl MissionWorkspace {
                                 },
                                 succeeded,
                             );
+                            if let Some(computer_id) = refresh_computer {
+                                root.remote_client.refresh_overview(computer_id, cx);
+                            }
                             cx.notify();
                         });
+                        offered_fallback
                     },
                     cx,
                 ) else {
@@ -649,7 +736,11 @@ impl MissionWorkspace {
                 if let Err(error) = result {
                     this.transitions.remove(&target);
                     if let Some(prompt) = fallback {
+                        let offer_id = this.next_restore_offer_id();
                         this.restore_fallback = Some(MissionRestoreFallback {
+                            offer_id,
+                            target: this.client.target.clone(),
+                            mission_id: mission_id.clone(),
                             slot_session_id: Some(target.clone()),
                             prompt,
                         });
@@ -797,17 +888,70 @@ impl MissionWorkspace {
     }
 
     pub(crate) fn resume_open_mission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resume_open_mission_inner(false, window, cx);
+        self.resume_open_mission_inner(false, false, window, cx);
     }
 
-    pub(crate) fn confirm_mission_restore_in_main(
+    pub(crate) fn resume_open_mission_from_sidebar(
         &mut self,
+        expected_target: &crate::surfaces::front_page::FrontPageTarget,
+        expected_mission_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.client.target != *expected_target
+            || !self.client.valid()
+            || self.mission_id.as_deref() != Some(expected_mission_id)
+        {
+            return;
+        }
+        self.resume_open_mission_inner(false, true, window, cx);
+    }
+
+    pub(super) fn next_restore_offer_id(&mut self) -> u64 {
+        self.restore_fallback_seq = self.restore_fallback_seq.wrapping_add(1);
+        self.restore_fallback_seq
+    }
+
+    pub(crate) fn dismiss_mission_restore_fallback_offer(
+        &mut self,
+        offer_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .restore_fallback
+            .as_ref()
+            .is_some_and(|fb| fb.offer_id == offer_id)
+        {
+            self.restore_fallback = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_mission_restore_in_main_offer(
+        &mut self,
+        offer_id: u64,
+        target: crate::surfaces::front_page::FrontPageTarget,
+        mission_id: String,
         slot_session_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.restore_fallback = None;
-        match slot_session_id {
+        let matches_offer = self.restore_fallback.as_ref().is_some_and(|fb| {
+            fb.offer_id == offer_id
+                && fb.target == target
+                && fb.mission_id == mission_id
+                && fb.slot_session_id == slot_session_id
+        });
+        if !matches_offer
+            || self.client.target != target
+            || self.mission_id.as_deref() != Some(mission_id.as_str())
+        {
+            return;
+        }
+        let Some(fallback) = self.restore_fallback.take() else {
+            return;
+        };
+        match fallback.slot_session_id {
             Some(session_id) => {
                 self.act_on_slot_with_restore(
                     &session_id,
@@ -817,13 +961,37 @@ impl MissionWorkspace {
                     cx,
                 );
             }
-            None => self.resume_open_mission_inner(true, window, cx),
+            None => self.resume_open_mission_inner(true, true, window, cx),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm_mission_restore_in_main(
+        &mut self,
+        slot_session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fallback) = self.restore_fallback.clone() else {
+            return;
+        };
+        if fallback.slot_session_id != slot_session_id {
+            return;
+        }
+        self.confirm_mission_restore_in_main_offer(
+            fallback.offer_id,
+            fallback.target,
+            fallback.mission_id,
+            fallback.slot_session_id,
+            window,
+            cx,
+        );
     }
 
     fn resume_open_mission_inner(
         &mut self,
         restore_in_main: bool,
+        allow_stopped_state: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -834,7 +1002,18 @@ impl MissionWorkspace {
             return;
         }
         let remote = self.client.is_remote();
+        if remote && restore_in_main && !self.remote_supports(&["resumeMission", "worktreeRestore"])
+        {
+            self.restore_fallback = None;
+            self.report_error(
+                crate::i18n::text("launcher.worktree_host_unsupported").to_owned(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         if remote
+            && !allow_stopped_state
             && !self
                 .mission_view()
                 .is_some_and(|mission| mission.status == MissionStatus::Running)
@@ -882,45 +1061,95 @@ impl MissionWorkspace {
             self.root_focus.focus(window, cx);
         }
         cx.notify();
+        let generation = self.generation;
         let client = self.client.clone();
         let resume_id = mission_id.clone();
         let task = cx.background_spawn(async move {
-            let result = client.resume_mission_state_with_options(
-                resume_id,
-                size,
-                restore_in_main && !remote,
-            );
+            let result = client.resume_mission_state_with_options(resume_id, size, restore_in_main);
             let gate = result
                 .as_ref()
                 .err()
                 .and_then(|error| error.version_gate.clone());
+            let worktree_error = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.worktree_error().cloned());
             let failure_text = match &result {
                 Ok(output) => output.error.as_deref(),
                 Err(error) => Some(error.message.as_str()),
             };
-            let fallback = if !remote && !restore_in_main {
-                failure_text.and_then(|err| {
-                    crate::surfaces::worktree_restore::classify_restore_failure(
-                        client.local_daemon(),
-                        fallback_cwd.as_deref(),
-                        mission_project_id.as_deref(),
-                        err,
-                    )
-                })
+            let fallback = if !restore_in_main {
+                if remote {
+                    result.as_ref().err().and_then(|error| {
+                        crate::surfaces::worktree_restore::classify_remote_restore_failure(
+                            error,
+                            client.supports_worktree_restore(),
+                        )
+                    })
+                } else {
+                    failure_text.and_then(|err| {
+                        crate::surfaces::worktree_restore::classify_restore_failure(
+                            client.local_daemon(),
+                            fallback_cwd.as_deref(),
+                            mission_project_id.as_deref(),
+                            err,
+                        )
+                    })
+                }
             } else {
                 None
             };
-            (result.map_err(|error| error.to_string()), gate, fallback)
+            let mapped = result.map_err(|error| {
+                if remote {
+                    crate::surfaces::worktree_restore::format_remote_worktree_error(&error)
+                } else {
+                    error.to_string()
+                }
+            });
+            (mapped, gate, worktree_error, fallback)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (result, gate, fallback) = task.await;
+            let (result, gate, worktree_error, fallback) = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                let remote_fallback = remote.then(|| fallback.clone()).flatten();
                 let Some(result) = this.complete_mission_action_observed(
                     operation,
                     result,
                     |output| output.sessions,
                     |workspace, succeeded, cx| {
                         let host = workspace.client.target.clone();
+                        let mut refresh_computer = None;
+                        let mut offered_fallback = false;
+                        if workspace.client.is_remote()
+                            && workspace.is_current(&mission_id, generation)
+                        {
+                            if succeeded {
+                                workspace.restore_fallback = None;
+                                if restore_in_main {
+                                    refresh_computer = host.computer_id().map(str::to_owned);
+                                }
+                            } else if let Some(prompt) = remote_fallback {
+                                let offer_id = workspace.next_restore_offer_id();
+                                workspace.restore_fallback = Some(MissionRestoreFallback {
+                                    offer_id,
+                                    target: host.clone(),
+                                    mission_id: mission_id.clone(),
+                                    slot_session_id: None,
+                                    prompt,
+                                });
+                                offered_fallback = true;
+                            } else if worktree_error.as_ref().is_some_and(|err| {
+                                err.kind
+                                    == runner_core::protocol::WorktreeErrorKind::CheckoutReappeared
+                            }) {
+                                workspace.restore_fallback = None;
+                                refresh_computer = host.computer_id().map(str::to_owned);
+                            } else if worktree_error.as_ref().is_some_and(|err| {
+                                err.kind == runner_core::protocol::WorktreeErrorKind::SiblingBusy
+                            }) {
+                                workspace.restore_fallback = None;
+                            }
+                        }
                         let sessions = workspace
                             .members()
                             .iter()
@@ -942,8 +1171,12 @@ impl MissionWorkspace {
                                     succeeded,
                                 );
                             }
+                            if let Some(computer_id) = refresh_computer {
+                                root.remote_client.refresh_overview(computer_id, cx);
+                            }
                             cx.notify();
                         });
+                        offered_fallback
                     },
                     cx,
                 ) else {
@@ -963,7 +1196,11 @@ impl MissionWorkspace {
                         }
                         if let Some(error) = output.error {
                             if let Some(prompt) = fallback {
+                                let offer_id = this.next_restore_offer_id();
                                 this.restore_fallback = Some(MissionRestoreFallback {
+                                    offer_id,
+                                    target: this.client.target.clone(),
+                                    mission_id: mission_id.clone(),
                                     slot_session_id: None,
                                     prompt,
                                 });
@@ -990,7 +1227,11 @@ impl MissionWorkspace {
                     }
                     Err(error) => {
                         if let Some(prompt) = fallback {
+                            let offer_id = this.next_restore_offer_id();
                             this.restore_fallback = Some(MissionRestoreFallback {
+                                offer_id,
+                                target: this.client.target.clone(),
+                                mission_id: mission_id.clone(),
                                 slot_session_id: None,
                                 prompt,
                             });
@@ -1017,6 +1258,15 @@ impl MissionWorkspace {
             return;
         };
         if self.lifecycle_busy() || self.secondary_state(cx).secondary {
+            return;
+        }
+        if self.client.is_remote()
+            && self.client.supports_worktree_archive()
+            && let Some(shell) = self.shell.upgrade()
+        {
+            shell.update(cx, |root, cx| {
+                root.request_archive_mission(mission_id, window, cx);
+            });
             return;
         }
         if !self.client.is_remote()

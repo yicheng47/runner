@@ -815,9 +815,16 @@ impl MissionWorkspace {
             .restore_fallback
             .as_ref()
             .filter(|_| !self.app_store.read(cx).daemon_disconnected)
+            .filter(|fallback| {
+                fallback.target == self.client.target
+                    && self.mission_id.as_deref() == Some(fallback.mission_id.as_str())
+            })
         {
             let restore_workspace = cx.entity();
             let dismiss_workspace = cx.entity();
+            let offer_id = fallback.offer_id;
+            let offer_target = fallback.target.clone();
+            let offer_mission_id = fallback.mission_id.clone();
             let slot_session_id = fallback.slot_session_id.clone();
             let busy = self.resuming
                 || slot_session_id
@@ -829,15 +836,18 @@ impl MissionWorkspace {
                     &fallback.prompt,
                     busy,
                     move |window, cx| {
+                        let target = offer_target.clone();
+                        let mission_id = offer_mission_id.clone();
                         let slot_id = slot_session_id.clone();
                         restore_workspace.update(cx, |this, cx| {
-                            this.confirm_mission_restore_in_main(slot_id, window, cx);
+                            this.confirm_mission_restore_in_main_offer(
+                                offer_id, target, mission_id, slot_id, window, cx,
+                            );
                         });
                     },
                     move |_, cx| {
                         dismiss_workspace.update(cx, |this, cx| {
-                            this.restore_fallback = None;
-                            cx.notify();
+                            this.dismiss_mission_restore_fallback_offer(offer_id, cx);
                         });
                     },
                 ),

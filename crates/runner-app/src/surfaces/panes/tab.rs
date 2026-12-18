@@ -344,10 +344,11 @@ impl NativeRoot {
             });
 
         let layout_opt = self.front_page_layout().cloned();
+        let current_target = self.front_page_client(cx);
         let restore_fallback_banner = self
             .chat_restore_fallback
             .as_ref()
-            .filter(|_| self.remote_client.is_local())
+            .filter(|fallback| fallback.target == current_target.target && current_target.valid())
             .filter(|_| !self.app_store.read(cx).daemon_disconnected)
             .filter(|fallback| {
                 layout_opt.as_ref().is_some_and(|layout| {
@@ -359,19 +360,28 @@ impl NativeRoot {
             .map(|fallback| {
                 let confirm_root = cx.entity();
                 let dismiss_root = cx.entity();
+                let offer_id = fallback.offer_id;
+                let offer_target = fallback.target.clone();
+                let offer_pane = fallback.pane_id.clone();
+                let offer_session = fallback.session_id.clone();
                 let busy = self.chat_lifecycle.has_transition(&fallback.session_id);
                 crate::surfaces::worktree_restore::render_restore_fallback_banner(
                     "chat",
                     &fallback.prompt,
                     busy,
                     move |window, cx| {
+                        let target = offer_target.clone();
+                        let pane_id = offer_pane.clone();
+                        let session_id = offer_session.clone();
                         confirm_root.update(cx, |this, cx| {
-                            this.confirm_chat_restore_in_main(window, cx);
+                            this.confirm_chat_restore_in_main_offer(
+                                offer_id, target, pane_id, session_id, window, cx,
+                            );
                         });
                     },
                     move |_, cx| {
                         dismiss_root.update(cx, |this, cx| {
-                            this.dismiss_chat_restore_fallback(cx);
+                            this.dismiss_chat_restore_fallback_offer(offer_id, cx);
                         });
                     },
                 )

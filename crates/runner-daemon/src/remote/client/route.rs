@@ -2331,7 +2331,7 @@ fn required_worktree_features(message: &c::ClientMessage) -> &'static [&'static 
         c::ActionRequest::WorktreeBranches { .. } => &["worktreeBranches"],
         c::ActionRequest::WorktreeCheck { .. } => &["worktreeCheck"],
         c::ActionRequest::WorktreeArchivePreview { .. } => &["worktreeArchivePreview"],
-        c::ActionRequest::WorktreeRemove { .. } => &["worktreeRemove"],
+        c::ActionRequest::WorktreeRemove { .. } => &["worktreeArchivePreview", "worktreeRemove"],
         c::ActionRequest::StartChat {
             worktree: Some(_), ..
         } => &["startChat", "worktreeStart"],

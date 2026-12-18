@@ -374,6 +374,9 @@ pub(crate) struct MissionRenameModal {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MissionRestoreFallback {
+    pub(crate) offer_id: u64,
+    pub(crate) target: super::front_page::FrontPageTarget,
+    pub(crate) mission_id: String,
     pub(crate) slot_session_id: Option<String>,
     pub(crate) prompt: crate::surfaces::worktree_restore::RestoreFallbackPrompt,
 }
@@ -452,6 +455,7 @@ pub(crate) struct MissionWorkspace {
     last_render_attach_error: Option<String>,
     warning: Option<crate::i18n::Text>,
     pub(crate) restore_fallback: Option<MissionRestoreFallback>,
+    pub(super) restore_fallback_seq: u64,
     active_tab: MissionTab,
     open_tabs: Vec<String>,
     last_measured_terminal_size: Option<CachedTerminalSize>,

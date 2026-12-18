@@ -2880,3 +2880,31 @@ async fn disconnect_during_worktree_remove_does_not_replay_write_on_reconnect() 
         "dropped worktreeRemove write must never replay on reconnect"
     );
 }
+
+#[tokio::test]
+async fn worktree_remove_requires_both_preview_and_remove_capabilities_at_route_level() {
+    for omitted in ["worktreeArchivePreview", "worktreeRemove"] {
+        let features: Vec<&'static str> = crate::companion::FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != omitted)
+            .collect();
+        let host = Host::with_features(&features).await;
+        let err = host
+            .request_raw(json!({
+                "type": "worktreeRemove",
+                "mainCheckout": "/tmp/repo",
+                "path": "/tmp/repo/.worktrees/feat-a",
+                "branch": "feat/a"
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.to_lowercase().contains("update")
+                || err.message.to_lowercase().contains("support")
+                || err.message.to_lowercase().contains("unavailable"),
+            "omitting {omitted} must block worktreeRemove before send: {}",
+            err.message
+        );
+    }
+}

@@ -140,9 +140,10 @@ impl RemoteClient {
                     entry.computer == *computer && entry.sessions.iter().any(|item| item == id)
                 })
         }) || missions.iter().any(|id| {
-            self.pending_archives.iter().any(|entry| {
-                entry.computer == *computer && entry.missions.iter().any(|item| item == id)
-            })
+            sidebar.mission_archiving(id)
+                || self.pending_archives.iter().any(|entry| {
+                    entry.computer == *computer && entry.missions.iter().any(|item| item == id)
+                })
         })
     }
 
@@ -152,7 +153,9 @@ impl RemoteClient {
         missions: &[String],
         cx: &mut Context<NativeRoot>,
     ) -> Option<u64> {
-        if sessions.is_empty() || self.has_pending_archive(sessions, missions, cx) {
+        if (sessions.is_empty() && missions.is_empty())
+            || self.has_pending_archive(sessions, missions, cx)
+        {
             return None;
         }
         let remote = self.workspace.as_mut()?;
