@@ -630,6 +630,7 @@ impl MissionWorkspace {
                                 focus.defer_restore(this, window, cx);
                             }
                         }
+                        false
                     },
                     cx,
                 ) else {

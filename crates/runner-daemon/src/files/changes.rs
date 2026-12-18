@@ -269,12 +269,47 @@ pub fn changes_commits(core: &AppCore, root: &Path, base: Option<&str>) -> Resul
 /// Lists local branches and remote-tracking branches grouped by remote, without `HEAD` symrefs.
 pub fn changes_branches(core: &AppCore, root: &Path) -> Result<ChangesBranches> {
     let (git, repo) = resolve_checkout(core, root)?;
-    let configured_remotes = list_remotes(&git, &repo.top)?;
+    changes_branches_for_repo(&git, &repo)
+}
+
+pub(crate) fn changes_branches_bounded(
+    files: &FilesService,
+    root: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<ChangesBranches> {
+    let git_lookup = files.git_lookup();
+    let root_owned = root.to_path_buf();
+    files
+        .path_lookup
+        .run_with_deadline(root, deadline, move |budget| {
+            let op_deadline = std::time::Instant::now() + budget;
+            if let Err(error) = fs::check_root(&root_owned) {
+                return Err(Error::worktree(
+                    runner_core::protocol::WorktreeError::invalid_input(),
+                    error.to_string(),
+                ));
+            }
+            let git = git_lookup
+                .find()
+                .ok_or_else(|| Error::msg("git is not on PATH"))?
+                .with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
+            let Some(repo) = git.try_rev_parse(&root_owned)? else {
+                return Err(Error::worktree(
+                    runner_core::protocol::WorktreeError::invalid_input(),
+                    format!("{} is not inside a git checkout", root_owned.display()),
+                ));
+            };
+            changes_branches_for_repo(&git, &repo)
+        })
+}
+
+fn changes_branches_for_repo(git: &Git, repo: &RepoPaths) -> Result<ChangesBranches> {
+    let configured_remotes = list_remotes(git, &repo.top)?;
     let mut remotes_by_len = configured_remotes;
     remotes_by_len.sort_by_key(|b| std::cmp::Reverse(b.len()));
 
     let raw = run_git(
-        &git,
+        git,
         &repo.top,
         &[
             "for-each-ref",

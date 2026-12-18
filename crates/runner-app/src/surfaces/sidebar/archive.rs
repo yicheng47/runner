@@ -321,20 +321,52 @@ impl NativeRoot {
                 .remote_client
                 .archive_targets(vec![session_id.to_owned()]);
             if session_ids.len() > 1 {
-                self.request_archive_all(None, session_ids, ArchiveAllSource::Chat, window, cx);
+                self.request_archive_all(
+                    Some(tab_id),
+                    session_ids,
+                    ArchiveAllSource::Chat,
+                    window,
+                    cx,
+                );
                 return;
             }
-            if !self.linked_missions_for_chats(&session_ids, cx).is_empty() {
-                TerminalCloseConfirm::open(
-                    &mut self.panes.close_confirm,
+            let has_linked = !self.linked_missions_for_chats(&session_ids, cx).is_empty();
+            let supports_wt = self.front_page_client(cx).supports_worktree_archive();
+            if has_linked {
+                let target = TerminalCloseTarget::ArchiveChatPane {
+                    session_id: session_id.to_owned(),
+                    close: pane_close,
+                };
+                if supports_wt {
+                    self.open_remote_archive_confirm_async(target, &session_ids, &[], window, cx);
+                } else {
+                    TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
+                    cx.notify();
+                }
+            } else if supports_wt {
+                let fallback_sessions = session_ids.clone();
+                let fallback_close = pane_close.clone();
+                self.request_remote_archive_with_preview(
+                    format!("session:{session_id}"),
                     TerminalCloseTarget::ArchiveChatPane {
                         session_id: session_id.to_owned(),
                         close: pane_close,
                     },
+                    None,
+                    session_ids,
+                    Vec::new(),
+                    move |this, window, cx| {
+                        this.archive_workspace_sessions(
+                            fallback_sessions,
+                            ArchiveAllSource::Chat,
+                            Some(fallback_close),
+                            window,
+                            cx,
+                        );
+                    },
                     window,
                     cx,
                 );
-                cx.notify();
             } else {
                 self.archive_workspace_sessions(
                     session_ids,
@@ -412,6 +444,30 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.archive_workspace_sessions_with_cleanup(
+            session_ids,
+            source,
+            pane_close,
+            worktree_removals,
+            None,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn archive_workspace_sessions_with_cleanup(
+        &mut self,
+        session_ids: Vec<String>,
+        source: ArchiveAllSource,
+        pane_close: Option<PendingPaneClose>,
+        worktree_removals: Vec<WorktreeToRemove>,
+        remote_cleanup: Option<RemoteArchiveCleanup>,
+        force_with_missions: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if session_ids.iter().any(|id| {
             self.launcher_session_pending(id, cx) || self.sidebar_archiving_session(id, cx)
         }) {
@@ -475,9 +531,14 @@ impl NativeRoot {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let Some((action, operation)) =
-            WorkspaceAction::archive(self, session_ids, local_plan, pane_close.clone(), cx)
-        else {
+        let Some((action, operation)) = WorkspaceAction::archive_with_options(
+            self,
+            session_ids,
+            local_plan,
+            pane_close.clone(),
+            force_with_missions,
+            cx,
+        ) else {
             if let Some(close) = pane_close {
                 self.panes
                     .take_pending_close_ghost(&PaneKey::new(&close.tab_id, &close.pane_id));
@@ -504,6 +565,38 @@ impl NativeRoot {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |root, window, cx| {
+                let ready_remote_cleanup =
+                    if let (Ok(done), Some(cleanup)) = (&result, remote_cleanup) {
+                        let removed_set: std::collections::BTreeSet<&str> =
+                            done.removed.iter().map(String::as_str).collect();
+                        let expected_sessions: std::collections::BTreeSet<&str> = cleanup
+                            .expected_sessions
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        let complete_archive = done.error.is_none()
+                            && !expected_sessions.is_empty()
+                            && done.planned == cleanup.expected_sessions.len()
+                            && done.removed.len() == done.planned
+                            && removed_set == expected_sessions
+                            && done.verified_archived_missions;
+                        let actual_links: std::collections::BTreeSet<&str> =
+                            done.archived_missions.iter().map(String::as_str).collect();
+                        let expected_links: std::collections::BTreeSet<&str> = cleanup
+                            .expected_linked_missions
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        (complete_archive
+                            && actual_links == expected_links
+                            && !cleanup.worktrees.is_empty()
+                            && cleanup.client.valid()
+                            && cleanup.client.supports_worktree_archive()
+                            && root.front_page_client(cx).target == cleanup.client.target)
+                            .then_some(cleanup)
+                    } else {
+                        None
+                    };
                 let Some(result) = WorkspaceAction::complete_observed(
                     root,
                     action,
@@ -517,6 +610,13 @@ impl NativeRoot {
                                 } else {
                                     root.panes.clear_pending_close_focus_if(token);
                                 }
+                            }
+                            if succeeded && let Some(cleanup) = ready_remote_cleanup {
+                                root.remove_checked_remote_worktrees(
+                                    cleanup.client,
+                                    cleanup.worktrees,
+                                    cx,
+                                );
                             }
                         }
                     },
@@ -558,6 +658,78 @@ impl NativeRoot {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn execute_remote_archive_mission(
+        &mut self,
+        mission_id: &str,
+        remote_cleanup: Option<RemoteArchiveCleanup>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.front_page_client(cx);
+        if !client.is_remote() || !client.valid() {
+            return;
+        }
+        let mission_ids = vec![mission_id.to_owned()];
+        if self
+            .remote_client
+            .has_pending_archive(&[], &mission_ids, cx)
+        {
+            return;
+        }
+        let Some(mut action) =
+            WorkspaceAction::prepare(self, format!("mission:{mission_id}"), &["archive"], cx)
+        else {
+            return;
+        };
+        action.pending_archive = self
+            .remote_client
+            .begin_pending_archive(&[], &mission_ids, cx);
+        let archive_client = action.client.clone();
+        let archive_id = mission_id.to_owned();
+        let task = cx.background_spawn(async move {
+            archive_client
+                .archive_mission_state(archive_id)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |root, cx| {
+                let ready_cleanup = if result.is_ok()
+                    && let Some(cleanup) = remote_cleanup
+                    && !cleanup.worktrees.is_empty()
+                    && cleanup.client.valid()
+                    && cleanup.client.supports_worktree_archive()
+                    && root.front_page_client(cx).target == cleanup.client.target
+                {
+                    Some(cleanup)
+                } else {
+                    None
+                };
+                WorkspaceAction::complete_observed(
+                    root,
+                    action,
+                    result,
+                    |()| Default::default(),
+                    |root, client, succeeded, cx| {
+                        if client.is_remote()
+                            && succeeded
+                            && let Some(cleanup) = ready_cleanup
+                        {
+                            root.remove_checked_remote_worktrees(
+                                cleanup.client,
+                                cleanup.worktrees,
+                                cx,
+                            );
+                        }
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn execute_archive_mission(

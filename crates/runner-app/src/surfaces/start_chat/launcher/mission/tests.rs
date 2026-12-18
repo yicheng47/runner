@@ -394,6 +394,7 @@ impl runner_core::protocol::Transport for RefusedMissionStart {
                     runner_core::protocol::ClientError {
                         message: "bounded start failure".into(),
                         version_gate: self.1.clone(),
+                        worktree_error: None,
                     },
                 )),
             );

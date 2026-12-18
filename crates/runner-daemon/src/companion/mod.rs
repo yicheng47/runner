@@ -108,6 +108,14 @@ pub const FEATURES: &[&str] = &[
     "unlinkMission",
     "addMissionRole",
     "removeMissionRole",
+    "worktreeCheckout",
+    "worktreeList",
+    "worktreeBranches",
+    "worktreeCheck",
+    "worktreeStart",
+    "worktreeArchivePreview",
+    "worktreeRemove",
+    "worktreeRestore",
     "attach",
     "input",
     "takeControl",
@@ -1939,15 +1947,27 @@ impl Adapter {
     ) -> Result<(), &'static str> {
         self.push(match result {
             Ok(result) => HostMessage::Result(ResultMessage { id, result }),
-            Err(Failure(code, message, version_gate)) => HostMessage::Error(ErrorMessage {
-                version_gate: version_gate.clone(),
-                id: Some(id),
-                code,
-                message: version_gate
-                    .as_ref()
-                    .map_or_else(|| message.into(), ToString::to_string),
-                versions: None,
-            }),
+            Err(Failure(code, message, detail)) => {
+                let (version_gate, worktree_error, wire_message) = match detail {
+                    Some(core::FailureDetail::VersionGate(gate)) => {
+                        let text = gate.to_string();
+                        (Some(gate), None, text)
+                    }
+                    Some(core::FailureDetail::Worktree(err)) => {
+                        let text = err.safe_message();
+                        (None, Some(err), text)
+                    }
+                    None => (None, None, message.into()),
+                };
+                HostMessage::Error(ErrorMessage {
+                    version_gate,
+                    worktree_error,
+                    id: Some(id),
+                    code,
+                    message: wire_message,
+                    versions: None,
+                })
+            }
         })
     }
     pub async fn viewport(

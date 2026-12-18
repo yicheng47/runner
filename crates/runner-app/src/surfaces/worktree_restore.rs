@@ -3,8 +3,94 @@ use std::path::Path;
 use gpui::{AnyElement, IntoElement, SharedString, Window};
 use runner_app::ui::{Button, ButtonSize, ButtonVariant, InlineAlert, Tone, WorkspaceBanner};
 use runner_core::app_paths::is_existing_dir;
-use runner_core::protocol::worktree::{MissingWorktreeBranchState, WorktreeCheckout};
-use runner_core::protocol::DaemonClient;
+use runner_core::protocol::worktree::{
+    MissingWorktreeBranchState, WorktreeCheckout, WorktreeError, WorktreeErrorKind,
+};
+use runner_core::protocol::{ClientError, DaemonClient};
+
+pub(crate) fn format_remote_worktree_error(error: &ClientError) -> String {
+    match error.worktree_error() {
+        Some(wt_err) => format_typed_worktree_error(wt_err, &error.message),
+        None => error.message.clone(),
+    }
+}
+
+pub(crate) fn format_remote_remove_worktree_error(error: &WorktreeError, fallback: &str) -> String {
+    match &error.kind {
+        WorktreeErrorKind::StaleTarget => {
+            crate::i18n::text("worktree.error.remove_stale_target").to_owned()
+        }
+        _ => format_typed_worktree_error(error, fallback),
+    }
+}
+
+pub(crate) fn format_typed_worktree_error(error: &WorktreeError, fallback: &str) -> String {
+    match &error.kind {
+        WorktreeErrorKind::BranchGone => crate::i18n::text("worktree.error.branch_gone").to_owned(),
+        WorktreeErrorKind::BranchAmbiguous if !error.candidate_branches.is_empty() => {
+            crate::i18n::tf(
+                "worktree.error.branch_ambiguous",
+                &[("branches", error.candidate_branches.join(", "))],
+            )
+        }
+        WorktreeErrorKind::BranchAmbiguous => {
+            crate::i18n::text("worktree.error.recreate_failed").to_owned()
+        }
+        WorktreeErrorKind::RecreateFailed => {
+            crate::i18n::text("worktree.error.recreate_failed").to_owned()
+        }
+        WorktreeErrorKind::CheckoutReappeared => {
+            crate::i18n::text("worktree.error.checkout_reappeared").to_owned()
+        }
+        WorktreeErrorKind::SiblingBusy => {
+            crate::i18n::text("worktree.error.sibling_busy").to_owned()
+        }
+        WorktreeErrorKind::InvalidInput => {
+            crate::i18n::text("worktree.error.invalid_input").to_owned()
+        }
+        WorktreeErrorKind::Occupied => crate::i18n::text("worktree.error.occupied").to_owned(),
+        WorktreeErrorKind::Dirty => crate::i18n::text("worktree.error.dirty").to_owned(),
+        WorktreeErrorKind::StaleTarget => {
+            crate::i18n::text("worktree.error.stale_target").to_owned()
+        }
+        WorktreeErrorKind::Unrecognized(_) => fallback.to_owned(),
+    }
+}
+
+/// Classifies a remote resume failure solely from the host's typed `worktreeError`
+/// payload (never by parsing translated text). Only `branchGone`, `branchAmbiguous`,
+/// and `recreateFailed` offer **Restore in main checkout**, and only when the host
+/// advertises `worktreeRestore`.
+pub(crate) fn classify_remote_restore_failure(
+    error: &ClientError,
+    supports_restore: bool,
+) -> Option<RestoreFallbackPrompt> {
+    if !supports_restore {
+        return None;
+    }
+    let wt_err = error.worktree_error()?;
+    let message = match &wt_err.kind {
+        WorktreeErrorKind::BranchGone => crate::i18n::message("restore.branch_gone"),
+        WorktreeErrorKind::BranchAmbiguous if !wt_err.candidate_branches.is_empty() => {
+            crate::i18n::messagef(
+                "restore.branch_ambiguous",
+                &[("branches", wt_err.candidate_branches.join(", "))],
+            )
+        }
+        WorktreeErrorKind::RecreateFailed => {
+            crate::i18n::message("restore.remote_recreate_failed_fallback")
+        }
+        WorktreeErrorKind::BranchAmbiguous
+        | WorktreeErrorKind::CheckoutReappeared
+        | WorktreeErrorKind::SiblingBusy
+        | WorktreeErrorKind::InvalidInput
+        | WorktreeErrorKind::Occupied
+        | WorktreeErrorKind::Dirty
+        | WorktreeErrorKind::StaleTarget
+        | WorktreeErrorKind::Unrecognized(_) => return None,
+    };
+    Some(RestoreFallbackPrompt { message })
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RestoreFallbackPrompt {
@@ -564,6 +650,834 @@ mod tests {
                     )) == norm_repo;
             });
             moved
+        });
+    }
+
+    fn remote_worktree_error(kind: WorktreeError) -> ClientError {
+        ClientError {
+            message: "raw host message".into(),
+            version_gate: None,
+            worktree_error: Some(Box::new(kind)),
+        }
+    }
+
+    #[test]
+    fn remote_chat_resume_recovery_covers_typed_errors_cancel_downgrade_and_legacy_host() {
+        use crate::surfaces::remote_client::tests::{
+            action_trace, add_window, choose_host, enable_front_page, enable_worktrees, fixture,
+        };
+        use gpui::{TestAppContext, VisualTestContext};
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        runner_app::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+            let chat_overview = || -> runner_core::companion::Overview {
+                serde_json::from_value(serde_json::json!({
+                    "projects": [],
+                    "tabs": [{
+                        "id": "tab-1",
+                        "project": null,
+                        "name": "Chat",
+                        "pinned": false,
+                        "panes": {"session": "s-chat"},
+                        "shells": []
+                    }],
+                    "missions": [],
+                    "sessions": {
+                        "s-chat": {
+                            "kind": "chat",
+                            "title": "Remote chat",
+                            "runtime": "codex",
+                            "cwd": r"C:\Users\dev\repo\.worktrees\feat-gone",
+                            "status": "stopped",
+                            "unread": false
+                        }
+                    }
+                }))
+                .unwrap()
+            };
+
+            // 1. Legacy host (no `worktreeRestore`): BranchGone never offers Restore in main checkout.
+            {
+                let temp = tempfile::tempdir().unwrap();
+                let mut cx = TestAppContext::single();
+                let (store, fake, _) = fixture(&mut cx, temp.path());
+                enable_front_page(&fake);
+                fake.set_overview(chat_overview());
+                let window = add_window(&mut cx, &store, temp.path(), "remote-restore-legacy");
+                window.update(&mut cx, choose_host).unwrap();
+                cx.run_until_parked();
+
+                fake.queue_result(
+                    "resume",
+                    Err(remote_worktree_error(WorktreeError::branch_gone())),
+                );
+                window
+                    .update(&mut cx, |root, window, cx| {
+                        let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                        root.resume_chat(&pane_id, "s-chat", window, cx);
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                window
+                    .read_with(&cx, |root, _| {
+                        assert!(
+                            root.chat_restore_fallback.is_none(),
+                            "legacy host without worktreeRestore must never offer restore fallback"
+                        );
+                    })
+                    .unwrap();
+            }
+
+            // 2. Capable host: text-only message without typed `worktreeError` never offers fallback;
+            //    typed BranchGone / BranchAmbiguous / RecreateFailed offer banner; Cancel sends nothing;
+            //    CheckoutReappeared & SiblingBusy never auto-retry and refresh on CheckoutReappeared;
+            //    downgrade before click refuses locally; restoreInMain: true succeeds cleanly.
+            {
+                let temp = tempfile::tempdir().unwrap();
+                let mut cx = TestAppContext::single();
+                let (store, fake, _) = fixture(&mut cx, temp.path());
+                enable_worktrees(&fake);
+                fake.set_overview(chat_overview());
+                let window = add_window(&mut cx, &store, temp.path(), "remote-restore-chat");
+                window.update(&mut cx, choose_host).unwrap();
+                cx.run_until_parked();
+                let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                visual.run_until_parked();
+
+                // Plain text matching local regex without typed `worktreeError`: NEVER parsed on remote!
+                fake.queue_result(
+                    "resume",
+                    Err(ClientError::msg(
+                        "cannot recreate missing worktree /x: branch no longer exists",
+                    )),
+                );
+                window
+                    .update(&mut visual, |root, window, cx| {
+                        let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                        root.resume_chat(&pane_id, "s-chat", window, cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                window
+                    .read_with(&visual, |root, _| {
+                        assert!(
+                            root.chat_restore_fallback.is_none(),
+                            "remote resume must never parse translated/text errors"
+                        );
+                    })
+                    .unwrap();
+
+                // Typed BranchGone -> offers banner with Claude history warning; Cancel leaves paths unchanged.
+                fake.queue_result(
+                    "resume",
+                    Err(remote_worktree_error(WorktreeError::branch_gone())),
+                );
+                window
+                    .update(&mut visual, |root, window, cx| {
+                        let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                        root.resume_chat(&pane_id, "s-chat", window, cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_some());
+                window
+                    .read_with(&visual, |root, _| {
+                        let fb = root.chat_restore_fallback.as_ref().unwrap();
+                        assert!(fb.prompt.message.resolve().contains("Claude"));
+                    })
+                    .unwrap();
+                let resumes_before_cancel = fake.request_count("resume");
+                window
+                    .update(&mut visual, |root, _, cx| {
+                        root.dismiss_chat_restore_fallback(cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                assert_eq!(fake.request_count("resume"), resumes_before_cancel);
+                assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_none());
+
+                // Typed BranchAmbiguous -> lists candidate branches; deliberate click sends restoreInMain: true;
+                // host CheckoutReappeared dismisses banner, refreshes host overview, and never auto-retries.
+                fake.queue_result(
+                    "resume",
+                    Err(remote_worktree_error(WorktreeError::branch_ambiguous(
+                        vec!["feat/a-b".into(), "feat/a/b".into()],
+                    ))),
+                );
+                window
+                    .update(&mut visual, |root, window, cx| {
+                        let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                        root.resume_chat(&pane_id, "s-chat", window, cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                window
+                    .read_with(&visual, |root, _| {
+                        let text = root
+                            .chat_restore_fallback
+                            .as_ref()
+                            .unwrap()
+                            .prompt
+                            .message
+                            .resolve();
+                        assert!(
+                            text.contains("feat/a-b") && text.contains("feat/a/b"),
+                            "{text}"
+                        );
+                    })
+                    .unwrap();
+                let overviews_before = fake.overview_call_count();
+                let resumes_before = fake.request_count("resume");
+                fake.queue_result(
+                    "resume",
+                    Err(remote_worktree_error(WorktreeError::checkout_reappeared())),
+                );
+                window
+                    .update(&mut visual, |root, window, cx| {
+                        root.confirm_chat_restore_in_main(window, cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                let resumes = action_trace(&fake, "resume");
+                assert_eq!(
+                    resumes.len(),
+                    resumes_before + 1,
+                    "CheckoutReappeared must not auto-retry"
+                );
+                assert_eq!(resumes.last().unwrap()["restoreInMain"], true);
+                assert!(
+                    fake.overview_call_count() > overviews_before,
+                    "CheckoutReappeared must refresh remote overview for normal resume"
+                );
+                window
+                    .read_with(&visual, |root, _| {
+                        assert!(root.chat_restore_fallback.is_none());
+                    })
+                    .unwrap();
+
+                // Typed RecreateFailed -> offers banner; SiblingBusy on confirm shows error without auto-retry.
+                fake.queue_result(
+                    "resume",
+                    Err(remote_worktree_error(WorktreeError::recreate_failed())),
+                );
+                window
+                    .update(&mut visual, |root, window, cx| {
+                        let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                        root.resume_chat(&pane_id, "s-chat", window, cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_some());
+                let resumes_before_busy = fake.request_count("resume");
+                fake.queue_result(
+                    "resume",
+                    Err(remote_worktree_error(WorktreeError::sibling_busy())),
+                );
+                window
+                    .update(&mut visual, |root, window, cx| {
+                        root.confirm_chat_restore_in_main(window, cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                assert_eq!(fake.request_count("resume"), resumes_before_busy + 1);
+                window
+                    .read_with(&visual, |root, _| {
+                        assert!(root.chat_restore_fallback.is_none());
+                    })
+                    .unwrap();
+
+                // Downgrade before click: `worktreeRestore` disappears -> refuses locally, zero `resume` sent!
+                fake.queue_result(
+                    "resume",
+                    Err(remote_worktree_error(WorktreeError::branch_gone())),
+                );
+                window
+                    .update(&mut visual, |root, window, cx| {
+                        let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                        root.resume_chat(&pane_id, "s-chat", window, cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_some());
+                let resumes_before_downgrade = fake.request_count("resume");
+                fake.without_features(&["worktreeRestore"]);
+                window
+                    .update(&mut visual, |root, window, cx| {
+                        root.front_page_client(cx).discover().unwrap();
+                        root.confirm_chat_restore_in_main(window, cx);
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                assert_eq!(
+                    fake.request_count("resume"),
+                    resumes_before_downgrade,
+                    "downgraded host must never silently drop restoreInMain"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn remote_mission_and_slot_resume_recovery_covers_member_whole_and_zero_member_missions() {
+        use crate::surfaces::remote_client::{
+            tests::{action_trace, add_window, choose_host, enable_worktrees, fixture},
+            RemoteItem,
+        };
+        use gpui::{TestAppContext, VisualTestContext};
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        runner_app::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+            let overview: runner_core::companion::Overview =
+                serde_json::from_value(serde_json::json!({
+                    "projects": [],
+                    "tabs": [{
+                        "id": "tab-1",
+                        "project": null,
+                        "name": "Tab",
+                        "pinned": false,
+                        "panes": {"session": null},
+                        "shells": []
+                    }],
+                    "missions": [
+                        {
+                            "id": "m-remote",
+                            "project": null,
+                            "title": "Remote mission",
+                            "crew": "Duo",
+                            "state": "running",
+                            "pinned": false,
+                            "members": [{"handle": "coder", "session": "m-slot", "lead": true}],
+                            "asks": [],
+                            "shells": []
+                        },
+                        {
+                            "id": "m-zero",
+                            "project": null,
+                            "title": "Zero mission",
+                            "crew": "Duo",
+                            "state": "running",
+                            "pinned": false,
+                            "members": [],
+                            "asks": [],
+                            "shells": []
+                        }
+                    ],
+                    "sessions": {
+                        "m-slot": {
+                            "kind": "missionSlot",
+                            "title": "Coder",
+                            "runtime": "codex",
+                            "cwd": r"C:\Users\dev\repo\.worktrees\feat-m",
+                            "status": "stopped",
+                            "unread": false
+                        }
+                    }
+                }))
+                .unwrap();
+
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, _) = fixture(&mut cx, temp.path());
+            enable_worktrees(&fake);
+            fake.set_overview(overview.clone());
+            let window = add_window(&mut cx, &store, temp.path(), "remote-restore-mission");
+            window.update(&mut cx, choose_host).unwrap();
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |root, _, cx| {
+                    root.select_remote_item(RemoteItem::Mission("m-remote".into()), cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            visual.run_until_parked();
+
+            let ws = window
+                .read_with(&visual, |root, _| {
+                    root.remote_client.remote_mission_workspace().unwrap()
+                })
+                .unwrap();
+
+            // 1. Individual member resume -> typed BranchGone -> banner with slot_session_id ->
+            //    confirm sends `resume` (not `resumeMission`) with `restoreInMain: true`!
+            fake.queue_result(
+                "resume",
+                Err(remote_worktree_error(WorktreeError::branch_gone())),
+            );
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.act_on_slot(
+                            "m-slot",
+                            runner_app::ui::SessionControlKind::Resume,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            ws.read_with(&visual, |ws, _| {
+                assert_eq!(
+                    ws.restore_fallback
+                        .as_ref()
+                        .and_then(|fb| fb.slot_session_id.as_deref()),
+                    Some("m-slot")
+                );
+            });
+            let overviews_before_slot = fake.overview_call_count();
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.confirm_mission_restore_in_main(Some("m-slot".into()), window, cx);
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let resumes = action_trace(&fake, "resume");
+            assert_eq!(resumes.len(), 2);
+            assert!(
+                resumes[0].get("restoreInMain").is_none(),
+                "unused restoreInMain must be omitted on normal resume: {:?}",
+                resumes[0]
+            );
+            assert_eq!(resumes[1]["restoreInMain"], true);
+            assert!(fake.overview_call_count() > overviews_before_slot);
+
+            // 2. Whole-mission resume -> typed BranchAmbiguous -> banner with slot_session_id: None ->
+            //    confirm sends `resumeMission` with `restoreInMain: true`; CheckoutReappeared refreshes!
+            fake.queue_result(
+                "resumeMission",
+                Err(remote_worktree_error(WorktreeError::branch_ambiguous(
+                    vec!["feat/x-y".into(), "feat/x/y".into()],
+                ))),
+            );
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| ws.resume_open_mission(window, cx));
+                })
+                .unwrap();
+            visual.run_until_parked();
+            ws.read_with(&visual, |ws, _| {
+                let fb = ws.restore_fallback.as_ref().unwrap();
+                assert_eq!(fb.slot_session_id, None);
+                assert!(fb.prompt.message.resolve().contains("feat/x-y"));
+            });
+            let overviews_before_m = fake.overview_call_count();
+            fake.queue_result(
+                "resumeMission",
+                Err(remote_worktree_error(WorktreeError::checkout_reappeared())),
+            );
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.confirm_mission_restore_in_main(None, window, cx);
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let m_resumes = action_trace(&fake, "resumeMission");
+            assert_eq!(m_resumes.len(), 2);
+            assert_eq!(m_resumes[1]["restoreInMain"], true);
+            assert!(fake.overview_call_count() > overviews_before_m);
+            ws.read_with(&visual, |ws, _| assert!(ws.restore_fallback.is_none()));
+
+            // 3. Zero-member mission: resume_open_mission fails with BranchGone -> confirm sends
+            //    `resumeMission` with `restoreInMain: true` and succeeds!
+            window
+                .update(&mut visual, |root, _, cx| {
+                    root.select_remote_item(RemoteItem::Mission("m-zero".into()), cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            fake.queue_result(
+                "resumeMission",
+                Err(remote_worktree_error(WorktreeError::branch_gone())),
+            );
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| ws.resume_open_mission(window, cx));
+                })
+                .unwrap();
+            visual.run_until_parked();
+            ws.read_with(&visual, |ws, _| assert!(ws.restore_fallback.is_some()));
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.confirm_mission_restore_in_main(None, window, cx);
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let m_resumes = action_trace(&fake, "resumeMission");
+            assert_eq!(m_resumes.last().unwrap()["mission"], "m-zero");
+            assert_eq!(m_resumes.last().unwrap()["restoreInMain"], true);
+            ws.read_with(&visual, |ws, _| assert!(ws.restore_fallback.is_none()));
+        });
+    }
+
+    #[test]
+    fn remote_sidebar_mission_resume_empty_ambiguous_stale_offers_and_unrelated_errors() {
+        use crate::surfaces::remote_client::{
+            tests::{action_trace, add_window, choose_host, enable_worktrees, fixture},
+            RemoteItem,
+        };
+        use gpui::{TestAppContext, VisualTestContext};
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        runner_app::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+            // Finding #7a: BranchAmbiguous with empty candidateBranches must not offer relocation.
+            assert!(
+                classify_remote_restore_failure(
+                    &remote_worktree_error(WorktreeError::branch_ambiguous(Vec::new())),
+                    true,
+                )
+                .is_none(),
+                "BranchAmbiguous without candidate branch names must not offer Restore in main checkout"
+            );
+
+            let overview: runner_core::companion::Overview =
+                serde_json::from_value(serde_json::json!({
+                    "projects": [],
+                    "tabs": [{
+                        "id": "tab-1",
+                        "project": null,
+                        "name": "Chat tab",
+                        "pinned": false,
+                        "panes": {"session": "s-chat"},
+                        "shells": []
+                    }],
+                    "missions": [
+                        {
+                            "id": "m-two",
+                            "project": null,
+                            "title": "Two-slot mission",
+                            "crew": "Duo",
+                            "state": "running",
+                            "pinned": false,
+                            "members": [
+                                {"handle": "coder", "session": "slot-a", "lead": true},
+                                {"handle": "reviewer", "session": "slot-b", "lead": false}
+                            ],
+                            "asks": [],
+                            "shells": []
+                        },
+                        {
+                            "id": "m-zero",
+                            "project": null,
+                            "title": "Zero-member stopped mission",
+                            "crew": "Duo",
+                            "state": "stopped",
+                            "pinned": false,
+                            "members": [],
+                            "asks": [],
+                            "shells": []
+                        }
+                    ],
+                    "sessions": {
+                        "s-chat": {
+                            "kind": "chat",
+                            "title": "Remote chat",
+                            "runtime": "codex",
+                            "cwd": r"C:\Users\dev\repo\.worktrees\feat-chat",
+                            "status": "stopped",
+                            "unread": false
+                        },
+                        "slot-a": {
+                            "kind": "missionSlot",
+                            "title": "Coder",
+                            "runtime": "codex",
+                            "cwd": r"C:\Users\dev\repo\.worktrees\feat-m",
+                            "status": "stopped",
+                            "unread": false
+                        },
+                        "slot-b": {
+                            "kind": "missionSlot",
+                            "title": "Reviewer",
+                            "runtime": "codex",
+                            "cwd": r"C:\Users\dev\repo\.worktrees\feat-m",
+                            "status": "working",
+                            "unread": false
+                        }
+                    }
+                }))
+                .unwrap();
+
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, _) = fixture(&mut cx, temp.path());
+            enable_worktrees(&fake);
+            fake.set_overview(overview.clone());
+            let window = add_window(&mut cx, &store, temp.path(), "remote-restore-delta");
+            window.update(&mut cx, choose_host).unwrap();
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            visual.run_until_parked();
+
+            // 1. Finding #7b (chat): stale chat restore callback after offer dismissed/replaced is ignored!
+            fake.queue_result(
+                "resume",
+                Err(remote_worktree_error(WorktreeError::branch_gone())),
+            );
+            window
+                .update(&mut visual, |root, window, cx| {
+                    let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                    root.resume_chat(&pane_id, "s-chat", window, cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let stale_chat_offer = window
+                .read_with(&visual, |root, _| {
+                    let fb = root.chat_restore_fallback.as_ref().unwrap();
+                    (
+                        fb.offer_id,
+                        fb.target.clone(),
+                        fb.pane_id.clone(),
+                        fb.session_id.clone(),
+                    )
+                })
+                .unwrap();
+            let resumes_before_stale = fake.request_count("resume");
+            window
+                .update(&mut visual, |root, window, cx| {
+                    root.dismiss_chat_restore_fallback_offer(stale_chat_offer.0, cx);
+                    // Fire the stale callback after dismissal: must send zero resume requests!
+                    root.confirm_chat_restore_in_main_offer(
+                        stale_chat_offer.0,
+                        stale_chat_offer.1,
+                        stale_chat_offer.2,
+                        stale_chat_offer.3,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            visual.run_until_parked();
+            assert_eq!(fake.request_count("resume"), resumes_before_stale);
+
+            // 2. Finding #6: SidebarMenuAction::ResumeMission on a stopped zero-member remote
+            //    mission opens the mission, preserves typed BranchGone, shows the Restore in main
+            //    checkout banner, supports Cancel, and sends restoreInMain: true on confirm!
+            fake.queue_result(
+                "resumeMission",
+                Err(remote_worktree_error(WorktreeError::branch_gone())),
+            );
+            let sidebar = window
+                .read_with(&visual, |root, _| {
+                    root.remote_client.workspace().unwrap().sidebar.clone()
+                })
+                .unwrap();
+            window
+                .update(&mut visual, |_, window, cx| {
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.test_resume_mission("m-zero".into(), window, cx);
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let ws = window
+                .read_with(&visual, |root, _| {
+                    root.remote_client.remote_mission_workspace().unwrap()
+                })
+                .unwrap();
+            assert!(
+                visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_some(),
+                "sidebar mission Resume must show Restore in main checkout banner on BranchGone"
+            );
+            let stale_mission_offer = ws.read_with(&visual, |ws, _| {
+                let fb = ws.restore_fallback.as_ref().unwrap();
+                assert_eq!(fb.mission_id, "m-zero");
+                assert_eq!(fb.slot_session_id, None);
+                (
+                    fb.offer_id,
+                    fb.target.clone(),
+                    fb.mission_id.clone(),
+                    fb.slot_session_id.clone(),
+                )
+            });
+            // Dismiss via offer id, then fire stale callback -> zero extra resumeMission!
+            let m_resumes_before_cancel = fake.request_count("resumeMission");
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.dismiss_mission_restore_fallback_offer(stale_mission_offer.0, cx);
+                        ws.confirm_mission_restore_in_main_offer(
+                            stale_mission_offer.0,
+                            stale_mission_offer.1,
+                            stale_mission_offer.2,
+                            stale_mission_offer.3,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            assert_eq!(fake.request_count("resumeMission"), m_resumes_before_cancel);
+
+            // Trigger sidebar Resume again -> push an unrelated full overview sync BEFORE
+            // confirming to prove a stopped whole-mission fallback survives ordinary syncs!
+            fake.queue_result(
+                "resumeMission",
+                Err(remote_worktree_error(WorktreeError::branch_gone())),
+            );
+            window
+                .update(&mut visual, |_, window, cx| {
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.test_resume_mission("m-zero".into(), window, cx);
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let resumes_before_sync = fake.request_count("resumeMission");
+            let mut synced_overview = overview.clone();
+            synced_overview.sessions.get_mut("s-chat").unwrap().title =
+                "Updated unrelated chat".into();
+            fake.set_overview(synced_overview);
+            visual.run_until_parked();
+            assert_eq!(
+                fake.request_count("resumeMission"),
+                resumes_before_sync,
+                "ordinary overview sync must not auto-retry resumeMission"
+            );
+            assert!(
+                visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_some(),
+                "stopped whole-mission Restore in main checkout banner must survive ordinary overview sync"
+            );
+            ws.read_with(&visual, |ws, _| {
+                let fb = ws
+                    .restore_fallback
+                    .as_ref()
+                    .expect("stopped whole-mission restore fallback must stay usable after sync");
+                assert_eq!(fb.mission_id, "m-zero");
+                assert_eq!(fb.slot_session_id, None);
+            });
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.confirm_mission_restore_in_main(None, window, cx);
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let m_resumes = action_trace(&fake, "resumeMission");
+            assert_eq!(m_resumes.len(), resumes_before_sync + 1);
+            assert_eq!(m_resumes.last().unwrap()["mission"], "m-zero");
+            assert_eq!(m_resumes.last().unwrap()["restoreInMain"], true);
+
+            // 2b. Finding #1: stale sidebar Resume for an archived/missing mission A when no tabs
+            //     exist and only stopped mission B remains must send ZERO resumeMission requests!
+            let no_tabs_only_b: runner_core::companion::Overview =
+                serde_json::from_value(serde_json::json!({
+                    "projects": [],
+                    "tabs": [],
+                    "missions": [
+                        {
+                            "id": "m-other-b",
+                            "project": null,
+                            "title": "Other stopped mission B",
+                            "crew": "Duo",
+                            "state": "stopped",
+                            "pinned": false,
+                            "members": [],
+                            "asks": [],
+                            "shells": []
+                        }
+                    ],
+                    "sessions": {}
+                }))
+                .unwrap();
+            fake.set_overview(no_tabs_only_b);
+            visual.run_until_parked();
+            let resumes_before_stale_sidebar = fake.request_count("resumeMission");
+            window
+                .update(&mut visual, |_, window, cx| {
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.test_resume_mission("m-stale-a".into(), window, cx);
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            assert_eq!(
+                fake.request_count("resumeMission"),
+                resumes_before_stale_sidebar,
+                "stale sidebar Resume for missing mission A must never resume fallback mission B"
+            );
+
+            // Restore original overview for slot-isolation checks below.
+            fake.set_overview(overview);
+            visual.run_until_parked();
+
+            // 3. Findings #7c & #7d: while `slot-a` has a restore fallback banner open,
+            //    stopping unrelated `slot-b` neither clears `slot-a`'s banner NOR suppresses
+            //    `slot-b`'s unrelated failure error!
+            window
+                .update(&mut visual, |root, _, cx| {
+                    root.select_remote_item(RemoteItem::Mission("m-two".into()), cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            fake.queue_result(
+                "resume",
+                Err(remote_worktree_error(WorktreeError::branch_gone())),
+            );
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.act_on_slot(
+                            "slot-a",
+                            runner_app::ui::SessionControlKind::Resume,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            ws.read_with(&visual, |ws, _| {
+                assert_eq!(
+                    ws.restore_fallback
+                        .as_ref()
+                        .and_then(|fb| fb.slot_session_id.as_deref()),
+                    Some("slot-a")
+                );
+            });
+            fake.queue_result("stop", Err(ClientError::msg("unrelated stop failure")));
+            window
+                .update(&mut visual, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.act_on_slot(
+                            "slot-b",
+                            runner_app::ui::SessionControlKind::Stop,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .unwrap();
+            visual.run_until_parked();
+            ws.read_with(&visual, |ws, _| {
+                assert_eq!(
+                    ws.restore_fallback
+                        .as_ref()
+                        .and_then(|fb| fb.slot_session_id.as_deref()),
+                    Some("slot-a"),
+                    "unrelated slot action must not clear another slot's restore fallback"
+                );
+            });
+            window
+                .read_with(&visual, |root, _| {
+                    let msg = root
+                        .toasts
+                        .active()
+                        .map(|t| t.message.as_str())
+                        .unwrap_or_default();
+                    assert!(
+                        msg.contains("unrelated stop failure"),
+                        "unrelated action error must NOT be suppressed while a restore fallback banner exists: {msg:?}"
+                    );
+                })
+                .unwrap();
         });
     }
 }

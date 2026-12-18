@@ -17,12 +17,15 @@ use crate::{events::AppEvent, repo, AppCore};
 pub(crate) const OVERVIEW_DEADLINE: Duration = Duration::from_secs(10);
 
 pub type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailureDetail {
+    VersionGate(runner_core::protocol::RuntimeVersionGate),
+    Worktree(runner_core::protocol::WorktreeError),
+}
+
 #[derive(Debug, Clone)]
-pub struct Failure(
-    pub ErrorCode,
-    pub &'static str,
-    pub Option<runner_core::protocol::RuntimeVersionGate>,
-);
+pub struct Failure(pub ErrorCode, pub &'static str, pub Option<FailureDetail>);
 
 pub struct Attachment {
     pub terminal: TerminalAttachment,

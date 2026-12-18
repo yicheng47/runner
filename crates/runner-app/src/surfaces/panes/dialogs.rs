@@ -259,6 +259,90 @@ fn render_linked_missions_note(missions: &[LinkedMissionArchiveItem]) -> AnyElem
 }
 
 impl NativeRoot {
+    fn linked_missions_for_confirm(
+        &self,
+        confirm: &TerminalCloseConfirm,
+        session_ids: &[String],
+        cx: &App,
+    ) -> Vec<LinkedMissionArchiveItem> {
+        if let Some(rp) = confirm
+            .remote_preview
+            .as_ref()
+            .filter(|rp| rp.status == RemoteArchivePreviewStatus::Verified)
+        {
+            return self.remote_linked_mission_items_from_ids(&rp.preview_linked_missions, cx);
+        }
+        self.linked_missions_for_chats(session_ids, cx)
+    }
+
+    fn remote_linked_mission_items_from_ids(
+        &self,
+        ids: &[String],
+        cx: &App,
+    ) -> Vec<LinkedMissionArchiveItem> {
+        let overview = self.remote_client.overview(cx);
+        let mut seen = HashSet::new();
+        ids.iter()
+            .filter(|id| seen.insert((*id).clone()))
+            .map(|id| {
+                if let Some(overview) = overview
+                    && let Some(mission) = overview.missions.iter().find(|m| m.id == *id)
+                {
+                    let live = mission.members.iter().any(|member| {
+                        overview
+                            .sessions
+                            .get(&member.session)
+                            .is_some_and(|session| {
+                                !matches!(
+                                    session.status.status.effective(),
+                                    runner_core::companion::Status::Stopped
+                                        | runner_core::companion::Status::Error
+                                )
+                            })
+                    });
+                    let phase = mission.phase.as_ref().and_then(|phase| phase.protocol());
+                    let running = live
+                        || (mission.state == runner_core::companion::MissionState::Running
+                            && mission.members.is_empty()
+                            && !matches!(
+                                phase,
+                                Some(
+                                    runner_core::protocol::mission::MissionPhase::Settled
+                                        | runner_core::protocol::mission::MissionPhase::Ended
+                                )
+                            ));
+                    let idle_state = if phase
+                        == Some(runner_core::protocol::mission::MissionPhase::Settled)
+                        || (phase.is_none()
+                            && mission.state == runner_core::companion::MissionState::Running)
+                    {
+                        LinkedMissionIdleState::Settled
+                    } else {
+                        LinkedMissionIdleState::Ended
+                    };
+                    let title = if mission.title.trim().is_empty() {
+                        mission.id.clone()
+                    } else {
+                        mission.title.clone()
+                    };
+                    LinkedMissionArchiveItem {
+                        id: mission.id.clone(),
+                        title,
+                        running,
+                        idle_state,
+                    }
+                } else {
+                    LinkedMissionArchiveItem {
+                        id: id.clone(),
+                        title: id.clone(),
+                        running: false,
+                        idle_state: LinkedMissionIdleState::Ended,
+                    }
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn render_terminal_close_confirm(&self, cx: &mut Context<Self>) -> AnyElement {
         let confirm = self
             .panes
@@ -271,7 +355,7 @@ impl NativeRoot {
                 confirmation_body,
                 ..
             } => {
-                let linked_missions = self.linked_missions_for_chats(session_ids, cx);
+                let linked_missions = self.linked_missions_for_confirm(confirm, session_ids, cx);
                 let mut chats = Vec::new();
                 let mut terminals = 0usize;
                 let mut running_chats = 0usize;
@@ -379,7 +463,7 @@ impl NativeRoot {
                     .as_ref()
                     .is_some_and(|entry| entry.status == SessionStatus::Running);
                 let linked_missions =
-                    self.linked_missions_for_chats(std::slice::from_ref(session_id), cx);
+                    self.linked_missions_for_confirm(confirm, std::slice::from_ref(session_id), cx);
                 let copy = if linked_missions.is_empty() {
                     ArchiveConfirmCopy {
                         title: crate::i18n::text("ui.archive_chat").to_owned(),
@@ -394,18 +478,44 @@ impl NativeRoot {
                 (copy, linked_missions, WorktreeCleanScope::Chat)
             }
             TerminalCloseTarget::ArchiveMission { mission_id } => {
-                let summary = self
-                    .app_store
-                    .read(cx)
-                    .missions
-                    .iter()
-                    .find(|summary| summary.mission.id == *mission_id);
-                let label = summary
-                    .map(|summary| summary.mission.title.as_str())
-                    .filter(|title| !title.trim().is_empty())
-                    .unwrap_or(mission_id.as_str())
-                    .to_owned();
-                let running = summary.is_some_and(|summary| summary.any_session_live);
+                let (label, running) = if self.remote_client.is_active() {
+                    if let Some(overview) = self.remote_client.overview(cx)
+                        && let Some(mission) =
+                            overview.missions.iter().find(|m| m.id == *mission_id)
+                    {
+                        let label = if mission.title.trim().is_empty() {
+                            mission_id.clone()
+                        } else {
+                            mission.title.clone()
+                        };
+                        let running = mission.members.iter().any(|member| {
+                            overview.sessions.get(&member.session).is_some_and(|s| {
+                                !matches!(
+                                    s.status.status.effective(),
+                                    runner_core::companion::Status::Stopped
+                                        | runner_core::companion::Status::Error
+                                )
+                            })
+                        });
+                        (label, running)
+                    } else {
+                        (mission_id.clone(), false)
+                    }
+                } else {
+                    let summary = self
+                        .app_store
+                        .read(cx)
+                        .missions
+                        .iter()
+                        .find(|summary| summary.mission.id == *mission_id);
+                    let label = summary
+                        .map(|summary| summary.mission.title.as_str())
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or(mission_id.as_str())
+                        .to_owned();
+                    let running = summary.is_some_and(|summary| summary.any_session_live);
+                    (label, running)
+                };
                 let copy = ArchiveConfirmCopy {
                     title: crate::i18n::text("ui.archive_mission").to_owned(),
                     body: if running {
@@ -424,8 +534,40 @@ impl NativeRoot {
                 (copy, Vec::new(), WorktreeCleanScope::Mission)
             }
         };
-        let worktree_note =
-            render_worktree_remove_options(&confirm.worktree_options, scope, cx.entity());
+        let remote_preview_busy = confirm
+            .remote_preview
+            .as_ref()
+            .is_some_and(|rp| rp.refreshing);
+        let confirm_disabled = confirm.remote_preview.as_ref().is_some_and(|rp| {
+            let client = self.front_page_client(cx);
+            rp.refreshing || !client.valid() || !client.features_discovered()
+        });
+        let worktree_note = render_worktree_remove_options(
+            &confirm.worktree_options,
+            scope,
+            remote_preview_busy,
+            cx.entity(),
+        );
+        let refreshed_notice = confirm
+            .remote_preview
+            .as_ref()
+            .filter(|rp| rp.refreshed_notice)
+            .map(|_| {
+                div()
+                    .debug_selector(|| "CONFIRM_WORKTREE_PREVIEW_REFRESHED".into())
+                    .w(rems((420. - 2. * 22.) / 16.))
+                    .px(rems(10. / 16.))
+                    .py(rems(8. / 16.))
+                    .rounded(rems(8. / 16.))
+                    .border_1()
+                    .border_color(theme::warning())
+                    .bg(theme::raised())
+                    .text_size(theme::text_meta())
+                    .text_color(theme::warning())
+                    .whitespace_normal()
+                    .child(crate::i18n::text("archive.worktree_preview_refreshed"))
+                    .into_any_element()
+            });
         let root = cx.entity();
         let confirm_root = root.clone();
         let mut dialog = ConfirmDialog::new(
@@ -441,24 +583,30 @@ impl NativeRoot {
                 root.update(cx, |this, cx| this.cancel_terminal_close(window, cx));
             }),
         )
+        .confirm_disabled(confirm_disabled)
         .focus_handle(confirm.focus.clone())
         .icon(copy.icon);
-        let combined_note = match (
-            (!linked_missions.is_empty()).then(|| render_linked_missions_note(&linked_missions)),
-            worktree_note,
-        ) {
-            (Some(missions), Some(worktrees)) => Some(
+        let mut note_parts = Vec::new();
+        if !linked_missions.is_empty() {
+            note_parts.push(render_linked_missions_note(&linked_missions));
+        }
+        if let Some(notice) = refreshed_notice {
+            note_parts.push(notice);
+        }
+        if let Some(worktrees) = worktree_note {
+            note_parts.push(worktrees);
+        }
+        let combined_note = match note_parts.len() {
+            0 => None,
+            1 => note_parts.pop(),
+            _ => Some(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(missions)
-                    .child(worktrees)
+                    .children(note_parts)
                     .into_any_element(),
             ),
-            (Some(missions), None) => Some(missions),
-            (None, Some(worktrees)) => Some(worktrees),
-            (None, None) => None,
         };
         if let Some(note) = combined_note {
             dialog = dialog.note(note);

@@ -2,6 +2,10 @@ use super::*;
 
 impl NativeRoot {
     fn clear_remote_transients(&mut self) {
+        self.clear_remote_transients_inner(false);
+    }
+
+    fn clear_remote_transients_inner(&mut self, keep_same_host_archive_confirm: bool) {
         self.usage.close();
         self.sidebar_switcher.close_without_focus();
         self.sidebar_team_add_menu.close_without_focus();
@@ -13,7 +17,51 @@ impl NativeRoot {
         self.panes.clear_transition();
         self.panes.clear_pending_close_focus();
         self.chat_lifecycle.clear_fork_confirm();
-        self.panes.clear_close_confirm();
+        let keep_confirm = keep_same_host_archive_confirm
+            && self
+                .panes
+                .close_confirm
+                .as_ref()
+                .and_then(|confirm| confirm.remote_preview.as_ref())
+                .is_some_and(|rp| rp.target.computer_id() == self.remote_client.computer_id());
+        if !keep_confirm {
+            self.panes.clear_close_confirm();
+        }
+        self.chat_restore_fallback = None;
+        self.pending_remote_archive_previews.clear();
+    }
+
+    pub(crate) fn resume_remote_mission_from_sidebar(
+        &mut self,
+        origin_target: crate::surfaces::front_page::FrontPageTarget,
+        mission_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.front_page_client(cx);
+        if !self.remote_client.is_active()
+            || client.target != origin_target
+            || !client.valid()
+            || !client.supports(&["resumeMission"])
+        {
+            return;
+        }
+        let exists = self
+            .remote_client
+            .overview(cx)
+            .is_some_and(|overview| overview.missions.iter().any(|m| m.id == mission_id));
+        if !exists {
+            return;
+        }
+        self.select_remote_item(
+            crate::surfaces::remote_client::RemoteItem::Mission(mission_id.clone()),
+            cx,
+        );
+        if let Some(workspace) = self.remote_client.remote_mission_workspace() {
+            workspace.update(cx, |ws, cx| {
+                ws.resume_open_mission_from_sidebar(&origin_target, &mission_id, window, cx);
+            });
+        }
     }
 
     fn clear_chat_secondaries(&mut self) {
@@ -154,13 +202,29 @@ impl NativeRoot {
         let was_empty = self.launcher_is_empty_state();
         let outcome = self.remote_client.sync_remote_state(cx);
         if outcome.disconnected {
-            self.clear_remote_transients();
+            self.clear_remote_transients_inner(true);
         }
         if let Some(changed_shells) = outcome.shell_titles_only {
             self.notify_remote_title_regions(&changed_shells, false, cx);
             return;
         }
         self.prune_remote_add_role_modal(cx);
+        self.reconcile_remote_archive_confirm(cx);
+        if let Some(fallback) = &self.chat_restore_fallback {
+            let current = self.front_page_client(cx);
+            let session_running_or_gone = current.is_remote()
+                && self.remote_client.overview(cx).is_some()
+                && self
+                    .front_page_session(&fallback.session_id, cx)
+                    .is_none_or(|session| session.status == SessionStatus::Running);
+            if fallback.target != current.target
+                || !current.valid()
+                || (current.is_remote() && !current.supports_worktree_restore())
+                || session_running_or_gone
+            {
+                self.chat_restore_fallback = None;
+            }
+        }
         if !was_empty && self.launcher_is_empty_state() {
             let target = self.front_page_client(cx).target;
             self.launchers.reset_page(&target, cx);

@@ -359,21 +359,29 @@ impl Git {
     /// first list is refused and retried without it, and later lists run
     /// without it once (Jason, 2026-11-04).
     pub fn worktrees(&self, dir: &Path) -> Result<Vec<WorktreeEntry>> {
-        let normalize = |mut entries: Vec<WorktreeEntry>| {
-            for entry in &mut entries {
+        self.worktrees_with_full_commits(dir)
+            .map(|entries| entries.into_iter().map(|(entry, _)| entry).collect())
+    }
+
+    pub fn worktrees_with_full_commits(
+        &self,
+        dir: &Path,
+    ) -> Result<Vec<(WorktreeEntry, Option<String>)>> {
+        let normalize = |mut entries: Vec<(WorktreeEntry, Option<String>)>| {
+            for (entry, _) in &mut entries {
                 entry.path = runner_core::app_paths::normalize_checkout_path(&entry.path);
             }
             entries
         };
         let lines = |git: &Self| {
             git.run(dir, &["worktree", "list", "--porcelain"])
-                .map(|stdout| normalize(parse_worktrees(&stdout, b'\n')))
+                .map(|stdout| normalize(parse_worktrees_with_full_commits(&stdout, b'\n')))
         };
         if self.worktree_list_without_z.load(Ordering::Relaxed) {
             return lines(self);
         }
         match self.run(dir, &["worktree", "list", "--porcelain", "-z"]) {
-            Ok(stdout) => Ok(normalize(parse_worktrees(&stdout, b'\0'))),
+            Ok(stdout) => Ok(normalize(parse_worktrees_with_full_commits(&stdout, b'\0'))),
             Err(error) if error.is_timeout() => Err(error),
             Err(error) => {
                 let worktrees = lines(self).map_err(|_| error)?;
@@ -647,8 +655,18 @@ pub fn parse_status_fields(
 /// (NUL under `-z`, a newline otherwise) and whose records end with an empty
 /// field. The first record is the main checkout.
 pub fn parse_worktrees(bytes: &[u8], separator: u8) -> Vec<WorktreeEntry> {
+    parse_worktrees_with_full_commits(bytes, separator)
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect()
+}
+
+pub fn parse_worktrees_with_full_commits(
+    bytes: &[u8],
+    separator: u8,
+) -> Vec<(WorktreeEntry, Option<String>)> {
     let mut worktrees = Vec::new();
-    let mut current: Option<WorktreeEntry> = None;
+    let mut current: Option<(WorktreeEntry, Option<String>)> = None;
     for field in bytes.split(|byte| *byte == separator) {
         let field = String::from_utf8_lossy(field);
         if field.is_empty() {
@@ -658,26 +676,32 @@ pub fn parse_worktrees(bytes: &[u8], separator: u8) -> Vec<WorktreeEntry> {
         let (key, value) = field.split_once(' ').unwrap_or((&field, ""));
         if key == "worktree" {
             worktrees.extend(current.take());
-            current = Some(WorktreeEntry {
-                path: PathBuf::from(value),
-                branch: None,
-                commit: None,
-                kind: if worktrees.is_empty() {
-                    WorktreeKind::Main
-                } else {
-                    WorktreeKind::Linked
+            current = Some((
+                WorktreeEntry {
+                    path: PathBuf::from(value),
+                    branch: None,
+                    commit: None,
+                    kind: if worktrees.is_empty() {
+                        WorktreeKind::Main
+                    } else {
+                        WorktreeKind::Linked
+                    },
+                    locked: false,
+                    prunable: false,
+                    uncommitted: None,
                 },
-                locked: false,
-                prunable: false,
-                uncommitted: None,
-            });
+                None,
+            ));
             continue;
         }
-        let Some(entry) = current.as_mut() else {
+        let Some((entry, full_head)) = current.as_mut() else {
             continue;
         };
         match key {
-            "HEAD" => entry.commit = short_commit(value),
+            "HEAD" => {
+                entry.commit = short_commit(value);
+                *full_head = full_commit(value);
+            }
             "branch" => {
                 entry.branch = Some(
                     value
@@ -693,6 +717,10 @@ pub fn parse_worktrees(bytes: &[u8], separator: u8) -> Vec<WorktreeEntry> {
     }
     worktrees.extend(current);
     worktrees
+}
+
+fn full_commit(sha: &str) -> Option<String> {
+    (!sha.is_empty() && sha.bytes().any(|byte| byte != b'0')).then(|| sha.to_owned())
 }
 
 fn short_commit(sha: &str) -> Option<String> {

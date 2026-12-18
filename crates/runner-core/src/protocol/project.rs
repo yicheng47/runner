@@ -152,14 +152,34 @@ pub fn deepest_folder_of<'a>(
                         .then(|| folder.components().count()),
                 }
             } else {
+                let ignore_ascii_case =
+                    looks_like_windows_path(folder) || looks_like_windows_path(path);
                 let folder = lexical_components(folder);
                 let target = lexical_components(path);
-                target.starts_with(&folder).then_some(folder.len())
+                components_match_prefix(&target, &folder, ignore_ascii_case).then_some(folder.len())
             }?;
             Some((depth, index))
         })
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, index)| index)
+}
+
+fn looks_like_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.contains('\\')
+        || path.starts_with("//")
+}
+
+fn components_match_prefix(target: &[&str], folder: &[&str], ignore_ascii_case: bool) -> bool {
+    target.len() >= folder.len()
+        && target.iter().zip(folder.iter()).all(|(t, f)| {
+            if ignore_ascii_case {
+                t.eq_ignore_ascii_case(f)
+            } else {
+                t == f
+            }
+        })
 }
 
 fn lexical_components(path: &str) -> Vec<&str> {
@@ -204,7 +224,10 @@ mod tests {
         );
         assert_eq!(find("/Users/jason/repos/yicheng47/runner-web"), Some(0));
         assert_eq!(find(r"C:\host\work\app"), Some(2));
+        assert_eq!(find(r"c:\HOST\Work\.worktrees\feat-win"), Some(2));
+        assert_eq!(find("c:/host/work/app"), Some(2));
         assert_eq!(find(r"C:\host\workshop"), None);
+        assert_eq!(find("/users/jason/repos/yicheng47/runner"), None);
         assert_eq!(find(r"\\nas\share\media"), Some(3));
         assert_eq!(find("/tmp/scratch"), None);
         assert_eq!(find("Users/jason/repos/yicheng47/runner"), None);

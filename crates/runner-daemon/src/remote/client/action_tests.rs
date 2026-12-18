@@ -109,6 +109,9 @@ struct Host {
 }
 impl Host {
     async fn new() -> Self {
+        Self::with_features(crate::companion::FEATURES).await
+    }
+    async fn with_features(features: &[&'static str]) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut core = crate::test_support::test_core_in(root.path().into());
         core.usage = Arc::new(crate::usage::UsageService::without_fetch());
@@ -135,7 +138,7 @@ impl Host {
         crate::test_support::insert_test_slot(&conn, "slot", "crew", "role", "coder", 0, true);
         drop(conn);
         let core = Arc::new(core);
-        let fixture = Fixture::new().await;
+        let fixture = Fixture::with_host(Arc::new(MemoryStore::default()), features).await;
         assert!(fixture
             .core
             .backend
@@ -149,7 +152,7 @@ impl Host {
             _root: root,
         }
     }
-    async fn request(&self, mut value: Value) -> Result<Value> {
+    async fn request_raw(&self, mut value: Value) -> runner_core::protocol::ClientResult<Value> {
         value["id"] = json!(999);
         let message = c::ClientMessage::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
         self.fixture
@@ -157,7 +160,9 @@ impl Host {
             .request("2".into(), message)
             .await
             .map(|reply| reply.result)
-            .map_err(|error| error.message)
+    }
+    async fn request(&self, value: Value) -> Result<Value> {
+        self.request_raw(value).await.map_err(|error| error.message)
     }
     async fn ok(&self, value: Value) -> Value {
         let kind = value["type"].as_str().unwrap_or("unknown").to_owned();
@@ -2065,6 +2070,7 @@ async fn remote_mission_role_add_remove_and_rejections_preserve_allowlisted_mess
                 message: expected.into(),
                 versions: None,
                 version_gate: None,
+                worktree_error: None,
             }),
             expected
         );
@@ -2076,6 +2082,7 @@ async fn remote_mission_role_add_remove_and_rejections_preserve_allowlisted_mess
             message: "arbitrary /host/path error".into(),
             versions: None,
             version_gate: None,
+            worktree_error: None,
         }),
         "The remote computer refused the request."
     );
@@ -2405,4 +2412,499 @@ async fn remote_terminal_attach_viewport_take_control_and_claim_carry_cell_size(
         }
     );
     drop(attachment);
+}
+
+fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("git command");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_remote_test_repo(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join("apps/web")).unwrap();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    git_in(dir, &["config", "user.name", "Runner Test"]);
+    git_in(dir, &["config", "user.email", "test@runner.local"]);
+    std::fs::write(dir.join("README.md"), "remote\n").unwrap();
+    std::fs::write(dir.join("apps/web/index.ts"), "export {};\n").unwrap();
+    git_in(dir, &["add", "-A"]);
+    git_in(dir, &["commit", "-q", "-m", "initial"]);
+}
+
+#[tokio::test]
+async fn remote_worktree_mixed_version_partial_capabilities_and_downgrade_refuse_before_host() {
+    const WORKTREE_FEATURES: &[&str] = &[
+        "worktreeCheckout",
+        "worktreeList",
+        "worktreeBranches",
+        "worktreeCheck",
+        "worktreeStart",
+        "worktreeArchivePreview",
+        "worktreeRemove",
+        "worktreeRestore",
+    ];
+    let legacy_features: Vec<&'static str> = crate::companion::FEATURES
+        .iter()
+        .copied()
+        .filter(|f| !WORKTREE_FEATURES.contains(f))
+        .collect();
+
+    // 1. Older host without worktree features: legacy start works, worktree start/remove/restore
+    //    are refused by the sending route BEFORE reaching the host.
+    let legacy_host = Host::with_features(&legacy_features).await;
+    let repo = legacy_host._root.path().join("repo");
+    init_remote_test_repo(&repo);
+    let wt = repo.join(".worktrees/feat-keep");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/keep",
+            &wt.to_string_lossy(),
+        ],
+    );
+
+    let err = legacy_host
+        .request_raw(json!({
+            "type": "startChat",
+            "role": "role",
+            "runtime": null,
+            "model": null,
+            "effort": null,
+            "speed": null,
+            "project": null,
+            "cwd": repo.to_string_lossy(),
+            "worktree": {"branch": "feat/blocked"},
+            "cols": 80,
+            "rows": 24
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, super::route::WORKTREE_UNSUPPORTED_ERROR);
+    assert!(
+        legacy_host.runtime.spawns.lock().unwrap().is_empty(),
+        "unsupported worktreeStart must never start a chat in the original folder"
+    );
+    assert!(!repo.join(".worktrees/feat-blocked").exists());
+
+    let remove_err = legacy_host
+        .request_raw(json!({
+            "type": "worktreeRemove",
+            "mainCheckout": repo.to_string_lossy(),
+            "path": wt.to_string_lossy(),
+            "branch": "feat/keep"
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(remove_err.message, super::route::WORKTREE_UNSUPPORTED_ERROR);
+    assert!(wt.exists(), "unsupported worktreeRemove must never delete");
+
+    // Legacy start without worktree still succeeds on the older host.
+    let legacy_session = legacy_host
+        .ok(json!({
+            "type": "startChat",
+            "role": "role",
+            "runtime": null,
+            "model": null,
+            "effort": null,
+            "speed": null,
+            "project": null,
+            "cwd": repo.to_string_lossy(),
+            "cols": 80,
+            "rows": 24
+        }))
+        .await["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!legacy_session.is_empty());
+
+    // 2. Partial capabilities: host advertises checkout + list + preview, but NOT worktreeStart/Remove/Restore.
+    let partial_features: Vec<&'static str> = legacy_features
+        .iter()
+        .copied()
+        .chain(["worktreeCheckout", "worktreeList", "worktreeArchivePreview"])
+        .collect();
+    let partial_host = Host::with_features(&partial_features).await;
+    let partial_repo = partial_host._root.path().join("repo");
+    init_remote_test_repo(&partial_repo);
+    assert!(partial_host
+        .request_raw(json!({"type": "worktreeCheckout", "cwd": partial_repo.to_string_lossy()}))
+        .await
+        .is_ok());
+    assert!(partial_host
+        .request_raw(json!({"type": "worktreeBranches", "cwd": partial_repo.to_string_lossy()}))
+        .await
+        .is_err());
+    assert!(partial_host
+        .request_raw(json!({
+            "type": "startShell",
+            "project": null,
+            "cwd": partial_repo.to_string_lossy(),
+            "worktree": {"branch": "feat/partial"},
+            "cols": 80,
+            "rows": 24
+        }))
+        .await
+        .is_err());
+    assert!(partial_host.runtime.spawns.lock().unwrap().is_empty());
+
+    // 3. Downgrade between selection and send: capable host downgrades across reconnect, then
+    //    sending a pre-selected worktree start / restore fails before enqueue with zero host mutation.
+    let host = Host::new().await;
+    let d_repo = host._root.path().join("repo");
+    init_remote_test_repo(&d_repo);
+    let check_ok = host
+        .ok(json!({
+            "type": "worktreeCheck",
+            "cwd": d_repo.to_string_lossy(),
+            "branch": "feat/after-downgrade"
+        }))
+        .await;
+    assert_eq!(check_ok["status"], "newBranch");
+
+    // Host downgrades to pre-#1414 features and drops the active route; client reconnects.
+    let mut events = host.fixture.client.0.events.subscribe();
+    host.fixture.set_features(legacy_features.clone()).await;
+    host.fixture.drop_route().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.name == "remote/connection" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client must observe dropped route");
+    // Reconnect on the downgraded route (ordinary overview succeeds with legacy features).
+    host.fixture.client.overview("2".into()).await.unwrap();
+
+    // Sending the already-chosen worktreeStart fails at the route without creating anything on host!
+    let downgraded_err = host
+        .request_raw(json!({
+            "type": "startChat",
+            "role": "role",
+            "runtime": null,
+            "model": null,
+            "effort": null,
+            "speed": null,
+            "project": null,
+            "cwd": d_repo.to_string_lossy(),
+            "worktree": {"branch": "feat/after-downgrade"},
+            "cols": 80,
+            "rows": 24
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        downgraded_err.message,
+        super::route::WORKTREE_UNSUPPORTED_ERROR
+    );
+    assert!(host.runtime.spawns.lock().unwrap().is_empty());
+    assert!(!d_repo.join(".worktrees/feat-after-downgrade").exists());
+
+    // Also restoreInMain: true is refused after downgrade without mutating host DB.
+    let downgraded_restore = host
+        .request_raw(json!({
+            "type": "resume",
+            "session": "missing-session",
+            "cols": 80,
+            "rows": 24,
+            "restoreInMain": true
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        downgraded_restore.message,
+        super::route::WORKTREE_UNSUPPORTED_ERROR
+    );
+}
+
+#[tokio::test]
+async fn remote_worktree_typed_errors_and_whole_mission_failures_propagate_end_to_end() {
+    use runner_core::protocol::{WorktreeError, WorktreeErrorKind};
+
+    let host = Host::new().await;
+    let repo = host._root.path().join("repo");
+    init_remote_test_repo(&repo);
+    let project = host
+        .ok(json!({
+            "type": "createProject",
+            "name": "WT Repo",
+            "path": repo.to_string_lossy()
+        }))
+        .await["project"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Dirty & staleTarget removal errors preserve typed WorktreeError without raw git stderr.
+    let wt_dirty = repo.join(".worktrees/feat-dirty");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/dirty",
+            &wt_dirty.to_string_lossy(),
+        ],
+    );
+    std::fs::write(wt_dirty.join("mod.txt"), "dirty\n").unwrap();
+
+    let norm_repo = runner_core::app_paths::normalize_checkout_path(&repo);
+    let norm_wt_dirty = runner_core::app_paths::normalize_checkout_path(&wt_dirty);
+    let dirty_err = host
+        .request_raw(json!({
+            "type": "worktreeRemove",
+            "mainCheckout": norm_repo.to_string_lossy(),
+            "path": norm_wt_dirty.to_string_lossy(),
+            "branch": "feat/dirty"
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(dirty_err.worktree_error(), Some(&WorktreeError::dirty()));
+    assert!(!dirty_err.message.contains("fatal:"));
+    assert!(wt_dirty.exists());
+
+    let stale_err = host
+        .request_raw(json!({
+            "type": "worktreeRemove",
+            "mainCheckout": norm_repo.to_string_lossy(),
+            "path": norm_wt_dirty.to_string_lossy(),
+            "branch": "feat/other"
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        stale_err.worktree_error(),
+        Some(&WorktreeError::stale_target())
+    );
+    assert!(wt_dirty.exists());
+
+    // 2. Ambiguous branch resume error preserves candidateBranches end-to-end over Companion!
+    let wt_ambig = repo.join(".worktrees/feat-a-b");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/a-b",
+            &wt_ambig.to_string_lossy(),
+        ],
+    );
+    git_in(&repo, &["branch", "feat/a/b"]);
+    git_in(&repo, &["worktree", "remove", &wt_ambig.to_string_lossy()]);
+    {
+        let conn = host.core.db.get().unwrap();
+        let mut row = crate::test_support::test_session_row(
+            "remote-ambig-chat",
+            crate::model::SessionStatus::Stopped,
+        );
+        row.role_id = Some("role".into());
+        row.project_id = Some(project.clone());
+        row.cwd = Some(wt_ambig.to_string_lossy().into_owned());
+        crate::test_support::insert_session_row(&conn, &row).unwrap();
+    }
+    let ambig_err = host
+        .request_raw(json!({
+            "type": "resume",
+            "session": "remote-ambig-chat",
+            "cols": 80,
+            "rows": 24
+        }))
+        .await
+        .unwrap_err();
+    let wt_err = ambig_err.worktree_error().expect("typed worktreeError");
+    assert_eq!(wt_err.kind, WorktreeErrorKind::BranchAmbiguous);
+    assert!(wt_err.candidate_branches.contains(&"feat/a-b".to_owned()));
+    assert!(wt_err.candidate_branches.contains(&"feat/a/b".to_owned()));
+
+    // 3. Whole-mission resume preserves typed branchGone + checkoutReappeared + restoreInMain!
+    let wt_m = repo.join(".worktrees/feat-mission");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/mission",
+            &wt_m.to_string_lossy(),
+        ],
+    );
+    git_in(&repo, &["worktree", "remove", &wt_m.to_string_lossy()]);
+    git_in(&repo, &["branch", "-D", "feat/mission"]);
+    {
+        let conn = host.core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO missions(id,crew_id,project_id,title,status,cwd,started_at)
+             VALUES ('m-remote-wt','crew',?1,'Remote WT','running',?2,'2026-11-17T00:00:00Z')",
+            [project.as_str(), wt_m.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let mut s = crate::test_support::test_session_row(
+            "ms-remote-1",
+            crate::model::SessionStatus::Stopped,
+        );
+        s.mission_id = Some("m-remote-wt".into());
+        s.slot_id = Some("slot".into());
+        s.role_id = Some("role".into());
+        s.project_id = Some(project.clone());
+        s.cwd = Some(wt_m.to_string_lossy().into_owned());
+        crate::test_support::insert_session_row(&conn, &s).unwrap();
+    }
+    let m_err = host
+        .request_raw(json!({
+            "type": "resumeMission",
+            "mission": "m-remote-wt",
+            "cols": 80,
+            "rows": 24
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(m_err.worktree_error(), Some(&WorktreeError::branch_gone()));
+
+    // Recreate the worktree on disk -> restoreInMain: true refuses with CheckoutReappeared!
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/mission",
+            &wt_m.to_string_lossy(),
+        ],
+    );
+    let reappeared = host
+        .request_raw(json!({
+            "type": "resumeMission",
+            "mission": "m-remote-wt",
+            "cols": 80,
+            "rows": 24,
+            "restoreInMain": true
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reappeared.worktree_error(),
+        Some(&WorktreeError::checkout_reappeared())
+    );
+    // Remove again + delete branch -> restoreInMain: true succeeds and relocates to main!
+    git_in(&repo, &["worktree", "remove", &wt_m.to_string_lossy()]);
+    git_in(&repo, &["branch", "-D", "feat/mission"]);
+    let restored = host
+        .ok(json!({
+            "type": "resumeMission",
+            "mission": "m-remote-wt",
+            "cols": 80,
+            "rows": 24,
+            "restoreInMain": true
+        }))
+        .await;
+    assert_eq!(restored["sessions"], json!(["ms-remote-1"]));
+}
+
+#[tokio::test]
+async fn disconnect_during_worktree_remove_does_not_replay_write_on_reconnect() {
+    let host = Host::new().await;
+    let repo = host._root.path().join("repo");
+    init_remote_test_repo(&repo);
+    let wt = repo.join(".worktrees/feat-drop");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/drop",
+            &wt.to_string_lossy(),
+        ],
+    );
+
+    // Block the writer so the client queues `worktreeRemove`, then drop the route before delivery.
+    let writer = host.fixture.relay.writer.clone();
+    writer.blocked.store(true, Ordering::Release);
+    let client = host.fixture.client.clone();
+    let norm_repo = runner_core::app_paths::normalize_checkout_path(&repo);
+    let norm_wt = runner_core::app_paths::normalize_checkout_path(&wt);
+    let req = c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeRemove {
+        id: 0,
+        main_checkout: norm_repo.to_string_lossy().into_owned(),
+        path: norm_wt.to_string_lossy().into_owned(),
+        branch: Some("feat/drop".into()),
+        commit: None,
+    }));
+    let pending = tokio::spawn(async move { client.request("2".into(), req).await });
+    writer.entered.notified().await;
+    host.fixture.drop_route().await;
+    writer.blocked.store(false, Ordering::Release);
+    writer.waker.wake();
+
+    let err = pending.await.unwrap().unwrap_err();
+    assert!(
+        err.message.contains("dropped") || err.message.contains("closed"),
+        "expected drop error, got: {}",
+        err.message
+    );
+    // Wait for reconnect and confirm a read succeeds while the dropped write was NEVER replayed!
+    let check = host
+        .ok(json!({
+            "type": "worktreeCheckout",
+            "cwd": wt.to_string_lossy()
+        }))
+        .await;
+    assert_eq!(check["checkout"]["status"], "git");
+    assert!(
+        wt.exists(),
+        "dropped worktreeRemove write must never replay on reconnect"
+    );
+}
+
+#[tokio::test]
+async fn worktree_remove_requires_both_preview_and_remove_capabilities_at_route_level() {
+    for omitted in ["worktreeArchivePreview", "worktreeRemove"] {
+        let features: Vec<&'static str> = crate::companion::FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != omitted)
+            .collect();
+        let host = Host::with_features(&features).await;
+        let err = host
+            .request_raw(json!({
+                "type": "worktreeRemove",
+                "mainCheckout": "/tmp/repo",
+                "path": "/tmp/repo/.worktrees/feat-a",
+                "branch": "feat/a"
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.to_lowercase().contains("update")
+                || err.message.to_lowercase().contains("support")
+                || err.message.to_lowercase().contains("unavailable"),
+            "omitting {omitted} must block worktreeRemove before send: {}",
+            err.message
+        );
+    }
 }

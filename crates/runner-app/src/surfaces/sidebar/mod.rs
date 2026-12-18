@@ -46,8 +46,9 @@ pub(crate) use location::{
 };
 pub(crate) use logic::{row_matches_status, AttentionState};
 pub(crate) use worktree_archive::{
-    checked_worktrees_to_remove, render_worktree_remove_options, WorktreeCleanScope,
-    WorktreeRemoveOption, WorktreeToRemove,
+    checked_worktrees_to_remove, remote_archive_overview_fingerprint,
+    render_worktree_remove_options, RemoteArchiveCleanup, WorktreeCleanScope, WorktreeRemoveOption,
+    WorktreeToRemove,
 };
 #[cfg(test)]
 pub(crate) use worktree_archive::{emptied_managed_worktrees_for_archive, WorktreeRemoveState};

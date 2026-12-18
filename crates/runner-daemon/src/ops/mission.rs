@@ -1189,22 +1189,137 @@ pub fn mission_resume_with_size(
     id: &str,
     size: Option<(u16, u16)>,
 ) -> Result<ResumeMissionOutput> {
-    let candidates = crate::ops::session::session_list(state, id)?;
-    if candidates.is_empty()
-        || candidates
-            .iter()
-            .any(|c| !matches!(c.session.status, SessionStatus::Running))
-    {
-        if let Some(mission) = {
-            let conn = state.db.get()?;
-            repo::mission::get(&conn, id)?
-        } {
-            if mission.archived_at.is_none() {
-                crate::ops::session::restore_missing_worktree_for_cwd(
+    mission_resume_with_size_and_options(state, id, size, false)
+}
+
+pub fn mission_resume_with_size_and_options(
+    state: &AppCore,
+    id: &str,
+    size: Option<(u16, u16)>,
+    restore_in_main: bool,
+) -> Result<ResumeMissionOutput> {
+    if restore_in_main {
+        {
+            let _write_guard = state.files.worktree_gate().write();
+            let mission = {
+                let conn = state.db.get()?;
+                repo::mission::get(&conn, id)?
+            }
+            .ok_or_else(|| Error::msg(format!("mission not found: {id}")))?;
+            if mission.archived_at.is_some() {
+                return Err(Error::msg(format!("mission {id} is archived")));
+            }
+            let (member_rows, _member_claims) = {
+                let conn = state.db.get()?;
+                crate::ops::session::acquire_mission_relocation_claims(state, &conn, id, None)?
+            };
+            let mission_target = crate::ops::session::restore_main_checkout_if_missing_for_cwd(
+                state,
+                mission.cwd.as_deref(),
+                mission.project_id.as_deref(),
+                None,
+            )?;
+            let mut member_targets = Vec::new();
+            let extra_hint = mission.cwd.as_deref().or(mission_target.as_deref());
+            for member in &member_rows {
+                if let Some(target) = crate::ops::session::restore_main_checkout_if_missing_for_cwd(
                     state,
-                    mission.cwd.as_deref(),
-                    mission.project_id.as_deref(),
-                )?;
+                    member.cwd.as_deref(),
+                    member
+                        .project_id
+                        .as_deref()
+                        .or(mission.project_id.as_deref()),
+                    extra_hint,
+                )? {
+                    member_targets.push((member.id.clone(), target));
+                }
+            }
+            let had_any_cwd = mission.cwd.as_deref().is_some_and(|c| !c.trim().is_empty())
+                || member_rows
+                    .iter()
+                    .any(|m| m.cwd.as_deref().is_some_and(|c| !c.trim().is_empty()));
+            if mission_target.is_none() && member_targets.is_empty() && had_any_cwd {
+                return Err(Error::worktree(
+                    runner_core::protocol::WorktreeError::stale_target(),
+                    "cannot resolve main checkout for missing mission worktree",
+                ));
+            }
+            #[cfg(test)]
+            state.files.worktree_gate().fire_before_registration();
+            if mission_target.is_some() || !member_targets.is_empty() {
+                if mission_target.is_some()
+                    && crate::ops::session::checkout_exists_again_for_cwd(
+                        state,
+                        mission.cwd.as_deref(),
+                        mission.project_id.as_deref(),
+                        None,
+                    )?
+                {
+                    return Err(Error::worktree(
+                        runner_core::protocol::WorktreeError::checkout_reappeared(),
+                        "worktree checkout exists again; resume normally",
+                    ));
+                }
+                for (sid, _) in &member_targets {
+                    if let Some(member) = member_rows.iter().find(|m| &m.id == sid)
+                        && crate::ops::session::checkout_exists_again_for_cwd(
+                            state,
+                            member.cwd.as_deref(),
+                            member
+                                .project_id
+                                .as_deref()
+                                .or(mission.project_id.as_deref()),
+                            mission.cwd.as_deref(),
+                        )?
+                    {
+                        return Err(Error::worktree(
+                            runner_core::protocol::WorktreeError::checkout_reappeared(),
+                            "worktree checkout exists again; resume normally",
+                        ));
+                    }
+                }
+                let mut conn = state.db.get()?;
+                let tx = conn.transaction()?;
+                if let Some(ref target) = mission_target {
+                    repo::mission::set_cwd(&tx, id, target)?;
+                }
+                for (sid, target) in member_targets {
+                    repo::session::set_cwd(&tx, &sid, &target)?;
+                }
+                tx.commit()?;
+            }
+        }
+        return mission_resume_with(state, id, |state, session_id| {
+            crate::ops::session::session_resume(
+                state,
+                session_id,
+                size.map(|s| s.0),
+                size.map(|s| s.1),
+                false,
+            )
+            .map(|_| ())
+        });
+    }
+
+    {
+        let _read_guard = state.files.worktree_gate().read();
+        let candidates = crate::ops::session::session_list(state, id)?;
+        if candidates.is_empty()
+            || candidates
+                .iter()
+                .any(|c| !matches!(c.session.status, SessionStatus::Running))
+        {
+            if let Some(mission) = {
+                let conn = state.db.get()?;
+                repo::mission::get(&conn, id)?
+            } {
+                if mission.archived_at.is_none() {
+                    crate::ops::session::restore_missing_worktree_for_cwd(
+                        state,
+                        mission.cwd.as_deref(),
+                        mission.project_id.as_deref(),
+                    )?;
+                }
             }
         }
     }
@@ -1243,7 +1358,7 @@ fn mission_resume_with(
         }
     }
     if let Some((handle, session_id, error)) = first_error {
-        if matches!(error, Error::RuntimeVersionGate(_)) {
+        if matches!(error, Error::RuntimeVersionGate(_) | Error::Worktree { .. }) {
             return Err(error);
         }
         return Err(Error::msg(format!(

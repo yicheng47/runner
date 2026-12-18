@@ -2302,6 +2302,11 @@ fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
                 | c::ActionRequest::Folders { .. }
                 | c::ActionRequest::Usage { .. }
                 | c::ActionRequest::RuntimeTask { .. }
+                | c::ActionRequest::WorktreeCheckout { .. }
+                | c::ActionRequest::WorktreeList { .. }
+                | c::ActionRequest::WorktreeBranches { .. }
+                | c::ActionRequest::WorktreeCheck { .. }
+                | c::ActionRequest::WorktreeArchivePreview { .. }
         ),
         c::ClientMessage::Hello(_)
         | c::ClientMessage::Overview(_)
@@ -2316,9 +2321,43 @@ fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
         | c::ClientMessage::Ping(_) => false,
     }
 }
+fn required_worktree_features(message: &c::ClientMessage) -> &'static [&'static str] {
+    let c::ClientMessage::Action(action) = message else {
+        return &[];
+    };
+    match action.as_ref() {
+        c::ActionRequest::WorktreeCheckout { .. } => &["worktreeCheckout"],
+        c::ActionRequest::WorktreeList { .. } => &["worktreeList"],
+        c::ActionRequest::WorktreeBranches { .. } => &["worktreeBranches"],
+        c::ActionRequest::WorktreeCheck { .. } => &["worktreeCheck"],
+        c::ActionRequest::WorktreeArchivePreview { .. } => &["worktreeArchivePreview"],
+        c::ActionRequest::WorktreeRemove { .. } => &["worktreeArchivePreview", "worktreeRemove"],
+        c::ActionRequest::StartChat {
+            worktree: Some(_), ..
+        } => &["startChat", "worktreeStart"],
+        c::ActionRequest::StartShell {
+            worktree: Some(_), ..
+        } => &["startShell", "worktreeStart"],
+        c::ActionRequest::StartMission {
+            worktree: Some(_), ..
+        } => &["startMission", "worktreeStart"],
+        c::ActionRequest::Resume {
+            restore_in_main: true,
+            ..
+        } => &["resume", "worktreeRestore"],
+        c::ActionRequest::ResumeMission {
+            restore_in_main: true,
+            ..
+        } => &["resumeMission", "worktreeRestore"],
+        _ => &[],
+    }
+}
+pub(super) const WORKTREE_UNSUPPORTED_ERROR: &str =
+    "The remote computer no longer supports that worktree action. Refresh and choose again.";
 pub(super) struct Session {
     writer: Writer,
     records: Records,
+    features: HashSet<String>,
     outgoing: VecDeque<Outgoing>,
     writing: Option<Input>,
     attachments: HashMap<u64, Instant>,
@@ -2561,6 +2600,15 @@ impl Session {
             let _ = reply.send(Err("Unsupported remote request".into()));
             return false;
         };
+        let required = required_worktree_features(&message);
+        if !required.is_empty()
+            && !required
+                .iter()
+                .all(|feature| self.features.contains(*feature))
+        {
+            let _ = reply.send(Err(WORKTREE_UNSUPPORTED_ERROR.into()));
+            return false;
+        }
         let delays_upgrade = delays_route_upgrade(&message);
         let subscription = match &message {
             c::ClientMessage::Follow(request) => Some((request.mission.clone(), true)),
@@ -4344,6 +4392,7 @@ async fn run(
             .features
             .iter()
             .any(|feature| feature == c::TERMINAL_RESUME_FEATURE);
+        let session_features: HashSet<String> = welcome.features.iter().cloned().collect();
         *handle.features.lock().unwrap() = welcome.features;
         if let Some(ctx) = relay_context.as_ref() {
             context = Some(ctx.clone());
@@ -4433,6 +4482,7 @@ async fn run(
         let mut session = Session {
             writer,
             records,
+            features: session_features,
             outgoing: VecDeque::new(),
             writing: None,
             attachments: HashMap::new(),
@@ -5248,11 +5298,30 @@ async fn run(
                                 }
                                 c::HostMessage::Error(error) => {
                                     if let Some(id) = error.id {
-                                        let client_error = || runner_core::protocol::ClientError {
-                                            message: error.version_gate.as_ref().map_or_else(|| request_error(&error).into(), ToString::to_string),
-                                            version_gate: error.version_gate.clone(),
+                                        let client_error = || {
+                                            let message = if let Some(gate) =
+                                                error.version_gate.as_ref()
+                                            {
+                                                gate.to_string()
+                                            } else if let Some(wt_err) =
+                                                error.worktree_error.as_ref()
+                                            {
+                                                wt_err.safe_message()
+                                            } else {
+                                                request_error(&error).into()
+                                            };
+                                            runner_core::protocol::ClientError {
+                                                message,
+                                                version_gate: error.version_gate.clone(),
+                                                worktree_error: error
+                                                    .worktree_error
+                                                    .clone()
+                                                    .map(Box::new),
+                                            }
                                         };
-                                        if let Some(pending) = session.pending.remove(&id) { let _ = pending.reply.send(Err(client_error())); }
+                                        if let Some(pending) = session.pending.remove(&id) {
+                                            let _ = pending.reply.send(Err(client_error()));
+                                        }
                                         session.attachments.remove(&id);
                                         if let Some(entry) = session.overviews.remove(&id) {
                                             if session.shareable_overview.as_ref().is_some_and(|s| s.id == id) {
@@ -5747,6 +5816,10 @@ mod tests {
             Session {
                 writer,
                 records,
+                features: crate::companion::FEATURES
+                    .iter()
+                    .map(|f| (*f).to_owned())
+                    .collect(),
                 outgoing: VecDeque::new(),
                 writing: None,
                 attachments: HashMap::new(),
@@ -8045,11 +8118,106 @@ mod tests {
                 id: 25,
                 runtime: "codex".into(),
             })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeCheckout {
+                id: 26,
+                cwd: "/repo".into(),
+                project: None,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeList {
+                id: 27,
+                cwd: "/repo".into(),
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeBranches {
+                id: 28,
+                cwd: "/repo".into(),
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeCheck {
+                id: 29,
+                cwd: "/repo".into(),
+                branch: "feat/x".into(),
+                base: None,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeArchivePreview {
+                id: 30,
+                sessions: vec![],
+                missions: vec![],
+            })),
         ];
         for msg in &exempt {
             assert!(
                 !delays_route_upgrade(msg),
                 "read/control request {msg:?} must not block voluntary route upgrades"
+            );
+        }
+
+        let protected_worktree_writes = [
+            c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeRemove {
+                id: 31,
+                main_checkout: "/repo".into(),
+                path: "/repo/.worktrees/feat-x".into(),
+                branch: Some("feat/x".into()),
+                commit: None,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartChat {
+                id: 32,
+                role: Some("r1".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: None,
+                cwd: Some("/repo".into()),
+                worktree: Some(runner_core::protocol::WorktreeSpec {
+                    branch: "feat/x".into(),
+                    base: None,
+                }),
+                cols: 80,
+                rows: 24,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartShell {
+                id: 33,
+                project: None,
+                cwd: Some("/repo".into()),
+                worktree: Some(runner_core::protocol::WorktreeSpec {
+                    branch: "feat/x".into(),
+                    base: None,
+                }),
+                cols: 80,
+                rows: 24,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartMission {
+                id: 34,
+                crew: "c1".into(),
+                project: None,
+                title: "M".into(),
+                goal: None,
+                cwd: Some("/repo".into()),
+                worktree: Some(runner_core::protocol::WorktreeSpec {
+                    branch: "feat/x".into(),
+                    base: None,
+                }),
+                cols: 80,
+                rows: 24,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Resume {
+                id: 35,
+                session: "s1".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: true,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::ResumeMission {
+                id: 36,
+                mission: "m1".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: true,
+            })),
+        ];
+        for msg in &protected_worktree_writes {
+            assert!(
+                delays_route_upgrade(msg),
+                "worktree write {msg:?} must delay voluntary route upgrades"
             );
         }
 
@@ -8140,5 +8308,207 @@ mod tests {
             )
             .is_none());
         assert!(!session.has_pending_write());
+    }
+
+    #[tokio::test]
+    async fn session_request_rechecks_worktree_action_and_field_capabilities_before_enqueue() {
+        let worktree_spec = Some(runner_core::protocol::WorktreeSpec {
+            branch: "feat/gated".into(),
+            base: None,
+        });
+        let cases: Vec<(&str, Vec<&str>, c::ClientMessage)> = vec![
+            (
+                "worktreeCheckout requires worktreeCheckout",
+                vec!["worktreeList"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeCheckout {
+                    id: 1,
+                    cwd: "/repo".into(),
+                    project: None,
+                })),
+            ),
+            (
+                "worktreeList requires worktreeList",
+                vec!["worktreeCheckout"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeList {
+                    id: 2,
+                    cwd: "/repo".into(),
+                })),
+            ),
+            (
+                "worktreeBranches requires worktreeBranches",
+                vec!["worktreeCheck"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeBranches {
+                    id: 3,
+                    cwd: "/repo".into(),
+                })),
+            ),
+            (
+                "worktreeCheck requires worktreeCheck",
+                vec!["worktreeBranches"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeCheck {
+                    id: 4,
+                    cwd: "/repo".into(),
+                    branch: "feat/x".into(),
+                    base: None,
+                })),
+            ),
+            (
+                "worktreeArchivePreview requires worktreeArchivePreview",
+                vec!["worktreeRemove"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeArchivePreview {
+                    id: 5,
+                    sessions: vec![],
+                    missions: vec![],
+                })),
+            ),
+            (
+                "worktreeRemove requires worktreeRemove",
+                vec!["worktreeArchivePreview"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::WorktreeRemove {
+                    id: 6,
+                    main_checkout: "/repo".into(),
+                    path: "/repo/.worktrees/feat-x".into(),
+                    branch: Some("feat/x".into()),
+                    commit: None,
+                })),
+            ),
+            (
+                "startChat with worktree requires worktreeStart alongside startChat",
+                vec!["startChat"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::StartChat {
+                    id: 7,
+                    role: Some("r1".into()),
+                    runtime: None,
+                    model: None,
+                    effort: None,
+                    speed: None,
+                    project: None,
+                    cwd: Some("/repo".into()),
+                    worktree: worktree_spec.clone(),
+                    cols: 80,
+                    rows: 24,
+                })),
+            ),
+            (
+                "startChat with worktree requires startChat alongside worktreeStart",
+                vec!["worktreeStart"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::StartChat {
+                    id: 8,
+                    role: Some("r1".into()),
+                    runtime: None,
+                    model: None,
+                    effort: None,
+                    speed: None,
+                    project: None,
+                    cwd: Some("/repo".into()),
+                    worktree: worktree_spec.clone(),
+                    cols: 80,
+                    rows: 24,
+                })),
+            ),
+            (
+                "startShell with worktree requires worktreeStart",
+                vec!["startShell"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::StartShell {
+                    id: 9,
+                    project: None,
+                    cwd: Some("/repo".into()),
+                    worktree: worktree_spec.clone(),
+                    cols: 80,
+                    rows: 24,
+                })),
+            ),
+            (
+                "startMission with worktree requires worktreeStart",
+                vec!["startMission"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::StartMission {
+                    id: 10,
+                    crew: "c1".into(),
+                    project: None,
+                    title: "M".into(),
+                    goal: None,
+                    cwd: Some("/repo".into()),
+                    worktree: worktree_spec,
+                    cols: 80,
+                    rows: 24,
+                })),
+            ),
+            (
+                "resume with restoreInMain requires worktreeRestore",
+                vec!["resume"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::Resume {
+                    id: 11,
+                    session: "s1".into(),
+                    cols: 80,
+                    rows: 24,
+                    restore_in_main: true,
+                })),
+            ),
+            (
+                "resumeMission with restoreInMain requires worktreeRestore",
+                vec!["resumeMission"],
+                c::ClientMessage::Action(Box::new(c::ActionRequest::ResumeMission {
+                    id: 12,
+                    mission: "m1".into(),
+                    cols: 80,
+                    rows: 24,
+                    restore_in_main: true,
+                })),
+            ),
+        ];
+
+        for (label, advertised, message) in cases {
+            let (mut session, _) = session().await;
+            session.features = advertised.into_iter().map(str::to_owned).collect();
+            let id = message.id().unwrap();
+            let (reply, rx) = oneshot::channel();
+            assert!(
+                !session.request(message, reply),
+                "{label}: refused request must not delay route upgrades"
+            );
+            assert!(
+                !session.has_pending(id) && session.outgoing.is_empty(),
+                "{label}: refused request must not enqueue onto the wire"
+            );
+            let err = rx.await.unwrap().unwrap_err();
+            assert_eq!(err.message, WORKTREE_UNSUPPORTED_ERROR, "{label}");
+        }
+
+        // Legacy start/resume without worktree or restoreInMain are still admitted on older hosts.
+        let (mut legacy_session, _) = session().await;
+        legacy_session.features = ["startChat", "resume"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (reply, _rx) = oneshot::channel();
+        assert!(legacy_session.request(
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartChat {
+                id: 50,
+                role: Some("r1".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: None,
+                cwd: Some("/repo".into()),
+                worktree: None,
+                cols: 80,
+                rows: 24,
+            })),
+            reply,
+        ));
+        assert!(legacy_session.has_pending(50));
+        let (reply, _rx) = oneshot::channel();
+        assert!(legacy_session.request(
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Resume {
+                id: 51,
+                session: "s1".into(),
+                cols: 80,
+                rows: 24,
+                restore_in_main: false,
+            })),
+            reply,
+        ));
+        assert!(legacy_session.has_pending(51));
     }
 }

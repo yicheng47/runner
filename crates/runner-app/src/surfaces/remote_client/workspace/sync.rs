@@ -935,6 +935,45 @@ impl RemoteClient {
         }
     }
 
+    pub(crate) fn refresh_overview(&self, computer_id: String, cx: &mut Context<NativeRoot>) {
+        let clients = state(&self.app_store, cx);
+        let generation = clients.update(cx, |state, _| state.begin_reconcile_load(&computer_id));
+        let daemon = self.app_store.read(cx).client.clone();
+        let req_computer = computer_id.clone();
+        let task = cx.background_spawn(async move { daemon.remote_overview(req_computer) });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(runner_core::remote::RemoteOverview(overview)) = task.await {
+                let _ = weak.update(cx, |root, cx| {
+                    root.remote_client.apply_refreshed_overview(
+                        &computer_id,
+                        generation,
+                        overview,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn begin_overview_refresh(&self, computer_id: &str, cx: &mut App) -> u64 {
+        let clients = state(&self.app_store, cx);
+        clients.update(cx, |state, _| state.begin_reconcile_load(computer_id))
+    }
+
+    pub(crate) fn apply_refreshed_overview(
+        &self,
+        computer_id: &str,
+        generation: u64,
+        overview: Overview,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let clients = state(&self.app_store, cx);
+        clients.update(cx, |state, cx| {
+            state.apply_refreshed_overview(computer_id, generation, overview, cx);
+        });
+    }
+
     pub(crate) fn attach_remote_panes(&mut self, cx: &mut Context<NativeRoot>) {
         let clients = state(&self.app_store, cx);
         let Some(remote) = self.workspace.as_mut() else {

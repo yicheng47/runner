@@ -56,8 +56,10 @@ pub(crate) struct ShellStart {
 }
 
 pub(crate) struct ArchiveCompletion {
+    pub(crate) planned: usize,
     pub(crate) removed: Vec<String>,
     pub(crate) archived_missions: Vec<String>,
+    pub(crate) verified_archived_missions: bool,
     pub(crate) error: Option<String>,
     pub(crate) completion: Completion,
 }
@@ -247,6 +249,7 @@ impl WorkspaceAction {
         let preparation = root.remote_client.prepare_shell_input(&mut input)?;
         let staged = preparation.staged;
         let pending = preparation.pending;
+        let choice = preparation.choice;
         let required = if remote_target && pending.is_some() {
             vec!["layout"]
         } else if remote_target {
@@ -266,7 +269,13 @@ impl WorkspaceAction {
             } else {
                 let session = client
                     .start_shell(input.project, input.cwd, input.worktree, input.size)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| {
+                        if remote_target {
+                            crate::surfaces::worktree_restore::format_remote_worktree_error(&error)
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
                 if remote_target {
                     if let Some(pane) = input.pane {
                         input
@@ -277,7 +286,11 @@ impl WorkspaceAction {
                         input.draft.add_drawer_shell(session.clone());
                     }
                     *staged.as_ref().unwrap().lock().unwrap() =
-                        Some((session.clone(), input.draft.clone()));
+                        Some(crate::surfaces::remote_client::StagedShellPlacement {
+                            session_id: session.clone(),
+                            draft: input.draft.clone(),
+                            choice: choice.clone(),
+                        });
                 }
                 session
             };
@@ -308,6 +321,20 @@ impl WorkspaceAction {
         WorkspaceAction,
         impl FnOnce() -> Result<ArchiveCompletion, String> + Send + 'static,
     )> {
+        Self::archive_with_options(root, ids, local_plan, pane_close, false, cx)
+    }
+
+    pub(crate) fn archive_with_options(
+        root: &mut NativeRoot,
+        ids: Vec<String>,
+        local_plan: Option<Vec<(String, super::client::ArchiveSessionOperation)>>,
+        pane_close: Option<PendingPaneClose>,
+        force_with_missions: bool,
+        cx: &mut Context<NativeRoot>,
+    ) -> Option<(
+        WorkspaceAction,
+        impl FnOnce() -> Result<ArchiveCompletion, String> + Send + 'static,
+    )> {
         use super::client::ArchiveSessionOperation;
         let client = root.front_page_client(cx);
         let remote_target = client.is_remote();
@@ -328,7 +355,8 @@ impl WorkspaceAction {
                                 .into_iter()
                                 .map(|mission| mission.id)
                                 .collect::<Vec<_>>();
-                            if linked_missions.is_empty() {
+                            if linked_missions.is_empty() && !(remote_target && force_with_missions)
+                            {
                                 ArchiveSessionOperation::ArchiveChat { running }
                             } else {
                                 ArchiveSessionOperation::ArchiveChatWithMissions {
@@ -404,8 +432,10 @@ impl WorkspaceAction {
                 }
             }
         }
+        let planned = ids.len();
         let operation = move || {
-            let (removed, archived_missions, error) = client.archive_sessions(plan);
+            let (removed, archived_missions, verified_archived_missions, error) =
+                client.archive_sessions(plan);
             if remote_target {
                 if let Some(error) = &error {
                     return Err(error.clone());
@@ -425,8 +455,10 @@ impl WorkspaceAction {
                 completed.push(layout);
             }
             Ok(ArchiveCompletion {
+                planned,
                 removed,
                 archived_missions,
+                verified_archived_missions,
                 error,
                 completion: Completion {
                     layouts: completed,

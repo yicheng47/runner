@@ -420,13 +420,30 @@ impl NativeRoot {
                 .remote_client
                 .archive_targets(vec![session_id.to_owned()]);
             if session_ids.len() > 1 {
-                self.request_archive_all(None, session_ids, ArchiveAllSource::Chat, window, cx);
+                let origin_tab = self.front_page_layout().map(|layout| layout.id.clone());
+                self.request_archive_all(
+                    origin_tab.as_deref(),
+                    session_ids,
+                    ArchiveAllSource::Chat,
+                    window,
+                    cx,
+                );
                 return;
             }
             if let Some(layout) = self.front_page_layout() {
                 let target = archive_chat_pane_target(layout, pane_id, session_id);
-                TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
-                cx.notify();
+                if self.front_page_client(cx).supports_worktree_archive() {
+                    self.open_remote_archive_confirm_async(
+                        target,
+                        std::slice::from_ref(&session_id.to_owned()),
+                        &[],
+                        window,
+                        cx,
+                    );
+                } else {
+                    TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
+                    cx.notify();
+                }
             }
             return;
         }
@@ -668,8 +685,36 @@ impl NativeRoot {
                 session_ids.len() - terminals,
                 terminals,
             );
+            let supports_wt = self.front_page_client(cx).supports_worktree_archive();
             if confirmation_body.is_none() && !has_linked_missions {
-                self.remote_archive_sessions(session_ids, cx);
+                if supports_wt {
+                    let mut key_ids = session_ids.clone();
+                    key_ids.sort();
+                    let dedup_key = match tab_id {
+                        Some(tab) => format!("tab:{tab}:{}", key_ids.join(",")),
+                        None => format!("sessions:{}", key_ids.join(",")),
+                    };
+                    let fallback_ids = session_ids.clone();
+                    self.request_remote_archive_with_preview(
+                        dedup_key,
+                        TerminalCloseTarget::ArchiveAll {
+                            tab_id: tab_id.map(str::to_owned),
+                            session_ids: session_ids.clone(),
+                            source,
+                            confirmation_body: "".into(),
+                        },
+                        tab_id.map(str::to_owned),
+                        session_ids,
+                        Vec::new(),
+                        move |this, _, cx| {
+                            this.remote_archive_sessions(fallback_ids, cx);
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.remote_archive_sessions(session_ids, cx);
+                }
                 return;
             }
             if let Some(tab) = tab_id {
@@ -678,17 +723,18 @@ impl NativeRoot {
                     cx,
                 );
             }
-            TerminalCloseConfirm::open(
-                &mut self.panes.close_confirm,
-                TerminalCloseTarget::ArchiveAll {
-                    session_ids,
-                    source,
-                    confirmation_body: confirmation_body.unwrap_or_else(|| "".into()),
-                },
-                window,
-                cx,
-            );
-            cx.notify();
+            let target = TerminalCloseTarget::ArchiveAll {
+                tab_id: tab_id.map(str::to_owned),
+                session_ids: session_ids.clone(),
+                source,
+                confirmation_body: confirmation_body.unwrap_or_else(|| "".into()),
+            };
+            if supports_wt {
+                self.open_remote_archive_confirm_async(target, &session_ids, &[], window, cx);
+            } else {
+                TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
+                cx.notify();
+            }
             return;
         }
 
@@ -721,6 +767,7 @@ impl NativeRoot {
         }
         self.open_archive_confirm(
             TerminalCloseTarget::ArchiveAll {
+                tab_id: tab_id.map(str::to_owned),
                 session_ids,
                 source,
                 confirmation_body: confirmation_body.unwrap_or_else(|| "".into()),
@@ -732,18 +779,131 @@ impl NativeRoot {
     }
 
     pub(crate) fn confirm_terminal_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(confirm) = self.panes.close_confirm.as_ref() {
+            if self.remote_client.is_active() {
+                let target_valid = self.remote_client.overview(cx).is_some_and(|overview| {
+                    self.remote_archive_target_matches(&confirm.target, overview)
+                });
+                if !target_valid {
+                    if let Some(confirm) = self.panes.take_close_confirm() {
+                        confirm.restore_focus(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+            if let Some(rp) = confirm.remote_preview.as_ref() {
+                let current_client = self.front_page_client(cx);
+                if !current_client.is_remote()
+                    || current_client.target.computer_id() != rp.target.computer_id()
+                {
+                    if let Some(confirm) = self.panes.take_close_confirm() {
+                        confirm.restore_focus(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if rp.refreshing || !current_client.valid() || !current_client.features_discovered()
+                {
+                    return;
+                }
+                match rp.status {
+                    crate::surfaces::panes::RemoteArchivePreviewStatus::Pending => {
+                        if !current_client.supports_worktree_archive() {
+                            self.downgrade_remote_archive_confirm_to_archive_only(
+                                current_client.target,
+                                cx,
+                            );
+                        } else {
+                            self.refresh_remote_archive_confirm_before_confirm(window, cx);
+                        }
+                        return;
+                    }
+                    crate::surfaces::panes::RemoteArchivePreviewStatus::Verified => {
+                        if !current_client.supports_worktree_archive() {
+                            self.downgrade_remote_archive_confirm_to_archive_only(
+                                current_client.target,
+                                cx,
+                            );
+                            return;
+                        }
+                        let current_fingerprint =
+                            super::super::sidebar::remote_archive_overview_fingerprint(
+                                self.remote_client.overview(cx),
+                            );
+                        if rp.stale
+                            || current_client.target != rp.target
+                            || current_fingerprint != rp.overview_fingerprint
+                        {
+                            self.refresh_remote_archive_confirm_before_confirm(window, cx);
+                            return;
+                        }
+                    }
+                    crate::surfaces::panes::RemoteArchivePreviewStatus::ArchiveOnly => {}
+                }
+            }
+        }
         let Some(confirm) = self.panes.take_close_confirm() else {
             return;
         };
-        let worktree_removals = super::super::sidebar::checked_worktrees_to_remove(&confirm);
+        self.execute_confirmed_terminal_close(confirm, window, cx);
+    }
+
+    pub(crate) fn execute_confirmed_terminal_close(
+        &mut self,
+        confirm: crate::surfaces::panes::TerminalCloseConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_active() {
+            let target_valid = self.remote_client.overview(cx).is_some_and(|overview| {
+                self.remote_archive_target_matches(&confirm.target, overview)
+            });
+            if !target_valid {
+                confirm.restore_focus(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        let verified = confirm.remote_preview.as_ref().is_some_and(|rp| {
+            rp.status == crate::surfaces::panes::RemoteArchivePreviewStatus::Verified
+        });
+        let worktree_removals = if confirm.remote_preview.is_some() && !verified {
+            Vec::new()
+        } else {
+            super::super::sidebar::checked_worktrees_to_remove(&confirm)
+        };
+        let force_with_missions = verified;
+        let expected_sessions = match &confirm.target {
+            TerminalCloseTarget::ArchiveChatPane { session_id, .. } => vec![session_id.clone()],
+            TerminalCloseTarget::ArchiveAll { session_ids, .. } => session_ids.clone(),
+            TerminalCloseTarget::ArchiveMission { .. } => Vec::new(),
+        };
+        let remote_cleanup = confirm.remote_preview.as_ref().and_then(|rp| {
+            let client = self.front_page_client(cx);
+            (verified
+                && client.is_remote()
+                && client.valid()
+                && client.supports_worktree_archive()
+                && client.target == rp.target
+                && !worktree_removals.is_empty())
+            .then(|| super::super::sidebar::RemoteArchiveCleanup {
+                client,
+                expected_sessions,
+                expected_linked_missions: rp.preview_linked_missions.clone(),
+                worktrees: worktree_removals.clone(),
+            })
+        });
         confirm.restore_focus(window, cx);
         match confirm.target {
             TerminalCloseTarget::ArchiveChatPane { session_id, close } => {
-                self.archive_workspace_sessions_with_worktrees(
+                self.archive_workspace_sessions_with_cleanup(
                     vec![session_id],
                     ArchiveAllSource::Chat,
                     Some(close),
                     worktree_removals,
+                    remote_cleanup,
+                    force_with_missions,
                     window,
                     cx,
                 );
@@ -752,16 +912,22 @@ impl NativeRoot {
                 session_ids,
                 source,
                 ..
-            } => self.archive_workspace_sessions_with_worktrees(
+            } => self.archive_workspace_sessions_with_cleanup(
                 session_ids,
                 source,
                 None,
                 worktree_removals,
+                remote_cleanup,
+                force_with_missions,
                 window,
                 cx,
             ),
             TerminalCloseTarget::ArchiveMission { mission_id } => {
-                self.execute_archive_mission(&mission_id, worktree_removals, window, cx);
+                if self.front_page_client(cx).is_remote() {
+                    self.execute_remote_archive_mission(&mission_id, remote_cleanup, cx);
+                } else {
+                    self.execute_archive_mission(&mission_id, worktree_removals, window, cx);
+                }
             }
         }
     }

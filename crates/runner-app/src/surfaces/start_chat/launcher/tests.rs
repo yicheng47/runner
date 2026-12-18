@@ -2995,6 +2995,7 @@ impl runner_core::protocol::Transport for PromptLaunchFixture {
                                 installed_version: "0.147.0".into(),
                                 min_version: "0.149.0".into(),
                             }),
+                            worktree_error: None,
                         },
                     )));
                 }
@@ -6995,4 +6996,71 @@ fn dimmed_base_resolution_closes_open_base_picker_and_recovers_focus() {
             "base reset between cases",
         );
     }
+}
+
+#[test]
+fn local_started_chat_retry_keeps_entry_key_only_reuse_policy() {
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        let launcher = root.render_launcher(None, true, window, cx);
+        let codex = EntryKey::Agent("codex".into());
+        let claude = EntryKey::Agent("claude".into());
+        let scope = ProjectScope::Root;
+        let first_key = launcher
+            .read(cx)
+            .build_chat_launch(
+                &codex,
+                &scope,
+                Some("/tmp/repo-a".into()),
+                None,
+                false,
+                None,
+                (80, 24),
+                None,
+            )
+            .1;
+        launcher.update(cx, |view, cx| {
+            view.finish_local_chat_launch(
+                first_key,
+                Some("local-session-1".into()),
+                &Err(runner_core::protocol::ClientError::msg("layout failed")),
+                cx,
+            );
+            // Picking a checkout or opening/exiting New worktree must not eagerly discard local `started`.
+            view.pick_checkout(PathBuf::from("/tmp/repo-b"), window, cx);
+        });
+        let (retry_same_entry, _) = launcher.read(cx).build_chat_launch(
+            &codex,
+            &scope,
+            Some("/tmp/repo-b".into()),
+            Some(WorktreeSpec {
+                branch: "feat/local".into(),
+                base: Some("main".into()),
+            }),
+            false,
+            None,
+            (80, 24),
+            None,
+        );
+        assert_eq!(
+            retry_same_entry.started.as_deref(),
+            Some("local-session-1"),
+            "local retry must preserve EntryKey-only reuse policy"
+        );
+        let (other_entry, _) = launcher.read(cx).build_chat_launch(
+            &claude,
+            &scope,
+            Some("/tmp/repo-a".into()),
+            None,
+            false,
+            None,
+            (80, 24),
+            None,
+        );
+        assert!(
+            other_entry.started.is_none(),
+            "different local EntryKey must not reuse another agent's started session"
+        );
+    });
 }

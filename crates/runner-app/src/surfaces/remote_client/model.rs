@@ -1333,6 +1333,29 @@ impl ClientState {
         }
     }
 
+    pub(crate) fn apply_refreshed_overview(
+        &mut self,
+        computer: &str,
+        generation: u64,
+        overview: Overview,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection(computer) == Connection::Forgotten
+            || !self.load_data_is_current(computer, generation)
+        {
+            return;
+        }
+        *self.data_revisions.entry(computer.to_owned()).or_default() += 1;
+        *self
+            .overview_revisions
+            .entry(computer.to_owned())
+            .or_default() += 1;
+        self.record_overview_status_epochs(computer, &overview);
+        self.overviews.insert(computer.to_owned(), overview);
+        self.sync_remote_worktrees();
+        cx.notify();
+    }
+
     fn record_overview_status_epochs(&mut self, computer: &str, overview: &Overview) {
         for session_id in overview.sessions.keys() {
             *self

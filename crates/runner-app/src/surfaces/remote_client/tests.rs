@@ -192,6 +192,10 @@ impl Fake {
             .unwrap()
             .retain(|feature| !omit.contains(&feature.as_str()));
     }
+    pub(crate) fn set_fail_overview(&self, error: Option<&str>) {
+        *self.fail_overview_error.lock().unwrap() = error.map(str::to_owned);
+    }
+
     pub(crate) fn queue_result(&self, kind: &str, result: Result<serde_json::Value, ClientError>) {
         self.action_results
             .lock()
@@ -202,6 +206,9 @@ impl Fake {
     }
     pub(crate) fn request_count(&self, kind: &str) -> usize {
         action_trace(self, kind).len()
+    }
+    pub(crate) fn overview_call_count(&self) -> usize {
+        self.overview_calls.load(Ordering::SeqCst)
     }
     pub(crate) fn local_call_count(&self) -> usize {
         self.local_requests.lock().unwrap().len()
@@ -8971,6 +8978,32 @@ pub(crate) fn enable_missions(fake: &Fake) {
     );
 }
 
+pub(crate) fn enable_worktree_picker_only(fake: &Fake) {
+    enable_front_page(fake);
+    fake.features
+        .lock()
+        .unwrap()
+        .extend(["worktreeCheckout", "worktreeList"].map(str::to_owned));
+}
+
+pub(crate) fn enable_worktrees(fake: &Fake) {
+    enable_missions(fake);
+    fake.features.lock().unwrap().extend(
+        [
+            "role",
+            "worktreeCheckout",
+            "worktreeList",
+            "worktreeBranches",
+            "worktreeCheck",
+            "worktreeStart",
+            "worktreeArchivePreview",
+            "worktreeRemove",
+            "worktreeRestore",
+        ]
+        .map(str::to_owned),
+    );
+}
+
 pub(crate) fn library_catalog(count: usize) -> serde_json::Value {
     serde_json::json!({
         "roles": (0..count).map(|i| serde_json::json!({
@@ -10461,6 +10494,7 @@ pub(crate) fn update_gate_error() -> ClientError {
             installed_version: "0.147.0".into(),
             min_version: "0.149.0".into(),
         }),
+        worktree_error: None,
     }
 }
 

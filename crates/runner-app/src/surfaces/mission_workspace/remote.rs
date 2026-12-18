@@ -146,6 +146,7 @@ impl MissionWorkspace {
             self.stop_all_confirm = false;
             self.restart_confirm = None;
             self.remove_confirm = None;
+            self.restore_fallback = None;
             self.presentation.reset_dialog_focus(had_dialog);
         }
         if host_changed {
@@ -217,6 +218,32 @@ impl MissionWorkspace {
             if !actions_available || !members.iter().any(|member| &member.session.id == remove_id) {
                 self.remove_confirm = None;
                 self.presentation.reset_dialog_focus(true);
+            }
+        }
+        if let Some(fallback) = self.restore_fallback.as_ref() {
+            let valid_mission =
+                !self.archived() && !self.secondary && self.mission_view().is_some();
+            let stale = !self.client.valid()
+                || !self.client.supports_worktree_restore()
+                || self.client.target != fallback.target
+                || self.mission_id.as_deref() != Some(fallback.mission_id.as_str())
+                || match fallback.slot_session_id.as_deref() {
+                    Some(slot_id) => {
+                        !actions_available
+                            || !members.iter().any(|member| {
+                                member.session.id == slot_id
+                                    && member.session.status != SessionStatus::Running
+                            })
+                    }
+                    None => {
+                        !valid_mission
+                            || members
+                                .iter()
+                                .any(|member| member.session.status == SessionStatus::Running)
+                    }
+                };
+            if stale {
+                self.restore_fallback = None;
             }
         }
         if changed || !actions_available || mission_id.is_none() {
@@ -528,7 +555,7 @@ impl MissionWorkspace {
         remote_ids: impl FnOnce(T) -> Vec<String>,
         cx: &mut Context<Self>,
     ) -> Option<Result<T, String>> {
-        self.complete_mission_action_observed(action, result, remote_ids, |_, _, _| {}, cx)
+        self.complete_mission_action_observed(action, result, remote_ids, |_, _, _| false, cx)
     }
 
     pub(super) fn complete_mission_action_observed<T>(
@@ -536,7 +563,7 @@ impl MissionWorkspace {
         action: MissionAction,
         result: Result<T, String>,
         remote_ids: impl FnOnce(T) -> Vec<String>,
-        observe: impl FnOnce(&mut Self, bool, &mut Context<Self>),
+        observe: impl FnOnce(&mut Self, bool, &mut Context<Self>) -> bool,
         cx: &mut Context<Self>,
     ) -> Option<Result<T, String>> {
         let succeeded = result.is_ok();
@@ -547,7 +574,7 @@ impl MissionWorkspace {
             {
                 return None;
             }
-            observe(self, succeeded, cx);
+            let _ = observe(self, succeeded, cx);
             return Some(result);
         }
         let done = self.presentation.complete_action(
@@ -558,7 +585,7 @@ impl MissionWorkspace {
             result,
             remote_ids,
         )?;
-        observe(self, succeeded, cx);
+        let handled_by_fallback = observe(self, succeeded, cx);
         let MissionCompletion {
             key,
             client: guard,
@@ -602,7 +629,7 @@ impl MissionWorkspace {
                 });
             }
         }
-        if key != "rename" {
+        if key != "rename" && !handled_by_fallback {
             if let Err(error) = result {
                 self.report_error(
                     action_failure(crate::i18n::message("mission.update_action"), error),

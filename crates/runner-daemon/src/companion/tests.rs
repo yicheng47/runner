@@ -4503,6 +4503,7 @@ async fn stalled_folders_and_start_chat_actions_fail_at_lookup_deadline_and_next
             speed: None,
             project: Some(stalled_project_id),
             cwd: None,
+            worktree: None,
             cols: 80,
             rows: 24,
         })))
@@ -4593,6 +4594,7 @@ async fn stalled_folders_and_start_chat_actions_fail_at_lookup_deadline_and_next
             session: "s-resume-stalled-1507".into(),
             cols: 80,
             rows: 24,
+            restore_in_main: false,
         })))
         .await
         .unwrap();
@@ -6451,4 +6453,257 @@ async fn two_channels_share_mission_log_cache_across_title_rebuilds_and_drop_arc
     )
     .unwrap();
     assert!(!backend.mission_logs().contains("m-archive"));
+}
+
+#[tokio::test]
+async fn stalled_survivor_bounds_worktree_preview_and_list_without_blocking_subsequent_actions() {
+    use runner_core::companion::{
+        WorktreeArchivePreviewResult, WorktreeArchiveSessionTarget, WorktreeListResult,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let repo = temp.path().join("repo");
+    let stalled_preview_dir = temp.path().join("stalled-preview");
+    let stalled_list_dir = temp.path().join("stalled-list");
+    let healthy_dir = temp.path().join("healthy-dir");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&stalled_preview_dir).unwrap();
+    std::fs::create_dir_all(&stalled_list_dir).unwrap();
+    std::fs::create_dir_all(healthy_dir.join("inside-healthy")).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Runner Test"]);
+    git(&["config", "user.email", "test@runner.local"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    let wt_clean = repo.join(".worktrees/feat-clean");
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/clean",
+        &wt_clean.to_string_lossy(),
+    ]);
+
+    let core = Arc::new(crate::test_support::test_core_in(data_dir));
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-wt", "coder", "codex", "codex");
+        let now = chrono::Utc::now();
+        crate::repo::crew::insert(
+            &conn,
+            &crate::repo::crew::CrewRow {
+                id: "c-wt".into(),
+                name: "Team".into(),
+                system_prompt_addendum: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .unwrap();
+        crate::test_support::insert_test_slot(&conn, "sl-wt", "c-wt", "r-wt", "coder", 0, true);
+
+        let mut target = crate::test_support::test_session_row(
+            "chat-arch",
+            crate::model::SessionStatus::Stopped,
+        );
+        target.role_id = Some("r-wt".into());
+        target.cwd = Some(wt_clean.to_string_lossy().into_owned());
+        crate::test_support::insert_session_row(&conn, &target).unwrap();
+
+        conn.execute(
+            "INSERT INTO missions(id,crew_id,title,status,cwd,linked_session_id,started_at)
+             VALUES ('m-linked','c-wt','Linked M','running',?1,'chat-arch','2026-11-17T00:00:00Z')",
+            [wt_clean.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+        let mut stalled_preview = crate::test_support::test_session_row(
+            "chat-stalled-preview",
+            crate::model::SessionStatus::Stopped,
+        );
+        stalled_preview.role_id = Some("r-wt".into());
+        stalled_preview.cwd = Some(stalled_preview_dir.to_string_lossy().into_owned());
+        crate::test_support::insert_session_row(&conn, &stalled_preview).unwrap();
+
+        let mut stalled_list = crate::test_support::test_session_row(
+            "chat-stalled-list",
+            crate::model::SessionStatus::Running,
+        );
+        stalled_list.role_id = Some("r-wt".into());
+        stalled_list.cwd = Some(stalled_list_dir.to_string_lossy().into_owned());
+        crate::test_support::insert_session_row(&conn, &stalled_list).unwrap();
+    }
+
+    let backend = Arc::new(super::core::DaemonCore::new(Arc::downgrade(&core)));
+    let mut adapter = Adapter::new(backend, 1514, String::new()).unwrap();
+
+    // 1. Hold an unrelated surviving session's cwd and queue `worktreeArchivePreview` (#1)
+    //    followed immediately by `archive` (#2): preview must return promptly at the lookup
+    //    deadline failing closed (empty candidates, linkedMissions intact), and archive alone
+    //    must proceed in FIFO order right after. Keep the full lookup deadline for real Git
+    //    commands (so Windows CI cannot race them), shortening only the held survivor probe.
+    let pl_shrink_preview = core.files.path_lookup.clone();
+    core.files.path_lookup.add_hook(&wt_clean, move || {
+        pl_shrink_preview.set_timeout(Duration::from_millis(250));
+    });
+    let (entered_preview, release_preview) = {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pl_restore = core.files.path_lookup.clone();
+        core.files
+            .path_lookup
+            .add_hook(&stalled_preview_dir, move || {
+                pl_restore.set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+        (entered_rx, release_tx)
+    };
+    adapter
+        .request(ClientMessage::Action(Box::new(
+            ActionRequest::WorktreeArchivePreview {
+                id: 1,
+                sessions: vec![WorktreeArchiveSessionTarget {
+                    id: "chat-arch".into(),
+                    with_missions: true,
+                }],
+                missions: vec![],
+            },
+        )))
+        .await
+        .unwrap();
+    adapter
+        .request(ClientMessage::Action(Box::new(ActionRequest::Archive {
+            id: 2,
+            target: ActionTarget {
+                kind: ActionKind::Session,
+                id: "chat-arch".into(),
+            },
+            with_missions: true,
+        })))
+        .await
+        .unwrap();
+
+    let reply1 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("worktreeArchivePreview must finish at lookup deadline despite stalled survivor");
+    assert_eq!(reply1["type"], "result", "{reply1:?}");
+    assert_eq!(reply1["id"], 1);
+    let preview: WorktreeArchivePreviewResult =
+        serde_json::from_value(reply1["result"].clone()).unwrap();
+    assert_eq!(preview.linked_missions, vec!["m-linked"]);
+    assert!(
+        preview.candidates.is_empty(),
+        "stalled survivor occupancy must fail closed with no removal candidates: {preview:?}"
+    );
+    entered_preview
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stalled survivor path must have been probed via path_lookup");
+
+    let reply2 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("subsequent archive action must not be blocked by stalled preview survivor");
+    assert_eq!(reply2["type"], "result", "{reply2:?}");
+    assert_eq!(reply2["id"], 2);
+    assert_eq!(
+        reply2["result"]["archivedMissions"],
+        serde_json::json!(["m-linked"])
+    );
+
+    // 2. Hold an unrelated running session's cwd and queue `worktreeList` (#3) followed by
+    //    `folders` (#4): list must return promptly without holding a DB lock or hanging, and
+    //    `folders` must run immediately afterward in FIFO order.
+    let pl_shrink_list = core.files.path_lookup.clone();
+    core.files.path_lookup.add_hook(&repo, move || {
+        pl_shrink_list.set_timeout(Duration::from_millis(250));
+    });
+    let (entered_list, release_list) = {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pl_restore = core.files.path_lookup.clone();
+        core.files.path_lookup.add_hook(&stalled_list_dir, move || {
+            pl_restore.set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        (entered_rx, release_tx)
+    };
+    adapter
+        .request(ClientMessage::Action(Box::new(
+            ActionRequest::WorktreeList {
+                id: 3,
+                cwd: repo.to_string_lossy().into_owned(),
+            },
+        )))
+        .await
+        .unwrap();
+    adapter
+        .request(ClientMessage::Action(Box::new(ActionRequest::Folders {
+            id: 4,
+            path: Some(healthy_dir.to_string_lossy().into_owned()),
+        })))
+        .await
+        .unwrap();
+
+    let reply3 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("worktreeList must finish at lookup deadline despite stalled running session");
+    assert_eq!(reply3["type"], "result", "{reply3:?}");
+    assert_eq!(reply3["id"], 3);
+    let listed: WorktreeListResult = serde_json::from_value(reply3["result"].clone()).unwrap();
+    assert!(
+        listed
+            .entries
+            .iter()
+            .any(|entry| entry.branch.as_deref() == Some("feat/clean")),
+        "{listed:?}"
+    );
+    entered_list
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stalled running session path must have been probed via path_lookup");
+
+    let reply4 = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut adapter))
+        .await
+        .expect("subsequent folders action must run in FIFO order after stalled worktreeList");
+    assert_eq!(reply4["type"], "result", "{reply4:?}");
+    assert_eq!(reply4["id"], 4);
+    assert_eq!(
+        reply4["result"]["folders"],
+        serde_json::json!(["inside-healthy"])
+    );
+
+    release_preview.send(()).unwrap();
+    release_list.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_preview_dir, Duration::from_secs(5)));
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_list_dir, Duration::from_secs(5)));
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
 }

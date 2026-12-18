@@ -253,7 +253,7 @@ impl Sidebar {
         if self.front_page.is_remote() {
             entries.insert(
                 0,
-                if summary.mission.running {
+                if summary.mission.running && summary.any_session_live {
                     (
                         UiMenuItem::new(crate::i18n::message("ui.stop")).icon("square.svg"),
                         SidebarMenuAction::StopMission(summary.mission.id.clone()),
@@ -493,6 +493,16 @@ impl Sidebar {
             .map(|cwd| cwd.as_deref())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_resume_mission(
+        &mut self,
+        mission_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_sidebar_menu_action(SidebarMenuAction::ResumeMission(mission_id), window, cx);
+    }
+
     pub(super) fn handle_sidebar_menu_action(
         &mut self,
         action: SidebarMenuAction,
@@ -521,33 +531,33 @@ impl Sidebar {
                     }
                     return;
                 }
-                SidebarMenuAction::StopMission(id) | SidebarMenuAction::ResumeMission(id) => {
+                SidebarMenuAction::ResumeMission(id) => {
                     let id = id.clone();
-                    let action = action.clone();
+                    let origin_target = self.front_page.target.clone();
+                    if let Some(shell) = self.shell.upgrade() {
+                        window.defer(cx, move |window, cx| {
+                            shell.update(cx, |root, cx| {
+                                root.resume_remote_mission_from_sidebar(
+                                    origin_target,
+                                    id,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                    return;
+                }
+                SidebarMenuAction::StopMission(id) => {
+                    let id = id.clone();
                     if let Some(shell) = self.shell.upgrade() {
                         shell.update(cx, |root, cx| {
-                            let feature = match action {
-                                SidebarMenuAction::StopMission(_) => "stopMission",
-                                SidebarMenuAction::ResumeMission(_) => "resumeMission",
-                                _ => "archive",
-                            };
                             root.remote_client.remote_action(
                                 format!("mission:{id}"),
-                                &[feature],
+                                &["stopMission"],
                                 move |client| {
-                                    let mut done =
-                                        crate::surfaces::front_page::actions::Completion::default();
-                                    match action {
-                                        SidebarMenuAction::StopMission(_) => {
-                                            client.stop_mission(id)?
-                                        }
-                                        SidebarMenuAction::ResumeMission(_) => {
-                                            done.reopened_sessions = client
-                                                .resume_mission(id, (INITIAL_COLS, INITIAL_ROWS))?
-                                        }
-                                        _ => unreachable!(),
-                                    }
-                                    Ok(done)
+                                    client.stop_mission(id)?;
+                                    Ok(crate::surfaces::front_page::actions::Completion::default())
                                 },
                                 cx,
                             );
@@ -714,6 +724,14 @@ impl Sidebar {
                 };
                 if self.front_page.is_remote() {
                     if let Some(shell) = self.shell.upgrade() {
+                        if self.front_page.supports_worktree_archive() {
+                            window.defer(cx, move |window, cx| {
+                                shell.update(cx, |root, cx| {
+                                    root.request_archive_mission(mission_id, window, cx)
+                                });
+                            });
+                            return;
+                        }
                         shell.update(cx, |root, cx| {
                             root.remote_client.remote_action(
                                 format!("mission:{mission_id}"),

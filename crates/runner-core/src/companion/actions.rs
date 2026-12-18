@@ -116,6 +116,8 @@ pub enum ActionRequest {
         speed: Option<String>,
         project: Option<String>,
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<crate::protocol::worktree::WorktreeSpec>,
         cols: u16,
         rows: u16,
     },
@@ -123,6 +125,8 @@ pub enum ActionRequest {
         id: u64,
         project: Option<String>,
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<crate::protocol::worktree::WorktreeSpec>,
         cols: u16,
         rows: u16,
     },
@@ -139,6 +143,8 @@ pub enum ActionRequest {
         session: String,
         cols: u16,
         rows: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restore_in_main: bool,
     },
     Restart {
         id: u64,
@@ -227,6 +233,8 @@ pub enum ActionRequest {
         title: String,
         goal: Option<String>,
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<crate::protocol::worktree::WorktreeSpec>,
         cols: u16,
         rows: u16,
     },
@@ -239,6 +247,8 @@ pub enum ActionRequest {
         mission: String,
         cols: u16,
         rows: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restore_in_main: bool,
     },
     LinkMission {
         id: u64,
@@ -266,6 +276,43 @@ pub enum ActionRequest {
         id: u64,
         mission: String,
         handle: String,
+    },
+    WorktreeCheckout {
+        id: u64,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    WorktreeList {
+        id: u64,
+        cwd: String,
+    },
+    WorktreeBranches {
+        id: u64,
+        cwd: String,
+    },
+    WorktreeCheck {
+        id: u64,
+        cwd: String,
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
+    WorktreeArchivePreview {
+        id: u64,
+        #[serde(default)]
+        sessions: Vec<WorktreeArchiveSessionTarget>,
+        #[serde(default)]
+        missions: Vec<String>,
+    },
+    WorktreeRemove {
+        id: u64,
+        main_checkout: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
     },
 }
 
@@ -311,12 +358,54 @@ impl ActionRequest {
             "folders" => fields!(path: Option<String> => "a string or null"),
             "startChat" => {
                 fields!(role: Option<String> => "a string or null", runtime: Option<String> => "a string or null", model: Option<String> => "a string or null", effort: Option<String> => "a string or null", speed: Option<String> => "a string or null", project: Option<String> => "a string or null", cwd: Option<String> => "a string or null", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
+                    .or_else(|| {
+                        value
+                            .get("worktree")
+                            .is_some()
+                            .then(|| {
+                                super::messages::field_problem::<
+                                    Option<crate::protocol::worktree::WorktreeSpec>,
+                                >(
+                                    value, "worktree", "a worktree specification or null"
+                                )
+                            })
+                            .flatten()
+                    })
             }
             "startShell" => {
                 fields!(project: Option<String> => "a string or null", cwd: Option<String> => "a string or null", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
+                    .or_else(|| {
+                        value
+                            .get("worktree")
+                            .is_some()
+                            .then(|| {
+                                super::messages::field_problem::<
+                                    Option<crate::protocol::worktree::WorktreeSpec>,
+                                >(
+                                    value, "worktree", "a worktree specification or null"
+                                )
+                            })
+                            .flatten()
+                    })
             }
             "stop" | "close" | "markViewed" => fields!(session: String => "a string"),
-            "resume" | "restart" => {
+            "resume" => {
+                fields!(session: String => "a string", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
+                    .or_else(|| {
+                        value
+                            .get("restoreInMain")
+                            .is_some()
+                            .then(|| {
+                                super::messages::field_problem::<bool>(
+                                    value,
+                                    "restoreInMain",
+                                    "a boolean",
+                                )
+                            })
+                            .flatten()
+                    })
+            }
+            "restart" => {
                 fields!(session: String => "a string", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
             }
             "fork" => {
@@ -388,6 +477,19 @@ impl ActionRequest {
                 }),
             "startMission" => {
                 fields!(crew: String => "a string", project: Option<String> => "a string or null", title: String => "a string", goal: Option<String> => "a string or null", cwd: Option<String> => "a string or null", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
+                    .or_else(|| {
+                        value
+                            .get("worktree")
+                            .is_some()
+                            .then(|| {
+                                super::messages::field_problem::<
+                                    Option<crate::protocol::worktree::WorktreeSpec>,
+                                >(
+                                    value, "worktree", "a worktree specification or null"
+                                )
+                            })
+                            .flatten()
+                    })
             }
             "stopMission" | "unlinkMission" => fields!(mission: String => "a string"),
             "linkMission" => {
@@ -395,12 +497,59 @@ impl ActionRequest {
             }
             "resumeMission" => {
                 fields!(mission: String => "a string", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
+                    .or_else(|| {
+                        value
+                            .get("restoreInMain")
+                            .is_some()
+                            .then(|| {
+                                super::messages::field_problem::<bool>(
+                                    value,
+                                    "restoreInMain",
+                                    "a boolean",
+                                )
+                            })
+                            .flatten()
+                    })
             }
             "addMissionRole" => {
                 fields!(mission: String => "a string", role: String => "a string", handle: Option<String> => "a string or null", runtime: Option<String> => "a string or null", model: Option<String> => "a string or null", effort: Option<String> => "a string or null", speed: Option<String> => "a string or null", task: Option<String> => "a string or null", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
             }
             "removeMissionRole" => {
                 fields!(mission: String => "a string", handle: String => "a string")
+            }
+            "worktreeCheckout" => {
+                fields!(cwd: String => "a string", project: Option<String> => "a string or null")
+            }
+            "worktreeList" | "worktreeBranches" => fields!(cwd: String => "a string"),
+            "worktreeCheck" => {
+                fields!(cwd: String => "a string", branch: String => "a string", base: Option<String> => "a string or null")
+            }
+            "worktreeArchivePreview" => value
+                .get("sessions")
+                .is_some()
+                .then(|| {
+                    super::messages::field_problem::<Vec<WorktreeArchiveSessionTarget>>(
+                        value,
+                        "sessions",
+                        "an array of session targets",
+                    )
+                })
+                .flatten()
+                .or_else(|| {
+                    value
+                        .get("missions")
+                        .is_some()
+                        .then(|| {
+                            super::messages::field_problem::<Vec<String>>(
+                                value,
+                                "missions",
+                                "an array of strings",
+                            )
+                        })
+                        .flatten()
+                }),
+            "worktreeRemove" => {
+                fields!(mainCheckout: String => "a string", path: String => "a string", branch: Option<String> => "a string or null", commit: Option<String> => "a string or null")
             }
             _ => None,
         }
@@ -447,6 +596,12 @@ impl ActionRequest {
         "unlinkMission",
         "addMissionRole",
         "removeMissionRole",
+        "worktreeCheckout",
+        "worktreeList",
+        "worktreeBranches",
+        "worktreeCheck",
+        "worktreeArchivePreview",
+        "worktreeRemove",
     ];
     pub fn id(&self) -> u64 {
         match self {
@@ -490,6 +645,12 @@ impl ActionRequest {
             Self::UnlinkMission { id, .. } => *id,
             Self::AddMissionRole { id, .. } => *id,
             Self::RemoveMissionRole { id, .. } => *id,
+            Self::WorktreeCheckout { id, .. } => *id,
+            Self::WorktreeList { id, .. } => *id,
+            Self::WorktreeBranches { id, .. } => *id,
+            Self::WorktreeCheck { id, .. } => *id,
+            Self::WorktreeArchivePreview { id, .. } => *id,
+            Self::WorktreeRemove { id, .. } => *id,
         }
     }
     pub fn set_id(&mut self, value: u64) {
@@ -534,6 +695,12 @@ impl ActionRequest {
             Self::UnlinkMission { id, .. } => *id = value,
             Self::AddMissionRole { id, .. } => *id = value,
             Self::RemoveMissionRole { id, .. } => *id = value,
+            Self::WorktreeCheckout { id, .. } => *id = value,
+            Self::WorktreeList { id, .. } => *id = value,
+            Self::WorktreeBranches { id, .. } => *id = value,
+            Self::WorktreeCheck { id, .. } => *id = value,
+            Self::WorktreeArchivePreview { id, .. } => *id = value,
+            Self::WorktreeRemove { id, .. } => *id = value,
         }
     }
 }
@@ -862,4 +1029,274 @@ impl From<UsageUnavailableReason> for crate::protocol::usage::UnavailableReason 
             _ => Self::InvalidResponse,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeCheckoutResult {
+    pub checkout: super::Checkout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_base: Option<String>,
+}
+
+super::wire_enum!(WorktreeOccupantKind, Chat, {
+    Chat => "chat",
+    Terminal => "terminal",
+    MissionSlot => "missionSlot",
+});
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeOccupant {
+    pub kind: WorktreeOccupantKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeListEntry {
+    pub path: String,
+    pub kind: super::CheckoutKind,
+    pub managed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub prunable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncommitted: Option<usize>,
+    #[serde(default)]
+    pub occupants: Vec<WorktreeOccupant>,
+    pub launch_cwd: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeListResult {
+    pub main_checkout: String,
+    #[serde(default)]
+    pub entries: Vec<WorktreeListEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRemoteBranches {
+    pub remote: String,
+    #[serde(default)]
+    pub branches: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeBranchesResult {
+    #[serde(default)]
+    pub local: Vec<String>,
+    #[serde(default)]
+    pub remotes: Vec<WorktreeRemoteBranches>,
+}
+
+impl From<crate::protocol::changes::ChangesBranches> for WorktreeBranchesResult {
+    fn from(branches: crate::protocol::changes::ChangesBranches) -> Self {
+        Self {
+            local: branches.local,
+            remotes: branches
+                .remotes
+                .into_iter()
+                .map(|remote| WorktreeRemoteBranches {
+                    remote: remote.remote,
+                    branches: remote.branches,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<WorktreeBranchesResult> for crate::protocol::changes::ChangesBranches {
+    fn from(branches: WorktreeBranchesResult) -> Self {
+        Self {
+            local: branches.local,
+            remotes: branches
+                .remotes
+                .into_iter()
+                .map(|remote| crate::protocol::changes::RemoteBranches {
+                    remote: remote.remote,
+                    branches: remote.branches,
+                })
+                .collect(),
+            upstream: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeCheckResult {
+    NewBranch { base: String, path: String },
+    ExistingBranch { commit: String, path: String },
+    AlreadyCheckedOut { path: String },
+    Invalid { reason: String },
+    Unknown(serde_json::Value),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeCheckNewBranchWire {
+    status: String,
+    base: String,
+    path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeCheckExistingBranchWire {
+    status: String,
+    commit: String,
+    path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeCheckAlreadyCheckedOutWire {
+    status: String,
+    path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeCheckInvalidWire {
+    status: String,
+    reason: String,
+}
+
+impl Serialize for WorktreeCheckResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::NewBranch { base, path } => WorktreeCheckNewBranchWire {
+                status: "newBranch".to_owned(),
+                base: base.clone(),
+                path: path.clone(),
+            }
+            .serialize(serializer),
+            Self::ExistingBranch { commit, path } => WorktreeCheckExistingBranchWire {
+                status: "existingBranch".to_owned(),
+                commit: commit.clone(),
+                path: path.clone(),
+            }
+            .serialize(serializer),
+            Self::AlreadyCheckedOut { path } => WorktreeCheckAlreadyCheckedOutWire {
+                status: "alreadyCheckedOut".to_owned(),
+                path: path.clone(),
+            }
+            .serialize(serializer),
+            Self::Invalid { reason } => WorktreeCheckInvalidWire {
+                status: "invalid".to_owned(),
+                reason: reason.clone(),
+            }
+            .serialize(serializer),
+            Self::Unknown(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorktreeCheckResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let Some(status) = value.get("status").and_then(serde_json::Value::as_str) else {
+            return Err(serde::de::Error::missing_field("status"));
+        };
+        match status {
+            "newBranch" => {
+                let wire: WorktreeCheckNewBranchWire =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(Self::NewBranch {
+                    base: wire.base,
+                    path: wire.path,
+                })
+            }
+            "existingBranch" => {
+                let wire: WorktreeCheckExistingBranchWire =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(Self::ExistingBranch {
+                    commit: wire.commit,
+                    path: wire.path,
+                })
+            }
+            "alreadyCheckedOut" => {
+                let wire: WorktreeCheckAlreadyCheckedOutWire =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(Self::AlreadyCheckedOut { path: wire.path })
+            }
+            "invalid" => {
+                let wire: WorktreeCheckInvalidWire =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(Self::Invalid {
+                    reason: wire.reason,
+                })
+            }
+            _ => Ok(Self::Unknown(value)),
+        }
+    }
+}
+
+impl WorktreeCheckResult {
+    pub fn to_protocol(&self) -> Option<crate::protocol::worktree::WorktreeNameCheck> {
+        use crate::protocol::worktree::WorktreeNameCheck;
+        use std::path::PathBuf;
+        match self {
+            Self::NewBranch { base, path } => Some(WorktreeNameCheck::NewBranch {
+                base: base.clone(),
+                path: PathBuf::from(path),
+            }),
+            Self::ExistingBranch { commit, path } => Some(WorktreeNameCheck::ExistingBranch {
+                commit: commit.clone(),
+                path: PathBuf::from(path),
+            }),
+            Self::AlreadyCheckedOut { path } => Some(WorktreeNameCheck::AlreadyCheckedOut {
+                path: PathBuf::from(path),
+            }),
+            Self::Invalid { reason } => Some(WorktreeNameCheck::Invalid {
+                reason: reason.clone(),
+            }),
+            Self::Unknown(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeArchiveSessionTarget {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_missions: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeArchiveCandidate {
+    pub main_checkout: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncommitted: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeArchivePreviewResult {
+    #[serde(default)]
+    pub linked_missions: Vec<String>,
+    #[serde(default)]
+    pub candidates: Vec<WorktreeArchiveCandidate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRemoveResult {
+    pub path: String,
 }
