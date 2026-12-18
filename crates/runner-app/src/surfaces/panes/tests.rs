@@ -7762,8 +7762,8 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
     });
 
     // 1. Activate plain chat while sidebar is visible:
-    //    - Unpinned `role_tab` under Roles renders its running agent logo (`claude.svg`), not
-    //      `CHAT_ROLE_AVATAR:architect`.
+    //    - Unpinned `role_tab` under Roles omits its leading mark (`SIDEBAR_MARK` and
+    //      `CHAT_ROLE_AVATAR:architect` are absent while the compact role header holds the avatar).
     //    - Once pinned into Pinned, `role_tab` renders `CHAT_ROLE_AVATAR:architect` at 12×12
     //      inside its `SIDEBAR_MARK`.
     host.update(&mut visual, |root, _, cx| {
@@ -7774,24 +7774,18 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
         cx.notify();
     })
     .unwrap();
+    let sidebar_row_selector: &'static str =
+        Box::leak(format!("SIDEBAR_ROW sidebar-tab-{}", role_tab.id).into_boxed_str());
     let sidebar_mark_selector: &'static str =
         Box::leak(format!("SIDEBAR_MARK sidebar-tab-{}", role_tab.id).into_boxed_str());
-    let claude_selector: &'static str = Box::leak(
-        format!(
-            "SIDEBAR_MARK_ICON sidebar-tab-{} asset:{}",
-            role_tab.id,
-            crate::chat_icon::ChatIcon::for_runtime("claude-code").asset_path()
-        )
-        .into_boxed_str(),
-    );
-    wait(
-        &mut visual,
-        "unpinned role chat agent logo under Roles",
-        &|v| {
-            v.debug_bounds(sidebar_mark_selector).is_some()
-                && v.debug_bounds(claude_selector).is_some()
-                && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
-        },
+    wait(&mut visual, "unpinned role chat row under Roles", &|v| {
+        v.debug_bounds(sidebar_row_selector).is_some()
+            && v.debug_bounds("SIDEBAR_ROLE_AVATAR:role-arch").is_some()
+            && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+    });
+    assert!(
+        visual.debug_bounds(sidebar_mark_selector).is_none(),
+        "unpinned role chat under Roles must omit its leading runtime mark"
     );
     assert!(
         visual.debug_bounds("CHAT_ROLE_AVATAR:architect").is_none(),

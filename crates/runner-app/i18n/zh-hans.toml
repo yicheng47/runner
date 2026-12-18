@@ -2591,8 +2591,6 @@
 "projects.picker_footer_keys" = "↑↓ 移动 · ↵ 选择 · Tab 切换 · Esc 关闭"
 "projects.picker_footer_scope" = "名称或路径"
 "format.new_role_chat" = "新建 {role} 对话"
-"sidebar.role_chats_count.one" = "{count} 个对话"
-"sidebar.role_chats_count.other" = "{count} 个对话"
 "sidebar.role_pinned_chats_count.one" = "{count} 个置顶对话"
 "sidebar.role_pinned_chats_count.other" = "{count} 个置顶对话"
 "sidebar.project_chats_under_roles.one" = "{count} 个对话在角色下"

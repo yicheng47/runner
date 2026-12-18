@@ -881,16 +881,6 @@ pub(super) fn sidebar_tab_icon(
     }
 }
 
-/// Chat rows listed directly beneath a role header show the logo of the agent
-/// running that chat (using its own runtime, not the role's default), since the
-/// role header above already carries the role avatar (#1752).
-pub(super) fn sidebar_role_chat_icon(single_identity: Option<&ChatIdentity>) -> ChatIcon {
-    single_identity.map_or_else(
-        || ChatIcon::for_runtime(""),
-        |identity| ChatIcon::for_runtime(&identity.runtime),
-    )
-}
-
 pub(super) fn mission_menu_entries(
     node_id: &str,
     pinned: bool,

@@ -2591,8 +2591,6 @@
 "projects.picker_footer_keys" = "↑↓ move · ↵ select · Tab next · Esc close"
 "projects.picker_footer_scope" = "Name or path"
 "format.new_role_chat" = "New {role} chat"
-"sidebar.role_chats_count.one" = "{count} chat"
-"sidebar.role_chats_count.other" = "{count} chats"
 "sidebar.role_pinned_chats_count.one" = "{count} pinned chat"
 "sidebar.role_pinned_chats_count.other" = "{count} pinned chats"
 "sidebar.project_chats_under_roles.one" = "{count} chat under Roles"

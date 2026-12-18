@@ -1754,18 +1754,15 @@ impl Sidebar {
                     let single_identity = (pane_count == 1)
                         .then(|| members.first().map(|member| &member.identity))
                         .flatten();
-                    let icon = if in_role_group {
-                        super::menus::sidebar_role_chat_icon(single_identity)
-                    } else {
-                        super::menus::sidebar_tab_icon(pane_count, single_identity)
-                    };
+                    let icon = (!in_role_group)
+                        .then(|| super::menus::sidebar_tab_icon(pane_count, single_identity));
                     (
                         super::elements::tab_label_live(layout, members, &live_title),
                         icon,
                     )
                 }
                 SidebarRow::Mission { summary, .. } => {
-                    (summary.mission.title.clone(), ChatIcon::mission())
+                    (summary.mission.title.clone(), Some(ChatIcon::mission()))
                 }
             };
             SidebarPreviewRow {
@@ -1889,7 +1886,7 @@ pub(crate) struct SidebarPreviewRow {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) subtitle: Option<String>,
-    pub(crate) icon: ChatIcon,
+    pub(crate) icon: Option<ChatIcon>,
     pub(crate) live: bool,
     pub(crate) pinned: bool,
     pub(crate) attention: AttentionState,
