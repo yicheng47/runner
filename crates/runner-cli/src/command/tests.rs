@@ -2473,6 +2473,8 @@ fn every_command_leaf_parses_without_a_socket() {
         &["chat", "start", "--runtime", "codex"],
         &["session", "list"],
         &["session", "capture", "01S"],
+        &["session", "send", "01S", "hello"],
+        &["session", "send-key", "01S", "Enter"],
         &["session", "show", "01S"],
         &["session", "stop", "01S"],
         &["session", "archive", "01S"],
@@ -4060,4 +4062,367 @@ async fn session_show_defaults_to_caller_session_and_errors_off_bus() {
         calls,
         vec![("session_get".into(), json!({"session_id": MEMBER}))]
     );
+}
+
+#[tokio::test]
+async fn session_send_and_send_key_validate_stdin_args_and_error_semantics() {
+    use runner_core::protocol::{
+        SessionCaller, SessionOpError, SessionRawBytes, SessionSendArgs, SessionSendKeyArgs,
+        SessionSendPayload, SessionTarget, SessionWriteOutcome, SessionWriteOutput,
+        INPUT_MAX_BYTES,
+    };
+
+    // 1. CLI parsing & validation rules.
+    let leading_dash =
+        Cli::try_parse_from(["runner", "session", "send", "01S1", "--", "-leading-dash"]).unwrap();
+    validate_remote(&leading_dash, &BusContext::OffBus).unwrap();
+    assert_eq!(
+        output_view(&leading_dash.command),
+        output::View::SessionWrite
+    );
+
+    let send_key_ok =
+        Cli::try_parse_from(["runner", "session", "send-key", "01S1", "Shift+Enter"]).unwrap();
+    validate_remote(&send_key_ok, &BusContext::OffBus).unwrap();
+    assert_eq!(
+        output_view(&send_key_ok.command),
+        output::View::SessionWrite
+    );
+
+    let secret = "SECRET_ARG_NEVER_ECHO";
+    for bad_argv in [
+        vec!["runner", "session", "send", "01S1"],
+        vec!["runner", "session", "send", "01S1", "hello", "--stdin"],
+        vec!["runner", "session", "send", "01S1", "--raw"],
+        vec!["runner", "session", "send", "01S1", "hello", "--raw"],
+        vec!["runner", "session", "send", "   ", "hello"],
+        vec!["runner", "session", "send", "remote:host:01S1", "hello"],
+        vec!["runner", "session", "send", "01S1", ""],
+        vec![
+            "runner",
+            "session",
+            "send",
+            "01S1",
+            &format!("{secret}\x1b"),
+        ],
+        vec!["runner", "session", "send-key", "   ", "Enter"],
+        vec!["runner", "session", "send-key", "remote:host:01S1", "Enter"],
+        vec!["runner", "session", "send-key", "01S1", "Ctrl+Ctrl+C"],
+        vec![
+            "runner",
+            "session",
+            "send-key",
+            "01S1",
+            &format!("Ctrl+{secret}"),
+        ],
+    ] {
+        match Cli::try_parse_from(&bad_argv) {
+            Err(err) => assert_eq!(err.exit_code(), 2, "{bad_argv:?}"),
+            Ok(cli) => {
+                let err = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+                assert_eq!(err.code, 2, "{bad_argv:?}: {err:?}");
+                assert!(
+                    !err.message.contains(secret),
+                    "diagnostic echoed input for {bad_argv:?}: {}",
+                    err.message
+                );
+            }
+        }
+    }
+
+    // Partial BusContext fails with exit 2 before connecting.
+    let partial = BusContext::Partial {
+        missing: vec!["RUNNER_MISSION_ID"],
+    };
+    let err = validate_remote(&leading_dash, &partial).unwrap_err();
+    assert_eq!(err.code, 2);
+
+    // 2. Bounded stdin payload reader (empty, exact 1 MiB, > 1 MiB, invalid UTF-8, raw binary).
+    assert_eq!(
+        session::read_stdin_payload(&b""[..], false)
+            .unwrap_err()
+            .code,
+        2
+    );
+    assert_eq!(
+        session::read_stdin_payload(&b""[..], true)
+            .unwrap_err()
+            .code,
+        2
+    );
+
+    let exact_bytes = vec![b'x'; INPUT_MAX_BYTES];
+    assert_eq!(
+        session::read_stdin_payload(exact_bytes.as_slice(), false).unwrap(),
+        SessionSendPayload::Text("x".repeat(INPUT_MAX_BYTES))
+    );
+    assert_eq!(
+        session::read_stdin_payload(exact_bytes.as_slice(), true).unwrap(),
+        SessionSendPayload::Raw(SessionRawBytes(exact_bytes))
+    );
+
+    // Stream much larger than 1 MiB: take(INPUT_MAX_BYTES + 1) rejects without reading all of it.
+    struct CountingReader {
+        remaining: usize,
+        read_so_far: usize,
+    }
+    impl std::io::Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(b'a');
+            self.remaining -= n;
+            self.read_so_far += n;
+            Ok(n)
+        }
+    }
+    let mut reader = CountingReader {
+        remaining: 10 * 1024 * 1024,
+        read_so_far: 0,
+    };
+    let over_err = session::read_stdin_payload(&mut reader, true).unwrap_err();
+    assert_eq!(over_err.code, 2);
+    assert!(over_err.message.contains("1 MiB"));
+    assert_eq!(reader.read_so_far, INPUT_MAX_BYTES + 1);
+
+    let binary = vec![0x00, 0xff, 0x80, 0x1b, b'\r', b'\n', b'A'];
+    let utf8_err = session::read_stdin_payload(binary.as_slice(), false).unwrap_err();
+    assert_eq!(utf8_err.code, 2);
+    assert!(utf8_err.message.contains("--raw --stdin"));
+    assert_eq!(
+        session::read_stdin_payload(binary.as_slice(), true).unwrap(),
+        SessionSendPayload::Raw(SessionRawBytes(binary.clone()))
+    );
+
+    let ctrl_err =
+        session::read_stdin_payload(format!("{secret}\x00").as_bytes(), false).unwrap_err();
+    assert_eq!(ctrl_err.code, 2);
+    assert!(!ctrl_err.message.contains(secret));
+
+    // 3. Dispatch through typed client & write error mapping.
+    struct WriteTestClient {
+        started_at: chrono::DateTime<chrono::Utc>,
+        resolve_err: Mutex<Option<CliError>>,
+        send_calls: Mutex<Vec<SessionSendArgs>>,
+        key_calls: Mutex<Vec<SessionSendKeyArgs>>,
+    }
+    impl Caller for WriteTestClient {
+        async fn call(&self, name: &str, _: Value) -> Result<ToolResponse, CliError> {
+            panic!("session send/send-key must never use generic call ({name})");
+        }
+        async fn session_resolve_live(
+            &self,
+            _caller: SessionCaller,
+            _reference: &str,
+        ) -> Result<SessionTarget, CliError> {
+            if let Some(err) = self.resolve_err.lock().unwrap().take() {
+                return Err(err);
+            }
+            Ok(SessionTarget {
+                session_id: "01S_TARGET_000000000000001".into(),
+                started_at: self.started_at,
+            })
+        }
+        async fn session_send(
+            &self,
+            args: SessionSendArgs,
+        ) -> Result<SessionWriteOutput, CliError> {
+            let bytes = match &args.payload {
+                SessionSendPayload::Text(t) => t.len(),
+                SessionSendPayload::Raw(r) => r.0.len(),
+            };
+            self.send_calls.lock().unwrap().push(args.clone());
+            Ok(SessionWriteOutput {
+                session_id: args.session_id,
+                outcome: SessionWriteOutcome::Written,
+                bytes_written: bytes,
+            })
+        }
+        async fn session_send_key(
+            &self,
+            args: SessionSendKeyArgs,
+        ) -> Result<SessionWriteOutput, CliError> {
+            self.key_calls.lock().unwrap().push(args.clone());
+            Ok(SessionWriteOutput {
+                session_id: args.session_id,
+                outcome: SessionWriteOutcome::Written,
+                bytes_written: 1,
+            })
+        }
+    }
+
+    let ts: chrono::DateTime<chrono::Utc> = "2026-12-17T08:00:00Z".parse().unwrap();
+    let client = WriteTestClient {
+        started_at: ts,
+        resolve_err: Mutex::new(None),
+        send_calls: Mutex::new(Vec::new()),
+        key_calls: Mutex::new(Vec::new()),
+    };
+
+    let raw_cli = Cli::try_parse_from([
+        "runner",
+        "session",
+        "send",
+        "01S_TARGET",
+        "--stdin",
+        "--raw",
+    ])
+    .unwrap();
+    let Command::Session { command: raw_cmd } = &raw_cli.command else {
+        unreachable!()
+    };
+    let resp = session::run_session_with_stdin(
+        &client,
+        raw_cmd,
+        &BusContext::OffBus,
+        None,
+        binary.as_slice(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.value["outcome"], "written");
+    assert_eq!(resp.value["bytes_written"], binary.len());
+    assert_eq!(resp.value["session_id"], "01S_TARGET_000000000000001");
+    assert_eq!(
+        client.send_calls.lock().unwrap()[0].payload,
+        SessionSendPayload::Raw(SessionRawBytes(binary))
+    );
+
+    let Command::Session { command: key_cmd } = &send_key_ok.command else {
+        unreachable!()
+    };
+    let key_resp =
+        session::run_session_with_stdin(&client, key_cmd, &BusContext::OffBus, None, &b""[..])
+            .await
+            .unwrap();
+    assert_eq!(key_resp.value["outcome"], "written");
+    assert_eq!(client.key_calls.lock().unwrap()[0].key, "Shift+Enter");
+
+    // Exit-1 refusal during resolve gets leading `refused  ` prefix.
+    *client.resolve_err.lock().unwrap() = Some(CliError {
+        code: 1,
+        message: "caller mission is not active".into(),
+    });
+    let resolve_refused =
+        session::run_session_with_stdin(&client, key_cmd, &BusContext::OffBus, None, &b""[..])
+            .await
+            .unwrap_err();
+    assert_eq!(resolve_refused.code, 1);
+    assert!(
+        resolve_refused.message.starts_with("refused  "),
+        "{resolve_refused:?}"
+    );
+
+    // Write error exit codes & leading words match spec table.
+    let refused = CliError::from_session_write_op(SessionOpError::Refused("draft present".into()));
+    assert_eq!(refused.code, 1);
+    assert_eq!(refused.message, "refused  draft present");
+
+    let unknown = CliError::from_session_write_op(SessionOpError::Unknown("timed out".into()));
+    assert_eq!(unknown.code, 1);
+    assert_eq!(unknown.message, "unknown  timed out");
+
+    let usage = CliError::from_session_write_op(SessionOpError::Usage("bad ref".into()));
+    assert_eq!(usage.code, 2);
+
+    let not_running = CliError::from(ClientError::NotRunning);
+    assert_eq!(not_running.code, 3);
+
+    let blocked = CliError::from(ClientError::Blocked);
+    assert_eq!(blocked.code, 5);
+}
+
+#[test]
+fn parse_cli_sanitizes_write_errors_and_connect_errors_prefix_refused() {
+    let os_args = |slice: &[&str]| -> Vec<std::ffi::OsString> {
+        slice.iter().map(std::ffi::OsString::from).collect()
+    };
+
+    for (args, secret) in [
+        (
+            vec!["runner", "session", "send", "01S1", "--SECRET_FAKE_INPUT"],
+            "SECRET_FAKE_INPUT",
+        ),
+        (
+            vec!["runner", "session", "send", "01S1", "ok", "EXTRA_SECRET"],
+            "EXTRA_SECRET",
+        ),
+        (
+            vec![
+                "runner",
+                "--json",
+                "session",
+                "send",
+                "01S1",
+                "--GLOBAL_SECRET",
+            ],
+            "GLOBAL_SECRET",
+        ),
+        (
+            vec![
+                "runner",
+                "session",
+                "send-key",
+                "01S1",
+                "Enter",
+                "KEY_SECRET",
+            ],
+            "KEY_SECRET",
+        ),
+        (
+            vec!["runner", "session", "send-key", "01S1", "--KEY_FLAG_SECRET"],
+            "KEY_FLAG_SECRET",
+        ),
+    ] {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = parse_cli_with_writers(&os_args(&args), &mut stdout, &mut stderr).unwrap_err();
+        assert_eq!(code, 2, "{args:?}");
+        assert!(stdout.is_empty(), "stdout must be empty for {args:?}");
+        let err = String::from_utf8(stderr).unwrap();
+        assert!(
+            !err.contains(secret),
+            "stderr leaked secret {secret:?} for {args:?}: {err:?}"
+        );
+        assert!(
+            err.contains("invalid arguments"),
+            "expected static usage error for {args:?}: {err:?}"
+        );
+    }
+
+    // `--help` on write subcommands still prints help to stdout and exits 0.
+    for args in [
+        vec!["runner", "session", "send", "--help"],
+        vec!["runner", "session", "send-key", "--help"],
+    ] {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = parse_cli_with_writers(&os_args(&args), &mut stdout, &mut stderr).unwrap_err();
+        assert_eq!(code, 0, "{args:?}");
+        assert!(!stdout.is_empty(), "help must print to stdout for {args:?}");
+        assert!(stderr.is_empty(), "stderr must be empty for {args:?}");
+    }
+
+    // Connect/probe errors on write commands get leading `refused  ` on exit 1 while keeping 3/5.
+    let send_cli = Cli::try_parse_from(["runner", "session", "send", "01S1", "hi"]).unwrap();
+    let key_cli = Cli::try_parse_from(["runner", "session", "send-key", "01S1", "Enter"]).unwrap();
+    let list_cli = Cli::try_parse_from(["runner", "session", "list"]).unwrap();
+
+    for cmd in [&send_cli.command, &key_cli.command] {
+        let proto = map_connect_error(cmd, ClientError::Protocol("probe disconnected".into()));
+        assert_eq!(proto.code, 1);
+        assert_eq!(proto.message, "refused  probe disconnected");
+
+        let not_running = map_connect_error(cmd, ClientError::NotRunning);
+        assert_eq!(not_running.code, 3);
+
+        let blocked = map_connect_error(cmd, ClientError::Blocked);
+        assert_eq!(blocked.code, 5);
+    }
+
+    let list_proto = map_connect_error(
+        &list_cli.command,
+        ClientError::Protocol("probe disconnected".into()),
+    );
+    assert_eq!(list_proto.code, 1);
+    assert_eq!(list_proto.message, "probe disconnected");
 }

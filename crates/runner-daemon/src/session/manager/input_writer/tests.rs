@@ -170,3 +170,60 @@ fn closing_fails_pending_input_at_once_and_never_writes_it() {
     writer.wait_until(|state| state.in_flight.is_none());
     assert_eq!(pty.written(), [b"a"]);
 }
+
+#[test]
+fn wait_checked_separates_not_started_from_uncertain_on_close_overdue_and_sink_error() {
+    // 1. Closing while a write is in flight settles the in-flight write as Uncertain
+    //    and any queued write behind it as NotStarted.
+    let pty = Pty::default();
+    let writer = pty.writer(NO_DEADLINE);
+    let (entered, release) = pty.block_next();
+    let in_flight = writer.push(b"in-flight").unwrap();
+    started(&entered);
+    let queued = writer.push(b"queued").unwrap();
+    writer.close();
+
+    assert!(matches!(
+        in_flight.wait_checked(),
+        Err(WriteFailure::Uncertain(_))
+    ));
+    assert!(matches!(
+        queued.wait_checked(),
+        Err(WriteFailure::NotStarted(_))
+    ));
+    release.send(()).unwrap();
+    writer.wait_until(|state| state.in_flight.is_none());
+    assert_eq!(pty.written(), [b"in-flight"]);
+
+    // 2. Overdue settles the in-flight write as Written::Overdue and queued behind it as NotStarted.
+    let pty = Pty::default();
+    let writer = pty.writer(Duration::from_millis(80));
+    let (entered, release) = pty.block_next();
+    let slow = writer.push_when_idle(b"slow").unwrap().unwrap();
+    started(&entered);
+    let behind = writer.push(b"behind").unwrap();
+    assert!(matches!(
+        behind.wait_checked(),
+        Err(WriteFailure::NotStarted(_))
+    ));
+    assert!(matches!(slow.wait_checked(), Ok(Written::Overdue(_))));
+    release.send(()).unwrap();
+    writer.wait_until_idle();
+    assert_eq!(pty.written(), [b"slow"]);
+
+    // 3. A sink write failure settles as Uncertain because bytes may already have reached the PTY.
+    let failing = InputWriter::spawn(
+        "err",
+        NO_DEADLINE,
+        Sink::Bound(Box::new(|_| {
+            Err(crate::session::runtime::RuntimeError::Msg(
+                "broken pipe".into(),
+            ))
+        })),
+    );
+    let write = failing.push_when_idle(b"payload").unwrap().unwrap();
+    assert!(matches!(
+        write.wait_checked(),
+        Err(WriteFailure::Uncertain(_))
+    ));
+}

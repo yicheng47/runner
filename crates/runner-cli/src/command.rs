@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 use crate::env::{BusContext, MissionEnv};
 use crate::msg as bus;
 use crate::{env, help, output, signal};
-#[cfg(test)]
 use clap::Parser;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -50,6 +49,92 @@ use worktree::*;
 enum CommandOutcome {
     Output { response: ToolResponse, code: i32 },
     Done,
+}
+
+pub fn parse_cli_from(args: &[std::ffi::OsString]) -> Result<Cli, i32> {
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    parse_cli_with_writers(args, &mut stdout, &mut stderr)
+}
+
+fn write_subcommand_invocation(args: &[std::ffi::OsString]) -> Option<&'static str> {
+    let mut positionals = [None, None];
+    let mut count = 0usize;
+    for arg in args.iter().skip(1) {
+        let token = arg.to_str()?;
+        if token == "--" {
+            break;
+        }
+        if matches!(token, "--json" | "-q") {
+            continue;
+        }
+        if token.starts_with('-') {
+            continue;
+        }
+        positionals[count] = Some(token);
+        count += 1;
+        if count == 2 {
+            break;
+        }
+    }
+    match positionals {
+        [Some("session"), Some("send")] => Some("send"),
+        [Some("session"), Some("send-key")] => Some("send-key"),
+        _ => None,
+    }
+}
+
+fn parse_cli_with_writers(
+    args: &[std::ffi::OsString],
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+) -> Result<Cli, i32> {
+    match Cli::try_parse_from(args) {
+        Ok(cli) => Ok(cli),
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = write!(stdout, "{err}");
+                let _ = stdout.flush();
+                return Err(0);
+            }
+            if let Some(sub) = write_subcommand_invocation(args) {
+                // Sanitize malformed `session send` / `session send-key` invocations so clap
+                // diagnostics never echo positional input or `--<secret>` arguments.
+                let message = if sub == "send" {
+                    "runner session send: invalid arguments; pass <SESSION> <TEXT> (use `--` before text starting with `-`) or <SESSION> --stdin [--raw]. Run `runner session send --help` for usage."
+                } else {
+                    "runner session send-key: invalid arguments; pass <SESSION> <KEY>. Run `runner session send-key --help` for usage."
+                };
+                let _ = writeln!(stderr, "{message}");
+                let _ = stderr.flush();
+                return Err(2);
+            }
+            let _ = write!(stderr, "{err}");
+            let _ = stderr.flush();
+            Err(err.exit_code())
+        }
+    }
+}
+
+fn is_write_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Session {
+            command: SessionCommand::Send { .. } | SessionCommand::SendKey { .. }
+        }
+    )
+}
+
+fn map_connect_error(command: &Command, error: ClientError) -> CliError {
+    let cli_error = CliError::from(error);
+    if is_write_command(command) && cli_error.code == 1 {
+        session::map_write_resolve_error(cli_error)
+    } else {
+        cli_error
+    }
 }
 
 pub fn run(cli: Cli) -> i32 {
@@ -501,7 +586,9 @@ async fn run_remote(
         let timeout = timeout.as_deref().map(parse_duration).transpose()?;
         return run_mission_wait(mission, timeout).await;
     }
-    let client = SocketClient::connect().await?;
+    let client = SocketClient::connect()
+        .await
+        .map_err(|error| map_connect_error(&cli.command, error))?;
     if matches!(cli.command, Command::Status) {
         return status_response(&client, context)
             .map(|response| CommandOutcome::Output { response, code: 0 });

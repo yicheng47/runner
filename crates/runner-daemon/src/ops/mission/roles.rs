@@ -399,6 +399,7 @@ pub fn remove_role(state: &AppCore, mission_id: &str, handle: &str) -> Result<Mi
     if let Some(router) = state.routers.get(mission_id) {
         router.remove_roster_member(handle);
     }
+    state.sessions.note_control_layout_changed();
     let change = MissionRoleChange {
         mission_id: mission_id.into(),
         handle: handle.into(),

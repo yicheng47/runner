@@ -77,7 +77,15 @@ pub use super::state::{InputObservation, InputState, StatusSource};
 use super::state::{KeyOrigin, PersistKey, SessionEvent, SessionModel};
 #[cfg(test)]
 use super::status::Lifecycle;
-pub(crate) use output::{classify_local_input, LocalInputClass};
+pub(crate) use output::{
+    classify_local_input, CliWriteKind, LocalInputClass, WriteAdmissionRevisions,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteAdmissionSnapshot {
+    pub(crate) layout_rev: u64,
+    pub(crate) controller_rev: Option<u64>,
+}
 #[cfg(test)]
 const RECENT_LOCAL_INPUT_WINDOW: Duration = Duration::from_secs(2);
 
@@ -133,6 +141,8 @@ struct SessionHandle {
     input: input_writer::InputQueue,
     /// Generation-scoped native role instruction file owned by this live process.
     system_prompt_path: Option<PathBuf>,
+    /// Persisted `sessions.started_at` timestamp for this live process generation.
+    started_at: Option<DateTime<Utc>>,
 }
 
 impl Drop for SessionHandle {
@@ -290,6 +300,7 @@ struct SessionState {
     // Retain pre-attachment keys without exposing a runtime state that did not exist before.
     key_only: bool,
     pending_spawn: bool,
+    is_shell_runtime: bool,
     delivery_runtime: String,
     turn_started: u64,
     #[cfg(all(test, unix))]
@@ -510,6 +521,7 @@ pub struct SessionManager {
     input_deadline_ms: AtomicU64,
     terminal_palette: Mutex<runner_terminal::palette::TerminalPalette>,
     terminal_control: Mutex<terminal::ControlState>,
+    pending_desktop_input: Arc<Mutex<HashMap<String, usize>>>,
     control_group_revision: AtomicU64,
     last_desktop_cell_size: Mutex<Option<(u16, u16)>>,
     unstopped_late_handles: Mutex<Vec<Arc<RetainedLateHandleEntry>>>,
@@ -793,7 +805,46 @@ pub struct PendingMissionSpawn {
     system_prompt_file: Option<crate::session::system_prompt::PromptFile>,
 }
 
+/// RAII count of desktop `wire::INPUT` frames accepted by runnerd's connection
+/// reader until `desktop_input` hands them off to `TerminalInput` (or exits).
+pub(crate) struct PendingDesktopInput {
+    map: Arc<Mutex<HashMap<String, usize>>>,
+    session_id: String,
+}
+
+impl Drop for PendingDesktopInput {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap();
+        if let Some(count) = guard.get_mut(&self.session_id) {
+            if *count <= 1 {
+                guard.remove(&self.session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 impl SessionManager {
+    pub(crate) fn begin_pending_desktop_input(&self, session_id: &str) -> PendingDesktopInput {
+        let mut guard = self.pending_desktop_input.lock().unwrap();
+        *guard.entry(session_id.to_owned()).or_insert(0) += 1;
+        PendingDesktopInput {
+            map: Arc::clone(&self.pending_desktop_input),
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    pub(crate) fn has_pending_desktop_input(&self, session_id: &str) -> bool {
+        self.pending_desktop_input
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
     pub(crate) fn set_hook_endpoint(&self, endpoint: runner_core::app_paths::IpcEndpoint) {
         *self.hook_endpoint.write().unwrap() = Some(endpoint);
     }
@@ -846,6 +897,7 @@ impl SessionManager {
             input_deadline_ms: AtomicU64::new(input_writer::INPUT_WRITE_DEADLINE.as_millis() as u64),
             terminal_palette: Mutex::new(runner_terminal::palette::RUNNER),
             terminal_control: Mutex::default(),
+            pending_desktop_input: Arc::default(),
             control_group_revision: AtomicU64::new(0),
             last_desktop_cell_size: Mutex::new(None),
             unstopped_late_handles: Mutex::default(),
@@ -1224,6 +1276,44 @@ impl SessionManager {
     #[cfg(all(windows, test))]
     pub(crate) fn windows_first_turn_worker_count(&self) -> usize {
         self.pending_first_turn_worker_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_terminal_input(&self, session_id: &str) -> bool {
+        self.has_pending_desktop_input(session_id)
+            || self.session_state(session_id).is_some_and(|session| {
+                session
+                    .lock()
+                    .unwrap()
+                    .terminal_input
+                    .as_ref()
+                    .is_some_and(terminal::TerminalInput::has_pending)
+            })
+    }
+
+    /// Snapshots the layout revision and the target session's current controller revision
+    /// under `terminal_control` before target verification so admission detects scope/layout
+    /// changes and Desktop -> remote -> Desktop controller cycles.
+    pub(crate) fn write_admission_snapshot(&self, session_id: &str) -> WriteAdmissionSnapshot {
+        let _control = self.terminal_control.lock().unwrap();
+        let layout_rev = self.control_group_revision.load(Ordering::Acquire);
+        let controller_rev = self
+            .session_state(session_id)
+            .map(|session| session.lock().unwrap().controller_revision);
+        WriteAdmissionSnapshot {
+            layout_rev,
+            controller_rev,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hold_input_dequeue(&self, session_id: &str, hold: bool) {
+        self.test_input_writer(session_id).set_hold_dequeue(hold);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_input_writer_for_test(&self, session_id: &str) {
+        self.test_input_writer(session_id).close();
     }
 
     #[cfg(test)]

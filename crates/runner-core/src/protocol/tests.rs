@@ -1043,6 +1043,26 @@ impl Sample for crate::remote::DirectEndpointSaveResult {
     }
 }
 
+variant!(SessionSendPayload => Self::Raw(SessionRawBytes(vec![0, 27, 255])));
+record!(SessionSendArgs {
+    caller,
+    session_id,
+    started_at,
+    payload
+});
+record!(SessionSendKeyArgs {
+    caller,
+    session_id,
+    started_at,
+    key
+});
+variant!(SessionWriteOutcome => Self::Written);
+record!(SessionWriteOutput {
+    session_id,
+    outcome,
+    bytes_written
+});
+
 macro_rules! round_trip_api {
     ($( $name:ident($( $arg:ident: $client_ty:ty => $wire_ty:ty = $convert:block ),*) -> $out:ty [$fast:literal] => $handler:expr_2021; )*) => {
         #[test]

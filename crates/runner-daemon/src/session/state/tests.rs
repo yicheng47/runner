@@ -5940,3 +5940,142 @@ fn program_status_latch_first_scoping_clear_and_respawn_reset() {
     model.set_program_status_root_filter(crate::runtimes::ProgramStatusRootFilter::LatchFirst);
     assert_eq!(model.program_status_latched_app(), None);
 }
+
+#[test]
+fn cli_write_helpers_preserve_expired_drafts_recent_typing_and_unknown_readiness() {
+    let start = Instant::now();
+    let now = |elapsed| Now {
+        monotonic: start + elapsed,
+        wall_millis: elapsed.as_millis() as i64,
+    };
+    let mut model = SessionModel::default();
+    model.apply(SessionEvent::Attached, now(Duration::ZERO));
+
+    // Freshly attached agent has unknown readiness.
+    assert_eq!(model.agent_input_readiness(), AgentInputReadiness::Unknown);
+
+    // Baseline idle transitions readiness to Idle.
+    model.apply(
+        SessionEvent::Transition {
+            state: SessionActivityState::Idle,
+            source: StatusSource::Forwarder,
+            live: true,
+        },
+        now(Duration::from_secs(1)),
+    );
+    assert_eq!(model.agent_input_readiness(), AgentInputReadiness::Idle);
+    assert!(!model.has_detected_draft(None));
+
+    // Screen-observed draft survives past OBSERVED_DRAFT_HOLD_CAP (even after router hold drops).
+    model.apply(
+        SessionEvent::TestInputAt(Some(start + Duration::from_secs(2))),
+        now(Duration::from_secs(2)),
+    );
+    model.note_local_input_observed(start + Duration::from_secs(2));
+    assert!(model.has_recent_local_input(start + Duration::from_secs(3), None));
+    assert!(!model.has_recent_local_input(start + Duration::from_secs(5), None));
+    model.apply(
+        SessionEvent::Composer {
+            observation: InputObservation {
+                state: InputState::Drafting,
+                since: start + Duration::from_secs(2),
+                composing: false,
+                composer_visible: true,
+            },
+            live: true,
+        },
+        now(Duration::from_secs(2)),
+    );
+    assert!(
+        model.draft_hold(start + Duration::from_secs(3)).is_some(),
+        "router draft hold is active before OBSERVED_DRAFT_HOLD_CAP"
+    );
+    let after_cap =
+        start + Duration::from_secs(2) + OBSERVED_DRAFT_HOLD_CAP + Duration::from_secs(1);
+    assert!(
+        model.draft_hold(after_cap).is_none(),
+        "router draft hold expires at OBSERVED_DRAFT_HOLD_CAP"
+    );
+    assert!(
+        model.has_detected_draft(None),
+        "underlying draft remains a draft past OBSERVED_DRAFT_HOLD_CAP"
+    );
+
+    // Clearing the composer back to Idle clears the detected draft even if local_input_pending was set,
+    // AND clears router's last_local_input_at, while keeping recent desktop observation active
+    // for CLI admission through RECENT_LOCAL_INPUT_WINDOW without extending router holds.
+    model.apply(
+        SessionEvent::TestPending(true),
+        now(Duration::from_secs(10)),
+    );
+    let clear_key_at = start + Duration::from_secs(11);
+    model.note_local_input_observed(clear_key_at);
+    model.apply(
+        SessionEvent::Composer {
+            observation: InputObservation {
+                state: InputState::Idle,
+                since: clear_key_at,
+                composing: false,
+                composer_visible: true,
+            },
+            live: true,
+        },
+        now(Duration::from_secs(11)),
+    );
+    assert!(!model.has_detected_draft(None));
+    assert!(
+        model.draft_quiescent(clear_key_at + Duration::from_millis(100)),
+        "router draft_quiescent must not be extended by desktop observation after clear echo"
+    );
+    assert!(
+        model.has_recent_local_input(clear_key_at + Duration::from_millis(100), None),
+        "CLI admission must still treat recent desktop clear edit as recent typing"
+    );
+    assert!(
+        !model.has_recent_local_input(clear_key_at + RECENT_LOCAL_INPUT_WINDOW, None),
+        "CLI admission allows input again once RECENT_LOCAL_INPUT_WINDOW expires"
+    );
+
+    // Native EditorDraft overrides observed state.
+    model.apply(
+        SessionEvent::Agent {
+            event: agent::AgentEvent::EditorDraft { drafting: true },
+            live: true,
+        },
+        now(Duration::from_secs(12)),
+    );
+    assert!(model.has_detected_draft(None));
+    model.apply(
+        SessionEvent::Agent {
+            event: agent::AgentEvent::EditorDraft { drafting: false },
+            live: true,
+        },
+        now(Duration::from_secs(13)),
+    );
+    assert!(!model.has_detected_draft(None));
+
+    // Busy / Working -> Working; BridgeFailed with no baseline -> Unknown (not Idle!).
+    model.apply(
+        SessionEvent::Transition {
+            state: SessionActivityState::Busy,
+            source: StatusSource::Hook,
+            live: true,
+        },
+        now(Duration::from_secs(14)),
+    );
+    assert_eq!(model.agent_input_readiness(), AgentInputReadiness::Working);
+    model.apply(
+        SessionEvent::Transition {
+            state: SessionActivityState::Idle,
+            source: StatusSource::InputEscape,
+            live: true,
+        },
+        now(Duration::from_secs(15)),
+    );
+    assert_eq!(model.activity(), Some(SessionActivityState::Idle));
+    assert_eq!(
+        model.agent_input_readiness(),
+        AgentInputReadiness::Unknown,
+        "Activity::Unavailable after InputEscape must be Unknown, never Idle"
+    );
+}

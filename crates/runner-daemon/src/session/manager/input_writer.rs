@@ -54,6 +54,22 @@ pub(super) enum Written {
     Overdue(String),
 }
 
+/// Distinguishes a write that was dropped before `sink.write` started from one that failed
+/// or was interrupted after `sink.write` may already have delivered some or all bytes.
+#[derive(Debug)]
+pub(super) enum WriteFailure {
+    NotStarted(Error),
+    Uncertain(Error),
+}
+
+impl WriteFailure {
+    pub(super) fn into_error(self) -> Error {
+        match self {
+            Self::NotStarted(err) | Self::Uncertain(err) => err,
+        }
+    }
+}
+
 pub(super) struct InputWriter {
     session_id: String,
     deadline: Duration,
@@ -70,6 +86,8 @@ struct WriterState {
     /// input is refused until it returns.
     stalled: bool,
     closed: bool,
+    #[cfg(test)]
+    hold_dequeue: bool,
 }
 
 struct InFlight {
@@ -79,10 +97,10 @@ struct InFlight {
 }
 
 #[derive(Default)]
-struct Outcome(Mutex<Option<Result<Written>>>);
+struct Outcome(Mutex<Option<std::result::Result<Written, WriteFailure>>>);
 
 impl Outcome {
-    fn settle(&self, result: Result<Written>) {
+    fn settle(&self, result: std::result::Result<Written, WriteFailure>) {
         self.0.lock().unwrap().get_or_insert(result);
     }
 }
@@ -188,17 +206,17 @@ impl InputWriter {
         }
     }
 
-    fn close(&self) {
+    pub(super) fn close(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         let state = &mut *state;
-        for outcome in state.queue.drain(..).map(|(_, outcome)| outcome).chain(
-            state
-                .in_flight
-                .as_ref()
-                .map(|write| Arc::clone(&write.outcome)),
-        ) {
-            outcome.settle(Err(self.closed_error()));
+        for (_, outcome) in state.queue.drain(..) {
+            outcome.settle(Err(WriteFailure::NotStarted(self.closed_error())));
+        }
+        if let Some(write) = state.in_flight.as_ref() {
+            write
+                .outcome
+                .settle(Err(WriteFailure::Uncertain(self.closed_error())));
         }
         state.queued_bytes = 0;
         self.changed.notify_all();
@@ -223,7 +241,7 @@ impl InputWriter {
             self.session_id
         ))));
         for (_, outcome) in state.queue.drain(..) {
-            outcome.settle(Err(self.dropped_error()));
+            outcome.settle(Err(WriteFailure::NotStarted(self.dropped_error())));
         }
         state.queued_bytes = 0;
         self.changed.notify_all();
@@ -234,6 +252,11 @@ impl InputWriter {
         loop {
             if state.closed {
                 return;
+            }
+            #[cfg(test)]
+            if state.hold_dequeue {
+                state = self.changed.wait(state).unwrap();
+                continue;
             }
             let Some((bytes, outcome)) = state.queue.pop_front() else {
                 state = self.changed.wait(state).unwrap();
@@ -257,9 +280,19 @@ impl InputWriter {
                     write.started.elapsed()
                 );
             }
-            outcome.settle(result.map(|()| Written::Done));
+            outcome.settle(match result {
+                Ok(()) => Ok(Written::Done),
+                Err(error) => Err(WriteFailure::Uncertain(error)),
+            });
             self.changed.notify_all();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_hold_dequeue(&self, hold: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.hold_dequeue = hold;
+        self.changed.notify_all();
     }
 
     #[cfg(test)]
@@ -303,6 +336,10 @@ impl InputWriter {
 
 impl PendingWrite {
     pub(super) fn wait(self) -> Result<Written> {
+        self.wait_checked().map_err(WriteFailure::into_error)
+    }
+
+    pub(super) fn wait_checked(self) -> std::result::Result<Written, WriteFailure> {
         let writer = &self.writer;
         let mut state = writer.state.lock().unwrap();
         loop {

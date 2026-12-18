@@ -759,6 +759,7 @@ fn install_test_session_handle(manager: &SessionManager, session_id: &str) {
         forwarder: None,
         input: Default::default(),
         system_prompt_path: None,
+        started_at: None,
         stop: Arc::new(AtomicBool::new(false)),
     });
 }

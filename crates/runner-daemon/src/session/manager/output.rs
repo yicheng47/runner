@@ -1,9 +1,26 @@
-use super::input_writer::Written;
+use super::input_writer::{WriteFailure, Written};
 use super::*;
 use crate::session::pty_runtime::interrupt_key;
 pub(crate) use crate::session::state::LocalInputClass;
-use crate::session::state::{InputCheckpoint, CTRL_C_INTERRUPT};
+use crate::session::state::{AgentInputReadiness, InputCheckpoint, CTRL_C_INTERRUPT};
+use runner_core::protocol::session::{
+    text_has_control_whitespace, validate_raw_input, validate_text_input, ParsedKey,
+    SessionOpError, SessionWriteOutcome, SessionWriteOutput,
+};
+use runner_core::protocol::terminal::{InputEvent, InputKind};
 use rusqlite::OptionalExtension;
+
+pub(crate) enum CliWriteKind {
+    Text(String),
+    Raw(Vec<u8>),
+    Key(ParsedKey),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteAdmissionRevisions {
+    pub(crate) layout_rev: Option<u64>,
+    pub(crate) expected_controller_rev: Option<u64>,
+}
 
 // Match alacritty's read budget while bounding a single terminal-lock hold.
 const MAX_OUTPUT_BURST: usize = 1024 * 1024;
@@ -1028,6 +1045,429 @@ impl SessionManager {
             self.capture_codex_session_key(session_id);
         }
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cli_write_checked_with_hooks(
+        &self,
+        session_id: &str,
+        expected_started_at: DateTime<Utc>,
+        revisions: WriteAdmissionRevisions,
+        kind: CliWriteKind,
+        events: &dyn SessionEvents,
+        before_admission: impl FnOnce(),
+        before_final_push: impl FnOnce(),
+    ) -> std::result::Result<SessionWriteOutput, SessionOpError> {
+        // Validate input upfront before touching any session locks.
+        match &kind {
+            CliWriteKind::Text(text) => {
+                validate_text_input(text).map_err(SessionOpError::Usage)?;
+            }
+            CliWriteKind::Raw(bytes) => {
+                validate_raw_input(bytes).map_err(SessionOpError::Usage)?;
+            }
+            CliWriteKind::Key(_) => {}
+        }
+
+        let Some(session) = self.session_state(session_id) else {
+            return Err(SessionOpError::Refused(format!(
+                "session {session_id} is no longer live"
+            )));
+        };
+
+        before_admission();
+
+        // Canonical lock order:
+        // terminal_control -> delivery_gate.state -> session -> ModelActor -> pending_desktop_input -> InputWriter.state.
+        let control = self.terminal_control.lock().unwrap();
+        let gate = session.lock().unwrap().delivery_gate.clone();
+        let mut delivery = gate.state.lock().unwrap();
+        let mut state = session.lock().unwrap();
+
+        if let Some(expected_layout_rev) = revisions.layout_rev {
+            if self.control_group_revision.load(Ordering::Acquire) != expected_layout_rev {
+                return Err(SessionOpError::Refused(
+                    "session scope or layout changed before admission".into(),
+                ));
+            }
+        }
+        if state.killed || state.resuming || state.pending_spawn {
+            return Err(SessionOpError::Refused(format!(
+                "session {session_id} is stopping or restarting"
+            )));
+        }
+        let Some(handle) = state.handle.as_ref() else {
+            return Err(SessionOpError::Refused(format!(
+                "session {session_id} is no longer live"
+            )));
+        };
+        if handle.stop.load(Ordering::Acquire) {
+            return Err(SessionOpError::Refused(format!(
+                "session {session_id} is stopping"
+            )));
+        }
+        if handle.started_at != Some(expected_started_at) {
+            return Err(SessionOpError::Refused(format!(
+                "session {session_id} was restarted since target resolution"
+            )));
+        }
+        if state.controller != terminal::Controller::Desktop {
+            return Err(SessionOpError::Refused(
+                "session is not under local desktop control".into(),
+            ));
+        }
+        if revisions
+            .expected_controller_rev
+            .is_some_and(|expected| expected != state.controller_revision)
+        {
+            return Err(SessionOpError::Refused(
+                "session control changed before admission".into(),
+            ));
+        }
+        if control.compositions.contains_key(session_id) {
+            return Err(SessionOpError::Refused(
+                "session has active input composition".into(),
+            ));
+        }
+        if delivery.in_flight || delivery.next_ticket != delivery.next_served {
+            return Err(SessionOpError::Refused(
+                "session has conflicting input or delivery in flight".into(),
+            ));
+        }
+        if self.has_pending_desktop_input(session_id)
+            || state
+                .terminal_input
+                .as_ref()
+                .is_some_and(terminal::TerminalInput::has_pending)
+        {
+            return Err(SessionOpError::Refused(
+                "session has desktop input in flight".into(),
+            ));
+        }
+        let Some(terminal) = state.terminal.clone() else {
+            return Err(SessionOpError::Refused(format!(
+                "terminal model is unavailable for session {session_id}"
+            )));
+        };
+        let Some(snap) = terminal.try_input_snapshot() else {
+            return Err(SessionOpError::Refused(format!(
+                "terminal model is stopped for session {session_id}"
+            )));
+        };
+        if snap.observation.composing {
+            return Err(SessionOpError::Refused(
+                "session has active input composition".into(),
+            ));
+        }
+
+        let is_shell = state.is_shell_runtime || state.model.is_shell();
+        if !is_shell {
+            if handle.startup.is_some() || handle.pending_first_turn.is_some() {
+                return Err(SessionOpError::Refused("agent is still starting up".into()));
+            }
+            if state.model.status().observation.needs_you() {
+                return Err(SessionOpError::Refused(
+                    "agent is waiting for human interaction in its terminal".into(),
+                ));
+            }
+            let now = crate::session::clock::now();
+            if state
+                .model
+                .has_recent_local_input(now, Some(snap.observation))
+            {
+                return Err(SessionOpError::Refused(
+                    "recent terminal typing is still settling; try again after typing stops".into(),
+                ));
+            }
+            if state.model.unsent_notice()
+                || snap.unsent_notice
+                || snap.observation.state == runner_terminal::input_state::InputState::Unsent
+            {
+                return Err(SessionOpError::Refused(
+                    "an unsubmitted inbox notice or report occupies the composer".into(),
+                ));
+            }
+            match state.model.agent_input_readiness() {
+                AgentInputReadiness::Idle => match &kind {
+                    CliWriteKind::Text(_) | CliWriteKind::Raw(_) => {
+                        if state.model.has_detected_draft(Some(snap.observation)) {
+                            return Err(SessionOpError::Refused(
+                                "the agent has an unsent draft; inspect the composer before sending a key".into(),
+                            ));
+                        }
+                    }
+                    CliWriteKind::Key(_) => {}
+                },
+                AgentInputReadiness::Working => match &kind {
+                    CliWriteKind::Key(parsed) if parsed.is_working_agent_allowed() => {}
+                    CliWriteKind::Key(_) => {
+                        return Err(SessionOpError::Refused(
+                            "agent is working; only Ctrl+C or Escape is allowed during an active turn".into(),
+                        ));
+                    }
+                    CliWriteKind::Text(_) | CliWriteKind::Raw(_) => {
+                        return Err(SessionOpError::Refused(
+                            "agent is working; wait for it to become idle before sending input"
+                                .into(),
+                        ));
+                    }
+                },
+                AgentInputReadiness::Unknown => {
+                    return Err(SessionOpError::Refused(
+                        "agent readiness is unknown; inspect the session before sending input"
+                            .into(),
+                    ));
+                }
+            }
+        }
+
+        let (bytes, cli_input, input_class, submitted, cancel) = match kind {
+            CliWriteKind::Text(text) => {
+                let bracketed = snap
+                    .mode
+                    .contains(runner_terminal::TerminalModeFlags::BRACKETED_PASTE);
+                if !bracketed && text_has_control_whitespace(&text) {
+                    return Err(SessionOpError::Refused(
+                        "bracketed paste mode is off; text containing tab, CR, or LF is refused (use send-key or --raw --stdin)".into(),
+                    ));
+                }
+                let bytes = runner_terminal::mappings::encode_paste(&text, bracketed);
+                (
+                    bytes,
+                    runner_terminal::terminal::CliInput::Event(InputEvent::Paste { text }),
+                    Some(LocalInputClass::SetPending),
+                    false,
+                    false,
+                )
+            }
+            CliWriteKind::Raw(bytes) => {
+                // Classify raw payloads strictly on raw bytes (never decode UTF-8 or synthesize
+                // replacement text or submissions), preserving exact writer bytes and printable
+                // ASCII/Unicode draft tracking via byte-compared screen probes.
+                let has_printable_or_high_byte = |slice: &[u8]| {
+                    slice
+                        .iter()
+                        .any(|&b| matches!(b, 0x20..=0x7e | 0x80..=0xff))
+                };
+
+                let (cli_input, input_class, cancel) =
+                    if interrupt_key(&bytes) == Some(CTRL_C_INTERRUPT) {
+                        (
+                            runner_terminal::terminal::CliInput::Event(InputEvent::Key {
+                                kind: InputKind::Cancel,
+                            }),
+                            Some(LocalInputClass::ClearPending),
+                            true,
+                        )
+                    } else {
+                        let may_leave_draft = if bytes.starts_with(b"\x1b[200~")
+                            && bytes.ends_with(b"\x1b[201~")
+                            && bytes.len() >= 12
+                        {
+                            has_printable_or_high_byte(&bytes[6..bytes.len() - 6])
+                        } else {
+                            !bytes.starts_with(b"\x1b")
+                                && !bytes.iter().any(|&b| matches!(b, 0x00 | 0x1b | b'\r'))
+                                && has_printable_or_high_byte(&bytes)
+                        };
+                        let class = if may_leave_draft {
+                            LocalInputClass::SetPending
+                        } else {
+                            LocalInputClass::ActivityOnly
+                        };
+                        (
+                            runner_terminal::terminal::CliInput::RawBytes(bytes.clone()),
+                            Some(class),
+                            interrupt_key(&bytes).is_some(),
+                        )
+                    };
+                (bytes, cli_input, input_class, false, cancel)
+            }
+            CliWriteKind::Key(parsed) => {
+                let key_char = parsed.key_char();
+                let Some(bytes) = runner_terminal::mappings::encode_key(
+                    &parsed.key,
+                    parsed.ctrl,
+                    parsed.alt,
+                    parsed.shift,
+                    key_char.as_deref(),
+                    snap.mode,
+                ) else {
+                    return Err(SessionOpError::Usage("unsupported key combination".into()));
+                };
+                let key_kind = runner_terminal::mappings::classify_key(
+                    snap.mode,
+                    &parsed.key,
+                    parsed.ctrl,
+                    parsed.alt,
+                    parsed.shift,
+                    key_char.as_deref(),
+                );
+                let submitted = matches!(key_kind, InputKind::Submit);
+                let cancel =
+                    matches!(key_kind, InputKind::Cancel) || interrupt_key(&bytes).is_some();
+                let input_class = match &key_kind {
+                    InputKind::Submit | InputKind::Cancel => Some(LocalInputClass::ClearPending),
+                    InputKind::Content { .. } => Some(LocalInputClass::SetPending),
+                    InputKind::Edit | InputKind::Navigate => Some(LocalInputClass::ActivityOnly),
+                };
+                (
+                    bytes,
+                    runner_terminal::terminal::CliInput::Event(InputEvent::Key { kind: key_kind }),
+                    input_class,
+                    submitted,
+                    cancel,
+                )
+            }
+        };
+
+        before_final_push();
+
+        let input = self.input_writer(handle);
+        let bytes_written = bytes.len();
+        // Serialize the final pending-desktop-input check with `push_when_idle` so a
+        // connection reader registering a desktop frame after `try_input_snapshot`
+        // cannot be overtaken by this CLI write.
+        let write = {
+            let pending_desktop = self.pending_desktop_input.lock().unwrap();
+            if pending_desktop.get(session_id).copied().unwrap_or(0) > 0
+                || state
+                    .terminal_input
+                    .as_ref()
+                    .is_some_and(terminal::TerminalInput::has_pending)
+            {
+                return Err(SessionOpError::Refused(
+                    "session has desktop input in flight".into(),
+                ));
+            }
+            match input.push_when_idle(&bytes) {
+                Ok(Some(write)) => write,
+                Ok(None) => {
+                    return Err(SessionOpError::Refused(
+                        "session has another input write in progress".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(SessionOpError::Refused(error.to_string()));
+                }
+            }
+        };
+
+        // Admitted: claim a delivery-gate ticket so router delivery, resubmit, and
+        // desktop input cannot interleave while this write waits on the PTY.
+        let generation = delivery.generation;
+        delivery.next_ticket = delivery.next_ticket.wrapping_add(1);
+
+        let previous = state.model.input_checkpoint();
+        let mission_status_sink = state.mission_status_sink.clone();
+        let mission_scoped = handle.mission_id.is_some();
+        let effects = state.model.apply(
+            SessionEvent::Input {
+                class: input_class,
+                submitted,
+                cancel,
+            },
+            crate::session::clock::state_now(),
+        );
+        let transition = effects
+            .publication
+            .map(|(act_state, source)| SessionActivityEvent {
+                session_id: session_id.to_string(),
+                state: act_state,
+                source,
+                status: state.model.status().clone(),
+                program_done: false,
+                program_idle_completed: false,
+            });
+        let input_cleared = effects
+            .input_cleared
+            .then_some(router::SessionDeliveryEvent::ReadinessChanged);
+        let applied = state.model.input_checkpoint();
+
+        // Record in TerminalModel before dropping `state` so input observation is ordered
+        // ahead of PTY echo fed by `ingest_output_for_launch`, without persisting to fixture files.
+        let (recorded_observation, cli_rollback) = match terminal.record_cli_input(cli_input) {
+            Some((obs, rollback)) => (obs, Some(rollback)),
+            None => (None, None),
+        };
+
+        drop(state);
+        drop(delivery);
+        drop(control);
+
+        let result = match write.wait_checked() {
+            Ok(Written::Done) => Ok(SessionWriteOutput {
+                session_id: session_id.to_owned(),
+                outcome: SessionWriteOutcome::Written,
+                bytes_written,
+            }),
+            Ok(Written::Overdue(_)) => Err(SessionOpError::Unknown(
+                "the PTY write timed out; input may still arrive; inspect the session before retrying"
+                    .into(),
+            )),
+            Err(WriteFailure::NotStarted(error)) => Err(SessionOpError::Refused(error.to_string())),
+            Err(WriteFailure::Uncertain(_)) => Err(SessionOpError::Unknown(
+                "the session write failed after admission; delivery is uncertain; inspect the session before retrying"
+                    .into(),
+            )),
+        };
+
+        let not_started = matches!(result, Err(SessionOpError::Refused(_)));
+        let mut delivery = gate.state.lock().unwrap();
+        let current = delivery.generation == generation;
+        let still_live = current && {
+            let s = session.lock().unwrap();
+            !s.killed && s.handle.is_some()
+        };
+        if not_started {
+            if current {
+                Self::roll_back_input(&session, previous, applied);
+            }
+            if let Some(rollback) = cli_rollback {
+                terminal.rollback_cli_input(rollback);
+            }
+        }
+        if current {
+            delivery.next_served = delivery.next_served.wrapping_add(1);
+            delivery.skip_cancelled_tickets();
+        }
+        let input_queue_drained = current && delivery.next_served == delivery.next_ticket;
+        let publish_effects = !not_started && still_live;
+        let successful_clear = publish_effects && input_cleared.is_some();
+        gate.ready.notify_all();
+        drop(delivery);
+
+        if input_queue_drained && !successful_clear {
+            self.notify_delivery_event(session_id, router::SessionDeliveryEvent::InputQueueDrained);
+        }
+
+        if publish_effects {
+            terminal.publish_input(recorded_observation);
+            if submitted {
+                self.capture_codex_session_key(session_id);
+            }
+            if let Some(event) = input_cleared {
+                self.notify_delivery_event(session_id, event);
+            }
+            if let Some(transition) = transition.as_ref() {
+                if let Some(sink) = mission_status_sink.as_ref() {
+                    events.status(transition);
+                    if let Err(error) = sink.append_session_status(
+                        SessionActivityState::Busy,
+                        StatusSource::InputSubmit,
+                        &self.agent_status(session_id),
+                    ) {
+                        log::error!(
+                            "append input-submit session_status failed for {session_id}: {error}"
+                        );
+                    }
+                } else if !mission_scoped {
+                    events.status(transition);
+                }
+            }
+        }
+
+        result
     }
 
     pub fn inject_direct_stdin(

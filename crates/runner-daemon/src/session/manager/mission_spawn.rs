@@ -558,6 +558,7 @@ impl SessionManager {
                 stop,
                 system_prompt_path: system_prompt_file
                     .and_then(crate::session::system_prompt::PromptFile::into_path),
+                started_at: None,
             },
             spawn_emit_ctx.clone(),
             initial_size,

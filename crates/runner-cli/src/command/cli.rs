@@ -631,6 +631,33 @@ pub(super) enum SessionCommand {
         #[arg(long)]
         unwrap: bool,
     },
+    /// Paste text or write raw stdin bytes into a live local session (capped at 1 MiB).
+    #[command(
+        after_help = "Examples:\n  runner session send <session> \"Read the last error\"\n  runner session send <session> -- -leading-dash\n  printf '%s' 'Read the last error' | runner session send <session> --stdin\n  printf '\\003' | runner session send <session> --raw --stdin\n\nNotes: Text mode uses the target's bracketed-paste mode and never appends Enter. Use `--stdin` for sensitive text so it stays out of shell history and process listings. Inside a mission, writes are limited to your own mission's drawer shells; use `runner msg post` for another member."
+    )]
+    Send {
+        /// Live session ID or unique ID prefix.
+        session: String,
+        /// UTF-8 text to paste (use `--` before text starting with `-`; conflicts with `--stdin`).
+        #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+        text: Option<String>,
+        /// Read input through EOF from stdin instead of a positional argument.
+        #[arg(long, conflicts_with = "text")]
+        stdin: bool,
+        /// Send exact bytes from stdin without UTF-8 validation or bracketed-paste framing (requires `--stdin`).
+        #[arg(long, requires = "stdin", conflicts_with = "text")]
+        raw: bool,
+    },
+    /// Send one mode-aware logical key press to a live local session.
+    #[command(
+        after_help = "Supported keys (case-insensitive): Enter, Escape, Tab, Backspace, Delete, Insert, Up, Down, Left, Right, Home, End, PageUp, PageDown, F1-F12, and modified ASCII letters (for example Ctrl+C, Alt+B, Shift+A, Ctrl+Shift+C).\nModifiers: Ctrl, Alt, Shift joined with `+` in any order with no duplicates.\n\nExamples:\n  runner session send-key <session> Shift+Enter\n  runner session send-key <session> Up\n  runner session send-key <session> Ctrl+C\n\nNotes: Inspect the screen before sending Enter or Ctrl+C. Inside a mission, writes are limited to your own mission's drawer shells; use `runner msg post` for another member."
+    )]
+    SendKey {
+        /// Live session ID or unique ID prefix.
+        session: String,
+        /// Logical key chord (for example Enter, Shift+Enter, Up, Ctrl+C).
+        key: String,
+    },
     /// Show one session with its live agent status.
     Show {
         /// Session ID or unique prefix; defaults to this session.

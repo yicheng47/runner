@@ -109,6 +109,7 @@ impl StartupFixture {
                 forwarder: None,
                 input: Default::default(),
                 system_prompt_path: None,
+                started_at: None,
                 stop: output.stop_flag(),
             },
             Some(ForwarderEmitCtx {

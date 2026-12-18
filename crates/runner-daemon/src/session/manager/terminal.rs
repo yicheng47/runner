@@ -46,7 +46,7 @@ pub(super) struct ControlState {
     attachments: HashMap<(u64, String, u64), String>,
     groups: HashMap<String, Controller>,
     sessions: HashMap<String, u64>,
-    compositions: HashMap<String, u64>,
+    pub(super) compositions: HashMap<String, u64>,
 }
 impl ControlState {
     pub(super) fn set_session_controller(
@@ -261,13 +261,18 @@ impl TerminalSubscription for Frames {
 pub(super) struct TerminalInput {
     tx: mpsc::Sender<Vec<u8>>,
     queued: Arc<AtomicUsize>,
+    queued_frames: Arc<AtomicUsize>,
 }
 impl TerminalInput {
     fn new(tx: mpsc::Sender<Vec<u8>>) -> Self {
         Self {
             tx,
             queued: Arc::default(),
+            queued_frames: Arc::default(),
         }
+    }
+    pub(super) fn has_pending(&self) -> bool {
+        self.queued.load(Ordering::Acquire) != 0 || self.queued_frames.load(Ordering::Acquire) != 0
     }
     /// Senders hold terminal control, so the check and the count cannot interleave.
     fn send(&self, id: &str, bytes: &[u8]) -> Result<()> {
@@ -276,8 +281,10 @@ impl TerminalInput {
             return Err(Error::msg(format!("input queue of session {id} is full")));
         }
         self.queued.fetch_add(bytes.len(), Ordering::AcqRel);
+        self.queued_frames.fetch_add(1, Ordering::AcqRel);
         self.tx.send(bytes.to_vec()).map_err(|_| {
             self.queued.fetch_sub(bytes.len(), Ordering::AcqRel);
+            self.queued_frames.fetch_sub(1, Ordering::AcqRel);
             Error::msg(format!("terminal input worker stopped: {id}"))
         })
     }
@@ -820,13 +827,14 @@ impl TerminalHost for Host {
 }
 
 pub(super) struct SessionTerminalBinding {
-    runtime: Option<Runtime>,
+    pub(super) runtime: Option<Runtime>,
     plain_shell: bool,
     agent: bool,
     cwd: Option<String>,
     initial_title: String,
     initial_conversation_id: Option<String>,
     started_at: Option<String>,
+    pub(super) started_at_ts: Option<DateTime<Utc>>,
 }
 
 pub(super) fn session_terminal_binding(
@@ -855,9 +863,8 @@ pub(super) fn session_terminal_binding(
         })
         .unwrap_or_default();
     let initial_conversation_id = row.as_ref().and_then(|row| row.agent_session_key.clone());
-    let started_at = row
-        .and_then(|row| row.started_at)
-        .map(|time| time.to_rfc3339());
+    let started_at_ts = row.and_then(|row| row.started_at);
+    let started_at = started_at_ts.map(|time| time.to_rfc3339());
     Ok(SessionTerminalBinding {
         runtime,
         plain_shell,
@@ -866,6 +873,7 @@ pub(super) fn session_terminal_binding(
         initial_title,
         initial_conversation_id,
         started_at,
+        started_at_ts,
     })
 }
 
@@ -1573,9 +1581,16 @@ impl SessionManager {
             let state = self
                 .session_state(id)
                 .ok_or_else(|| Error::msg("terminal not found"))?;
-            let state = state.lock().unwrap();
+            let mut state = state.lock().unwrap();
             if state.controller != Controller::Desktop {
                 return Err(Error::msg("terminal is controlled elsewhere"));
+            }
+            if state.handle.is_some()
+                && matches!(input, InputEvent::Paste { .. } | InputEvent::Key { .. })
+            {
+                state
+                    .model
+                    .note_local_input_observed(crate::session::clock::now());
             }
             state
                 .terminal
@@ -1678,6 +1693,7 @@ impl SessionManager {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let input = TerminalInput::new(tx);
         let queued = Arc::clone(&input.queued);
+        let queued_frames = Arc::clone(&input.queued_frames);
         let id = id.to_owned();
         let worker = thread::Builder::new()
             .name(format!("native-term-input-{id}"))
@@ -1687,6 +1703,7 @@ impl SessionManager {
                         events.input_error(&id, &error.to_string());
                     }
                     queued.fetch_sub(bytes.len(), Ordering::AcqRel);
+                    queued_frames.fetch_sub(1, Ordering::AcqRel);
                 }
             })
             .expect("spawn terminal input thread");

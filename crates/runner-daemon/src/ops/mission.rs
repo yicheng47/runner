@@ -1324,6 +1324,7 @@ pub async fn mission_archive_impl(state: &AppCore, id: String) -> Result<Mission
         let mut conn = state.db.get()?;
         stop(&mut conn, &state.app_data_dir, &id)?
     };
+    state.sessions.note_control_layout_changed();
     state.buses.unmount(&id);
     state.routers.unregister(&id);
     Ok(mission)

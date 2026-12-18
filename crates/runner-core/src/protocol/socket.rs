@@ -902,35 +902,64 @@ pub fn request_timeout_message(method: &str, path: Option<&str>, timeout: Durati
     }
 }
 
-impl Transport for SocketTransport {
-    fn call(&self, request: Request) -> Result<Response, ClientError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchedCallError {
+    PreDispatch(ClientError),
+    PostDispatch(ClientError),
+}
+
+impl SocketTransport {
+    /// Like `Transport::call`, but distinguishes pre-dispatch failures (oversize frame,
+    /// transport already closed, writer queue unavailable) from post-dispatch failures
+    /// (timeout, disconnect, undecodable reply, or daemon request error after queueing).
+    pub fn call_checked(&self, request: Request) -> Result<Response, DispatchedCallError> {
         let timeout = request_timeout(&request, self.timeout);
         let method = request.method_name();
         let path = request_path(&request);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let frame = Frame::json(wire::REQUEST, &wire::Call { id, request })
+            .map_err(client_error)
+            .map_err(DispatchedCallError::PreDispatch)?;
         let (done, result) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, done);
-        let response = Frame::json(wire::REQUEST, &wire::Call { id, request })
-            .map_err(client_error)
-            .and_then(|frame| self.send(frame))
-            .and_then(|()| match timeout {
-                Some(timeout) => result.recv_timeout(timeout).map_err(|err| match err {
-                    mpsc::RecvTimeoutError::Timeout => match path.as_deref() {
+        if let Err(error) = self.send(frame) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(DispatchedCallError::PreDispatch(error));
+        }
+        let response = match timeout {
+            Some(timeout) => match result.recv_timeout(timeout) {
+                Ok(inner) => inner.map_err(DispatchedCallError::PostDispatch),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    Err(DispatchedCallError::PostDispatch(match path.as_deref() {
                         Some(path) => {
                             ClientError::msg(request_timeout_message(method, Some(path), timeout))
                         }
                         None => ClientError::msg("runnerd request deadline exceeded"),
-                    },
-                    mpsc::RecvTimeoutError::Disconnected => {
-                        ClientError::msg("runnerd connection closed")
-                    }
-                })?,
-                None => result
-                    .recv()
-                    .map_err(|_| ClientError::msg("runnerd connection closed"))?,
-            });
+                    }))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(DispatchedCallError::PostDispatch(ClientError::msg(
+                        "runnerd connection closed",
+                    )))
+                }
+            },
+            None => match result.recv() {
+                Ok(inner) => inner.map_err(DispatchedCallError::PostDispatch),
+                Err(_) => Err(DispatchedCallError::PostDispatch(ClientError::msg(
+                    "runnerd connection closed",
+                ))),
+            },
+        };
         self.pending.lock().unwrap().remove(&id);
         response
+    }
+}
+
+impl Transport for SocketTransport {
+    fn call(&self, request: Request) -> Result<Response, ClientError> {
+        self.call_checked(request).map_err(|error| match error {
+            DispatchedCallError::PreDispatch(err) | DispatchedCallError::PostDispatch(err) => err,
+        })
     }
     fn subscribe(&self) -> Box<dyn EventSubscription> {
         Box::new(Events(self.events.subscribe()))
@@ -1168,6 +1197,93 @@ mod tests {
         ));
         close.send(()).unwrap();
         server.join().unwrap();
+    }
+    #[test]
+    fn call_checked_distinguishes_pre_dispatch_from_post_dispatch_failures() {
+        // Pre-dispatch: oversize frame fails without disconnecting, and post-close fails PreDispatch.
+        // Post-dispatch: disconnect, undecodable reply, and timeout all return PostDispatch.
+        for mode in ["disconnect", "undecodable", "timeout"] {
+            let root = tempfile::tempdir().unwrap();
+            let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+                Frame::json(
+                    wire::WELCOME,
+                    &wire::Welcome {
+                        exe_sha256: "hash".into(),
+                        pid: 1,
+                        started_at: "now".into(),
+                        app_clients: 0,
+                    },
+                )
+                .unwrap()
+                .write(&mut stream)
+                .unwrap();
+                let _call: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
+                match mode {
+                    "disconnect" => drop(stream),
+                    "undecodable" => {
+                        Frame {
+                            kind: wire::RESPONSE,
+                            payload: b"{not valid json".to_vec(),
+                        }
+                        .write(&mut stream)
+                        .unwrap();
+                        let _ = release_rx.recv_timeout(REQUEST_TIMEOUT);
+                    }
+                    "timeout" => {
+                        let _ = release_rx.recv_timeout(REQUEST_TIMEOUT);
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            let timeout = if mode == "timeout" {
+                Duration::from_millis(80)
+            } else {
+                REQUEST_TIMEOUT
+            };
+            let socket = SocketTransport::connect_with_timeout(
+                &endpoint,
+                wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "test".into(),
+                },
+                timeout,
+            )
+            .unwrap();
+            // Oversize request fails PreDispatch without closing the transport.
+            let pre = socket.call_checked(Request::node_rename {
+                id: "node".into(),
+                name: "x".repeat(wire::MAX_FRAME),
+            });
+            assert!(
+                matches!(pre, Err(DispatchedCallError::PreDispatch(_))),
+                "mode={mode}: expected PreDispatch for oversize frame, got {pre:?}"
+            );
+            assert!(!socket.is_closed());
+
+            // Dispatched request failing after send returns PostDispatch.
+            let post = socket.call_checked(Request::app_version {});
+            assert!(
+                matches!(post, Err(DispatchedCallError::PostDispatch(_))),
+                "mode={mode}: expected PostDispatch, got {post:?}"
+            );
+            let _ = release_tx.send(());
+            server.join().unwrap();
+
+            // Once closed, a subsequent request fails PreDispatch.
+            if mode != "timeout" {
+                assert!(socket.is_closed());
+                let closed = socket.call_checked(Request::app_version {});
+                assert!(
+                    matches!(closed, Err(DispatchedCallError::PreDispatch(_))),
+                    "mode={mode}: expected PreDispatch after close, got {closed:?}"
+                );
+            }
+        }
     }
     #[test]
     fn protocol_errors_reach_pending_calls_as_restart_messages() {

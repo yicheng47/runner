@@ -278,6 +278,103 @@ impl SocketClient {
             .await
     }
 
+    pub async fn session_send(
+        &self,
+        args: runner_core::protocol::SessionSendArgs,
+    ) -> Result<
+        Result<runner_core::protocol::SessionWriteOutput, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_checked_write(
+            runner_core::protocol::Request::session_send { args },
+            |reply| match reply {
+                runner_core::protocol::Response::session_send(result) => Some(result),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn session_send_key(
+        &self,
+        args: runner_core::protocol::SessionSendKeyArgs,
+    ) -> Result<
+        Result<runner_core::protocol::SessionWriteOutput, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_checked_write(
+            runner_core::protocol::Request::session_send_key { args },
+            |reply| match reply {
+                runner_core::protocol::Response::session_send_key(result) => Some(result),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    async fn invoke_checked_write(
+        &self,
+        request: runner_core::protocol::Request,
+        extract: impl FnOnce(
+                runner_core::protocol::Response,
+            ) -> Option<
+                Result<
+                    Result<
+                        runner_core::protocol::SessionWriteOutput,
+                        runner_core::protocol::SessionOpError,
+                    >,
+                    runner_core::protocol::ClientError,
+                >,
+            > + Send
+            + 'static,
+    ) -> Result<
+        Result<runner_core::protocol::SessionWriteOutput, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        use runner_core::protocol::socket::DispatchedCallError;
+        use runner_core::protocol::SessionOpError;
+
+        let transport = self.transport.clone();
+        let outcome =
+            match tokio::task::spawn_blocking(move || transport.call_checked(request)).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return Ok(Err(SessionOpError::Unknown(format!(
+                        "write task failed ({error}); inspect the session before retrying"
+                    ))));
+                }
+            };
+
+        match outcome {
+            Ok(response) => match extract(response) {
+                Some(Ok(result)) => Ok(result),
+                Some(Err(err)) => Ok(Err(SessionOpError::Unknown(format!(
+                    "daemon error after write dispatch ({}); inspect the session before retrying",
+                    err.message
+                )))),
+                None => Ok(Err(SessionOpError::Unknown(
+                    "unexpected daemon reply after write dispatch; inspect the session before retrying"
+                        .into(),
+                ))),
+            },
+            Err(DispatchedCallError::PreDispatch(err)) => {
+                if self.transport.is_closed() {
+                    Err(ClientError::NotRunning)
+                } else if err.message.contains("too large") {
+                    Ok(Err(SessionOpError::Usage(err.message)))
+                } else {
+                    Ok(Err(SessionOpError::Refused(err.message)))
+                }
+            }
+            Err(DispatchedCallError::PostDispatch(err)) => Ok(Err(SessionOpError::Unknown(
+                format!(
+                    "write outcome unknown ({}); inspect the session before retrying",
+                    err.message
+                ),
+            ))),
+        }
+    }
+
     async fn invoke<T: Send + 'static>(
         &self,
         call: impl FnOnce(DaemonClient) -> Result<T, ClientError> + Send + 'static,
@@ -641,6 +738,124 @@ mod skew_tests {
             .unwrap();
         assert_eq!(error, ClientError::Protocol(VERSION_SKEW_MESSAGE.into()));
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn checked_write_reports_unknown_and_never_retries_when_reply_is_lost_or_corrupt() {
+        use runner_core::protocol::{
+            Request, Response, SessionCaller, SessionOpError, SessionSendArgs, SessionSendKeyArgs,
+            SessionSendPayload,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        enum ServerFault {
+            DropAfterAccept,
+            CorruptReply,
+        }
+
+        for (index, fault) in [ServerFault::DropAfterAccept, ServerFault::CorruptReply]
+            .into_iter()
+            .enumerate()
+        {
+            let root = tempfile::tempdir().unwrap();
+            let endpoint = IpcEndpoint(root.path().join(format!("checked-write-{index}.sock")));
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+            let writes_seen = Arc::new(AtomicUsize::new(0));
+            let server_writes = Arc::clone(&writes_seen);
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _hello: wire::Hello = Frame::read(&mut stream).unwrap().decode().unwrap();
+                Frame::json(
+                    wire::WELCOME,
+                    &wire::Welcome {
+                        exe_sha256: "test".into(),
+                        pid: 1,
+                        started_at: "now".into(),
+                        app_clients: 0,
+                    },
+                )
+                .unwrap()
+                .write(&mut stream)
+                .unwrap();
+
+                // Answer app_version probe from SocketClient::connect_endpoint.
+                let probe: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
+                assert!(matches!(probe.request, Request::app_version { .. }));
+                Frame::json(
+                    wire::RESPONSE,
+                    &wire::Reply {
+                        id: probe.id,
+                        response: Response::app_version(Ok("0.0.0-test".into())),
+                    },
+                )
+                .unwrap()
+                .write(&mut stream)
+                .unwrap();
+
+                // Accept the write request, simulate PTY write completing once, then fault the reply.
+                let call: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
+                assert!(matches!(
+                    call.request,
+                    Request::session_send { .. } | Request::session_send_key { .. }
+                ));
+                server_writes.fetch_add(1, Ordering::AcqRel);
+                match fault {
+                    ServerFault::DropAfterAccept => drop(stream),
+                    ServerFault::CorruptReply => {
+                        Frame {
+                            kind: wire::RESPONSE,
+                            payload: b"{not-valid-json".to_vec(),
+                        }
+                        .write(&mut stream)
+                        .unwrap();
+                    }
+                }
+            });
+
+            let client = SocketClient::connect_endpoint(endpoint).await.unwrap();
+            let result = if index == 0 {
+                client
+                    .session_send(SessionSendArgs {
+                        caller: SessionCaller::Operator { session_id: None },
+                        session_id: "01S00000000000000000000001".into(),
+                        started_at: chrono::Utc::now(),
+                        payload: SessionSendPayload::Text("once".into()),
+                    })
+                    .await
+            } else {
+                client
+                    .session_send_key(SessionSendKeyArgs {
+                        caller: SessionCaller::Operator { session_id: None },
+                        session_id: "01S00000000000000000000001".into(),
+                        started_at: chrono::Utc::now(),
+                        key: "Enter".into(),
+                    })
+                    .await
+            };
+            server.join().unwrap();
+
+            assert_eq!(
+                writes_seen.load(Ordering::Acquire),
+                1,
+                "write must be dispatched exactly once (case {index})"
+            );
+            assert!(
+                matches!(result, Ok(Err(SessionOpError::Unknown(_)))),
+                "lost/corrupt reply after dispatch must map to SessionOpError::Unknown (exit 1), never NotRunning (exit 3); got {result:?}"
+            );
+
+            // A subsequent call on the already-closed transport fails PRE-dispatch as NotRunning (exit 3).
+            let second = client
+                .session_send_key(SessionSendKeyArgs {
+                    caller: SessionCaller::Operator { session_id: None },
+                    session_id: "01S00000000000000000000001".into(),
+                    started_at: chrono::Utc::now(),
+                    key: "Enter".into(),
+                })
+                .await;
+            assert_eq!(second, Err(ClientError::NotRunning));
+        }
     }
 }
 

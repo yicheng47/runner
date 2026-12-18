@@ -18,7 +18,22 @@ impl CliError {
     pub(super) fn from_session_op(error: runner_core::protocol::SessionOpError) -> Self {
         match error {
             runner_core::protocol::SessionOpError::Usage(message) => Self::usage(message),
-            runner_core::protocol::SessionOpError::Refused(message) => Self { code: 1, message },
+            runner_core::protocol::SessionOpError::Refused(message)
+            | runner_core::protocol::SessionOpError::Unknown(message) => Self { code: 1, message },
+        }
+    }
+
+    pub(super) fn from_session_write_op(error: runner_core::protocol::SessionOpError) -> Self {
+        match error {
+            runner_core::protocol::SessionOpError::Usage(message) => Self::usage(message),
+            runner_core::protocol::SessionOpError::Refused(message) => Self {
+                code: 1,
+                message: format!("refused  {message}"),
+            },
+            runner_core::protocol::SessionOpError::Unknown(message) => Self {
+                code: 1,
+                message: format!("unknown  {message}"),
+            },
         }
     }
 }
@@ -71,6 +86,24 @@ pub(super) trait Caller {
             message: "session_capture is not implemented for this caller".into(),
         })
     }
+    async fn session_send(
+        &self,
+        _args: runner_core::protocol::SessionSendArgs,
+    ) -> Result<runner_core::protocol::SessionWriteOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "refused  session_send is not implemented for this caller".into(),
+        })
+    }
+    async fn session_send_key(
+        &self,
+        _args: runner_core::protocol::SessionSendKeyArgs,
+    ) -> Result<runner_core::protocol::SessionWriteOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "refused  session_send_key is not implemented for this caller".into(),
+        })
+    }
 }
 
 pub(super) struct ClosedSubscription;
@@ -121,6 +154,24 @@ impl Caller for SocketClient {
             .await
             .map_err(CliError::from)?
             .map_err(CliError::from_session_op)
+    }
+    async fn session_send(
+        &self,
+        args: runner_core::protocol::SessionSendArgs,
+    ) -> Result<runner_core::protocol::SessionWriteOutput, CliError> {
+        SocketClient::session_send(self, args)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_write_op)
+    }
+    async fn session_send_key(
+        &self,
+        args: runner_core::protocol::SessionSendKeyArgs,
+    ) -> Result<runner_core::protocol::SessionWriteOutput, CliError> {
+        SocketClient::session_send_key(self, args)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_write_op)
     }
 }
 
@@ -198,6 +249,7 @@ pub(super) fn output_view(command: &Command) -> output::View {
                 }
             }
             SessionCommand::Capture { .. } => View::SessionCapture,
+            SessionCommand::Send { .. } | SessionCommand::SendKey { .. } => View::SessionWrite,
             SessionCommand::Show { .. } => View::SessionShow,
             SessionCommand::Stop { .. } => View::Confirmation("Stopped session"),
             SessionCommand::Archive { .. } => View::SessionArchive,

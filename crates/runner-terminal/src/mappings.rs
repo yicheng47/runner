@@ -1846,4 +1846,120 @@ mod tests {
             Some(vec![0x1b, b'[', b'M', 32, 35, 36])
         );
     }
+
+    #[test]
+    fn every_supported_cli_key_chord_encodes_non_empty_bytes_across_modes() {
+        let named = [
+            "Enter",
+            "Escape",
+            "Tab",
+            "Backspace",
+            "Delete",
+            "Insert",
+            "Up",
+            "Down",
+            "Left",
+            "Right",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "F1",
+            "F2",
+            "F3",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+        ];
+        let modes = [
+            TermMode::empty(),
+            TermMode::APP_CURSOR,
+            TermMode::DISAMBIGUATE_ESC_CODES,
+            TermMode::APP_CURSOR | TermMode::DISAMBIGUATE_ESC_CODES,
+        ];
+        let mod_combos = [
+            "",
+            "Shift+",
+            "Alt+",
+            "Ctrl+",
+            "Alt+Shift+",
+            "Ctrl+Shift+",
+            "Ctrl+Alt+",
+            "Ctrl+Alt+Shift+",
+        ];
+
+        for key in named {
+            for mods in mod_combos {
+                let chord = format!("{mods}{key}");
+                let parsed = runner_core::protocol::parse_key_chord(&chord);
+                let expect_ok =
+                    !(mods.contains("Ctrl+") && matches!(key, "Tab" | "Backspace" | "Escape"));
+                assert_eq!(parsed.is_ok(), expect_ok, "chord={chord}");
+                if let Ok(parsed) = parsed {
+                    for mode in modes {
+                        let bytes = encode_key(
+                            &parsed.key,
+                            parsed.ctrl,
+                            parsed.alt,
+                            parsed.shift,
+                            None,
+                            mode,
+                        );
+                        assert!(
+                            bytes.as_ref().is_some_and(|b| !b.is_empty()),
+                            "chord={chord} mode={mode:?} encoded to {bytes:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        for letter in 'a'..='z' {
+            for mods in mod_combos {
+                let chord = format!("{mods}{letter}");
+                let parsed = runner_core::protocol::parse_key_chord(&chord);
+                let expect_ok =
+                    mods.contains("Ctrl+") || mods.contains("Alt+") || mods.contains("Shift+");
+                assert_eq!(parsed.is_ok(), expect_ok, "chord={chord}");
+                if let Ok(parsed) = parsed {
+                    let key_char = parsed.key_char();
+                    for mode in modes {
+                        let bytes = encode_key(
+                            &parsed.key,
+                            parsed.ctrl,
+                            parsed.alt,
+                            parsed.shift,
+                            key_char.as_deref(),
+                            mode,
+                        );
+                        assert!(
+                            bytes.as_ref().is_some_and(|b| !b.is_empty()),
+                            "chord={chord} mode={mode:?} encoded to {bytes:?}"
+                        );
+                        if mods == "Shift+" {
+                            let expected = letter.to_ascii_uppercase().to_string();
+                            assert_eq!(bytes.as_deref(), Some(expected.as_bytes()));
+                            assert_eq!(
+                                classify_key(
+                                    mode,
+                                    &parsed.key,
+                                    parsed.ctrl,
+                                    parsed.alt,
+                                    parsed.shift,
+                                    key_char.as_deref(),
+                                ),
+                                InputKind::Content { text: expected }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

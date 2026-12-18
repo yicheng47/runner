@@ -12,7 +12,7 @@ Stopped and crashed sessions have no running agent to receive input. Read the te
 
 Click a chat pane’s **Title ▾**—or press **⌘I** / **Ctrl+Shift+I**—to inspect the session’s metadata without giving up workspace width: role or runtime, model and effort, its **worktree** (branch, `from <base>` and path copy) or **cwd**, any non-default launch command, config, `session_key` with copy, and a collapsible scrollable **System prompt** for role chats.
 
-From a shell or another agent, use `runner session list` filters (`--live`, `--project`, `--mission`, `--tab`, `--search`) to locate visible sessions and `runner session capture <session>` to read a live local terminal's active screen and optional history without bringing the window forward or disturbing scrollback and selection—even while Runner is closed with **Keep running**. See [Find and capture a live session](../guides/drive-runner-from-agents.md#find-and-capture-a-live-session).
+From a shell or another agent, use `runner session list` filters (`--live`, `--project`, `--mission`, `--tab`, `--search`) to locate visible sessions, `runner session capture <session>` to read a live local terminal's active screen and optional history without bringing the window forward or disturbing scrollback and selection, and `runner session send` / `runner session send-key` to make checked, acknowledged text, raw-byte or key writes—even while Runner is closed with **Keep running**. See [Find and capture a live session](../guides/drive-runner-from-agents.md#find-and-capture-a-live-session).
 
 ## Open terminal links
 
