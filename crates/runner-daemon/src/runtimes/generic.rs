@@ -525,6 +525,7 @@ mod tests {
             system_prompt_body: None,
             first_turn: None,
             windows_batch_shim: false,
+            target: None,
         }
     }
 
@@ -972,6 +973,7 @@ mod tests {
             cwd: None,
             role_env: &env,
             app_data_dir: None,
+            target: None,
         };
         assert_eq!(adapter.conversation_exists(filename, &probe_none), None);
         assert_eq!(adapter.conversation_folder(&probe_none), None);
@@ -980,6 +982,7 @@ mod tests {
             cwd: None,
             role_env: &env,
             app_data_dir: Some(app_data.path()),
+            target: None,
         };
         assert_eq!(adapter.conversation_folder(&probe), Some(dir.clone()));
         assert_eq!(adapter.conversation_exists(filename, &probe), Some(false));

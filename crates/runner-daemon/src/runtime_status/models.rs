@@ -79,9 +79,17 @@ impl Reason {
     }
 }
 
+/// Internal env markers passed via `LoginShellEnv.vars` to execute a runtime's
+/// `model_discovery()` query inside a running WSL2 distribution (#988).
+const WSL_MODEL_DISTRO_ENV: &str = "__RUNNER_WSL_MODEL_DISTRO";
+const WSL_MODEL_USER_ENV: &str = "__RUNNER_WSL_MODEL_USER";
+const WSL_MODEL_HOME_ENV: &str = "__RUNNER_WSL_MODEL_HOME";
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ModelDiscovery {
     runtimes: HashMap<Runtime, RuntimeModels>,
+    wsl_runtimes: HashMap<(String, String, Runtime), RuntimeModels>,
+    wsl_refresh_queued: HashMap<Runtime, bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -101,6 +109,89 @@ impl ModelDiscovery {
             .as_ref()
             .filter(|record| &record.source == source)
             .map(|record| &record.catalog)
+    }
+
+    pub(crate) fn wsl_catalog(
+        &self,
+        distro: &str,
+        user: &str,
+        runtime: Runtime,
+    ) -> Option<&ModelCatalog> {
+        self.wsl_runtimes
+            .get(&(distro.to_ascii_lowercase(), user.to_owned(), runtime))?
+            .cached
+            .as_ref()
+            .map(|record| &record.catalog)
+    }
+
+    pub(crate) fn queue_wsl_refresh(&mut self, runtimes: &[Runtime], force: bool) {
+        for &runtime in runtimes {
+            let entry = self.wsl_refresh_queued.entry(runtime).or_insert(false);
+            *entry |= force;
+        }
+    }
+
+    pub(crate) fn take_wsl_refresh(&mut self) -> Vec<(Runtime, bool)> {
+        self.wsl_refresh_queued.drain().collect()
+    }
+
+    fn begin_wsl(
+        &mut self,
+        distro: &str,
+        user: &str,
+        runtime: Runtime,
+        source: &ModelSource,
+        force: bool,
+        now: i64,
+    ) -> bool {
+        let state = self
+            .wsl_runtimes
+            .entry((distro.to_ascii_lowercase(), user.to_owned(), runtime))
+            .or_default();
+        if state.in_flight {
+            return false;
+        }
+        let force = std::mem::take(&mut state.refresh_queued) || force;
+        let recent = |at| (0..REFRESH_SECONDS).contains(&now.saturating_sub(at));
+        if !force
+            && (state
+                .cached
+                .as_ref()
+                .is_some_and(|record| &record.source == source && recent(record.captured_at))
+                || state
+                    .last_attempt
+                    .as_ref()
+                    .is_some_and(|(last, at)| last == source && recent(*at)))
+        {
+            return false;
+        }
+        state.in_flight = true;
+        true
+    }
+
+    fn finish_wsl(
+        &mut self,
+        distro: &str,
+        user: &str,
+        runtime: Runtime,
+        source: ModelSource,
+        now: i64,
+        catalog: Option<ModelCatalog>,
+    ) -> Option<CatalogRecord> {
+        let state = self
+            .wsl_runtimes
+            .entry((distro.to_ascii_lowercase(), user.to_owned(), runtime))
+            .or_default();
+        state.in_flight = false;
+        state.last_attempt = Some((source.clone(), now));
+        let record = CatalogRecord {
+            version: CACHE_VERSION,
+            source,
+            captured_at: now,
+            catalog: catalog?,
+        };
+        state.cached = Some(record.clone());
+        Some(record)
     }
 
     pub(crate) fn queue_refresh(&mut self, runtimes: &[Runtime]) {
@@ -181,6 +272,193 @@ pub(crate) fn load_cached(pool: &DbPool, discovery: &SharedDiscoveryState, event
     }
     if changed {
         events.emit("runtime/changed", &());
+    }
+}
+
+pub(crate) fn load_wsl_cached(
+    pool: &DbPool,
+    distro: &str,
+    user: &str,
+    discovery: &SharedDiscoveryState,
+    events: Option<&EventChannel>,
+) {
+    let mut changed = false;
+    let distro_lower = distro.to_ascii_lowercase();
+    for runtime in discovery_runtimes() {
+        if !runner_core::wsl_paths::wsl_v1_supported(runtime) {
+            continue;
+        }
+        let key = (distro_lower.clone(), user.to_owned(), runtime);
+        if discovery.read().is_ok_and(|state| {
+            state
+                .models
+                .wsl_runtimes
+                .get(&key)
+                .is_some_and(|entry| entry.loaded)
+        }) {
+            continue;
+        }
+        let cached = read_wsl_cached(pool, distro, user, runtime);
+        if let Ok(mut state) = discovery.write() {
+            let entry = state.models.wsl_runtimes.entry(key).or_default();
+            if !entry.loaded {
+                entry.loaded = true;
+                changed |= cached.is_some();
+                entry.cached = cached;
+            }
+        }
+    }
+    if changed {
+        if let Some(events) = events {
+            events.emit("runtime/changed", &());
+        }
+    }
+}
+
+/// Triggers non-waking background `model_discovery()` queries inside a running
+/// WSL2 distribution for `runtimes` that have a detected, >= `min_version` CLI (#988).
+pub(crate) fn request_wsl(
+    pool: &Arc<DbPool>,
+    wsl: &Arc<crate::wsl::WslService>,
+    discovery: &SharedDiscoveryState,
+    events: &EventChannel,
+    runtimes: &[Runtime],
+    force: bool,
+) {
+    let Some(snapshot) = wsl.status_snapshot_with_events(pool, false, Some(events)) else {
+        return;
+    };
+    let Some(distro) = snapshot.distro.clone() else {
+        return;
+    };
+    if let Some(user) = snapshot.user.as_deref() {
+        load_wsl_cached(pool, &distro, user, discovery, Some(events));
+    }
+    if snapshot.state != runner_core::protocol::runtime::WslDistroState::Running {
+        return;
+    }
+    if snapshot.user.is_none() || wsl.is_status_refreshing() {
+        // Background WSL status refresh is still populating probes/user; queue
+        // this model request so it runs against the fresh snapshot once ready.
+        if let Ok(mut state) = discovery.write() {
+            state.models.queue_wsl_refresh(runtimes, force);
+        }
+        return;
+    }
+    let Some(user) = snapshot.user.clone() else {
+        return;
+    };
+    let linux_home = snapshot.linux_home.clone();
+    let Some(captured_env) = wsl.cached_login_env(&distro, &user) else {
+        return;
+    };
+    let linux_path = captured_env
+        .get("PATH")
+        .cloned()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| crate::wsl::DEFAULT_LINUX_PATH.to_owned());
+
+    for &runtime in runtimes.iter().filter(|runtime| {
+        runner_core::wsl_paths::wsl_v1_supported(**runtime)
+            && crate::runtimes::adapter(**runtime)
+                .model_discovery()
+                .is_some()
+    }) {
+        let Some(probe) = snapshot
+            .runtimes
+            .iter()
+            .find(|probe| probe.runtime == runtime)
+        else {
+            continue;
+        };
+        let Some(command) = probe.detected_path.clone() else {
+            continue;
+        };
+        if probe.below_minimum {
+            continue;
+        }
+        let source = ModelSource {
+            command: command.clone(),
+            executable: None,
+            config_home: linux_home
+                .as_ref()
+                .map(|h| PathBuf::from(format!("wsl:{distro}:{h}"))),
+        };
+        if !discovery.write().is_ok_and(|mut state| {
+            state
+                .models
+                .begin_wsl(&distro, &user, runtime, &source, force, now())
+        }) {
+            continue;
+        }
+        let mut vars = captured_env.clone();
+        vars.insert(WSL_MODEL_DISTRO_ENV.to_owned(), distro.clone());
+        vars.insert(WSL_MODEL_USER_ENV.to_owned(), user.clone());
+        if let Some(ref home) = linux_home {
+            vars.insert(WSL_MODEL_HOME_ENV.to_owned(), home.clone());
+        }
+        let env = LoginShellEnv {
+            path: Some(linux_path.clone()),
+            vars,
+        };
+        let pool = Arc::clone(pool);
+        let wsl = Arc::clone(wsl);
+        let discovery = Arc::clone(discovery);
+        let events = events.clone();
+        let distro = distro.clone();
+        let user = user.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            // Never wake a distro that stopped between scheduling and execution.
+            let catalog = if !wsl.is_distro_running(&distro) {
+                None
+            } else {
+                let query = crate::runtimes::adapter(runtime).model_discovery().unwrap();
+                let method = query.method;
+                match (query.query)(&source.command, &env) {
+                    Ok(catalog) => {
+                        log::info!(
+                            "runtime_wsl_model_query_succeeded distro={distro} runtime={runtime} method={method} models={} duration_ms={}",
+                            catalog.models.len(),
+                            started.elapsed().as_millis()
+                        );
+                        Some(catalog)
+                    }
+                    Err(reason) => {
+                        log::debug!(
+                            "runtime_wsl_model_query_failed distro={distro} runtime={runtime} reason={} duration_ms={}",
+                            reason.as_str(),
+                            started.elapsed().as_millis()
+                        );
+                        None
+                    }
+                }
+            };
+            let captured_at = now();
+            if let Some(catalog) = &catalog {
+                persist_wsl(
+                    &pool,
+                    &distro,
+                    &user,
+                    runtime,
+                    &CatalogRecord {
+                        version: CACHE_VERSION,
+                        source: source.clone(),
+                        captured_at,
+                        catalog: catalog.clone(),
+                    },
+                );
+            }
+            let changed = discovery.write().is_ok_and(|mut state| {
+                state
+                    .models
+                    .finish_wsl(&distro, &user, runtime, source, captured_at, catalog)
+                    .is_some()
+            });
+            if changed {
+                events.emit("runtime/changed", &());
+            }
+        });
     }
 }
 
@@ -371,6 +649,45 @@ fn cache_key(runtime: Runtime) -> String {
     format!("runtime_model_catalog:{}", runtime.key())
 }
 
+fn wsl_cache_key(distro: &str, user: &str, runtime: Runtime) -> String {
+    format!(
+        "runtime_model_catalog_wsl_v2:{}:{}:{user}:{}",
+        distro.len(),
+        distro.to_ascii_lowercase(),
+        runtime.key()
+    )
+}
+
+fn read_wsl_cached(
+    pool: &DbPool,
+    distro: &str,
+    user: &str,
+    runtime: Runtime,
+) -> Option<CatalogRecord> {
+    let conn = pool.get().ok()?;
+    let json = crate::db::app_state_get(&conn, &wsl_cache_key(distro, user, runtime)).ok()??;
+    serde_json::from_str::<Vec<CatalogRecord>>(&json)
+        .ok()?
+        .into_iter()
+        .find(|record| record.version == CACHE_VERSION && !record.catalog.models.is_empty())
+}
+
+fn persist_wsl(pool: &DbPool, distro: &str, user: &str, runtime: Runtime, record: &CatalogRecord) {
+    let written = (|| -> crate::error::Result<()> {
+        let conn = pool.get()?;
+        crate::db::app_state_set(
+            &conn,
+            &wsl_cache_key(distro, user, runtime),
+            &serde_json::to_string(&[record])?,
+        )
+    })();
+    if let Err(error) = written {
+        log::debug!(
+            "runtime_wsl_model_cache_write_failed distro={distro} runtime={runtime} error={error}"
+        );
+    }
+}
+
 fn read_cached(pool: &DbPool, runtime: Runtime) -> Option<CatalogRecord> {
     let conn = pool.get().ok()?;
     let json = crate::db::app_state_get(&conn, &cache_key(runtime)).ok()??;
@@ -455,55 +772,136 @@ pub(crate) fn run(query: Query<'_>) -> Result<Vec<u8>, Reason> {
     }
 }
 
-fn run_process(query: Query<'_>, merge_stderr: bool) -> std::io::Result<Vec<u8>> {
-    let path = direct_chat_path(query.env);
-    #[cfg(test)]
-    if query
-        .env
-        .vars
-        .get(super::TEST_ISOLATE_PATH_ENV)
-        .is_some_and(|value| value == "1")
-        && std::path::Path::new(query.executable)
-            .parent()
-            .is_none_or(|parent| parent.as_os_str().is_empty())
-        && super::find_executable(query.executable, &path).is_none()
+// Keep credentials out of both Win32 and Linux command lines. Separate transport
+// names preserve case-distinct Linux variables (e.g. http_proxy and HTTP_PROXY)
+// without changing the Windows PATH used to launch wsl.exe or consuming stdin.
+pub(crate) fn wsl_model_exports(
+    cmd: &mut Command,
+    path: &str,
+    vars: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let mut script = String::new();
+    let mut forwarded = Vec::new();
+    for (name, value) in
+        std::iter::once(("PATH", path)).chain(vars.iter().filter_map(|(key, value)| {
+            let key = key.as_str();
+            (key != "PATH"
+                && crate::wsl::should_capture_wsl_env_key(key)
+                && crate::session::launch::is_valid_env_name(key))
+            .then_some((key, value.as_str()))
+        }))
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "isolated test PATH does not contain executable",
+        let transport = format!("RUNNER_WSL_MODEL_VAR_{}", forwarded.len());
+        cmd.env(&transport, value);
+        script.push_str(&format!(
+            "export {name}=\"${transport}\"\nunset {transport}\n"
         ));
+        forwarded.push(format!("{transport}/u"));
     }
+    let existing = std::env::var("WSLENV").unwrap_or_default();
+    if !existing.is_empty() {
+        forwarded.push(existing);
+    }
+    cmd.env("WSLENV", forwarded.join(":"));
+    script
+}
+
+fn run_process(query: Query<'_>, merge_stderr: bool) -> std::io::Result<Vec<u8>> {
     let mut output = tempfile::tempfile()?;
-    let mut command = Command::new(query.executable);
-    if query
-        .env
-        .vars
-        .get(crate::runtimes::claude_code::accounts::sharing::MAIN_NATIVE)
-        .is_some_and(|value| value == "true")
-    {
-        command.env_remove("CLAUDE_CONFIG_DIR");
-    }
-    command
-        .args(query.args)
-        .envs(&query.env.vars)
-        .env("PATH", path)
-        .stdin(if query.stdin.is_some() {
-            Stdio::piped()
+    let mut command = if let (Some(distro), Some(user)) = (
+        query.env.vars.get(WSL_MODEL_DISTRO_ENV),
+        query.env.vars.get(WSL_MODEL_USER_ENV),
+    ) {
+        let linux_path = query
+            .env
+            .path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(crate::wsl::DEFAULT_LINUX_PATH);
+        let linux_home = query
+            .env
+            .vars
+            .get(WSL_MODEL_HOME_ENV)
+            .map(String::as_str)
+            .filter(|h| h.starts_with('/'));
+        let mut cmd = Command::new("wsl.exe");
+        let mut script = wsl_model_exports(&mut cmd, linux_path, &query.env.vars);
+        script.push_str("cd \"${HOME:-/}\" 2>/dev/null || true\nexec ");
+        script.push_str(&runner_core::wsl_paths::posix_shell_quote(query.executable));
+        for arg in query.args {
+            script.push(' ');
+            script.push_str(&runner_core::wsl_paths::posix_shell_quote(arg));
+        }
+        cmd.env("WSL_UTF8", "1")
+            .args(["-d", distro.as_str(), "-u", user.as_str()]);
+        if let Some(home) = linux_home {
+            cmd.args(["--cd", home]);
         } else {
-            Stdio::null()
-        })
-        .stdout(output.try_clone()?)
-        .stderr(if merge_stderr {
-            Stdio::from(output.try_clone()?)
-        } else {
-            Stdio::null()
-        });
-    if let Some(home) = runner_core::app_paths::home_dir() {
-        command.current_dir(home);
-    }
-    // agy's updater can open a descendant console despite CREATE_NO_WINDOW.
-    #[cfg(windows)]
-    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+            cmd.args(["--cd", "~"]);
+        }
+        cmd.args(["--exec", "/bin/sh", "-c", &script])
+            .stdin(if query.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(output.try_clone()?)
+            .stderr(if merge_stderr {
+                Stdio::from(output.try_clone()?)
+            } else {
+                Stdio::null()
+            });
+        cmd
+    } else {
+        let path = direct_chat_path(query.env);
+        #[cfg(test)]
+        if query
+            .env
+            .vars
+            .get(super::TEST_ISOLATE_PATH_ENV)
+            .is_some_and(|value| value == "1")
+            && std::path::Path::new(query.executable)
+                .parent()
+                .is_none_or(|parent| parent.as_os_str().is_empty())
+            && super::find_executable(query.executable, &path).is_none()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "isolated test PATH does not contain executable",
+            ));
+        }
+        let mut command = Command::new(query.executable);
+        if query
+            .env
+            .vars
+            .get(crate::runtimes::claude_code::accounts::sharing::MAIN_NATIVE)
+            .is_some_and(|value| value == "true")
+        {
+            command.env_remove("CLAUDE_CONFIG_DIR");
+        }
+        command
+            .args(query.args)
+            .envs(&query.env.vars)
+            .env("PATH", path)
+            .stdin(if query.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(output.try_clone()?)
+            .stderr(if merge_stderr {
+                Stdio::from(output.try_clone()?)
+            } else {
+                Stdio::null()
+            });
+        if let Some(home) = runner_core::app_paths::home_dir() {
+            command.current_dir(home);
+        }
+        // agy's updater can open a descendant console despite CREATE_NO_WINDOW.
+        #[cfg(windows)]
+        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        command
+    };
     #[cfg(test)]
     if crate::golden::record_command(&command, query.stdin, query.timeout) {
         return Err(std::io::Error::other("golden query recorded"));

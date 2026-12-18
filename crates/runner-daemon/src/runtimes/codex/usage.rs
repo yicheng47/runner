@@ -61,6 +61,17 @@ pub(crate) fn fetch_codex_with_timeout(
     timeout: Duration,
 ) -> Result<UsageReading, UnavailableReason> {
     let mut process = Command::new(command);
+    process.envs(&env.vars).env("PATH", direct_chat_path(env));
+    if let Some(home) = runner_core::app_paths::home_dir() {
+        process.current_dir(home);
+    }
+    fetch_process(process, timeout)
+}
+
+pub(crate) fn fetch_process(
+    mut process: Command,
+    timeout: Duration,
+) -> Result<UsageReading, UnavailableReason> {
     process
         .args([
             "-c",
@@ -73,14 +84,9 @@ pub(crate) fn fetch_codex_with_timeout(
             "never",
             "app-server",
         ])
-        .envs(&env.vars)
-        .env("PATH", direct_chat_path(env))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(home) = runner_core::app_paths::home_dir() {
-        process.current_dir(home);
-    }
     #[cfg(test)]
     if crate::golden::record_command(&process, None, timeout) {
         return Err(UnavailableReason::CodexNoAnswer);

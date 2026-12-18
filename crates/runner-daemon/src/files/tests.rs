@@ -1485,3 +1485,132 @@ fn removing_watched_root_emits_changed_and_marks_root_missing() {
     });
     files.unwatch(1, &wt);
 }
+
+#[test]
+fn wsl_rev_parse_translates_leading_slash_common_dir_before_join() {
+    use std::path::PathBuf;
+    let worktree_dir = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\feat");
+    let stdout = "/home/alice/repo/.worktrees/feat\n/home/alice/repo/.git/worktrees/feat\n\n/home/alice/repo/.git\n";
+    let parsed = super::git::parse_rev_parse_output(worktree_dir, stdout, Some("Ubuntu"))
+        .expect("parsed WSL rev-parse");
+    assert_eq!(
+        parsed.top,
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\feat")
+    );
+    assert_eq!(
+        parsed.git_dir,
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git\worktrees\feat")
+    );
+    assert_eq!(
+        parsed.common_dir,
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git")
+    );
+
+    let main_dir = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+    let main_stdout = "/home/alice/repo\n/home/alice/repo/.git\n\n.git\n";
+    let parsed_main = super::git::parse_rev_parse_output(main_dir, main_stdout, Some("Ubuntu"))
+        .expect("parsed main WSL rev-parse");
+    assert_eq!(
+        parsed_main.common_dir,
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git")
+    );
+    assert_eq!(parsed_main.prefix, "");
+
+    let sub_dir = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\src");
+    let sub_stdout = "/home/alice/repo\n/home/alice/repo/.git\nsrc/\n../.git\n";
+    let parsed_sub = super::git::parse_rev_parse_output(sub_dir, sub_stdout, Some("Ubuntu"))
+        .expect("parsed subdir WSL rev-parse");
+    assert_eq!(
+        parsed_sub.common_dir,
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git")
+    );
+    assert_eq!(parsed_sub.prefix, "src/");
+
+    let symlink_sub = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\link-to-deep");
+    let symlink_stdout = "/home/alice/repo\n/home/alice/repo/.git\na/b/\n../../.git\n";
+    let parsed_symlink =
+        super::git::parse_rev_parse_output(symlink_sub, symlink_stdout, Some("Ubuntu"))
+            .expect("parsed symlinked subdir WSL rev-parse");
+    assert_eq!(
+        parsed_symlink.common_dir,
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git")
+    );
+    assert_eq!(parsed_symlink.prefix, "a/b/");
+
+    let legacy_sub = Path::new(r"\\wsl$\Ubuntu\home\alice\repo\sub");
+    let legacy_stdout = "/home/alice/repo\n/home/alice/repo/.git\nsub/\n../.git\n";
+    let parsed_legacy =
+        super::git::parse_rev_parse_output(legacy_sub, legacy_stdout, Some("Ubuntu"))
+            .expect("parsed legacy wsl$ rev-parse");
+    assert_eq!(
+        parsed_legacy.common_dir,
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git")
+    );
+}
+
+#[test]
+fn wsl_stopped_root_returns_wsl_stopped_and_preserves_recent_folders() {
+    use std::path::PathBuf;
+    let core = crate::test_support::test_core();
+    // Explicitly mark no distros running so \\wsl.localhost\Ubuntu\… is Stopped.
+    core.wsl.set_test_running_distros(Some(&[]));
+    let stopped_path = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+
+    let resolved = super::resolve_root_bounded(&core, None, Some(stopped_path.clone()), false)
+        .expect("non-waking resolve");
+    assert_eq!(
+        resolved.outcome,
+        FilesRootOutcome::WslStopped {
+            path: stopped_path.clone(),
+            distro: "Ubuntu".into(),
+        }
+    );
+    assert!(!resolved.forget_saved);
+
+    // prepare_watch must return a dormant handle without touching \\wsl.localhost.
+    let prepared = core
+        .files
+        .prepare_watch(&stopped_path)
+        .expect("dormant prepare_watch");
+    assert!(prepared.wsl_dormant);
+    assert_eq!(prepared.wsl_distro.as_deref(), Some("Ubuntu"));
+    assert!(prepared.git.is_some());
+
+    // recent_folders must retain stopped WSL2 paths without pruning or waking them.
+    crate::db::push_files_recent_folder(&core.db, &stopped_path).unwrap();
+    let recents = super::recent_folders(&core).unwrap();
+    assert!(recents.contains(&stopped_path), "recents={recents:?}");
+
+    // Passive worktree_checkout_state must return Plain without waking the distro.
+    let checkout = core
+        .files
+        .worktree_checkout_state(&stopped_path, None)
+        .expect("non-waking checkout state");
+    assert_eq!(
+        checkout,
+        runner_core::protocol::worktree::WorktreeCheckout::Plain { missing: false }
+    );
+}
+
+#[test]
+fn wsl_watched_lru_caps_at_128_and_evicts_least_recently_accessed() {
+    use std::path::PathBuf;
+    let lru: super::WslWatchedLru = Default::default();
+    let root = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+    let alias = PathBuf::from(r"\\wsl$\UBUNTU\home\alice\repo\");
+    assert_eq!(super::wsl_lru_key(&root), super::wsl_lru_key(&alias));
+    for i in 0..140 {
+        super::record_wsl_lru_entry(&lru, &root, &format!("src/file_{i}.rs"), None);
+    }
+    // Re-touch the current oldest surviving entry (`file_12`) via alias so `file_13` becomes oldest.
+    super::record_wsl_lru_entry(&lru, &alias, "src/file_12.rs", None);
+    super::record_wsl_lru_entry(&lru, &root, "src/new_file.rs", None);
+
+    let guard = lru.lock().unwrap();
+    let entries = guard.get(&super::wsl_lru_key(&root)).unwrap();
+    assert_eq!(entries.len(), super::WSL_WATCH_LRU_LIMIT);
+    assert!(entries.iter().any(|(p, _)| p == "src/file_12.rs"));
+    assert!(entries.iter().any(|(p, _)| p == "src/new_file.rs"));
+    assert!(!entries.iter().any(|(p, _)| p == "src/file_0.rs"));
+    assert!(!entries.iter().any(|(p, _)| p == "src/file_13.rs"));
+}

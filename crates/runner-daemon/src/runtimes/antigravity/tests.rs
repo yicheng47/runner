@@ -111,6 +111,7 @@ fn antigravity_settings_inject_title_hook_across_launches_and_respect_role_setti
             system_prompt_body: None,
             first_turn,
             windows_batch_shim: false,
+            target: None,
         });
         let settings_str = args
             .windows(2)
@@ -202,6 +203,7 @@ fn antigravity_settings_inject_title_hook_across_launches_and_respect_role_setti
             system_prompt_body: None,
             first_turn: Some("first turn"),
             windows_batch_shim: false,
+            target: None,
         });
         assert!(
             !args.iter().any(|arg| arg.contains("settings")),

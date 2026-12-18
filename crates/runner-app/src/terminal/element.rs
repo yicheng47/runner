@@ -37,7 +37,7 @@ use runner_terminal::mappings::{
 };
 use runner_terminal::palette::{self, Color, NamedColor, Rgb, TerminalPalette};
 use runner_terminal::terminal::{
-    FileLinkContext, LinkLookup, LinkTarget, TerminalLink, TerminalMirror,
+    FileLinkContext, LinkLookup, LinkTarget, TerminalLink, TerminalMirror, WslLinkContext,
 };
 use runner_terminal::{
     point_to_viewport, viewport_to_point, CellFlags as Flags, Column, CursorShape, GridPoint,
@@ -154,7 +154,14 @@ struct LinkTooltip {
     mouse_position: Point<Pixels>,
 }
 
-type HoverSignature = (GridPoint, u64, usize, (u16, u16), Option<PathBuf>);
+type HoverSignature = (
+    GridPoint,
+    u64,
+    usize,
+    (u16, u16),
+    Option<PathBuf>,
+    Option<WslLinkContext>,
+);
 
 pub(crate) struct TerminalInteraction {
     session: Arc<TerminalMirror>,
@@ -459,6 +466,7 @@ impl TerminalInteraction {
             display_offset,
             (snapshot.cols() as u16, snapshot.rows() as u16),
             link_context.extra_root.clone(),
+            link_context.wsl.clone(),
         );
         if self.hover_signature.as_ref() == Some(&signature) {
             return modifiers_changed;

@@ -74,6 +74,18 @@ impl Render for ChangesView {
                 let path = path.clone();
                 self.render_missing(&path, cx)
             }
+            Body::WslStopped {
+                path,
+                distro,
+                waking,
+                error,
+            } => {
+                let path = path.clone();
+                let distro = distro.clone();
+                let waking = *waking;
+                let error = error.clone();
+                self.render_wsl_stopped(&path, &distro, waking, error.as_ref(), cx)
+            }
             Body::NotInGit => self.render_message(
                 "CHANGES_NOT_GIT",
                 "git-branch.svg",

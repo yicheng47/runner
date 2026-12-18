@@ -206,6 +206,7 @@ async fn native_command_reporters_preserve_utf8_and_provider_neutral_results() {
             system_prompt_body: None,
             first_turn: None,
             windows_batch_shim: false,
+            target: None,
         },
     );
     assert!(
@@ -502,6 +503,7 @@ fn antigravity_title_hook_prints_trimmed_title_and_stays_silent_on_blank_or_inva
             system_prompt_body: None,
             first_turn: None,
             windows_batch_shim: false,
+            target: None,
         },
     );
     let settings: Value = serde_json::from_str(

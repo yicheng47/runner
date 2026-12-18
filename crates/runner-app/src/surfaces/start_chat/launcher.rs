@@ -196,6 +196,7 @@ pub(crate) struct ChatLauncher {
     launched_session: Option<String>,
     started: Option<(StartedChatKey, String)>,
     error: Option<String>,
+    error_wsl_hint: bool,
     folder_picker: Option<Entity<FolderPicker>>,
     checkout_focus: FocusHandle,
     change_focus: FocusHandle,
@@ -350,6 +351,41 @@ pub(crate) fn record_launcher_use(directory: &Path, target: &FrontPageTarget, ke
 impl ChatLauncher {
     pub(crate) fn has_update_retry(&self) -> bool {
         self.update_retry.is_some()
+    }
+
+    fn pending_wsl_distro(&self, cx: &App) -> Option<String> {
+        let pending = self.pending.as_ref()?;
+        match pending {
+            Choice::Chat(key) => {
+                let runtime_key = match key {
+                    EntryKey::Agent(key) => key.as_str(),
+                    EntryKey::Role(id) => self
+                        .roles
+                        .iter()
+                        .find(|role| role.id == *id)?
+                        .runtime
+                        .as_str(),
+                };
+                self.runtimes
+                    .iter()
+                    .find(|runtime| runtime.name.key() == runtime_key)
+                    .and_then(|runtime| runtime.wsl_distro.clone())
+            }
+            Choice::Mission => {
+                let Step::Goal(Some(crew_id)) = &self.step else {
+                    return None;
+                };
+                let crews = &self.store.read(cx).crews;
+                let crew = crews.iter().find(|item| item.crew.id == *crew_id)?;
+                crew.members.iter().find_map(|member| {
+                    self.runtimes
+                        .iter()
+                        .find(|runtime| runtime.name.key() == member.runtime)
+                        .and_then(|runtime| runtime.wsl_distro.clone())
+                })
+            }
+            Choice::Terminal | Choice::Crew(_) | Choice::EmptyMission => None,
+        }
     }
 
     fn reload_recents(&mut self, cx: &mut Context<Self>) {
@@ -906,6 +942,7 @@ impl ChatLauncher {
             launched_session: None,
             started: None,
             error,
+            error_wsl_hint: false,
             folder_picker: None,
             checkout_focus: cx.focus_handle().tab_stop(true),
             change_focus: cx.focus_handle().tab_stop(true),
@@ -1081,7 +1118,10 @@ impl ChatLauncher {
                 }
                 match result {
                     Ok(catalog) => this.apply_host_catalog(catalog, computer, cx),
-                    Err(error) => this.error = Some(error.to_string()),
+                    Err(error) => {
+                        this.error = Some(error.to_string());
+                        this.error_wsl_hint = false;
+                    }
                 }
                 cx.notify();
             });
@@ -1098,6 +1138,7 @@ impl ChatLauncher {
         let initial = !self.catalog_loaded;
         self.catalog_loaded = true;
         self.error = None;
+        self.error_wsl_hint = false;
         if initial {
             let owner = cx.weak_entity();
             self.project = ProjectField::new(
@@ -1510,6 +1551,7 @@ impl ChatLauncher {
             return;
         };
         self.error = None;
+        self.error_wsl_hint = false;
         self.pending = Some(choice.clone());
         let scope = self.scope();
         let path = normalized_value(self.cwd.read(cx).text());
@@ -1588,6 +1630,7 @@ impl ChatLauncher {
             self.new_worktree = None;
             self.checkout_picker = None;
             self.error = None;
+            self.error_wsl_hint = false;
             if path != current.trim() {
                 self.cwd.update(cx, |input, cx| input.reset(path, cx));
                 self.sync_sample_prompt_to_cwd(cx);
@@ -1634,6 +1677,7 @@ impl ChatLauncher {
                             this.new_worktree = None;
                             this.checkout_picker = None;
                             this.error = None;
+                            this.error_wsl_hint = false;
                             this.project.picked(&path, cx);
                             this.cwd.update(cx, |input, cx| input.reset(path, cx));
                             this.changed_directory = true;
@@ -1642,7 +1686,10 @@ impl ChatLauncher {
                         }
                     }
                     Ok(Ok(None)) => {}
-                    error => this.error = Some(format!("{error:?}")),
+                    error => {
+                        this.error = Some(format!("{error:?}"));
+                        this.error_wsl_hint = false;
+                    }
                 }
                 let should_focus = this.pending.is_none()
                     && this.update_retry.is_none()
@@ -2737,11 +2784,59 @@ impl Render for ChatLauncher {
                     .children(location)
                     .children(new_worktree_form)
                     .children(sample_prompt)
+                    .children(self.pending_wsl_distro(cx).map(|distro| {
+                        div()
+                            .debug_selector(|| "LAUNCHER_WSL_BOOTING".into())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(rems(8. / 16.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::panel())
+                            .child(runner_app::ui::button::spinner(
+                                "launcher-wsl-boot-spinner",
+                                12.,
+                                theme::accent(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(theme::text_ui())
+                                    .text_color(theme::text())
+                                    .child(crate::i18n::tf(
+                                        "wsl.starting_distro",
+                                        &[("distro", distro)],
+                                    )),
+                            )
+                    }))
                     .children(self.error.as_ref().map(|error| {
-                        runner_app::ui::InlineAlert::new(
+                        let alert = runner_app::ui::InlineAlert::new(
                             runner_app::ui::Tone::Danger,
                             error.clone(),
-                        )
+                        );
+                        let is_wsl_error = !self.client.is_remote() && self.error_wsl_hint;
+                        if is_wsl_error {
+                            let root = self.root.clone();
+                            alert.action(
+                                Button::new(
+                                    "launcher-open-wsl-settings",
+                                    crate::i18n::text("wsl.open_settings_agents"),
+                                )
+                                .debug_selector("LAUNCHER_OPEN_WSL_SETTINGS")
+                                .size(runner_app::ui::ButtonSize::Sm)
+                                .variant(ButtonVariant::Secondary)
+                                .on_press(move |window, cx| {
+                                    let _ = root.update(cx, |root, cx| {
+                                        root.start_chat_modal = None;
+                                        root.enter_settings_route(Some("agents"), window, cx);
+                                    });
+                                }),
+                            )
+                        } else {
+                            alert
+                        }
                     }))
                     .when(!hide_card, |column| column.child(card))
                     .children(
@@ -2751,6 +2846,7 @@ impl Render for ChatLauncher {
                                 runtime.enabled
                                     && runtime.available
                                     && runtime.below_minimum
+                                    && runtime.wsl_distro.is_none()
                                     && crate::surfaces::agent_recovery::runtime_updatable_for_version(
                                         runtime.name,
                                         runtime.installed_version.as_deref(),
@@ -3070,6 +3166,7 @@ impl ChatLauncher {
             self.default_runtime = default_runtime.to_owned();
             self.keymap_overrides = keymap_overrides.clone();
             self.error = error.cloned();
+            self.error_wsl_hint = false;
             self.apply_role_preselect(cx);
             cx.notify();
         }
@@ -3214,12 +3311,14 @@ impl ChatLauncher {
 
     fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.error = Some(error);
+        self.error_wsl_hint = false;
         cx.notify();
     }
 
     fn fail_missing_target_tab(&mut self, cx: &mut Context<Self>) {
         self.pending = None;
         self.error = Some(crate::i18n::text("ui.the_target_tab_is_no_longer_active").into());
+        self.error_wsl_hint = false;
         cx.notify();
     }
 
@@ -3281,6 +3380,7 @@ impl ChatLauncher {
         } else {
             outcome.as_ref().err().cloned()
         };
+        self.error_wsl_hint = false;
         if let Ok(session) = outcome {
             self.launched_session = session.clone();
         }
@@ -3308,6 +3408,7 @@ impl ChatLauncher {
             .as_ref()
             .err()
             .map(crate::surfaces::worktree_restore::format_remote_worktree_error);
+        self.error_wsl_hint = false;
         cx.notify();
     }
 
@@ -3327,6 +3428,10 @@ impl ChatLauncher {
         self.pending = None;
         self.started = started.map(|session| (started_key, session));
         self.error = result.as_ref().err().map(ToString::to_string);
+        self.error_wsl_hint = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.wsl_settings_hint);
         cx.notify();
     }
 }

@@ -2311,6 +2311,7 @@ fn worktree_actions_optional_fields_and_errors_round_trip_with_legacy_compatibil
             message: wt_err.safe_message(),
             version_gate: None,
             worktree_error: Some(Box::new(wt_err.clone())),
+            wsl_settings_hint: false,
         };
         let encoded_ce = serde_json::to_value(&client_err).unwrap();
         assert_eq!(

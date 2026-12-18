@@ -131,6 +131,7 @@ impl Render for Host {
                     |host: &Self, _cx| crate::file_links::FileLinkRouteState {
                         local: host.context.as_ref().is_none_or(|context| !context.remote),
                         panel_open: true,
+                        wsl_distro: None,
                     },
                 );
                 div()

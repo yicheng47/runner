@@ -80,8 +80,22 @@ pub(crate) fn relative_in(root: &Path, path: &Path) -> Option<String> {
 /// already-canonical outside tab key points at a file that was deleted while
 /// open.
 pub(crate) fn relative_in_canonical(root: &Path, canonical_path: &Path) -> Option<String> {
-    if let Some(relative) = relative_in(root, canonical_path) {
-        return Some(relative);
+    let root_wsl = runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy());
+    let path_wsl = runner_core::wsl_paths::parse_wsl_unc(&canonical_path.to_string_lossy());
+    match (root_wsl.as_ref(), path_wsl.as_ref()) {
+        (Some(a), Some(b)) => {
+            if !a.distro.eq_ignore_ascii_case(&b.distro) {
+                return None;
+            }
+            // Pure lexical comparison for WSL UNC paths so reconciling open
+            // outside tabs never invokes `canonicalize()` over P9NP (#988).
+        }
+        (Some(_), None) | (None, Some(_)) => return None,
+        (None, None) => {
+            if let Some(relative) = relative_in(root, canonical_path) {
+                return Some(relative);
+            }
+        }
     }
     let root = runner_core::app_paths::normalize_checkout_path(root);
     let path = runner_core::app_paths::normalize_checkout_path(canonical_path);

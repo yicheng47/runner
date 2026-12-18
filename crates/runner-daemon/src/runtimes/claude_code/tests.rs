@@ -143,6 +143,7 @@ fn claude_alias_transcripts_resume_from_canonical_or_literal_project_paths() {
                 cwd: Some(&cwd.to_string_lossy()),
                 role_env: &HashMap::new(),
                 app_data_dir: None,
+                target: None,
             },
             &prior,
         )

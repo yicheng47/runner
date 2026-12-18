@@ -291,12 +291,16 @@ impl MissionWorkspace {
             }
         };
         let work = cx.background_spawn(async move {
-            let outcome = client.files_root(&files_subject).ok().map(|outcome| {
-                matches!(
-                    outcome,
-                    runner_core::protocol::files::FilesRootOutcome::Root(root) if root.git.is_some()
-                )
-            });
+            let outcome = client
+                .files_root(&files_subject)
+                .ok()
+                .map(|outcome| match outcome {
+                    runner_core::protocol::files::FilesRootOutcome::Root(root) => {
+                        root.git.is_some()
+                    }
+                    runner_core::protocol::files::FilesRootOutcome::WslStopped { .. } => true,
+                    _ => false,
+                });
             #[cfg(test)]
             let ack = match gate {
                 Some(gate) => Some(gate.wait().await),
@@ -504,8 +508,18 @@ impl MissionWorkspace {
 
     /// Where a ⌘-clicked file link in a member's or the drawer's terminal
     /// opens: the rail's preview.
+    #[cfg(test)]
     pub(super) fn file_link_route(&self, cx: &Context<Self>) -> FileLinkRoute {
+        self.file_link_route_for_session(None, cx)
+    }
+
+    pub(super) fn file_link_route_for_session(
+        &self,
+        session_id: Option<&str>,
+        cx: &Context<Self>,
+    ) -> FileLinkRoute {
         let mission = self.mission_id.clone();
+        let state_session = session_id.map(str::to_owned);
         FileLinkRoute::new(
             cx.weak_entity(),
             Self::link_files_view,
@@ -520,9 +534,17 @@ impl MissionWorkspace {
                     cx.notify();
                 }
             },
-            |this: &Self, cx| crate::file_links::FileLinkRouteState {
+            move |this: &Self, cx| crate::file_links::FileLinkRouteState {
                 local: !this.presentation.is_remote(),
                 panel_open: this.rail_is_open(cx),
+                wsl_distro: state_session.as_deref().and_then(|id| {
+                    this.members()
+                        .iter()
+                        .find(|row| row.session.id == id)
+                        .and_then(|row| {
+                            row.session.execution_target.wsl_distro().map(str::to_owned)
+                        })
+                }),
             },
         )
     }

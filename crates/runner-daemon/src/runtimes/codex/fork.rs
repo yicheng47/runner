@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,43 +52,134 @@ fn materialize_with_extra_args(
     };
     let mut args = args.clone();
     args.extend(extra_args.iter().map(|arg| (*arg).to_owned()));
-    let inherited_path = std::env::var("PATH").ok();
-    let home = runner_core::app_paths::home_dir();
-    let path = crate::session::launch::compose_path(
-        spec.shim_dir.as_deref(),
-        spec.bundled_bin_dir.as_deref(),
-        spec.shell_path.as_deref(),
-        home.as_deref(),
-        inherited_path.as_deref(),
-    );
-    let mut command = Command::new(&spec.command);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("PATH", path);
-    if let Some(cwd) = spec.cwd.as_deref() {
-        command.current_dir(cwd);
+
+    struct ForkStagingDirGuard {
+        target: runner_core::wsl_paths::ExecutionTarget,
+        dir: PathBuf,
     }
-    for (name, value) in &spec.env {
-        if crate::session::launch::is_reserved_env_name(name) {
-            continue;
+    impl Drop for ForkStagingDirGuard {
+        fn drop(&mut self) {
+            crate::session::pty_runtime::remove_wsl_staged_dir(&self.target, &self.dir);
         }
-        if !crate::session::launch::is_valid_env_name(name) {
-            return Err(Error::msg(format!(
-                "invalid env var name {name:?}: must match [A-Za-z_][A-Za-z0-9_]*"
-            )));
-        }
-        command.env(name, value);
     }
-    for name in &spec.env_remove {
-        command.env_remove(name);
-    }
-    if let Some((cols, rows)) = spec.initial_size {
-        command.env("COLUMNS", cols.to_string());
-        command.env("LINES", rows.to_string());
-    }
+
+    let mut _staged_fork_dir_guard: Option<ForkStagingDirGuard> = None;
+    let mut staged_fork_pgid: Option<(runner_core::wsl_paths::ExecutionTarget, PathBuf)> = None;
+    let mut command =
+        if let (runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user }, Some(wsl)) =
+            (&spec.execution_target, spec.wsl_target.as_ref())
+        {
+            let linux_cwd = wsl
+                .target_cwd
+                .as_deref()
+                .ok_or_else(|| Error::msg("fork materialization missing WSL2 Linux cwd"))?;
+            let (linux_session_dir, unc_session_dir) = wsl
+                .target_session_dir
+                .as_deref()
+                .zip(wsl.host_session_dir.as_deref())
+                .ok_or_else(|| {
+                    Error::msg("fork materialization missing WSL2 session staging dir")
+                })?;
+            crate::wsl::ensure_private_staging_dir(distro, user, linux_session_dir)?;
+            _staged_fork_dir_guard = Some(ForkStagingDirGuard {
+                target: spec.execution_target.clone(),
+                dir: unc_session_dir.to_path_buf(),
+            });
+            let mut linux_extra_env = std::collections::BTreeMap::new();
+            // `spec.env` is already seeded from `wsl_env.env` + `role.env` +
+            // `extra_env` for WSL2 targets; forward all non-reserved entries so
+            // custom provider keys / TLS certs / endpoints in `role.env` reach
+            // `codex exec fork` cleanly (#988).
+            for (name, value) in &spec.env {
+                if crate::session::launch::is_reserved_env_name(name)
+                    || name == runner_core::protocol::mission::SESSION_CLI_ENV
+                    || name == "WSLENV"
+                {
+                    continue;
+                }
+                if !crate::session::launch::is_valid_env_name(name) {
+                    return Err(Error::msg(format!(
+                        "invalid env var name {name:?}: must match [A-Za-z_][A-Za-z0-9_]*"
+                    )));
+                }
+                linux_extra_env.insert(name.clone(), value.clone());
+            }
+            for removed in &spec.env_remove {
+                linux_extra_env.remove(removed);
+            }
+            let pgid_unc = unc_session_dir.join("fork-pgid");
+            let pgid_linux = format!("{linux_session_dir}/fork-pgid");
+            let script = crate::wsl::render_codex_fork_bootstrap(
+                linux_cwd,
+                &wsl.captured_env,
+                &linux_extra_env,
+                &spec.command,
+                &args,
+                Some(&pgid_linux),
+            );
+            let script_unc = unc_session_dir.join("fork-bootstrap.sh");
+            let script_linux = format!("{linux_session_dir}/fork-bootstrap.sh");
+            std::fs::write(&script_unc, script.as_bytes()).map_err(|error| {
+                Error::msg(format!("fork materialization write WSL bootstrap: {error}"))
+            })?;
+            staged_fork_pgid = Some((spec.execution_target.clone(), pgid_unc));
+            let mut cmd = Command::new("wsl.exe");
+            cmd.env("WSL_UTF8", "1")
+                .args([
+                    "-d",
+                    distro.as_str(),
+                    "-u",
+                    user.as_str(),
+                    "--cd",
+                    linux_cwd,
+                    "--exec",
+                    "/bin/sh",
+                    &script_linux,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        } else {
+            let inherited_path = std::env::var("PATH").ok();
+            let home = runner_core::app_paths::home_dir();
+            let path = crate::session::launch::compose_path(
+                spec.shim_dir.as_deref(),
+                spec.bundled_bin_dir.as_deref(),
+                spec.shell_path.as_deref(),
+                home.as_deref(),
+                inherited_path.as_deref(),
+            );
+            let mut command = Command::new(&spec.command);
+            command
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .env("PATH", path);
+            if let Some(cwd) = spec.cwd.as_deref() {
+                command.current_dir(cwd);
+            }
+            for (name, value) in &spec.env {
+                if crate::session::launch::is_reserved_env_name(name) {
+                    continue;
+                }
+                if !crate::session::launch::is_valid_env_name(name) {
+                    return Err(Error::msg(format!(
+                        "invalid env var name {name:?}: must match [A-Za-z_][A-Za-z0-9_]*"
+                    )));
+                }
+                command.env(name, value);
+            }
+            for name in &spec.env_remove {
+                command.env_remove(name);
+            }
+            if let Some((cols, rows)) = spec.initial_size {
+                command.env("COLUMNS", cols.to_string());
+                command.env("LINES", rows.to_string());
+            }
+            command
+        };
     crate::session::process::prepare_headless_fork(&mut command);
 
     let mut child = command
@@ -97,6 +188,13 @@ fn materialize_with_extra_args(
     #[cfg(windows)]
     let process_tree =
         crate::session::process::ProcessTree::adopt(child.id()).map_err(|error| {
+            if let Some((target, pgid_path)) = staged_fork_pgid.as_ref() {
+                let _ = crate::wsl::WslService::stop_session_pgid_static(
+                    target,
+                    pgid_path,
+                    Duration::from_secs(1),
+                );
+            }
             let _ = child.kill();
             let _ = child.wait();
             Error::msg(format!("fork materialization adopt process tree: {error}"))
@@ -117,11 +215,13 @@ fn materialize_with_extra_args(
         sessions_root,
         source_key,
         timeout,
+        staged_fork_pgid.as_ref().map(|(t, p)| (t, p.as_path())),
         #[cfg(windows)]
         process_tree,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_thread_started_headless_fork(
     mut child: std::process::Child,
     stdout: std::process::ChildStdout,
@@ -129,6 +229,7 @@ fn run_thread_started_headless_fork(
     sessions_root: PathBuf,
     source_key: &str,
     timeout: Duration,
+    wsl_fork_pgid: Option<(&runner_core::wsl_paths::ExecutionTarget, &Path)>,
     #[cfg(windows)] process_tree: crate::session::process::ProcessTree,
 ) -> Result<String> {
     let (key_tx, key_rx) = std::sync::mpsc::sync_channel(1);
@@ -219,6 +320,13 @@ fn run_thread_started_headless_fork(
     };
 
     if terminate {
+        if let Some((target, pgid_unc)) = wsl_fork_pgid {
+            let _ = crate::wsl::WslService::stop_session_pgid_static(
+                target,
+                pgid_unc,
+                Duration::from_secs(2),
+            );
+        }
         #[cfg(unix)]
         crate::session::process::kill_headless_fork(&mut child);
         #[cfg(windows)]
@@ -278,6 +386,13 @@ fn read_thread_started_event(reader: &mut impl BufRead) -> Result<String> {
 }
 
 fn codex_fork_sessions_root(spec: &SpawnSpec) -> Result<PathBuf> {
+    if let Some(wsl) = spec.wsl_target.as_ref().filter(|t| t.is_wsl()) {
+        return super::codex_home_for_target(&spec.env, spec.cwd.as_deref(), Some(wsl))
+            .map(|home| home.join("sessions"))
+            .ok_or_else(|| {
+                Error::msg("fork materialization cannot resolve WSL2 Codex sessions root")
+            });
+    }
     let codex_home = spec
         .env
         .get("CODEX_HOME")

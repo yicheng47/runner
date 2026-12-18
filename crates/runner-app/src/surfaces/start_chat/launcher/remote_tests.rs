@@ -1965,6 +1965,7 @@ fn remote_worktree_failed_launch_downgrade_and_stale_delayed_replies_never_fall_
                 worktree_error: Some(Box::new(
                     runner_core::protocol::WorktreeError::stale_target(),
                 )),
+                wsl_settings_hint: false,
             }),
         );
         window
@@ -2904,6 +2905,7 @@ fn remote_staged_placement_retry_scopes_to_original_choice_for_shell_and_chat() 
                 worktree_error: Some(Box::new(
                     runner_core::protocol::WorktreeError::stale_target(),
                 )),
+                wsl_settings_hint: false,
             }),
         );
         view.update(&mut visual, |launcher, cx| {

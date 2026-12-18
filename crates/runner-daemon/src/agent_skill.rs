@@ -19,6 +19,8 @@ pub use runner_core::protocol::agent_skill::sidecar_path;
 
 pub use runner_core::protocol::agent_skill::render;
 
+pub use runner_core::protocol::agent_skill::render_for_wsl;
+
 pub fn statuses(home: &Path, app_data_dir: &Path, debug: bool) -> Vec<SkillRootStatus> {
     let expected = render(debug, &sidecar_path(app_data_dir));
     runner_core::RUNNER_SKILL_ROOTS

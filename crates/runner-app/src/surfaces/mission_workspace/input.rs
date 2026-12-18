@@ -346,23 +346,42 @@ impl MissionWorkspace {
         if !self.mission_terminal_interactive(session_id, cx) {
             return;
         }
+        let member = self
+            .members()
+            .into_iter()
+            .find(|row| row.session.id == session_id);
+        let runtime = member
+            .as_ref()
+            .and_then(|row| runner_core::Runtime::parse(&row.runtime));
+        let execution_target = member
+            .map(|row| row.session.execution_target)
+            .unwrap_or_default();
+        let automount_root = execution_target
+            .wsl_distro()
+            .map(|distro| self.app_store.read(cx).wsl_automount_root(distro))
+            .unwrap_or_else(|| runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned());
         let item = cx.read_from_clipboard();
-        let Some(paste) = runner_app::terminal_paste::resolve_terminal_paste(item.as_ref(), || {
-            self.core(cx)
-                .session_clipboard_file_paths()
-                .unwrap_or_default()
-        }) else {
+        let Some(paste) = runner_app::terminal_paste::resolve_terminal_paste_for_target(
+            item.as_ref(),
+            || {
+                self.core(cx)
+                    .session_clipboard_file_paths()
+                    .unwrap_or_default()
+            },
+            &execution_target,
+            &automount_root,
+        ) else {
             return;
         };
-        let runtime = self
-            .members()
-            .iter()
-            .find(|row| row.session.id == session_id)
-            .and_then(|row| runner_core::Runtime::parse(&row.runtime));
         let Some(chat) = self.attached.get(session_id) else {
             return;
         };
-        if let Err(error) = crate::terminal::input::paste(&chat.terminal, &paste, runtime) {
+        if let Err(error) = crate::terminal::input::paste_for_target(
+            &chat.terminal,
+            &paste,
+            runtime,
+            &execution_target,
+        ) {
             self.report_error(error.to_string(), cx);
         }
     }
@@ -377,7 +396,21 @@ impl MissionWorkspace {
         if !self.mission_terminal_interactive(session_id, cx) {
             return;
         }
-        let Some(text) = runner_app::terminal_paste::dropped_paths_text(paths) else {
+        let execution_target = self
+            .members()
+            .iter()
+            .find(|row| row.session.id == session_id)
+            .map(|row| row.session.execution_target.clone())
+            .unwrap_or_default();
+        let automount_root = execution_target
+            .wsl_distro()
+            .map(|distro| self.app_store.read(cx).wsl_automount_root(distro))
+            .unwrap_or_else(|| runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned());
+        let Some(text) = runner_app::terminal_paste::dropped_paths_text_for_target(
+            paths,
+            &execution_target,
+            &automount_root,
+        ) else {
             return;
         };
         let Some(chat) = self.attached.get(session_id) else {
