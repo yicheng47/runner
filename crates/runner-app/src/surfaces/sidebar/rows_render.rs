@@ -3,6 +3,7 @@ use super::elements::empty_sidebar_label;
 use super::elements::project_row_action;
 use super::elements::project_row_label;
 use super::elements::sidebar_icon;
+use super::elements::sidebar_row_chevron;
 use super::elements::sidebar_row_shell;
 use super::elements::sidebar_row_trailing_slot;
 use super::elements::sidebar_tab_target;
@@ -746,22 +747,7 @@ impl Sidebar {
                 true,
                 self.hairline,
             )
-            .child(
-                svg()
-                    .path(if collapsed {
-                        "chevron-right.svg"
-                    } else {
-                        "chevron-down.svg"
-                    })
-                    .size(rems(12. / 16.))
-                    .flex_none()
-                    .text_color(if selected {
-                        theme::text()
-                    } else {
-                        theme::muted()
-                    })
-                    .group_hover("sidebar-row-actions", |icon| icon.text_color(theme::text())),
-            )
+            .child(sidebar_row_chevron(collapsed, selected))
             .child(sidebar_icon(&project_header_icon(collapsed), live))
             .child(match project.cwd.clone() {
                 Some(cwd) => Tooltip::new(

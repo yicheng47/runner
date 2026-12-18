@@ -1,14 +1,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gpui::{
-    div, prelude::*, px, rems, svg, AnyElement, App, Context, FontWeight, KeyDownEvent,
-    SharedString, Window,
+    div, prelude::*, px, rems, AnyElement, App, Context, FontWeight, KeyDownEvent, SharedString,
+    Window,
 };
 use runner_app::ui::{focus_ring, RoleAvatar};
 
 use super::elements::{
-    empty_sidebar_label, project_children, project_row_action, sidebar_row_shell,
-    sidebar_tab_target,
+    empty_sidebar_label, project_children, project_row_action, sidebar_row_chevron,
+    sidebar_row_shell, sidebar_tab_target,
 };
 use super::rows_render::RowDropMode;
 use super::*;
@@ -795,7 +795,6 @@ impl Sidebar {
                         .justify_center()
                         .rounded_sm()
                         .cursor_pointer()
-                        .hover(|el| el.bg(theme::raised()))
                         .focus_visible(|el| el.shadow(focus_ring(theme::border_strong())))
                         .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                             cx.stop_propagation();
@@ -811,17 +810,7 @@ impl Sidebar {
                                 this.toggle_role(&key_toggle, cx);
                             }
                         }))
-                        .child(
-                            svg()
-                                .flex_none()
-                                .path(if collapsed {
-                                    "chevron-right.svg"
-                                } else {
-                                    "chevron-down.svg"
-                                })
-                                .size(rems(12. / 16.))
-                                .text_color(theme::muted()),
-                        )
+                        .child(sidebar_row_chevron(collapsed, selected))
                 };
                 let trailing = (collapsed_attention.is_some() || add_button.is_some()).then(|| {
                     div()
