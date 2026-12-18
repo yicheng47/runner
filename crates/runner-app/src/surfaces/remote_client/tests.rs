@@ -8971,6 +8971,32 @@ pub(crate) fn enable_missions(fake: &Fake) {
     );
 }
 
+pub(crate) fn enable_worktree_picker_only(fake: &Fake) {
+    enable_front_page(fake);
+    fake.features
+        .lock()
+        .unwrap()
+        .extend(["worktreeCheckout", "worktreeList"].map(str::to_owned));
+}
+
+pub(crate) fn enable_worktrees(fake: &Fake) {
+    enable_missions(fake);
+    fake.features.lock().unwrap().extend(
+        [
+            "role",
+            "worktreeCheckout",
+            "worktreeList",
+            "worktreeBranches",
+            "worktreeCheck",
+            "worktreeStart",
+            "worktreeArchivePreview",
+            "worktreeRemove",
+            "worktreeRestore",
+        ]
+        .map(str::to_owned),
+    );
+}
+
 pub(crate) fn library_catalog(count: usize) -> serde_json::Value {
     serde_json::json!({
         "roles": (0..count).map(|i| serde_json::json!({

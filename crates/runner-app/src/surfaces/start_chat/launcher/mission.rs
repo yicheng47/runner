@@ -833,7 +833,13 @@ impl NativeRoot {
                 .as_ref()
                 .err()
                 .and_then(|error| error.version_gate.clone());
-            let result = result.map_err(|error| error.to_string());
+            let result = result.map_err(|error| {
+                if client.is_remote() {
+                    crate::surfaces::worktree_restore::format_remote_worktree_error(&error)
+                } else {
+                    error.to_string()
+                }
+            });
             if result.is_ok() && !crew.is_empty() {
                 record_launcher_crew(&directory, &recent_target, crew);
             }

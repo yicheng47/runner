@@ -20,6 +20,7 @@ use model::{computer_rows, state, Access, Command};
 use runner_app::ui::ButtonVariant;
 use runner_core::remote::{Computer, PairedDevice, RemoteStatus, RemoteTrust, RouteKind};
 
+pub(crate) use actions::StagedShellPlacement;
 pub(crate) use model::{Connection, LinkQuality};
 pub(crate) use pairing::PairDialog;
 pub(crate) use picker::SwitchComputerEntry;

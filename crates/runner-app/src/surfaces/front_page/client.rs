@@ -124,6 +124,20 @@ impl FrontPageClient {
             .is_none_or(|access| access.supports(features))
     }
 
+    pub(crate) fn supports_worktree_picker(&self) -> bool {
+        self.supports(&["worktreeCheckout", "worktreeList"])
+    }
+
+    pub(crate) fn supports_worktree_create(&self) -> bool {
+        self.supports(&[
+            "worktreeCheckout",
+            "worktreeList",
+            "worktreeBranches",
+            "worktreeCheck",
+            "worktreeStart",
+        ])
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.access.as_ref().is_none_or(|access| access.valid())
     }
@@ -257,6 +271,55 @@ impl FrontPageClient {
         self.action("folders", ActionRequest::Folders { id: 0, path })
     }
 
+    pub(crate) fn worktree_checkout(
+        &self,
+        cwd: String,
+        project: Option<String>,
+    ) -> ClientResult<runner_core::companion::WorktreeCheckoutResult> {
+        self.action(
+            "worktreeCheckout",
+            ActionRequest::WorktreeCheckout {
+                id: 0,
+                cwd,
+                project,
+            },
+        )
+    }
+
+    pub(crate) fn worktree_list(
+        &self,
+        cwd: String,
+    ) -> ClientResult<runner_core::companion::WorktreeListResult> {
+        self.action("worktreeList", ActionRequest::WorktreeList { id: 0, cwd })
+    }
+
+    pub(crate) fn worktree_branches(
+        &self,
+        cwd: String,
+    ) -> ClientResult<runner_core::companion::WorktreeBranchesResult> {
+        self.action(
+            "worktreeBranches",
+            ActionRequest::WorktreeBranches { id: 0, cwd },
+        )
+    }
+
+    pub(crate) fn worktree_check(
+        &self,
+        cwd: String,
+        branch: String,
+        base: Option<String>,
+    ) -> ClientResult<runner_core::companion::WorktreeCheckResult> {
+        self.action(
+            "worktreeCheck",
+            ActionRequest::WorktreeCheck {
+                id: 0,
+                cwd,
+                branch,
+                base,
+            },
+        )
+    }
+
     pub(crate) fn start_chat(&self, input: ChatStart) -> ClientResult<String> {
         let ChatStart {
             role,
@@ -337,7 +400,7 @@ impl FrontPageClient {
             speed,
             project,
             cwd,
-            worktree: None,
+            worktree,
             size,
             initial_prompt: None,
         })
@@ -352,10 +415,15 @@ impl FrontPageClient {
             speed,
             project,
             cwd,
-            worktree: _,
+            worktree,
             size,
             initial_prompt: _,
         } = input;
+        if worktree.is_some() && !self.supports(&["startChat", "worktreeStart"]) {
+            return Err(ClientError::msg(crate::i18n::text(
+                "launcher.worktree_host_unsupported",
+            )));
+        }
         self.action::<SessionResult>(
             "startChat",
             ActionRequest::StartChat {
@@ -367,7 +435,7 @@ impl FrontPageClient {
                 speed,
                 project,
                 cwd,
-                worktree: None,
+                worktree,
                 cols: size.0,
                 rows: size.1,
             },
@@ -469,13 +537,18 @@ impl FrontPageClient {
                 )
                 .map(|s| s.id);
         }
+        if worktree.is_some() && !self.supports(&["startShell", "worktreeStart"]) {
+            return Err(ClientError::msg(crate::i18n::text(
+                "launcher.worktree_host_unsupported",
+            )));
+        }
         self.action::<SessionResult>(
             "startShell",
             ActionRequest::StartShell {
                 id: 0,
                 project,
                 cwd,
-                worktree: None,
+                worktree,
                 cols: size.0,
                 rows: size.1,
             },
@@ -1243,6 +1316,11 @@ impl FrontPageClient {
                 )
                 .map(|output| output.mission.id);
         }
+        if worktree.is_some() && !self.supports(&["startMission", "worktreeStart"]) {
+            return Err(ClientError::msg(crate::i18n::text(
+                "launcher.worktree_host_unsupported",
+            )));
+        }
         #[derive(serde::Deserialize)]
         struct Started {
             mission: String,
@@ -1256,7 +1334,7 @@ impl FrontPageClient {
                 goal,
                 project,
                 cwd,
-                worktree: None,
+                worktree,
                 cols: size.0,
                 rows: size.1,
             },

@@ -247,6 +247,7 @@ impl WorkspaceAction {
         let preparation = root.remote_client.prepare_shell_input(&mut input)?;
         let staged = preparation.staged;
         let pending = preparation.pending;
+        let choice = preparation.choice;
         let required = if remote_target && pending.is_some() {
             vec!["layout"]
         } else if remote_target {
@@ -266,7 +267,13 @@ impl WorkspaceAction {
             } else {
                 let session = client
                     .start_shell(input.project, input.cwd, input.worktree, input.size)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| {
+                        if remote_target {
+                            crate::surfaces::worktree_restore::format_remote_worktree_error(&error)
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
                 if remote_target {
                     if let Some(pane) = input.pane {
                         input
@@ -277,7 +284,11 @@ impl WorkspaceAction {
                         input.draft.add_drawer_shell(session.clone());
                     }
                     *staged.as_ref().unwrap().lock().unwrap() =
-                        Some((session.clone(), input.draft.clone()));
+                        Some(crate::surfaces::remote_client::StagedShellPlacement {
+                            session_id: session.clone(),
+                            draft: input.draft.clone(),
+                            choice: choice.clone(),
+                        });
                 }
                 session
             };

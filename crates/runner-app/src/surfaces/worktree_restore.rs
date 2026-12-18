@@ -3,8 +3,50 @@ use std::path::Path;
 use gpui::{AnyElement, IntoElement, SharedString, Window};
 use runner_app::ui::{Button, ButtonSize, ButtonVariant, InlineAlert, Tone, WorkspaceBanner};
 use runner_core::app_paths::is_existing_dir;
-use runner_core::protocol::worktree::{MissingWorktreeBranchState, WorktreeCheckout};
-use runner_core::protocol::DaemonClient;
+use runner_core::protocol::worktree::{
+    MissingWorktreeBranchState, WorktreeCheckout, WorktreeError, WorktreeErrorKind,
+};
+use runner_core::protocol::{ClientError, DaemonClient};
+
+pub(crate) fn format_remote_worktree_error(error: &ClientError) -> String {
+    match error.worktree_error() {
+        Some(wt_err) => format_typed_worktree_error(wt_err, &error.message),
+        None => error.message.clone(),
+    }
+}
+
+pub(crate) fn format_typed_worktree_error(error: &WorktreeError, fallback: &str) -> String {
+    match &error.kind {
+        WorktreeErrorKind::BranchGone => crate::i18n::text("worktree.error.branch_gone").to_owned(),
+        WorktreeErrorKind::BranchAmbiguous if !error.candidate_branches.is_empty() => {
+            crate::i18n::tf(
+                "worktree.error.branch_ambiguous",
+                &[("branches", error.candidate_branches.join(", "))],
+            )
+        }
+        WorktreeErrorKind::BranchAmbiguous => {
+            crate::i18n::text("worktree.error.recreate_failed").to_owned()
+        }
+        WorktreeErrorKind::RecreateFailed => {
+            crate::i18n::text("worktree.error.recreate_failed").to_owned()
+        }
+        WorktreeErrorKind::CheckoutReappeared => {
+            crate::i18n::text("worktree.error.checkout_reappeared").to_owned()
+        }
+        WorktreeErrorKind::SiblingBusy => {
+            crate::i18n::text("worktree.error.sibling_busy").to_owned()
+        }
+        WorktreeErrorKind::InvalidInput => {
+            crate::i18n::text("worktree.error.invalid_input").to_owned()
+        }
+        WorktreeErrorKind::Occupied => crate::i18n::text("worktree.error.occupied").to_owned(),
+        WorktreeErrorKind::Dirty => crate::i18n::text("worktree.error.dirty").to_owned(),
+        WorktreeErrorKind::StaleTarget => {
+            crate::i18n::text("worktree.error.stale_target").to_owned()
+        }
+        WorktreeErrorKind::Unrecognized(_) => fallback.to_owned(),
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RestoreFallbackPrompt {

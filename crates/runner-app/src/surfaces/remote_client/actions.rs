@@ -98,7 +98,7 @@ impl RemoteClient {
                     remote.layout_hints.remove(tab);
                     if remote.navigation_generation != navigation_generation {
                         let mut staged = remote.shell_placement.lock().unwrap();
-                        if staged.as_ref().is_some_and(|(_, layout)| layout.id == tab) {
+                        if staged.as_ref().is_some_and(|item| item.draft.id == tab) {
                             *staged = None;
                         }
                     }
@@ -114,16 +114,16 @@ impl RemoteClient {
                                 .lock()
                                 .unwrap()
                                 .as_ref()
-                                .filter(|(_, draft)| {
-                                    draft.id == tab
+                                .filter(|item| {
+                                    item.draft.id == tab
                                         && remote.connection == Connection::Connected
                                         && remote.front_page.supports(&["layout"])
                                 })
-                                .map(|(session_id, draft)| {
+                                .map(|item| {
                                     (
                                         remote.computer.id.clone(),
-                                        session_id.clone(),
-                                        draft.id.clone(),
+                                        item.session_id.clone(),
+                                        item.draft.id.clone(),
                                     )
                                 })
                         });
@@ -191,7 +191,7 @@ impl RemoteClient {
                 let mut staged = remote.shell_placement.lock().unwrap();
                 if staged
                     .as_ref()
-                    .is_some_and(|(_, pending)| pending.id == layout.id)
+                    .is_some_and(|pending| pending.draft.id == layout.id)
                 {
                     *staged = None;
                 }
@@ -249,11 +249,34 @@ impl RemoteClient {
     }
 }
 
-pub(crate) type ShellPlacement = Arc<std::sync::Mutex<Option<(String, PaneLayout)>>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShellTargetKind {
+    NewTab,
+    ExistingPane { tab_id: String, pane_id: String },
+    Drawer { tab_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShellLaunchChoice {
+    pub(crate) target: ShellTargetKind,
+    pub(crate) project: Option<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) worktree: Option<runner_core::protocol::WorktreeSpec>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StagedShellPlacement {
+    pub(crate) session_id: String,
+    pub(crate) draft: PaneLayout,
+    pub(crate) choice: ShellLaunchChoice,
+}
+
+pub(crate) type ShellPlacement = Arc<std::sync::Mutex<Option<StagedShellPlacement>>>;
 
 pub(crate) struct ShellPreparation {
     pub(crate) staged: Option<ShellPlacement>,
     pub(crate) pending: Option<(String, PaneLayout)>,
+    pub(crate) choice: ShellLaunchChoice,
 }
 impl RemoteClient {
     pub(crate) fn begin_named_action(&mut self, key: &str) -> bool {
@@ -318,9 +341,9 @@ impl RemoteClient {
             return None;
         }
         let staged = remote.shell_placement.lock().unwrap();
-        let (staged_session, draft) = staged.as_ref()?;
-        if staged_session == session_id && draft.id == tab_id {
-            Some(draft.clone())
+        let item = staged.as_ref()?;
+        if item.session_id == session_id && item.draft.id == tab_id {
+            Some(item.draft.clone())
         } else {
             None
         }
@@ -331,9 +354,29 @@ impl RemoteClient {
             .workspace
             .as_ref()
             .map(|remote| remote.shell_placement.clone());
-        let pending = staged
-            .as_ref()
-            .and_then(|staged| staged.lock().unwrap().clone());
+        let mut pending = None;
+        let target = if let Some(remote) = self.workspace.as_ref() {
+            match input.pane.as_ref() {
+                None => ShellTargetKind::Drawer {
+                    tab_id: input.draft.id.clone(),
+                },
+                Some(pane_id) if remote.layouts.contains_key(&input.draft.id) => {
+                    ShellTargetKind::ExistingPane {
+                        tab_id: input.draft.id.clone(),
+                        pane_id: pane_id.clone(),
+                    }
+                }
+                Some(_) => ShellTargetKind::NewTab,
+            }
+        } else {
+            ShellTargetKind::NewTab
+        };
+        let choice = ShellLaunchChoice {
+            target,
+            project: input.draft.parent_id.clone(),
+            cwd: input.cwd.clone(),
+            worktree: input.worktree.clone(),
+        };
         if let Some(remote) = self.workspace.as_ref() {
             if remote.actions_pending.contains("archive-sessions")
                 || remote
@@ -343,8 +386,19 @@ impl RemoteClient {
             {
                 return None;
             }
-            if let Some((_, draft)) = &pending {
-                input.draft = draft.clone();
+            if let Some(staged) = staged.as_ref() {
+                let mut guard = staged.lock().unwrap();
+                if let Some(existing) = guard.as_ref() {
+                    if existing.choice == choice {
+                        pending = Some((existing.session_id.clone(), existing.draft.clone()));
+                        input.draft = existing.draft.clone();
+                    } else {
+                        // A different folder, worktree, project, or pane target must never
+                        // reuse a previously staged shell; clear the stale staged placement
+                        // and start a fresh shell matching the new choice.
+                        *guard = None;
+                    }
+                }
             }
             if remote.layout_hints.contains_key(&input.draft.id) {
                 return None;
@@ -352,7 +406,11 @@ impl RemoteClient {
             input.project = input.draft.parent_id.clone();
             input.size = (input.size.0.max(20), input.size.1.max(8));
         }
-        Some(ShellPreparation { staged, pending })
+        Some(ShellPreparation {
+            staged,
+            pending,
+            choice,
+        })
     }
     pub(crate) fn archive_layouts(&self, ids: &[String]) -> Option<Vec<PaneLayout>> {
         let layouts = self
