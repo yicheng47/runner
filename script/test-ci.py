@@ -392,6 +392,19 @@ class WorkflowIntegrityTests(unittest.TestCase):
         linux_arches = [m["arch"] for m in CI_WORKFLOW["jobs"]["rust-linux"]["strategy"]["matrix"]["include"]]
         self.assertEqual(linux_arches, ["x86_64", "aarch64"])
 
+    def test_only_macos_tests_disable_workspace_line_tables(self) -> None:
+        jobs = CI_WORKFLOW["jobs"]
+        mac_test = next(step for step in jobs["rust"]["steps"] if step["name"] == "Test")
+        self.assertEqual(mac_test["if"], "matrix.kind == 'test'")
+        self.assertCountEqual(
+            re.findall(r"--config profile\.ci\.package\.([\w-]+)\.debug=0\b", mac_test["run"]),
+            ["runner-app", "runner-daemon", "runner-core", "runner-terminal", "runner-cli", "ghostty-vt-sys"],
+        )
+        for job in jobs.values():
+            for step in job["steps"]:
+                if step is not mac_test:
+                    self.assertNotIn(".debug=0", step.get("run", ""), step["name"])
+
     def test_cache_trust_and_bash_syntax_across_all_workflows(self) -> None:
         for filename, wf in (
             ("ci.yaml", CI_WORKFLOW),
