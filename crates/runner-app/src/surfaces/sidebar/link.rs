@@ -1225,7 +1225,10 @@ impl Sidebar {
                 ..
             }
         );
-        let head_in_roles = matches!(drop_mode, super::rows_render::RowDropMode::RoleChild);
+        let head_role_pin = match &drop_mode {
+            super::rows_render::RowDropMode::RoleChild { pinned_role } => Some(pinned_role.clone()),
+            _ => None,
+        };
         let shift = if flush { ACTIVE_HEAD_SHIFT } else { HEAD_SHIFT };
         let mark = shift + mark_x(head.node().pinned_position.is_some() && !renaming);
         let selected = self.tab_selected(&tab_id, cx)
@@ -1239,7 +1242,7 @@ impl Sidebar {
                 "{}:{tab_id}:true",
                 super::rows_render::marker_prefix(*kind)
             )),
-            super::rows_render::RowDropMode::RoleChild
+            super::rows_render::RowDropMode::RoleChild { .. }
             | super::rows_render::RowDropMode::RoleLinkedMission { .. } => None,
         };
         let head_allows_role_scope = matches!(
@@ -1326,10 +1329,11 @@ impl Sidebar {
             };
             let shortcut_index = tab_index_by_node.get(&node.id).copied();
             let mission_parent = node.parent_id.clone();
-            let mission_drop_mode = if head_in_roles {
+            let mission_drop_mode = if let Some(pinned_role) = &head_role_pin {
                 super::rows_render::RowDropMode::RoleLinkedMission {
                     parent_id: mission_parent,
                     visible_ids: group_ids.clone(),
+                    pinned_role: pinned_role.clone(),
                 }
             } else {
                 super::rows_render::RowDropMode::Normal {

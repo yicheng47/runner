@@ -6218,3 +6218,1372 @@ fn active_role_chat_pointer_drag_unpins_links_and_unlinks() {
         },
     );
 }
+
+#[test]
+fn pin_role_and_pin_chat_work_independently_in_both_orders_across_views_with_shortcuts_and_reveal()
+{
+    let mut harness = open_shell_harness(1100., 860.);
+    let (core, store, sidebar) = harness.read_root(|root, cx| {
+        (
+            root.app_store.read(cx).test_core.clone(),
+            root.app_store.clone(),
+            root.sidebar.clone(),
+        )
+    });
+
+    let proj = runner_daemon::repo::project::create(
+        &core.db.get().unwrap(),
+        "Runner",
+        Some("/tmp/repo-pin-role"),
+    )
+    .unwrap();
+    let proj_node =
+        runner_daemon::repo::node::ensure_project_node(&core.db.get().unwrap(), &proj.id)
+            .unwrap()
+            .id;
+
+    insert_role(&core.db, "r-rei", "rei", "Rei");
+    insert_role(&core.db, "r-rev", "reviewer", "Reviewer");
+
+    insert_chat_session(
+        &core.db,
+        "s-rei-1",
+        "running",
+        "claude-code",
+        "Ship checklist",
+        Some("r-rei"),
+        Some(&proj.id),
+        Some("/tmp/repo-pin-role"),
+    );
+    insert_chat_session(
+        &core.db,
+        "s-rei-2",
+        "running",
+        "codex",
+        "Release notes",
+        Some("r-rei"),
+        Some(&proj.id),
+        Some("/tmp/repo-pin-role"),
+    );
+    insert_chat_session(
+        &core.db,
+        "s-rev-1",
+        "running",
+        "codex",
+        "Route changes",
+        Some("r-rev"),
+        Some(&proj.id),
+        Some("/tmp/repo-pin-role"),
+    );
+    insert_chat_session(
+        &core.db,
+        "s-plain",
+        "running",
+        "claude-code",
+        "Desktop refactor",
+        None,
+        Some(&proj.id),
+        Some("/tmp/repo-pin-role"),
+    );
+
+    let tab_rei_1 = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Ship checklist",
+        &["s-rei-1"],
+        0,
+        "2026-12-17T01:00:00Z",
+        None,
+    );
+    let tab_rei_2 = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Release notes",
+        &["s-rei-2"],
+        1,
+        "2026-12-17T02:00:00Z",
+        None,
+    );
+    let tab_rev_1 = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Route changes",
+        &["s-rev-1"],
+        2,
+        "2026-12-17T03:00:00Z",
+        None,
+    );
+    let tab_plain = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Desktop refactor",
+        &["s-plain"],
+        3,
+        "2026-12-17T04:00:00Z",
+        None,
+    );
+    let mission_node = insert_mission(
+        &core.db,
+        "m-rei",
+        "Verify release",
+        "2026-12-17T02:05:00Z",
+        Some(&proj.id),
+        Some("s-rei-2"),
+    );
+    {
+        let conn = core.db.get().unwrap();
+        runner_daemon::repo::mission::set_cwd(&conn, "m-rei", "/tmp/repo-pin-role").unwrap();
+    }
+    // Order A: pin individual chat first, then pin the role.
+    set_pinned(&core.db, &tab_rei_1.id, true);
+
+    refresh_and_wait_store(&mut harness, "pin role fixture loaded", |s| {
+        ["s-rei-1", "s-rei-2", "s-rev-1", "s-plain"]
+            .into_iter()
+            .all(|id| s.sessions.iter().any(|chat| chat.session_id == id))
+            && s.roles.iter().any(|r| r.id == "r-rei")
+            && s.roles.iter().any(|r| r.id == "r-rev")
+            && s.missions.iter().any(|m| m.mission.id == "m-rei")
+    });
+    store.update(&mut harness.visual, |s, cx| {
+        for id in ["s-rei-1", "s-rei-2", "s-rev-1", "s-plain"] {
+            s.session_statuses
+                .insert(id.into(), running_status(Activity::Idle));
+        }
+        if let Some(m) = s.missions.iter_mut().find(|m| m.mission.id == "m-rei") {
+            m.phase = Some(MissionPhase::NeedsYou);
+            m.pending_ask_count = 1;
+            m.any_session_live = true;
+            m.mission.cwd = Some("/tmp/repo-pin-role".into());
+            m.mission.linked_chat = Some(LinkedChat {
+                session_id: "s-rei-2".into(),
+                title: "Release notes".into(),
+                archived: false,
+                reports: true,
+            });
+            m.session_statuses = vec![("mr-slot".into(), approval_status("ask-rei"))];
+        }
+        s.revisions.sessions += 1;
+        s.revisions.missions += 1;
+        cx.notify();
+    });
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_plain.id, "s-plain", window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    // Clicking Pin role moves Rei into PINNED after Ship checklist without activating, folding or launching.
+    assert!(
+        harness
+            .visual
+            .debug_bounds("SIDEBAR_ROLE_PINNED_INDICATOR:r-rei")
+            .is_none(),
+        "unpinned role shows no quiet pin indicator"
+    );
+    let rei_pin_btn = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_PIN:r-rei")
+        .expect("unpinned Rei exposes Pin role action");
+    harness
+        .visual
+        .simulate_click(rei_pin_btn.center(), gpui::Modifiers::default());
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    harness.read_root(|root, cx| {
+        assert_eq!(root.route, AppRoute::Chat);
+        assert_eq!(
+            root.tabs.active().map(|t| t.id.as_str()),
+            Some(tab_plain.id.as_str()),
+            "Pin role must not activate a role chat"
+        );
+        assert!(
+            !root.launcher_page_visible(),
+            "Pin role must not start a new chat"
+        );
+        let settings = &root.app_store.read(cx).settings;
+        assert_eq!(settings.sidebar_pinned_roles, vec!["r-rei".to_owned()]);
+        assert!(
+            !settings.sidebar_collapsed_roles.contains("r-rei"),
+            "Pin role must not fold the role"
+        );
+        let rei_2_node = root
+            .app_store
+            .read(cx)
+            .nodes
+            .iter()
+            .find(|n| n.id == tab_rei_2.id)
+            .unwrap();
+        assert!(
+            rei_2_node.pinned_position.is_none(),
+            "Pin role must never bulk-toggle individual chat pins"
+        );
+    });
+
+    let ws_pinned_section = harness
+        .visual
+        .debug_bounds("WORKSPACE_PINNED_SECTION")
+        .expect("Workspace PINNED section visible");
+    let ws_roles_section = harness
+        .visual
+        .debug_bounds("WORKSPACE_ROLES_SECTION")
+        .expect("Workspace ROLES section still visible for Reviewer");
+    let ship_row = harness
+        .visual
+        .debug_bounds(leak_sel(format!(
+            "SIDEBAR_ROW sidebar-tab-{}",
+            tab_rei_1.id
+        )))
+        .expect("individually pinned Ship checklist");
+    let rei_header = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE:r-rei")
+        .expect("pinned Rei header");
+    let rev_header = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE:r-rev")
+        .expect("unpinned Reviewer header");
+    assert!(
+        ws_pinned_section.contains(&ship_row.center())
+            && ws_pinned_section.contains(&rei_header.center())
+            && ship_row.bottom() <= rei_header.top()
+            && ws_roles_section.contains(&rev_header.center())
+            && !ws_roles_section.contains(&rei_header.center()),
+        "Rei moves into PINNED after individually pinned rows without duplicating under ROLES"
+    );
+    assert!(
+        harness
+            .visual
+            .debug_bounds("SIDEBAR_ROLE_PINNED_INDICATOR:r-rei")
+            .is_some()
+            && harness
+                .visual
+                .debug_bounds("SIDEBAR_ROLE_PINNED_INDICATOR:r-rev")
+                .is_none(),
+        "pinned Rei shows quiet pin indicator at rest"
+    );
+
+    // Workspace projection keeps zero duplicates in Projects and preserves under-Roles count.
+    let tabs = store.read_with(&harness.visual, |s, _| TabSet::from_rows(&s.nodes));
+    let ws_view = store.read_with(&harness.visual, |s, _| {
+        s.settings.sidebar.view(PresetKind::Projects)
+    });
+    sidebar.read_with(&harness.visual, |sidebar, cx| {
+        let proj_ws = sidebar.resolved_workspace_projection_for_tabs(&tabs, &ws_view, cx);
+        assert_eq!(proj_ws.pinned.len(), 1);
+        assert_eq!(proj_ws.pinned_roles.len(), 1);
+        assert_eq!(proj_ws.pinned_roles[0].identity.key, "r-rei");
+        assert_eq!(proj_ws.roles.len(), 1);
+        assert_eq!(proj_ws.roles[0].identity.key, "r-rev");
+        assert_eq!(proj_ws.projects[0].items.len(), 1);
+        assert_eq!(proj_ws.projects[0].items[0].head.node().id, tab_plain.id);
+        assert_eq!(proj_ws.projects[0].role_chat_count, 2);
+    });
+
+    // Switch to Active: Rei stays pinned in PINNED with two-line Active locations on chats and linked mission.
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    let active_pinned = harness
+        .visual
+        .debug_bounds("ACTIVE_SECTION pinned")
+        .expect("Active PINNED section");
+    let active_roles = harness
+        .visual
+        .debug_bounds("ACTIVE_SECTION roles")
+        .expect("Active ROLES section");
+    let active_rei = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE:r-rei")
+        .expect("Active pinned Rei header");
+    let active_rei_2 = harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_ROW active-{}", tab_rei_2.id)))
+        .expect("Active child row under pinned Rei");
+    assert!(
+        active_pinned.contains(&active_rei.center())
+            && active_pinned.contains(&active_rei_2.center())
+            && !active_roles.contains(&active_rei.center())
+            && harness
+                .visual
+                .debug_bounds(leak_sel(format!("ACTIVE_LOCATION {}", tab_rei_2.id)))
+                .is_some()
+            && harness
+                .visual
+                .debug_bounds(leak_sel(format!("ACTIVE_LOCATION {}", mission_node.id)))
+                .is_some(),
+        "Active shares pinned Rei inside PINNED with Active two-line locations on chats and linked missions"
+    );
+
+    // Unpinning Ship checklist returns it under pinned Rei; PINNED now contains ONLY a pinned role,
+    // stays visible, and number shortcuts start at 1 on Rei's first child (skipping Rei header).
+    set_pinned(&core.db, &tab_rei_1.id, false);
+    refresh_and_wait_store(&mut harness, "Ship checklist unpinned", |s| {
+        s.nodes
+            .iter()
+            .find(|n| n.id == tab_rei_1.id)
+            .is_some_and(|n| n.pinned_position.is_none())
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    sidebar.read_with(&harness.visual, |sidebar, _| {
+        assert_eq!(sidebar.tab_index_by_node.get(&tab_rei_1.id), Some(&1));
+        assert_eq!(sidebar.tab_index_by_node.get(&tab_rei_2.id), Some(&2));
+        assert_eq!(sidebar.tab_index_by_node.get(&mission_node.id), Some(&3));
+        assert_eq!(sidebar.tab_index_by_node.get(&tab_rev_1.id), Some(&4));
+        assert_eq!(sidebar.tab_index_by_node.get(&tab_plain.id), Some(&5));
+    });
+    let pinned_only_role = harness
+        .visual
+        .debug_bounds("ACTIVE_SECTION pinned")
+        .expect("PINNED stays visible when holding only a pinned role");
+    let returned_ship = harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_ROW active-{}", tab_rei_1.id)))
+        .expect("unpinned Ship checklist returned under pinned Rei");
+    assert!(
+        pinned_only_role.contains(&returned_ship.center()),
+        "unpinned chat returns beneath its pinned role inside PINNED"
+    );
+
+    // Folding pinned Rei preserves urgent attention and fits at 220 px; folding Active PINNED shows attention.
+    store.update(&mut harness.visual, |s, cx| {
+        s.settings.sidebar_width = 220.;
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.toggle_role("r-rei", cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    let folded_rei_header = harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").unwrap();
+    let folded_rei_name = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:r-rei")
+        .unwrap();
+    let folded_rei_attn = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_ATTENTION:r-rei")
+        .expect("folded pinned Rei keeps attention visible");
+    let folded_rei_pin = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_PIN:r-rei")
+        .unwrap();
+    let folded_rei_add = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_ADD:r-rei")
+        .unwrap();
+    assert!(
+        folded_rei_name.right() <= folded_rei_attn.left()
+            && folded_rei_attn.right() <= folded_rei_pin.left()
+            && folded_rei_pin.right() <= folded_rei_add.left()
+            && folded_rei_add.right() <= folded_rei_header.right(),
+        "at 220px folded pinned role keeps name, attention, Unpin role and + ordered inside header"
+    );
+    sidebar.read_with(&harness.visual, |sidebar, _| {
+        assert_eq!(sidebar.tab_index_by_node.get(&tab_rei_1.id), None);
+        assert_eq!(sidebar.tab_index_by_node.get(&tab_rev_1.id), Some(&1));
+    });
+
+    // Collapsing Active PINNED while it holds only a pinned role surfaces its urgent attention and skips shortcuts.
+    store.update(&mut harness.visual, |s, cx| {
+        s.settings
+            .sidebar_collapsed_active_groups
+            .insert("pinned".into());
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("ACTIVE_SECTION_ATTENTION:pinned")
+            .is_some(),
+        "collapsed Active PINNED aggregates urgent attention from pinned role groups"
+    );
+    store.update(&mut harness.visual, |s, cx| {
+        s.settings.sidebar_collapsed_active_groups.remove("pinned");
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    // Clicking + on folded pinned Rei (even with ROLES collapsed) expands Rei and shows dashed New tab under Rei.
+    store.update(&mut harness.visual, |s, cx| {
+        s.settings
+            .sidebar_collapsed_active_groups
+            .insert("roles".into());
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    let rei_add = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_ADD:r-rei")
+        .unwrap();
+    harness
+        .visual
+        .simulate_click(rei_add.center(), gpui::Modifiers::default());
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("SIDEBAR_LAUNCHER_TAB")
+            .is_some(),
+        "clicking + on a pinned role shows dashed New tab under that role even when ROLES is collapsed"
+    );
+    harness.read_root(|root, cx| {
+        assert!(
+            sidebar.read(cx).has_launcher_row_for(root, cx),
+            "has_launcher_row_for recognizes pinned roles"
+        );
+    });
+    harness.act(|root, window, cx| {
+        root.close_launcher_page(window, cx);
+    });
+
+    // A new eligible chat for Rei automatically joins pinned Rei inside PINNED.
+    insert_chat_session(
+        &core.db,
+        "s-rei-3",
+        "running",
+        "codex",
+        "Link audit",
+        Some("r-rei"),
+        Some(&proj.id),
+        Some("/tmp/repo-pin-role"),
+    );
+    let tab_rei_3 = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Link audit",
+        &["s-rei-3"],
+        4,
+        "2026-12-17T05:00:00Z",
+        None,
+    );
+    refresh_and_wait_store(&mut harness, "new Rei chat loaded", |s| {
+        s.sessions.iter().any(|chat| chat.session_id == "s-rei-3")
+    });
+    store.update(&mut harness.visual, |s, cx| {
+        s.session_statuses
+            .insert("s-rei-3".into(), running_status(Activity::Idle));
+        s.revisions.sessions += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    let new_chat_bounds = harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_ROW active-{}", tab_rei_3.id)))
+        .expect("new chat joins pinned Rei");
+    assert!(
+        harness
+            .visual
+            .debug_bounds("ACTIVE_SECTION pinned")
+            .unwrap()
+            .contains(&new_chat_bounds.center()),
+        "new eligible chat automatically joins pinned Rei inside PINNED"
+    );
+
+    // Keyboard activation (Enter / Space) on Pin/Unpin role hides the quiet pin on focus,
+    // toggles once without activating/folding/launching, and reveals the destination section.
+    set_pinned(&core.db, &tab_rei_1.id, true);
+    refresh_and_wait_store(&mut harness, "Ship checklist re-pinned", |s| {
+        s.nodes
+            .iter()
+            .find(|n| n.id == tab_rei_1.id)
+            .is_some_and(|n| n.pinned_position.is_some())
+    });
+    store.update(&mut harness.visual, |s, cx| {
+        s.settings
+            .sidebar_collapsed_active_groups
+            .insert("roles".into());
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    let (header_focus, pin_focus, add_focus) = sidebar
+        .read_with(&harness.visual, |s, _| s.role_action_focus_handles("r-rei"))
+        .expect("r-rei action focus handles");
+    harness.visual.update(|window, cx| {
+        window.focus(&header_focus, cx);
+        window.refresh();
+    });
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("SIDEBAR_ROLE_PINNED_INDICATOR:r-rei")
+            .is_none(),
+        "focusing pinned role header reveals actions and hides the at-rest quiet pin indicator"
+    );
+    // Traverse via real Tab / Shift+Tab keystrokes: header -> chevron toggle -> Unpin role -> + -> Unpin role.
+    let mut reached_pin = false;
+    for _ in 0..4 {
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.update(|window, _| window.refresh());
+        harness.visual.run_until_parked();
+        if harness
+            .visual
+            .update(|window, _| pin_focus.is_focused(window))
+        {
+            reached_pin = true;
+            break;
+        }
+    }
+    assert!(
+        reached_pin,
+        "real Tab keystroke traversal from role header must reach Pin/Unpin role"
+    );
+    harness.visual.simulate_keystrokes("tab");
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .update(|window, _| add_focus.is_focused(window)),
+        "real Tab keystroke from Pin/Unpin role must reach +"
+    );
+    harness.visual.simulate_keystrokes("shift-tab");
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .update(|window, _| pin_focus.is_focused(window)),
+        "real Shift+Tab keystroke from + must return to Pin/Unpin role"
+    );
+    assert!(
+        harness
+            .visual
+            .debug_bounds("SIDEBAR_ROLE_PINNED_INDICATOR:r-rei")
+            .is_none(),
+        "focusing Unpin role hides the at-rest quiet pin indicator"
+    );
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    store.read_with(&harness.visual, |s, _| {
+        assert!(
+            s.settings.sidebar_pinned_roles.is_empty(),
+            "Enter on focused Unpin role unpins Rei once"
+        );
+        assert!(
+            !s.settings.sidebar_collapsed_active_groups.contains("roles"),
+            "unpinning Rei reveals collapsed Active ROLES"
+        );
+        assert!(
+            s.nodes
+                .iter()
+                .find(|n| n.id == tab_rei_1.id)
+                .is_some_and(|n| n.pinned_position.is_some()),
+            "unpinning Rei preserves Ship checklist's individual pin"
+        );
+    });
+
+    // Order B: pin Reviewer first, then traverse via Tab to Rei's Pin role and press Space ->
+    // pinned roles stay in pin order [r-rev, r-rei], revealing collapsed PINNED and omitting empty ROLES.
+    store.update(&mut harness.visual, |s, cx| {
+        s.settings
+            .sidebar_collapsed_active_groups
+            .insert("pinned".into());
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.toggle_role_pin("r-rev", cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    let (rei_header_focus, rei_pin_focus, _) = sidebar
+        .read_with(&harness.visual, |s, _| s.role_action_focus_handles("r-rei"))
+        .expect("r-rei action focus handles");
+    harness.visual.update(|window, cx| {
+        window.focus(&rei_header_focus, cx);
+        window.refresh();
+    });
+    harness.visual.run_until_parked();
+    let mut reached_pin = false;
+    for _ in 0..4 {
+        harness.visual.simulate_keystrokes("tab");
+        harness.visual.update(|window, _| window.refresh());
+        harness.visual.run_until_parked();
+        if harness
+            .visual
+            .update(|window, _| rei_pin_focus.is_focused(window))
+        {
+            reached_pin = true;
+            break;
+        }
+    }
+    assert!(
+        reached_pin,
+        "real Tab keystroke must reach unpinned Rei's Pin role action"
+    );
+    harness.visual.simulate_keystrokes("space");
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    store.read_with(&harness.visual, |s, _| {
+        assert_eq!(
+            s.settings.sidebar_pinned_roles,
+            vec!["r-rev".to_owned(), "r-rei".to_owned()],
+            "Space pins Rei after Reviewer in pin order"
+        );
+        assert!(
+            !s.settings
+                .sidebar_collapsed_active_groups
+                .contains("pinned"),
+            "pinning a role reveals collapsed Active PINNED"
+        );
+    });
+    let rev_b = harness.visual.debug_bounds("SIDEBAR_ROLE:r-rev").unwrap();
+    let rei_b = harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").unwrap();
+    assert!(
+        rev_b.bottom() <= rei_b.top()
+            && harness
+                .visual
+                .debug_bounds("ACTIVE_SECTION roles")
+                .is_none(),
+        "pinned roles follow pin order [Reviewer, Rei] and omit empty Active ROLES"
+    );
+
+    // Switch back to Workspace: all roles are pinned -> no misleading empty ROLES section!
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("WORKSPACE_ROLES_SECTION")
+            .is_none(),
+        "Workspace omits empty ROLES section when every role is pinned"
+    );
+    let ws_rev_b = harness.visual.debug_bounds("SIDEBAR_ROLE:r-rev").unwrap();
+    let ws_rei_b = harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").unwrap();
+    assert!(
+        ws_rev_b.bottom() <= ws_rei_b.top(),
+        "Workspace shares pin order [Reviewer, Rei] inside PINNED"
+    );
+
+    // Settings populated preview renders pinned roles inside PINNED with quiet pin in both views.
+    harness.act(|root, window, cx| {
+        root.enter_settings_route(Some("sidebar"), window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:r-rev")
+            .is_some()
+            && harness
+                .visual
+                .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:r-rei")
+                .is_some()
+            && harness
+                .visual
+                .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
+                .is_none(),
+        "Settings populated preview shows pinned roles with quiet pin inside PINNED and omits empty ROLES"
+    );
+}
+
+#[test]
+fn pin_role_filters_all_pinned_last_archived_toggle_fallback_and_empty_pin_drag() {
+    let mut harness = open_shell_harness(1100., 860.);
+    let (core, store, sidebar) = harness.read_root(|root, cx| {
+        (
+            root.app_store.read(cx).test_core.clone(),
+            root.app_store.clone(),
+            root.sidebar.clone(),
+        )
+    });
+
+    insert_role(&core.db, "r-rei", "rei", "Rei");
+    insert_chat_session(
+        &core.db,
+        "s-stopped",
+        "stopped",
+        "codex",
+        "Stopped review",
+        Some("r-rei"),
+        None,
+        Some("/tmp/repo-stopped"),
+    );
+    insert_chat_session(
+        &core.db,
+        "s-plain",
+        "running",
+        "claude-code",
+        "Ordinary chat",
+        None,
+        None,
+        Some("/tmp/repo-plain"),
+    );
+    let tab_stopped = create_tab_at(
+        &core.db,
+        None,
+        "Stopped review",
+        &["s-stopped"],
+        0,
+        "2026-12-17T01:00:00Z",
+        None,
+    );
+    let tab_plain = create_tab_at(
+        &core.db,
+        None,
+        "Ordinary chat",
+        &["s-plain"],
+        1,
+        "2026-12-17T02:00:00Z",
+        None,
+    );
+
+    refresh_and_wait_store(&mut harness, "filter and edge fixture loaded", |s| {
+        s.roles.iter().any(|r| r.id == "r-rei")
+            && s.sessions.iter().any(|c| c.session_id == "s-stopped")
+            && s.sessions.iter().any(|c| c.session_id == "s-plain")
+    });
+    store.update(&mut harness.visual, |s, cx| {
+        s.session_statuses
+            .insert("s-plain".into(), running_status(Activity::Idle));
+        s.settings.sidebar_pinned_roles = vec!["r-rei".into()];
+        s.revisions.sessions += 1;
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    // 1. Workspace (Stopped ON) shows pinned Rei; Active (Stopped OFF) leaves no empty ghost role.
+    assert!(harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").is_some());
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").is_none()
+            && harness
+                .visual
+                .debug_bounds("ACTIVE_SECTION pinned")
+                .is_none(),
+        "Active hides filtered-out pinned role without leaving an empty ghost role or empty PINNED section"
+    );
+    store.read_with(&harness.visual, |s, _| {
+        assert_eq!(s.settings.sidebar_pinned_roles, vec!["r-rei".to_owned()]);
+    });
+
+    // Making s-stopped live brings Rei into Active PINNED (with PINNED holding ONLY Rei).
+    {
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "UPDATE sessions SET status = 'running' WHERE id = 's-stopped'",
+            [],
+        )
+        .unwrap();
+    }
+    store.update(&mut harness.visual, |s, cx| {
+        if let Some(chat) = s.sessions.iter_mut().find(|c| c.session_id == "s-stopped") {
+            chat.status = SessionStatus::Running;
+        }
+        s.session_statuses
+            .insert("s-stopped".into(), running_status(Activity::Idle));
+        s.revisions.sessions += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").is_some()
+            && harness
+                .visual
+                .debug_bounds("ACTIVE_SECTION pinned")
+                .is_some()
+    );
+
+    // 2. Per-view Pinned/Roles toggle fallback remembers sidebar_pinned_roles for re-enabling.
+    store.update(&mut harness.visual, |s, cx| {
+        s.settings
+            .sidebar
+            .view_mut(PresetKind::Active)
+            .unwrap()
+            .pinned_section = false;
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("ACTIVE_SECTION pinned")
+            .is_none()
+            && harness
+                .visual
+                .debug_bounds("ACTIVE_SECTION roles")
+                .is_some()
+            && harness
+                .visual
+                .debug_bounds("SIDEBAR_ROLE_PIN:r-rei")
+                .is_none(),
+        "disabling Active Pinned section keeps Rei in ROLES fallback without pin action"
+    );
+    // Workspace still has Pinned ON -> Rei stays in Workspace PINNED!
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("WORKSPACE_PINNED_SECTION")
+            .is_some()
+            && harness
+                .visual
+                .debug_bounds("SIDEBAR_ROLE_PINNED_INDICATOR:r-rei")
+                .is_some(),
+        "per-view Pinned off in Active leaves Workspace pinned role intact"
+    );
+    // Turning Roles off in Workspace falls back without losing the remembered role pin.
+    store.update(&mut harness.visual, |s, cx| {
+        s.settings
+            .sidebar
+            .view_mut(PresetKind::Projects)
+            .unwrap()
+            .roles_section = false;
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").is_none()
+            && harness
+                .visual
+                .debug_bounds("WORKSPACE_PINNED_SECTION")
+                .is_none(),
+        "disabling Workspace Roles falls back role chat to Recents and hides empty PINNED"
+    );
+    // Re-enable both settings: Rei returns to PINNED in both views!
+    store.update(&mut harness.visual, |s, cx| {
+        s.settings
+            .sidebar
+            .view_mut(PresetKind::Projects)
+            .unwrap()
+            .roles_section = true;
+        s.settings
+            .sidebar
+            .view_mut(PresetKind::Active)
+            .unwrap()
+            .pinned_section = true;
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("WORKSPACE_PINNED_SECTION")
+            .is_some()
+            && harness
+                .visual
+                .debug_bounds("SIDEBAR_ROLE_PINNED_INDICATOR:r-rei")
+                .is_some(),
+        "re-enabling Roles restores remembered pinned role"
+    );
+
+    // 3. Dragging an ordinary chat to pin when PINNED contains ONLY a pinned role works without panic.
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    let plain_row = harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_ROW active-{}", tab_plain.id)))
+        .expect("ordinary chat row in Active Sessions");
+    pointer_begin(&mut harness.visual, plain_row.center());
+    let drop_pin = harness
+        .visual
+        .debug_bounds("ACTIVE_DROP_TO_PIN")
+        .expect("dragging a chat while PINNED holds only a pinned role reveals inline Drop to pin");
+    pointer_drop(&mut harness.visual, drop_pin.center());
+    wait_until(
+        &mut harness.visual,
+        "dragged ordinary chat pinned above pinned role",
+        |v| {
+            store.read_with(v, |s, _| {
+                s.nodes
+                    .iter()
+                    .find(|n| n.id == tab_plain.id)
+                    .is_some_and(|n| n.pinned_position.is_some())
+            })
+        },
+    );
+    let pinned_plain_b = harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_ROW active-{}", tab_plain.id)))
+        .unwrap();
+    let pinned_rei_b = harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").unwrap();
+    assert!(
+        pinned_plain_b.bottom() <= pinned_rei_b.top(),
+        "individually pinned chat lands above pinned role Rei"
+    );
+
+    // 4. All chats of pinned Rei individually pinned -> Rei stays in PINNED with All chats are pinned note.
+    set_pinned(&core.db, &tab_stopped.id, true);
+    refresh_and_wait_store(&mut harness, "Rei's only chat individually pinned", |s| {
+        s.nodes
+            .iter()
+            .find(|n| n.id == tab_stopped.id)
+            .is_some_and(|n| n.pinned_position.is_some())
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").is_some()
+            && harness
+                .visual
+                .debug_bounds("SIDEBAR_ROLE_CHILDREN:r-rei")
+                .is_some()
+            && harness
+                .visual
+                .debug_bounds("ACTIVE_SECTION roles")
+                .is_none(),
+        "all-individually-pinned Rei stays in PINNED with its expanded All chats are pinned child slot"
+    );
+
+    // 4b. Even when all visible roles are pinned (ROLES hidden at rest), pointer-dragging an
+    // individually pinned role chat back onto its pinned role unpins it with outline + pill
+    // feedback in both Active and Workspace (while rejecting non-role chats).
+    let plain_pinned_row = harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_ROW active-{}", tab_plain.id)))
+        .expect("pinned ordinary chat row in Active");
+    let rei_header_active = harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").unwrap();
+    pointer_begin(&mut harness.visual, plain_pinned_row.center());
+    harness.visual.simulate_mouse_move(
+        rei_header_active.center(),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("PINNED_ROLE_UNPIN_PILL:r-rei")
+            .is_none(),
+        "dragging an ordinary pinned chat over a pinned role must not arm pinned-role unpin"
+    );
+    harness.visual.simulate_mouse_up(
+        rei_header_active.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    harness.visual.run_until_parked();
+
+    let stopped_pinned_active = harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_ROW active-{}", tab_stopped.id)))
+        .expect("individually pinned Rei chat in Active PINNED");
+    let rei_children_active = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_CHILDREN:r-rei")
+        .expect("All chats are pinned slot inside pinned Rei");
+    pointer_begin(&mut harness.visual, stopped_pinned_active.center());
+    harness.visual.simulate_mouse_move(
+        rei_children_active.center(),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("PINNED_ROLE_DROP_OUTLINE:r-rei")
+            .is_some()
+            && harness
+                .visual
+                .debug_bounds("PINNED_ROLE_UNPIN_PILL:r-rei")
+                .is_some(),
+        "Active shows outline and Unpin pill when dragging an individually pinned role chat onto its pinned role"
+    );
+    pointer_drop(&mut harness.visual, rei_children_active.center());
+    wait_until(
+        &mut harness.visual,
+        "Active drag-unpin onto all-pinned Rei unpins chat back under Rei",
+        |v| {
+            store.read_with(v, |s, _| {
+                s.nodes
+                    .iter()
+                    .find(|n| n.id == tab_stopped.id)
+                    .is_some_and(|n| n.pinned_position.is_none())
+            })
+        },
+    );
+    let returned_active_row = harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_ROW active-{}", tab_stopped.id)))
+        .expect("unpinned chat rendered under pinned Rei in Active");
+    assert!(
+        harness
+            .visual
+            .debug_bounds("SIDEBAR_ROLE_CHILDREN:r-rei")
+            .unwrap()
+            .contains(&returned_active_row.center()),
+        "unpinned chat returns inside pinned Rei's children in Active"
+    );
+
+    // Repeat the same all-individually-pinned drag-unpin back onto pinned Rei in Workspace.
+    set_pinned(&core.db, &tab_stopped.id, true);
+    refresh_and_wait_store(&mut harness, "Rei chat re-pinned for Workspace drag", |s| {
+        s.nodes
+            .iter()
+            .find(|n| n.id == tab_stopped.id)
+            .is_some_and(|n| n.pinned_position.is_some())
+    });
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("WORKSPACE_ROLES_SECTION")
+            .is_none(),
+        "Workspace keeps empty ROLES hidden at rest when all visible roles are pinned"
+    );
+    let stopped_pinned_ws = harness
+        .visual
+        .debug_bounds(leak_sel(format!(
+            "SIDEBAR_ROW sidebar-tab-{}",
+            tab_stopped.id
+        )))
+        .expect("individually pinned Rei chat in Workspace PINNED");
+    let rei_header_ws = harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").unwrap();
+    pointer_begin(&mut harness.visual, stopped_pinned_ws.center());
+    harness.visual.simulate_mouse_move(
+        rei_header_ws.center(),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    harness.visual.run_until_parked();
+    assert!(
+        harness
+            .visual
+            .debug_bounds("PINNED_ROLE_DROP_OUTLINE:r-rei")
+            .is_some()
+            && harness
+                .visual
+                .debug_bounds("PINNED_ROLE_UNPIN_PILL:r-rei")
+                .is_some(),
+        "Workspace shows outline and Unpin pill when dragging an individually pinned role chat onto its pinned role"
+    );
+    pointer_drop(&mut harness.visual, rei_header_ws.center());
+    wait_until(
+        &mut harness.visual,
+        "Workspace drag-unpin onto all-pinned Rei unpins chat back under Rei",
+        |v| {
+            store.read_with(v, |s, _| {
+                s.nodes
+                    .iter()
+                    .find(|n| n.id == tab_stopped.id)
+                    .is_some_and(|n| n.pinned_position.is_none())
+            })
+        },
+    );
+    let returned_ws_row = harness
+        .visual
+        .debug_bounds(leak_sel(format!(
+            "SIDEBAR_ROW sidebar-tab-{}",
+            tab_stopped.id
+        )))
+        .expect("unpinned chat rendered under pinned Rei in Workspace");
+    assert!(
+        harness
+            .visual
+            .debug_bounds("SIDEBAR_ROLE_CHILDREN:r-rei")
+            .unwrap()
+            .contains(&returned_ws_row.center()),
+        "unpinned chat returns inside pinned Rei's children in Workspace"
+    );
+
+    // 5. Archiving Rei's last chat removes Rei completely (no empty ghost role).
+    {
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "UPDATE sessions SET archived_at = '2026-12-18T00:00:00Z' WHERE id = 's-stopped'",
+            [],
+        )
+        .unwrap();
+        runner_daemon::repo::node::delete(&conn, &tab_stopped.id).unwrap();
+    }
+    refresh_and_wait_store(&mut harness, "Rei last chat archived", |s| {
+        !s.nodes.iter().any(|n| n.id == tab_stopped.id)
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    assert!(
+        harness.visual.debug_bounds("SIDEBAR_ROLE:r-rei").is_none(),
+        "archiving a pinned role's last chat leaves no empty ghost role"
+    );
+}
+
+#[test]
+fn remote_role_pin_stays_isolated_per_computer_and_updates_shortcuts() {
+    let mut f = RemoteRolesFixture::new("remote-role-pin-isolation");
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+
+    assert!(
+        f.visual.debug_bounds("SIDEBAR_ROLE:architect").is_some()
+            && f.visual
+                .debug_bounds("SIDEBAR_ROLE_PIN:architect")
+                .is_some()
+            && f.visual
+                .debug_bounds("SIDEBAR_ROLE_PINNED_INDICATOR:architect")
+                .is_none(),
+        "remote role header exposes Pin role action"
+    );
+
+    let pin_btn = f
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_PIN:architect")
+        .expect("remote architect Pin role button");
+    f.visual
+        .simulate_click(pin_btn.center(), gpui::Modifiers::default());
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+
+    assert!(
+        f.visual
+            .debug_bounds("SIDEBAR_ROLE_PINNED_INDICATOR:architect")
+            .is_some()
+            && f.visual.debug_bounds("WORKSPACE_PINNED_SECTION").is_some(),
+        "clicking Pin role moves remote architect into PINNED with quiet pin indicator"
+    );
+    f.store.read_with(&f.visual, |store, _| {
+        assert!(
+            store.settings.sidebar_pinned_roles.is_empty(),
+            "remote role pin must never mutate local computer's sidebar_pinned_roles"
+        );
+        assert_eq!(
+            store.settings.remote_sidebars["host"].pinned_roles,
+            vec!["architect".to_owned()],
+            "remote role pin persists under the remote computer's remote_sidebars entry"
+        );
+        assert!(
+            !store.settings.remote_sidebars.contains_key("other-host"),
+            "remote role pin stays isolated to this remote computer"
+        );
+    });
+    f.sidebar.read_with(&f.visual, |sidebar, _| {
+        assert_eq!(
+            sidebar.tab_index_by_node.get("rtab-role-1"),
+            Some(&1),
+            "remote shortcuts immediately reflect pinned role at the top of PINNED"
+        );
+    });
+}
+
+#[test]
+fn pin_and_unpin_role_scroll_reveals_moved_header_preserving_fold_and_selection() {
+    let mut harness = open_shell_harness(1100., 360.);
+    let (core, store, sidebar) = harness.read_root(|root, cx| {
+        (
+            root.app_store.read(cx).test_core.clone(),
+            root.app_store.clone(),
+            root.sidebar.clone(),
+        )
+    });
+
+    insert_role(&core.db, "r-alpha", "alpha", "Alpha");
+    insert_role(&core.db, "r-zeta", "zeta", "Zeta");
+    let mut pinned_tab_ids = Vec::new();
+    for i in 0..8 {
+        let sid = format!("s-pin-{i}");
+        let title = format!("Pinned chat {i}");
+        insert_chat_session(&core.db, &sid, "running", "codex", &title, None, None, None);
+        let tab = create_tab_at(
+            &core.db,
+            None,
+            &title,
+            &[&sid],
+            i,
+            &format!("2026-12-17T00:0{i}:00Z"),
+            None,
+        );
+        set_pinned(&core.db, &tab.id, true);
+        pinned_tab_ids.push((tab.id, sid));
+    }
+    for i in 0..6 {
+        let sid = format!("s-alpha-{i}");
+        let title = format!("Alpha chat {i}");
+        insert_chat_session(
+            &core.db,
+            &sid,
+            "running",
+            "codex",
+            &title,
+            Some("r-alpha"),
+            None,
+            None,
+        );
+        create_tab_at(
+            &core.db,
+            None,
+            &title,
+            &[&sid],
+            10 + i,
+            &format!("2026-12-17T01:0{i}:00Z"),
+            None,
+        );
+    }
+    insert_chat_session(
+        &core.db,
+        "s-zeta-0",
+        "running",
+        "codex",
+        "Zeta chat",
+        Some("r-zeta"),
+        None,
+        None,
+    );
+    create_tab_at(
+        &core.db,
+        None,
+        "Zeta chat",
+        &["s-zeta-0"],
+        20,
+        "2026-12-17T02:00:00Z",
+        None,
+    );
+
+    refresh_and_wait_store(&mut harness, "scrolled role pin fixture loaded", |s| {
+        s.sessions.iter().any(|c| c.session_id == "s-zeta-0")
+            && s.roles.iter().any(|r| r.id == "r-zeta")
+    });
+    store.update(&mut harness.visual, |s, cx| {
+        for (_, sid) in &pinned_tab_ids {
+            s.session_statuses
+                .insert(sid.clone(), running_status(Activity::Idle));
+        }
+        for i in 0..6 {
+            s.session_statuses
+                .insert(format!("s-alpha-{i}"), running_status(Activity::Idle));
+        }
+        s.session_statuses
+            .insert("s-zeta-0".into(), running_status(Activity::Idle));
+        s.settings.sidebar_collapsed_roles.insert("r-zeta".into());
+        s.revisions.sessions += 1;
+        s.revisions.settings += 1;
+        cx.notify();
+    });
+    let (selected_tab, selected_session) = pinned_tab_ids[0].clone();
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&selected_tab, &selected_session, window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    // Scroll to the bottom so PINNED is above the viewport and folded Zeta is visible at the bottom.
+    let (viewport, max_y) = sidebar.read_with(&harness.visual, |s, _| {
+        (s.scroll.bounds(), s.scroll.max_offset().y)
+    });
+    assert!(
+        max_y > px(120.),
+        "fixture must overflow vertically (viewport={viewport:?}, max_y={max_y:?})"
+    );
+    sidebar.update(&mut harness.visual, |s, cx| {
+        s.scroll.set_offset(gpui::point(px(0.), -max_y));
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    let before_pin_scroll = sidebar.read_with(&harness.visual, |s, _| s.scroll.offset().y);
+
+    // Pin folded Zeta: it moves up to PINNED (which was above the viewport) and scrolls into view,
+    // preserving both Zeta's fold and the active chat selection.
+    sidebar.update(&mut harness.visual, |s, cx| {
+        s.toggle_role_pin("r-zeta", cx);
+    });
+    for _ in 0..3 {
+        harness.visual.update(|window, _| window.refresh());
+        harness.visual.run_until_parked();
+    }
+    let (after_pin_scroll, after_pin_viewport) = sidebar.read_with(&harness.visual, |s, _| {
+        (s.scroll.offset().y, s.scroll.bounds())
+    });
+    let pinned_zeta_bounds = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE:r-zeta")
+        .expect("pinned Zeta header");
+    assert!(
+        after_pin_scroll > before_pin_scroll
+            && pinned_zeta_bounds.top() >= after_pin_viewport.top() - px(1.)
+            && pinned_zeta_bounds.bottom() <= after_pin_viewport.bottom() + px(1.),
+        "pinning lower role scrolls moved header into viewport (before={before_pin_scroll:?}, after={after_pin_scroll:?}, header={pinned_zeta_bounds:?}, viewport={after_pin_viewport:?})"
+    );
+    harness.read_root(|root, cx| {
+        assert!(
+            root.app_store
+                .read(cx)
+                .settings
+                .sidebar_collapsed_roles
+                .contains("r-zeta"),
+            "scroll reveal on pin preserves Zeta's fold"
+        );
+        assert_eq!(
+            root.tabs.active().map(|t| t.id.as_str()),
+            Some(selected_tab.as_str()),
+            "scroll reveal on pin preserves current selection"
+        );
+    });
+
+    // Scroll back to the very top so ROLES -> Zeta is below the viewport, then unpin Zeta:
+    // the sidebar scrolls down to keep Zeta visible under ROLES while preserving fold and selection.
+    sidebar.update(&mut harness.visual, |s, cx| {
+        s.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    sidebar.update(&mut harness.visual, |s, cx| {
+        s.toggle_role_pin("r-zeta", cx);
+    });
+    for _ in 0..3 {
+        harness.visual.update(|window, _| window.refresh());
+        harness.visual.run_until_parked();
+    }
+    let (after_unpin_scroll, after_unpin_viewport) = sidebar.read_with(&harness.visual, |s, _| {
+        (s.scroll.offset().y, s.scroll.bounds())
+    });
+    let unpinned_zeta_bounds = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE:r-zeta")
+        .expect("unpinned Zeta header under ROLES");
+    assert!(
+        after_unpin_scroll < px(0.)
+            && unpinned_zeta_bounds.top() >= after_unpin_viewport.top() - px(1.)
+            && unpinned_zeta_bounds.bottom() <= after_unpin_viewport.bottom() + px(1.),
+        "unpinning role scrolls moved header back into viewport (after={after_unpin_scroll:?}, header={unpinned_zeta_bounds:?}, viewport={after_unpin_viewport:?})"
+    );
+}

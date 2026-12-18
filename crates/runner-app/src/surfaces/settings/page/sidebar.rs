@@ -139,6 +139,7 @@ struct SamplePreviewItem {
     pinned_order: Option<i64>,
     is_mission: bool,
     role: Option<(&'static str, &'static str)>,
+    pinned_role: bool,
     project: Option<(&'static str, &'static str)>,
 }
 
@@ -177,6 +178,7 @@ fn sample_item(id: &str, title: &str, icon: ChatIcon) -> SamplePreviewItem {
         pinned_order: None,
         is_mission: false,
         role: None,
+        pinned_role: false,
         project: None,
     }
 }
@@ -219,6 +221,22 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
     release.row.subtitle = Some("runner".into());
     release.row.pinned = true;
     release.pinned_order = Some(1);
+
+    let mut rei = sample_item(
+        "sample-rei",
+        "Release notes",
+        ChatIcon::for_runtime("codex"),
+    );
+    rei.project = Some(("sample-proj-runner", "runner"));
+    rei.row.subtitle = Some("runner".into());
+    rei.pinned_role = true;
+    if view.roles_section {
+        rei.role = Some(("rei", "Rei"));
+    } else {
+        rei.row.icon = ChatIcon::for_role_avatar("rei");
+    }
+    rei.row.live = true;
+    rei.row.attention = AttentionState::Working;
 
     let mut reviewer = sample_item(
         "sample-reviewer",
@@ -264,7 +282,9 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
     nextest.row.live = true;
     nextest.row.attention = AttentionState::Working;
 
-    let items = [frontman, release, reviewer, epub, windows, docs, nextest];
+    let items = [
+        frontman, release, rei, reviewer, epub, windows, docs, nextest,
+    ];
     let mut pinned = if view.pinned_section {
         let mut p: Vec<&SamplePreviewItem> =
             items.iter().filter(|i| i.pinned_order.is_some()).collect();
@@ -276,6 +296,7 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
     let pinned_ids: HashSet<&str> = pinned.iter().map(|i| i.row.id.as_str()).collect();
     let pinned_rows: Vec<SidebarPreviewRow> = pinned.drain(..).map(|i| i.row.clone()).collect();
 
+    let mut pinned_role_groups: Vec<SidebarPreviewRoleGroup> = Vec::new();
     let mut role_groups: Vec<SidebarPreviewRoleGroup> = Vec::new();
     for item in &items {
         let Some((handle, label)) = item.role else {
@@ -285,13 +306,21 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
         if !is_pinned && !item.matches_status(view.statuses) {
             continue;
         }
+        let target_groups = if view.pinned_section && item.pinned_role {
+            &mut pinned_role_groups
+        } else {
+            &mut role_groups
+        };
         let child_row = item.row.clone();
-        if let Some(group) = role_groups.iter_mut().find(|group| group.handle == handle) {
+        if let Some(group) = target_groups
+            .iter_mut()
+            .find(|group| group.handle == handle)
+        {
             if !is_pinned {
                 group.visible_rows.push(child_row);
             }
         } else {
-            role_groups.push(SidebarPreviewRoleGroup {
+            target_groups.push(SidebarPreviewRoleGroup {
                 key: handle.into(),
                 handle: handle.into(),
                 label: label.into(),
@@ -339,6 +368,7 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
             }
             SidebarPreviewData::Projects {
                 pinned: pinned_rows,
+                pinned_roles: pinned_role_groups,
                 roles: role_groups,
                 projects,
                 recents,
@@ -366,6 +396,7 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
                 .collect();
             SidebarPreviewData::Active {
                 pinned: pinned_rows,
+                pinned_roles: pinned_role_groups,
                 roles: role_groups,
                 sessions,
                 missions,
@@ -1466,6 +1497,145 @@ fn render_preview_list_section(
     )
 }
 
+fn render_preview_role_group(
+    role: &SidebarPreviewRoleGroup,
+    show_subtitle: bool,
+    pinned: bool,
+) -> gpui::Div {
+    let key = role.key.clone();
+    let avatar_key = role.key.clone();
+    let chevron_key = role.key.clone();
+    let pin_key = role.key.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap(rems(2. / 16.))
+        .child(
+            div()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(move || format!("SETTINGS_PREVIEW_ROLE:{key}"))
+                })
+                .px(rems(6. / 16.))
+                .py(rems(3. / 16.))
+                .flex()
+                .items_center()
+                .gap(rems(5. / 16.))
+                .child(
+                    div()
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(move || {
+                                format!("SETTINGS_PREVIEW_ROLE_CHEVRON:{chevron_key}")
+                            })
+                        })
+                        .flex_none()
+                        .flex()
+                        .child(
+                            svg()
+                                .path("chevron-down.svg")
+                                .size(rems(11. / 16.))
+                                .text_color(theme::muted()),
+                        ),
+                )
+                .child(
+                    div()
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(move || {
+                                format!("SETTINGS_PREVIEW_ROLE_AVATAR:{avatar_key}")
+                            })
+                        })
+                        .flex_none()
+                        .child(RoleAvatar::new(role.handle.clone(), 14.)),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .truncate()
+                        .text_size(theme::text_meta())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(role.label.clone()),
+                )
+                .children(pinned.then(|| {
+                    div()
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(move || {
+                                format!("SETTINGS_PREVIEW_ROLE_PIN:{pin_key}")
+                            })
+                        })
+                        .flex_none()
+                        .flex()
+                        .child(
+                            svg()
+                                .path("pin.svg")
+                                .size(rems(9. / 16.))
+                                .text_color(theme::faint())
+                                .with_transformation(gpui::Transformation::rotate(gpui::radians(
+                                    -std::f32::consts::FRAC_PI_4,
+                                ))),
+                        )
+                })),
+        )
+        .child(
+            div()
+                .ml(rems(10. / 16.))
+                .pl(rems(6. / 16.))
+                .border_l_1()
+                .border_color(theme::chrome_border())
+                .flex()
+                .flex_col()
+                .gap(rems(2. / 16.))
+                .when(role.visible_rows.is_empty(), |list| {
+                    list.child(
+                        div()
+                            .px(rems(6. / 16.))
+                            .text_size(theme::text_meta())
+                            .text_color(theme::faint())
+                            .child(crate::i18n::text("sidebar.all_chats_pinned")),
+                    )
+                })
+                .children(
+                    role.visible_rows
+                        .iter()
+                        .take(3)
+                        .map(|i| render_preview_item(i, show_subtitle)),
+                ),
+        )
+}
+
+fn render_preview_pinned_section(
+    items: &[SidebarPreviewRow],
+    pinned_roles: &[SidebarPreviewRoleGroup],
+    show_subtitle: bool,
+) -> Option<gpui::Div> {
+    if items.is_empty() && pinned_roles.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(2. / 16.))
+            .child(render_preview_section_heading(
+                "pinned",
+                crate::i18n::text("heading.pinned"),
+                None,
+            ))
+            .children(
+                items
+                    .iter()
+                    .take(4)
+                    .map(|item| render_preview_item(item, show_subtitle)),
+            )
+            .children(
+                pinned_roles
+                    .iter()
+                    .take(3)
+                    .map(|role| render_preview_role_group(role, show_subtitle, true)),
+            ),
+    )
+}
+
 fn render_preview_roles_section(
     roles: &[SidebarPreviewRoleGroup],
     show_subtitle: bool,
@@ -1483,87 +1653,12 @@ fn render_preview_roles_section(
                 crate::i18n::text("heading.roles"),
                 None,
             ))
-            .children(roles.iter().take(3).map(|role| {
-                let key = role.key.clone();
-                let avatar_key = role.key.clone();
-                let chevron_key = role.key.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(rems(2. / 16.))
-                    .child(
-                        div()
-                            .when(cfg!(test), |el| {
-                                el.debug_selector(move || format!("SETTINGS_PREVIEW_ROLE:{key}"))
-                            })
-                            .px(rems(6. / 16.))
-                            .py(rems(3. / 16.))
-                            .flex()
-                            .items_center()
-                            .gap(rems(5. / 16.))
-                            .child(
-                                div()
-                                    .when(cfg!(test), |el| {
-                                        el.debug_selector(move || {
-                                            format!("SETTINGS_PREVIEW_ROLE_CHEVRON:{chevron_key}")
-                                        })
-                                    })
-                                    .flex_none()
-                                    .flex()
-                                    .child(
-                                        svg()
-                                            .path("chevron-down.svg")
-                                            .size(rems(11. / 16.))
-                                            .text_color(theme::muted()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .when(cfg!(test), |el| {
-                                        el.debug_selector(move || {
-                                            format!("SETTINGS_PREVIEW_ROLE_AVATAR:{avatar_key}")
-                                        })
-                                    })
-                                    .flex_none()
-                                    .child(RoleAvatar::new(role.handle.clone(), 14.)),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(theme::text_meta())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child(role.label.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .ml(rems(10. / 16.))
-                            .pl(rems(6. / 16.))
-                            .border_l_1()
-                            .border_color(theme::chrome_border())
-                            .flex()
-                            .flex_col()
-                            .gap(rems(2. / 16.))
-                            .when(role.visible_rows.is_empty(), |list| {
-                                list.child(
-                                    div()
-                                        .px(rems(6. / 16.))
-                                        .text_size(theme::text_meta())
-                                        .text_color(theme::faint())
-                                        .child(crate::i18n::text("sidebar.all_chats_pinned")),
-                                )
-                            })
-                            .children(
-                                role.visible_rows
-                                    .iter()
-                                    .take(3)
-                                    .map(|i| render_preview_item(i, show_subtitle)),
-                            ),
-                    )
-            })),
+            .children(
+                roles
+                    .iter()
+                    .take(3)
+                    .map(|role| render_preview_role_group(role, show_subtitle, false)),
+            ),
     )
 }
 
@@ -1571,11 +1666,17 @@ fn render_preview_data(data: &SidebarPreviewData) -> AnyElement {
     match data {
         SidebarPreviewData::Active {
             pinned,
+            pinned_roles,
             roles,
             sessions,
             missions,
         } => {
-            if pinned.is_empty() && roles.is_empty() && sessions.is_empty() && missions.is_empty() {
+            if pinned.is_empty()
+                && pinned_roles.is_empty()
+                && roles.is_empty()
+                && sessions.is_empty()
+                && missions.is_empty()
+            {
                 return div()
                     .px(rems(6. / 16.))
                     .py(rems(4. / 16.))
@@ -1588,14 +1689,7 @@ fn render_preview_data(data: &SidebarPreviewData) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(rems(8. / 16.))
-                .children(render_preview_list_section(
-                    "pinned",
-                    crate::i18n::text("heading.pinned"),
-                    pinned,
-                    4,
-                    false,
-                    true,
-                ))
+                .children(render_preview_pinned_section(pinned, pinned_roles, true))
                 .children(render_preview_roles_section(roles, true))
                 .children(render_preview_list_section(
                     "sessions",
@@ -1617,6 +1711,7 @@ fn render_preview_data(data: &SidebarPreviewData) -> AnyElement {
         }
         SidebarPreviewData::Projects {
             pinned,
+            pinned_roles,
             roles,
             projects,
             recents,
@@ -1624,14 +1719,7 @@ fn render_preview_data(data: &SidebarPreviewData) -> AnyElement {
             .flex()
             .flex_col()
             .gap(rems(8. / 16.))
-            .children(render_preview_list_section(
-                "pinned",
-                crate::i18n::text("heading.pinned"),
-                pinned,
-                4,
-                false,
-                false,
-            ))
+            .children(render_preview_pinned_section(pinned, pinned_roles, false))
             .children(render_preview_roles_section(roles, false))
             .children((!projects.is_empty()).then(|| {
                 div()

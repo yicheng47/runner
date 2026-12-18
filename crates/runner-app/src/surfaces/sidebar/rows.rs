@@ -370,15 +370,23 @@ impl Sidebar {
             "missions"
         };
         self.update_app_settings(cx, true, move |settings| {
+            let active_view = settings.sidebar.active_session_view();
             if head_pinned {
                 settings.sidebar_collapsed_active_groups.remove("pinned");
             }
-            if let Some(role_key) = role_key
-                .as_ref()
-                .filter(|_| settings.sidebar.active_session_view().roles_section)
-            {
-                settings.sidebar_roles_open = true;
-                settings.sidebar_collapsed_active_groups.remove("roles");
+            if let Some(role_key) = role_key.as_ref().filter(|_| active_view.roles_section) {
+                if !head_pinned
+                    && active_view.pinned_section
+                    && settings
+                        .sidebar_pinned_roles
+                        .iter()
+                        .any(|key| key == role_key)
+                {
+                    settings.sidebar_collapsed_active_groups.remove("pinned");
+                } else {
+                    settings.sidebar_roles_open = true;
+                    settings.sidebar_collapsed_active_groups.remove("roles");
+                }
                 settings.sidebar_collapsed_roles.remove(role_key);
             } else {
                 settings.sidebar_projects_open = true;

@@ -597,7 +597,7 @@ struct ActiveRender {
 }
 
 impl Render for ActiveRender {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .child(self.sidebar.update(cx, |sidebar, cx| {
@@ -608,6 +608,7 @@ impl Render for ActiveRender {
                     .view(crate::app_settings::PresetKind::Active);
                 sidebar.render_active_groups(
                     sidebar.resolved_active_projection_for_tabs(&tabs, &view, cx),
+                    window,
                     cx,
                 )
             }))

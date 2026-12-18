@@ -879,7 +879,7 @@ struct SidebarContentsRenderTest {
 }
 
 impl Render for SidebarContentsRenderTest {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_pills = self.show_pills;
         div()
             .size_full()
@@ -898,6 +898,7 @@ impl Render for SidebarContentsRenderTest {
                     sidebar
                         .render_active_groups(
                             sidebar.resolved_active_projection_for_tabs(&tabs, &view, cx),
+                            window,
                             cx,
                         )
                         .into_any_element()
@@ -2848,7 +2849,7 @@ struct ActiveListRenderTest {
 }
 
 impl Render for ActiveListRenderTest {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -2863,6 +2864,7 @@ impl Render for ActiveListRenderTest {
                     .view(crate::app_settings::PresetKind::Active);
                 sidebar.render_active_groups(
                     sidebar.resolved_active_projection_for_tabs(&tabs, &view, cx),
+                    window,
                     cx,
                 )
             }))

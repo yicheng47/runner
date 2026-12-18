@@ -210,6 +210,18 @@ pub(super) fn project_row_action(
     tooltip: impl Into<SharedString>,
     on_press: impl Fn(gpui::Bounds<gpui::Pixels>, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    project_row_action_with_focus(id, icon, icon_size, tooltip, None, false, on_press)
+}
+
+pub(super) fn project_row_action_with_focus(
+    id: SharedString,
+    icon: &'static str,
+    icon_size: f32,
+    tooltip: impl Into<SharedString>,
+    focus: Option<&gpui::FocusHandle>,
+    revealed: bool,
+    on_press: impl Fn(gpui::Bounds<gpui::Pixels>, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
     let id = gpui::ElementId::from(id);
     let tooltip_id = (id.clone(), "tooltip");
     let on_press = Rc::new(on_press);
@@ -219,6 +231,7 @@ pub(super) fn project_row_action(
     let key_bounds = Rc::clone(&bounds);
     let button = div()
         .id(id)
+        .when_some(focus, |button, handle| button.track_focus(handle))
         .tab_index(0)
         .tab_stop(true)
         .relative()
@@ -227,7 +240,7 @@ pub(super) fn project_row_action(
         .items_center()
         .justify_center()
         .rounded_sm()
-        .opacity(0.)
+        .opacity(if revealed { 1. } else { 0. })
         .group_hover("sidebar-row-actions", |button| button.opacity(1.))
         .cursor_pointer()
         .hover(|button| button.bg(theme::raised()))
@@ -253,12 +266,16 @@ pub(super) fn project_row_action(
             .inset_0(),
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
+        .on_click(move |event: &gpui::ClickEvent, window, cx| {
             cx.stop_propagation();
-            on_press(bounds.get(), window, cx);
+            if !event.is_keyboard() {
+                on_press(bounds.get(), window, cx);
+            }
         })
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                && !event.keystroke.modifiers.modified()
+            {
                 cx.stop_propagation();
                 key_press(key_bounds.get(), window, cx);
             }

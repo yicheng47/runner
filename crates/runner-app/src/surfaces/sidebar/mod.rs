@@ -291,6 +291,8 @@ pub(crate) struct Sidebar {
     shortcut_pill_timer: Option<gpui::Task<()>>,
     numbered_shortcut_rows: Vec<NumberedSidebarRow>,
     tab_index_by_node: HashMap<String, u8>,
+    role_action_focus: HashMap<String, (gpui::FocusHandle, gpui::FocusHandle, gpui::FocusHandle)>,
+    pending_reveal_role: Option<String>,
     /// One device pixel on this window, for selection rims and group outlines.
     hairline: Pixels,
     _rename_focus_subscription: Option<Subscription>,
@@ -303,7 +305,7 @@ impl Render for Sidebar {
         crate::render_counts::count_render("sidebar", cx);
         self.window_id = window.window_handle().window_id().as_u64();
         self.hairline = runner_app::ui::work_card::island_hairline(window);
-        self.render_sidebar_contents(cx)
+        self.render_sidebar_contents(window, cx)
     }
 }
 
