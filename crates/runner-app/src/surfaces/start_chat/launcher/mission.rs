@@ -187,6 +187,7 @@ impl ChatLauncher {
         self.reset_list_scroll();
         self.column_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.error = None;
+        self.error_wsl_hint = false;
         self.slots = None;
         self.role_preselect_overridden = false;
         self.role_preselect_missing = false;
@@ -226,6 +227,7 @@ impl ChatLauncher {
             _ => {
                 self.step = Step::Crews;
                 self.error = Some(crate::i18n::text("launcher.crew_unavailable").into());
+                self.error_wsl_hint = false;
                 self.query.update(cx, |query, cx| {
                     query.set_placeholder(crate::i18n::message("launcher.search_crews"), cx)
                 });
@@ -255,7 +257,10 @@ impl ChatLauncher {
                                 .collect(),
                         )
                     }
-                    Err(error) => this.error = Some(error.to_string()),
+                    Err(error) => {
+                        this.error = Some(error.to_string());
+                        this.error_wsl_hint = error.wsl_settings_hint;
+                    }
                 }
                 cx.notify();
             });
@@ -345,6 +350,7 @@ impl ChatLauncher {
             worktree,
         };
         self.error = None;
+        self.error_wsl_hint = false;
         self.pending = Some(Choice::Mission);
         let launcher = cx.entity();
         window.defer(cx, move |window, cx| {
@@ -826,14 +832,18 @@ impl NativeRoot {
                 .as_ref()
                 .err()
                 .and_then(|error| error.version_gate.clone());
+            let wsl_settings_hint = result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.wsl_settings_hint);
             let result = result.map_err(|error| error.to_string());
             if result.is_ok() && !crew.is_empty() {
                 record_launcher_crew(&directory, &recent_target, crew);
             }
-            (result, gate)
+            (result, gate, wsl_settings_hint)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (result, gate) = task.await;
+            let (result, gate, wsl_settings_hint) = task.await;
             let _ = weak.update_in(cx, |root, window, cx| {
                 if let Some((navigation, form)) = remote_form {
                     if !root
@@ -891,6 +901,7 @@ impl NativeRoot {
                                 });
                             }
                             launcher.error = Some(error);
+                            launcher.error_wsl_hint = wsl_settings_hint;
                             cx.notify();
                         });
                     }

@@ -308,8 +308,20 @@ fn probe_worktree_storage(
     projects: &[(String, String)],
 ) -> (PathBuf, WorktreeRpcDomain) {
     let canonical = normalize_checkout_path(raw_path);
-    let volume = probe_volume_identity(&canonical);
-    let symlink_root = non_system_symlink_target(raw_path, local_app_data_canonical);
+    let is_wsl = runner_core::wsl_paths::parse_wsl_unc(&raw_path.to_string_lossy()).is_some();
+    // Never walk WSL UNC path components with `symlink_metadata` (or Unix stat)
+    // on startup/refresh: traversing `\\wsl.localhost\<distro>\…` over P9NP
+    // cold-boots stopped WSL2 distros (#988).
+    let volume = if is_wsl && !cfg!(windows) {
+        None
+    } else {
+        probe_volume_identity(&canonical)
+    };
+    let symlink_root = if is_wsl {
+        None
+    } else {
+        non_system_symlink_target(raw_path, local_app_data_canonical)
+    };
     let domain = resolve_storage_domain(
         raw_path,
         &canonical,
@@ -1171,7 +1183,10 @@ impl AppStore {
                     #[cfg(test)]
                     let pre_watch_gate = Arc::clone(&self.worktree_pre_watch_gate);
                     let rx = spawn_isolated_blocking("worktree-watch", move || {
-                        if !is_existing_dir(&watch_root) {
+                        if runner_core::wsl_paths::parse_wsl_unc(&watch_root.to_string_lossy())
+                            .is_none()
+                            && !is_existing_dir(&watch_root)
+                        {
                             return Ok(WatchOpOutcome::NotExisting);
                         }
                         #[cfg(test)]

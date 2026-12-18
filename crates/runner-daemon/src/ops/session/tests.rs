@@ -862,6 +862,56 @@ fn role_and_runtime_chats_show_the_provider_title_under_a_manual_name() {
 }
 
 #[test]
+fn wsl_preflight_rejects_a_mismatched_cwd_before_boot() {
+    let state = crate::test_support::test_core();
+    let target = runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+        distro: "Ubuntu".into(),
+        user: "alice".into(),
+    };
+    let error = preflight_session(&state, &target, Some(r"\\wsl$\Debian\home\bob"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Debian") && error.contains("Ubuntu"),
+        "{error}"
+    );
+}
+
+#[test]
+fn wsl_claude_config_dir_is_not_a_windows_account() {
+    use runner_core::wsl_paths::ExecutionTarget;
+
+    let role = runtime_direct_role("claude-code", None, None, None).unwrap();
+    let mut definition = crate::session::launch_definition::from_effective(&role);
+    definition
+        .env
+        .insert("CLAUDE_CONFIG_DIR".into(), "/home/alice/claude".into());
+    let entry = |target| {
+        let mut row = repo::session::SessionRowDb::new_running("chat".into());
+        row.agent_runtime = Some(role.runtime.clone());
+        let mut launch = definition.clone();
+        launch.execution_target = target;
+        row.launch_definition = Some(launch);
+        direct_entry_from_repo(
+            repo::session::DirectSessionRow {
+                row,
+                role_handle: None,
+                role_display_name: None,
+            },
+            false,
+        )
+        .unwrap()
+    };
+    assert!(entry(ExecutionTarget::Native).claude_account.is_some());
+    assert!(entry(ExecutionTarget::Wsl2 {
+        distro: "Ubuntu".into(),
+        user: "alice".into()
+    })
+    .claude_account
+    .is_none());
+}
+
+#[test]
 fn direct_entry_reports_native_fork_and_row_eligibility() {
     let entry = |runtime: &str, keyed: bool, mission: bool, archived: bool| {
         let mut row = repo::session::SessionRowDb::new_running(ulid::Ulid::new().to_string());

@@ -45,7 +45,11 @@ pub use runner_core::protocol::usage::RefreshReason;
 
 #[derive(Default)]
 struct UsageState {
+    // Native values stay separate even while an older refresh finishes after a switch.
     snapshot: UsageSnapshot,
+    wsl_runtimes: HashSet<Runtime>,
+    wsl_identity: Option<(String, String)>,
+    wsl_values: HashMap<(String, String, Runtime), RuntimeUsage>,
     last_attempt_at: Option<DateTime<Utc>>,
     refresh_started_at: Option<Instant>,
     keychain_denied: bool,
@@ -57,6 +61,24 @@ struct UsageState {
 }
 
 impl UsageState {
+    fn visible_snapshot(&self, now: DateTime<Utc>) -> UsageSnapshot {
+        let mut snapshot = self.snapshot.clone();
+        for &runtime in &self.wsl_runtimes {
+            snapshot.runtimes.remove(&runtime);
+            if let Some((distro, user)) = &self.wsl_identity {
+                if let Some(entry) = self
+                    .wsl_values
+                    .get(&(distro.clone(), user.clone(), runtime))
+                {
+                    let mut entry = entry.clone();
+                    entry.value = entry.value.and_then(|v| unexpired(v, now));
+                    snapshot.runtimes.insert(runtime, entry);
+                }
+            }
+        }
+        snapshot
+    }
+
     fn show_account(&mut self, runtime: Runtime, id: &str) {
         let value = self
             .runtime_accounts
@@ -77,6 +99,11 @@ impl UsageState {
                 .iter()
                 .filter(|(runtime, _)| crate::runtimes::adapter(**runtime).accounts().is_none())
                 .filter_map(|(runtime, usage)| Some((*runtime, usage.value.clone()?)))
+                .collect(),
+            wsl: self
+                .wsl_values
+                .iter()
+                .filter_map(|((d, u, r), v)| Some((d.clone(), u.clone(), *r, v.value.clone()?)))
                 .collect(),
             ..UsageLkg::default()
         };
@@ -222,7 +249,7 @@ impl UsageService {
     }
 
     pub fn snapshot(&self) -> UsageSnapshot {
-        self.state.lock().unwrap().snapshot.clone()
+        self.state.lock().unwrap().visible_snapshot(Utc::now())
     }
 
     pub fn account_usage(&self, runtime: Runtime) -> BTreeMap<String, RuntimeUsage> {
@@ -261,6 +288,13 @@ impl UsageService {
             }
         }
 
+        let runtimes = wsl_configured_runtimes(pool);
+        let identity = cached_wsl_identity(pool);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.wsl_runtimes = runtimes;
+            state.wsl_identity = identity;
+        }
         let lkg = match crate::db::usage_lkg(pool) {
             Ok(Some(lkg)) => lkg,
             Ok(None) => return,
@@ -292,6 +326,13 @@ impl UsageService {
             error: None,
         };
         let mut state = self.state.lock().unwrap();
+        for (d, u, r, usage) in &lkg.wsl {
+            if let Some(value) = unexpired(usage.clone(), now) {
+                state
+                    .wsl_values
+                    .insert((d.clone(), u.clone(), *r), restored(value));
+            }
+        }
         for (runtime, usage) in &lkg.runtimes {
             if let Some(usage) = unexpired(usage.clone(), now) {
                 state.snapshot.runtimes.insert(*runtime, restored(usage));
@@ -311,6 +352,29 @@ impl UsageService {
                 state.show_account(runtime, id);
             }
         }
+    }
+
+    pub(crate) fn sync_execution_preference(
+        self: &Arc<Self>,
+        core: &AppCore,
+        runtime: Runtime,
+        preference: runner_core::wsl_paths::ExecutionPreference,
+    ) {
+        if crate::runtimes::adapter(runtime).usage().is_none() {
+            return;
+        }
+        let identity = cached_wsl_identity(&core.db);
+        {
+            let mut state = self.state.lock().unwrap();
+            if preference.is_native() {
+                state.wsl_runtimes.remove(&runtime);
+            } else {
+                state.wsl_runtimes.insert(runtime);
+                state.wsl_identity = identity;
+            }
+        }
+        core.events.emit("usage/updated", &());
+        self.request_account_refresh(core.clone());
     }
 
     pub fn set_enabled(&self, runtimes: Vec<Runtime>) -> bool {
@@ -517,9 +581,13 @@ impl UsageService {
         let env = core.runtime_shell_env.read().unwrap().clone();
         let enabled = self.fetch_runtimes(force);
         let mut results = Vec::new();
+        let wsl_runtimes = self.state.lock().unwrap().wsl_runtimes.clone();
+        let wsl =
+            (!wsl_runtimes.is_empty()).then(|| wsl_usage::fetch(core, &wsl_runtimes, &enabled));
         let account_snapshots: HashMap<Runtime, Box<dyn crate::runtimes::UsageAccountsSnapshot>> =
             Runtime::ALL
                 .into_iter()
+                .filter(|runtime| !wsl_runtimes.contains(runtime))
                 .filter_map(|runtime| {
                     let snapshot = crate::runtimes::adapter(runtime)
                         .accounts()?
@@ -529,13 +597,18 @@ impl UsageService {
                 .collect();
         let mut account_results = Vec::new();
         for &runtime in &enabled {
+            if wsl_runtimes.contains(&runtime) {
+                continue;
+            }
             if let Some(snapshot) = account_snapshots.get(&runtime) {
                 snapshot.prepare_refresh(core);
             }
         }
         if let Ok(statuses) = statuses {
             for status in statuses.runtimes {
+                // Never run the host probe for a Linux account.
                 if !enabled.contains(&status.name)
+                    || wsl_runtimes.contains(&status.name)
                     || !matches!(
                         status.effective_source,
                         Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)
@@ -585,7 +658,7 @@ impl UsageService {
             .map(|(&runtime, snapshot)| (runtime, snapshot.active_account_id().to_owned()))
             .collect();
         if let Some((seq, lkg)) =
-            self.finish_fetch(results, account_results, &active_accounts, Utc::now())
+            self.finish_fetch_with_wsl(results, account_results, &active_accounts, wsl, Utc::now())
         {
             self.save_lkg(&core.db, seq, &lkg);
         }
@@ -604,6 +677,7 @@ impl UsageService {
         }
     }
 
+    #[cfg(test)]
     fn finish_fetch(
         &self,
         results: Vec<(Runtime, Result<UsageReading, UnavailableReason>)>,
@@ -611,7 +685,19 @@ impl UsageService {
         fetched_accounts: &HashMap<Runtime, String>,
         now: DateTime<Utc>,
     ) -> Option<(u64, UsageLkg)> {
-        let good = results.iter().any(|(_, result)| result.is_ok())
+        self.finish_fetch_with_wsl(results, account_results, fetched_accounts, None, now)
+    }
+
+    fn finish_fetch_with_wsl(
+        &self,
+        results: Vec<(Runtime, Result<UsageReading, UnavailableReason>)>,
+        account_results: Vec<(Runtime, String, Result<UsageReading, UnavailableReason>)>,
+        fetched_accounts: &HashMap<Runtime, String>,
+        wsl: Option<WslReadings>,
+        now: DateTime<Utc>,
+    ) -> Option<(u64, UsageLkg)> {
+        let good = wsl.as_ref().is_some_and(|w| !w.results.is_empty())
+            || results.iter().any(|(_, result)| result.is_ok())
             || account_results.iter().any(|(_, _, result)| result.is_ok());
         let mut state = self.state.lock().unwrap();
         for (runtime, result) in results {
@@ -661,6 +747,25 @@ impl UsageService {
                 state.show_account(runtime, &id);
             }
         }
+        if let Some(wsl) = wsl {
+            // A native-only refresh says nothing about WSL. An unrecognized
+            // default distribution must hide the previous user's readings.
+            if !state.wsl_runtimes.is_empty() {
+                state.wsl_identity = wsl.identity.clone();
+            }
+            if let Some((distro, user)) = &wsl.identity {
+                for (runtime, result) in wsl.results {
+                    let entry = state
+                        .wsl_values
+                        .entry((distro.clone(), user.clone(), runtime))
+                        .or_default();
+                    if matches!(result, Err(UnavailableReason::SignIn)) {
+                        entry.value = None;
+                    }
+                    apply_result(&mut entry.value, &mut entry.error, result, now);
+                }
+            }
+        }
         state.snapshot.last_fetch_at = Some(now);
         state.snapshot.refreshing = false;
         state.refresh_started_at = None;
@@ -670,6 +775,26 @@ impl UsageService {
             (state.lkg_seq, state.lkg())
         })
     }
+}
+
+mod wsl_usage;
+use wsl_usage::{cached_wsl_identity, WslReadings};
+
+fn wsl_configured_runtimes(pool: &crate::db::DbPool) -> HashSet<Runtime> {
+    if !cfg!(windows) {
+        return HashSet::new();
+    }
+    let Ok(prefs) = crate::db::runtime_execution_preferences(pool) else {
+        return HashSet::new();
+    };
+    Runtime::ALL
+        .into_iter()
+        .filter(|&runtime| {
+            runner_core::wsl_paths::wsl_v1_supported(runtime)
+                && prefs.get(runtime.key()).copied()
+                    == Some(runner_core::wsl_paths::ExecutionPreference::Wsl2)
+        })
+        .collect()
 }
 
 fn unexpired(mut usage: AgentUsage, now: DateTime<Utc>) -> Option<AgentUsage> {
@@ -1030,11 +1155,113 @@ mod lkg_tests {
     }
 
     #[test]
+    fn wsl_usage_isolation_survives_restart_switches_and_late_native_results() {
+        let now = Utc::now();
+        let runtime = Runtime::Codex;
+        let service = UsageService::without_fetch();
+        let id = ("Ubuntu".to_string(), "alice".to_string());
+        let reading = |percent| Ok(UsageReading::from(vec![window("Week", percent, None)]));
+        let empty = HashMap::new();
+        service.state.lock().unwrap().wsl_runtimes.insert(runtime);
+        let (_, saved) = service
+            .finish_fetch_with_wsl(
+                vec![(runtime, reading(12.))],
+                vec![],
+                &empty,
+                Some(WslReadings {
+                    identity: Some(id.clone()),
+                    results: vec![(runtime, reading(67.))],
+                }),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            service.snapshot().get(runtime).unwrap().windows[0].used_percent,
+            67.
+        );
+        assert_eq!(saved.runtimes[&runtime].windows[0].used_percent, 12.);
+        let restored = UsageService::without_fetch();
+        restored.restore_lkg(
+            serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap(),
+            &empty,
+            now,
+        );
+        let mut state = restored.state.lock().unwrap();
+        state.wsl_runtimes.insert(runtime);
+        for target in [("Ubuntu", "Alice"), ("Debian", "alice")] {
+            state.wsl_identity = Some((target.0.into(), target.1.into()));
+            assert!(state.visible_snapshot(now).get(runtime).is_none());
+        }
+        state.wsl_identity = Some(id);
+        assert_eq!(
+            state.visible_snapshot(now).get(runtime).unwrap().windows[0].used_percent,
+            67.
+        );
+        state.wsl_runtimes.clear();
+        assert_eq!(
+            state.visible_snapshot(now).get(runtime).unwrap().windows[0].used_percent,
+            12.
+        );
+    }
+
+    #[test]
+    fn wsl_usage_stopped_keeps_unexpired_values_and_sign_out_clears_them() {
+        let now = Utc::now();
+        let runtime = Runtime::ClaudeCode;
+        let service = UsageService::without_fetch();
+        service.state.lock().unwrap().wsl_runtimes.insert(runtime);
+        let refresh = |results| {
+            service.finish_fetch_with_wsl(
+                vec![],
+                vec![],
+                &HashMap::new(),
+                Some(WslReadings {
+                    identity: Some(("Ubuntu".into(), "alice".into())),
+                    results,
+                }),
+                now,
+            )
+        };
+        refresh(vec![(
+            runtime,
+            Ok(vec![window("Week", 42., Some(now + TimeDelta::hours(1)))].into()),
+        )]);
+        refresh(vec![]);
+        assert!(service.snapshot().get(runtime).is_some());
+        service.finish_fetch(vec![], vec![], &HashMap::new(), now);
+        assert!(service.snapshot().get(runtime).is_some());
+        service.finish_fetch_with_wsl(
+            vec![],
+            vec![],
+            &HashMap::new(),
+            Some(WslReadings::default()),
+            now,
+        );
+        assert!(service.snapshot().get(runtime).is_none());
+        refresh(vec![]);
+        assert!(service.snapshot().get(runtime).is_some());
+        assert!(service
+            .state
+            .lock()
+            .unwrap()
+            .visible_snapshot(now + TimeDelta::hours(2))
+            .get(runtime)
+            .is_none());
+        refresh(vec![(runtime, Err(UnavailableReason::SignIn))]);
+        assert!(service.snapshot().get(runtime).is_none());
+        assert_eq!(
+            service.snapshot().error(runtime),
+            Some(UnavailableReason::SignIn)
+        );
+    }
+
+    #[test]
     fn restore_reads_saved_usage_and_drops_expired_windows_and_empty_agents() {
         let core = crate::test_support::test_core();
         let now = Utc::now();
         let updated = now - TimeDelta::minutes(40);
         let lkg = UsageLkg {
+            wsl: Vec::new(),
             runtimes: [(
                 Runtime::Codex,
                 usage(

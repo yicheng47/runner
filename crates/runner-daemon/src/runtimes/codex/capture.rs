@@ -103,7 +103,12 @@ pub struct CaptureRequest {
     pub session_id: String,
     pub mission_id: Option<String>,
     pub sessions_root: PathBuf,
-    pub spawn_cwd: String,
+    /// Persisted `sessions.cwd` row value used to disambiguate SQLite siblings
+    /// (`fallback_row_is_unambiguous` and `count_capture_siblings`).
+    pub row_cwd: String,
+    /// Cwd string written into Codex rollout `session_meta.payload.cwd`
+    /// (`<linux_cwd>` on WSL2; identical to `row_cwd` on native hosts, #988).
+    pub rollout_cwd: String,
     pub started_at: DateTime<Utc>,
     pub expected_row_started_at: String,
     pub spawn_pid: Option<i32>,
@@ -117,15 +122,30 @@ pub fn spawn_capture(request: CaptureRequest) {
 }
 
 fn run(request: CaptureRequest) {
-    if !request.sessions_root.is_dir() {
+    let wsl_distro =
+        runner_core::wsl_paths::parse_wsl_unc(&request.sessions_root.to_string_lossy())
+            .map(|unc| unc.distro);
+    let wsl_running = || -> bool {
+        #[cfg(windows)]
+        if let Some(ref distro) = wsl_distro {
+            return crate::wsl::WslService::is_distro_running_static(distro);
+        }
+        let _ = &wsl_distro;
+        true
+    };
+    if !wsl_running() || !request.sessions_root.is_dir() {
         return;
     }
 
-    // Rollout dirs are partitioned by *local* date. The user might
-    // start codex right before midnight and the rollout could land in
-    // the next day's dir, so probe both.
+    // Rollout dirs are partitioned by *local* date. Include day - 1 as well
+    // as day + 1 so UTC+ Windows hosts reading UTC WSL2 rollouts between
+    // midnight and offset hours find the previous-day directory (#988).
     let local_started = request.started_at.with_timezone(&Local);
-    let candidates = [local_started, local_started + chrono::Duration::days(1)];
+    let candidates = [
+        local_started - chrono::Duration::days(1),
+        local_started,
+        local_started + chrono::Duration::days(1),
+    ];
 
     let deadline = Instant::now() + Duration::from_secs(CAPTURE_TIMEOUT_SECS);
     // `done` holds paths we've definitively decided about — either
@@ -136,12 +156,22 @@ fn run(request: CaptureRequest) {
     let mut done: HashSet<PathBuf> = HashSet::new();
 
     loop {
+        // Stop polling immediately once the session exits or its WSL2 distro
+        // stops so post-termination polling never cold-boots a stopped distro (#988).
+        if request
+            .manager
+            .upgrade()
+            .is_none_or(|manager| !manager.session_live(&request.session_id))
+            || !wsl_running()
+        {
+            return;
+        }
         let (scan, source) = if let Some(pid) = request.spawn_pid {
             scan_pid_result_or_fallback(
                 open_rollout_paths_for_pid(pid, &request.sessions_root),
                 &request.sessions_root,
                 &candidates,
-                &request.spawn_cwd,
+                &request.rollout_cwd,
                 request.started_at,
                 request.prompt_marker.as_deref(),
                 &mut done,
@@ -150,7 +180,7 @@ fn run(request: CaptureRequest) {
             scan_fallback_with_marker(
                 &request.sessions_root,
                 &candidates,
-                &request.spawn_cwd,
+                &request.rollout_cwd,
                 request.started_at,
                 request.prompt_marker.as_deref(),
                 &mut done,
@@ -172,7 +202,7 @@ fn run(request: CaptureRequest) {
                         &request.pool,
                         &request.session_id,
                         &request.expected_row_started_at,
-                        &request.spawn_cwd,
+                        &request.row_cwd,
                     );
                 if row_ok {
                     // Race guard: another watcher may have already

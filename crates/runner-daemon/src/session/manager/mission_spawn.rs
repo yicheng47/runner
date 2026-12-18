@@ -58,6 +58,7 @@ impl SessionManager {
                 conflict: None,
                 launch_options: None,
                 shell_env: None,
+                execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
             },
             initial_size,
             size_source,
@@ -85,6 +86,7 @@ impl SessionManager {
             conflict,
             launch_options,
             shell_env,
+            execution_target,
         } = prompt_plan;
 
         // Slot-level runtime override (feature 41): the effective
@@ -103,14 +105,21 @@ impl SessionManager {
         if adapter.capabilities().codex_speed {
             role.codex_speed = slot.codex_speed_override.or(role.codex_speed);
         }
+        let wsl_env = self.wsl().preflight_for_target(&pool, &execution_target)?;
         let mut launch_definition = crate::session::launch_definition::from_effective(&role);
+        launch_definition.execution_target = execution_target.clone();
         launch_definition.prompt_delivery = delivery;
         launch_definition.native_member_instructions = (delivery
             == crate::model::PromptDelivery::NativeFile)
             .then(|| system_prompt.clone())
             .flatten();
         role.args = adapter.permissions().apply_mission(&role.args);
-        let mut role = self.resolve_role_executable(&role, &pool)?;
+        let mut role = self.resolve_role_executable_for_target(
+            &role,
+            &pool,
+            &execution_target,
+            wsl_env.as_ref(),
+        )?;
         let launch_options =
             launch_options.unwrap_or_else(|| Self::runtime_launch_options(&pool, &role.runtime));
         let shell_env = shell_env.unwrap_or_else(|| {
@@ -119,14 +128,16 @@ impl SessionManager {
                 .expect("runtime shell environment lock poisoned")
                 .clone()
         });
-        if let Some(accounts) = adapter.accounts() {
-            accounts.prepare_spawn(
-                &pool,
-                &mut role,
-                &shell_env.vars,
-                &mut launch_definition,
-                true,
-            )?;
+        if !execution_target.is_wsl() {
+            if let Some(accounts) = adapter.accounts() {
+                accounts.prepare_spawn(
+                    &pool,
+                    &mut role,
+                    &shell_env.vars,
+                    &mut launch_definition,
+                    true,
+                )?;
+            }
         }
 
         // Working directory: mission cwd if set, else role override, else
@@ -138,25 +149,28 @@ impl SessionManager {
         // claude-code (its conversation files are keyed under
         // `~/.claude/projects/<encoded-cwd>/<uuid>.jsonl`; resuming with a
         // different cwd makes `--resume` fail).
-        let resolved_cwd = resolve_spawn_cwd(mission.cwd.as_deref(), role.working_dir.as_deref());
-
-        // Per-slot role shim: hardcodes the RUNNER_* env vars + exec's
-        // the real bundled CLI. claude-code's Bash tool spawns
-        // non-login shells that don't inherit the PTY's env, so a CLI
-        // call like `runner msg post …` would otherwise see the vars
-        // as unset. The shim sits in front of the bundled `runner` on
-        // PATH so `runner` resolves to it regardless of shell context.
-        let shim_dir = crate::cli_install::install_session_runner_shim(
-            app_data_dir,
-            mission.crew_id.as_deref(),
-            &mission.id,
-            &slot.slot_handle,
-            &events_log_path,
+        let resolved_cwd = spawn_spec::resolve_spawn_cwd_for_target(
+            &execution_target,
             mission.cwd.as_deref(),
-        )
-        .inspect_err(|error| log::warn!("install session runner shim: {error}"))
-        .ok();
-        let bundled_bin_dir = Some(app_data_dir.join("bin"));
+            role.working_dir.as_deref(),
+            wsl_env.as_ref().map(|e| e.linux_home.as_str()),
+        );
+
+        let shim_dir = (!execution_target.is_wsl())
+            .then(|| {
+                crate::cli_install::install_session_runner_shim(
+                    app_data_dir,
+                    mission.crew_id.as_deref(),
+                    &mission.id,
+                    &slot.slot_handle,
+                    &events_log_path,
+                    mission.cwd.as_deref(),
+                )
+                .inspect_err(|error| log::warn!("install session runner shim: {error}"))
+                .ok()
+            })
+            .flatten();
+        let bundled_bin_dir = (!execution_target.is_wsl()).then(|| app_data_dir.join("bin"));
 
         let mut mission_env: BTreeMap<String, String> = BTreeMap::new();
         if let Some(crew_id) = &mission.crew_id {
@@ -175,6 +189,14 @@ impl SessionManager {
         }
 
         let session_id = ulid::Ulid::new().to_string();
+        let wsl_generation = ulid::Ulid::new().to_string();
+        let wsl_staging_guard = Self::wsl_staging_guard(
+            &execution_target,
+            wsl_env.as_ref(),
+            app_data_dir,
+            &session_id,
+            Some(&wsl_generation),
+        );
         if let Some(conflict) = conflict.as_ref() {
             crate::runtimes::custom_flags::warn_prompt_fallback(
                 &role.runtime,
@@ -192,14 +214,36 @@ impl SessionManager {
             prior_key: None,
         });
         let prompt_channels = adapter.prompt_channels();
-        let prompt_file = (!prompt_channels.system_prompt_inline)
+        let file_system_prompt = (!prompt_channels.system_prompt_inline)
             .then_some(system_prompt.as_deref())
-            .flatten()
-            .map(|body| crate::session::system_prompt::write(app_data_dir, &session_id, body))
-            .transpose()?;
+            .flatten();
+        let mut wsl_private_files: Vec<String> = Vec::new();
+        let (prompt_file, wsl_prompt_path) = if let Some(wsl_env) = wsl_env.as_ref() {
+            let linux_path = file_system_prompt
+                .map(|body| {
+                    Self::stage_wsl_system_prompt(
+                        &execution_target,
+                        wsl_env,
+                        app_data_dir,
+                        &session_id,
+                        &wsl_generation,
+                        body,
+                    )
+                })
+                .transpose()?;
+            if let Some(ref p) = linux_path {
+                wsl_private_files.push(p.clone());
+            }
+            (None, linux_path.map(PathBuf::from))
+        } else {
+            let file = file_system_prompt
+                .map(|body| crate::session::system_prompt::write(app_data_dir, &session_id, body))
+                .transpose()?;
+            (file, None)
+        };
         let (first_turn, capture_prompt_marker) =
             self.capture_prompt_marker_for(&role.runtime, &session_id, first_turn);
-        let mut spec = self.base_spawn_spec_with_shell_env(
+        let mut spec = self.base_spawn_spec_for_target(
             session_id.clone(),
             &role,
             resolved_cwd.clone(),
@@ -208,21 +252,33 @@ impl SessionManager {
             bundled_bin_dir,
             initial_size,
             mission_env,
-            shell_env,
+            Some(shell_env),
+            wsl_env.as_ref(),
         );
+        let wsl_target = self.build_wsl_target_context(
+            &execution_target,
+            wsl_env.as_ref(),
+            Some((app_data_dir, &session_id, Some(&wsl_generation))),
+            resolved_cwd.as_deref().map(Path::new),
+        )?;
+        spec.execution_target = execution_target.clone();
+        spec.wsl_target = wsl_target;
         let mission_bus_dir = runner_core::event_log::path::mission_dir(
             app_data_dir,
             mission.crew_id.as_deref(),
             &mission.id,
         );
+        let prompt_arg_path = wsl_prompt_path.as_deref().or_else(|| {
+            prompt_file
+                .as_ref()
+                .and_then(crate::session::system_prompt::PromptFile::path)
+        });
         let apply_args = self.apply_runtime_args_with_options_and_prompt(
             &mut spec,
             &role,
             &plan,
             app_data_dir,
-            prompt_file
-                .as_ref()
-                .and_then(crate::session::system_prompt::PromptFile::path),
+            prompt_arg_path,
             system_prompt.as_deref(),
             first_turn.as_deref(),
             Some(&mission_bus_dir),
@@ -233,8 +289,10 @@ impl SessionManager {
         let force_paste_first_turn = apply_args.inline_system_prompt_folded;
         let windows_batch_fallback = apply_args.windows_batch_fallback;
         let effective_first_turn = apply_args.paste_first_turn.or(first_turn);
-        if let Some(accounts) = adapter.accounts() {
-            accounts.apply_spawn_spec(&pool, &launch_definition, &role, &mut spec)?;
+        if !execution_target.is_wsl() {
+            if let Some(accounts) = adapter.accounts() {
+                accounts.apply_spawn_spec(&pool, &launch_definition, &role, &mut spec)?;
+            }
         }
 
         // Insert the row first (status=running with no runtime_*
@@ -302,6 +360,10 @@ impl SessionManager {
             app_data_dir: app_data_dir.to_path_buf(),
             pool,
             system_prompt_file: prompt_file,
+            execution_target,
+            wsl_env,
+            wsl_private_files,
+            wsl_staging_guard,
         })
     }
 
@@ -352,6 +414,10 @@ impl SessionManager {
             app_data_dir,
             pool,
             system_prompt_file,
+            execution_target,
+            wsl_env,
+            wsl_private_files,
+            mut wsl_staging_guard,
         } = pending;
 
         // Pre-gate cancellation: a user who clicked Stop/Archive
@@ -414,7 +480,7 @@ impl SessionManager {
         }
         let initial_size = spec.initial_size;
         let initial_cell_size = spec.initial_cell_size;
-        self.seed_runtime_project_trust(
+        self.seed_runtime_project_trust_for_target(
             &session_id,
             &role.runtime,
             spec.cwd.as_deref(),
@@ -422,6 +488,7 @@ impl SessionManager {
             crate::runtimes::claude_code::spawned_config_dir(&spec.env),
             None,
             &spec.env,
+            spec.wsl_target.as_ref(),
         )?;
         let capture_root = match self
             .runtime_adapter(&role.runtime)
@@ -430,12 +497,34 @@ impl SessionManager {
             crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
             _ => None,
         };
+        let wsl_target_for_capture = spec.wsl_target.clone();
+        // Stage WSL2 shim/bootstrap/interop BEFORE taking `shutdown.read()` so
+        // `wsl.exe` / 9P I/O never blocks daemon shutdown (#988).
+        if let Some(wsl_env) = wsl_env.as_ref() {
+            let host_cwd = resolved_cwd.as_deref().ok_or_else(|| {
+                Error::msg("mission session has no resolved working directory for WSL2 launch")
+            })?;
+            self.prepare_wsl_spawn_spec(
+                &mut spec,
+                &execution_target,
+                wsl_env,
+                &app_data_dir,
+                host_cwd,
+                &role.env,
+                wsl_private_files,
+            )?;
+        }
         let spawning = self.shutdown.read().unwrap();
         if *spawning {
             return Err(Error::msg("runnerd is stopping"));
         }
         let (rt_session, output) = match self.spawn_runtime(spec) {
-            Ok(spawned) => spawned,
+            Ok(spawned) => {
+                if let Some(guard) = wsl_staging_guard.as_mut() {
+                    guard.disarm();
+                }
+                spawned
+            }
             Err(error) => {
                 return Err(Error::msg(format!("spawn {}: {error}", role.command)));
             }
@@ -488,18 +577,25 @@ impl SessionManager {
 
         let rollout_capture = if plan.assigned_key.is_none() {
             capture_root.and_then(|sessions_root| {
-                resolved_cwd.clone().map(|cwd| RolloutCaptureContext {
-                    runtime: role.runtime.clone(),
-                    manager: Arc::downgrade(self),
-                    mission_id: Some(mission.id.clone()),
-                    sessions_root,
-                    spawn_cwd: cwd,
-                    started_at: spawn_started_at_dt,
-                    row_started_at: row_started_at.clone(),
-                    spawn_pid,
-                    prompt_marker: capture_prompt_marker.clone(),
-                    pool: Arc::clone(&pool),
-                    events: Arc::clone(&events),
+                resolved_cwd.clone().map(|cwd| {
+                    let rollout_cwd = wsl_target_for_capture
+                        .as_ref()
+                        .and_then(|t| t.target_cwd.clone())
+                        .unwrap_or_else(|| cwd.clone());
+                    RolloutCaptureContext {
+                        runtime: role.runtime.clone(),
+                        manager: Arc::downgrade(self),
+                        mission_id: Some(mission.id.clone()),
+                        sessions_root,
+                        row_cwd: cwd,
+                        rollout_cwd,
+                        started_at: spawn_started_at_dt,
+                        row_started_at: row_started_at.clone(),
+                        spawn_pid,
+                        prompt_marker: capture_prompt_marker.clone(),
+                        pool: Arc::clone(&pool),
+                        events: Arc::clone(&events),
+                    }
                 })
             })
         } else {
@@ -527,6 +623,7 @@ impl SessionManager {
             Arc::clone(&stop),
             &pool,
             &events,
+            wsl_target_for_capture,
         );
         let runtime_session_for_log = rt_session.session_id.clone();
         let pending_first_turn = self.build_pending_first_turn(

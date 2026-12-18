@@ -76,9 +76,13 @@ impl UnifiedViewer {
                 }
                 return;
             }
-            (FilesRootOutcome::ChooseFolder | FilesRootOutcome::Missing { .. }, None)
-                if self.pending_restore.is_none()
-                    && self.tabs.tabs().iter().all(|tab| tab.key.is_outside()) =>
+            (
+                FilesRootOutcome::ChooseFolder
+                | FilesRootOutcome::Missing { .. }
+                | FilesRootOutcome::WslStopped { .. },
+                None,
+            ) if self.pending_restore.is_none()
+                && self.tabs.tabs().iter().all(|tab| tab.key.is_outside()) =>
             {
                 return;
             }
@@ -92,7 +96,12 @@ impl UnifiedViewer {
             (FilesRootOutcome::Root(next), Some(current)) => {
                 runner_core::app_paths::same_checkout_path(&current.path, &next.path)
             }
-            (FilesRootOutcome::ChooseFolder | FilesRootOutcome::Missing { .. }, None) => true,
+            (
+                FilesRootOutcome::ChooseFolder
+                | FilesRootOutcome::Missing { .. }
+                | FilesRootOutcome::WslStopped { .. },
+                None,
+            ) => true,
             _ => false,
         };
         if !same {
@@ -120,7 +129,9 @@ impl UnifiedViewer {
                     self.notify_owner(cx);
                 }
             }
-            FilesRootOutcome::ChooseFolder | FilesRootOutcome::Missing { .. } => {
+            FilesRootOutcome::ChooseFolder
+            | FilesRootOutcome::Missing { .. }
+            | FilesRootOutcome::WslStopped { .. } => {
                 self.root = None;
                 self.status = None;
                 self.uncommitted_files = None;

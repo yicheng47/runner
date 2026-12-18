@@ -177,6 +177,7 @@ struct PreparedMissionInputs {
     scope: runner_core::protocol::ProjectScope,
     explicit_project_cwd: Option<String>,
     projects: Vec<crate::repo::project::ProjectRow>,
+    slot_runtimes: Vec<String>,
 }
 
 fn prepare_mission_inputs(
@@ -191,6 +192,7 @@ fn prepare_mission_inputs(
         validate_mission_goal(g)?;
     }
 
+    let mut slot_runtimes = Vec::new();
     if let Some(crew_id) = input.crew_id.as_deref() {
         let crew = crew::get(conn, crew_id)?;
         let slots = slot::list(conn, &crew.id)?;
@@ -199,6 +201,14 @@ fn prepare_mission_inputs(
                 "crew {} has no slots; cannot start mission",
                 crew.name
             )));
+        }
+        for member in &slots {
+            let effective = member
+                .slot
+                .runtime_override
+                .as_deref()
+                .unwrap_or(&member.role.runtime);
+            slot_runtimes.push(effective.to_owned());
         }
     }
     let explicit_project_cwd = match &input.scope {
@@ -224,6 +234,7 @@ fn prepare_mission_inputs(
         scope,
         explicit_project_cwd,
         projects,
+        slot_runtimes,
     })
 }
 
@@ -776,13 +787,55 @@ pub async fn mission_start_impl_with_size(
         mission_fork_size(initial_size, *state.mission_grid_hint.lock().unwrap());
 
     let was_completed = crate::db::is_onboarding_completed(&state.db).unwrap_or(false);
+    let sidecar_windows = state
+        .app_data_dir
+        .join("bin")
+        .join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
+    let mut pre_resolved_targets =
+        std::collections::HashMap::<String, runner_core::wsl_paths::ExecutionTarget>::new();
+    let mut verified_interop = std::collections::HashSet::<(String, String)>::new();
     let out = {
-        let _reg_guard = state.files.worktree_gate().read();
         let mut input = input;
         let prepared = {
             let conn = state.db.get()?;
             prepare_mission_inputs(&conn, &input)?
         };
+        // Resolve every slot's execution target, reject cross-distro cwds, and
+        // verify WSL2 interop BEFORE creating worktrees, mutating DB state, or
+        // preflighting cwds (#988).
+        for rt_key in &prepared.slot_runtimes {
+            if pre_resolved_targets.contains_key(rt_key) {
+                continue;
+            }
+            let target = match crate::model::Runtime::parse(rt_key) {
+                Some(rt) => state.wsl.resolve_launch_target(&state.db, rt, None)?.0,
+                None => runner_core::wsl_paths::ExecutionTarget::Native,
+            };
+            crate::ops::session::reject_cross_distro_cwd(&target, input.cwd.as_deref())?;
+            crate::ops::session::reject_cross_distro_cwd(
+                &target,
+                prepared.explicit_project_cwd.as_deref(),
+            )?;
+            if let runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+                ref distro,
+                ref user,
+            } = target
+            {
+                let key = (distro.to_ascii_lowercase(), user.clone());
+                if verified_interop.insert(key) {
+                    state.wsl.verify_interop(distro, user, &sidecar_windows)?;
+                }
+            }
+            pre_resolved_targets.insert(rt_key.clone(), target);
+        }
+        // Pre-flight WSL2 cwd before holding `worktree_gate` (#988).
+        state
+            .wsl
+            .preflight_for_cwd(&state.db, input.cwd.as_deref())?;
+        state
+            .wsl
+            .preflight_for_cwd(&state.db, prepared.explicit_project_cwd.as_deref())?;
+        let _reg_guard = state.files.worktree_gate().read();
         let (project_id, cwd) = prepare_mission_fs(&state.files, &mut input, &prepared)?;
         let mut conn = state.db.get()?;
         register_mission_in_db(
@@ -812,7 +865,7 @@ pub async fn mission_start_impl_with_size(
     // while the crew still has half a live mission that blocks future
     // starts via the one-live-mission-per-crew invariant.
     //
-    let loaded = {
+    let mut loaded = {
         let conn = state.db.get()?;
         roster::load(&conn, &state.app_data_dir, &out.mission)?
     };
@@ -831,9 +884,58 @@ pub async fn mission_start_impl_with_size(
     let log_arc = crate::router::open_log_for_mission(&mission_dir)?;
     let mission_goal = crate::router::LaunchInputs::latest_mission_goal_text(&log_arc);
     let mut prompt_plans = Vec::with_capacity(roster.len());
-    // Resolve effective runtime, conflicts, and composed-body argv ceiling
-    // before registering any session or writing any prompt file.
+    let mut roster_targets_updated = false;
+    // Reuse pre-resolved targets and verify any newly observed runtime before
+    // registering sessions or spawning background threads (#988).
     for member in &roster {
+        let effective_runtime = member
+            .slot
+            .runtime_override
+            .as_deref()
+            .unwrap_or(&member.role.runtime);
+        let slot_target = if let Some(cached) = pre_resolved_targets.get(effective_runtime) {
+            cached.clone()
+        } else {
+            match crate::model::Runtime::parse(effective_runtime) {
+                Some(rt) => match state.wsl.resolve_launch_target(&state.db, rt, None) {
+                    Ok((target, _)) => {
+                        pre_resolved_targets.insert(effective_runtime.to_owned(), target.clone());
+                        target
+                    }
+                    Err(e) => {
+                        if let Ok(conn) = state.db.get() {
+                            let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
+                        }
+                        return Err(e);
+                    }
+                },
+                None => runner_core::wsl_paths::ExecutionTarget::Native,
+            }
+        };
+        if let runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+            ref distro,
+            ref user,
+        } = slot_target
+        {
+            let key = (distro.to_ascii_lowercase(), user.clone());
+            if verified_interop.insert(key) {
+                if let Err(e) = state.wsl.verify_interop(distro, user, &sidecar_windows) {
+                    if let Ok(conn) = state.db.get() {
+                        let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
+                    }
+                    return Err(e);
+                }
+            }
+            if let Some(slot_entry) = loaded
+                .file
+                .slots
+                .iter_mut()
+                .find(|slot| slot.id == member.slot.id)
+            {
+                slot_entry.execution_target = slot_target.clone();
+                roster_targets_updated = true;
+            }
+        }
         match state.sessions.plan_fresh_member_prompt(
             &state.db,
             &member.role,
@@ -841,13 +943,24 @@ pub async fn mission_start_impl_with_size(
             loaded.file.crew_addendum.as_deref(),
             Some(&mission_goal),
         ) {
-            Ok(plan) => prompt_plans.push(plan),
+            Ok(mut plan) => {
+                plan.execution_target = slot_target;
+                prompt_plans.push(plan);
+            }
             Err(e) => {
                 if let Ok(conn) = state.db.get() {
                     let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
                 }
                 return Err(e);
             }
+        }
+    }
+    if roster_targets_updated {
+        if let Err(e) = roster::write(&mission_dir, &loaded.file) {
+            if let Ok(conn) = state.db.get() {
+                let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
+            }
+            return Err(e);
         }
     }
 
@@ -1200,6 +1313,23 @@ pub fn mission_resume_with_size(
             repo::mission::get(&conn, id)?
         } {
             if mission.archived_at.is_none() {
+                let pinned = candidates.iter().filter(|candidate| {
+                    !matches!(candidate.session.status, SessionStatus::Running)
+                        && candidate.execution_target.is_wsl()
+                });
+                let cwd = mission.cwd.as_deref();
+                for candidate in pinned.clone() {
+                    crate::ops::session::reject_cross_distro_cwd(&candidate.execution_target, cwd)?;
+                }
+                // A pinned slot already boots the UNC share under its saved user.
+                if pinned.clone().next().is_none() {
+                    state.wsl.preflight_for_cwd(&state.db, cwd)?;
+                }
+                for candidate in pinned {
+                    state
+                        .wsl
+                        .preflight_for_target(&state.db, &candidate.execution_target)?;
+                }
                 crate::ops::session::restore_missing_worktree_for_cwd(
                     state,
                     mission.cwd.as_deref(),
@@ -1246,10 +1376,14 @@ fn mission_resume_with(
         if matches!(error, Error::RuntimeVersionGate(_)) {
             return Err(error);
         }
-        return Err(Error::msg(format!(
+        let message = format!(
             "mission {id} resume failed for @{handle} (session {session_id}): {error}; resumed session ids: [{}]",
             resumed_session_ids.join(", ")
-        )));
+        );
+        if matches!(error, Error::Wsl(_)) {
+            return Err(Error::wsl(message));
+        }
+        return Err(Error::msg(message));
     }
     Ok(ResumeMissionOutput {
         mission_id: id.to_owned(),
@@ -1353,6 +1487,16 @@ pub async fn mission_unarchive_impl(
     id: String,
     restore_in_main: bool,
 ) -> Result<Mission> {
+    // Pre-flight any stopped WSL2 mission cwd before acquiring `worktree_gate` (#988).
+    let preflight_cwd = {
+        let conn = state.db.get()?;
+        repo::mission::get(&conn, &id)?
+            .filter(|mission| mission.archived_at.is_some())
+            .and_then(|mission| mission.cwd)
+    };
+    state
+        .wsl
+        .preflight_for_cwd(&state.db, preflight_cwd.as_deref())?;
     let mission = {
         let _write_guard = restore_in_main.then(|| state.files.worktree_gate().write());
         let _read_guard = (!restore_in_main).then(|| state.files.worktree_gate().read());

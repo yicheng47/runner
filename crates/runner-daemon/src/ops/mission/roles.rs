@@ -187,8 +187,29 @@ fn add_checked(
         },
         role,
     };
+    let effective_runtime = runtime.or_else(|| crate::model::Runtime::parse(&member.role.runtime));
+    let execution_target = if let Some(rt) = effective_runtime {
+        state
+            .wsl
+            .resolve_launch_target(&state.db, rt, input.execution_target)?
+            .0
+    } else {
+        runner_core::wsl_paths::ExecutionTarget::Native
+    };
+    crate::ops::session::reject_cross_distro_cwd(&execution_target, mission.cwd.as_deref())?;
+    if let runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+        ref distro,
+        ref user,
+    } = execution_target
+    {
+        let sidecar_windows = state
+            .app_data_dir
+            .join("bin")
+            .join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
+        state.wsl.verify_interop(distro, user, &sidecar_windows)?;
+    }
     let mission_goal = crate::router::LaunchInputs::latest_mission_goal_text(&log);
-    let prompt_plan = state
+    let mut prompt_plan = state
         .sessions
         .plan_fresh_member_prompt(
             &state.db,
@@ -204,6 +225,10 @@ fn add_checked(
                 error
             }
         })?;
+    prompt_plan.execution_target = execution_target.clone();
+    state
+        .wsl
+        .preflight_for_cwd(&state.db, mission.cwd.as_deref())?;
     crate::ops::session::restore_missing_worktree_for_cwd(
         state,
         mission.cwd.as_deref(),
@@ -241,7 +266,9 @@ fn add_checked(
         return Err(error.into());
     }
     let previous = loaded.file.clone();
-    loaded.file.slots.push(RosterSlot::from(&member.slot));
+    let mut roster_slot = RosterSlot::from(&member.slot);
+    roster_slot.execution_target = execution_target;
+    loaded.file.slots.push(roster_slot);
     if let Err(error) = roster::write(&dir, &loaded.file) {
         drop(pending);
         let leave_result = leave(&log, &change, &member.slot.id, mission.crew_id.as_deref());

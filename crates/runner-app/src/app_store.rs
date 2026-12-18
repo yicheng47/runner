@@ -384,6 +384,7 @@ pub(crate) struct AppStore {
     pub(crate) claude_accounts: runner_core::protocol::ClaudeAccounts,
     pub(crate) claude_account_usage: BTreeMap<String, runner_core::protocol::RuntimeUsage>,
     pub(crate) file_link_environment: (String, std::collections::HashMap<String, bool>),
+    pub(crate) wsl_status: Option<runner_core::protocol::runtime::WslStatusSnapshot>,
     pub(crate) onboarding: runner_core::protocol::OnboardingStatus,
     pub(crate) telemetry: Option<runner_core::protocol::TelemetryStatus>,
     command_install_support: Option<CommandInstallSupport>,
@@ -1051,6 +1052,7 @@ impl AppStore {
             claude_accounts: Default::default(),
             claude_account_usage: Default::default(),
             file_link_environment: Default::default(),
+            wsl_status: None,
             onboarding: Default::default(),
             telemetry: None,
             command_install_support,
@@ -2021,6 +2023,50 @@ impl AppStore {
             }
             Err(error) => self.record_error(error.to_string()),
         }
+    }
+
+    pub(crate) fn set_wsl_status(
+        &mut self,
+        status: Option<runner_core::protocol::runtime::WslStatusSnapshot>,
+    ) {
+        self.wsl_status = status;
+    }
+
+    pub(crate) fn wsl_automount_root(&self, distro: &str) -> String {
+        self.wsl_status
+            .as_ref()
+            .filter(|wsl| {
+                wsl.distro
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(distro))
+            })
+            .map(|wsl| wsl.automount_root.trim())
+            .filter(|root| !root.is_empty())
+            .unwrap_or(runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT)
+            .to_owned()
+    }
+
+    pub(crate) fn wsl_linux_home(&self, distro: &str) -> Option<String> {
+        self.wsl_status
+            .as_ref()
+            .filter(|wsl| {
+                wsl.distro
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(distro))
+            })
+            .and_then(|wsl| wsl.linux_home.as_deref())
+            .map(str::trim)
+            .filter(|home| !home.is_empty())
+            .map(str::to_owned)
+    }
+
+    pub(crate) fn wsl_distro_running(&self, distro: &str) -> bool {
+        self.wsl_status.as_ref().is_some_and(|wsl| {
+            wsl.distro
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(distro))
+                && wsl.state == runner_core::protocol::runtime::WslDistroState::Running
+        })
     }
 
     pub(crate) fn live_terminal_cwd(&self, session_id: &str) -> Option<&Path> {

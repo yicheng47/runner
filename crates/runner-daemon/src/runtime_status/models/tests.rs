@@ -2,6 +2,38 @@ use super::*;
 #[cfg(unix)]
 use crate::runtimes::claude_code::models as claude;
 
+#[test]
+fn wsl_model_exports_keep_login_secrets_out_of_argv_and_preserve_case() {
+    let mut cmd = Command::new("wsl.exe");
+    let vars = [
+        ("OPENAI_API_KEY".into(), "private-key".into()),
+        ("http_proxy".into(), "proxy-a".into()),
+        ("HTTP_PROXY".into(), "proxy-b".into()),
+        ("OPENAI_INVALID-NAME".into(), "invalid".into()),
+    ]
+    .into();
+    let script = wsl_model_exports(&mut cmd, "/linux/bin", &vars);
+    let env: std::collections::HashMap<_, _> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+        .collect();
+    for (name, value) in [
+        ("PATH", "/linux/bin"),
+        ("OPENAI_API_KEY", "private-key"),
+        ("http_proxy", "proxy-a"),
+        ("HTTP_PROXY", "proxy-b"),
+    ] {
+        let key = env.iter().find(|(_, v)| **v == value).unwrap().0;
+        assert!(env["WSLENV"]
+            .split(':')
+            .any(|token| token == format!("{key}/u")));
+        assert!(script.contains(&format!("export {name}=\"${key}\"\nunset {key}\n")));
+        assert!(!script.contains(value));
+    }
+    assert!(!script.contains("INVALID-NAME"));
+    assert!(!env.contains_key("PATH"));
+}
+
 fn catalog(model: &str) -> ModelCatalog {
     ModelCatalog {
         models: vec![option(model.into(), model.into(), None)],
@@ -694,4 +726,39 @@ exit 1
     assert!(!entry.in_flight);
     assert!(entry.last_attempt.is_none());
     assert!(entry.cached.is_none());
+}
+
+#[test]
+fn wsl_model_cache_is_scoped_to_the_linux_user_even_after_a_late_reply() {
+    let rt = Runtime::Codex;
+    let source = source(rt, "/bin/codex");
+    let mut state = ModelDiscovery::default();
+    assert!(state.begin_wsl("Ubuntu", "Alice", rt, &source, false, 100));
+    assert!(state.begin_wsl("ubuntu", "alice", rt, &source, false, 101));
+    state.finish_wsl(
+        "ubuntu",
+        "alice",
+        rt,
+        source.clone(),
+        102,
+        Some(catalog("new")),
+    );
+    state.finish_wsl("Ubuntu", "Alice", rt, source, 103, Some(catalog("old")));
+    assert_eq!(
+        state.wsl_catalog("UBUNTU", "alice", rt),
+        Some(&catalog("new"))
+    );
+    assert_eq!(
+        state.wsl_catalog("ubuntu", "Alice", rt),
+        Some(&catalog("old"))
+    );
+    assert!(state.wsl_catalog("ubuntu", "bob", rt).is_none());
+    assert_ne!(
+        wsl_cache_key("ubuntu", "Alice", rt),
+        wsl_cache_key("ubuntu", "alice", rt)
+    );
+    assert_eq!(
+        wsl_cache_key("Ubuntu", "alice", rt),
+        wsl_cache_key("ubuntu", "alice", rt)
+    );
 }

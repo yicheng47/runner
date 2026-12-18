@@ -102,6 +102,7 @@ fn trae_launch_args_and_mission_dir_args() {
         system_prompt_body: None,
         first_turn: Some("hello"),
         windows_batch_shim: false,
+        target: None,
     };
     let fresh = Trae.launch_args(&ctx);
     assert_eq!(
@@ -375,6 +376,7 @@ fn trae_conversation_exists_checks_traecli_home_rollouts() {
         cwd: Some(temp.path().to_str().unwrap()),
         role_env: &role_env,
         app_data_dir: None,
+        target: None,
     };
     for key in [&plain, &compressed, &archived_key] {
         assert_eq!(Trae.conversation_exists(key, &ctx), Some(true), "{key}");
@@ -406,6 +408,7 @@ fn trae_conversation_exists_checks_traecli_home_rollouts() {
         cwd: Some(temp.path().to_str().unwrap()),
         role_env: &split_env,
         app_data_dir: None,
+        target: None,
     };
     assert_eq!(
         Trae.conversation_exists(&separate_key, &split_ctx),
@@ -424,6 +427,7 @@ fn trae_conversation_exists_checks_traecli_home_rollouts() {
         cwd: Some(temp.path().to_str().unwrap()),
         role_env: &empty_env,
         app_data_dir: None,
+        target: None,
     };
     assert_eq!(Trae.conversation_exists(&plain, &empty_ctx), None);
 }
@@ -474,6 +478,7 @@ fn trae_injected_process_env_overrides_defaults_without_reading_ambient_env() {
         cwd: Some(project.to_str().unwrap()),
         role_env: &empty_role,
         app_data_dir: None,
+        target: None,
     };
 
     // Without with_config_env, test runs never observe the developer's ambient TRAE_* env vars.
@@ -577,6 +582,7 @@ fn trae_private_role_home_scopes_trust_broad_root_and_rollouts_while_preserving_
             cwd: Some(project.to_str().unwrap()),
             role_env: &role_env,
             app_data_dir: None,
+            target: None,
         };
         assert_eq!(Trae.conversation_exists(&private_key, &ctx), Some(true));
 
@@ -627,6 +633,7 @@ fn trae_private_role_home_scopes_trust_broad_root_and_rollouts_while_preserving_
             cwd: Some(project.to_str().unwrap()),
             role_env: &combined_role_env,
             app_data_dir: None,
+            target: None,
         };
         assert_eq!(
             Trae.conversation_exists(&explicit_key, &combined_ctx),

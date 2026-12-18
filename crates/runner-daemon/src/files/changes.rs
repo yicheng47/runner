@@ -410,6 +410,9 @@ pub fn changes_diff(
 ) -> Result<ChangesDiff> {
     let (git, repo) = resolve_checkout(core, root)?;
     let (norm_rel, abs_path) = validate_relative_path(root, path)?;
+    // Track open Changes diff files in the WSL watch LRU so subsequent edits
+    // to an already-modified file still refresh open diff tabs (#988).
+    core.files.record_wsl_access(root, &norm_rel);
     let (ctx, entries) = collect_changed_entries(&git, &repo, root, target, base, Some(&norm_rel))?;
     let entry = entries
         .into_iter()
@@ -677,10 +680,15 @@ pub fn changes_set_viewed(
 }
 
 fn resolve_checkout(core: &AppCore, root: &Path) -> Result<(Git, RepoPaths)> {
+    if let Some(distro) = core.files.stopped_wsl_distro(root) {
+        return Err(Error::wsl(format!(
+            "WSL2 distribution `{distro}` is stopped. Click Wake WSL2 to inspect changes."
+        )));
+    }
     fs::check_root(root)?;
     let git = core
         .files
-        .git()
+        .git_for(root)
         .ok_or_else(|| Error::msg("git is not on PATH"))?;
     let repo = git
         .try_rev_parse(root)?

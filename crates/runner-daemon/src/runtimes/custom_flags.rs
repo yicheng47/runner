@@ -299,6 +299,7 @@ pub(crate) fn reserved_flags_for_adapter(
                             prior_key,
                             codex_speed: Some(CodexSpeed::Fast),
                             system_prompt: Some("<system prompt>"),
+                            target: None,
                         },
                     );
                 reserved.collect_args(&args, bespoke_exceptions);

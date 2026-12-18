@@ -282,7 +282,7 @@ pub(crate) fn consume_resume_on_launch_with_config(
     if consumer.is_stopped() {
         return Ok(AutoResumeReport::default());
     }
-    let drawer_session_ids = {
+    let drawer_session_ids: HashSet<String> = {
         let conn = core.db.get().map_err(|error| {
             crate::error::Error::msg(format!("get launch-resume connection: {error}"))
         })?;
@@ -295,6 +295,25 @@ pub(crate) fn consume_resume_on_launch_with_config(
             .flat_map(|row| repo::node::drawer_session_ids(&row))
             .collect()
     };
+    #[cfg(windows)]
+    if enabled && !consumer.is_stopped() {
+        // Warm the pinned login outside the individual worker's 10 s deadline.
+        let targets = {
+            let conn = core.db.get()?;
+            repo::session::pending_wsl_resumes(&conn, &drawer_session_ids)?
+        };
+        for (distro, user) in targets {
+            if consumer.is_stopped() {
+                break;
+            }
+            if let Err(error) =
+                core.wsl
+                    .ensure_distro_ready(&distro, user.as_deref(), Some(&core.db))
+            {
+                log::warn!("launch-resume WSL2 pre-boot failed for `{distro}`: {error}");
+            }
+        }
+    }
     let resume_core = core.clone();
     let settle_core = core.clone();
     consume_launch_claims_concurrent_until(

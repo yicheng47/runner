@@ -27,12 +27,16 @@ impl FilesView {
             }
             self.menu = None;
             self.status_stale = true;
+        } else if matches!(self.body, Body::WslStopped { waking: false, .. }) {
+            // Re-resolve when re-showing a previously stopped WSL2 view so an
+            // external wake that occurred while hidden does not leave it stuck.
+            self.resolve(cx);
         }
         self.sync_watch(cx);
     }
 
     pub(super) fn watched_root_changed(&mut self, cx: &mut Context<Self>) {
-        if self.watched.as_deref() != self.root_path() {
+        if self.watched.as_deref() != self.watch_path() {
             self.unwatch(cx);
         }
         self.sync_watch(cx);
@@ -54,6 +58,7 @@ impl FilesView {
     }
 
     fn unwatch(&mut self, cx: &mut Context<Self>) {
+        self.watched_wsl_stopped = false;
         if let Some(root) = self.watched.take() {
             self.chain_watch(cx, move |client| {
                 let _ = client.files_unwatch(&root);
@@ -66,9 +71,10 @@ impl FilesView {
     pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
         let wanted = self
             .shown
-            .then(|| self.root_path().map(Path::to_path_buf))
+            .then(|| self.watch_path().map(Path::to_path_buf))
             .flatten();
-        if self.watched == wanted {
+        let is_wsl_stopped = matches!(self.body, Body::WslStopped { .. });
+        if self.watched == wanted && self.watched_wsl_stopped == is_wsl_stopped {
             return;
         }
         self.unwatch(cx);
@@ -76,6 +82,13 @@ impl FilesView {
             return;
         };
         self.watched = Some(root.clone());
+        self.watched_wsl_stopped = is_wsl_stopped;
+        if is_wsl_stopped {
+            self.chain_watch(cx, move |client| {
+                let _ = client.files_watch(&root);
+            });
+            return;
+        }
         // Changes made while unwatched never arrived, so list and read again.
         if let Some(tree) = self.tree_ref() {
             let folders = tree.loaded_folders();
@@ -135,7 +148,16 @@ impl FilesView {
         match event {
             // Hidden, each of these is wasted: showing it reads everything again.
             FilesEvent::Changed(changed) => {
-                if !self.shown || self.root_path() != Some(changed.root.as_path()) {
+                if !self.shown {
+                    return;
+                }
+                if let Body::WslStopped { path, waking, .. } = &self.body {
+                    if !*waking && path.as_path() == changed.root.as_path() {
+                        self.resolve(cx);
+                    }
+                    return;
+                }
+                if self.root_path() != Some(changed.root.as_path()) {
                     return;
                 }
                 let Body::Root(state) = &self.body else {
@@ -151,7 +173,16 @@ impl FilesView {
                 self.load(folders, cx);
             }
             FilesEvent::Status { root, status } => {
-                if self.shown && self.root_path() == Some(root.as_path()) {
+                if !self.shown {
+                    return;
+                }
+                if let Body::WslStopped { path, waking, .. } = &self.body {
+                    if !*waking && path.as_path() == root.as_path() {
+                        self.resolve(cx);
+                    }
+                    return;
+                }
+                if self.root_path() == Some(root.as_path()) {
                     self.apply_status(status.clone(), true, cx);
                 }
             }

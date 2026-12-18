@@ -52,7 +52,8 @@ pub(crate) fn classify_restore_failure(
     error: &str,
 ) -> Option<RestoreFallbackPrompt> {
     if let Some(cwd) = cwd.map(str::trim).filter(|c| !c.is_empty())
-        && !is_existing_dir(Path::new(cwd))
+        && (runner_core::wsl_paths::parse_wsl_unc(cwd).is_some()
+            || !is_existing_dir(Path::new(cwd)))
         && let Ok(WorktreeCheckout::Git {
             missing: true,
             missing_branch,

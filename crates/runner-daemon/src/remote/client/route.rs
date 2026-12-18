@@ -5034,7 +5034,7 @@ async fn run(
                                 }
                                 c::HostMessage::Error(error) => {
                                     if let Some(id) = error.id {
-                                        if let Some(pending) = session.pending.remove(&id) { let _ = pending.reply.send(Err(runner_core::protocol::ClientError { message: error.version_gate.as_ref().map_or_else(|| request_error(&error).into(), ToString::to_string), version_gate: error.version_gate.clone() })); }
+                                        if let Some(pending) = session.pending.remove(&id) { let _ = pending.reply.send(Err(runner_core::protocol::ClientError { message: error.version_gate.as_ref().map_or_else(|| request_error(&error).into(), ToString::to_string), version_gate: error.version_gate.clone(), wsl_settings_hint: false })); }
                                         session.attachments.remove(&id);
                                         session.overviews.remove(&id);
                                         terminals.refused(id, "The remote computer refused terminal attachment.");

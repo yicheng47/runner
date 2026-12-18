@@ -41,13 +41,15 @@ impl MissionWorkspace {
                 SlotOverlayState::Stopped => {
                     pane.child(self.render_stopped_slot_overlay(&session, cx))
                 }
-                SlotOverlayState::Starting => pane.child(SessionOverlay::transition(
+                SlotOverlayState::Starting => pane.child(mission_transition_overlay(
                     format!("mission-starting-{session_id}"),
                     SessionOverlayKind::Starting,
+                    &session.session.execution_target,
                 )),
-                SlotOverlayState::Resuming => pane.child(SessionOverlay::transition(
+                SlotOverlayState::Resuming => pane.child(mission_transition_overlay(
                     format!("mission-resuming-{session_id}"),
                     SessionOverlayKind::Resuming,
+                    &session.session.execution_target,
                 )),
                 _ => pane,
             };
@@ -61,15 +63,17 @@ impl MissionWorkspace {
                 .bg(terminal_background);
             return match overlay {
                 SlotOverlayState::Resuming => pane
-                    .child(SessionOverlay::transition(
+                    .child(mission_transition_overlay(
                         SharedString::from(format!("mission-resuming-{session_id}")),
                         SessionOverlayKind::Resuming,
+                        &session.session.execution_target,
                     ))
                     .into_any_element(),
                 SlotOverlayState::Starting => pane
-                    .child(SessionOverlay::transition(
+                    .child(mission_transition_overlay(
                         SharedString::from(format!("mission-starting-{session_id}")),
                         SessionOverlayKind::Starting,
+                        &session.session.execution_target,
                     ))
                     .into_any_element(),
                 SlotOverlayState::Stopped => pane
@@ -141,7 +145,9 @@ impl MissionWorkspace {
                         )
                         .scrollable(interactive)
                         .find(terminal_find.clone())
-                        .file_links(Some(self.file_link_route(cx)))
+                        .file_links(Some(
+                            self.file_link_route_for_session(Some(&session_id), cx),
+                        ))
                         .cached(),
                     )
                     .child(terminal_scrollbar),
@@ -187,13 +193,15 @@ impl MissionWorkspace {
         }
         pane = pane.child(crate::terminal::find::find_bar(&terminal_find));
         pane = match overlay {
-            SlotOverlayState::Resuming => pane.child(SessionOverlay::transition(
+            SlotOverlayState::Resuming => pane.child(mission_transition_overlay(
                 SharedString::from(format!("mission-resuming-{session_id}")),
                 SessionOverlayKind::Resuming,
+                &session.session.execution_target,
             )),
-            SlotOverlayState::Starting => pane.child(SessionOverlay::transition(
+            SlotOverlayState::Starting => pane.child(mission_transition_overlay(
                 SharedString::from(format!("mission-starting-{session_id}")),
                 SessionOverlayKind::Starting,
+                &session.session.execution_target,
             )),
             SlotOverlayState::Stopped => pane.child(self.render_stopped_slot_overlay(&session, cx)),
             SlotOverlayState::Archiving | SlotOverlayState::None => pane,
@@ -256,6 +264,7 @@ impl MissionWorkspace {
                 &session.session.id,
                 &session.session.id,
                 runtime,
+                &session.session.execution_target,
                 root.downgrade(),
                 cx,
             ) {
@@ -273,13 +282,26 @@ impl MissionWorkspace {
         if others == 0 {
             return self.render_mission_paused_overlay(cx);
         }
+        let wsl_interrupted = match &session.session.execution_target {
+            runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. }
+                if session.session.status == SessionStatus::Crashed =>
+            {
+                Some(distro.clone())
+            }
+            _ => None,
+        };
+        let description = if let Some(distro) = &wsl_interrupted {
+            crate::i18n::tf("wsl.interrupted_body", &[("distro", distro.clone())])
+        } else {
+            stopped_slot_description(&session.handle, others, slot_resumability(session, &[]))
+        };
         let resume = cx.entity();
         let restart = resume.clone();
         let resume_id = session.session.id.clone();
         let restart_id = resume_id.clone();
-        SessionOverlay::ended(
+        let overlay = SessionOverlay::ended(
             format!("slot-stopped-{resume_id}"),
-            stopped_slot_description(&session.handle, others, slot_resumability(session, &[])),
+            description,
             move |window, cx| {
                 resume.update(cx, |this, cx| {
                     this.act_on_slot(&resume_id, SessionControlKind::Resume, window, cx)
@@ -291,8 +313,13 @@ impl MissionWorkspace {
                 })
             },
         )
-        .slot_stopped()
-        .into_any_element()
+        .slot_stopped();
+        let overlay = if wsl_interrupted.is_some() {
+            overlay.title(crate::i18n::text("wsl.interrupted_title"))
+        } else {
+            overlay
+        };
+        overlay.into_any_element()
     }
 
     pub(super) fn render_mission_paused_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -301,12 +328,34 @@ impl MissionWorkspace {
         {
             return div().into_any_element();
         }
+        let wsl_interrupted =
+            self.members()
+                .iter()
+                .find_map(|member| match &member.session.execution_target {
+                    runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. }
+                        if member.session.status == SessionStatus::Crashed =>
+                    {
+                        Some(distro.clone())
+                    }
+                    _ => None,
+                });
+        let (title, body) = if let Some(distro) = wsl_interrupted {
+            (
+                crate::i18n::text("wsl.interrupted_title"),
+                crate::i18n::tf("wsl.interrupted_body", &[("distro", distro)]),
+            )
+        } else {
+            (
+                crate::i18n::text("ui.mission_paused"),
+                mission_paused_description(&self.members(), &[]).to_owned(),
+            )
+        };
         let root = cx.entity();
         let resume_root = root.clone();
         let archive_root = root;
         SessionOverlay::ended(
             "mission-paused",
-            mission_paused_description(&self.members(), &[]),
+            body,
             move |window, cx| {
                 resume_root.update(cx, |this, cx| this.resume_open_mission(window, cx));
             },
@@ -315,7 +364,7 @@ impl MissionWorkspace {
             },
         )
         .mission_paused()
-        .title(crate::i18n::text("ui.mission_paused"))
+        .title(title)
         .into_any_element()
     }
 
@@ -339,5 +388,21 @@ impl MissionWorkspace {
             },
         )
         .into_any_element()
+    }
+}
+
+fn mission_transition_overlay(
+    id: impl Into<SharedString>,
+    kind: SessionOverlayKind,
+    execution_target: &runner_core::wsl_paths::ExecutionTarget,
+) -> SessionOverlay {
+    let overlay = SessionOverlay::transition(id, kind);
+    if let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } = execution_target {
+        overlay.label(crate::i18n::tf(
+            "wsl.starting_distro",
+            &[("distro", distro.clone())],
+        ))
+    } else {
+        overlay
     }
 }

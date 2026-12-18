@@ -765,7 +765,7 @@ fn replay(path: &Path) -> Value {
                             ),
                         ]);
                         let adapter = crate::runtimes::for_key(&header.runtime);
-                        result = json!({"history_exists":adapter.conversation_exists(&key, &crate::runtimes::ProbeContext {cwd:Some(&cwd),role_env:&env,app_data_dir:None}),
+                        result = json!({"history_exists":adapter.conversation_exists(&key, &crate::runtimes::ProbeContext {cwd:Some(&cwd),role_env:&env,app_data_dir:None,target:None}),
                             "missing_reuses_key":adapter.missing_conversation().reuse_key,
                             "missing_resume_on_launch":adapter.missing_conversation().resume_on_launch});
                     }

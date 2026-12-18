@@ -22,6 +22,23 @@ pub struct Cli {
     pub(super) command: Command,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub(super) enum TargetArg {
+    /// Run natively on the host OS.
+    Native,
+    /// Run inside the default WSL2 distribution (Windows only).
+    Wsl,
+}
+
+impl TargetArg {
+    pub(super) fn protocol_value(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Wsl => "wsl2",
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub(super) enum Command {
     /// Connect this computer to your remote access account.
@@ -453,6 +470,9 @@ pub(super) enum MissionCommand {
         task: Option<String>,
         #[arg(long, conflicts_with = "task")]
         task_file: Option<PathBuf>,
+        /// Execution environment override on Windows: native or wsl.
+        #[arg(long)]
+        target: Option<TargetArg>,
     },
     /// Remove a worker from a running mission (person only).
     RemoveRole { mission: String, handle: String },
@@ -568,6 +588,9 @@ pub(super) enum ChatCommand {
         /// Base ref for a new worktree branch; requires --worktree.
         #[arg(long, requires = "worktree")]
         base: Option<String>,
+        /// Execution environment override on Windows: native or wsl.
+        #[arg(long)]
+        target: Option<TargetArg>,
     },
 }
 

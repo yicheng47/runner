@@ -198,10 +198,12 @@ fn run(request: CaptureRequest, mut title_sync: SummaryTitleSync) {
         if let (Some(summaries_db), Some(conversation_id)) =
             (request.summaries_db_path.as_deref(), active_key.as_deref())
         {
-            title_sync.poll(&request, summaries_db, conversation_id);
-            #[cfg(test)]
-            if let Some(manager) = request.manager.upgrade() {
-                manager.record_agy_summary_poll();
+            if !stopped || wsl_path_distro_running(summaries_db) {
+                title_sync.poll(&request, summaries_db, conversation_id);
+                #[cfg(test)]
+                if let Some(manager) = request.manager.upgrade() {
+                    manager.record_agy_summary_poll();
+                }
             }
         }
         if stopped {
@@ -267,6 +269,39 @@ struct SummaryTitleSync {
     pending_launch_trusted_from_row: Option<String>,
     /// Shared per-generation OSC 0/2 freshness tracker, held through the final post-stop poll.
     osc_tracker: Option<SharedOscTracker>,
+    /// Last observed `(db_mtime, db_len, wal_mtime, wal_len)` for WSL2-hosted
+    /// `conversation_summaries.db` so unchanged DBs skip 9P snapshot copies (#988).
+    last_wsl_db_stamp: Option<WslDbStamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WslDbStamp {
+    db_mtime: Option<std::time::SystemTime>,
+    db_len: u64,
+    wal_mtime: Option<std::time::SystemTime>,
+    wal_len: Option<u64>,
+}
+
+fn wsl_path_distro_running(path: &Path) -> bool {
+    #[cfg(windows)]
+    if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&path.to_string_lossy()) {
+        return crate::wsl::WslService::is_distro_running_static(&unc.distro);
+    }
+    let _ = path;
+    true
+}
+
+fn read_wsl_db_stamp(path: &Path) -> Option<WslDbStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let wal_meta = std::fs::metadata(PathBuf::from(wal)).ok();
+    Some(WslDbStamp {
+        db_mtime: meta.modified().ok(),
+        db_len: meta.len(),
+        wal_mtime: wal_meta.as_ref().and_then(|m| m.modified().ok()),
+        wal_len: wal_meta.map(|m| m.len()),
+    })
 }
 
 impl SummaryTitleSync {
@@ -383,6 +418,7 @@ impl SummaryTitleSync {
                     pending_restore: None,
                     pending_launch_trusted_from_row,
                     osc_tracker,
+                    last_wsl_db_stamp: None,
                 }
             }
             Ok(None) => Self {
@@ -391,6 +427,7 @@ impl SummaryTitleSync {
                 pending_restore: None,
                 pending_launch_trusted_from_row,
                 osc_tracker,
+                last_wsl_db_stamp: None,
             },
             Err(_) => {
                 conversations
@@ -403,6 +440,7 @@ impl SummaryTitleSync {
                     pending_restore: None,
                     pending_launch_trusted_from_row,
                     osc_tracker,
+                    last_wsl_db_stamp: None,
                 }
             }
         }
@@ -410,6 +448,7 @@ impl SummaryTitleSync {
 
     fn switch_conversation(&mut self, from: Option<&str>, to: &str) {
         self.active_conversation_id = Some(to.to_owned());
+        self.last_wsl_db_stamp = None;
         if self.pending_launch_trusted_from_row.as_deref() != Some(to) {
             self.pending_launch_trusted_from_row = None;
         }
@@ -516,7 +555,31 @@ impl SummaryTitleSync {
             self.active_conversation_id = Some(conversation_id.to_owned());
         }
         let osc_tracker = self.osc_tracker(request);
+        let is_wsl_db =
+            runner_core::wsl_paths::parse_wsl_unc(&summaries_db.to_string_lossy()).is_some();
+        if is_wsl_db {
+            if !wsl_path_distro_running(summaries_db) {
+                return;
+            }
+            let pending_baseline = self
+                .conversations
+                .get(conversation_id)
+                .is_some_and(|s| s.pending_baseline);
+            let stamp = read_wsl_db_stamp(summaries_db);
+            if !pending_baseline
+                && self.pending_restore.is_none()
+                && self.pending_launch_trusted_from_row.is_none()
+                && stamp.is_some()
+                && stamp == self.last_wsl_db_stamp
+            {
+                return;
+            }
+            self.last_wsl_db_stamp = stamp;
+        }
         let Ok(row) = read_summary_title(summaries_db, conversation_id) else {
+            if is_wsl_db {
+                self.last_wsl_db_stamp = None;
+            }
             return;
         };
         let snapshot = osc_tracker
@@ -667,6 +730,10 @@ impl SummaryTitleSync {
                 modified_at: row.last_modified_time,
                 osc_seq_at_apply: osc_seq,
             });
+        } else if is_wsl_db {
+            // Transient Runner DB write failure must retry on the next poll
+            // even if Antigravity's WSL summary DB stamp did not change (#988).
+            self.last_wsl_db_stamp = None;
         }
     }
 }
@@ -702,15 +769,84 @@ fn is_missing_last_modified_time_column(error: &rusqlite::Error) -> bool {
     }
 }
 
+const MAX_WSL_SQLITE_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Copies a WSL2-hosted SQLite database (plus optional `-wal` sidecar, omitting
+/// `-shm`) into a local temporary directory so Windows `rusqlite` never holds
+/// Win32 byte-range locks or maps `-shm` across 9P against a live Linux WAL
+/// writer (#988).
+fn snapshot_wsl_sqlite(path: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_WSL_SQLITE_SNAPSHOT_BYTES {
+        return Err(std::io::Error::other(format!(
+            "WSL SQLite summary DB exceeds {} MB snapshot ceiling",
+            MAX_WSL_SQLITE_SNAPSHOT_BYTES / (1024 * 1024)
+        )));
+    }
+    let dir = tempfile::tempdir()?;
+    let file_name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("conversation_summaries.db"));
+    let local_db = dir.path().join(file_name);
+    std::fs::copy(path, &local_db)?;
+    let mut wal_src = path.as_os_str().to_os_string();
+    wal_src.push("-wal");
+    let wal_src = PathBuf::from(wal_src);
+    match std::fs::metadata(&wal_src) {
+        Ok(wal_meta) if wal_meta.is_file() => {
+            if wal_meta.len() > MAX_WSL_SQLITE_SNAPSHOT_BYTES {
+                return Err(std::io::Error::other(format!(
+                    "WSL SQLite summary WAL exceeds {} MB snapshot ceiling",
+                    MAX_WSL_SQLITE_SNAPSHOT_BYTES / (1024 * 1024)
+                )));
+            }
+            let mut wal_dst = local_db.as_os_str().to_os_string();
+            wal_dst.push("-wal");
+            std::fs::copy(&wal_src, PathBuf::from(wal_dst))?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok((dir, local_db))
+}
+
 fn read_summary_title(path: &Path, conversation_id: &str) -> rusqlite::Result<Option<SummaryRow>> {
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let is_wsl_unc = runner_core::wsl_paths::parse_wsl_unc(&path.to_string_lossy()).is_some();
+    // Check distro liveness BEFORE any `std::fs` call on `\\wsl.localhost\…`
+    // so post-termination reads never cold-boot a stopped WSL2 distro over P9NP (#988).
+    if is_wsl_unc && !wsl_path_distro_running(path) {
+        return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+    }
     if matches!(path.try_exists(), Ok(false)) {
         return Ok(None);
     }
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let _snapshot_guard;
+    let (open_path, flags) = if is_wsl_unc {
+        match snapshot_wsl_sqlite(path) {
+            Ok((dir, local_db)) => {
+                _snapshot_guard = Some(dir);
+                // Open read-write on the private local copy so SQLite can
+                // recover any copied `-wal` into a local `-shm`, while
+                // `query_only` keeps all statements strictly read-only.
+                (
+                    local_db,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+            }
+            // Return `Err` (not `Ok(None)`) on transient 9P snapshot failure so
+            // launch baseline protection sets `pending_baseline = true` (#988).
+            Err(_) => return Err(rusqlite::Error::InvalidPath(path.to_path_buf())),
+        }
+    } else {
+        _snapshot_guard = None;
+        (
+            path.to_path_buf(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    };
+    let conn = Connection::open_with_flags(&open_path, flags)?;
     let _ = conn.busy_timeout(Duration::from_millis(50));
     let _ = conn.pragma_update(None, "query_only", true);
     match conn

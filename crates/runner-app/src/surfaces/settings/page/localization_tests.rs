@@ -386,6 +386,7 @@ fn open_archive_confirmation_follows_the_other_window_language() {
                     title: None,
                     live_title: None,
                     cwd: None,
+                    execution_target: Default::default(),
                     started_at: None,
                     stopped_at: None,
                     resumable: false,

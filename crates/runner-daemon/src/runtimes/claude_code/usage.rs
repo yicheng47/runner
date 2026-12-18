@@ -241,7 +241,10 @@ pub(crate) fn fetch_account(
     fetch_token(env, parse_credentials(&bytes)?)
 }
 
-fn fetch_token(env: &LoginShellEnv, token: String) -> Result<Vec<UsageWindow>, UnavailableReason> {
+pub(crate) fn fetch_token(
+    env: &LoginShellEnv,
+    token: String,
+) -> Result<Vec<UsageWindow>, UnavailableReason> {
     let client = http_client(env).map_err(|_| UnavailableReason::ClaudeUnreachable)?;
     let request = client
         .get("https://api.anthropic.com/api/oauth/usage")

@@ -78,6 +78,9 @@ pub enum Error {
     #[error(transparent)]
     RuntimeVersionGate(#[from] runner_core::protocol::runtime::RuntimeVersionGate),
 
+    #[error("{0}")]
+    Wsl(String),
+
     #[error("{message}")]
     RoleRejected {
         kind: RoleRejection,
@@ -101,12 +104,14 @@ impl Error {
             Self::RuntimeVersionGate(_)
             | Self::PathUnavailable { .. }
             | Self::GitTimeout { .. } => self,
+            Self::Wsl(msg) => Self::Wsl(format!("{context}: {msg}")),
             error => Self::msg(format!("{context}: {error}")),
         }
     }
 
     pub fn into_client_error(self) -> runner_core::protocol::ClientError {
         let message = self.to_string();
+        let wsl_settings_hint = matches!(self, Self::Wsl(_));
         let version_gate = match self {
             Self::RuntimeVersionGate(gate) => Some(gate),
             _ => None,
@@ -114,11 +119,16 @@ impl Error {
         runner_core::protocol::ClientError {
             message,
             version_gate,
+            wsl_settings_hint,
         }
     }
 
     pub fn msg(s: impl Into<String>) -> Self {
         Error::Msg(s.into())
+    }
+
+    pub fn wsl(s: impl Into<String>) -> Self {
+        Error::Wsl(s.into())
     }
 
     pub fn is_path_unavailable(&self) -> bool {
@@ -160,6 +170,7 @@ impl From<runner_core::protocol::ClientError> for Error {
     fn from(error: runner_core::protocol::ClientError) -> Self {
         match error.version_gate {
             Some(gate) => Self::RuntimeVersionGate(gate),
+            None if error.wsl_settings_hint => Self::Wsl(error.message),
             None => Self::msg(error.message),
         }
     }
