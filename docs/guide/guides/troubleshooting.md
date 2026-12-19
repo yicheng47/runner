@@ -98,3 +98,7 @@ Runner supports **OpenCode v2 (2.1.0 or newer)** and launches `opencode --standa
 ## An agent update needs attention
 
 **May be waiting for your input** is a guess based on a quiet installer prompt. Nothing opens automatically. Open the background task list and choose **Answer** to focus the installer terminal; **Hide**, Escape and the close button leave it running. A failed update offers **Retry** and **Show output**. If stopping an update breaks the executable, choose **Reinstall** on its retained task row.
+
+## An agent cannot use the microphone on macOS
+
+Runner does not request microphone access at startup or during ordinary text chats. When a local coding agent or terminal program running inside Runner starts a voice feature on macOS, macOS prompts for microphone access for **Runner**. Allow it to let local voice input reach the agent; if you previously declined it, re-enable **Runner** in **System Settings → Privacy & Security → Microphone** and restart the agent's voice session.

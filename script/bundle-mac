@@ -13,11 +13,14 @@ CHANNEL=""
 ARCH="arm64"
 DEV_MODE=false
 PRINT_MODE=""
+SIGN_BUNDLE_PATH=""
 BUILD_STAMP="${RUNNER_BUILD_STAMP:-}"
 BUILD_SHA="${RUNNER_BUILD_SHA:-}"
+ENTITLEMENTS_FILE="$ROOT_DIR/packaging/macos/entitlements.plist"
 
 usage() {
     echo "usage: $0 --channel nightly|preview-nightly|production [--arch arm64|x64] [--dev] [--stamp YYYYMMDD.HHMM] [--sha abc1234] [--print-version|--print-stamp|--print-plist]" >&2
+    echo "       $0 --sign-bundle <Runner.app> [--dev]" >&2
 }
 
 workspace_version() {
@@ -60,12 +63,144 @@ while [[ $# -gt 0 ]]; do
             PRINT_MODE="$1"
             shift
             ;;
+        --sign-bundle)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                usage
+                exit 1
+            fi
+            SIGN_BUNDLE_PATH="$2"
+            shift 2
+            ;;
         *)
             usage
             exit 1
             ;;
     esac
 done
+
+verify_signed_bundle() {
+    local app_bundle="$1"
+    local signing_identity="$2"
+    local entitlements_file="$3"
+
+    codesign --verify --deep --strict --verbose=2 "$app_bundle"
+
+    local mic_desc
+    if ! mic_desc="$(plutil -extract NSMicrophoneUsageDescription raw "$app_bundle/Contents/Info.plist" 2>/dev/null)" || [[ -z "${mic_desc//[[:space:]]/}" ]]; then
+        echo "error: Info.plist is missing NSMicrophoneUsageDescription: $app_bundle/Contents/Info.plist" >&2
+        exit 1
+    fi
+
+    local expected_json
+    expected_json="$(plutil -convert json -o - "$entitlements_file")"
+    local target
+    for target in "$app_bundle" "$app_bundle/Contents/MacOS/Runner"; do
+        local actual_xml actual_json
+        actual_xml="$(codesign -d --entitlements - --xml "$target" 2>/dev/null)"
+        if [[ -z "$actual_xml" ]]; then
+            echo "error: signed app is missing entitlements: $target" >&2
+            exit 1
+        fi
+        actual_json="$(printf '%s' "$actual_xml" | plutil -convert json -o - -)"
+        if [[ "$actual_json" != "$expected_json" ]]; then
+            echo "error: signed app entitlements mismatch on $target: got $actual_json, expected $expected_json" >&2
+            exit 1
+        fi
+    done
+
+    local cli_xml
+    cli_xml="$(codesign -d --entitlements - --xml "$app_bundle/Contents/MacOS/runner-agent-cli" 2>/dev/null)"
+    if [[ -n "$cli_xml" ]] && [[ "$(printf '%s' "$cli_xml" | plutil -convert json -o - -)" != "{}" ]]; then
+        echo "error: bundled CLI unexpectedly carries entitlements: $cli_xml" >&2
+        exit 1
+    fi
+
+    local sparkle_root="$app_bundle/Contents/Frameworks/Sparkle.framework/Versions/B"
+    for target in \
+        "$sparkle_root/XPCServices/Installer.xpc" \
+        "$sparkle_root/XPCServices/Downloader.xpc" \
+        "$sparkle_root/Autoupdate" \
+        "$sparkle_root/Updater.app" \
+        "$app_bundle/Contents/Frameworks/Sparkle.framework"; do
+        local sparkle_xml
+        sparkle_xml="$(codesign -d --entitlements - --xml "$target" 2>/dev/null)"
+        if [[ -n "$sparkle_xml" ]] && printf '%s' "$sparkle_xml" | plutil -extract 'com\.apple\.security\.device\.audio-input' raw - >/dev/null 2>&1; then
+            echo "error: Sparkle component unexpectedly carries com.apple.security.device.audio-input: $target" >&2
+            exit 1
+        fi
+    done
+
+    if [[ "$signing_identity" != "-" ]]; then
+        local runtime_re='flags=0x[0-9a-fA-F]+\([^)]*runtime[^)]*\)'
+        for target in \
+            "$app_bundle" \
+            "$app_bundle/Contents/MacOS/Runner" \
+            "$app_bundle/Contents/MacOS/runner-agent-cli" \
+            "$sparkle_root/XPCServices/Installer.xpc" \
+            "$sparkle_root/XPCServices/Downloader.xpc" \
+            "$sparkle_root/Autoupdate" \
+            "$sparkle_root/Updater.app" \
+            "$app_bundle/Contents/Frameworks/Sparkle.framework"; do
+            local info
+            info="$(codesign -dv "$target" 2>&1)"
+            if [[ ! "$info" =~ $runtime_re ]]; then
+                echo "error: hardened runtime flag missing on $target" >&2
+                exit 1
+            fi
+        done
+    fi
+}
+
+sign_app_bundle() {
+    local app_bundle="$1"
+    local signing_identity="$2"
+    local entitlements_file="$3"
+    local -a codesign_options
+
+    if [[ ! -d "$app_bundle" ]]; then
+        echo "error: app bundle not found: $app_bundle" >&2
+        exit 1
+    fi
+    if [[ ! -f "$entitlements_file" ]]; then
+        echo "error: entitlements plist not found: $entitlements_file" >&2
+        exit 1
+    fi
+    plutil -lint "$entitlements_file" >/dev/null
+    plutil -lint "$app_bundle/Contents/Info.plist" >/dev/null
+
+    if [[ "$signing_identity" == "-" ]]; then
+        codesign_options=(--timestamp=none)
+    else
+        codesign_options=(--options runtime --timestamp)
+    fi
+
+    local sparkle_root="$app_bundle/Contents/Frameworks/Sparkle.framework/Versions/B"
+    codesign --force "${codesign_options[@]}" --sign "$signing_identity" "$sparkle_root/XPCServices/Installer.xpc"
+    codesign --force "${codesign_options[@]}" --preserve-metadata=entitlements --sign "$signing_identity" "$sparkle_root/XPCServices/Downloader.xpc"
+    codesign --force "${codesign_options[@]}" --sign "$signing_identity" "$sparkle_root/Autoupdate"
+    codesign --force "${codesign_options[@]}" --sign "$signing_identity" "$sparkle_root/Updater.app"
+    codesign --force "${codesign_options[@]}" --sign "$signing_identity" "$app_bundle/Contents/Frameworks/Sparkle.framework"
+    # Sign the bundled CLI sidecar without extra entitlements before the outer bundle
+    # signs Contents/MacOS/Runner with the app entitlements and seals nested signatures.
+    codesign --force "${codesign_options[@]}" --sign "$signing_identity" "$app_bundle/Contents/MacOS/runner-agent-cli"
+    codesign --force "${codesign_options[@]}" --entitlements "$entitlements_file" --sign "$signing_identity" "$app_bundle"
+
+    verify_signed_bundle "$app_bundle" "$signing_identity" "$entitlements_file"
+}
+
+if [[ -n "$SIGN_BUNDLE_PATH" ]]; then
+    if [[ -n "$PRINT_MODE" || -n "$CHANNEL" ]]; then
+        usage
+        exit 1
+    fi
+    SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
+    if [[ "$DEV_MODE" == false && "$SIGNING_IDENTITY" == "-" ]]; then
+        echo "error: APPLE_SIGNING_IDENTITY is required for a release bundle" >&2
+        exit 1
+    fi
+    sign_app_bundle "$SIGN_BUNDLE_PATH" "$SIGNING_IDENTITY" "$ENTITLEMENTS_FILE"
+    exit 0
+fi
 
 VERSION="$(workspace_version)"
 if [[ -z "$VERSION" ]]; then
@@ -199,6 +334,8 @@ write_plist() {
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Runner connects directly to your paired computers and phones on the same local network.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Runner allows local coding agents and terminal programs to access your microphone when you use voice features.</string>
     <key>SUAllowsAutomaticUpdates</key>
     <false/>
     <key>SUAutomaticallyUpdate</key>
@@ -309,23 +446,7 @@ if [[ "$DEV_MODE" == false && "$SIGNING_IDENTITY" == "-" ]]; then
     echo "error: APPLE_SIGNING_IDENTITY is required for a release bundle" >&2
     exit 1
 fi
-if [[ "$SIGNING_IDENTITY" == "-" ]]; then
-    CODESIGN_OPTIONS=(--timestamp=none)
-else
-    CODESIGN_OPTIONS=(--options runtime --timestamp)
-fi
-SPARKLE_ROOT="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework/Versions/B"
-codesign --force "${CODESIGN_OPTIONS[@]}" --sign "$SIGNING_IDENTITY" "$SPARKLE_ROOT/XPCServices/Installer.xpc"
-codesign --force "${CODESIGN_OPTIONS[@]}" --preserve-metadata=entitlements --sign "$SIGNING_IDENTITY" "$SPARKLE_ROOT/XPCServices/Downloader.xpc"
-codesign --force "${CODESIGN_OPTIONS[@]}" --sign "$SIGNING_IDENTITY" "$SPARKLE_ROOT/Autoupdate"
-codesign --force "${CODESIGN_OPTIONS[@]}" --sign "$SIGNING_IDENTITY" "$SPARKLE_ROOT/Updater.app"
-codesign --force "${CODESIGN_OPTIONS[@]}" --sign "$SIGNING_IDENTITY" "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
-# Sign sidecars first so the enclosing bundle seals their final signatures.
-for binary in runner-agent-cli Runner; do
-    codesign --force "${CODESIGN_OPTIONS[@]}" --sign "$SIGNING_IDENTITY" "$APP_BUNDLE/Contents/MacOS/$binary"
-done
-codesign --force "${CODESIGN_OPTIONS[@]}" --sign "$SIGNING_IDENTITY" "$APP_BUNDLE"
-codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+sign_app_bundle "$APP_BUNDLE" "$SIGNING_IDENTITY" "$ENTITLEMENTS_FILE"
 
 if [[ "$DEV_MODE" == true ]]; then
     printf 'Bundled signed local %s %s %s at %s\n' "$ARCH" "$APP_NAME" "$SHORT_VERSION" "$APP_BUNDLE"
