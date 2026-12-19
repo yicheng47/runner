@@ -163,7 +163,7 @@ impl MissionWorkspace {
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+            .rounded(rems(runner_app::theme::panel_corner_radius() / 16.))
             .border(island_hairline)
             .border_color(runner_app::ui::work_card::island_border_color(
                 !drawer_focused,
@@ -228,7 +228,7 @@ impl MissionWorkspace {
                             .flex_none()
                             .flex()
                             .flex_col()
-                            .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
+                            .rounded(rems(runner_app::theme::panel_corner_radius() / 16.))
                             .border(island_hairline)
                             .border_color(runner_app::ui::work_card::island_border_color(
                                 drawer_focused,

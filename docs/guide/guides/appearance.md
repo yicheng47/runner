@@ -27,6 +27,10 @@ On macOS, **Window material** offers **Glass** and **Solid**. Glass adds depth t
 
 Windows uses Solid and does not show the macOS material selector.
 
+## Panel corners
+
+**Settings → Appearance → Panel corner radius** sets the corner radius of the main panels — the conversation, settings and sidebar panels — in steps of 0, 4, 8, 10 (the default), 12 or 16 px. Choose **0 px** for square corners. The change applies immediately to all open windows and is remembered after relaunch. Smaller controls such as buttons and inputs keep their own rounding.
+
 ## Size and terminal text
 
 **Settings → General → App zoom** scales the application controls. Use **⌘+** / **Ctrl++** to zoom in, **⌘−** / **Ctrl+−** to zoom out, and **⌘0** / **Ctrl+0** to reset.

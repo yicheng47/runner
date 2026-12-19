@@ -307,6 +307,25 @@ fn zoom_values_snap_and_nudge_within_the_shipped_domain() {
 }
 
 #[test]
+fn panel_corner_radius_values_snap_and_nudge_within_the_shipped_domain() {
+    assert_eq!(AppSettings::default().panel_corner_radius, 10.);
+    assert_eq!(normalize_panel_corner_radius(9.), 8.);
+    assert_eq!(normalize_panel_corner_radius(9.1), 10.);
+    assert_eq!(normalize_panel_corner_radius(99.), 16.);
+    assert_eq!(normalize_panel_corner_radius(1.), 0.);
+    assert_eq!(normalize_panel_corner_radius(0.), 0.);
+    assert_eq!(normalize_panel_corner_radius(-1.), 10.);
+    assert_eq!(normalize_panel_corner_radius(f32::NAN), 10.);
+    assert_eq!(nudge_panel_corner_radius(10., 1), 12.);
+    assert_eq!(nudge_panel_corner_radius(10., -1), 8.);
+    assert_eq!(nudge_panel_corner_radius(0., -1), 0.);
+    assert_eq!(nudge_panel_corner_radius(16., 1), 16.);
+    assert_eq!(nudge_panel_corner_radius(4., 0), 10.);
+    let old: AppSettings = serde_json::from_str(r#"{"appZoom":1.2}"#).unwrap();
+    assert_eq!(old.panel_corner_radius, 10.);
+}
+
+#[test]
 fn sidebar_width_and_collapse_round_trip() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("ui-settings.json");

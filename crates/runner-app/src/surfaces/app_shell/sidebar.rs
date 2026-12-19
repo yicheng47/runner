@@ -143,8 +143,12 @@ impl NativeRoot {
                 .absolute()
                 .left_0()
                 .top_0()
-                .rounded_tr(px(12. * self.settings(cx).app_zoom))
-                .rounded_br(px(12. * self.settings(cx).app_zoom))
+                .rounded_tr(px(
+                    self.settings(cx).panel_corner_radius * self.settings(cx).app_zoom
+                ))
+                .rounded_br(px(
+                    self.settings(cx).panel_corner_radius * self.settings(cx).app_zoom
+                ))
                 .shadow_2xl()
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     if !*hovered && this.front_page_sidebar_collapsed() {
