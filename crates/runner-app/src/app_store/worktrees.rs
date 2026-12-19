@@ -161,6 +161,11 @@ impl WorktreeScheduler {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        self.total_in_flight == 0 && self.queued_domains.is_empty()
+    }
 }
 
 /// Runs a blocking worktree/filesystem RPC on a dedicated short-lived OS thread

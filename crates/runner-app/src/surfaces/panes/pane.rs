@@ -1037,55 +1037,63 @@ impl NativeRoot {
             ),
             None => card.child(header).child(body_wrap),
         };
-        card.children(preview.map(|side| {
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    window.paint_quad(quad(
-                        drop_preview(bounds, side),
-                        px(0.),
-                        theme::with_alpha(theme::accent(), 0.12),
-                        px(1.),
-                        theme::accent(),
-                        BorderStyle::Solid,
-                    ));
+        let element = card
+            .children(preview.map(|side| {
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        window.paint_quad(quad(
+                            drop_preview(bounds, side),
+                            px(0.),
+                            theme::with_alpha(theme::accent(), 0.12),
+                            px(1.),
+                            theme::accent(),
+                            BorderStyle::Solid,
+                        ));
+                    },
+                )
+                .absolute()
+                .inset_0()
+            }))
+            .on_drag_move::<PaneDrag>(cx.listener(
+                move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    let next = if event.bounds.contains(&event.event.position) {
+                        let side = drop_side(event.bounds, event.event.position);
+                        (drag.tab_id == drop_key.tab_id
+                            && drag.pane_id != drop_key.pane_id
+                            && drop_allowed(
+                                Some(event.bounds.size),
+                                side,
+                                this.settings(cx).app_zoom,
+                            ))
+                        .then(|| (drop_key.clone(), side))
+                    } else if this.panes.is_drop_target(&drop_key) {
+                        None
+                    } else {
+                        return;
+                    };
+                    if this.panes.update_drop_target(next) {
+                        cx.notify();
+                    }
                 },
+            ))
+            .on_drop(cx.listener(|this, drag: &PaneDrag, window, cx| {
+                this.apply_pane_drop(drag, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if let Some(session_id) = pane_session_for_focus.as_deref() {
+                        this.focus_terminal(&pane_id_for_focus, session_id, window, cx);
+                    } else {
+                        this.focus_pane(&pane_id_for_focus, cx);
+                    }
+                }),
             )
-            .absolute()
-            .inset_0()
-        }))
-        .on_drag_move::<PaneDrag>(cx.listener(
-            move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
-                let drag = event.drag(cx);
-                let next = if event.bounds.contains(&event.event.position) {
-                    let side = drop_side(event.bounds, event.event.position);
-                    (drag.tab_id == drop_key.tab_id
-                        && drag.pane_id != drop_key.pane_id
-                        && drop_allowed(Some(event.bounds.size), side, this.settings(cx).app_zoom))
-                    .then(|| (drop_key.clone(), side))
-                } else if this.panes.is_drop_target(&drop_key) {
-                    None
-                } else {
-                    return;
-                };
-                if this.panes.update_drop_target(next) {
-                    cx.notify();
-                }
-            },
-        ))
-        .on_drop(cx.listener(|this, drag: &PaneDrag, window, cx| {
-            this.apply_pane_drop(drag, window, cx);
-        }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
-                if let Some(session_id) = pane_session_for_focus.as_deref() {
-                    this.focus_terminal(&pane_id_for_focus, session_id, window, cx);
-                } else {
-                    this.focus_pane(&pane_id_for_focus, cx);
-                }
-            }),
-        )
-        .into_any_element()
+            .into_any_element();
+        #[cfg(test)]
+        let element = crate::render_counts::probe_layout(format!("pane:{}", leaf.id), element);
+        element
     }
 }

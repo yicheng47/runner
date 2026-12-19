@@ -2,6 +2,8 @@ use super::*;
 
 impl NativeRoot {
     pub(crate) fn handle_app_store_update(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        crate::render_counts::count_render("wake:root-store", cx);
         let _turn = crate::stall_watchdog::enter_turn("root.store_update");
         self.app_store
             .update(cx, |store, store_cx| store.sync_usage_to_daemon(store_cx));

@@ -631,8 +631,10 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         #[cfg(test)]
-        crate::render_counts::count_render(&format!("sidebar-row:{}", row.node().id), cx);
-        match row {
+        let row_key = format!("sidebar-row:{}", row.node().id);
+        #[cfg(test)]
+        crate::render_counts::count_render(&row_key, cx);
+        let element = match row {
             SidebarRow::Tab {
                 node,
                 layout,
@@ -666,6 +668,9 @@ impl Sidebar {
                 None,
                 cx,
             ),
-        }
+        };
+        #[cfg(test)]
+        let element = crate::render_counts::probe_layout(row_key, element);
+        element
     }
 }

@@ -5,6 +5,10 @@ mod test_support;
 #[cfg(test)]
 mod theme_snapshot;
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod bench_support;
+
 actions!(runner_app_ui, [Copy, Cut, Paste, Redo, SelectAll, Undo]);
 
 pub mod appearance;

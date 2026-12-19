@@ -6,6 +6,8 @@ Use these documents to select checks and preserve their evidence. [Test Scope](.
 | --- | --- |
 | [regression/README.md](regression/README.md) | Maintained live cases for the current product, with stable IDs, applicability and evidence requirements. |
 | [full-smoke-test.md](full-smoke-test.md) | Execution procedure: candidate identity, development-app isolation, native control, bounded fixtures and cleanup. |
+| [performance-benchmarks.md](performance-benchmarks.md) | Cargo benchmark commands, deterministic UI work-count tests, isolated macOS `make perf` harness, repeatability rules, and manual Windows baseline procedure. |
+| [perf-baselines.md](perf-baselines.md) | Per-release live performance baseline summary across macOS and Windows. |
 | [runs/](runs/) | Results for a particular candidate, platform and attempt. Feature/bug QA runs use `<issue>-<slug>-<platform>.md`; full smoke and release runs use `YYYY-MM-DD-<platform>.md` (`mac`, `win`, `linux` or `both`); existing filenames remain stable. |
 | [archive/](archive/) | Historical feature validation, investigations and earlier smoke records, including failed and unverified checks. |
 | This directory | Feature-specific validation plans or records while their work is active or awaiting a release sweep. |

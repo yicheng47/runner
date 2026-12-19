@@ -40,6 +40,8 @@ impl TerminalViewport {
         {
             subscriptions.push(cx.subscribe(&updates, |this, _, id: &String, cx| {
                 if id == this.element.session.session_id() {
+                    #[cfg(test)]
+                    crate::render_counts::count_render(&format!("wake:terminal-viewport:{id}"), cx);
                     cx.notify();
                 }
             }));
@@ -49,7 +51,14 @@ impl TerminalViewport {
 }
 
 impl Render for TerminalViewport {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::render_counts::count_render(
+            &format!("terminal-viewport:{}", self.element.session.session_id()),
+            cx,
+        );
+        #[cfg(not(test))]
+        let _ = cx;
         self.element.clone()
     }
 }

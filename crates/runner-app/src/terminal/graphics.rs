@@ -89,7 +89,7 @@ pub(crate) struct PaintedImage {
     /// image ID, drawn in the same paint pass if the replacement `paint_image`
     /// call fails so the frame never blanks.
     pub(crate) fallback: Option<PaintedFallback>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) is_fallback: bool,
 }
 
@@ -793,7 +793,7 @@ impl TextureStore {
                     image_bounds,
                     image,
                     fallback,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     is_fallback: chosen_gen != placement.image_generation,
                 });
             }
@@ -1244,7 +1244,7 @@ impl MirrorGraphicsObserver for TextureStore {
                 if let Some(hook) = &decode_hook {
                     hook(key);
                 }
-                #[cfg(all(test, unix))]
+                #[cfg(all(unix, any(test, feature = "test-support")))]
                 runner_core::protocol::terminal::graphics_bench::mark("decode", k.generation);
                 let decoded = fetch_pixels(k.image_id).and_then(|pixels| {
                     let (w, h) = (pixels.width, pixels.height);
@@ -1710,18 +1710,18 @@ pub(crate) fn paint_band(
     pane_bounds: Bounds<Pixels>,
     window: &mut Window,
     #[cfg(test)] store: &TextureStore,
-    #[cfg(test)] cx: &mut App,
+    #[cfg(any(test, feature = "test-support"))] cx: &mut App,
     outcomes: &mut Vec<PaintOutcome>,
 ) {
     let _ = band_index;
     if band.is_empty() {
         return;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let mut trace_events: Vec<PaintEvent> = Vec::new();
     #[cfg(test)]
     let mut lifecycle_events: Vec<LifecycleEvent> = Vec::new();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let win_handle = window.window_handle();
 
     let try_paint = |window: &mut Window,
@@ -1818,7 +1818,7 @@ pub(crate) fn paint_band(
                     image: drawn_image,
                     ok,
                 });
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 if ok {
                     #[cfg(unix)]
                     runner_core::protocol::terminal::graphics_bench::mark("paint", drawn_gen);
@@ -1833,6 +1833,7 @@ pub(crate) fn paint_band(
                         image_bounds: drawn_bounds,
                         is_fallback: item.is_fallback || used_in_pass_fallback,
                     });
+                    #[cfg(test)]
                     lifecycle_events.push(LifecycleEvent::Painted {
                         window: win_handle,
                         image_id: item.image_id,
@@ -1844,18 +1845,20 @@ pub(crate) fn paint_band(
         },
     );
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         for ev in trace_events {
             record_paint_event(ev, cx);
         }
+        #[cfg(test)]
         for ev in lifecycle_events {
             record_lifecycle_event(ev, cx);
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PaintEvent {
     PaneBackground,
@@ -1890,11 +1893,11 @@ pub(crate) enum LifecycleEvent {
     },
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct PaintTrace(Vec<PaintEvent>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Global for PaintTrace {}
 
 #[cfg(test)]
@@ -1904,13 +1907,14 @@ struct LifecycleTrace(Vec<LifecycleEvent>);
 #[cfg(test)]
 impl Global for LifecycleTrace {}
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn enable_paint_trace(cx: &mut App) {
     cx.set_global(PaintTrace::default());
+    #[cfg(test)]
     cx.set_global(LifecycleTrace::default());
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn take_paint_trace(cx: &mut App) -> Vec<PaintEvent> {
     if cx.has_global::<PaintTrace>() {
         std::mem::take(&mut cx.global_mut::<PaintTrace>().0)
@@ -1928,7 +1932,7 @@ pub(crate) fn take_lifecycle_trace(cx: &mut App) -> Vec<LifecycleEvent> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn record_paint_event(event: PaintEvent, cx: &mut App) {
     if cx.has_global::<PaintTrace>() {
         let trace = &mut cx.global_mut::<PaintTrace>().0;

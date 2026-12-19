@@ -81,7 +81,7 @@ After phase 2, the connection's input thread still makes the tracker update wait
 
 ## Implementation Phases
 
-0. **Measure.** Extend `socket_terminal_benchmark` (`crates/runner-cli/tests/daemon_process.rs:1315`, real daemon socket, `#[cfg(unix)]`) with a contended run: four sessions printing bounded continuous output while 2,000 single-character echoes are timed in a fifth. Report echo p50, p99 and maximum, the burst throughput, and the number of `Resync` frames the mirrors received. Add the same run over the Windows named pipe. Record a baseline from `main` on macOS and on the Windows PC in `docs/tests/runs/818-terminal-round-trips-both.md`.
+0. **Measure.** Extend `socket_terminal` (`crates/runner-cli/benches/socket_terminal.rs`, run via `cargo bench -p runner-cli --bench socket_terminal`, real daemon socket, `#[cfg(unix)]`) with a contended run: four sessions printing bounded continuous output while 2,000 single-character echoes are timed in a fifth. Report echo p50, p99 and maximum, the burst throughput, and the number of `Resync` frames the mirrors received. Add the same run over the Windows named pipe. Record a baseline from `main` on macOS and on the Windows PC in `docs/tests/runs/818-terminal-round-trips-both.md`.
 1. **Output.** Raise the cwd change event and drop the per-frame refresh. Rerun phase 0.
 2. **Typing.** Add `INPUT_EVENT` and `typed_input` and route the frame to the input thread. Rerun phase 0.
 3. **Session-local observation**, only if phase 2's contended run shows typing in a quiet session slowed by a streaming one. Otherwise record the numbers that justify skipping it and leave it out.
