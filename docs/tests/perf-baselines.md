@@ -8,11 +8,11 @@ Historical Cargo microbenchmark numbers from earlier investigations are not univ
 
 | Release / candidate | Commit | Profile / artifact | Host & OS | Status | Run record |
 | --- | --- | --- | --- | --- | --- |
-| `v0.13.3` (pre–Liquid Glass reference) | `14e96704` | Release DMG (`Runner-0.13.3-arm64.dmg`) | Pending initial QA run | Pending | Pending (`docs/tests/runs/831-performance-benchmarks-mac.md`) |
-| `#831` baseline candidate (`v0.22.1`) | Pending final QA SHA | Release (`make perf`) | Pending initial QA run | Pending | Pending (`docs/tests/runs/831-performance-benchmarks-mac.md`) |
+| `v0.13.3` (pre–Liquid Glass reference) | `14e96704` | Release DMG (`Runner-0.13.3-arm64.dmg`) | M3 Ultra, macOS 26.6.2 (25G83) | Blocked. The isolated window passed startup foreground verification on the reviewed retry but did not report the Idle shell as visible. | [macOS QA record](runs/831-performance-benchmarks-mac.md#v0133-retry) |
+| `#831` baseline candidate (`v0.22.1`) | `5cfb7b79` | Release (`make perf`) | M3 Ultra, macOS 26.6.2 (25G83) | Measured twice. All 20 comparable metrics met repeatability limits. 20 metrics were excluded where a capture or percentile was unavailable. | [macOS QA record](runs/831-performance-benchmarks-mac.md#reviewed-retry-on-5cfb7b79) |
 
 ## Windows baselines
 
 | Release / candidate | Commit | Profile / artifact | Host & OS | Status | Run record |
 | --- | --- | --- | --- | --- | --- |
-| `#831` baseline candidate (`v0.22.1`) | Pending | Manual Windows procedure | Not yet run on Windows host | Unrun gap | Pending Windows host run |
+| `#831` baseline candidate (`v0.22.1`) | `5cfb7b79` | Manual Windows procedure | Windows host unavailable in this run | Unrun | [macOS QA record](runs/831-performance-benchmarks-mac.md#windows) |
