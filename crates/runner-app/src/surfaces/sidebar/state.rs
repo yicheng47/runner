@@ -123,6 +123,8 @@ impl Sidebar {
     }
 
     fn handle_store_update(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        crate::render_counts::count_render("wake:sidebar-store", cx);
         if self.front_page.is_remote() {
             let views = self.app_store.read(cx).settings.sidebar.views.clone();
             if let Some(remote) = self.remote_settings.as_mut() {

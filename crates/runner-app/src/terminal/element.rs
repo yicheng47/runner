@@ -1788,6 +1788,11 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
+        #[cfg(test)]
+        crate::render_counts::count_render(
+            &format!("layout:terminal:{}", self.session.session_id()),
+            cx,
+        );
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.size.height = relative(1.).into();
@@ -2702,11 +2707,16 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        #[cfg(test)]
+        crate::render_counts::count_render(
+            &format!("paint:terminal:{}", self.session.session_id()),
+            cx,
+        );
         let grid = prepaint.grid;
         let font_size = px(self.style.font_size);
         let pane_bg = to_hsla(prepaint.pane_background, 1.);
         window.paint_quad(fill(bounds, pane_bg));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         super::graphics::record_paint_event(super::graphics::PaintEvent::PaneBackground, cx);
         let total_images = prepaint.image_bands[0].len()
             + prepaint.image_bands[1].len()
@@ -2719,14 +2729,14 @@ impl Element for TerminalElement {
             window,
             #[cfg(test)]
             &prepaint.texture_store,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             cx,
             &mut paint_outcomes,
         );
         for (quad_bounds, color) in &prepaint.backgrounds {
             window.paint_quad(fill(*quad_bounds, *color));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if !prepaint.backgrounds.is_empty() {
             super::graphics::record_paint_event(super::graphics::PaintEvent::CellBackgrounds, cx);
         }
@@ -2751,7 +2761,7 @@ impl Element for TerminalElement {
         for quad_bounds in &prepaint.selections {
             window.paint_quad(fill(*quad_bounds, selection_color));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if !prepaint.selections.is_empty() {
             super::graphics::record_paint_event(super::graphics::PaintEvent::Selections, cx);
         }
@@ -2762,7 +2772,7 @@ impl Element for TerminalElement {
             window,
             #[cfg(test)]
             &prepaint.texture_store,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             cx,
             &mut paint_outcomes,
         );
@@ -2774,6 +2784,12 @@ impl Element for TerminalElement {
             || !prepaint.underlines.is_empty()
             || !prepaint.strikethroughs.is_empty();
         if has_text {
+            #[cfg(test)]
+            crate::render_counts::record_painted_text(
+                self.session.session_id(),
+                prepaint.ascii_spans.iter().map(|span| span.text.as_str()),
+                cx,
+            );
             window.paint_layer(|window| {
                 for span in &prepaint.ascii_spans {
                     paint_ascii_span(span, grid, font_size, window);
@@ -2793,7 +2809,7 @@ impl Element for TerminalElement {
                 }
             });
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if has_text || !prepaint.procedural.is_empty() {
             super::graphics::record_paint_event(super::graphics::PaintEvent::Text, cx);
         }
@@ -2804,7 +2820,7 @@ impl Element for TerminalElement {
             window,
             #[cfg(test)]
             &prepaint.texture_store,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             cx,
             &mut paint_outcomes,
         );
@@ -2831,7 +2847,7 @@ impl Element for TerminalElement {
             cx,
         );
         if let Some(marked) = &prepaint.marked_text {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             super::graphics::record_paint_event(super::graphics::PaintEvent::CursorOrIme, cx);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 window.paint_quad(fill(marked.quad_bounds, marked.background));
@@ -2845,7 +2861,7 @@ impl Element for TerminalElement {
                 );
             });
         } else if let Some((cursor_bounds, shape)) = prepaint.cursor {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             super::graphics::record_paint_event(super::graphics::PaintEvent::CursorOrIme, cx);
             let focused = self.focus_handle.is_focused(window);
             let color = to_hsla(self.style.palette.cursor, if focused { 1. } else { 0.5 });
@@ -7683,675 +7699,6 @@ mod tests {
             runner_app::terminal_resize::SizePushVerdict::Push(s2),
             "scale-only change must push resize even when cols/rows stay identical"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "manual paired two-process Kitty transport benchmark"]
-    fn kitty_transport_end_to_end_benchmark() {
-        use std::collections::HashSet;
-        use std::io::Write as _;
-        use std::path::{Path, PathBuf};
-        use std::process::Command;
-        use std::time::{Duration, Instant};
-
-        use base64::engine::general_purpose::STANDARD;
-        use base64::Engine as _;
-        use runner_core::app_paths::IpcEndpoint;
-        use runner_core::protocol::socket::SocketTransport;
-        use runner_core::protocol::terminal::{graphics_bench as bench, TerminalFrame};
-        use runner_core::protocol::wire;
-        use runner_terminal::kitty::transport::{current_process_metrics, write_shm_object};
-
-        use super::super::graphics::{
-            enable_paint_trace, take_paint_trace, PaintEvent, TerminalTextureCache,
-        };
-
-        let hz: usize = std::env::var("RUNNER_KITTY_BENCH_HZ")
-            .unwrap_or("30".into())
-            .parse()
-            .unwrap();
-        let (width, height, warmup, frames) = if hz == 30 {
-            (1648, 1200, 0, 90)
-        } else {
-            (1600, 1080, hz, 10 * hz)
-        };
-        let total = warmup + frames;
-        let frame_bytes = width * height * 4;
-        let cadence = Duration::from_secs_f64(1.0 / hz as f64);
-        const LOGICAL_WIDTH: f32 = 824.0;
-        const LOGICAL_HEIGHT: f32 = 600.0;
-        const SCALE_FACTOR: f32 = 2.0;
-        struct BenchPaneHost {
-            pane: WheelPane,
-        }
-        impl Render for BenchPaneHost {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let style = TerminalStyle {
-                    palette: runner_terminal::palette::RUNNER,
-                    font: crate::app_settings::AppSettings::default()
-                        .terminal_font_family
-                        .font(cx),
-                    font_size: 14.,
-                    app_zoom: 1.,
-                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
-                    icon_font: None,
-                    copy_on_select: false,
-                };
-                div()
-                    .w(px(LOGICAL_WIDTH))
-                    .h(px(LOGICAL_HEIGHT))
-                    .child(TerminalElement::new(
-                        Arc::clone(&self.pane.terminal),
-                        self.pane.interaction.clone(),
-                        self.pane.input.clone(),
-                        self.pane.focus.clone(),
-                        true,
-                        true,
-                        style,
-                    ))
-            }
-        }
-
-        fn parse_kv(line: &str, key: &str) -> String {
-            line.split_whitespace()
-                .find_map(|tok| tok.strip_prefix(&format!("{key}=")))
-                .unwrap_or_else(|| panic!("missing key {key} in {line:?}"))
-                .to_owned()
-        }
-
-        fn report(dir: &Path, hz: usize) {
-            let mut samples = Vec::new();
-            for path in ["daemon.json", "app.json"] {
-                samples.extend(
-                    serde_json::from_slice::<Vec<bench::Sample>>(
-                        &std::fs::read(dir.join(path)).unwrap(),
-                    )
-                    .unwrap(),
-                );
-            }
-            let stage = |key: &str| {
-                samples
-                    .iter()
-                    .filter(move |(s, _, _)| s == key)
-                    .map(|(_, v, t)| (*v, *t))
-                    .collect::<Vec<_>>()
-            };
-            let table = |key| stage(key).into_iter().collect::<HashMap<_, _>>();
-            let (producer, ingest, route, socket, mirror, prepare, prepared) = (
-                table("producer"),
-                table("ingest"),
-                table("route"),
-                table("socket"),
-                table("mirror"),
-                table("prepare"),
-                table("prepared"),
-            );
-            let mut paints = HashMap::new();
-            for (generation, ns) in stage("paint") {
-                paints.entry(generation).or_insert(ns);
-            }
-            let warmup = if hz == 30 { 0 } else { hz as u64 };
-            let mut timings = [const { Vec::new() }; 9];
-            let markers = table("marker");
-            let mut steady = 0;
-            let mut final_delay = None;
-            for ((seq, _), (generation, published)) in
-                stage("prepare").into_iter().zip(stage("publish"))
-            {
-                let Some(&frame) = markers.get(&seq) else {
-                    continue;
-                };
-                if frame < warmup {
-                    continue;
-                }
-                let Some(&paint) = paints.get(&generation) else {
-                    continue;
-                };
-                let ts = [
-                    producer[&frame],
-                    ingest[&seq],
-                    route[&seq],
-                    socket[&seq],
-                    mirror[&seq],
-                    prepare[&seq],
-                    prepared[&seq],
-                    published,
-                    paint,
-                ];
-                for (times, window) in timings.iter_mut().zip(ts.windows(2)) {
-                    times.push(window[1].checked_sub(window[0]).unwrap());
-                }
-                timings[8].push(paint - ts[0]);
-                steady += 1;
-                if frame as usize == producer.len() - 1 {
-                    final_delay = Some(paint - ts[0]);
-                }
-            }
-            assert!(final_delay.is_some(), "final generation never painted");
-            let depth = |name| stage(name).iter().map(|s| s.0).max().unwrap_or_default();
-            let files = stage("file");
-            let resyncs = stage("resync").len();
-            let decodes = stage("decode").len();
-            println!("BENCH_TRACE hz={hz} warmup={warmup} steady_paints={steady} final_ms={:.3} preparations={decodes} per_paint={:.3} daemon_q={} mailbox_q={} resyncs={resyncs} files={} file_bytes={}",final_delay.unwrap() as f64/1e6,decodes as f64/paints.len() as f64,depth("daemon_queue"),depth("mailbox"),files.len(),files.iter().map(|s|s.0).sum::<u64>());
-            assert_eq!(resyncs, 0);
-            assert!(files.is_empty());
-            for (name, mut samples) in [
-                "ingest",
-                "route",
-                "socket",
-                "mirror_queue",
-                "mirror_vt",
-                "texture",
-                "publish",
-                "paint",
-                "total",
-            ]
-            .into_iter()
-            .zip(timings)
-            {
-                samples.sort_unstable();
-                let pct = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1] as f64 / 1e6;
-                println!(
-                    "BENCH_STAGE {name} p50_ms={:.3} p95_ms={:.3}",
-                    pct(50),
-                    pct(95)
-                );
-            }
-        }
-
-        match std::env::var("RUNNER_KITTY_BENCH_ROLE").as_deref() {
-            Ok("daemon") => {
-                let dir = PathBuf::from(std::env::var("RUNNER_KITTY_BENCH_DIR").unwrap());
-                let mode_str = std::env::var("RUNNER_KITTY_BENCH_MODE").unwrap();
-                let subs: usize = std::env::var("RUNNER_KITTY_BENCH_SUBS")
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let runtime = Arc::new(RecordingRuntime::default());
-                let core = test_core(&dir, Arc::clone(&runtime));
-                let role = probe_role(&core);
-                let spawned = core
-                    .sessions
-                    .spawn_direct(
-                        &role,
-                        runner_daemon::session::DirectLaunch {
-                            cwd: Some(dir.to_str().unwrap().into()),
-                            cols: Some(80),
-                            rows: Some(24),
-                            ..Default::default()
-                        },
-                        &core.app_data_dir,
-                        Arc::clone(&core.db),
-                        Arc::new(core.session_events()),
-                    )
-                    .unwrap();
-
-                // Pre-write and fsync two alternating RGBA source files before
-                // sampling disk writes during the benchmark.
-                let mut paths = Vec::with_capacity(2);
-                for idx in 0..if hz == 30 { 2u8 } else { 0 } {
-                    let path = dir.join(format!("bench_src_{idx}.raw"));
-                    let mut pixels = vec![0x40u8.wrapping_add(idx * 0x55); frame_bytes];
-                    pixels[0] = idx;
-                    pixels[3] = 255;
-                    let mut file = std::fs::File::create(&path).unwrap();
-                    file.write_all(&pixels).unwrap();
-                    file.sync_all().unwrap();
-                    paths.push(path);
-                }
-
-                let sock_path = dir.join("bench.sock");
-                let endpoint = IpcEndpoint(sock_path.clone());
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-                let server_core = core.core.clone();
-                let server_task = rt.spawn(async move {
-                    let _ = runner_daemon::daemon::server::serve_for_bench(
-                        server_core,
-                        endpoint,
-                        shutdown_rx,
-                    )
-                    .await;
-                });
-
-                // Wait until socket exists on disk, then publish ready metadata.
-                let bind_deadline = Instant::now() + Duration::from_secs(10);
-                while !sock_path.exists() {
-                    assert!(
-                        Instant::now() < bind_deadline,
-                        "bench daemon socket did not bind"
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let ready = serde_json::json!({
-                    "session_id": spawned.id,
-                    "socket_path": sock_path.to_string_lossy(),
-                });
-                let ready_tmp = dir.join("ready.json.tmp");
-                std::fs::write(&ready_tmp, ready.to_string()).unwrap();
-                std::fs::rename(&ready_tmp, dir.join("ready.json")).unwrap();
-
-                let app_ready_path = dir.join("app_ready.json");
-                let sub_deadline = Instant::now() + Duration::from_secs(30);
-                while !app_ready_path.exists() {
-                    assert!(Instant::now() < sub_deadline);
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let app_ready: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&app_ready_path).unwrap())
-                        .unwrap();
-                let grid_cols = app_ready["cols"].as_u64().unwrap() as u16;
-                let grid_rows = app_ready["rows"].as_u64().unwrap() as u16;
-                let mut pixels = vec![255u8; frame_bytes];
-                let tx = runtime.outputs.lock().unwrap()[&spawned.id].clone();
-                bench::start();
-                let before = current_process_metrics();
-                let stream_start = Instant::now();
-                let mut shm_names = Vec::new();
-                for frame in 0..total {
-                    let target = stream_start + cadence * frame as u32;
-                    if let Some(wait) = target.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(wait);
-                    }
-                    let (medium, encoded) = if hz == 30 {
-                        (
-                            'f',
-                            STANDARD.encode(paths[frame % 2].as_os_str().as_encoded_bytes()),
-                        )
-                    } else {
-                        pixels[..2].copy_from_slice(&(frame as u16).to_le_bytes());
-                        let name = write_shm_object(&pixels).unwrap();
-                        let encoded = STANDARD.encode(&name);
-                        shm_names.push(name);
-                        ('s', encoded)
-                    };
-                    let cmd = format!(
-                        "\x1b[?2026h\x1b[HK{frame:05}\x1b[H\x1b_Ga=T,i=1,t={medium},f=32,s={width},v={height},c={grid_cols},r={grid_rows},C=1,q=2;{encoded}\x1b\\\x1b[?2026l"
-                    );
-                    bench::mark("producer", frame as u64);
-                    tx.send(RuntimeOutput::Stream(cmd.into_bytes())).unwrap();
-                }
-                // Position completion marker on the bottom row without scrolling image 1.
-                tx.send(RuntimeOutput::Stream(
-                    format!("\x1b[{grid_rows};1HKITTY_BENCH_DONE").into_bytes(),
-                ))
-                .unwrap();
-
-                let done_path = dir.join("app_done");
-                let done_deadline = Instant::now() + Duration::from_secs(60);
-                while !done_path.exists() {
-                    assert!(Instant::now() < done_deadline, "app bench child timed out");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-
-                let after = current_process_metrics();
-                bench::finish(&dir.join("daemon.json"));
-                assert!(!core.app_data_dir.join("kitty-relay").exists());
-                for name in shm_names {
-                    assert!(runner_terminal::kitty::transport::shm_consumed(&name));
-                }
-                let _ = shutdown_tx.send(());
-                let _ = rt.block_on(server_task);
-
-                let cpu_ms = (after.cpu_ms - before.cpu_ms).max(0.0);
-                let rss_mib = after.max_rss_bytes as f64 / (1024.0 * 1024.0);
-                let phys_mib = after
-                    .phys_footprint_bytes
-                    .map(|b| b as f64 / (1024.0 * 1024.0))
-                    .unwrap_or(0.0);
-                let disk_written = match (before.disk_bytes_written, after.disk_bytes_written) {
-                    (Some(b), Some(a)) => a.saturating_sub(b),
-                    _ => 0,
-                };
-                let logical_payload_bytes = total * frame_bytes;
-                println!(
-                    "BENCH_DAEMON hz={hz} mode={mode_str} subs={subs} grid={grid_cols}x{grid_rows} cpu_ms={cpu_ms:.2} rss_mib={rss_mib:.2} phys_mib={phys_mib:.2} disk_written_bytes={disk_written} logical_payload_bytes={logical_payload_bytes}"
-                );
-            }
-            Ok("app") => {
-                let dir = PathBuf::from(std::env::var("RUNNER_KITTY_BENCH_DIR").unwrap());
-                let mode_str = std::env::var("RUNNER_KITTY_BENCH_MODE").unwrap();
-                let subs: usize = std::env::var("RUNNER_KITTY_BENCH_SUBS")
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let ready: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(dir.join("ready.json")).unwrap())
-                        .unwrap();
-                let session_id = ready["session_id"].as_str().unwrap().to_owned();
-                let sock_path = PathBuf::from(ready["socket_path"].as_str().unwrap());
-
-                let transport = SocketTransport::connect(
-                    &IpcEndpoint(sock_path),
-                    wire::Hello {
-                        exe_sha256: "bench".into(),
-                        client: "bench-app".into(),
-                    },
-                )
-                .unwrap();
-                let client = transport.client();
-
-                let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
-                let mut cx = TestAppContext::single();
-                cx.background_executor.allow_parking();
-                cx.update(enable_paint_trace);
-
-                let mut mirrors = Vec::new();
-                let mut leases = Vec::new();
-                let mut windows = Vec::new();
-                let mut visuals = Vec::new();
-                {
-                    let wake_clone = Arc::clone(&wake);
-                    let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                        let (lock, cvar) = &*wake_clone;
-                        let mut tick = lock.lock().unwrap();
-                        *tick = tick.wrapping_add(1);
-                        cvar.notify_all();
-                    });
-                    let mirror =
-                        TerminalMirror::attach(client.clone(), session_id.clone(), waker).unwrap();
-                    cx.update(|cx| TerminalTextureCache::attach_mirror(&mirror, cx));
-                    let pane = wheel_pane(&mut cx, &mirror);
-                    let window = cx.add_window(|_, _| BenchPaneHost { pane });
-                    let mut visual = VisualTestContext::from_window(window.into(), &cx);
-                    visual.simulate_scale_factor_change(SCALE_FACTOR);
-                    visual.simulate_resize(gpui::size(px(LOGICAL_WIDTH), px(LOGICAL_HEIGHT)));
-                    paint_window(&mut visual, window);
-                    leases.push(mirror.view());
-                    mirrors.push(mirror);
-                    windows.push(window);
-                    visuals.push(visual);
-                }
-
-                // Wait for the full-pane 824x600 @ 2.0x resize + device-pixel cell size
-                // acknowledgment from the daemon before streaming begins.
-                let resize_deadline = Instant::now() + Duration::from_secs(10);
-                while !mirrors
-                    .iter()
-                    .all(|m| m.cell_size().is_known() && m.size() != (80, 24))
-                {
-                    assert!(
-                        Instant::now() < resize_deadline,
-                        "full-pane resize did not propagate: {:?}",
-                        mirrors
-                            .iter()
-                            .map(|m| (m.size(), m.cell_size()))
-                            .collect::<Vec<_>>()
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let (grid_cols, grid_rows) = mirrors[0].size();
-                let cell = mirrors[0].cell_size();
-                let baseline_seq: Vec<u64> = mirrors
-                    .iter()
-                    .map(|m| m.output_activity().last_seq)
-                    .collect();
-
-                let text = (subs == 2).then(|| {
-                    let mut sub = client.attach(&session_id).unwrap();
-                    assert!(!sub.snapshot.graphics_owner);
-                    sub.snapshot.collect_bytes().unwrap();
-                    std::thread::spawn(move || {
-                        let mut expected = 0;
-                        loop {
-                            match sub.frames.recv().unwrap() {
-                                TerminalFrame::Output { bytes, .. } => {
-                                    assert!(!bytes.windows(3).any(|b| b == b"\x1b_G"));
-                                    let text = std::str::from_utf8(&bytes).unwrap();
-                                    for marker in text.split("\x1b[HK").skip(1) {
-                                        assert_eq!(marker[..5].parse::<usize>().unwrap(), expected);
-                                        expected += 1;
-                                    }
-                                    if text.contains("KITTY_BENCH_DONE") {
-                                        assert_eq!(expected, total);
-                                        break;
-                                    }
-                                }
-                                TerminalFrame::Resized { .. } => {}
-                                _ => panic!("unexpected text subscriber frame"),
-                            }
-                        }
-                    })
-                });
-                bench::start();
-                let app_ready = serde_json::json!({
-                    "cols": grid_cols,
-                    "rows": grid_rows,
-                });
-                let app_ready_tmp = dir.join("app_ready.json.tmp");
-                std::fs::write(&app_ready_tmp, app_ready.to_string()).unwrap();
-                std::fs::rename(&app_ready_tmp, dir.join("app_ready.json")).unwrap();
-
-                let before = current_process_metrics();
-                let subs = mirrors.len();
-                let mut wall_start: Option<Instant> = None;
-                let mut started = vec![false; subs];
-                let mut last_sampled_seq = baseline_seq.clone();
-                let mut last_sampled_gen: Vec<Option<u64>> = vec![None; subs];
-                let mut last_paint_at: Vec<Instant> = vec![Instant::now(); subs];
-                let mut painted_unique_gens: Vec<HashSet<u64>> = vec![HashSet::new(); subs];
-                let mut paint_passes = 0usize;
-                let mut exact_new_paints = 0usize;
-                let mut repeated_frames = 0usize;
-                let mut fallback_frames = 0usize;
-                let mut blank_frames = 0usize;
-
-                let deadline = Instant::now() + Duration::from_secs(60);
-                loop {
-                    let tick = *wake.0.lock().unwrap();
-                    let now = Instant::now();
-                    let mut all_done = true;
-                    for i in 0..subs {
-                        let seq = mirrors[i].output_activity().last_seq;
-                        let snap = mirrors[i].published_viewport_snapshot();
-                        let cur_gen = snap
-                            .image_placements()
-                            .iter()
-                            .find(|p| p.image_id == 1)
-                            .map(|p| p.image_generation);
-                        if !started[i] && seq > baseline_seq[i] {
-                            started[i] = true;
-                            wall_start.get_or_insert(now);
-                            last_paint_at[i] = now;
-                        }
-                        let done_text = snap
-                            .view()
-                            .visible_lines()
-                            .iter()
-                            .any(|line| line.contains("KITTY_BENCH_DONE"));
-                        if !done_text {
-                            all_done = false;
-                        }
-                        let should_sample = started[i]
-                            && (seq != last_sampled_seq[i]
-                                || cur_gen != last_sampled_gen[i]
-                                || now.saturating_duration_since(last_paint_at[i]) >= cadence);
-                        if should_sample {
-                            let target_win: gpui::AnyWindowHandle = windows[i].into();
-                            let _ = visuals[i].update(|_, cx| take_paint_trace(cx));
-                            paint_window(&mut visuals[i], windows[i]);
-                            visuals[i].run_until_parked();
-                            let trace = visuals[i].update(|_, cx| take_paint_trace(cx));
-                            let painted: Vec<(u64, bool)> = trace
-                                .iter()
-                                .filter_map(|ev| match ev {
-                                    PaintEvent::Image {
-                                        window,
-                                        image_id: 1,
-                                        generation,
-                                        is_fallback,
-                                        ..
-                                    } if *window == target_win => Some((*generation, *is_fallback)),
-                                    _ => None,
-                                })
-                                .collect();
-                            paint_passes += 1;
-                            if painted.is_empty() {
-                                blank_frames += 1;
-                            } else if painted.iter().any(|&(_, is_fb)| is_fb) {
-                                fallback_frames += 1;
-                            } else {
-                                let mut any_new = false;
-                                for &(g, _) in &painted {
-                                    if painted_unique_gens[i].insert(g) {
-                                        any_new = true;
-                                    }
-                                }
-                                if any_new {
-                                    exact_new_paints += 1;
-                                } else {
-                                    repeated_frames += 1;
-                                }
-                            }
-                            last_sampled_seq[i] = seq;
-                            last_sampled_gen[i] = cur_gen;
-                            last_paint_at[i] = Instant::now();
-                        }
-                    }
-                    if all_done {
-                        break;
-                    }
-                    let remaining = deadline
-                        .checked_duration_since(Instant::now())
-                        .expect("app bench child timed out waiting for KITTY_BENCH_DONE");
-                    let guard = wake.0.lock().unwrap();
-                    if *guard == tick {
-                        let _ = wake
-                            .1
-                            .wait_timeout(guard, remaining.min(Duration::from_millis(5)))
-                            .unwrap();
-                    }
-                }
-
-                let wall_s = wall_start
-                    .map(|start| start.elapsed().as_secs_f64())
-                    .unwrap_or(0.0)
-                    .max(1e-6);
-                let after = current_process_metrics();
-                bench::finish(&dir.join("app.json"));
-                if let Some(text) = text {
-                    text.join().unwrap();
-                }
-                let final_pixels = mirrors[0].kitty_image_pixels(1).unwrap();
-                if hz != 30 {
-                    assert_eq!(&final_pixels.data[..2], &((total - 1) as u16).to_le_bytes());
-                }
-                drop(leases);
-                visuals[0].run_until_parked();
-                std::fs::write(dir.join("app_done"), b"ok").unwrap();
-
-                let min_distinct_painted = painted_unique_gens
-                    .iter()
-                    .map(HashSet::len)
-                    .min()
-                    .unwrap_or(0);
-                let missed_frames = total.saturating_sub(min_distinct_painted);
-                let fps = min_distinct_painted as f64 / wall_s;
-                let cpu_ms = (after.cpu_ms - before.cpu_ms).max(0.0);
-                let rss_mib = after.max_rss_bytes as f64 / (1024.0 * 1024.0);
-                let phys_mib = after
-                    .phys_footprint_bytes
-                    .map(|b| b as f64 / (1024.0 * 1024.0))
-                    .unwrap_or(0.0);
-                let disk_written = match (before.disk_bytes_written, after.disk_bytes_written) {
-                    (Some(b), Some(a)) => a.saturating_sub(b),
-                    _ => 0,
-                };
-                println!(
-                    "BENCH_APP hz={hz} mode={mode_str} pane_px={}x{} cell_px={}x{} grid={grid_cols}x{grid_rows} wall_s={wall_s:.3} fps={fps:.2} paint_passes={paint_passes} exact_new_paints={exact_new_paints} distinct_painted_gens={min_distinct_painted} blank_frames={blank_frames} fallback_frames={fallback_frames} repeated_frames={repeated_frames} missed_frames={missed_frames} cpu_ms={cpu_ms:.2} rss_mib={rss_mib:.2} phys_mib={phys_mib:.2} disk_written_bytes={disk_written}",
-                    (LOGICAL_WIDTH * SCALE_FACTOR) as u32,
-                    (LOGICAL_HEIGHT * SCALE_FACTOR) as u32,
-                    cell.width,
-                    cell.height,
-                );
-            }
-            _ => {
-                let exe = std::env::current_exe().unwrap();
-                let test_name = "terminal::element::tests::kitty_transport_end_to_end_benchmark";
-                let scenarios = [
-                    ("file", 1usize, 30),
-                    ("file", 2, 30),
-                    ("shm", 1, 60),
-                    ("shm", 1, 120),
-                ];
-                for (mode, subs, hz) in scenarios {
-                    let temp = tempfile::tempdir().unwrap();
-                    let dir: &Path = temp.path();
-                    let daemon = Command::new(&exe)
-                        .args(["--exact", test_name, "--ignored", "--nocapture"])
-                        .env("RUNNER_KITTY_BENCH_ROLE", "daemon")
-                        .env("RUNNER_KITTY_BENCH_DIR", dir)
-                        .env("RUNNER_KITTY_BENCH_MODE", mode)
-                        .env("RUNNER_KITTY_BENCH_HZ", hz.to_string())
-                        .env("RUNNER_KITTY_BENCH_SUBS", subs.to_string())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped())
-                        .spawn()
-                        .unwrap();
-
-                    let ready_path = dir.join("ready.json");
-                    let ready_deadline = Instant::now() + Duration::from_secs(30);
-                    while !ready_path.exists() {
-                        assert!(
-                            Instant::now() < ready_deadline,
-                            "daemon child did not write ready.json for {mode}/{subs}"
-                        );
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-
-                    let app_out = Command::new(&exe)
-                        .args(["--exact", test_name, "--ignored", "--nocapture"])
-                        .env("RUNNER_KITTY_BENCH_ROLE", "app")
-                        .env("RUNNER_KITTY_BENCH_DIR", dir)
-                        .env("RUNNER_KITTY_BENCH_MODE", mode)
-                        .env("RUNNER_KITTY_BENCH_HZ", hz.to_string())
-                        .env("RUNNER_KITTY_BENCH_SUBS", subs.to_string())
-                        .output()
-                        .unwrap();
-                    let daemon_out = daemon.wait_with_output().unwrap();
-                    let app_stdout = String::from_utf8_lossy(&app_out.stdout);
-                    let app_stderr = String::from_utf8_lossy(&app_out.stderr);
-                    let daemon_stdout = String::from_utf8_lossy(&daemon_out.stdout);
-                    let daemon_stderr = String::from_utf8_lossy(&daemon_out.stderr);
-                    assert!(
-                        app_out.status.success(),
-                        "app child failed for {mode}/{subs}:\nstdout:\n{app_stdout}\nstderr:\n{app_stderr}"
-                    );
-                    assert!(
-                        daemon_out.status.success(),
-                        "daemon child failed for {mode}/{subs}:\nstdout:\n{daemon_stdout}\nstderr:\n{daemon_stderr}"
-                    );
-                    let daemon_line = daemon_stdout
-                        .lines()
-                        .find(|l| l.starts_with("BENCH_DAEMON "))
-                        .unwrap_or_else(|| panic!("missing BENCH_DAEMON line:\n{daemon_stdout}"));
-                    let app_line = app_stdout
-                        .lines()
-                        .find(|l| l.starts_with("BENCH_APP "))
-                        .unwrap_or_else(|| panic!("missing BENCH_APP line:\n{app_stdout}"));
-                    println!("{daemon_line}");
-                    println!("{app_line}");
-                    let blank_frames: usize = parse_kv(app_line, "blank_frames").parse().unwrap();
-                    let fallback_frames: usize =
-                        parse_kv(app_line, "fallback_frames").parse().unwrap();
-                    let distinct_painted_gens: usize =
-                        parse_kv(app_line, "distinct_painted_gens").parse().unwrap();
-                    assert_eq!(blank_frames, 0, "expected 0 blank frames for {mode}/{subs}");
-                    assert_eq!(
-                        fallback_frames, 0,
-                        "expected 0 fallback frames for {mode}/{subs}"
-                    );
-                    if hz == 30 {
-                        assert_eq!(distinct_painted_gens, 90, "30 Hz control must paint 90/90");
-                    }
-                    report(dir, hz);
-                }
-            }
-        }
     }
 
     #[derive(Clone)]

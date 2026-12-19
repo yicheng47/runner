@@ -136,7 +136,7 @@ Update the [English](../guide/concepts/sessions.md#images-and-pixel-mouse) and [
 
 ### Comparable measurements
 
-Use the first implementation commit on the branch for fixtures, counters and extensions to [`kitty_transport_end_to_end_benchmark`](../../crates/runner-app/src/terminal/element.rs) on the unchanged relay. Record the base and instrumented commit IDs and retain the release binary. Apply the viewer change in subsequent commits. Keep fixtures, counters and flags comparable. Rebuild both if the base or instrumentation changes.
+Use the first implementation commit on the branch for fixtures, counters and extensions to [`kitty_transport`](../../crates/runner-app/benches/kitty_transport.rs) on the unchanged relay. Record the base and instrumented commit IDs and retain the release binary. Apply the viewer change in subsequent commits. Keep fixtures, counters and flags comparable. Rebuild both if the base or instrumentation changes.
 
 Alternate three baseline and candidate pairs on the same machine, power mode, display, pane geometry, producer version, page and capture settings. Separate startup, ten seconds of steady updates after warmup and drain after stop. Use a monotonic clock and a visible frame number to correlate PTY output, daemon routing, socket receipt, mirror processing, [texture preparation](../../crates/runner-app/src/terminal/graphics.rs), publication and paint. Log no media paths or payloads. Report individual runs and medians across runs, p50/p95 per stage, unique frames, preparations per paint, queue depth, resyncs, CPU, logical bytes, OS writes and peak and settled memory per process.
 
@@ -158,7 +158,7 @@ The headless harness ends at paint submission. It cannot measure presentation or
 Run scoped terminal, daemon and app tests, workspace Clippy and the paired release benchmark. Stress changed tests that wait on real workers per the [agent guide](../../AGENTS.md#engineering-conventions).
 
 ```sh
-cargo test --release -p runner-app --lib terminal::element::tests::kitty_transport_end_to_end_benchmark -- --exact --ignored --nocapture
+cargo bench -p runner-app --bench kitty_transport --features test-support
 ```
 
 ### Native QA

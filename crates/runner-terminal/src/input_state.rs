@@ -2066,6 +2066,17 @@ fn relocate_row(
     })
 }
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn bench_relocate_row(
+    screen: &ScreenView<'_>,
+    prefix: &str,
+    old_row: usize,
+    frame_border: Option<char>,
+) -> Option<usize> {
+    relocate_row(screen, prefix, old_row, frame_border)
+}
+
 fn probe_text(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_owned()
 }

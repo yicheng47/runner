@@ -651,6 +651,10 @@ impl AppStore {
 
         let wake_task = cx.spawn(async move |weak, cx| {
             while let Some(id) = wake_rx.next().await {
+                #[cfg(test)]
+                cx.update(|cx| {
+                    crate::render_counts::count_render(&format!("wake:terminal-raw:{id}"), cx);
+                });
                 let mut changed = BTreeSet::from([id]);
                 let delay = cx
                     .background_executor()
@@ -662,6 +666,13 @@ impl AppStore {
                         _ = delay => break,
                         wake = wake_rx.next().fuse() => {
                             if let Some(id) = wake {
+                                #[cfg(test)]
+                                cx.update(|cx| {
+                                    crate::render_counts::count_render(
+                                        &format!("wake:terminal-raw:{id}"),
+                                        cx,
+                                    );
+                                });
                                 changed.insert(id);
                             } else {
                                 break;
@@ -704,6 +715,11 @@ impl AppStore {
                                     }
                                 }
                             }
+                            #[cfg(test)]
+                            crate::render_counts::count_render(
+                                &format!("wake:terminal-emit:{id}"),
+                                cx,
+                            );
                             this.terminal_updates.update(cx, |_, cx| cx.emit(id));
                         }
                         if structure_changed {
@@ -1670,6 +1686,10 @@ impl AppStore {
     pub(crate) fn refresh_idle(&self) -> bool {
         !self.refresh_in_flight
             && self.pending_refresh.is_none()
+            && self.startup_runtime_init_task.is_none()
+            && !self.usage_sync.in_flight
+            && !self.grid_hint.in_flight
+            && self.worktree_scheduler.is_idle()
             && !self.window_coordinator.in_flight
             && !self.window_coordinator.has_pending_work()
     }

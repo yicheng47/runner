@@ -16,6 +16,11 @@ path = "src/main.rs"
 
 [features]
 updater = []
+test-support = [
+    "gpui/test-support",
+    "runner-core/test-support",
+    "runner-terminal/test-support",
+]
 
 [dependencies]
 anyhow = "1"
@@ -106,6 +111,15 @@ gpui = { version = "=0.3.0", features = ["test-support"] }
 runner-core = { path = "../runner-core", features = ["test-support"] }
 runner-daemon = { path = "../runner-daemon", features = ["test-support"] }
 runner-terminal = { path = "../runner-terminal", features = ["test-support"] }
+
+[[bench]]
+name = "terminal"
+harness = false
+
+[[bench]]
+name = "kitty_transport"
+harness = false
+required-features = ["test-support"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }

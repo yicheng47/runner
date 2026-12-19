@@ -234,6 +234,8 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = self.tab_selected(&node.id, cx);
+        #[cfg(test)]
+        crate::render_counts::record_selected_row(&node.id, active, cx);
         // An expanded group's head drops after the whole group, so the group draws that line.
         let after_group = group.in_group && group.links.is_some();
         let live = members

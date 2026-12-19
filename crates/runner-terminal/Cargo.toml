@@ -43,3 +43,13 @@ libc = "0.2"
 
 [features]
 test-support = ["runner-core/test-support"]
+
+[[bench]]
+name = "input_tracker"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
+name = "open_sessions"
+harness = false
+required-features = ["test-support"]

@@ -167,6 +167,8 @@ impl NativeRoot {
                 )
             }
             PaneNode::Split(split) => {
+                #[cfg(test)]
+                crate::render_counts::count_render(&format!("split:{}", split.id), cx);
                 let a = self.render_card_pane_node(
                     &split.a,
                     layout,
@@ -367,7 +369,7 @@ impl NativeRoot {
                             .child(b_wrap)
                     }
                 };
-                content
+                let split_element = content
                     .id(SharedString::from(format!("split-{}", split.id)))
                     .on_drag_move::<SplitResizeDrag>(cx.listener(
                         move |this, event: &DragMoveEvent<SplitResizeDrag>, _, cx| {
@@ -380,7 +382,13 @@ impl NativeRoot {
                     .on_drop(cx.listener(|this, _: &SplitResizeDrag, _, cx| {
                         this.finish_split_resize(cx);
                     }))
-                    .into_any_element()
+                    .into_any_element();
+                #[cfg(test)]
+                let split_element = crate::render_counts::probe_layout(
+                    format!("split:{}", split.id),
+                    split_element,
+                );
+                split_element
             }
         };
 

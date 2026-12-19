@@ -1,4 +1,4 @@
-.PHONY: build check fmt fmt-check clippy test test-nightly verify run clean cache-size guide-cli guide-cli-check ghostty-deps
+.PHONY: build check fmt fmt-check clippy test test-nightly test-perf perf verify run clean cache-size guide-cli guide-cli-check ghostty-deps
 
 # Crew builds hit load 208 on 2026-08-22 and starved the UI.
 CARGO_BUILD_JOBS ?= 12
@@ -25,6 +25,12 @@ test:
 
 test-nightly:
 	uv run --no-project --with pyyaml python script/test-nightly.py -v
+
+test-perf:
+	python3 -m unittest script/test-perf-mac.py -v
+
+perf:
+	python3 script/perf-mac.py $(PERF_ARGS)
 
 guide-cli:
 	cargo build --locked -p runner-cli --profile ci

@@ -20,6 +20,8 @@ impl ShellComposition {
 
 impl Render for ShellComposition {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::render_counts::count_render("shell", cx);
         let _turn = crate::stall_watchdog::enter_turn("root.render");
         self.root
             .update(cx, |root, cx| {
