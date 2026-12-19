@@ -363,6 +363,7 @@ impl NativeRoot {
                 window,
                 workspace_cx,
             )
+            .with_sidebar(sidebar.downgrade())
         });
         let palette_shell = cx.entity().downgrade();
         let palette_store = app_store.clone();

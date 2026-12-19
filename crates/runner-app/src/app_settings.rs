@@ -513,7 +513,7 @@ impl PresetKind {
 
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Projects => "panels-top-left.svg",
+            Self::Projects => "folder.svg",
             Self::Active => "activity.svg",
             Self::AllHosts => "monitor.svg",
         }
@@ -521,10 +521,14 @@ impl PresetKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Projects => crate::i18n::text("ui.workspace"),
+            Self::Projects => crate::i18n::text("ui.projects"),
             Self::Active => crate::i18n::text("ui.active"),
             Self::AllHosts => crate::i18n::text("ui.all_hosts"),
         }
+    }
+
+    pub const fn supports_roles_section(self) -> bool {
+        matches!(self, Self::Active)
     }
 }
 
@@ -608,8 +612,50 @@ pub enum HostScope {
     Specific(Vec<String>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+struct SidebarViewSerde {
+    preset: PresetKind,
+    enabled: bool,
+    pinned_section: Option<bool>,
+    roles_section: Option<bool>,
+    statuses: Option<StatusFlags>,
+    hosts: HostScope,
+}
+
+impl Default for SidebarViewSerde {
+    fn default() -> Self {
+        Self {
+            preset: PresetKind::Projects,
+            enabled: true,
+            pinned_section: None,
+            roles_section: None,
+            statuses: None,
+            hosts: HostScope::AllConnected,
+        }
+    }
+}
+
+impl From<SidebarViewSerde> for SidebarView {
+    fn from(wire: SidebarViewSerde) -> Self {
+        let defaults = Self::default_for(wire.preset);
+        Self {
+            preset: wire.preset,
+            enabled: wire.enabled,
+            pinned_section: wire.pinned_section.unwrap_or(defaults.pinned_section),
+            roles_section: if wire.preset.supports_roles_section() {
+                wire.roles_section.unwrap_or(defaults.roles_section)
+            } else {
+                false
+            },
+            statuses: wire.statuses.unwrap_or(defaults.statuses),
+            hosts: wire.hosts,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "SidebarViewSerde", rename_all = "camelCase")]
 pub struct SidebarView {
     pub preset: PresetKind,
     pub enabled: bool,
@@ -632,7 +678,7 @@ impl SidebarView {
                 preset,
                 enabled: true,
                 pinned_section: true,
-                roles_section: true,
+                roles_section: false,
                 statuses: StatusFlags::all(),
                 hosts: HostScope::AllConnected,
             },
@@ -648,11 +694,15 @@ impl SidebarView {
                 preset,
                 enabled: true,
                 pinned_section: false,
-                roles_section: true,
+                roles_section: false,
                 statuses: StatusFlags::active(),
                 hosts: HostScope::AllConnected,
             },
         }
+    }
+
+    pub const fn shows_roles_section(&self) -> bool {
+        self.preset.supports_roles_section() && self.roles_section
     }
 }
 
@@ -702,6 +752,11 @@ impl SidebarSettings {
         for preset in PresetKind::PHASE_1A {
             if !self.views.iter().any(|view| view.preset == preset) {
                 self.views.push(SidebarView::default_for(preset));
+            }
+        }
+        for view in &mut self.views {
+            if !view.preset.supports_roles_section() {
+                view.roles_section = false;
             }
         }
         if !self
@@ -2033,8 +2088,11 @@ fn role_sidebar_settings_and_view_history_round_trip_migrate_and_prune() {
     );
     assert_eq!(loaded.sidebar.views[0].preset, PresetKind::Active);
     assert!(!loaded.sidebar.views[0].pinned_section);
-    assert!(loaded.sidebar.views.iter().all(|view| view.roles_section));
+    assert!(loaded.sidebar.views[0].roles_section);
+    assert!(loaded.sidebar.views[0].shows_roles_section());
     assert_eq!(loaded.sidebar.views[1].preset, PresetKind::Projects);
+    assert!(!loaded.sidebar.views[1].roles_section);
+    assert!(!loaded.sidebar.views[1].shows_roles_section());
     assert!(loaded.sidebar.views[1].statuses.running);
     assert!(!loaded.sidebar.views[1].statuses.stopped);
     assert!(loaded.sidebar_collapsed_projects.contains("proj-a"));

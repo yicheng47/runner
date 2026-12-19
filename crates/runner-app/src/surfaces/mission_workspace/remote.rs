@@ -684,6 +684,32 @@ impl MissionPresentation {
             .find(|tab| holds(&tab.panes, chat))
             .map(|tab| tab.pinned)
     }
+    pub(super) fn chat_tab_is_direct_role_chat(&self, chat: &str) -> bool {
+        let Some(overview) = self.remote().and_then(|remote| remote.overview.as_ref()) else {
+            return false;
+        };
+        let is_single_pane_tab = overview.tabs.iter().any(|tab| {
+            matches!(
+                &tab.panes,
+                runner_core::companion::Pane::Leaf { session } if session.as_deref() == Some(chat)
+            ) && overview.sidebar.as_ref().is_none_or(|nodes| {
+                nodes.iter().any(|node| {
+                    node.id == tab.id
+                        && node.kind.effective() == runner_core::companion::SidebarNodeKind::Tab
+                })
+            })
+        });
+        if !is_single_pane_tab {
+            return false;
+        }
+        overview.sessions.get(chat).is_some_and(|session| {
+            session
+                .role_handle
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|handle| !handle.is_empty())
+        })
+    }
     pub(super) fn summary(
         &self,
         mission_id: Option<&str>,

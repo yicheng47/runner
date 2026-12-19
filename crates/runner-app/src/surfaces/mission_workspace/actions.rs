@@ -18,36 +18,32 @@ impl MissionWorkspace {
         };
         let busy = self.lifecycle_busy() || self.secondary || self.archived();
         let pinned = self.mission_pinned(&mission, cx);
+        let pin_blocked = self.mission_pin_blocked(&mission, cx);
         self.menu_pinned = pinned;
+        self.menu_pin_blocked = pin_blocked;
         let mut actions = Vec::new();
         let mut items = Vec::new();
         let running = mission.status == MissionStatus::Running;
         if running && !self.resuming {
-            for (feature, action, label, icon, destructive) in [
-                (
-                    "pin",
-                    MissionMenuAction::Pin,
-                    if pinned { "ui.unpin" } else { "ui.pin" },
-                    if pinned { "pin-off.svg" } else { "pin.svg" },
-                    false,
-                ),
-                (
-                    "rename",
-                    MissionMenuAction::Rename,
-                    "ui.rename",
-                    "square-pen.svg",
-                    false,
-                ),
-            ] {
-                if self.remote_supports(&[feature]) {
-                    actions.push(action);
-                    items.push(
-                        UiMenuItem::new(crate::i18n::message(label))
-                            .icon(icon)
-                            .destructive(destructive)
-                            .disabled(busy),
-                    );
-                }
+            if !pin_blocked && self.remote_supports(&["pin"]) {
+                actions.push(MissionMenuAction::Pin);
+                items.push(
+                    UiMenuItem::new(crate::i18n::message(if pinned {
+                        "ui.unpin"
+                    } else {
+                        "ui.pin"
+                    }))
+                    .icon(if pinned { "pin-off.svg" } else { "pin.svg" })
+                    .disabled(busy),
+                );
+            }
+            if self.remote_supports(&["rename"]) {
+                actions.push(MissionMenuAction::Rename);
+                items.push(
+                    UiMenuItem::new(crate::i18n::message("ui.rename"))
+                        .icon("square-pen.svg")
+                        .disabled(busy),
+                );
             }
             if self.any_session_live() && self.remote_supports(&["stopMission"]) {
                 actions.push(MissionMenuAction::StopAll);
@@ -147,6 +143,66 @@ impl MissionWorkspace {
             .map_or(mission.pinned, |tab| tab.pinned_position.is_some())
     }
 
+    pub(super) fn mission_pin_blocked(&self, mission: &WorkspaceMission, cx: &App) -> bool {
+        if let Some(sidebar) = self.sidebar.as_ref().and_then(WeakEntity::upgrade) {
+            return sidebar
+                .read(cx)
+                .pin_blocked_for_linked_chat(mission.linked_chat.as_ref(), cx);
+        }
+        let Some(chat) = mission.linked_chat.as_ref().filter(|chat| !chat.archived) else {
+            return false;
+        };
+        if !self
+            .settings(cx)
+            .sidebar
+            .active_session_view()
+            .shows_roles_section()
+        {
+            return false;
+        }
+        if self.presentation.is_remote() {
+            return self
+                .presentation
+                .chat_tab_is_direct_role_chat(&chat.session_id);
+        }
+        let store = self.app_store.read(cx);
+        let is_single_pane_tab = store.nodes.iter().any(|node| {
+            node.node_type == NodeType::Tab
+                && PaneLayout::from_node_row(node).is_ok_and(|layout| {
+                    layout.root.leaves().len() == 1
+                        && layout.session_ids().as_slice() == [chat.session_id.as_str()]
+                })
+        });
+        if !is_single_pane_tab {
+            return false;
+        }
+        store
+            .sessions
+            .iter()
+            .find(|session| session.session_id == chat.session_id)
+            .is_some_and(|session| {
+                session.archived_at.is_none()
+                    && session
+                        .handle
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|handle| !handle.is_empty())
+                    && session
+                        .role_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|id| !id.is_empty())
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn menu_offers_pin_for_test(&mut self, cx: &mut Context<Self>) -> bool {
+        self.configure_mission_action_menu(cx);
+        self.menu_actions
+            .iter()
+            .any(|action| matches!(action, MissionMenuAction::Pin))
+    }
+
     #[cfg(test)]
     pub(crate) fn toggle_pin_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.configure_mission_action_menu(cx);
@@ -167,7 +223,12 @@ impl MissionWorkspace {
         let mission = self.mission_view()?;
         let running = mission.status == MissionStatus::Running;
         let busy = self.lifecycle_busy() || self.secondary || self.archived();
-        if !running || self.resuming || busy || !self.remote_supports(&["pin"]) {
+        if !running
+            || self.resuming
+            || busy
+            || self.mission_pin_blocked(&mission, cx)
+            || !self.remote_supports(&["pin"])
+        {
             return None;
         }
         Some(self.mission_pinned(&mission, cx))
@@ -188,6 +249,9 @@ impl MissionWorkspace {
         let Some(mission) = self.mission_view() else {
             return;
         };
+        if self.mission_pin_blocked(&mission, cx) {
+            return;
+        }
         let pinned = self.mission_pinned(&mission, cx);
         let mission_id = mission.id.clone();
         let Some(operation) = self.prepare_mission_action("pin", "pin".into()) else {

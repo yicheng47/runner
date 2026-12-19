@@ -3955,80 +3955,56 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     assert!(visual
         .debug_bounds("SETTINGS_SIDEBAR_EDITING:projects")
         .is_some());
-    // Workspace sample preview uses compact single-line role headers matching project headers,
-    // with runtime icons on grouped chats.
-    let ws_preview_role = visual
-        .debug_bounds("SETTINGS_PREVIEW_ROLE:reviewer")
-        .expect("Workspace sample preview renders reviewer role header");
-    let ws_preview_project = visual
-        .debug_bounds("SETTINGS_PREVIEW_PROJECT:sample-proj-runner")
-        .expect("Workspace sample preview renders runner project header");
-    let ws_preview_avatar = visual
-        .debug_bounds("SETTINGS_PREVIEW_ROLE_AVATAR:reviewer")
-        .expect("Workspace sample preview renders compact role avatar");
-    let ws_preview_chevron = visual
-        .debug_bounds("SETTINGS_PREVIEW_ROLE_CHEVRON:reviewer")
-        .expect("Workspace sample preview renders role chevron");
+    // Projects hides the Roles section toggle and renders Pinned, Projects and Recents only,
+    // with ordinary individual role-chat pins in PINNED (showing role avatars) and unpinned
+    // role chats in their projects.
     assert!(
-        (f32::from(ws_preview_role.size.height) - f32::from(ws_preview_project.size.height)).abs()
-            < 2.0,
-        "preview role header must match single-line project header height (role={ws_preview_role:?}, project={ws_preview_project:?})"
-    );
-    assert!(
-        (ws_preview_avatar.center().y - ws_preview_chevron.center().y).abs() < px(2.0)
-            && ws_preview_chevron.right() <= ws_preview_avatar.left(),
-        "preview chevron must sit before the avatar (avatar={ws_preview_avatar:?}, chevron={ws_preview_chevron:?})"
-    );
-    let sample_mark = visual
-        .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
-        .expect("sample role chat runtime icon");
-    let sample_role_row = visual
-        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-reviewer")
-        .expect("sample role chat row");
-    let sample_role_title = visual
-        .debug_bounds("SETTINGS_PREVIEW_TITLE:sample-reviewer")
-        .expect("sample role chat title");
-    assert!(
-        (sample_mark.left() - sample_role_row.left() - px(6.)).abs() < px(1.5)
-            && (sample_role_title.left() - sample_mark.right() - px(5.)).abs() < px(1.5),
-        "the preview puts the runtime icon between the row padding and title"
+        visual
+            .debug_bounds("SETTINGS_SIDEBAR_ROLES_TOGGLE")
+            .is_none(),
+        "Projects edit card must not show Roles section toggle"
     );
     assert!(
         visual
-            .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-reviewer")
+            .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
             .is_none()
+            && visual.debug_bounds("SETTINGS_PREVIEW_ROLE:rei").is_none()
             && visual
-                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-rei")
+                .debug_bounds("SETTINGS_PREVIEW_ROLE:reviewer")
                 .is_none()
-            && visual
-                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m1")
-                .is_none()
-            && visual
-                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m2")
-                .is_none(),
-        "Workspace sample preview keeps role chats (pinned and unpinned) and linked missions compact without location subtitles"
-    );
-    let ws_pinned_role = visual
-        .debug_bounds("SETTINGS_PREVIEW_ROLE:rei")
-        .expect("Workspace sample preview renders pinned role Rei");
-    let ws_pinned_frontman = visual
-        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-frontman")
-        .expect("Workspace sample preview renders individually pinned frontman");
-    let ws_roles_heading = visual
-        .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
-        .expect("Workspace sample preview renders Roles heading");
-    assert!(
-        ws_pinned_frontman.bottom() <= ws_pinned_role.top()
-            && ws_pinned_role.bottom() <= ws_roles_heading.top()
             && visual
                 .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:rei")
-                .is_some()
-            && visual
-                .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:reviewer")
                 .is_none(),
-        "Workspace sample preview places pinned role Rei inside PINNED after individually pinned rows with a quiet pin"
+        "Projects sample preview must not show a Roles section or pinned roles"
     );
-    let ws_sample_role_height = sample_role_row.size.height;
+    let projects_preview_project = visual
+        .debug_bounds("SETTINGS_PREVIEW_PROJECT:sample-proj-runner")
+        .expect("Projects sample preview renders runner project header");
+    let projects_pinned_frontman = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-frontman")
+        .expect("Projects sample preview renders individually pinned frontman");
+    let projects_pinned_ship = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-ship")
+        .expect("Projects sample preview renders individually pinned role chat");
+    let projects_role_row = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-reviewer")
+        .expect("Projects sample preview renders unpinned role chat under project");
+    assert!(
+        projects_pinned_frontman.bottom() <= projects_pinned_ship.top()
+            && projects_pinned_ship.bottom() <= projects_preview_project.top()
+            && projects_preview_project.bottom() <= projects_role_row.top()
+            && visual.debug_bounds("SETTINGS_PREVIEW_PIN:sample-ship").is_some()
+            && visual.debug_bounds("CHAT_ROLE_AVATAR:rei").is_some()
+            && visual.debug_bounds("CHAT_ROLE_AVATAR:reviewer").is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-reviewer")
+                .is_none()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-rei")
+                .is_none(),
+        "Projects sample preview places pinned role chat in PINNED with pin mark and avatar, and unpinned role chats compactly under projects"
+    );
+    let projects_sample_role_height = projects_role_row.size.height;
     assert!(
         visual
             .debug_bounds("SETTINGS_PREVIEW_MARK:sample-frontman")
@@ -4039,7 +4015,45 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         "Pinned and ordinary sample rows preserve their icons"
     );
 
-    // Selecting Active moves the Editing tag and updates the preview to Active.
+    // Turning Pinned off in Projects places qualifying pinned rows (including sample-ship)
+    // first in pin order inside their project rather than dropping Ship checklist past the cap.
+    let projects_pinned_toggle = visual
+        .debug_bounds("SETTINGS_SIDEBAR_PINNED_TOGGLE")
+        .expect("Projects Pinned section toggle");
+    visual.simulate_click(projects_pinned_toggle.center(), Default::default());
+    visual.run_until_parked();
+    let projects_off_runner = visual
+        .debug_bounds("SETTINGS_PREVIEW_PROJECT:sample-proj-runner")
+        .expect("Projects Pinned-off preview renders runner project");
+    let projects_off_frontman = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-frontman")
+        .expect("Projects Pinned-off preview renders pinned Frontman in runner");
+    let projects_off_release = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-release")
+        .expect("Projects Pinned-off preview renders pinned Release v0.21 in runner");
+    let projects_off_ship = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-ship")
+        .expect("Projects Pinned-off preview renders pinned Ship checklist in runner");
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_SECTION:pinned")
+            .is_none()
+            && projects_off_runner.bottom() <= projects_off_frontman.top()
+            && projects_off_frontman.bottom() <= projects_off_release.top()
+            && projects_off_release.bottom() <= projects_off_ship.top()
+            && visual.debug_bounds("SETTINGS_PREVIEW_PIN:sample-ship").is_some()
+            && visual.debug_bounds("CHAT_ROLE_AVATAR:rei").is_some(),
+        "Projects Pinned-off sample preview keeps pinned items first in pin order inside runner with Ship checklist visible and marked pinned"
+    );
+    let projects_pinned_toggle = visual
+        .debug_bounds("SETTINGS_SIDEBAR_PINNED_TOGGLE")
+        .expect("Projects Pinned section toggle");
+    visual.simulate_click(projects_pinned_toggle.center(), Default::default());
+    visual.run_until_parked();
+
+    // Selecting Active moves the Editing tag, shows Roles section on by default, and keeps all
+    // Rei chats (including sample-ship, individually pinned in Projects) grouped under pinned Rei
+    // with runtime icons and no individual pin mark.
     let active_row = visual.debug_bounds("SETTINGS_SIDEBAR_VIEW:active").unwrap();
     visual.simulate_click(active_row.center(), Default::default());
     visual.run_until_parked();
@@ -4047,31 +4061,58 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         .debug_bounds("SETTINGS_SIDEBAR_EDITING:active")
         .is_some());
     assert!(visual
+        .debug_bounds("SETTINGS_SIDEBAR_ROLES_TOGGLE")
+        .is_some());
+    assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_SECTION:pinned")
         .is_some());
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
         .is_some());
-    assert!(visual
+    let active_preview_role = visual
         .debug_bounds("SETTINGS_PREVIEW_ROLE:reviewer")
-        .is_some());
+        .expect("Active sample preview renders reviewer role header");
+    let active_preview_avatar = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROLE_AVATAR:reviewer")
+        .expect("Active sample preview renders compact role avatar");
+    let active_preview_chevron = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROLE_CHEVRON:reviewer")
+        .expect("Active sample preview renders role chevron");
     assert!(
-        visual.debug_bounds("CHAT_ROLE_AVATAR:reviewer").is_none(),
-        "sample Route changes under Roles must not show the reviewer avatar"
+        (active_preview_avatar.center().y - active_preview_chevron.center().y).abs() < px(2.0)
+            && active_preview_chevron.right() <= active_preview_avatar.left()
+            && (f32::from(active_preview_role.size.height)
+                - f32::from(projects_preview_project.size.height))
+            .abs()
+                < 2.0,
+        "Active preview role header stays compact with leading chevron before avatar"
     );
     assert!(
-        visual
-            .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
-            .is_some(),
-        "Active sample preview shows the chat runtime"
+        visual.debug_bounds("CHAT_ROLE_AVATAR:reviewer").is_none()
+            && visual.debug_bounds("CHAT_ROLE_AVATAR:rei").is_none(),
+        "grouped role chats in Active preview must not show role avatars on child rows"
     );
+    let sample_mark = visual
+        .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
+        .expect("Active sample preview shows the chat runtime");
     let active_sample_role_row = visual
         .debug_bounds("SETTINGS_PREVIEW_ROW:sample-reviewer")
         .expect("Active sample preview renders sample-reviewer row");
+    let sample_role_title = visual
+        .debug_bounds("SETTINGS_PREVIEW_TITLE:sample-reviewer")
+        .expect("Active sample preview renders sample-reviewer title");
+    assert!(
+        (sample_mark.left() - active_sample_role_row.left() - px(6.)).abs() < px(1.5)
+            && (sample_role_title.left() - sample_mark.right() - px(5.)).abs() < px(1.5),
+        "Active preview puts the runtime icon between row padding and title"
+    );
     assert!(
         visual
             .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-reviewer")
             .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-ship")
+                .is_some()
             && visual
                 .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-rei")
                 .is_some()
@@ -4084,8 +4125,8 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
             && visual
                 .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m2")
                 .is_some()
-            && active_sample_role_row.size.height > ws_sample_role_height + px(4.0),
-        "Active sample preview shows two-line location rows under Roles (pinned and unpinned) and linked missions matching Sessions (ws={ws_sample_role_height:?}, active={active_sample_role_row:?})"
+            && active_sample_role_row.size.height > projects_sample_role_height + px(4.0),
+        "Active sample preview shows two-line location rows under Roles (pinned and unpinned) and linked missions matching Sessions (projects={projects_sample_role_height:?}, active={active_sample_role_row:?})"
     );
     let active_pinned_role = visual
         .debug_bounds("SETTINGS_PREVIEW_ROLE:rei")
@@ -4093,19 +4134,30 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     let active_pinned_frontman = visual
         .debug_bounds("SETTINGS_PREVIEW_ROW:sample-frontman")
         .expect("Active sample preview renders individually pinned frontman");
+    let active_rei_row = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-rei")
+        .expect("Active sample preview renders Release notes inside pinned Rei");
+    let active_ship_row = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-ship")
+        .expect("Active sample preview renders Ship checklist inside pinned Rei");
     let active_roles_heading = visual
         .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
         .expect("Active sample preview renders Roles heading");
     assert!(
         active_pinned_frontman.bottom() <= active_pinned_role.top()
-            && active_pinned_role.bottom() <= active_roles_heading.top()
+            && active_pinned_role.bottom() <= active_rei_row.top()
+            && active_rei_row.bottom() <= active_ship_row.top()
+            && active_ship_row.bottom() <= active_roles_heading.top()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_PIN:sample-ship")
+                .is_none()
             && visual
                 .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:rei")
                 .is_some()
             && visual
                 .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:reviewer")
                 .is_none(),
-        "Active sample preview places pinned role Rei inside PINNED after individually pinned rows with a quiet pin"
+        "Active sample preview places pinned role Rei inside PINNED with older Release notes above Ship checklist and no individual pin mark"
     );
     assert!(
         visual
@@ -4123,6 +4175,8 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         .debug_bounds("SETTINGS_PREVIEW_SECTION:missions")
         .is_some());
 
+    // Turning Roles off in Active restores sample-ship into PINNED with its pin mark and role
+    // avatar, while unpinned role chats move to Sessions.
     let roles_toggle = visual
         .debug_bounds("SETTINGS_SIDEBAR_ROLES_TOGGLE")
         .unwrap();
@@ -4132,6 +4186,18 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
         .is_none());
     assert!(visual.debug_bounds("SETTINGS_PREVIEW_ROLE:rei").is_none());
+    let ungrouped_ship = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-ship")
+        .expect("sample-ship restored to PINNED when Roles is off");
+    let sessions_heading = visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:sessions")
+        .expect("Sessions heading visible when Roles is off");
+    assert!(
+        ungrouped_ship.bottom() <= sessions_heading.top()
+            && visual.debug_bounds("SETTINGS_PREVIEW_PIN:sample-ship").is_some()
+            && visual.debug_bounds("CHAT_ROLE_AVATAR:rei").is_some(),
+        "Turning Roles off in Active restores individual role-chat pins to PINNED with role avatar and pin mark"
+    );
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
         .is_some());
@@ -4145,7 +4211,7 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
             && visual
                 .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-rei")
                 .is_some(),
-        "Turning Roles off in Active falls back both pinned and unpinned role chats into Sessions with location lines"
+        "Turning Roles off in Active falls back unpinned role chats into Sessions with location lines"
     );
     store.read_with(&visual, |store, _| {
         assert!(
@@ -4156,7 +4222,7 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
                 .roles_section
         );
         assert!(
-            store
+            !store
                 .settings
                 .sidebar
                 .view(PresetKind::Projects)
@@ -4182,7 +4248,8 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
                 .pinned_section
         );
     });
-    // With Roles back on and Pinned still off, pinned sample role Rei falls back under ROLES without a pin badge.
+    // With Roles back on and Pinned still off, pinned sample role Rei falls back under ROLES
+    // without a pin badge, and sample-ship stays inside Rei with no individual pin mark.
     let roles_toggle = visual
         .debug_bounds("SETTINGS_SIDEBAR_ROLES_TOGGLE")
         .unwrap();
@@ -4198,8 +4265,11 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
             && visual.debug_bounds("SETTINGS_PREVIEW_ROLE:rei").is_some()
             && visual
                 .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:rei")
+                .is_none()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_PIN:sample-ship")
                 .is_none(),
-        "Turning Pinned off with Roles on places pinned role Rei in ROLES fallback without pin indicator"
+        "Turning Pinned off with Roles on places pinned role Rei in ROLES fallback without pin marks"
     );
     // Restore Roles off so subsequent assertions see the expected state.
     let roles_toggle = visual

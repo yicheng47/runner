@@ -411,13 +411,7 @@ impl Render for SidebarRowTest {
                 .into_iter()
                 .next()
                 .unwrap();
-            sidebar.render_sidebar_row(
-                row,
-                None,
-                None,
-                super::rows_render::RowDropMode::normal(DropKind::Leaf, None, Vec::new()),
-                cx,
-            )
+            sidebar.render_sidebar_row(row, None, None, DropKind::Leaf, None, Vec::new(), cx)
         });
         div().w(px(260.)).child(row)
     }
@@ -920,11 +914,9 @@ impl Render for SidebarContentsRenderTest {
                                 row,
                                 None,
                                 shortcut_index,
-                                super::rows_render::RowDropMode::normal(
-                                    DropKind::Leaf,
-                                    None,
-                                    visible.clone(),
-                                ),
+                                DropKind::Leaf,
+                                None,
+                                visible.clone(),
                                 cx,
                             )
                         }))
@@ -1204,6 +1196,7 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
         "tab-1",
         false,
         true,
+        true,
         "My tab".into(),
         None,
         true,
@@ -1246,6 +1239,7 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
     let pinned_chat_entries = tab_menu_entries(
         "tab-1",
         true,
+        true,
         false,
         "Chat".into(),
         Some("chat".into()),
@@ -1273,6 +1267,7 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
         "tab-1",
         false,
         true,
+        true,
         "Mixed tab".into(),
         None,
         true,
@@ -1294,6 +1289,7 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
     let terminal_only_entries = tab_menu_entries(
         "tab-1",
         false,
+        true,
         false,
         "Terminal".into(),
         Some("shell-1".into()),
@@ -1373,6 +1369,7 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
     let mission_entries = mission_menu_entries(
         "mission-node-1",
         false,
+        true,
         "mission-1",
         "My mission".into(),
         None,
@@ -1409,6 +1406,7 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
     let linked_entries = mission_menu_entries(
         "mission-node-1",
         false,
+        true,
         "mission-1",
         "My mission".into(),
         Some(&linked),
@@ -1428,6 +1426,23 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
         linked_entries[3].1,
         SidebarMenuAction::UnlinkMission("mission-1".into())
     );
+
+    let grouped_mission_entries = mission_menu_entries(
+        "mission-node-1",
+        true,
+        false,
+        "mission-1",
+        "My mission".into(),
+        Some(&linked),
+    );
+    assert_eq!(
+        menu_labels(&grouped_mission_entries),
+        ["Rename", "Link to chat", "Unlink from Frontman", "Archive"],
+        "grouped role chat linked missions hide Pin/Unpin while keeping Unlink"
+    );
+    assert!(grouped_mission_entries
+        .iter()
+        .all(|(_, action)| !matches!(action, SidebarMenuAction::TogglePin { .. })));
 }
 
 #[test]
@@ -1610,6 +1625,7 @@ fn sidebar_fork_menu_target_exposes_enabled_and_disabled_single_chats() {
     let entries = tab_menu_entries(
         "tab-1",
         false,
+        true,
         false,
         "Codex".into(),
         None,
@@ -1643,6 +1659,7 @@ fn sidebar_fork_menu_target_exposes_enabled_and_disabled_single_chats() {
     let busy_entries = tab_menu_entries(
         "tab-1",
         false,
+        true,
         false,
         "Codex".into(),
         None,
@@ -1666,6 +1683,7 @@ fn sidebar_fork_menu_target_exposes_enabled_and_disabled_single_chats() {
     let waiting_entries = tab_menu_entries(
         "tab-1",
         false,
+        true,
         false,
         "Waiting".into(),
         None,
@@ -1700,6 +1718,7 @@ fn sidebar_fork_menu_target_exposes_enabled_and_disabled_single_chats() {
     let copilot_entries = tab_menu_entries(
         "tab-1",
         false,
+        true,
         false,
         "Copilot".into(),
         None,

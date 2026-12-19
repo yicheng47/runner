@@ -371,12 +371,11 @@ impl Sidebar {
         };
         self.update_app_settings(cx, true, move |settings| {
             let active_view = settings.sidebar.active_session_view();
-            if head_pinned {
-                settings.sidebar_collapsed_active_groups.remove("pinned");
-            }
-            if let Some(role_key) = role_key.as_ref().filter(|_| active_view.roles_section) {
-                if !head_pinned
-                    && active_view.pinned_section
+            if let Some(role_key) = role_key
+                .as_ref()
+                .filter(|_| active_view.shows_roles_section())
+            {
+                if active_view.pinned_section
                     && settings
                         .sidebar_pinned_roles
                         .iter()
@@ -384,11 +383,13 @@ impl Sidebar {
                 {
                     settings.sidebar_collapsed_active_groups.remove("pinned");
                 } else {
-                    settings.sidebar_roles_open = true;
                     settings.sidebar_collapsed_active_groups.remove("roles");
                 }
                 settings.sidebar_collapsed_roles.remove(role_key);
             } else {
+                if head_pinned {
+                    settings.sidebar_collapsed_active_groups.remove("pinned");
+                }
                 settings.sidebar_projects_open = true;
                 settings.sidebar_chats_open = true;
                 settings

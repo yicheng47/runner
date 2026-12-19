@@ -2675,12 +2675,11 @@ fn remote_staged_placement_retry_scopes_to_original_choice_for_shell_and_chat() 
             .update(&mut visual, |root, window, cx| {
                 let sidebar = root.front_page_sidebar();
                 sidebar.update(cx, |sidebar, cx| {
-                    sidebar
-                        .remote_settings
-                        .as_mut()
-                        .unwrap()
-                        .sidebar_collapsed_roles
-                        .insert("coder-b".into());
+                    let settings = sidebar.remote_settings.as_mut().unwrap();
+                    settings.sidebar.current = crate::app_settings::SidebarSelection::View(
+                        crate::app_settings::PresetKind::Active,
+                    );
+                    settings.sidebar_collapsed_roles.insert("coder-b".into());
                     cx.notify();
                 });
                 pane_view.update(cx, |launcher, cx| {

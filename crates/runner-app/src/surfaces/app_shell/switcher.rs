@@ -116,6 +116,9 @@ impl NativeRoot {
         });
         self.ensure_sidebar_team_loaded(selection, cx);
         self.sync_sidebar_shortcut_rows(cx);
+        if let Some(workspace) = self.active_mission_workspace() {
+            workspace.update(cx, |_, cx| cx.notify());
+        }
         cx.notify();
     }
 
@@ -130,6 +133,9 @@ impl NativeRoot {
         }
         self.restore_sidebar_focus_for_selection(next, window, cx);
         self.sync_sidebar_shortcut_rows(cx);
+        if let Some(workspace) = self.active_mission_workspace() {
+            workspace.update(cx, |_, cx| cx.notify());
+        }
         cx.notify();
     }
 

@@ -30,13 +30,13 @@ impl NativeRoot {
             return;
         };
         let view = self.front_page_sidebar().read(cx).active_session_view(cx);
-        if !view.roles_section && view.preset == crate::app_settings::PresetKind::Projects {
+        if !view.shows_roles_section() && view.preset == crate::app_settings::PresetKind::Projects {
             self.reveal_started_scope(scope, cx);
             return;
         }
         self.front_page_sidebar().update(cx, |sidebar, cx| {
             sidebar.update_app_settings(cx, true, |settings| {
-                if view.roles_section {
+                if view.shows_roles_section() {
                     if view.pinned_section
                         && settings
                             .sidebar_pinned_roles
@@ -45,7 +45,6 @@ impl NativeRoot {
                     {
                         settings.sidebar_collapsed_active_groups.remove("pinned");
                     } else {
-                        settings.sidebar_roles_open = true;
                         settings.sidebar_collapsed_active_groups.remove("roles");
                     }
                     settings.sidebar_collapsed_roles.remove(&role_key);

@@ -2161,6 +2161,7 @@ fn remote_mission_menus_and_picker_source_follow_host_capabilities_and_project_s
                 menus::mission_menu_entries(
                     &node.id,
                     s.mission_menu_pinned(&node, cx),
+                    !s.pin_blocked_for_node(&node.id, cx),
                     &summary.mission.id,
                     summary.mission.title,
                     summary.mission.linked_chat.as_ref(),

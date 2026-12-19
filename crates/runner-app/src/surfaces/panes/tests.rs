@@ -7761,7 +7761,9 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
         })
     });
 
-    // Under Roles the chat shows its runtime. Pinning it restores its role avatar.
+    // 1. In Projects (no Roles section), unpinned and pinned role chats show `CHAT_ROLE_AVATAR:architect`
+    // at 12×12 inside their sidebar mark; switching to Active (Roles on) shows `SIDEBAR_ROLE_AVATAR:role-arch`
+    // on the role header and the runtime icon (not CHAT_ROLE_AVATAR) on the grouped chat row even while pinned.
     host.update(&mut visual, |root, _, cx| {
         root.apply_tab_rows(cx);
         root.set_route(crate::AppRoute::Chat, cx);
@@ -7774,18 +7776,25 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
         Box::leak(format!("SIDEBAR_ROW sidebar-tab-{}", role_tab.id).into_boxed_str());
     let sidebar_mark_selector: &'static str =
         Box::leak(format!("SIDEBAR_MARK sidebar-tab-{}", role_tab.id).into_boxed_str());
-    wait(&mut visual, "unpinned role chat row under Roles", &|v| {
-        v.debug_bounds(sidebar_row_selector).is_some()
-            && v.debug_bounds("SIDEBAR_ROLE_AVATAR:role-arch").is_some()
-            && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
-    });
-    assert!(
-        visual.debug_bounds(sidebar_mark_selector).is_some(),
-        "unpinned role chat under Roles shows its runtime"
+    let active_row_selector: &'static str =
+        Box::leak(format!("SIDEBAR_ROW active-{}", role_tab.id).into_boxed_str());
+    let active_mark_selector: &'static str =
+        Box::leak(format!("SIDEBAR_MARK active-{}", role_tab.id).into_boxed_str());
+    wait(
+        &mut visual,
+        "unpinned role chat avatar in Projects sidebar row",
+        &|v| {
+            v.debug_bounds(sidebar_row_selector).is_some()
+                && v.debug_bounds(sidebar_mark_selector).is_some()
+                && v.debug_bounds("CHAT_ROLE_AVATAR:architect").is_some()
+                && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+        },
     );
     assert!(
-        visual.debug_bounds("CHAT_ROLE_AVATAR:architect").is_none(),
-        "unpinned role chat under Roles must not render CHAT_ROLE_AVATAR"
+        visual
+            .debug_bounds("SIDEBAR_ROLE_AVATAR:role-arch")
+            .is_none(),
+        "Projects has no Roles section header"
     );
 
     {
@@ -7797,7 +7806,7 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
     });
     wait(
         &mut visual,
-        "pinned role chat avatar in sidebar row",
+        "pinned role chat avatar in Projects sidebar row",
         &|v| {
             v.debug_bounds(sidebar_mark_selector).is_some()
                 && v.debug_bounds("CHAT_ROLE_AVATAR:architect").is_some()
@@ -7817,6 +7826,37 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
         sidebar_avatar.right() < plain_pane_mark.left(),
         "plain chat pane mark {plain_pane_mark:?} must not render role avatar {sidebar_avatar:?}"
     );
+
+    // Switching to Active (Roles on) groups the pinned role chat under Roles with its runtime icon.
+    host.update(&mut visual, |root, window, cx| {
+        root.select_sidebar_view(
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Active),
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait(&mut visual, "role chat row under Active Roles", &|v| {
+        v.debug_bounds(active_row_selector).is_some()
+            && v.debug_bounds("SIDEBAR_ROLE_AVATAR:role-arch").is_some()
+            && v.debug_bounds("PANE_RUNTIME_MARK:p1").is_some()
+    });
+    assert!(
+        visual.debug_bounds(active_mark_selector).is_some(),
+        "grouped role chat under Active Roles shows its runtime"
+    );
+    assert!(
+        visual.debug_bounds("CHAT_ROLE_AVATAR:architect").is_none(),
+        "grouped role chat under Active Roles must not render CHAT_ROLE_AVATAR"
+    );
+    host.update(&mut visual, |root, window, cx| {
+        root.select_sidebar_view(
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Projects),
+            window,
+            cx,
+        );
+    })
+    .unwrap();
 
     // 2. Collapse sidebar and activate the role chat: the pane header renders
     // `CHAT_ROLE_AVATAR:architect` at 15×15 inside `PANE_RUNTIME_MARK:p1`.

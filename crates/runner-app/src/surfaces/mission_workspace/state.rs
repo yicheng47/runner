@@ -277,6 +277,7 @@ impl MissionWorkspace {
             render_regions: HashMap::new(),
             window_label,
             shell,
+            sidebar: None,
             app_store: app_store.clone(),
             store_revisions,
             drawer_title_revisions: app_store.read(cx).terminal_title_revisions.clone(),
@@ -382,6 +383,7 @@ impl MissionWorkspace {
             action_menu,
             menu_actions: Vec::new(),
             menu_pinned: false,
+            menu_pin_blocked: false,
             rename_modal: None,
             mission_id_copy,
             mission_worktree_copy,
@@ -875,6 +877,11 @@ impl MissionWorkspace {
             .update_app_settings(&self.app_store, cx, persist, update)
     }
 
+    pub(crate) fn with_sidebar(mut self, sidebar: WeakEntity<super::sidebar::Sidebar>) -> Self {
+        self.sidebar = Some(sidebar);
+        self
+    }
+
     pub(crate) fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
         if self.sidebar_collapsed != collapsed {
             self.sidebar_collapsed = collapsed;
@@ -1006,9 +1013,10 @@ impl MissionWorkspace {
         } else {
             false
         };
-        let pin_moved = self
-            .mission_view()
-            .is_some_and(|mission| self.mission_pinned(&mission, cx) != self.menu_pinned);
+        let pin_moved = self.mission_view().is_some_and(|mission| {
+            self.mission_pinned(&mission, cx) != self.menu_pinned
+                || self.mission_pin_blocked(&mission, cx) != self.menu_pin_blocked
+        });
         if revisions.locale != previous.locale
             || revisions.settings != previous.settings
             || revisions.worktrees != previous.worktrees

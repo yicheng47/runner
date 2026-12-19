@@ -140,8 +140,28 @@ impl Sidebar {
     }
 
     /// Whether the sidebar row of tab `tab_id` is pinned, or `None` when the
-    /// tab has no row to pin.
+    /// tab has no row to pin or individual pinning is suppressed by role grouping.
     pub(crate) fn tab_pinned(&self, tab_id: &str, cx: &App) -> Option<bool> {
+        self.tab_pinned_inner(tab_id, None, cx)
+    }
+
+    pub(crate) fn tab_pinned_for_layout(&self, layout: &PaneLayout, cx: &App) -> Option<bool> {
+        self.tab_pinned_inner(&layout.id, Some(layout), cx)
+    }
+
+    fn tab_pinned_inner(
+        &self,
+        tab_id: &str,
+        live_layout: Option<&PaneLayout>,
+        cx: &App,
+    ) -> Option<bool> {
+        let blocked = match live_layout {
+            Some(layout) => self.pin_blocked_for_tab(tab_id, layout, cx),
+            None => self.pin_blocked_for_node(tab_id, cx),
+        };
+        if blocked {
+            return None;
+        }
         if self.front_page.is_remote() {
             self.source_nodes(cx)
                 .into_iter()
@@ -211,9 +231,11 @@ impl Sidebar {
                     .is_fork_pending(&target.session_id)
             })
         });
+        let allow_pin = !self.pin_blocked_for_node(&node.id, cx);
         let entries = tab_menu_entries(
             &node.id,
             node.pinned_position.is_some(),
+            allow_pin,
             multi_pane,
             rename_original,
             rename_session_id,
@@ -243,9 +265,11 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let pinned = self.mission_menu_pinned(&node, cx);
+        let allow_pin = !self.pin_blocked_for_node(&node.id, cx);
         let mut entries = mission_menu_entries(
             &node.id,
             pinned,
+            allow_pin,
             &summary.mission.id,
             summary.mission.title,
             summary.mission.linked_chat.as_ref(),
@@ -801,6 +825,7 @@ impl Sidebar {
 pub(super) fn tab_menu_entries(
     node_id: &str,
     pinned: bool,
+    allow_pin: bool,
     split: bool,
     original: String,
     rename_session_id: Option<String>,
@@ -838,18 +863,20 @@ pub(super) fn tab_menu_entries(
         }
         entries.push((item, SidebarMenuAction::ForkChat(target.session_id)));
     }
-    entries.push((
-        UiMenuItem::new(if pinned {
-            crate::i18n::message("ui.unpin")
-        } else {
-            crate::i18n::message("ui.pin")
-        })
-        .icon(if pinned { "pin-off.svg" } else { "pin.svg" }),
-        SidebarMenuAction::TogglePin {
-            node_id: node_id.to_owned(),
-            pinned,
-        },
-    ));
+    if allow_pin {
+        entries.push((
+            UiMenuItem::new(if pinned {
+                crate::i18n::message("ui.unpin")
+            } else {
+                crate::i18n::message("ui.pin")
+            })
+            .icon(if pinned { "pin-off.svg" } else { "pin.svg" }),
+            SidebarMenuAction::TogglePin {
+                node_id: node_id.to_owned(),
+                pinned,
+            },
+        ));
+    }
     if !chat_session_ids.is_empty() {
         let mut item = UiMenuItem::new(if split {
             crate::i18n::message("ui.archive_all")
@@ -904,12 +931,14 @@ pub(super) fn sidebar_tab_icon(
 pub(super) fn mission_menu_entries(
     node_id: &str,
     pinned: bool,
+    allow_pin: bool,
     mission_id: &str,
     original: String,
     linked: Option<&runner_core::protocol::LinkedChat>,
 ) -> Vec<(UiMenuItem, SidebarMenuAction)> {
-    let mut entries = vec![
-        (
+    let mut entries = Vec::new();
+    if allow_pin {
+        entries.push((
             UiMenuItem::new(if pinned {
                 crate::i18n::message("ui.unpin")
             } else {
@@ -920,7 +949,9 @@ pub(super) fn mission_menu_entries(
                 node_id: node_id.to_owned(),
                 pinned,
             },
-        ),
+        ));
+    }
+    entries.extend([
         (
             UiMenuItem::new(crate::i18n::message("ui.rename")).icon("pencil.svg"),
             SidebarMenuAction::Rename(SidebarRenameTarget::Mission {
@@ -934,7 +965,7 @@ pub(super) fn mission_menu_entries(
                 .submenu(),
             SidebarMenuAction::LinkToChat(mission_id.to_owned()),
         ),
-    ];
+    ]);
     if let Some(chat) = linked {
         entries.push((
             UiMenuItem::new(crate::i18n::messagef(

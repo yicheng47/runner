@@ -20,135 +20,6 @@ use runner_app::ui::Tooltip;
 
 use runner_core::protocol::node::NodeType;
 
-#[derive(Clone, Debug)]
-pub(super) enum RowDropMode {
-    Normal {
-        kind: DropKind,
-        parent_id: Option<String>,
-        visible_ids: Vec<String>,
-        /// True only inside a Workspace project's child list or Recents (never
-        /// inside PINNED or ROLES), where dropping a role chat moves its project.
-        allow_role_scope: bool,
-    },
-    /// A role chat inside a role group (in ROLES when `pinned_role` is `None`,
-    /// or inside a pinned role group in PINNED when `Some(role_key)`):
-    /// draggable and a full-row mission link target, with no reorder lines.
-    RoleChild { pinned_role: Option<String> },
-    /// A Workspace linked mission under a role chat inside a role group: keeps
-    /// mission-to-group linking and mission reordering, lets pinned role chats
-    /// unpin onto the role group or ROLES, and never moves a role chat's project.
-    RoleLinkedMission {
-        parent_id: Option<String>,
-        visible_ids: Vec<String>,
-        pinned_role: Option<String>,
-    },
-}
-
-enum RowHoverAction<'a> {
-    Link,
-    UnpinToRoles(Option<&'a str>),
-    RoleScope(Option<&'a str>),
-    Reorder {
-        kind: DropKind,
-        parent_id: Option<&'a str>,
-        visible_ids: &'a [String],
-        after: bool,
-    },
-    Clear,
-}
-
-impl RowDropMode {
-    pub(super) fn normal(
-        kind: DropKind,
-        parent_id: Option<String>,
-        visible_ids: Vec<String>,
-    ) -> Self {
-        Self::Normal {
-            kind,
-            parent_id,
-            visible_ids,
-            allow_role_scope: kind == DropKind::Leaf,
-        }
-    }
-
-    fn reorder_kind(&self) -> Option<DropKind> {
-        match self {
-            Self::Normal { kind, .. } => Some(*kind),
-            Self::RoleLinkedMission { .. } => Some(DropKind::Leaf),
-            Self::RoleChild { .. } => None,
-        }
-    }
-
-    fn resolve_hover(
-        &self,
-        is_role_chat: bool,
-        is_mission: bool,
-        has_link_chats: bool,
-        position_y: Pixels,
-        bounds: &Bounds<Pixels>,
-    ) -> RowHoverAction<'_> {
-        let after_center = position_y > bounds.center().y;
-        match self {
-            Self::RoleChild { pinned_role } => {
-                if has_link_chats && is_mission {
-                    RowHoverAction::Link
-                } else {
-                    RowHoverAction::UnpinToRoles(pinned_role.as_deref())
-                }
-            }
-            Self::RoleLinkedMission {
-                parent_id,
-                visible_ids,
-                pinned_role,
-            } => {
-                if is_role_chat {
-                    RowHoverAction::UnpinToRoles(pinned_role.as_deref())
-                } else if !is_mission {
-                    RowHoverAction::Clear
-                } else {
-                    RowHoverAction::Reorder {
-                        kind: DropKind::Leaf,
-                        parent_id: parent_id.as_deref(),
-                        visible_ids,
-                        after: after_center,
-                    }
-                }
-            }
-            Self::Normal {
-                kind,
-                parent_id,
-                visible_ids,
-                allow_role_scope,
-            } => {
-                if *kind == DropKind::Leaf && is_role_chat {
-                    return if *allow_role_scope {
-                        RowHoverAction::RoleScope(parent_id.as_deref())
-                    } else {
-                        RowHoverAction::Clear
-                    };
-                }
-                let mut after = after_center;
-                if has_link_chats && is_mission {
-                    match super::link::chat_row_zone(
-                        f32::from(position_y),
-                        f32::from(bounds.top()),
-                        f32::from(bounds.size.height),
-                    ) {
-                        super::link::ChatRowZone::Link => return RowHoverAction::Link,
-                        zone => after = zone == super::link::ChatRowZone::After,
-                    }
-                }
-                RowHoverAction::Reorder {
-                    kind: *kind,
-                    parent_id: parent_id.as_deref(),
-                    visible_ids,
-                    after,
-                }
-            }
-        }
-    }
-}
-
 /// A tab row heading a linked group (#748): collapsed, it shows its most urgent
 /// mission instead of the chat's own status and the group's summary under its
 /// title; expanded, how many missions it links. Its box spans the group's inner
@@ -356,11 +227,12 @@ impl Sidebar {
         members: Vec<SessionDisplay>,
         attention: AttentionState,
         shortcut_index: Option<u8>,
-        drop_mode: RowDropMode,
+        drop_kind: DropKind,
+        parent_id: Option<String>,
+        visible_ids: Vec<String>,
         group: GroupHead,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_role_child = matches!(drop_mode, RowDropMode::RoleChild { .. });
         let active = self.tab_selected(&node.id, cx);
         // An expanded group's head drops after the whole group, so the group draws that line.
         let after_group = group.in_group && group.links.is_some();
@@ -380,7 +252,7 @@ impl Sidebar {
         let single_identity = (pane_count == 1)
             .then(|| members.first().map(|member| &member.identity))
             .flatten();
-        let leaf_icon = sidebar_tab_icon(pane_count, single_identity, is_role_child);
+        let leaf_icon = sidebar_tab_icon(pane_count, single_identity, false);
         let location = self.tab_location(&node, &members, cx);
         let menu_node = node.clone();
         let menu_layout = layout.clone();
@@ -451,11 +323,7 @@ impl Sidebar {
             let subtitle = group
                 .summary
                 .or_else(|| super::location::render_branch_subtitle(&node.id, &location));
-            let tooltip = if is_role_child {
-                self.role_chat_tooltip(&node, &members, &location, cx)
-            } else {
-                (!collapsed_head).then_some(location.tooltip).flatten()
-            };
+            let tooltip = (!collapsed_head).then_some(location.tooltip).flatten();
             super::elements::sidebar_item_row_with(
                 SharedString::from(format!("sidebar-tab-{}", node.id)),
                 &SidebarItemView {
@@ -524,7 +392,9 @@ impl Sidebar {
             &node,
             label,
             Some((leaf_icon, live)),
-            drop_mode,
+            drop_kind,
+            parent_id,
+            visible_ids,
             None,
             link_chats,
             after_group,
@@ -573,7 +443,9 @@ impl Sidebar {
         attention: AttentionState,
         project_id: Option<String>,
         shortcut_index: Option<u8>,
-        drop_mode: RowDropMode,
+        drop_kind: DropKind,
+        parent_id: Option<String>,
+        visible_ids: Vec<String>,
         group: Option<(String, super::link::MissionShape)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -706,7 +578,9 @@ impl Sidebar {
             &node,
             label,
             None,
-            drop_mode,
+            drop_kind,
+            parent_id,
+            visible_ids,
             group,
             Vec::new(),
             false,
@@ -720,7 +594,6 @@ impl Sidebar {
         node: NodeRow,
         project: crate::surfaces::front_page::model::ProjectDisplay,
         nested: Vec<SidebarRow>,
-        role_chat_count: usize,
         _attention: AttentionState,
         visible_projects: Vec<String>,
         tab_index_by_node: &HashMap<String, u8>,
@@ -950,54 +823,21 @@ impl Sidebar {
                     .bg(theme::accent()),
             );
         }
-        let role_scope_marker = format!("role-scope:{}", node.id);
-        let role_scope_active = self.drop_marker.as_deref() == Some(role_scope_marker.as_str());
-        let clear_project_marker = container_marker.clone();
-        let clear_role_scope_marker = role_scope_marker.clone();
-        let role_scope_selector_id = node.id.clone();
-        let role_scope_project_id = node.id.clone();
+        let clear_project_marker = container_marker;
         div()
-            .relative()
             .flex()
             .flex_col()
             .gap(rems(2. / 16.))
             .on_drag_move::<SidebarNodeDrag>(cx.listener(
                 move |this, event: &DragMoveEvent<SidebarNodeDrag>, _, cx| {
-                    let dragged = event.drag(cx).node_id.clone();
-                    if !event.bounds.contains(&event.event.position) {
-                        if this.drop_marker.as_deref() == Some(clear_project_marker.as_str())
-                            || this.drop_marker.as_deref() == Some(clear_role_scope_marker.as_str())
-                        {
-                            this.clear_drop_target(&dragged, cx);
-                        }
-                        return;
-                    }
-                    if this.is_grouped_role_chat(&dragged, cx) {
-                        this.update_role_chat_scope_drop(
-                            &dragged,
-                            Some(&role_scope_project_id),
-                            cx,
-                        );
+                    if !event.bounds.contains(&event.event.position)
+                        && this.drop_marker.as_deref() == Some(clear_project_marker.as_str())
+                    {
+                        let dragged = event.drag(cx).node_id.clone();
+                        this.clear_drop_target(&dragged, cx);
                     }
                 },
             ))
-            .on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
-                this.commit_sidebar_drop(&drag.node_id, window, cx);
-            }))
-            .when(role_scope_active, |project_box| {
-                project_box.child(
-                    div()
-                        .debug_selector(move || {
-                            format!("SIDEBAR_ROLE_SCOPE_DROP:{role_scope_selector_id}")
-                        })
-                        .absolute()
-                        .inset_0()
-                        .rounded(rems(6. / 16.))
-                        .border_1()
-                        .border_color(theme::accent())
-                        .bg(theme::with_alpha(theme::accent(), 0.06)),
-                )
-            })
             .child(header_wrap)
             .children((!collapsed).then(|| {
                 project_children()
@@ -1007,11 +847,7 @@ impl Sidebar {
                         if launcher_here {
                             Vec::new()
                         } else {
-                            vec![self.render_empty_project_drop_area(
-                                node.id.clone(),
-                                role_chat_count,
-                                cx,
-                            )]
+                            vec![self.render_empty_project_drop_area(node.id.clone(), cx)]
                         }
                     } else {
                         self.render_scope(
@@ -1042,25 +878,15 @@ impl Sidebar {
     fn render_empty_project_drop_area(
         &self,
         project_node_id: String,
-        role_chat_count: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let marker = format!("container:{project_node_id}");
         let active = self.drop_marker.as_deref() == Some(marker.as_str());
         let drop_project_id = project_node_id.clone();
-        let label = if role_chat_count > 0 {
-            crate::i18n::tn("sidebar.project_chats_under_roles", role_chat_count)
-        } else {
-            crate::i18n::text("ui.empty").to_owned()
-        };
         let mut area = div()
             .id(SharedString::from(format!(
                 "sidebar-empty-project-drop-{project_node_id}"
             )))
-            .when(role_chat_count > 0, |el| {
-                let id = project_node_id.clone();
-                el.debug_selector(move || format!("SIDEBAR_PROJECT_UNDER_ROLES:{id}"))
-            })
             .relative()
             .flex_none()
             .on_drag_move::<SidebarNodeDrag>(cx.listener(
@@ -1075,7 +901,7 @@ impl Sidebar {
             .on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
                 this.commit_sidebar_drop(&drag.node_id, window, cx);
             }))
-            .child(empty_sidebar_label(label));
+            .child(empty_sidebar_label(crate::i18n::text("ui.empty")));
         if active {
             area = area.child(
                 div()
@@ -1199,7 +1025,9 @@ impl Sidebar {
         node: &NodeRow,
         label: String,
         icon: Option<(ChatIcon, bool)>,
-        drop_mode: RowDropMode,
+        kind: DropKind,
+        parent_id: Option<String>,
+        visible_ids: Vec<String>,
         group: Option<String>,
         link_chats: Vec<(String, String)>,
         after_group: bool,
@@ -1216,6 +1044,9 @@ impl Sidebar {
         let drag = SidebarNodeDrag::new(node.id.clone(), label.clone(), icon);
         let drag_root = cx.entity();
         let hovered_id = node.id.clone();
+        let prefix = marker_prefix(kind);
+        let marker_before = format!("{prefix}:{}:false", node.id);
+        let marker_after = format!("{prefix}:{}:true", node.id);
         let link_marker = format!("link:{}", node.id);
         let link_active = self.drop_marker.as_deref() == Some(link_marker.as_str());
         let link_label = match link_chats.as_slice() {
@@ -1225,20 +1056,11 @@ impl Sidebar {
         let dragged_here = node.node_type == NodeType::Mission
             && self.dragged_id.as_deref() == Some(node.id.as_str());
         let drag_selector_id = node.id.clone();
-        let reorder_markers = drop_mode.reorder_kind().map(|kind| {
-            let prefix = marker_prefix(kind);
-            (
-                format!("{prefix}:{}:false", node.id),
-                format!("{prefix}:{}:true", node.id),
-            )
-        });
-        let active_before = reorder_markers
-            .as_ref()
-            .is_some_and(|(before, _)| self.drop_marker.as_deref() == Some(before.as_str()));
-        let active_after = !after_group
-            && reorder_markers
-                .as_ref()
-                .is_some_and(|(_, after)| self.drop_marker.as_deref() == Some(after.as_str()));
+        let active_before = self.drop_marker.as_deref() == Some(marker_before.as_str());
+        let active_after =
+            !after_group && self.drop_marker.as_deref() == Some(marker_after.as_str());
+        let clear_before = marker_before;
+        let clear_after = marker_after;
         let clear_link = link_marker;
         let mut wrapper = crate::platform_ui::sidebar_row_wrapper(SharedString::from(format!(
             "sidebar-drag-{}",
@@ -1259,84 +1081,55 @@ impl Sidebar {
         .on_drag_move::<SidebarNodeDrag>(cx.listener(
             move |this, event: &DragMoveEvent<SidebarNodeDrag>, _, cx| {
                 if !event.bounds.contains(&event.event.position) {
-                    let owns_marker = this.drop_marker.as_deref().is_some_and(|marker| {
-                        marker == clear_link
-                            || reorder_markers
-                                .as_ref()
-                                .is_some_and(|(before, after)| marker == before || marker == after)
-                    });
-                    if owns_marker {
+                    if matches!(
+                        this.drop_marker.as_deref(),
+                        Some(marker)
+                            if marker == clear_link
+                                || marker == clear_before
+                                || marker == clear_after
+                    ) {
                         let dragged = event.drag(cx).node_id.clone();
                         this.clear_drop_target(&dragged, cx);
                     }
                     return;
                 }
                 let dragged = event.drag(cx).node_id.clone();
-                let is_role_chat = this.is_grouped_role_chat(&dragged, cx);
-                let is_mission = !is_role_chat && this.is_mission_node(&dragged, cx);
-                let action = drop_mode.resolve_hover(
-                    is_role_chat,
-                    is_mission,
-                    !link_chats.is_empty(),
-                    event.event.position.y,
-                    &event.bounds,
-                );
-                match action {
-                    RowHoverAction::Link => {
-                        if this.can_link_drop(&dragged, &hovered_id, &link_chats, cx) {
-                            this.set_link_drop(
-                                super::link::LinkDrop {
-                                    mission_node: dragged,
-                                    tab_node: hovered_id.clone(),
-                                    chats: link_chats.clone(),
-                                },
-                                cx,
-                            );
-                        } else {
-                            this.clear_drop_target(&dragged, cx);
+                let mut after = event.event.position.y > event.bounds.center().y;
+                if !link_chats.is_empty() && this.is_mission_node(&dragged, cx) {
+                    match super::link::chat_row_zone(
+                        f32::from(event.event.position.y),
+                        f32::from(event.bounds.top()),
+                        f32::from(event.bounds.size.height),
+                    ) {
+                        super::link::ChatRowZone::Link => {
+                            if this.can_link_drop(&dragged, &hovered_id, &link_chats, cx) {
+                                this.set_link_drop(
+                                    super::link::LinkDrop {
+                                        mission_node: dragged,
+                                        tab_node: hovered_id.clone(),
+                                        chats: link_chats.clone(),
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                this.clear_drop_target(&dragged, cx);
+                            }
+                            return;
                         }
-                    }
-                    RowHoverAction::UnpinToRoles(pinned_role) => {
-                        let drop_and_marker = match pinned_role {
-                            Some(role_key) => this
-                                .pinned_role_unpin_drop(&dragged, role_key, cx)
-                                .map(|drop| (drop, format!("pinned-role-unpin:{role_key}"))),
-                            None => this
-                                .roles_section_unpin_drop(&dragged, cx)
-                                .map(|drop| (drop, "active:roles".to_owned())),
-                        };
-                        if let Some((drop, marker)) = drop_and_marker {
-                            this.set_active_drop(&dragged, drop, marker, cx);
-                        } else {
-                            this.clear_drop_target(&dragged, cx);
-                        }
-                    }
-                    RowHoverAction::RoleScope(parent_id) => {
-                        this.update_role_chat_scope_drop(&dragged, parent_id, cx);
-                    }
-                    RowHoverAction::Reorder {
-                        kind,
-                        parent_id,
-                        visible_ids,
-                        after,
-                    } => {
-                        let prefix = marker_prefix(kind);
-                        this.update_row_drop_target(
-                            &dragged,
-                            kind,
-                            parent_id,
-                            visible_ids,
-                            &hovered_id,
-                            after,
-                            format!("{prefix}:{hovered_id}:{after}"),
-                            group.clone(),
-                            cx,
-                        );
-                    }
-                    RowHoverAction::Clear => {
-                        this.clear_drop_target(&dragged, cx);
+                        zone => after = zone == super::link::ChatRowZone::After,
                     }
                 }
+                this.update_row_drop_target(
+                    &dragged,
+                    kind,
+                    parent_id.as_deref(),
+                    &visible_ids,
+                    &hovered_id,
+                    after,
+                    format!("{prefix}:{hovered_id}:{after}"),
+                    group.clone(),
+                    cx,
+                );
             },
         ))
         .on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
