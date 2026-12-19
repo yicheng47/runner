@@ -387,6 +387,7 @@ pub(crate) struct MissionWorkspace {
     presentation: remote::MissionPresentation,
     window_label: String,
     shell: WeakEntity<NativeRoot>,
+    sidebar: Option<WeakEntity<super::sidebar::Sidebar>>,
     app_store: Entity<AppStore>,
     store_revisions: StoreRevisions,
     drawer_title_revisions: HashMap<String, u64>,
@@ -490,8 +491,9 @@ pub(crate) struct MissionWorkspace {
     action_menu: Entity<PopoverMenu>,
     menu_actions: Vec<MissionMenuAction>,
     /// The pin the header's menu offers to change, to redraw it when a
-    /// linked mission's group is pinned elsewhere.
+    /// linked mission's group is pinned elsewhere or switches pin-blocking views.
     menu_pinned: bool,
+    menu_pin_blocked: bool,
     pub(crate) rename_modal: Option<MissionRenameModal>,
     mission_id_copy: Entity<CopyValueButton>,
     mission_worktree_copy: Entity<CopyValueButton>,

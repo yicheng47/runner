@@ -194,7 +194,6 @@ impl SettingsPane {
                 "sidebar_settings.pinned_section",
                 "sidebar_settings.roles_section",
                 "sidebar_settings.status",
-                "ui.workspace",
                 "ui.projects",
                 "ui.active",
             ],

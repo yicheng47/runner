@@ -82,18 +82,6 @@ impl Sidebar {
                 };
             let mut walk = Vec::new();
             push_items(&mut walk, &projection.pinned);
-            for role in &projection.pinned_roles {
-                if !role.is_collapsed(collapsed_roles) {
-                    push_items(&mut walk, &role.visible_items);
-                }
-            }
-            if settings.sidebar_roles_open {
-                for role in &projection.roles {
-                    if !role.is_collapsed(collapsed_roles) {
-                        push_items(&mut walk, &role.visible_items);
-                    }
-                }
-            }
             if settings.sidebar_projects_open {
                 for project_group in &projection.projects {
                     if !settings

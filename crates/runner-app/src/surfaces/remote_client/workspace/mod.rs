@@ -493,6 +493,7 @@ impl RemoteClient {
                 window,
                 workspace_cx,
             )
+            .with_sidebar(sidebar.downgrade())
         });
         self.workspace = Some(RemoteWindow {
             mission_workspace,

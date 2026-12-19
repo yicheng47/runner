@@ -576,7 +576,7 @@ impl NativeRoot {
         }
         self.front_page_sidebar()
             .read(cx)
-            .tab_pinned(&layout.id, cx)
+            .tab_pinned_for_layout(layout, cx)
     }
 
     pub(super) fn pin_tab(

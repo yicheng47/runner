@@ -1125,20 +1125,25 @@ impl Sidebar {
                     .iter()
                     .filter_map(|id| rows.iter().find(|row| &row.node().id == id).cloned())
                     .collect::<Vec<_>>();
-                let drop_mode = super::rows_render::RowDropMode::normal(
-                    drop_kind,
-                    parent_id.clone(),
-                    visible.clone(),
-                );
                 if missions.is_empty() {
-                    self.render_sidebar_row(row, project_id.clone(), shortcut_index, drop_mode, cx)
+                    self.render_sidebar_row(
+                        row,
+                        project_id.clone(),
+                        shortcut_index,
+                        drop_kind,
+                        parent_id.clone(),
+                        visible.clone(),
+                        cx,
+                    )
                 } else {
                     self.render_link_group(
                         row,
                         missions,
                         project_id.clone(),
                         shortcut_index,
-                        drop_mode,
+                        drop_kind,
+                        parent_id.clone(),
+                        visible.clone(),
                         tab_index_by_node,
                         cx,
                     )
@@ -1197,7 +1202,9 @@ impl Sidebar {
         missions: Vec<SidebarRow>,
         project_id: Option<String>,
         shortcut_index: Option<u8>,
-        drop_mode: super::rows_render::RowDropMode,
+        drop_kind: DropKind,
+        parent_id: Option<String>,
+        visible_ids: Vec<String>,
         tab_index_by_node: &HashMap<String, u8>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1217,18 +1224,8 @@ impl Sidebar {
                 .target
                 .matches(runner_core::protocol::node::NodeType::Tab, &tab_id)
         });
-        // Under PINNED there is no project/role rule to clear, so the group keeps no gutter.
-        let flush = matches!(
-            drop_mode,
-            super::rows_render::RowDropMode::Normal {
-                kind: DropKind::Pinned,
-                ..
-            }
-        );
-        let head_role_pin = match &drop_mode {
-            super::rows_render::RowDropMode::RoleChild { pinned_role } => Some(pinned_role.clone()),
-            _ => None,
-        };
+        // Under PINNED there is no project rule to clear, so the group keeps no gutter.
+        let flush = drop_kind == DropKind::Pinned;
         let shift = if flush { ACTIVE_HEAD_SHIFT } else { HEAD_SHIFT };
         let mark = shift + mark_x(head.node().pinned_position.is_some() && !renaming);
         let selected = self.tab_selected(&tab_id, cx)
@@ -1237,20 +1234,9 @@ impl Sidebar {
                     if self.mission_selected(&summary.mission.id, cx))
             });
         let toggle = self.link_group_toggle(&tab_id, collapsed, flush, cx);
-        let after_marker = match &drop_mode {
-            super::rows_render::RowDropMode::Normal { kind, .. } => Some(format!(
-                "{}:{tab_id}:true",
-                super::rows_render::marker_prefix(*kind)
-            )),
-            super::rows_render::RowDropMode::RoleChild { .. }
-            | super::rows_render::RowDropMode::RoleLinkedMission { .. } => None,
-        };
-        let head_allows_role_scope = matches!(
-            drop_mode,
-            super::rows_render::RowDropMode::Normal {
-                allow_role_scope: true,
-                ..
-            }
+        let after_marker = format!(
+            "{}:{tab_id}:true",
+            super::rows_render::marker_prefix(drop_kind)
         );
         let head_attention = head.attention();
         let head = match head {
@@ -1265,7 +1251,9 @@ impl Sidebar {
                 members,
                 attention,
                 shortcut_index,
-                drop_mode,
+                drop_kind,
+                parent_id,
+                visible_ids,
                 super::rows_render::GroupHead {
                     attention: collapsed.then_some(linked_group_urgent_attention(
                         state.attention,
@@ -1278,9 +1266,15 @@ impl Sidebar {
                 },
                 cx,
             ),
-            head => {
-                self.render_sidebar_row(head, project_id.clone(), shortcut_index, drop_mode, cx)
-            }
+            head => self.render_sidebar_row(
+                head,
+                project_id.clone(),
+                shortcut_index,
+                drop_kind,
+                parent_id,
+                visible_ids,
+                cx,
+            ),
         };
         // The head's box reaches the outline's inner edge; its own padding holds the chevron.
         let reach = if flush { 0. } else { ROW_REACH };
@@ -1329,27 +1323,15 @@ impl Sidebar {
             };
             let shortcut_index = tab_index_by_node.get(&node.id).copied();
             let mission_parent = node.parent_id.clone();
-            let mission_drop_mode = if let Some(pinned_role) = &head_role_pin {
-                super::rows_render::RowDropMode::RoleLinkedMission {
-                    parent_id: mission_parent,
-                    visible_ids: group_ids.clone(),
-                    pinned_role: pinned_role.clone(),
-                }
-            } else {
-                super::rows_render::RowDropMode::Normal {
-                    kind: DropKind::Leaf,
-                    parent_id: mission_parent,
-                    visible_ids: group_ids.clone(),
-                    allow_role_scope: head_allows_role_scope,
-                }
-            };
             let element = self.render_mission_row(
                 node,
                 summary,
                 attention,
                 project_id.clone(),
                 shortcut_index,
-                mission_drop_mode,
+                DropKind::Leaf,
+                mission_parent,
+                group_ids.clone(),
                 Some((
                     tab_id.clone(),
                     if flush {
@@ -1369,10 +1351,8 @@ impl Sidebar {
                 reach,
             ));
         }
-        let line_after = after_marker
-            .as_deref()
-            .filter(|marker| self.drop_marker.as_deref() == Some(*marker))
-            .map(|_| super::rows_render::drop_line(self.drop_hint.as_ref(), true));
+        let line_after = (self.drop_marker.as_deref() == Some(after_marker.as_str()))
+            .then(|| super::rows_render::drop_line(self.drop_hint.as_ref(), true));
         group
             .child(group_outline(&tab_id, self.hairline))
             .children(line_after.into_iter().flatten())

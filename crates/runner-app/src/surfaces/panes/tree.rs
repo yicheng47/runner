@@ -914,7 +914,14 @@ impl NativeRoot {
         let session_id = &entry.session_id;
         let is_chat = entry.identity.runtime != "shell";
         let secondary = self.cached_chat_secondary_state(session_id).secondary;
-        let pinned = self.front_page_sidebar().read(cx).tab_pinned(tab_id, cx);
+        let sidebar = self.front_page_sidebar();
+        let pinned = match self
+            .front_page_layout()
+            .filter(|layout| layout.id == tab_id)
+        {
+            Some(layout) => sidebar.read(cx).tab_pinned_for_layout(layout, cx),
+            None => sidebar.read(cx).tab_pinned(tab_id, cx),
+        };
         let client = self.front_page_client(cx);
         let actions = pane_menu_actions(
             &entry.identity.runtime,
@@ -1021,15 +1028,19 @@ impl NativeRoot {
         let Some(entry) = self.front_page_session(session_id, cx) else {
             return;
         };
-        let Some(tab_id) = self
+        let Some(layout) = self
             .front_page_layout()
             .filter(|layout| layout.session_ids().iter().any(|id| id == session_id))
-            .map(|layout| layout.id.clone())
+            .cloned()
         else {
             return;
         };
+        let tab_id = layout.id.clone();
         let secondary = self.cached_chat_secondary_state(session_id).secondary;
-        let pinned = self.front_page_sidebar().read(cx).tab_pinned(&tab_id, cx);
+        let pinned = self
+            .front_page_sidebar()
+            .read(cx)
+            .tab_pinned_for_layout(&layout, cx);
         let client = self.front_page_client(cx);
         let actions = pane_menu_actions(
             &entry.identity.runtime,

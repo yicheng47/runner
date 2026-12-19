@@ -16,7 +16,7 @@ pub(super) enum ActiveGroup {
     Missions,
 }
 
-/// An Active/Workspace section or role-chat drop target (#1588, #1752).
+/// An Active section drop target (#1588).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ActiveDrop {
     PinEmpty {
@@ -26,14 +26,6 @@ pub(super) enum ActiveDrop {
     Unpin {
         node_id: String,
         group: ActiveGroup,
-    },
-    UnpinRole {
-        node_id: String,
-    },
-    MoveRoleChat {
-        node_id: String,
-        target_parent_id: Option<String>,
-        unpin: bool,
     },
     Unlink {
         node_id: String,
@@ -47,8 +39,6 @@ impl ActiveDrop {
         match self {
             Self::PinEmpty { node_id, .. }
             | Self::Unpin { node_id, .. }
-            | Self::UnpinRole { node_id }
-            | Self::MoveRoleChat { node_id, .. }
             | Self::Unlink { node_id, .. } => node_id,
         }
     }
@@ -132,6 +122,7 @@ struct ActiveItemContext<'a> {
 struct ActiveRowDrag {
     pinned_section: bool,
     in_pinned_section: bool,
+    in_role_group: bool,
     is_linked_mission: bool,
     visible_pinned: Vec<String>,
     after_group: bool,
@@ -435,16 +426,28 @@ impl Sidebar {
             .map(|(_, row)| row.source.clone())
             .collect::<Vec<_>>();
         let groups = super::link::LinkGroups::of(&sources);
+        let roles_grouped = view.shows_roles_section();
+        let grouped_role_heads: HashSet<&str> = if roles_grouped {
+            candidates
+                .iter()
+                .filter_map(|(_, row)| {
+                    self.role_identity_for_row(&row.source, cx)
+                        .map(|_| row.source.node().id.as_str())
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut pinned_ids = HashSet::new();
         if view.pinned_section {
             for (_, row) in &candidates {
                 if row.source.node().pinned_position.is_some() {
-                    let id = row.source.node().id.clone();
-                    if let Some(head) = groups.head(&id) {
-                        pinned_ids.insert(head.to_owned());
-                    } else {
-                        pinned_ids.insert(id);
+                    let id = row.source.node().id.as_str();
+                    let head = groups.head(id).unwrap_or(id);
+                    if grouped_role_heads.contains(head) {
+                        continue;
                     }
+                    pinned_ids.insert(head.to_owned());
                 }
             }
             let pinned_heads = pinned_ids.iter().cloned().collect::<Vec<_>>();
@@ -531,7 +534,7 @@ impl Sidebar {
             pinned_roles,
             roles,
             remaining: sessions,
-        } = self.partition_role_groups(&pinned, raw_sessions, view, |row| &row.source, cx);
+        } = self.partition_role_groups(raw_sessions, view, |row| &row.source, cx);
         let missions = group_items(&rows, Some(ActiveGroup::Missions));
         ActiveProjection {
             pinned,
@@ -594,7 +597,6 @@ impl Sidebar {
                 &projection.roles,
                 |row| &row.source,
                 |item, cx| self.render_active_role_item(item, pinned_section, cx),
-                super::roles::RolesSectionStyle::Active,
                 pinned_section,
                 window,
                 cx,
@@ -709,7 +711,7 @@ impl Sidebar {
                         .into_any_element(),
                 )
             }
-            ActiveDrop::Unpin { .. } | ActiveDrop::UnpinRole { .. } => {
+            ActiveDrop::Unpin { .. } => {
                 let text = crate::i18n::text("ui.unpin").to_owned();
                 let pill_label = text.clone();
                 Some(
@@ -720,7 +722,6 @@ impl Sidebar {
                         .into_any_element(),
                 )
             }
-            ActiveDrop::MoveRoleChat { .. } => None,
             ActiveDrop::Unlink { chat_title, .. } => {
                 let text =
                     crate::i18n::tf("format.unlink_from_chat", &[("chat", chat_title.clone())]);
@@ -836,10 +837,9 @@ impl Sidebar {
             .as_deref()
             .and_then(|id| self.active_section_drop(id, group, cx))
             .map(|drop| match drop {
-                ActiveDrop::Unpin { .. } | ActiveDrop::UnpinRole { .. } => {
+                ActiveDrop::Unpin { .. } => {
                     ("pin-off.svg", crate::i18n::text("ui.unpin").to_owned())
                 }
-                ActiveDrop::MoveRoleChat { .. } => ("folder.svg", String::new()),
                 ActiveDrop::Unlink { chat_title, .. } => (
                     "link-2-off.svg",
                     crate::i18n::tf("format.unlink_from_chat", &[("chat", chat_title)]),
@@ -1283,6 +1283,7 @@ impl Sidebar {
         let head_id = row.source.node().id.clone();
         let head_renaming = self.is_renaming_row(&row.source);
         let head_pinned = !head_renaming
+            && !ctx.in_role_group
             && (row.source.node().pinned_position.is_some() || ctx.in_pinned_section);
         let missions = &item.missions;
         if missions.is_empty() {
@@ -1297,6 +1298,7 @@ impl Sidebar {
                 ActiveRowDrag {
                     pinned_section: ctx.pinned_section,
                     in_pinned_section: ctx.in_pinned_section,
+                    in_role_group: ctx.in_role_group,
                     is_linked_mission: false,
                     visible_pinned: ctx.visible_pinned.to_vec(),
                     after_group: false,
@@ -1339,6 +1341,7 @@ impl Sidebar {
             ActiveRowDrag {
                 pinned_section: ctx.pinned_section,
                 in_pinned_section: ctx.in_pinned_section,
+                in_role_group: ctx.in_role_group,
                 is_linked_mission: false,
                 visible_pinned: ctx.visible_pinned.to_vec(),
                 after_group,
@@ -1378,6 +1381,7 @@ impl Sidebar {
                         ActiveRowDrag {
                             pinned_section: ctx.pinned_section,
                             in_pinned_section: ctx.in_pinned_section,
+                            in_role_group: ctx.in_role_group,
                             is_linked_mission: true,
                             visible_pinned: Vec::new(),
                             after_group: false,
@@ -1685,7 +1689,8 @@ impl Sidebar {
                             })
                 }
                 SidebarRow::Tab { .. } => {
-                    drag.pinned_section
+                    !drag.in_role_group
+                        && drag.pinned_section
                         && if drag.in_pinned_section {
                             self.front_page.supports(&["pin"])
                                 || self.front_page.supports(&["reorderPinned"])
@@ -1948,8 +1953,7 @@ impl Sidebar {
             crate::app_settings::PresetKind::Projects => {
                 let projection = self.resolved_workspace_projection_for_tabs(tabs, view, cx);
                 let build_items = |items: &[super::roles::ProjectedItem<SidebarRow>],
-                                   mark_pinned: bool,
-                                   in_role_group: bool|
+                                   mark_pinned: bool|
                  -> Vec<SidebarPreviewRow> {
                     items
                         .iter()
@@ -1960,23 +1964,10 @@ impl Sidebar {
                                 .filter_map(|child| to_mission(child, None))
                                 .collect();
                             let pinned = mark_pinned || item.head.node().pinned_position.is_some();
-                            to_row(&item.head, pinned, None, missions, in_role_group)
+                            to_row(&item.head, pinned, None, missions, false)
                         })
                         .collect()
                 };
-                let build_roles = |groups: &[super::roles::ProjectedRoleGroup<SidebarRow>]| {
-                    groups
-                        .iter()
-                        .map(|group| SidebarPreviewRoleGroup {
-                            key: group.identity.key.clone(),
-                            handle: group.identity.handle.clone(),
-                            label: group.identity.label.clone(),
-                            visible_rows: build_items(&group.visible_items, false, true),
-                        })
-                        .collect()
-                };
-                let pinned_roles = build_roles(&projection.pinned_roles);
-                let roles = build_roles(&projection.roles);
                 let projects = projection
                     .projects
                     .iter()
@@ -1984,17 +1975,14 @@ impl Sidebar {
                         (
                             group.node.id.clone(),
                             group.project.name.clone(),
-                            build_items(&group.items, false, false),
-                            group.role_chat_count,
+                            build_items(&group.items, false),
                         )
                     })
                     .collect();
                 Some(SidebarPreviewData::Projects {
-                    pinned: build_items(&projection.pinned, true, false),
-                    pinned_roles,
-                    roles,
+                    pinned: build_items(&projection.pinned, true),
                     projects,
-                    recents: build_items(&projection.recents, false, false),
+                    recents: build_items(&projection.recents, false),
                 })
             }
             crate::app_settings::PresetKind::Active | crate::app_settings::PresetKind::AllHosts => {
@@ -2014,8 +2002,9 @@ impl Sidebar {
                                     to_mission(&child.source, active_subtitle(&child.source))
                                 })
                                 .collect();
-                            let pinned =
-                                mark_pinned || item.head.source.node().pinned_position.is_some();
+                            let pinned = !in_role_group
+                                && (mark_pinned
+                                    || item.head.source.node().pinned_position.is_some());
                             to_row(&item.head.source, pinned, subtitle, missions, in_role_group)
                         })
                         .collect()
@@ -2078,9 +2067,7 @@ pub(crate) struct SidebarPreviewRoleGroup {
 pub(crate) enum SidebarPreviewData {
     Projects {
         pinned: Vec<SidebarPreviewRow>,
-        pinned_roles: Vec<SidebarPreviewRoleGroup>,
-        roles: Vec<SidebarPreviewRoleGroup>,
-        projects: Vec<(String, String, Vec<SidebarPreviewRow>, usize)>,
+        projects: Vec<(String, String, Vec<SidebarPreviewRow>)>,
         recents: Vec<SidebarPreviewRow>,
     },
     Active {

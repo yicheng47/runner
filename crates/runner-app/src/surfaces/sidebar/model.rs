@@ -412,6 +412,11 @@ impl Sidebar {
 
 impl Sidebar {
     pub(super) fn menu_action_supported(&self, action: &SidebarMenuAction, cx: &App) -> bool {
+        if let SidebarMenuAction::TogglePin { node_id, .. } = action {
+            if self.pin_blocked_for_node(node_id, cx) {
+                return false;
+            }
+        }
         if !self.front_page.is_remote() {
             return true;
         }

@@ -70,16 +70,7 @@ impl Sidebar {
         // The current view's status filter may have hidden the role since launch.
         let view = self.active_session_view(cx);
         match view.preset {
-            PresetKind::Projects => {
-                let projection =
-                    self.resolved_workspace_projection_for_tabs(&shell.tabs, &view, cx);
-                projection
-                    .pinned_roles
-                    .iter()
-                    .chain(projection.roles.iter())
-                    .any(|group| group.identity.key == key)
-            }
-            PresetKind::Active => {
+            PresetKind::Active if view.shows_roles_section() => {
                 let projection = self.resolved_active_projection_for_tabs(&shell.tabs, &view, cx);
                 projection
                     .pinned_roles
@@ -87,7 +78,7 @@ impl Sidebar {
                     .chain(projection.roles.iter())
                     .any(|group| group.identity.key == key)
             }
-            PresetKind::AllHosts => false,
+            PresetKind::Projects | PresetKind::Active | PresetKind::AllHosts => false,
         }
     }
 
@@ -103,19 +94,15 @@ impl Sidebar {
                 return None;
             };
             let view = settings.sidebar.view(preset);
-            if view.roles_section {
+            if view.shows_roles_section() {
                 let is_pinned_role = view.pinned_section
                     && settings
                         .sidebar_pinned_roles
                         .iter()
                         .any(|pinned| pinned == key);
-                let open = match preset {
-                    PresetKind::Projects => is_pinned_role || settings.sidebar_roles_open,
-                    PresetKind::Active => !settings
-                        .sidebar_collapsed_active_groups
-                        .contains(if is_pinned_role { "pinned" } else { "roles" }),
-                    PresetKind::AllHosts => false,
-                };
+                let open = !settings
+                    .sidebar_collapsed_active_groups
+                    .contains(if is_pinned_role { "pinned" } else { "roles" });
                 return (open && !settings.sidebar_collapsed_roles.contains(key))
                     .then(|| LauncherRow::Role(key.to_owned()));
             }
@@ -186,27 +173,10 @@ impl Sidebar {
         );
         if is_projects {
             let projection = self.resolved_workspace_projection(&session_view, cx);
-            self.ensure_role_action_focus(
-                projection
-                    .pinned_roles
-                    .iter()
-                    .chain(projection.roles.iter())
-                    .map(|group| group.identity.key.as_str()),
-                cx,
-            );
             let rows = &projection.all_rows;
             let groups = super::link::LinkGroups::of(rows);
             self.drop_hint = self.drop_hint(rows, &groups, cx);
-            let has_pinned = !projection.pinned.is_empty() || !projection.pinned_roles.is_empty();
-            let can_empty_pin_drop = session_view.pinned_section
-                && self
-                    .dragged_id
-                    .as_deref()
-                    .is_some_and(|id| self.empty_pin_drop(id, cx).is_some());
-            let show_empty_pin_drop = !has_pinned && can_empty_pin_drop;
-            let show_inline_pin_drop = projection.pinned.is_empty()
-                && !projection.pinned_roles.is_empty()
-                && can_empty_pin_drop;
+            let has_pinned = !projection.pinned.is_empty();
             let tab_index_by_node = self.tab_index_by_node.clone();
             let rollups = attention_rollups(projection.projects.iter().flat_map(|project_group| {
                 project_group.items.iter().flat_map(|item| {
@@ -216,9 +186,7 @@ impl Sidebar {
                         }))
                 })
             }));
-            if show_empty_pin_drop {
-                scroll = scroll.child(self.render_active_drop_to_pin(cx));
-            } else if has_pinned {
+            if has_pinned {
                 let visible = projection
                     .pinned
                     .iter()
@@ -238,99 +206,56 @@ impl Sidebar {
                                 .flex()
                                 .flex_col()
                                 .gap(rems(2. / 16.))
-                                .children((!projection.pinned.is_empty()).then(|| {
-                                    div()
-                                        .relative()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(rems(2. / 16.))
-                                        .children(projection.pinned.iter().map(|item| {
-                                            let row = item.head.clone();
-                                            let project_id =
-                                                node_project_id(&self.source_nodes(cx), row.node());
-                                            let shortcut_index =
-                                                tab_index_by_node.get(&row.node().id).copied();
-                                            let drop_mode = super::rows_render::RowDropMode::normal(
-                                                DropKind::Pinned,
-                                                None,
-                                                visible.clone(),
-                                            );
-                                            if item.missions.is_empty() {
-                                                self.render_sidebar_row(
-                                                    row,
-                                                    project_id,
-                                                    shortcut_index,
-                                                    drop_mode,
-                                                    cx,
-                                                )
-                                            } else {
-                                                self.render_link_group(
-                                                    row,
-                                                    item.missions.clone(),
-                                                    project_id,
-                                                    shortcut_index,
-                                                    drop_mode,
-                                                    &tab_index_by_node,
-                                                    cx,
-                                                )
-                                            }
-                                        }))
-                                        .children(self.dragged_id.is_some().then(|| {
-                                            self.render_end_drop_divider(
-                                                DropKind::Pinned,
-                                                None,
-                                                visible,
-                                                px(0.).into(),
-                                                px(0.).into(),
-                                                cx,
-                                            )
-                                        }))
+                                .children(projection.pinned.iter().map(|item| {
+                                    let row = item.head.clone();
+                                    let project_id =
+                                        node_project_id(&self.source_nodes(cx), row.node());
+                                    let shortcut_index =
+                                        tab_index_by_node.get(&row.node().id).copied();
+                                    if item.missions.is_empty() {
+                                        self.render_sidebar_row(
+                                            row,
+                                            project_id,
+                                            shortcut_index,
+                                            DropKind::Pinned,
+                                            None,
+                                            visible.clone(),
+                                            cx,
+                                        )
+                                    } else {
+                                        self.render_link_group(
+                                            row,
+                                            item.missions.clone(),
+                                            project_id,
+                                            shortcut_index,
+                                            DropKind::Pinned,
+                                            None,
+                                            visible.clone(),
+                                            &tab_index_by_node,
+                                            cx,
+                                        )
+                                    }
                                 }))
-                                .children(
-                                    show_inline_pin_drop
-                                        .then(|| self.render_active_drop_to_pin_box(cx)),
-                                )
-                                .children(self.render_role_groups(
-                                    &projection.pinned_roles,
-                                    |row| row,
-                                    |item, cx| self.render_workspace_role_item(item, true, cx),
-                                    true,
-                                    session_view.pinned_section,
-                                    window,
-                                    cx,
-                                )),
+                                .children(self.dragged_id.is_some().then(|| {
+                                    self.render_end_drop_divider(
+                                        DropKind::Pinned,
+                                        None,
+                                        visible,
+                                        px(0.).into(),
+                                        px(0.).into(),
+                                        cx,
+                                    )
+                                })),
                         ),
                 );
             }
 
-            let show_roles_section = session_view.roles_section
-                && (!projection.roles.is_empty() || projection.pinned_roles.is_empty());
-            if show_roles_section {
-                scroll = scroll.child(self.render_roles_section(
-                    &projection.roles,
-                    |row| row,
-                    |item, cx| self.render_workspace_role_item(item, false, cx),
-                    super::roles::RolesSectionStyle::Workspace {
-                        top_margin: if has_pinned || show_empty_pin_drop {
-                            rems(20. / 16.)
-                        } else {
-                            rems(0.)
-                        },
-                    },
-                    session_view.pinned_section,
-                    window,
-                    cx,
-                ));
-            }
             let projects_open = self.settings(cx).sidebar_projects_open;
             let project_header_root = cx.entity();
             let project_add_root = project_header_root.clone();
             scroll = scroll.child(
                 div()
-                    .when(
-                        show_roles_section || has_pinned || show_empty_pin_drop,
-                        |el| el.mt(rems(20. / 16.)),
-                    )
+                    .when(has_pinned, |el| el.mt(rems(20. / 16.)))
                     .flex()
                     .flex_col()
                     .child(self.render_section_header(
@@ -406,7 +331,6 @@ impl Sidebar {
                                             project_group.node.clone(),
                                             project_group.project.clone(),
                                             nested,
-                                            project_group.role_chat_count,
                                             attention,
                                             visible_projects.clone(),
                                             &tab_index_by_node,
@@ -515,48 +439,22 @@ impl Sidebar {
                         .border_color(theme::accent()),
                 );
             }
-            let recents_role_scope_active = self.drop_marker.as_deref() == Some("role-scope:root");
             scroll = scroll.child(
                 div()
-                    .relative()
                     .mt_5()
                     .flex_1()
                     .flex()
                     .flex_col()
                     .on_drag_move(cx.listener(
                         |this, event: &gpui::DragMoveEvent<SidebarNodeDrag>, _, cx| {
-                            let dragged = event.drag(cx).node_id.clone();
-                            if !event.bounds.contains(&event.event.position) {
-                                if this.drop_marker.as_deref() == Some("container:root")
-                                    || this.drop_marker.as_deref() == Some("role-scope:root")
-                                {
-                                    this.clear_drop_target(&dragged, cx);
-                                }
-                                return;
-                            }
-                            if this.is_grouped_role_chat(&dragged, cx) {
-                                this.update_role_chat_scope_drop(&dragged, None, cx);
+                            if !event.bounds.contains(&event.event.position)
+                                && this.drop_marker.as_deref() == Some("container:root")
+                            {
+                                let dragged = event.drag(cx).node_id.clone();
+                                this.clear_drop_target(&dragged, cx);
                             }
                         },
                     ))
-                    .on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
-                        this.commit_sidebar_drop(&drag.node_id, window, cx);
-                    }))
-                    .when(recents_role_scope_active, |recents| {
-                        recents.child(
-                            div()
-                                .debug_selector(|| "SIDEBAR_ROLE_SCOPE_DROP:root".into())
-                                .absolute()
-                                .top(rems(-2. / 16.))
-                                .bottom(rems(-2. / 16.))
-                                .left(rems(8. / 16.))
-                                .right(rems(8. / 16.))
-                                .rounded(rems(8. / 16.))
-                                .border_1()
-                                .border_color(theme::accent())
-                                .bg(theme::with_alpha(theme::accent(), 0.06)),
-                        )
-                    })
                     .child(recents_header)
                     .children(chats_open.then(|| {
                         let visible = root_visible;
@@ -721,12 +619,15 @@ impl Sidebar {
         .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_sidebar_row(
         &self,
         row: SidebarRow,
         project_id: Option<String>,
         shortcut_index: Option<u8>,
-        drop_mode: super::rows_render::RowDropMode,
+        drop_kind: DropKind,
+        parent_id: Option<String>,
+        visible_ids: Vec<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         #[cfg(test)]
@@ -743,7 +644,9 @@ impl Sidebar {
                 members,
                 attention,
                 shortcut_index,
-                drop_mode,
+                drop_kind,
+                parent_id,
+                visible_ids,
                 Default::default(),
                 cx,
             ),
@@ -757,7 +660,9 @@ impl Sidebar {
                 attention,
                 project_id,
                 shortcut_index,
-                drop_mode,
+                drop_kind,
+                parent_id,
+                visible_ids,
                 None,
                 cx,
             ),
