@@ -19,6 +19,15 @@ use crate::{theme, AppRoute, NativeRoot};
 
 const LOAD_MORE_THRESHOLD: f32 = 120.;
 
+fn team_sidebar_within_load_more_threshold(scroll: &gpui::ScrollHandle, zoom: f32) -> bool {
+    if f32::from(scroll.bounds().size.height) <= 0. {
+        return false;
+    }
+    let max_y = f32::from(scroll.max_offset().y).max(0.);
+    let scrolled_y = (-f32::from(scroll.offset().y)).max(0.);
+    max_y - scrolled_y <= LOAD_MORE_THRESHOLD * zoom
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TeamSidebarKind {
     Crews,
@@ -371,7 +380,6 @@ impl NativeRoot {
                 self.render_sidebar_roles_body(zoom, cx),
             ),
         };
-        let wheel_scroll = scroll_handle.clone();
 
         div()
             .when(cfg!(test), |el| {
@@ -418,22 +426,7 @@ impl NativeRoot {
                             .scrollbar_width(px(0.))
                             .track_scroll(&scroll_handle)
                             .on_scroll(cx.listener(move |this, _event: &ScrollEvent, _, cx| {
-                                let has_error = match kind {
-                                    TeamSidebarKind::Crews => {
-                                        this.crew_page_surfaces().list.error.is_some()
-                                    }
-                                    TeamSidebarKind::Roles => {
-                                        this.role_page_surfaces().list.error.is_some()
-                                    }
-                                };
-                                if has_error {
-                                    return;
-                                }
-                                let max_y = f32::from(wheel_scroll.max_offset().y).max(0.);
-                                let scrolled_y = (-f32::from(wheel_scroll.offset().y)).max(0.);
-                                if max_y - scrolled_y <= LOAD_MORE_THRESHOLD * zoom {
-                                    this.load_more_sidebar_team(kind, cx);
-                                }
+                                this.auto_load_more_sidebar_team_if_within_threshold(kind, cx);
                             }))
                             .px(px(12. * zoom))
                             .py(px(6. * zoom))
@@ -451,6 +444,75 @@ impl NativeRoot {
         match kind {
             TeamSidebarKind::Crews => self.load_more_crews(cx),
             TeamSidebarKind::Roles => self.load_more_roles(cx),
+        }
+    }
+
+    fn can_auto_load_sidebar_team(&self, kind: TeamSidebarKind, cx: &gpui::App) -> bool {
+        if TeamSidebarKind::from_selection(self.front_page_sidebar().read(cx).sidebar_selection(cx))
+            != Some(kind)
+        {
+            return false;
+        }
+        if !self.remote_client.is_active() && self.app_store.read(cx).daemon_disconnected {
+            return false;
+        }
+        match kind {
+            TeamSidebarKind::Crews => {
+                let surfaces = self.crew_page_surfaces();
+                surfaces.measured_items_revision.get() == Some(surfaces.list.items_revision())
+                    && surfaces.list.has_more()
+                    && !surfaces.list.loading
+                    && surfaces.list.error.is_none()
+            }
+            TeamSidebarKind::Roles => {
+                let surfaces = self.role_page_surfaces();
+                surfaces.measured_items_revision.get() == Some(surfaces.list.items_revision())
+                    && surfaces.list.has_more()
+                    && !surfaces.list.loading
+                    && surfaces.list.error.is_none()
+            }
+        }
+    }
+
+    fn should_auto_load_more_sidebar_team(&self, kind: TeamSidebarKind, cx: &gpui::App) -> bool {
+        if !self.can_auto_load_sidebar_team(kind, cx) {
+            return false;
+        }
+        let scroll = match kind {
+            TeamSidebarKind::Crews => &self.crew_page_surfaces().scroll,
+            TeamSidebarKind::Roles => &self.role_page_surfaces().scroll,
+        };
+        team_sidebar_within_load_more_threshold(scroll, self.settings(cx).app_zoom)
+    }
+
+    fn auto_load_more_sidebar_team_if_within_threshold(
+        &mut self,
+        kind: TeamSidebarKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.should_auto_load_more_sidebar_team(kind, cx) {
+            self.load_more_sidebar_team(kind, cx);
+        }
+    }
+
+    fn mark_sidebar_team_items_measured(&self, kind: TeamSidebarKind, rendered_revision: u64) {
+        match kind {
+            TeamSidebarKind::Crews => {
+                let surfaces = self.crew_page_surfaces();
+                if surfaces.list.items_revision() == rendered_revision {
+                    surfaces
+                        .measured_items_revision
+                        .set(Some(rendered_revision));
+                }
+            }
+            TeamSidebarKind::Roles => {
+                let surfaces = self.role_page_surfaces();
+                if surfaces.list.items_revision() == rendered_revision {
+                    surfaces
+                        .measured_items_revision
+                        .set(Some(rendered_revision));
+                }
+            }
         }
     }
 
@@ -487,7 +549,6 @@ impl NativeRoot {
             return self.render_team_empty_card(TeamSidebarKind::Crews, remote, zoom, cx);
         }
 
-        let scroll = surfaces.scroll.clone();
         let active_crew_id = if remote {
             match self.remote_client.active_item() {
                 Some(RemoteItem::CrewDetail(id)) => Some(id.as_str()),
@@ -615,14 +676,8 @@ impl NativeRoot {
             container = container.child(row_el);
         }
         if list.has_more() && list.error.is_none() {
-            container = container.child(self.render_team_load_more_row(
-                TeamSidebarKind::Crews,
-                list.items.len(),
-                list.filtered_count,
-                scroll,
-                zoom,
-                cx,
-            ));
+            container =
+                container.child(self.render_team_load_more_row(TeamSidebarKind::Crews, zoom, cx));
         }
         container.into_any_element()
     }
@@ -660,7 +715,6 @@ impl NativeRoot {
             return self.render_team_empty_card(TeamSidebarKind::Roles, remote, zoom, cx);
         }
 
-        let scroll = surfaces.scroll.clone();
         let active_role_key = if remote {
             match self.remote_client.active_item() {
                 Some(RemoteItem::RoleDetail(id)) => Some(id.as_str()),
@@ -807,14 +861,8 @@ impl NativeRoot {
             container = container.child(row_el);
         }
         if list.has_more() && list.error.is_none() {
-            container = container.child(self.render_team_load_more_row(
-                TeamSidebarKind::Roles,
-                list.items.len(),
-                list.filtered_count,
-                scroll,
-                zoom,
-                cx,
-            ));
+            container =
+                container.child(self.render_team_load_more_row(TeamSidebarKind::Roles, zoom, cx));
         }
         container.into_any_element()
     }
@@ -1108,12 +1156,29 @@ impl NativeRoot {
     fn render_team_load_more_row(
         &self,
         kind: TeamSidebarKind,
-        loaded: usize,
-        total: usize,
-        scroll: gpui::ScrollHandle,
         zoom: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let (loaded, total, loading, rendered_revision) = match kind {
+            TeamSidebarKind::Crews => {
+                let list = &self.crew_page_surfaces().list;
+                (
+                    list.items.len(),
+                    list.filtered_count,
+                    list.loading,
+                    list.items_revision(),
+                )
+            }
+            TeamSidebarKind::Roles => {
+                let list = &self.role_page_surfaces().list;
+                (
+                    list.items.len(),
+                    list.filtered_count,
+                    list.loading,
+                    list.items_revision(),
+                )
+            }
+        };
         let owner = cx.entity();
         div()
             .id(match kind {
@@ -1127,50 +1192,51 @@ impl NativeRoot {
             .w_full()
             .py(px(8. * zoom))
             .rounded_sm()
-            .cursor_pointer()
-            .hover(|el| el.bg(theme::chrome_hover()))
+            .when(!loading, |el| {
+                el.group("sidebar-team-load-more")
+                    .cursor_pointer()
+                    .text_color(theme::muted())
+                    .hover(|el| el.bg(theme::chrome_hover()).text_color(theme::text()))
+            })
+            .when(loading, |el| el.text_color(theme::faint()))
             .flex()
             .items_center()
             .justify_center()
             .gap(px(6. * zoom))
             .text_size(theme::text_meta())
-            .text_color(theme::faint())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.load_more_sidebar_team(kind, cx);
-            }))
+            .when(!loading, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| {
+                    this.load_more_sidebar_team(kind, cx);
+                }))
+            })
+            .child(team_load_more_icon(loading, zoom))
             .child(
-                svg()
-                    .path("loader-circle.svg")
-                    .size(px(12. * zoom))
-                    .flex_none()
-                    .text_color(theme::faint()),
+                div()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(move || {
+                            if loading {
+                                "SIDEBAR_TEAM_LOAD_MORE_LOADING".into()
+                            } else {
+                                "SIDEBAR_TEAM_LOAD_MORE_IDLE".into()
+                            }
+                        })
+                    })
+                    .child(team_load_more_label(loading, loaded, total)),
             )
-            .child(crate::i18n::tf(
-                "sidebar_team.loading_more",
-                &[("loaded", loaded.to_string()), ("total", total.to_string())],
-            ))
             .child(
                 canvas(
                     |_, _, _| {},
                     move |_, _, window, cx| {
-                        let has_error = match kind {
-                            TeamSidebarKind::Crews => {
-                                owner.read(cx).crew_page_surfaces().list.error.is_some()
-                            }
-                            TeamSidebarKind::Roles => {
-                                owner.read(cx).role_page_surfaces().list.error.is_some()
-                            }
+                        let should_load = {
+                            let root = owner.read(cx);
+                            root.mark_sidebar_team_items_measured(kind, rendered_revision);
+                            root.should_auto_load_more_sidebar_team(kind, cx)
                         };
-                        if has_error {
-                            return;
-                        }
-                        let max_y = f32::from(scroll.max_offset().y).max(0.);
-                        let scrolled_y = (-f32::from(scroll.offset().y)).max(0.);
-                        if scrolled_y > 0. && max_y - scrolled_y <= LOAD_MORE_THRESHOLD * zoom {
+                        if should_load {
                             let owner = owner.clone();
                             window.defer(cx, move |_, cx| {
                                 owner.update(cx, |this, cx| {
-                                    this.load_more_sidebar_team(kind, cx);
+                                    this.auto_load_more_sidebar_team_if_within_threshold(kind, cx);
                                 });
                             });
                         }
@@ -1310,6 +1376,37 @@ impl NativeRoot {
     }
 }
 
+fn team_load_more_label(loading: bool, loaded: usize, total: usize) -> String {
+    let key = if loading {
+        "sidebar_team.loading_more"
+    } else {
+        "sidebar_team.load_more"
+    };
+    crate::i18n::tf(
+        key,
+        &[("loaded", loaded.to_string()), ("total", total.to_string())],
+    )
+}
+
+fn team_load_more_icon(loading: bool, zoom: f32) -> gpui::Svg {
+    if loading {
+        svg()
+            .path("loader-circle.svg")
+            .size(px(12. * zoom))
+            .flex_none()
+            .text_color(theme::faint())
+    } else {
+        svg()
+            .path("chevron-down.svg")
+            .size(px(12. * zoom))
+            .flex_none()
+            .text_color(theme::muted())
+            .group_hover("sidebar-team-load-more", |icon| {
+                icon.text_color(theme::text())
+            })
+    }
+}
+
 fn team_add_icon(active: bool, zoom: f32) -> gpui::Svg {
     svg()
         .path("plus.svg")
@@ -1370,6 +1467,31 @@ mod svg_paint_tests {
                 team_samples_external_icon(1.).style().text.color,
                 Some(theme::muted())
             );
+            assert_eq!(
+                team_load_more_icon(true, 1.).style().text.color,
+                Some(theme::faint())
+            );
+            assert_eq!(
+                team_load_more_icon(false, 1.).style().text.color,
+                Some(theme::muted())
+            );
         }
+    }
+
+    #[test]
+    fn team_load_more_copy_distinguishes_idle_from_in_flight_in_both_locales() {
+        use crate::i18n::{testing::with_locale, Locale};
+
+        with_locale(Locale::English, || {
+            assert_eq!(team_load_more_label(false, 10, 12), "Load more · 10 of 12");
+            assert_eq!(
+                team_load_more_label(true, 10, 12),
+                "Loading more · 10 of 12"
+            );
+        });
+        with_locale(Locale::SimplifiedChinese, || {
+            assert_eq!(team_load_more_label(false, 10, 12), "加载更多 · 10 / 12");
+            assert_eq!(team_load_more_label(true, 10, 12), "正在加载更多 · 10 / 12");
+        });
     }
 }

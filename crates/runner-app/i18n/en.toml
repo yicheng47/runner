@@ -2562,6 +2562,7 @@
 "sidebar_team.filter_roles" = "Filter roles…"
 "sidebar_team.import_template" = "Import template…"
 "sidebar_team.export_template" = "Export template…"
+"sidebar_team.load_more" = "Load more · {loaded} of {total}"
 "sidebar_team.loading_more" = "Loading more · {loaded} of {total}"
 "sidebar_team.remote_read_only" = "{host} · read-only"
 "sidebar_team.crews_empty_desc" = "Group reusable roles to start multi-agent missions."

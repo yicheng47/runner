@@ -2,7 +2,7 @@
 
 A crew is a reusable team of roles arranged into named slots, with shared team conventions. Starting a crew creates a mission with a terminal for each slot.
 
-The list starts with 10 crews per page. Use **10 / page** in the footer to choose 10, 25 or 50; Runner remembers this separately from the Roles list. Changing the size keeps your search and returns to page 1. Longer pages scroll while the column headings and footer stay visible.
+The **Crews** sidebar view filters and loads crews in batches of 10 by default. It automatically loads more batches whenever the footer is already visible or within the bottom scroll threshold—including in tall windows where the first batch fits without scrolling—until the list fills past the threshold or finishes loading, and shows an idle **Load more · X of Y** row as a click fallback while longer lists stay paged.
 
 ## Slots
 

@@ -38,6 +38,7 @@ pub(crate) struct ListControls<T> {
     failed_page: Option<usize>,
     exhausted: bool,
     request_id: u64,
+    items_revision: u64,
     debounce_generation: u64,
 }
 
@@ -59,6 +60,7 @@ impl<T> Default for ListControls<T> {
             failed_page: None,
             exhausted: false,
             request_id: 0,
+            items_revision: 0,
             debounce_generation: 0,
         }
     }
@@ -85,6 +87,7 @@ impl<T> ListControls<T> {
 
     pub fn invalidate(&mut self) {
         self.items.clear();
+        self.items_revision = self.items_revision.wrapping_add(1);
         self.filtered_count = 0;
         self.total_count = 0;
         self.loaded = false;
@@ -93,6 +96,10 @@ impl<T> ListControls<T> {
         self.failed_page = None;
         self.exhausted = false;
         self.set_load_error(None);
+    }
+
+    pub fn items_revision(&self) -> u64 {
+        self.items_revision
     }
 
     /// Whether the loaded counts answer a search rather than the whole list.
@@ -148,6 +155,7 @@ impl<T> ListControls<T> {
                 self.exhausted = true;
             }
         }
+        self.items_revision = self.items_revision.wrapping_add(1);
         self.filtered_count = count_to_usize(result.filtered_count);
         self.total_count = count_to_usize(result.total_count);
         self.loaded = true;
@@ -222,6 +230,7 @@ impl<T> ListControls<T> {
             return false;
         }
         self.items = result.items;
+        self.items_revision = self.items_revision.wrapping_add(1);
         self.filtered_count = count_to_usize(result.filtered_count);
         self.total_count = count_to_usize(result.total_count);
         self.loaded = true;
@@ -715,5 +724,33 @@ mod tests {
             "exhaustion must stay preserved until a replacement page 1 succeeds"
         );
         assert!(controls.begin_load_more().is_none());
+    }
+
+    #[test]
+    fn items_revision_tracks_applied_item_mutations_only() {
+        let mut controls = ListControls::<String> {
+            page_size: 2,
+            ..Default::default()
+        };
+        assert_eq!(controls.items_revision(), 0);
+
+        let p1 = controls.begin_load_first_page();
+        assert_eq!(controls.items_revision(), 0);
+        assert!(controls.apply_page(p1.request_id, p1.page, page(vec!["a", "b"], 4, 4)));
+        assert_eq!(controls.items_revision(), 1);
+
+        // Stale response and error do not advance items_revision.
+        let p2_fail = controls.begin_load_more().unwrap();
+        assert!(!controls.apply_page(p1.request_id, 2, page(vec!["stale"], 4, 4)));
+        assert_eq!(controls.items_revision(), 1);
+        controls.apply_error(p2_fail.request_id, "transient".into());
+        assert_eq!(controls.items_revision(), 1);
+
+        let p2 = controls.begin_load_more().unwrap();
+        assert!(controls.apply_page(p2.request_id, p2.page, page(vec!["c", "d"], 4, 4)));
+        assert_eq!(controls.items_revision(), 2);
+
+        controls.invalidate();
+        assert_eq!(controls.items_revision(), 3);
     }
 }

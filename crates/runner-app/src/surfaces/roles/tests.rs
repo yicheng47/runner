@@ -794,7 +794,9 @@ fn roles_sidebar_view_filters_pages_shows_menus_and_breadcrumb_switches_back() {
     for index in 0..12 {
         create_test_role(&page.core, &format!("sidebar-role-{index:02}"), None);
     }
-    page.visual.simulate_resize(size(px(1100.), px(900.)));
+    // Use a short viewport first so page 1 overflows past LOAD_MORE_THRESHOLD and stays paged
+    // until scrolled into threshold, then widen to a tall viewport for menus and search.
+    page.visual.simulate_resize(size(px(1100.), px(340.)));
     let initial_route = page.read(|root| root.route.clone());
     page.host
         .update(&mut page.visual, |root, window, cx| {
@@ -814,12 +816,34 @@ fn roles_sidebar_view_filters_pages_shows_menus_and_breadcrumb_switches_back() {
         page.read(|root| root.role_surfaces.list.items.len()),
         runner_app::ui::list::DEFAULT_PAGE_SIZE
     );
+    let max_y = page.read(|root| f32::from(root.role_surfaces.scroll.max_offset().y));
+    assert!(
+        max_y > 120.,
+        "short viewport must overflow past LOAD_MORE_THRESHOLD, got {max_y}"
+    );
     assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_IDLE")
+        .is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_LOADING")
+        .is_none());
 
-    // Loading more appends the next page.
-    page.click("SIDEBAR_TEAM_LOAD_MORE");
+    // Scrolling into the bottom threshold appends the next page.
+    let scroll_bounds = page.visual.debug_bounds("SIDEBAR_TEAM_SCROLL").unwrap();
+    page.visual.simulate_event(gpui::ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-max_y))),
+        ..Default::default()
+    });
+    page.visual.run_until_parked();
     assert_eq!(page.read(|root| root.role_surfaces.list.items.len()), total);
     assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    page.visual.simulate_resize(size(px(1100.), px(900.)));
+    page.visual.run_until_parked();
 
     // + menu offers New role and Import template… (no sample crews link).
     page.click("SIDEBAR_TEAM_ADD");
@@ -881,6 +905,11 @@ fn roles_sidebar_view_filters_pages_shows_menus_and_breadcrumb_switches_back() {
         .visual
         .debug_bounds("SIDEBAR_TEAM_NO_MATCHES")
         .is_none());
+    assert_eq!(
+        page.read(|root| root.role_surfaces.list.items.len()),
+        total,
+        "clearing search in a tall viewport must auto-load all remaining pages"
+    );
 
     // Right-clicking a role row opens its context menu.
     let (target_id, target_handle) = page.read(|root| match &root.role_surfaces.list.items[0] {
@@ -3053,4 +3082,241 @@ fn role_named_new_restores_detail_route_for_roles_and_legacy_runners_paths() {
         })
         .unwrap();
     }
+}
+
+#[test]
+fn roles_sidebar_auto_loads_tall_viewport_slight_overflow_and_keeps_long_list_paged() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use gpui::{point, px, size};
+
+    let mut page = role_page_harness("roles-sidebar-autoload");
+    for index in 0..23 {
+        create_test_role(&page.core, &format!("auto-role-{index:02}"), None);
+    }
+
+    // (a) Tall viewport (max_y == 0): auto-loads across all pages without scrolling or clicking.
+    page.visual.simulate_resize(size(px(1100.), px(1500.)));
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.set_sidebar_collapsed(false, false, cx);
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    let total = page.read(|root| root.role_surfaces.list.total_count);
+    assert!(total >= 23);
+    assert_eq!(
+        page.read(|root| f32::from(root.role_surfaces.scroll.max_offset().y)),
+        0.
+    );
+    assert_eq!(page.read(|root| root.role_surfaces.list.items.len()), total);
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // Switching sidebar views away and back re-runs page 1 and auto-loads all pages again.
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    assert_eq!(page.read(|root| root.role_surfaces.list.items.len()), total);
+
+    // Store-triggered refresh also auto-loads all remaining pages.
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            root.load_local_role_page(cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    assert_eq!(page.read(|root| root.role_surfaces.list.items.len()), total);
+
+    // (c) Short viewport overflowing past 120 px stays paged with idle footer until scrolled.
+    let short_h = 340.;
+    page.visual.simulate_resize(size(px(1100.), px(short_h)));
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            root.role_surfaces.scroll.set_offset(point(px(0.), px(0.)));
+            root.load_local_role_page(cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    assert_eq!(
+        page.read(|root| root.role_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE
+    );
+    let short_max_y = page.read(|root| f32::from(root.role_surfaces.scroll.max_offset().y));
+    assert!(
+        short_max_y > 160.,
+        "expected overflow well past 120 px threshold, got {short_max_y}"
+    );
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_IDLE")
+        .is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_LOADING")
+        .is_none());
+
+    // Scrolling into threshold loads page 2 and stops at 20 while page 3 still overflows.
+    let scroll_bounds = page.visual.debug_bounds("SIDEBAR_TEAM_SCROLL").unwrap();
+    page.visual.simulate_event(gpui::ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-(short_max_y - 80.)))),
+        ..Default::default()
+    });
+    page.visual.run_until_parked();
+    assert_eq!(
+        page.read(|root| root.role_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE * 2
+    );
+
+    // (b) Slight overflow (0 < max_y <= 120 px at scrolled_y == 0) auto-loads page 2 cleanly.
+    let slight_overflow_h = short_h + short_max_y - 60.;
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            root.role_surfaces.scroll.set_offset(point(px(0.), px(0.)));
+            root.load_local_role_page(cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            assert!(root.role_surfaces.list.begin_load_more().is_some());
+            cx.notify();
+        })
+        .unwrap();
+    page.visual
+        .simulate_resize(size(px(1100.), px(slight_overflow_h)));
+    page.visual.run_until_parked();
+    let slight_max_y = page.read(|root| f32::from(root.role_surfaces.scroll.max_offset().y));
+    assert!(
+        slight_max_y > 0. && slight_max_y <= 120.,
+        "expected slight overflow in (0, 120], got {slight_max_y}"
+    );
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_LOADING")
+        .is_some());
+
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            root.role_surfaces.list.loading = false;
+            cx.notify();
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    assert_eq!(
+        page.read(|root| root.role_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE * 2
+    );
+    assert!(page.read(|root| f32::from(root.role_surfaces.scroll.max_offset().y)) > 120.);
+}
+
+#[test]
+fn roles_sidebar_failed_page_two_stops_auto_load_and_retries_without_looping() {
+    use crate::app_settings::SidebarSelection;
+    use gpui::{point, px, size};
+    use runner_core::protocol::{ClientError, Request, Response, Transport};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct RolePageTransport {
+        core: runner_daemon::daemon::InProcessTransport,
+        fail_page_two: Arc<AtomicBool>,
+        page_one_calls: Arc<AtomicUsize>,
+        page_two_calls: Arc<AtomicUsize>,
+    }
+
+    impl Transport for RolePageTransport {
+        fn call(&self, request: Request) -> Result<Response, ClientError> {
+            if let Request::role_list_with_activity { page, .. } = &request {
+                if *page == 1 {
+                    self.page_one_calls.fetch_add(1, Ordering::AcqRel);
+                } else if *page == 2 {
+                    self.page_two_calls.fetch_add(1, Ordering::AcqRel);
+                    if self.fail_page_two.load(Ordering::Acquire) {
+                        return Err(ClientError::msg("simulated role page 2 failure"));
+                    }
+                }
+            }
+            self.core.call(request)
+        }
+
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            self.core.subscribe()
+        }
+    }
+
+    let mut page = role_page_harness("roles-sidebar-error-stop");
+    for index in 0..12 {
+        create_test_role(&page.core, &format!("err-role-{index:02}"), None);
+    }
+    let fail_page_two = Arc::new(AtomicBool::new(true));
+    let page_one_calls = Arc::new(AtomicUsize::new(0));
+    let page_two_calls = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(RolePageTransport {
+        core: runner_daemon::daemon::InProcessTransport(page.core.clone()),
+        fail_page_two: fail_page_two.clone(),
+        page_one_calls: page_one_calls.clone(),
+        page_two_calls: page_two_calls.clone(),
+    });
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            root.app_store.update(cx, |store, _| {
+                store.client = runner_core::protocol::DaemonClient::new(transport);
+            });
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+
+    page.visual.simulate_resize(size(px(1100.), px(900.)));
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.set_sidebar_collapsed(false, false, cx);
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+
+    let total = page.read(|root| root.role_surfaces.list.total_count);
+    assert!(total >= 12);
+    assert_eq!(page_one_calls.load(Ordering::Acquire), 1);
+    assert_eq!(page_two_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        page.read(|root| root.role_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE
+    );
+    assert!(page.read(|root| root.role_surfaces.list.retry_load_more()));
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_some());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_RETRY").is_some());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // Extra repaints and scroll events must not re-attempt the failed page.
+    let scroll_bounds = page.visual.debug_bounds("SIDEBAR_TEAM_SCROLL").unwrap();
+    page.host
+        .update(&mut page.visual, |_, _, cx| cx.notify())
+        .unwrap();
+    page.visual.simulate_event(gpui::ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+        ..Default::default()
+    });
+    page.visual.run_until_parked();
+    assert_eq!(page_two_calls.load(Ordering::Acquire), 1);
+
+    // Retry loads page 2 without re-requesting page 1.
+    fail_page_two.store(false, Ordering::Release);
+    page.click("SIDEBAR_TEAM_RETRY");
+    assert_eq!(page_one_calls.load(Ordering::Acquire), 1);
+    assert_eq!(page_two_calls.load(Ordering::Acquire), 2);
+    assert_eq!(page.read(|root| root.role_surfaces.list.items.len()), total);
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_none());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
 }
