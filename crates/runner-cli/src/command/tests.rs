@@ -3611,6 +3611,56 @@ fn resolve_prefix_rows_rejects_empty_and_blank_targets() {
     }
 }
 
+#[tokio::test]
+async fn target_flag_wires_execution_target_and_guards_non_windows() {
+    for (flag, encoded) in [("native", "native"), ("wsl", "wsl2")] {
+        for (argv, method) in [
+            (
+                vec![
+                    "runner",
+                    "chat",
+                    "start",
+                    "--runtime",
+                    "codex",
+                    "--target",
+                    flag,
+                ],
+                "session_start_direct",
+            ),
+            (
+                vec![
+                    "runner",
+                    "mission",
+                    "add-role",
+                    "01M00000000000000000000000",
+                    "coder",
+                    "--target",
+                    flag,
+                ],
+                "mission_add_role",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let validation = validate_remote(&cli, &BusContext::OffBus);
+            if !cfg!(windows) {
+                let err = validation.unwrap_err();
+                assert_eq!(err.code, 2);
+                assert!(err.message.contains("Windows"), "{}", err.message);
+                continue;
+            }
+            validation.unwrap();
+            let client = RecordingClient::default();
+            run_connected(&client, &cli, &BusContext::OffBus, None)
+                .await
+                .unwrap();
+            let calls = client.calls.lock().unwrap();
+            let (name, args) = calls.last().unwrap();
+            assert_eq!(name, method);
+            assert_eq!(args["execution_target"], json!(encoded));
+        }
+    }
+}
+
 #[test]
 fn session_list_and_capture_validate_args_and_context_before_connecting() {
     let mission_ctx = BusContext::Mission(MissionEnv {
@@ -4425,4 +4475,59 @@ fn parse_cli_sanitizes_write_errors_and_connect_errors_prefix_refused() {
     );
     assert_eq!(list_proto.code, 1);
     assert_eq!(list_proto.message, "probe disconnected");
+}
+
+#[test]
+fn wsl_path_like_arg_preserves_branch_names_and_translates_linux_paths() {
+    let ctx = Some(WslCliContext {
+        distro: "Ubuntu".to_owned(),
+        pwd: "/home/alice/repo".to_owned(),
+        automount_root: "/mnt".to_owned(),
+        linux_home: Some("/home/alice".to_owned()),
+    });
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("feat/branch", false, ctx.clone()).unwrap(),
+        "feat/branch"
+    );
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("./worktree", false, ctx.clone()).unwrap(),
+        r"\\wsl.localhost\Ubuntu\home\alice\repo\worktree"
+    );
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("/mnt/c/Work/App", false, ctx.clone()).unwrap(),
+        r"C:\Work\App"
+    );
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("~/repo/worktree", false, ctx.clone()).unwrap(),
+        r"\\wsl.localhost\Ubuntu\home\alice\repo\worktree"
+    );
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context(
+            r"\\wsl$\Ubuntu\home\alice\repo\wt",
+            false,
+            ctx.clone(),
+        )
+        .unwrap(),
+        r"\\wsl.localhost\Ubuntu\home\alice\repo\wt"
+    );
+    assert!(translate_wsl_path_like_arg_with_context(
+        r"\\wsl.localhost\Debian\home\bob\wt",
+        false,
+        ctx.clone(),
+    )
+    .is_err());
+    let custom_ctx = Some(WslCliContext {
+        distro: "Ubuntu".to_owned(),
+        pwd: "/home/alice/repo".to_owned(),
+        automount_root: "/".to_owned(),
+        linux_home: Some("/home/alice".to_owned()),
+    });
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("/c/Work/App", false, custom_ctx).unwrap(),
+        r"C:\Work\App"
+    );
+    assert_eq!(
+        translate_wsl_path_like_arg_with_context("sub/dir", true, ctx).unwrap(),
+        r"\\wsl.localhost\Ubuntu\home\alice\repo\sub\dir"
+    );
 }

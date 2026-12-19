@@ -11,6 +11,11 @@ pub struct ClientError {
     pub version_gate: Option<super::runtime::RuntimeVersionGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_error: Option<Box<super::worktree::WorktreeError>>,
+    /// True when the error comes from WSL2 configuration/preflight/version
+    /// checks so the desktop UI can offer `Open Settings → Agents` without
+    /// substring matching (#988).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wsl_settings_hint: bool,
 }
 impl ClientError {
     pub fn msg(message: impl Into<String>) -> Self {
@@ -18,6 +23,16 @@ impl ClientError {
             message: message.into(),
             version_gate: None,
             worktree_error: None,
+            wsl_settings_hint: false,
+        }
+    }
+
+    pub fn wsl_msg(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            version_gate: None,
+            worktree_error: None,
+            wsl_settings_hint: true,
         }
     }
 

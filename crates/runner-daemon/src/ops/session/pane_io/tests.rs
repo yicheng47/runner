@@ -309,6 +309,7 @@ impl Fixture {
                     handle: (*handle).to_owned(),
                     lead: false,
                     position: position as i64,
+                    execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
                     runtime_override: None,
                     model_override: None,
                     effort_override: None,

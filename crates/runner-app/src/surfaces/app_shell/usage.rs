@@ -8,6 +8,7 @@ pub(crate) struct UsageState {
     pub(crate) claude_account_picker: Option<Entity<runner_app::ui::select::StyledSelect>>,
     pub(crate) anchor: Option<Bounds<Pixels>>,
     pub(crate) installed: Vec<Runtime>,
+    pub(crate) claude_wsl: bool,
 }
 
 impl UsageState {
@@ -44,7 +45,12 @@ pub(crate) fn agents_with_updates_from_status(
     status
         .runtimes
         .iter()
-        .filter(|runtime| runtime.available_version.is_some())
+        .filter(|runtime| {
+            !(runtime.wsl_supported
+                && runtime.execution_preference
+                    == runner_core::wsl_paths::ExecutionPreference::Wsl2)
+                && runtime.available_version.is_some()
+        })
         .map(|runtime| runtime.name)
         .collect()
 }
@@ -70,13 +76,7 @@ pub(crate) fn usage_installed_from_status(
         .iter()
         .filter(|runtime| {
             crate::runtime_ui::catalog_capabilities(&[], runtime.name.key()).usage
-                && matches!(
-                    runtime.effective_source,
-                    Some(
-                        runner_core::protocol::RuntimeCommandSource::Detected
-                            | runner_core::protocol::RuntimeCommandSource::Override
-                    )
-                )
+                && runtime.installed_for_usage()
         })
         .map(|runtime| runtime.name)
         .collect()
@@ -169,10 +169,15 @@ pub(super) fn unavailable_line(
 
 pub(super) fn weekly_usage_percent(runtime: Runtime, usage: Option<&AgentUsage>) -> Option<f64> {
     let name = crate::runtime_ui::runtime_ui(runtime).usage_week;
-    usage?
-        .windows
+    let windows = &usage?.windows;
+    windows
         .iter()
         .find(|window| window.name == name)
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|window| runtime == Runtime::Codex && window.name == "43200 min")
+        })
         .map(|window| window.used_percent)
 }
 
@@ -484,6 +489,7 @@ pub(super) fn usage_group_label(group: &str) -> &str {
 pub(super) fn usage_window_label(label: &str) -> String {
     match label {
         "Week" => crate::i18n::text("ui.week").into(),
+        "43200 min" => crate::i18n::text("usage.thirty_days").into(),
         "week" => crate::i18n::text("usage.week_scoped").into(),
         "5 hours" => crate::i18n::text("usage.five_hours").into(),
         _ => label
@@ -943,7 +949,7 @@ impl NativeRoot {
     ) -> Option<AnyElement> {
         use runner_app::ui::select::{SelectLeading, SelectOption, StyledSelect};
         let store = self.app_store.read(cx);
-        if !store.claude_accounts.multiple() {
+        if self.usage.claude_wsl || !store.claude_accounts.multiple() {
             return None;
         }
         let accounts = store.claude_accounts.clone();
@@ -1219,5 +1225,37 @@ impl NativeRoot {
             })
             .into_any_element();
         usage_popover_panel(window.bounds().size.height - px(16.), header, sections)
+    }
+}
+
+#[cfg(test)]
+mod wsl_usage_tests {
+    use super::*;
+
+    #[test]
+    fn codex_sidebar_falls_back_to_thirty_days_but_prefers_week() {
+        let mut usage = AgentUsage {
+            windows: vec![UsageWindow {
+                name: "43200 min".into(),
+                used_percent: 3.,
+                resets_at: None,
+            }],
+            credits: None,
+            updated_at: chrono::Utc::now(),
+        };
+        assert_eq!(weekly_usage_percent(Runtime::Codex, Some(&usage)), Some(3.));
+        assert_eq!(
+            weekly_usage_percent(Runtime::ClaudeCode, Some(&usage)),
+            None
+        );
+        usage.windows.push(UsageWindow {
+            name: "Week".into(),
+            used_percent: 70.,
+            resets_at: None,
+        });
+        assert_eq!(
+            weekly_usage_percent(Runtime::Codex, Some(&usage)),
+            Some(70.)
+        );
     }
 }

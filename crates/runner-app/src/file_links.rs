@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui::{App, AppContext as _, Context, Entity, SharedString, WeakEntity};
 use runner_core::protocol::files::{BINARY_SNIFF_BYTES, MAX_READ_BYTES};
 use runner_core::protocol::runtime_paths::find_executable;
-use runner_terminal::terminal::{FileLinkContext, LinkTarget};
+use runner_terminal::terminal::{FileLinkContext, LinkTarget, WslLinkContext};
 
 use crate::app_settings::{AppSettings, FileLinkEditor, FileLinkOpenIn};
 use crate::app_store::global_app_store;
@@ -518,10 +518,11 @@ pub(crate) fn is_unsafe_os_open(path: &Path, content: FileLinkContent) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FileLinkRouteState {
     pub(crate) local: bool,
     pub(crate) panel_open: bool,
+    pub(crate) wsl_distro: Option<String>,
 }
 
 type LinkView = Rc<dyn Fn(&mut App) -> Option<(Entity<FilesView>, ShowPreview)>>;
@@ -548,6 +549,7 @@ impl FileLinkRoute {
             state: Rc::new(|_| FileLinkRouteState {
                 local: false,
                 panel_open: false,
+                wsl_distro: None,
             }),
         }
     }
@@ -587,6 +589,7 @@ impl FileLinkRoute {
                     .unwrap_or(FileLinkRouteState {
                         local: false,
                         panel_open: false,
+                        wsl_distro: None,
                     })
             }),
         }
@@ -611,7 +614,19 @@ impl FileLinkRoute {
     pub(crate) fn link_context(&self, cx: &App) -> FileLinkContext {
         let extra_root = (self.existing_view)(cx)
             .and_then(|view| view.read(cx).root_path().map(Path::to_path_buf));
-        FileLinkContext { extra_root }
+        let wsl = (self.state)(cx).wsl_distro.map(|distro| {
+            let store = global_app_store(cx).read(cx);
+            let automount_root = store.wsl_automount_root(&distro);
+            let linux_home = store.wsl_linux_home(&distro);
+            let running = store.wsl_distro_running(&distro);
+            WslLinkContext {
+                distro,
+                automount_root,
+                linux_home,
+                running,
+            }
+        });
+        FileLinkContext { extra_root, wsl }
     }
 
     pub(crate) fn open(&self, target: FileLinkTarget, cx: &mut App) {
@@ -1781,6 +1796,7 @@ mod tests {
                         |_, _| FileLinkRouteState {
                             local: true,
                             panel_open: true,
+                            wsl_distro: None,
                         },
                     )
                 });
@@ -1903,6 +1919,7 @@ mod tests {
             |_, _| FileLinkRouteState {
                 local: true,
                 panel_open: true,
+                wsl_distro: None,
             },
         );
         let context = cx.read(|cx| route.link_context(cx));

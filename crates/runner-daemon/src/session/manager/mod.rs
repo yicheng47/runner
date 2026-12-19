@@ -68,7 +68,6 @@ pub use events::*;
 use events::{drop_streak_is_loggable, emit_role_activity, open_mission_event_log, AppendOutcome};
 use shell::{is_terminal_shell, resolve_shell_resume_cwd};
 use spawn::delete_session_row;
-use spawn_spec::resolve_spawn_cwd;
 pub(crate) use spawn_spec::{resolve_runtime_override, runtime_direct_role};
 
 #[cfg(test)]
@@ -194,7 +193,8 @@ struct RolloutCaptureContext {
     manager: Weak<SessionManager>,
     mission_id: Option<String>,
     sessions_root: PathBuf,
-    spawn_cwd: String,
+    row_cwd: String,
+    rollout_cwd: String,
     started_at: DateTime<Utc>,
     row_started_at: String,
     spawn_pid: Option<i32>,
@@ -528,6 +528,7 @@ pub struct SessionManager {
     publish_locks: KeyedLockMap,
     mission_publish_locks: KeyedLockMap,
     path_lookup: RwLock<crate::files::PathLookupGate>,
+    wsl: RwLock<Arc<crate::wsl::WslService>>,
     #[cfg(test)]
     wake_baseline_read: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
@@ -803,6 +804,10 @@ pub struct PendingMissionSpawn {
     app_data_dir: PathBuf,
     pool: Arc<DbPool>,
     system_prompt_file: Option<crate::session::system_prompt::PromptFile>,
+    execution_target: runner_core::wsl_paths::ExecutionTarget,
+    wsl_env: Option<crate::wsl::WslSessionEnv>,
+    wsl_private_files: Vec<String>,
+    wsl_staging_guard: Option<spawn_spec::WslStagingGuard>,
 }
 
 /// RAII count of desktop `wire::INPUT` frames accepted by runnerd's connection
@@ -861,6 +866,14 @@ impl SessionManager {
         self.path_lookup.read().unwrap().clone()
     }
 
+    pub fn set_wsl(&self, wsl: Arc<crate::wsl::WslService>) {
+        *self.wsl.write().unwrap() = wsl;
+    }
+
+    pub(crate) fn wsl(&self) -> Arc<crate::wsl::WslService> {
+        Arc::clone(&self.wsl.read().unwrap())
+    }
+
     pub(super) fn check_working_dir(&self, cwd: &Path) -> Result<bool> {
         let path = cwd.to_path_buf();
         self.path_lookup().run(cwd, move |_| Ok(path.is_dir()))
@@ -904,6 +917,7 @@ impl SessionManager {
             publish_locks: KeyedLockMap::default(),
             mission_publish_locks: KeyedLockMap::default(),
             path_lookup: RwLock::new(crate::files::PathLookupGate::default()),
+            wsl: RwLock::new(Arc::new(crate::wsl::WslService::new())),
             #[cfg(test)]
             wake_baseline_read: Mutex::default(),
             #[cfg(test)]

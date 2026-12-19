@@ -304,15 +304,39 @@ impl SessionManager {
             };
             crate::session::launch_definition::to_role(definition, runtime, identity)
         };
-        let mut new_definition =
-            fresh.then(|| crate::session::launch_definition::from_effective(&role));
+        let execution_target = if fresh {
+            mission_ctx
+                .as_ref()
+                .and_then(|ctx| {
+                    ctx.roster
+                        .file
+                        .slots
+                        .iter()
+                        .find(|slot| Some(&slot.id) == snap.slot_id.as_ref())
+                        .map(|slot| slot.execution_target.clone())
+                })
+                .unwrap_or_else(|| snap.execution_target())
+        } else {
+            snap.execution_target()
+        };
+        let wsl_env = self.wsl().preflight_for_target(&pool, &execution_target)?;
+        let mut new_definition = fresh.then(|| {
+            let mut def = crate::session::launch_definition::from_effective(&role);
+            def.execution_target = execution_target.clone();
+            def
+        });
         if mission_ctx.is_some() {
             role.args = self
                 .runtime_adapter(&role.runtime)
                 .permissions()
                 .apply_mission(&role.args);
         }
-        role = self.resolve_role_executable(&role, &pool)?;
+        role = self.resolve_role_executable_for_target(
+            &role,
+            &pool,
+            &execution_target,
+            wsl_env.as_ref(),
+        )?;
 
         if snap.mission_id.is_none() {
             role.args = self
@@ -322,18 +346,11 @@ impl SessionManager {
         }
         let shell = Runtime::parse(&role.runtime).is_some_and(Runtime::is_shell);
 
-        // Resume plan: hand the prior agent_session_key back to the
-        // runtime adapter so claude-code uses `--resume <uuid>` and
-        // codex (once capture lands) uses `codex resume <uuid>`.
-        //
-        // claude-code only: if the conversation file for this
-        // (cwd, uuid) was never persisted, `--resume <uuid>` would
-        // print "No conversation found" and leave the TUI half-broken.
-        // Detect the missing file up front and degrade to a fresh
-        // spawn with a newly self-assigned uuid via `--session-id`.
-        let resolved_cwd_for_check = resolve_spawn_cwd(
+        let resolved_cwd_for_check = spawn_spec::resolve_spawn_cwd_for_target(
+            &execution_target,
             snap.cwd.as_deref(),
             snap.role_id.as_ref().and(role.working_dir.as_deref()),
+            wsl_env.as_ref().map(|e| e.linux_home.as_str()),
         );
         // Reject a missing working directory for non-shell chats and mission
         // slots before probing runtime transcripts so missing-dir errors are
@@ -352,8 +369,10 @@ impl SessionManager {
         }
         let adapter = self.runtime_adapter(&role.runtime);
         let missing = adapter.missing_conversation();
-        let probe_env = self.probe_env(adapter, &role.env);
-        let accounts = adapter.accounts();
+        let probe_env = self.probe_env_for_target(adapter, &role.env, wsl_env.as_ref());
+        let accounts = (!execution_target.is_wsl())
+            .then(|| adapter.accounts())
+            .flatten();
         if let Some(accounts) = accounts {
             let shell_env = self.shell_env.read().unwrap().vars.clone();
             accounts.prepare_resume(
@@ -374,19 +393,35 @@ impl SessionManager {
                 .as_ref()
                 .and_then(|definition| accounts.conversation_origin(definition))
         });
+        let wsl_generation = ulid::Ulid::new().to_string();
+        let mut wsl_staging_guard = Self::wsl_staging_guard(
+            &execution_target,
+            wsl_env.as_ref(),
+            app_data_dir,
+            session_id,
+            Some(&wsl_generation),
+        );
+        let wsl_probe_target = self.build_wsl_target_context(
+            &execution_target,
+            wsl_env.as_ref(),
+            Some((app_data_dir, session_id, Some(&wsl_generation))),
+            resolved_cwd_for_check.as_deref().map(Path::new),
+        )?;
         let recovery_env = probe_env.clone();
         let conversation_exists = {
             let origin_folder = origin_folder.clone();
             let cwd = resolved_cwd_for_check.clone();
             let app_data_dir = app_data_dir.to_path_buf();
+            let wsl_probe_target = wsl_probe_target.clone();
             move |key: &str| {
-                super::output::conversation_exists(
+                super::output::conversation_exists_for_target(
                     adapter,
                     origin_folder.as_deref(),
                     cwd.as_deref(),
                     &probe_env,
                     Some(app_data_dir.as_path()),
                     key,
+                    wsl_probe_target.as_ref(),
                 )
             }
         };
@@ -406,6 +441,7 @@ impl SessionManager {
                         cwd: resolved_cwd_for_check.as_deref(),
                         role_env: &recovery_env,
                         app_data_dir: Some(app_data_dir),
+                        target: wsl_probe_target.as_ref(),
                     },
                 )?;
                 log::warn!(
@@ -429,6 +465,7 @@ impl SessionManager {
                     cwd: resolved_cwd_for_check.as_deref(),
                     role_env: &recovery_env,
                     app_data_dir: Some(app_data_dir),
+                    target: wsl_probe_target.as_ref(),
                 })
             });
             super::output::warn_missing_conversation(session_id, key, folder.as_deref());
@@ -514,23 +551,27 @@ impl SessionManager {
 
         // Refresh the per-slot role shim before composing PATH —
         // mission cwd may have been edited since the last spawn.
-        let shim_dir = mission_ctx.as_ref().and_then(|ctx| {
-            let event_log_path = runner_core::event_log::path::events_path(
-                app_data_dir,
-                ctx.crew_id.as_deref(),
-                &ctx.mission_id,
-            );
-            crate::cli_install::install_session_runner_shim(
-                app_data_dir,
-                ctx.crew_id.as_deref(),
-                &ctx.mission_id,
-                &ctx.slot_handle,
-                &event_log_path,
-                ctx.mission_cwd.as_deref(),
-            )
-            .ok()
-        });
-        let bundled_bin_dir = Some(app_data_dir.join("bin"));
+        let shim_dir = (!execution_target.is_wsl())
+            .then(|| {
+                mission_ctx.as_ref().and_then(|ctx| {
+                    let event_log_path = runner_core::event_log::path::events_path(
+                        app_data_dir,
+                        ctx.crew_id.as_deref(),
+                        &ctx.mission_id,
+                    );
+                    crate::cli_install::install_session_runner_shim(
+                        app_data_dir,
+                        ctx.crew_id.as_deref(),
+                        &ctx.mission_id,
+                        &ctx.slot_handle,
+                        &event_log_path,
+                        ctx.mission_cwd.as_deref(),
+                    )
+                    .ok()
+                })
+            })
+            .flatten();
+        let bundled_bin_dir = (!execution_target.is_wsl()).then(|| app_data_dir.join("bin"));
 
         // Mission resume stamps the slot's in-mission identity; direct
         // chat resume falls through to the template handle.
@@ -566,7 +607,7 @@ impl SessionManager {
             (None, Some(size)) => (size, "persisted-last-size"),
             (None, None) => (super::DEFAULT_PTY_SIZE, "DEFAULT_PTY_SIZE"),
         };
-        let mut spec = self.base_spawn_spec(
+        let mut spec = self.base_spawn_spec_for_target(
             session_id.to_string(),
             &role,
             resolved_cwd.clone(),
@@ -575,6 +616,8 @@ impl SessionManager {
             bundled_bin_dir,
             Some(initial_size),
             env_extra,
+            None,
+            wsl_env.as_ref(),
         );
         let mission_bus_dir = mission_ctx.as_ref().map(|ctx| {
             runner_core::event_log::path::mission_dir(
@@ -759,19 +802,52 @@ impl SessionManager {
             self.kill(session_id)?;
         }
 
-        let prompt_file = (!adapter.prompt_channels().system_prompt_inline)
+        let mut wsl_private_files: Vec<String> = Vec::new();
+        let file_system_prompt = (!adapter.prompt_channels().system_prompt_inline)
             .then_some(system_prompt.as_deref())
-            .flatten()
-            .map(|body| crate::session::system_prompt::write(app_data_dir, session_id, body))
-            .transpose()?;
+            .flatten();
+        let (prompt_file, wsl_prompt_path) = if let Some(wsl_env) = wsl_env.as_ref() {
+            let linux_path = file_system_prompt
+                .map(|body| {
+                    Self::stage_wsl_system_prompt(
+                        &execution_target,
+                        wsl_env,
+                        app_data_dir,
+                        session_id,
+                        &wsl_generation,
+                        body,
+                    )
+                })
+                .transpose()?;
+            if let Some(ref p) = linux_path {
+                wsl_private_files.push(p.clone());
+            }
+            (None, linux_path.map(PathBuf::from))
+        } else {
+            let file = file_system_prompt
+                .map(|body| crate::session::system_prompt::write(app_data_dir, session_id, body))
+                .transpose()?;
+            (file, None)
+        };
+        let prompt_arg_path = wsl_prompt_path.as_deref().or_else(|| {
+            prompt_file
+                .as_ref()
+                .and_then(crate::session::system_prompt::PromptFile::path)
+        });
+        let wsl_target = self.build_wsl_target_context(
+            &execution_target,
+            wsl_env.as_ref(),
+            Some((app_data_dir, session_id, Some(&wsl_generation))),
+            resolved_cwd.as_deref().map(Path::new),
+        )?;
+        spec.execution_target = execution_target.clone();
+        spec.wsl_target = wsl_target.clone();
         let apply_args = self.apply_runtime_args_with_options_and_prompt(
             &mut spec,
             &role,
             &plan,
             app_data_dir,
-            prompt_file
-                .as_ref()
-                .and_then(crate::session::system_prompt::PromptFile::path),
+            prompt_arg_path,
             system_prompt.as_deref(),
             first_turn.as_deref(),
             mission_bus_dir.as_deref(),
@@ -790,7 +866,7 @@ impl SessionManager {
         // HOME volume never blocks shutdown or leaves a phantom `running` row.
         #[cfg(test)]
         self.run_resume_trust_hook(session_id);
-        let starts_trusted = self.seed_runtime_project_trust(
+        let starts_trusted = self.seed_runtime_project_trust_for_target(
             session_id,
             &role.runtime,
             spec.cwd.as_deref(),
@@ -798,6 +874,7 @@ impl SessionManager {
             crate::runtimes::claude_code::spawned_config_dir(&spec.env),
             Some(&spec.args),
             &spec.env,
+            spec.wsl_target.as_ref(),
         )?;
         let capture_root = match self
             .runtime_adapter(&role.runtime)
@@ -813,6 +890,7 @@ impl SessionManager {
             plan.assigned_key.as_deref(),
             fresh,
             &pool,
+            spec.wsl_target.as_ref(),
         );
         let resume_emit_ctx = mission_ctx.as_ref().and_then(|ctx| {
             open_mission_event_log(app_data_dir, ctx.crew_id.as_deref(), &ctx.mission_id).map(
@@ -909,8 +987,33 @@ impl SessionManager {
             spec.initial_cell_size = Some(cell);
         }
         let initial_cell_size = spec.initial_cell_size;
+        if let Some(wsl_env) = wsl_env.as_ref() {
+            let Some(host_cwd) = resolved_cwd.as_deref() else {
+                rollback_stopped();
+                return Err(Error::msg(
+                    "resumed WSL2 session has no resolved working directory",
+                ));
+            };
+            if let Err(e) = self.prepare_wsl_spawn_spec(
+                &mut spec,
+                &execution_target,
+                wsl_env,
+                app_data_dir,
+                host_cwd,
+                &role.env,
+                wsl_private_files,
+            ) {
+                rollback_stopped();
+                return Err(e);
+            }
+        }
         let (rt_session, output) = match self.spawn_runtime(spec) {
-            Ok(p) => p,
+            Ok(p) => {
+                if let Some(guard) = wsl_staging_guard.as_mut() {
+                    guard.disarm();
+                }
+                p
+            }
             Err(e) => {
                 // Roll the row back to stopped so the user can retry.
                 rollback_stopped();
@@ -1031,18 +1134,25 @@ impl SessionManager {
 
         let rollout_capture = if plan.assigned_key.is_none() {
             capture_root.and_then(|sessions_root| {
-                resolved_cwd.clone().map(|cwd| RolloutCaptureContext {
-                    runtime: role.runtime.clone(),
-                    manager: Arc::downgrade(self),
-                    mission_id: snap.mission_id.clone(),
-                    sessions_root,
-                    spawn_cwd: cwd,
-                    started_at: spawn_started_at_dt,
-                    row_started_at: started_at.clone(),
-                    spawn_pid,
-                    prompt_marker: capture_prompt_marker.clone(),
-                    pool: Arc::clone(&pool),
-                    events: Arc::clone(&events),
+                resolved_cwd.clone().map(|cwd| {
+                    let rollout_cwd = wsl_target
+                        .as_ref()
+                        .and_then(|t| t.target_cwd.clone())
+                        .unwrap_or_else(|| cwd.clone());
+                    RolloutCaptureContext {
+                        runtime: role.runtime.clone(),
+                        manager: Arc::downgrade(self),
+                        mission_id: snap.mission_id.clone(),
+                        sessions_root,
+                        row_cwd: cwd,
+                        rollout_cwd,
+                        started_at: spawn_started_at_dt,
+                        row_started_at: started_at.clone(),
+                        spawn_pid,
+                        prompt_marker: capture_prompt_marker.clone(),
+                        pool: Arc::clone(&pool),
+                        events: Arc::clone(&events),
+                    }
                 })
             })
         } else {
@@ -1179,6 +1289,7 @@ impl SessionManager {
             capture_stop,
             &pool,
             &events,
+            wsl_target,
         );
 
         if let Some(ctx) = rollout_capture.as_ref() {

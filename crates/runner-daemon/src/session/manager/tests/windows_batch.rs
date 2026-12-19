@@ -288,6 +288,9 @@ fn windows_npm_shim_unwraps_multiline_first_turn_over_real_pty() {
         shell_path: Some(host_node_dir().to_string_lossy().into_owned()),
         initial_size: None,
         initial_cell_size: None,
+        execution_target: Default::default(),
+        wsl_stop_meta: None,
+        wsl_target: None,
     };
     let delivered = mgr.apply_runtime_args(
         &mut spec,

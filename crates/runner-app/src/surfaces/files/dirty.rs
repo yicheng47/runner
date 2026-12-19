@@ -21,6 +21,7 @@ pub(super) struct DirtyTracker {
     key: Option<(PanelSubject, Option<String>, Option<String>)>,
     pub(super) synced_subject: Option<PanelSubject>,
     pub(super) watched: Option<PathBuf>,
+    watched_wsl_stopped: bool,
     watch_chain: Option<Task<()>>,
     dirty: bool,
     pub(super) is_git: Option<bool>,
@@ -51,6 +52,7 @@ impl DirtyTracker {
             key: None,
             synced_subject: None,
             watched: None,
+            watched_wsl_stopped: false,
             watch_chain: None,
             dirty: false,
             is_git: None,
@@ -117,6 +119,7 @@ impl DirtyTracker {
     }
 
     fn unwatch(&mut self, cx: &mut Context<Self>) {
+        self.watched_wsl_stopped = false;
         if let Some(root) = self.watched.take() {
             self.chain_watch(cx, move |client| {
                 let _ = client.files_unwatch(&root);
@@ -267,10 +270,11 @@ impl DirtyTracker {
                 return None;
             }
             let outcome = client.files_root(&files_subject).ok()?;
-            Some(matches!(
-                outcome,
-                FilesRootOutcome::Root(root) if root.git.is_some()
-            ))
+            Some(match outcome {
+                FilesRootOutcome::Root(root) => root.git.is_some(),
+                FilesRootOutcome::WslStopped { .. } => true,
+                _ => false,
+            })
         });
         cx.spawn(async move |this, cx| {
             let is_git = work.await;
@@ -414,7 +418,10 @@ impl DirtyTracker {
         let work = cx.background_spawn(async move {
             let outcome = client.files_root(&files_subject).ok()?;
             match outcome {
-                FilesRootOutcome::Root(root) if root.git.is_some() => Some(Some(root.path)),
+                FilesRootOutcome::Root(root) if root.git.is_some() => {
+                    Some(Some((root.path, false)))
+                }
+                FilesRootOutcome::WslStopped { path, .. } => Some(Some((path, true))),
                 _ => Some(None),
             }
         });
@@ -432,31 +439,49 @@ impl DirtyTracker {
         .detach();
     }
 
-    fn set_watched_root(&mut self, root: Option<PathBuf>, generation: u64, cx: &mut Context<Self>) {
+    fn set_watched_root(
+        &mut self,
+        root: Option<(PathBuf, bool)>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
         let next_is_git = Some(root.is_some());
         let git_changed = self.is_git != next_is_git;
         self.is_git = next_is_git;
-        let same_watched = match (self.watched.as_deref(), root.as_deref()) {
-            (Some(a), Some(b)) => runner_core::app_paths::same_normalized_checkout_path(a, b),
+        let same_watched = match (self.watched.as_deref(), root.as_ref()) {
+            (Some(a), Some((b, _))) => runner_core::app_paths::same_checkout_path(a, b),
             (None, None) => true,
             _ => false,
         };
         if !same_watched {
             self.unwatch(cx);
         }
-        let Some(root) = root else {
+        let Some((root, is_wsl_stopped)) = root else {
             let dirty_changed = std::mem::replace(&mut self.dirty, false);
             if dirty_changed || git_changed {
                 self.notify_owner(cx);
             }
             return;
         };
-        if git_changed {
-            self.notify_owner(cx);
-        }
+        self.watched_wsl_stopped = is_wsl_stopped;
         let need_watch = !same_watched;
         if need_watch {
             self.watched = Some(root.clone());
+        }
+        if is_wsl_stopped {
+            let dirty_changed = std::mem::replace(&mut self.dirty, false);
+            if need_watch {
+                self.chain_watch(cx, move |client| {
+                    let _ = client.files_watch(&root);
+                });
+            }
+            if dirty_changed || git_changed {
+                self.notify_owner(cx);
+            }
+            return;
+        }
+        if git_changed {
+            self.notify_owner(cx);
         }
         let (status_tx, status_rx) = futures::channel::oneshot::channel();
         self.chain_watch(cx, move |client| {
@@ -495,12 +520,39 @@ impl DirtyTracker {
                 if self
                     .watched
                     .as_deref()
-                    .is_some_and(|w| runner_core::app_paths::same_normalized_checkout_path(w, root))
+                    .is_some_and(|w| runner_core::app_paths::same_checkout_path(w, root))
                 {
+                    if self.watched_wsl_stopped {
+                        if let Some((subject, _, _)) = self.key.clone() {
+                            self.generation += 1;
+                            self.start_watch(subject, cx);
+                        }
+                        return;
+                    }
                     let dirty = status.status.changed > 0;
                     if self.dirty != dirty {
                         self.dirty = dirty;
                         self.notify_owner(cx);
+                    }
+                }
+            }
+            FilesEvent::Changed(changed) => {
+                if self
+                    .watched
+                    .as_deref()
+                    .is_some_and(|w| runner_core::app_paths::same_checkout_path(w, &changed.root))
+                {
+                    let is_wsl_root =
+                        runner_core::wsl_paths::parse_wsl_unc(&changed.root.to_string_lossy())
+                            .is_some();
+                    if self.watched_wsl_stopped
+                        || changed.root_missing
+                        || (is_wsl_root && changed.paths.is_empty())
+                    {
+                        if let Some((subject, _, _)) = self.key.clone() {
+                            self.generation += 1;
+                            self.start_watch(subject, cx);
+                        }
                     }
                 }
             }
@@ -514,12 +566,13 @@ impl DirtyTracker {
                 if let Some((subject, _, _)) = self.key.clone() {
                     if *rewatch {
                         self.watched = None;
+                        self.watched_wsl_stopped = false;
                     }
                     self.generation += 1;
                     self.start_watch(subject, cx);
                 }
             }
-            FilesEvent::Changed(_) | FilesEvent::Viewed(_) => {}
+            FilesEvent::Viewed(_) => {}
         }
     }
 }

@@ -86,5 +86,6 @@ pub(crate) fn trailing_runtime_args(
         system_prompt_body: None,
         first_turn,
         windows_batch_shim: false,
+        target: None,
     })
 }

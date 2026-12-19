@@ -1604,6 +1604,7 @@ mod tests {
                 default_effort: None,
                 models: vec![],
                 efforts: vec![],
+                wsl_distro: None,
             })
             .collect()
     }

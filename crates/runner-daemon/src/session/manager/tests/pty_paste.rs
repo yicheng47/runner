@@ -818,6 +818,7 @@ fn inline_system_prompt_resume_native_exe_and_windows_shim_guards() {
                 claude_account: None,
                 prompt_delivery: crate::model::PromptDelivery::NativeFile,
                 native_member_instructions: None,
+                execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
             });
         def.prompt_delivery = crate::model::PromptDelivery::NativeFile;
         def.native_member_instructions = instructions;

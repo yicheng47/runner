@@ -1,13 +1,26 @@
 use super::*;
 
+pub(super) use crate::surfaces::agent_install::{
+    runtime_uses_wsl, runtime_wsl_ready, wsl_host_ready,
+};
 pub(super) fn partition_runtimes<'a>(
     runtimes: &'a [RuntimeExecutableStatus],
     tasks: &[runner_core::protocol::RuntimeUpdateTask],
+    wsl: Option<&WslStatusSnapshot>,
 ) -> (
     Vec<&'a RuntimeExecutableStatus>,
     Vec<&'a RuntimeExecutableStatus>,
 ) {
+    let host_ready = wsl_host_ready(wsl);
     runtimes.iter().partition(|runtime| {
+        if runtime_uses_wsl(runtime) {
+            if !host_ready {
+                return false;
+            }
+            return runtime.wsl.as_ref().is_none_or(|probe| {
+                probe.detected_path.is_some() || (!probe.probed && probe.error.is_none())
+            });
+        }
         runtime_defaults_visible(runtime)
             && crate::surfaces::agent_install::pending_install(tasks, runtime.name).is_none()
     })
@@ -28,11 +41,17 @@ pub(super) fn runtime_default_eligible(
     catalog: &[RuntimeCatalogEntry],
     settings: &AppSettings,
 ) -> bool {
-    matches!(
-        runtime.effective_source,
-        Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)
-    ) && runtime_default_enabled(catalog, runtime.name)
-        .is_some_and(|default| settings.is_agent_enabled(runtime.name, default))
+    let available = if runtime_uses_wsl(runtime) {
+        runtime_wsl_ready(runtime)
+    } else {
+        matches!(
+            runtime.effective_source,
+            Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)
+        )
+    };
+    available
+        && runtime_default_enabled(catalog, runtime.name)
+            .is_some_and(|default| settings.is_agent_enabled(runtime.name, default))
 }
 
 pub(super) fn reconcile_default_runtime(
@@ -49,12 +68,23 @@ pub(super) fn reconcile_default_runtime(
                 .map(|default| settings.is_agent_enabled(runtime, default))
         })
         .unwrap_or(false);
+    let host_ready = wsl_host_ready(status.wsl.as_ref());
     let available = status.runtimes.iter().any(|runtime| {
         runtime.name.key() == settings.default_runtime
-            && matches!(
-                runtime.effective_source,
-                Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)
-            )
+            && if runtime_uses_wsl(runtime) {
+                host_ready
+                    && runtime.wsl.as_ref().is_none_or(|probe| {
+                        (probe.detected_path.is_some() && !probe.below_minimum)
+                            || (!probe.probed
+                                && probe.detected_path.is_none()
+                                && probe.error.is_none())
+                    })
+            } else {
+                matches!(
+                    runtime.effective_source,
+                    Some(RuntimeCommandSource::Detected | RuntimeCommandSource::Override)
+                )
+            }
     });
     if !enabled || (!status.shell.checking && !available) {
         settings.default_runtime.clear();
@@ -127,10 +157,11 @@ pub(super) fn custom_flags_placeholder(runtime: Runtime) -> &'static str {
 }
 
 pub(super) fn runtime_defaults_visible(runtime: &RuntimeExecutableStatus) -> bool {
-    !matches!(
-        runtime.state,
-        RuntimeRowState::NotFound | RuntimeRowState::InvalidOverride
-    )
+    runtime_uses_wsl(runtime)
+        || !matches!(
+            runtime.state,
+            RuntimeRowState::NotFound | RuntimeRowState::InvalidOverride
+        )
 }
 
 pub(super) fn runtime_default_value(value: Option<&str>) -> String {
@@ -351,6 +382,9 @@ pub(super) fn update_action(
     runtime: &RuntimeExecutableStatus,
     running: usize,
 ) -> Option<UpdateAction> {
+    if runtime_uses_wsl(runtime) {
+        return None;
+    }
     let installed = runtime.installed_version.as_deref()?;
     let needs_update = runtime.below_minimum
         && matches!(

@@ -18,10 +18,12 @@ pub(crate) const REKEY_PATH_ENV: &str = "RUNNER_PI_REKEY_PATH";
 const EXTENSION_DIR: &str = "pi-hooks";
 const EXTENSION_FILE: &str = "runner-status.ts";
 
-const EXTENSION_SOURCE: &str = r#"import net from "node:net";
+const EXTENSION_SOURCE: &str = r#"import { spawn } from "node:child_process";
+import net from "node:net";
 import { setTimeout as deadlineTimeout, clearTimeout as clearDeadline } from "node:timers";
 
 const minimumVersion = [1, 1, 0];
+const wslBridgeSlot = "__runnerWslHookBridge";
 
 function versionIsTooOld(version) {
   const parts = String(version).split(".").map((part) => Number.parseInt(part, 10) || 0);
@@ -41,13 +43,80 @@ export default async function (pi) {
   const endpoint = process.env.RUNNER_HOOK_ENDPOINT;
   const generation = process.env.RUNNER_HOOK_GENERATION;
   const session = process.env.RUNNER_HOOK_SESSION;
+  const wslDistro = process.env.RUNNER_WSL_DISTRO;
+  const hookExecutable = process.env.RUNNER_HOOK_EXECUTABLE || "runner";
   if (!endpoint || !generation || !session) return;
 
+  const bridgeKey = `${session}:${generation}`;
   let pending = Promise.resolve();
   let pendingCount = 0;
   let pendingBytes = 0;
   let bridgeFailed = false;
   let stopEditorTracking = () => {};
+
+  function getWslBridge() {
+    const existing = globalThis[wslBridgeSlot];
+    if (existing && existing.key === bridgeKey && !existing.closed && existing.child?.stdin && !existing.child.stdin.destroyed) {
+      return existing;
+    }
+    if (existing && existing.child?.stdin && !existing.child.stdin.destroyed) {
+      try { existing.child.stdin.end(); } catch {}
+    }
+    try {
+      const child = spawn(hookExecutable, ["hook", "serve", "--jsonl"], {
+        stdio: ["pipe", "ignore", "ignore"],
+      });
+      const entry = { key: bridgeKey, child, closed: false };
+      const markClosed = () => {
+        entry.closed = true;
+        if (globalThis[wslBridgeSlot] === entry) {
+          delete globalThis[wslBridgeSlot];
+        }
+      };
+      child.on("error", markClosed);
+      child.on("exit", markClosed);
+      child.stdin?.on("error", markClosed);
+      globalThis[wslBridgeSlot] = entry;
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
+  function closeWslBridge() {
+    const existing = globalThis[wslBridgeSlot];
+    if (!existing || existing.key !== bridgeKey) return;
+    existing.closed = true;
+    delete globalThis[wslBridgeSlot];
+    try { existing.child?.stdin?.end(); } catch {}
+  }
+
+  function deliverViaWslBridge(report, expires) {
+    return new Promise((resolve) => {
+      const remaining = expires - performance.now();
+      if (remaining <= 0) { resolve(); return; }
+      const bridge = getWslBridge();
+      const stdin = bridge?.child?.stdin;
+      if (!stdin || stdin.destroyed || bridge.closed) { resolve(); return; }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearDeadline(timer);
+        resolve();
+      };
+      const timer = deadlineTimeout(done, remaining);
+      try {
+        const line = `${JSON.stringify(report)}\n`;
+        const ok = stdin.write(line, "utf8", done);
+        if (!ok) {
+          stdin.once("drain", done);
+        }
+      } catch {
+        done();
+      }
+    });
+  }
 
   function frame(kind, value) {
     const payload = Buffer.from(JSON.stringify(value), "utf8");
@@ -58,6 +127,9 @@ export default async function (pi) {
   }
 
   function deliver(report, expires) {
+    if (wslDistro) {
+      return deliverViaWslBridge(report, expires);
+    }
     return new Promise((resolve) => {
       const remaining = expires - performance.now();
       if (remaining <= 0) { resolve(); return; }
@@ -187,10 +259,16 @@ export default async function (pi) {
     return append(event, { kind: event.kind });
   });
 
-  pi.on("session_shutdown", (event, ctx) => {
+  pi.on("session_shutdown", async (event, ctx) => {
     stopEditorTracking();
-    if (ctx.mode !== "tui") return;
-    return append(event, { reason: event.reason });
+    if (ctx.mode === "tui") {
+      try {
+        await append(event, { reason: event.reason });
+      } catch {}
+    }
+    if (wslDistro && event.reason !== "reload") {
+      closeWslBridge();
+    }
   });
 }
 "#;
@@ -214,6 +292,15 @@ pub(crate) fn install_extension(app_data_dir: &Path) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(EXTENSION_SOURCE.as_bytes())?;
     temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Writes `runner-status.ts` (LF endings) into a WSL2 session directory so
+/// Linux `pi -e <linux_session_dir>/runner-status.ts` can load it (#988).
+pub(crate) fn stage_wsl_extension(host_session_dir: &Path) -> Result<()> {
+    fs::create_dir_all(host_session_dir)?;
+    let normalized = EXTENSION_SOURCE.replace("\r\n", "\n");
+    fs::write(host_session_dir.join(EXTENSION_FILE), normalized.as_bytes())?;
     Ok(())
 }
 
@@ -334,14 +421,31 @@ pub(crate) struct PiStatusWatcher {
     feed: HookFeed,
     parser: PiParser,
     transcript: Option<TranscriptTail>,
+    execution_target: runner_core::wsl_paths::ExecutionTarget,
+    automount_root: String,
 }
 
 impl PiStatusWatcher {
+    #[allow(dead_code)]
     pub(crate) fn from_receiver(receiver: crate::session::hook_queue::HookReceiver) -> Self {
+        Self::from_receiver_for_target(
+            receiver,
+            runner_core::wsl_paths::ExecutionTarget::Native,
+            runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned(),
+        )
+    }
+
+    pub(crate) fn from_receiver_for_target(
+        receiver: crate::session::hook_queue::HookReceiver,
+        execution_target: runner_core::wsl_paths::ExecutionTarget,
+        automount_root: String,
+    ) -> Self {
         Self {
             feed: HookFeed::from_receiver(receiver),
             parser: Default::default(),
             transcript: None,
+            execution_target,
+            automount_root,
         }
     }
 
@@ -352,7 +456,14 @@ impl PiStatusWatcher {
         mut session_start: impl FnMut(String),
     ) -> Result<()> {
         self.feed.drain(|report| {
-            if let Ok(report) = serde_json::from_value::<StatusReport>(report) {
+            if let Ok(mut report) = serde_json::from_value::<StatusReport>(report) {
+                if let Some(path) = report.session_file.take() {
+                    report.session_file = Some(crate::runtimes::translate_target_transcript_path(
+                        &self.execution_target,
+                        &self.automount_root,
+                        path,
+                    ));
+                }
                 let is_start = report.hook_event_name == "session_start";
                 let is_reload = report.reason.as_deref() == Some("reload");
                 if is_start {

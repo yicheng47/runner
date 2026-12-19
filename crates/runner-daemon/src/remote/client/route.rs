@@ -5317,6 +5317,7 @@ async fn run(
                                                     .worktree_error
                                                     .clone()
                                                     .map(Box::new),
+                                                wsl_settings_hint: false,
                                             }
                                         };
                                         if let Some(pending) = session.pending.remove(&id) {

@@ -1,6 +1,6 @@
 //! Usage fetching for Antigravity CLI (`agy`).
 //!
-//! # Unix (`#[cfg(not(windows))]`)
+//! # Unix and WSL2
 //!
 //! Running `agy -p /usage` without confirming authentication first can make a
 //! signed-out CLI open browser OAuth (`printmode.interactiveInput` passes if
@@ -20,7 +20,7 @@
 //!    `agy -p /usage --output-format json` with closed-pipe `stdin` and
 //!    `setsid()`.
 //!
-//! # Windows (`#[cfg(windows)]`)
+//! # Native Windows
 //!
 //! On Windows, spawning `agy -p /usage` under `DETACHED_PROCESS` leaves the
 //! process without a console, so any console-subsystem MCP server or shim that
@@ -76,7 +76,11 @@ pub(crate) fn fetch_antigravity_with_timeouts(
 ) -> Result<UsageReading, UnavailableReason> {
     #[cfg(not(windows))]
     {
-        cli_probe::fetch(command, env, auth_timeout, usage_timeout)
+        cli_probe::fetch(
+            |check| cli_probe::native_command(command, env, check),
+            auth_timeout,
+            usage_timeout,
+        )
     }
     #[cfg(windows)]
     {
@@ -193,26 +197,37 @@ mod token_paths {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(windows)]
+pub(crate) fn fetch_wsl(
+    build: impl Fn(bool) -> std::process::Command,
+) -> Result<UsageReading, UnavailableReason> {
+    cli_probe::fetch(build, AUTH_CHECK_TIMEOUT, USAGE_TIMEOUT)
+}
+
 mod cli_probe {
     use super::*;
+    #[cfg(not(windows))]
     use crate::runtime_status::direct_chat_path;
     use crate::runtime_status::versions::{below_minimum, parse_version};
+    #[cfg(windows)]
+    use crate::session::process::run_command_with_timeout;
+    #[cfg(not(windows))]
     use crate::session::process::run_command_with_timeout_cleanup as run_command_with_timeout;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
+    #[cfg(not(windows))]
+    use std::process::Stdio;
 
     const MIN_USAGE_VERSION: &str = "1.5.8";
 
     pub(super) fn fetch(
-        command: &str,
-        env: &LoginShellEnv,
+        build: impl Fn(bool) -> Command,
         auth_timeout: Duration,
         usage_timeout: Duration,
     ) -> Result<UsageReading, UnavailableReason> {
-        verify_supported_version(command, env, auth_timeout)?;
-        verify_signed_in(command, env, auth_timeout)?;
+        verify_supported_version(&build, auth_timeout)?;
+        verify_signed_in(&build, auth_timeout)?;
 
-        let mut process = build_base_command(command, env);
+        let mut process = build(false);
         process.args(["-p", "/usage", "--output-format", "json"]);
         #[cfg(test)]
         if crate::golden::record_command(&process, None, usage_timeout) {
@@ -239,11 +254,10 @@ mod cli_probe {
     }
 
     fn verify_supported_version(
-        command: &str,
-        env: &LoginShellEnv,
+        build: impl Fn(bool) -> Command,
         timeout: Duration,
     ) -> Result<(), UnavailableReason> {
-        let mut process = build_base_command(command, env);
+        let mut process = build(false);
         process.arg("--version");
         #[cfg(test)]
         if crate::golden::record_command(&process, None, timeout) {
@@ -266,14 +280,12 @@ mod cli_probe {
     }
 
     fn verify_signed_in(
-        command: &str,
-        env: &LoginShellEnv,
+        build: impl Fn(bool) -> Command,
         timeout: Duration,
     ) -> Result<(), UnavailableReason> {
         // Bare `agy` with `AGY_CLI_CDE_AUTH_ACTION=check` evaluates `len(os.Args) <= 1`
         // before TUI, printmode, or browser OAuth setup.
-        let mut process = build_base_command(command, env);
-        process.env("AGY_CLI_CDE_AUTH_ACTION", "check");
+        let mut process = build(true);
         #[cfg(test)]
         if crate::golden::record_command(&process, None, timeout) {
             return Ok(());
@@ -299,7 +311,8 @@ mod cli_probe {
         }
     }
 
-    fn build_base_command(command: &str, env: &LoginShellEnv) -> Command {
+    #[cfg(not(windows))]
+    pub(super) fn native_command(command: &str, env: &LoginShellEnv, check: bool) -> Command {
         let mut process = Command::new(command);
         process
             .envs(&env.vars)
@@ -313,6 +326,9 @@ mod cli_probe {
             .stderr(Stdio::piped());
         if let Some(home) = runner_core::app_paths::home_dir() {
             process.current_dir(home);
+        }
+        if check {
+            process.env("AGY_CLI_CDE_AUTH_ACTION", "check");
         }
         process
     }
@@ -341,7 +357,6 @@ mod cli_probe {
     }
 }
 
-#[cfg(any(not(windows), test))]
 fn looks_like_sign_in(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("not authenticated")
@@ -354,7 +369,6 @@ fn looks_like_sign_in(text: &str) -> bool {
         || lower.contains("authentication required")
 }
 
-#[cfg(any(not(windows), test))]
 pub(crate) fn parse_antigravity_output(
     stdout: &[u8],
 ) -> Result<Vec<UsageWindow>, UnavailableReason> {
@@ -376,7 +390,6 @@ pub(crate) fn parse_antigravity_output(
     Err(UnavailableReason::InvalidResponse)
 }
 
-#[cfg(any(not(windows), test))]
 pub(crate) fn parse_antigravity(value: &Value) -> Result<Vec<UsageWindow>, UnavailableReason> {
     if value.pointer("/command/name").and_then(Value::as_str) != Some("usage") {
         return Err(UnavailableReason::InvalidResponse);

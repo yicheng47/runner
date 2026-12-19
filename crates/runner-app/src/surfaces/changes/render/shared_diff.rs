@@ -347,17 +347,19 @@ pub(crate) fn render_shared_diff_header(props: DiffHeaderProps<'_>) -> AnyElemen
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_shared_diff_placeholder(
     root_path: &Path,
     rel_path: &str,
     status: &FileStatus,
+    exists_on_disk: bool,
     kind: &LoadedDiffKind,
     on_open_external: OpenExternalCallback,
     viewed_footer: Option<PlaceholderViewedFooter>,
     cx: &App,
 ) -> AnyElement {
     let full_path = absolute(root_path, rel_path);
-    let exists_on_disk = *status != FileStatus::Deleted && full_path.exists();
+    let exists_on_disk = *status != FileStatus::Deleted && exists_on_disk;
 
     let size_line = |old_size: Option<u64>, new_size: Option<u64>| -> String {
         match (old_size, new_size) {

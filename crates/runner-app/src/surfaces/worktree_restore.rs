@@ -138,7 +138,8 @@ pub(crate) fn classify_restore_failure(
     error: &str,
 ) -> Option<RestoreFallbackPrompt> {
     if let Some(cwd) = cwd.map(str::trim).filter(|c| !c.is_empty())
-        && !is_existing_dir(Path::new(cwd))
+        && (runner_core::wsl_paths::parse_wsl_unc(cwd).is_some()
+            || !is_existing_dir(Path::new(cwd)))
         && let Ok(WorktreeCheckout::Git {
             missing: true,
             missing_branch,
@@ -658,6 +659,7 @@ mod tests {
             message: "raw host message".into(),
             version_gate: None,
             worktree_error: Some(Box::new(kind)),
+            wsl_settings_hint: false,
         }
     }
 

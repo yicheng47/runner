@@ -36,6 +36,7 @@ pub mod telemetry;
 pub(crate) mod test_support;
 pub mod usage;
 pub mod windows;
+pub mod wsl;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -64,6 +65,8 @@ pub struct AppCore {
     pub runtime_shell_env: runtime_status::SharedShellEnv,
     /// Current login-shell probe state and diagnostics for agent availability.
     pub runtime_discovery: runtime_status::SharedDiscoveryState,
+    /// Host-local WSL2 discovery, cold-boot barrier, and process-group teardown (#988).
+    pub wsl: Arc<wsl::WslService>,
     pub usage: Arc<usage::UsageService>,
     pub telemetry: Arc<telemetry::TelemetryService>,
     pub claude_accounts: Arc<runtimes::claude_code::accounts::AccountService>,
