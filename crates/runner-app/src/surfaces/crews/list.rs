@@ -151,6 +151,7 @@ impl NativeRoot {
             });
         })
         .detach();
+        cx.notify();
     }
 
     pub(crate) fn render_crew_surface(

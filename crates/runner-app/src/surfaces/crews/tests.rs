@@ -1248,7 +1248,9 @@ fn crews_sidebar_view_filters_pages_shows_menus_and_breadcrumb_switches_back() {
             &[&format!("coder-{index}"), &format!("reviewer-{index}")],
         ));
     }
-    page.visual.simulate_resize(size(px(1100.), px(900.)));
+    // Use a short viewport first so page 1 genuinely overflows past LOAD_MORE_THRESHOLD and stays
+    // paged until scrolled into threshold, then widen to a tall viewport for menus and search.
+    page.visual.simulate_resize(size(px(1100.), px(340.)));
     let initial_route = page.read(|root| root.route.clone());
     page.update(|root, window, cx| {
         root.set_sidebar_collapsed(false, false, cx);
@@ -1266,12 +1268,34 @@ fn crews_sidebar_view_filters_pages_shows_menus_and_breadcrumb_switches_back() {
         page.read(|root| root.crew_surfaces.list.items.len()),
         runner_app::ui::list::DEFAULT_PAGE_SIZE
     );
+    let max_y = page.read(|root| f32::from(root.crew_surfaces.scroll.max_offset().y));
+    assert!(
+        max_y > 120.,
+        "short viewport must overflow past LOAD_MORE_THRESHOLD, got {max_y}"
+    );
     assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_IDLE")
+        .is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_LOADING")
+        .is_none());
 
-    // Loading more appends the second page.
-    page.click("SIDEBAR_TEAM_LOAD_MORE");
+    // Scrolling into the bottom threshold appends the second page.
+    let scroll_bounds = page.visual.debug_bounds("SIDEBAR_TEAM_SCROLL").unwrap();
+    page.visual.simulate_event(gpui::ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-max_y))),
+        ..Default::default()
+    });
+    page.visual.run_until_parked();
     assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), total);
     assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    page.visual.simulate_resize(size(px(1100.), px(900.)));
+    page.visual.run_until_parked();
 
     // + menu offers New crew, Import template…, and Browse sample crews.
     page.click("SIDEBAR_TEAM_ADD");
@@ -1329,6 +1353,11 @@ fn crews_sidebar_view_filters_pages_shows_menus_and_breadcrumb_switches_back() {
         .visual
         .debug_bounds("SIDEBAR_TEAM_NO_MATCHES")
         .is_none());
+    assert_eq!(
+        page.read(|root| root.crew_surfaces.list.items.len()),
+        total,
+        "clearing search in a tall viewport must auto-load all remaining pages"
+    );
 
     // Right-clicking a crew row opens its context menu (Start mission, Export template…, Delete crew).
     let target_id = page.read(|root| root.crew_surfaces.list.items[0].id().to_owned());
@@ -1959,4 +1988,291 @@ fn remote_libraries_preserve_local_crew_query_and_pending_search() {
             assert_eq!(root.crew_surfaces.list.query, "local-only-filter");
         })
         .unwrap();
+}
+
+#[test]
+fn crews_sidebar_auto_loads_tall_viewport_slight_overflow_and_keeps_long_list_paged() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use gpui::{point, px, size};
+
+    let mut page = crew_page_harness("crews-sidebar-autoload");
+    for index in 0..23 {
+        page.crew(
+            &format!("Auto Crew {index:02}"),
+            None,
+            &[&format!("coder-{index}"), &format!("reviewer-{index}")],
+        );
+    }
+
+    // (a) Tall viewport (max_y == 0): auto-loads across all pages without manual scroll or click.
+    page.visual.simulate_resize(size(px(1100.), px(1500.)));
+    page.update(|root, window, cx| {
+        root.set_sidebar_collapsed(false, false, cx);
+        root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+    });
+    let total = page.read(|root| root.crew_surfaces.list.total_count);
+    assert!(total >= 23);
+    assert_eq!(
+        page.read(|root| f32::from(root.crew_surfaces.scroll.max_offset().y)),
+        0.
+    );
+    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), total);
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // Switching sidebar views away and back re-runs page 1 and auto-loads all pages again.
+    page.update(|root, window, cx| {
+        root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+    });
+    page.update(|root, window, cx| {
+        root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+    });
+    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), total);
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // Store-triggered page-1 refresh also auto-loads all remaining pages in a tall viewport.
+    page.update(|root, _, cx| {
+        root.load_local_crew_page(cx);
+    });
+    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), total);
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // (c) Short viewport where 10 rows overflow well past LOAD_MORE_THRESHOLD (120 px):
+    // stays paged at page 1 with idle footer until scrolled within threshold.
+    let short_h = 340.;
+    page.visual.simulate_resize(size(px(1100.), px(short_h)));
+    page.update(|root, _, cx| {
+        root.crew_surfaces.scroll.set_offset(point(px(0.), px(0.)));
+        root.load_local_crew_page(cx);
+    });
+    assert_eq!(
+        page.read(|root| root.crew_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE
+    );
+    let short_max_y = page.read(|root| f32::from(root.crew_surfaces.scroll.max_offset().y));
+    assert!(
+        short_max_y > 160.,
+        "expected overflow well past 120 px threshold, got {short_max_y}"
+    );
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_IDLE")
+        .is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_LOADING")
+        .is_none());
+
+    // Scrolling partway while still > 120 px from bottom does NOT trigger page 2.
+    let scroll_bounds = page.visual.debug_bounds("SIDEBAR_TEAM_SCROLL").unwrap();
+    let partial = (short_max_y - 140.).max(20.);
+    page.visual.simulate_event(gpui::ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-partial))),
+        ..Default::default()
+    });
+    page.visual.run_until_parked();
+    assert_eq!(
+        page.read(|root| root.crew_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE
+    );
+
+    // Scrolling into threshold loads page 2, then stops at 20 while page 3 still overflows past 120 px.
+    let into_threshold = short_max_y - partial - 80.;
+    page.visual.simulate_event(gpui::ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-into_threshold))),
+        ..Default::default()
+    });
+    page.visual.run_until_parked();
+    assert_eq!(
+        page.read(|root| root.crew_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE * 2
+    );
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_IDLE")
+        .is_some());
+
+    // (b) Slight overflow (0 < max_y <= 120 px at scrolled_y == 0): auto-loads page 2 cleanly
+    // and stops once page 2 pushes max_y past threshold.
+    let slight_overflow_h = short_h + short_max_y - 60.;
+    page.update(|root, _, cx| {
+        root.crew_surfaces.scroll.set_offset(point(px(0.), px(0.)));
+        root.load_local_crew_page(cx);
+    });
+    assert_eq!(
+        page.read(|root| root.crew_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE
+    );
+    // Pause auto-load via begin_load_more() (pending page 2 in flight) so we can verify both the
+    // exact slight-overflow geometry and the in-flight loading footer before releasing auto-load.
+    page.update(|root, _, cx| {
+        assert!(root.crew_surfaces.list.begin_load_more().is_some());
+        cx.notify();
+    });
+    page.visual
+        .simulate_resize(size(px(1100.), px(slight_overflow_h)));
+    page.visual.run_until_parked();
+    let slight_max_y = page.read(|root| f32::from(root.crew_surfaces.scroll.max_offset().y));
+    let slight_scrolled_y =
+        page.read(|root| (-f32::from(root.crew_surfaces.scroll.offset().y)).max(0.));
+    assert!(
+        slight_max_y > 0. && slight_max_y <= 120.,
+        "expected slight overflow in (0, 120], got {slight_max_y}"
+    );
+    assert_eq!(slight_scrolled_y, 0.);
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_LOADING")
+        .is_some());
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_IDLE")
+        .is_none());
+
+    page.update(|root, _, cx| {
+        root.crew_surfaces.list.loading = false;
+        cx.notify();
+    });
+    assert_eq!(
+        page.read(|root| root.crew_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE * 2,
+        "slight overflow at scrolled_y == 0 must auto-load page 2 and stop once 20 rows overflow past threshold"
+    );
+    assert!(page.read(|root| f32::from(root.crew_surfaces.scroll.max_offset().y)) > 120.);
+    assert!(page
+        .visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_IDLE")
+        .is_some());
+
+    // Resizing the window tall enough to bring the footer inside threshold auto-loads page 3
+    // without requiring a separate refresh or scroll gesture.
+    page.visual.simulate_resize(size(px(1100.), px(1500.)));
+    page.visual.run_until_parked();
+    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), total);
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+}
+
+#[test]
+fn crews_sidebar_failed_page_two_and_empty_tail_stop_auto_load_without_looping() {
+    use crate::app_settings::SidebarSelection;
+    use gpui::{point, px, size};
+    use runner_core::protocol::{ClientError, ListPage, Request, Response, Transport};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CrewPageTransport {
+        core: runner_daemon::daemon::InProcessTransport,
+        fail_page_two: Arc<AtomicBool>,
+        empty_page_two: Arc<AtomicBool>,
+        page_one_calls: Arc<AtomicUsize>,
+        page_two_calls: Arc<AtomicUsize>,
+    }
+
+    impl Transport for CrewPageTransport {
+        fn call(&self, request: Request) -> Result<Response, ClientError> {
+            if let Request::crew_list { page, .. } = &request {
+                if *page == 1 {
+                    self.page_one_calls.fetch_add(1, Ordering::AcqRel);
+                } else if *page == 2 {
+                    self.page_two_calls.fetch_add(1, Ordering::AcqRel);
+                    if self.fail_page_two.load(Ordering::Acquire) {
+                        return Err(ClientError::msg("simulated crew page 2 failure"));
+                    }
+                    if self.empty_page_two.load(Ordering::Acquire) {
+                        return Ok(Response::crew_list(Ok(ListPage {
+                            items: Vec::new(),
+                            filtered_count: 15,
+                            total_count: 15,
+                        })));
+                    }
+                }
+            }
+            self.core.call(request)
+        }
+
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            self.core.subscribe()
+        }
+    }
+
+    let mut page = crew_page_harness("crews-sidebar-error-stop");
+    for index in 0..12 {
+        page.crew(
+            &format!("Err Crew {index:02}"),
+            None,
+            &[&format!("coder-{index}")],
+        );
+    }
+    let fail_page_two = Arc::new(AtomicBool::new(true));
+    let empty_page_two = Arc::new(AtomicBool::new(false));
+    let page_one_calls = Arc::new(AtomicUsize::new(0));
+    let page_two_calls = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(CrewPageTransport {
+        core: runner_daemon::daemon::InProcessTransport(page.core.clone()),
+        fail_page_two: fail_page_two.clone(),
+        empty_page_two: empty_page_two.clone(),
+        page_one_calls: page_one_calls.clone(),
+        page_two_calls: page_two_calls.clone(),
+    });
+    page.update(|root, _, cx| {
+        root.app_store.update(cx, |store, _| {
+            store.client = runner_core::protocol::DaemonClient::new(transport);
+        });
+    });
+
+    page.visual.simulate_resize(size(px(1100.), px(900.)));
+    page.update(|root, window, cx| {
+        root.set_sidebar_collapsed(false, false, cx);
+        root.select_sidebar_view(SidebarSelection::Crews, window, cx);
+    });
+
+    let total = page.read(|root| root.crew_surfaces.list.total_count);
+    assert!(total >= 12);
+    assert_eq!(page_one_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        page_two_calls.load(Ordering::Acquire),
+        1,
+        "tall viewport must attempt page 2 once and stop on error"
+    );
+    assert_eq!(
+        page.read(|root| root.crew_surfaces.list.items.len()),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE
+    );
+    assert!(page.read(|root| root.crew_surfaces.list.retry_load_more()));
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_some());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_RETRY").is_some());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // Extra repaints and scroll events must not loop while an error is present.
+    let scroll_bounds = page.visual.debug_bounds("SIDEBAR_TEAM_SCROLL").unwrap();
+    page.update(|_, _, cx| cx.notify());
+    page.visual.simulate_event(gpui::ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+        ..Default::default()
+    });
+    page.visual.run_until_parked();
+    assert_eq!(page_two_calls.load(Ordering::Acquire), 1);
+
+    // Retry re-requests page 2 (not page 1) and loads all remaining crews.
+    fail_page_two.store(false, Ordering::Release);
+    page.click("SIDEBAR_TEAM_RETRY");
+    assert_eq!(page_one_calls.load(Ordering::Acquire), 1);
+    assert_eq!(page_two_calls.load(Ordering::Acquire), 2);
+    assert_eq!(page.read(|root| root.crew_surfaces.list.items.len()), total);
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_none());
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // Empty tail page sets exhausted and stops auto-load without looping.
+    empty_page_two.store(true, Ordering::Release);
+    page.update(|root, _, cx| {
+        root.load_local_crew_page(cx);
+    });
+    assert_eq!(page_one_calls.load(Ordering::Acquire), 2);
+    assert_eq!(page_two_calls.load(Ordering::Acquire), 3);
+    assert!(!page.read(|root| root.crew_surfaces.list.has_more()));
+    assert!(page.visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+    page.update(|_, _, cx| cx.notify());
+    assert_eq!(page_two_calls.load(Ordering::Acquire), 3);
 }

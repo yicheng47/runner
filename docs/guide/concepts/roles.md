@@ -16,7 +16,7 @@ A role is a saved agent configuration that you can reuse in chats and crews. It 
 
 Create and edit roles from **Roles**. A role's system prompt should describe its job, such as “review the diff and report defects without editing files.” Put a particular task in a chat prompt or mission goal so the role remains reusable.
 
-The list starts with 10 roles per page. Use **10 / page** in the footer to choose 10, 25 or 50; Runner remembers this separately from the Crews list. Changing the size keeps your search and returns to page 1. Longer pages scroll while the column headings and footer stay visible.
+The **Roles** sidebar view filters and loads roles in batches of 10 by default. It automatically loads more batches whenever the footer is already visible or within the bottom scroll threshold—including in tall windows where the first batch fits without scrolling—until the list fills past the threshold or finishes loading, and shows an idle **Load more · X of Y** row as a click fallback while longer lists stay paged.
 
 ## Roles in chats and crews
 

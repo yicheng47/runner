@@ -9253,6 +9253,9 @@ fn remote_libraries_filter_page_and_refresh_errors_without_local_preferences() {
         )
     });
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    // Keep the viewport short so 10 remote rows overflow past LOAD_MORE_THRESHOLD and exercise
+    // multi-page pagination honestly rather than auto-loading everything at scrolled_y == 0.
+    visual.simulate_resize(size(px(1440.), px(340.)));
     fake.queue_result("catalog", Err(ClientError::msg("host catalog unavailable")));
     window
         .update(&mut visual, |root, window, cx| {
@@ -9266,6 +9269,14 @@ fn remote_libraries_filter_page_and_refresh_errors_without_local_preferences() {
     visual.simulate_click(retry.center(), Default::default());
     visual.run_until_parked();
     assert!(visual.debug_bounds("SIDEBAR_TEAM_ERROR").is_none());
+    assert!(
+        window
+            .read_with(&visual, |root, _| {
+                f32::from(root.role_page_surfaces().scroll.max_offset().y)
+            })
+            .unwrap()
+            > 120.
+    );
     assert!(visual
         .debug_bounds("SIDEBAR_ROLE_ROW:host-role-0")
         .is_some());
@@ -9273,6 +9284,10 @@ fn remote_libraries_filter_page_and_refresh_errors_without_local_preferences() {
         .debug_bounds("SIDEBAR_ROLE_ROW:host-role-10")
         .is_none());
     assert!(visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE_IDLE").is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_TEAM_LOAD_MORE_LOADING")
+        .is_none());
     window
         .update(&mut visual, |root, _, cx| root.load_more_roles(cx))
         .unwrap();
@@ -9342,6 +9357,200 @@ fn remote_libraries_filter_page_and_refresh_errors_without_local_preferences() {
     assert!(visual.debug_bounds("SIDEBAR_TEAM_EMPTY").is_some());
     assert!(visual.debug_bounds("SIDEBAR_TEAM_EMPTY_NEW").is_none());
     assert!(visual.debug_bounds("SIDEBAR_TEAM_ADD").is_none());
+}
+
+#[test]
+fn remote_team_sidebar_auto_loads_in_tall_viewport_and_stays_paged_when_overflowing() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    let window = add_window(&mut cx, &store, temp.path(), "remote-team-autoload");
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.choose_computer(computers()[1].clone(), false, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let catalog = |roles: usize, crews: usize| {
+        serde_json::json!({
+            "roles": (0..roles).map(|i| serde_json::json!({
+                "id": format!("host-role-{i}"),
+                "name": format!("Host role {i}"),
+                "handle": format!("host-coder-{i}"),
+                "runtime": "codex",
+                "model": "host-model",
+                "effort": "high",
+                "speed": null
+            })).collect::<Vec<_>>(),
+            "runtimes": [{"name":"codex","label":"Host Codex","available":true,"nativeFork":true,"defaultModel":null,"defaultEffort":null,"models":[],"efforts":[],"speeds":["standard","fast"]}],
+            "accounts": [],
+            "activeAccount": "",
+            "crews": (0..crews).map(|i| serde_json::json!({
+                "id": format!("host-crew-{i}"),
+                "name": format!("Host crew {i}"),
+                "slots": [{"handle":"coder","role":"host-role-0","lead":true}]
+            })).collect::<Vec<_>>(),
+            "projects": [],
+            "recentFolders": []
+        })
+    };
+
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    // Tall viewport: both remote Roles (23) and remote Crews (14) auto-load completely.
+    visual.simulate_resize(size(px(1440.), px(1500.)));
+    fake.queue_result("catalog", Ok(catalog(23, 14)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&visual, |root, _| root
+                .role_page_surfaces()
+                .list
+                .items
+                .len())
+            .unwrap(),
+        23
+    );
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // Switching away and back revalidates and auto-loads all remote roles again.
+    fake.queue_result("catalog", Ok(catalog(23, 14)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&visual, |root, _| root
+                .role_page_surfaces()
+                .list
+                .items
+                .len())
+            .unwrap(),
+        23
+    );
+
+    // Remote Crews in a tall viewport also auto-load completely.
+    fake.queue_result("catalog", Ok(catalog(23, 14)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Crews, window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&visual, |root, _| root
+                .crew_page_surfaces()
+                .list
+                .items
+                .len())
+            .unwrap(),
+        14
+    );
+    assert!(visual.debug_bounds("SIDEBAR_TEAM_LOAD_MORE").is_none());
+
+    // Short viewport: remote Roles stay paged at 10 until scrolled into threshold, and a burst of
+    // two scroll events before the next layout advances at most one page rather than draining all.
+    visual.simulate_resize(size(px(1440.), px(340.)));
+    fake.queue_result("catalog", Ok(catalog(23, 14)));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.role_page_surfaces()
+                .scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&visual, |root, _| root
+                .role_page_surfaces()
+                .list
+                .items
+                .len())
+            .unwrap(),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE
+    );
+    let max_y = window
+        .read_with(&visual, |root, _| {
+            f32::from(root.role_page_surfaces().scroll.max_offset().y)
+        })
+        .unwrap();
+    assert!(max_y > 120.);
+    let root_entity = window.update(&mut visual, |_, _, cx| cx.entity()).unwrap();
+    let scroll_bounds = visual.debug_bounds("SIDEBAR_TEAM_SCROLL").unwrap();
+    // Dispatch both scroll events inside one update before GPUI flushes redraws/layout:
+    // the first event appends page 2 synchronously while max_offset is still page 1's; the
+    // second small event arrives against that stale max_offset and must not append page 3
+    // before layout re-measures page 2.
+    visual.update(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: scroll_bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-max_y))),
+                ..Default::default()
+            }),
+            cx,
+        );
+        let root = root_entity.read(cx);
+        assert_eq!(
+            root.role_page_surfaces().list.items.len(),
+            runner_app::ui::list::DEFAULT_PAGE_SIZE * 2,
+            "first scroll event must append page 2 synchronously"
+        );
+        assert_eq!(
+            f32::from(root.role_page_surfaces().scroll.max_offset().y),
+            max_y,
+            "max_offset must still reflect page 1 before the next layout"
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: scroll_bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-10.))),
+                ..Default::default()
+            }),
+            cx,
+        );
+        assert_eq!(
+            root_entity.read(cx).role_page_surfaces().list.items.len(),
+            runner_app::ui::list::DEFAULT_PAGE_SIZE * 2,
+            "second scroll event before re-measure must not append page 3 against stale max_offset"
+        );
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&visual, |root, _| root
+                .role_page_surfaces()
+                .list
+                .items
+                .len())
+            .unwrap(),
+        runner_app::ui::list::DEFAULT_PAGE_SIZE * 2,
+        "settling after page 2 re-measures must stay on page 2 while page 3 still overflows past threshold"
+    );
+    assert!(
+        window
+            .read_with(&visual, |root, _| {
+                f32::from(root.role_page_surfaces().scroll.max_offset().y)
+            })
+            .unwrap()
+            > max_y + 120.
+    );
 }
 
 #[test]

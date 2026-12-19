@@ -162,6 +162,7 @@ impl NativeRoot {
             });
         })
         .detach();
+        cx.notify();
     }
 
     pub(crate) fn load_role_detail(&mut self, handle: String, cx: &mut Context<Self>) {
