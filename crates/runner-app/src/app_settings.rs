@@ -905,6 +905,7 @@ struct RemoteSidebarSettingsSerde {
     roles_open: bool,
     projects_open: bool,
     chats_open: bool,
+    pinned_roles: Vec<String>,
     collapsed_roles: BTreeSet<String>,
     collapsed_projects: BTreeSet<String>,
     collapsed_active_groups: BTreeSet<String>,
@@ -920,6 +921,7 @@ impl Default for RemoteSidebarSettingsSerde {
             roles_open: true,
             projects_open: true,
             chats_open: true,
+            pinned_roles: Vec::new(),
             collapsed_roles: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
             collapsed_active_groups: BTreeSet::new(),
@@ -948,6 +950,7 @@ impl From<RemoteSidebarSettingsSerde> for RemoteSidebarSettings {
             roles_open: wire.roles_open,
             projects_open: wire.projects_open,
             chats_open: wire.chats_open,
+            pinned_roles: wire.pinned_roles,
             collapsed_roles: wire.collapsed_roles,
             collapsed_projects: wire.collapsed_projects,
             collapsed_active_groups: wire.collapsed_active_groups,
@@ -964,6 +967,8 @@ pub struct RemoteSidebarSettings {
     pub roles_open: bool,
     pub projects_open: bool,
     pub chats_open: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_roles: Vec<String>,
     pub collapsed_roles: BTreeSet<String>,
     pub collapsed_projects: BTreeSet<String>,
     pub collapsed_active_groups: BTreeSet<String>,
@@ -978,6 +983,7 @@ impl Default for RemoteSidebarSettings {
             roles_open: true,
             projects_open: true,
             chats_open: true,
+            pinned_roles: Vec::new(),
             collapsed_roles: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
             collapsed_active_groups: BTreeSet::new(),
@@ -994,6 +1000,7 @@ impl RemoteSidebarSettings {
             roles_open: settings.sidebar_roles_open,
             projects_open: settings.sidebar_projects_open,
             chats_open: settings.sidebar_chats_open,
+            pinned_roles: settings.sidebar_pinned_roles.clone(),
             collapsed_roles: settings.sidebar_collapsed_roles.clone(),
             collapsed_projects: settings.sidebar_collapsed_projects.clone(),
             collapsed_active_groups: settings.sidebar_collapsed_active_groups.clone(),
@@ -1008,6 +1015,7 @@ impl RemoteSidebarSettings {
         settings.sidebar_roles_open = self.roles_open;
         settings.sidebar_projects_open = self.projects_open;
         settings.sidebar_chats_open = self.chats_open;
+        settings.sidebar_pinned_roles = self.pinned_roles;
         settings.sidebar_collapsed_roles = self.collapsed_roles;
         settings.sidebar_collapsed_projects = self.collapsed_projects;
         settings.sidebar_collapsed_active_groups = self.collapsed_active_groups;
@@ -1048,6 +1056,8 @@ pub struct AppSettings {
     pub sidebar_roles_open: bool,
     pub sidebar_projects_open: bool,
     pub sidebar_chats_open: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_pinned_roles: Vec<String>,
     pub sidebar_collapsed_roles: BTreeSet<String>,
     pub sidebar_collapsed_projects: BTreeSet<String>,
     pub sidebar_collapsed_active_groups: BTreeSet<String>,
@@ -1137,6 +1147,7 @@ impl Default for AppSettings {
             sidebar_roles_open: true,
             sidebar_projects_open: true,
             sidebar_chats_open: true,
+            sidebar_pinned_roles: Vec::new(),
             sidebar_collapsed_roles: BTreeSet::new(),
             sidebar_collapsed_projects: BTreeSet::new(),
             sidebar_collapsed_active_groups: BTreeSet::new(),
@@ -1294,9 +1305,13 @@ impl AppSettings {
                     remote.current = SidebarSelection::View(remote.last_view);
                 }
             }
+            remote.pinned_roles =
+                normalize_chat_view_history(std::mem::take(&mut remote.pinned_roles));
             remote.collapsed_roles =
                 normalize_agent_set(std::mem::take(&mut remote.collapsed_roles));
         }
+        self.sidebar_pinned_roles =
+            normalize_chat_view_history(std::mem::take(&mut self.sidebar_pinned_roles));
         self.sidebar_collapsed_roles =
             normalize_agent_set(std::mem::take(&mut self.sidebar_collapsed_roles));
         self.sidebar_collapsed_projects =
@@ -2024,19 +2039,36 @@ fn role_sidebar_settings_and_view_history_round_trip_migrate_and_prune() {
     assert!(!loaded.sidebar.views[1].statuses.stopped);
     assert!(loaded.sidebar_collapsed_projects.contains("proj-a"));
     assert!(loaded.sidebar_roles_open);
+    assert!(loaded.sidebar_pinned_roles.is_empty());
     assert!(loaded.sidebar_collapsed_roles.is_empty());
     let remote = loaded.remote_sidebars.get("42").unwrap();
     assert!(
         remote.roles_open,
         "older saved remote sidebar settings default roles_open to true"
     );
+    assert!(remote.pinned_roles.is_empty());
     assert!(remote.collapsed_roles.is_empty());
 
     // View history records without a 20-item cap, deduplicates, moves re-viewed to front,
     // stays separate per computer, survives save/load, migrates computer IDs, and prunes selectively.
     let mut settings = loaded;
     settings.sidebar_roles_open = false;
+    settings.sidebar_pinned_roles = vec![
+        " role-z ".into(),
+        "".into(),
+        "role-a".into(),
+        "role-z".into(),
+    ];
     settings.sidebar_collapsed_roles.insert("role-rev".into());
+    settings.remote_sidebars.get_mut("42").unwrap().pinned_roles =
+        vec![" reviewer ".into(), "rei".into(), "reviewer".into()];
+    settings.remote_sidebars.insert(
+        "host-other".into(),
+        RemoteSidebarSettings {
+            pinned_roles: vec!["ops".into()],
+            ..Default::default()
+        },
+    );
     for i in 0..25 {
         assert!(settings.record_chat_viewed(None, &format!("local-{i}")));
     }
@@ -2053,7 +2085,19 @@ fn role_sidebar_settings_and_view_history_round_trip_migrate_and_prune() {
 
     let mut reloaded = AppSettings::load(&path).unwrap();
     assert!(!reloaded.sidebar_roles_open);
+    assert_eq!(
+        reloaded.sidebar_pinned_roles,
+        vec!["role-z".to_owned(), "role-a".to_owned()]
+    );
     assert!(reloaded.sidebar_collapsed_roles.contains("role-rev"));
+    assert_eq!(
+        reloaded.remote_sidebars["42"].pinned_roles,
+        vec!["reviewer".to_owned(), "rei".to_owned()]
+    );
+    assert_eq!(
+        reloaded.remote_sidebars["host-other"].pinned_roles,
+        vec!["ops".to_owned()]
+    );
     assert_eq!(reloaded.chat_view_history_for(None).len(), 25);
     assert_eq!(reloaded.chat_view_history_for(None)[0], "local-3");
     assert_eq!(
@@ -2077,6 +2121,15 @@ fn role_sidebar_settings_and_view_history_round_trip_migrate_and_prune() {
     }))
     .unwrap();
     assert!(reloaded.migrate_remote_computers(&[computer]));
+    assert!(!reloaded.remote_sidebars.contains_key("42"));
+    assert_eq!(
+        reloaded.remote_sidebars["host-fp"].pinned_roles,
+        vec!["reviewer".to_owned(), "rei".to_owned()]
+    );
+    assert_eq!(
+        reloaded.remote_sidebars["host-other"].pinned_roles,
+        vec!["ops".to_owned()]
+    );
     assert!(reloaded.chat_view_history_for(Some("42")).is_empty());
     assert_eq!(
         reloaded.chat_view_history_for(Some("host-fp")),

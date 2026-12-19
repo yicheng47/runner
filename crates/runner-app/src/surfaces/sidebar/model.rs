@@ -11,6 +11,7 @@ impl Sidebar {
         if self.front_page.target != client.target {
             self.dismiss_transients(cx);
             self.remote_role_names.clear();
+            self.pending_reveal_role = None;
         }
         self.front_page = client;
         if let crate::surfaces::front_page::FrontPageTarget::Remote { computer, .. } =

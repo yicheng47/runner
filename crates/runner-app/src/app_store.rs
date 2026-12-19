@@ -266,6 +266,7 @@ impl From<&AppSettings> for ShellSettingsSnapshot {
         settings.sidebar_roles_open.hash(&mut hasher);
         settings.sidebar_projects_open.hash(&mut hasher);
         settings.sidebar_chats_open.hash(&mut hasher);
+        settings.sidebar_pinned_roles.hash(&mut hasher);
         settings.sidebar_collapsed_roles.hash(&mut hasher);
         settings.sidebar_collapsed_projects.hash(&mut hasher);
         settings.show_side_panel.hash(&mut hasher);

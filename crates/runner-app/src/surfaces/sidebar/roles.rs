@@ -7,8 +7,8 @@ use gpui::{
 use runner_app::ui::{focus_ring, RoleAvatar};
 
 use super::elements::{
-    empty_sidebar_label, project_children, project_row_action, sidebar_row_chevron,
-    sidebar_row_shell, sidebar_tab_target,
+    empty_sidebar_label, pin_indicator, project_children, project_row_action_with_focus,
+    sidebar_row_chevron, sidebar_row_shell, sidebar_tab_target,
 };
 use super::rows_render::RowDropMode;
 use super::*;
@@ -47,6 +47,12 @@ impl<R> ProjectedRoleGroup<R> {
     }
 }
 
+pub(super) struct PartitionedRoles<R> {
+    pub(super) pinned_roles: Vec<ProjectedRoleGroup<R>>,
+    pub(super) roles: Vec<ProjectedRoleGroup<R>>,
+    pub(super) remaining: Vec<ProjectedItem<R>>,
+}
+
 pub(super) struct WorkspaceProjectGroup {
     pub(super) node: NodeRow,
     pub(super) project: crate::surfaces::front_page::model::ProjectDisplay,
@@ -56,6 +62,7 @@ pub(super) struct WorkspaceProjectGroup {
 
 pub(super) struct WorkspaceProjection {
     pub(super) pinned: Vec<ProjectedItem<SidebarRow>>,
+    pub(super) pinned_roles: Vec<ProjectedRoleGroup<SidebarRow>>,
     pub(super) roles: Vec<ProjectedRoleGroup<SidebarRow>>,
     pub(super) projects: Vec<WorkspaceProjectGroup>,
     pub(super) recents: Vec<ProjectedItem<SidebarRow>>,
@@ -218,6 +225,10 @@ impl Sidebar {
     }
 
     pub(super) fn is_role_chat_node(&self, node_id: &str, cx: &App) -> bool {
+        self.role_key_for_node(node_id, cx).is_some()
+    }
+
+    pub(super) fn role_key_for_node(&self, node_id: &str, cx: &App) -> Option<String> {
         if let Some(computer) = self.remote_computer_id() {
             let has_tab_node = self
                 .app_store
@@ -234,34 +245,30 @@ impl Sidebar {
                     None => overview.tabs.iter().any(|tab| tab.id == node_id),
                 });
             if !has_tab_node {
-                return false;
+                return None;
             }
-            let Some(session_id) = self
+            let session_id = self
                 .remote_layouts
                 .get(node_id)
-                .and_then(single_pane_session_id)
-            else {
-                return false;
-            };
-            return self.remote_sessions.get(&session_id).is_some_and(|member| {
-                member.archived_at.is_none()
-                    && member
-                        .identity
-                        .role_handle
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|handle| !handle.is_empty())
-            });
+                .and_then(single_pane_session_id)?;
+            let member = self.remote_sessions.get(&session_id)?;
+            if member.archived_at.is_some() {
+                return None;
+            }
+            return member
+                .identity
+                .role_handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|handle| !handle.is_empty())
+                .map(str::to_owned);
         }
         let store = self.app_store.read(cx);
-        let Some(node) = store
+        let node = store
             .nodes
             .iter()
-            .find(|node| node.id == node_id && node.node_type == NodeType::Tab)
-        else {
-            return false;
-        };
-        let single_session_id = if let Some(shell) = self.shell.upgrade() {
+            .find(|node| node.id == node_id && node.node_type == NodeType::Tab)?;
+        let session_id = if let Some(shell) = self.shell.upgrade() {
             shell
                 .read(cx)
                 .tabs
@@ -273,27 +280,26 @@ impl Sidebar {
             PaneLayout::from_node_row(node)
                 .ok()
                 .and_then(|layout| single_pane_session_id(&layout))
-        };
-        let Some(session_id) = single_session_id else {
-            return false;
-        };
-        store
+        }?;
+        let session = store
             .sessions
             .iter()
-            .find(|session| session.session_id == session_id)
-            .is_some_and(|session| {
-                session.archived_at.is_none()
-                    && session
-                        .role_id
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|id| !id.is_empty())
-                    && session
-                        .handle
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|handle| !handle.is_empty())
-            })
+            .find(|session| session.session_id == session_id)?;
+        if session.archived_at.is_some() {
+            return None;
+        }
+        let handle = session
+            .handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())?;
+        let _ = handle;
+        session
+            .role_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
     }
 
     pub(super) fn partition_role_groups<R: Clone>(
@@ -303,9 +309,13 @@ impl Sidebar {
         view: &SidebarView,
         as_row: impl Fn(&R) -> &SidebarRow,
         cx: &App,
-    ) -> (Vec<ProjectedRoleGroup<R>>, Vec<ProjectedItem<R>>) {
+    ) -> PartitionedRoles<R> {
         if !view.roles_section {
-            return (Vec::new(), unpinned);
+            return PartitionedRoles {
+                pinned_roles: Vec::new(),
+                roles: Vec::new(),
+                remaining: unpinned,
+            };
         }
         struct RoleBucket<R> {
             identity: RoleIdentity,
@@ -342,13 +352,25 @@ impl Sidebar {
                 remaining.push(item);
             }
         }
+        let settings = self.settings(cx);
         let history = self
             .app_store
             .read(cx)
             .settings
             .chat_view_history_for(self.remote_computer_id())
             .to_vec();
-        let mut groups = Vec::with_capacity(by_role.len());
+        let pinned_order: HashMap<&str, usize> = if view.pinned_section {
+            settings
+                .sidebar_pinned_roles
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (key.as_str(), index))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut pinned_roles = Vec::new();
+        let mut roles = Vec::new();
         for (_, mut bucket) in by_role {
             bucket.visible.sort_by_cached_key(|item| {
                 let row = as_row(&item.head);
@@ -362,13 +384,20 @@ impl Sidebar {
                 (1u8, i64::MAX, 0, created_at, id)
             });
             let target = resolve_role_target(&bucket.visible, &bucket.pinned, &history, &as_row);
-            groups.push(ProjectedRoleGroup {
+            let group = ProjectedRoleGroup {
                 identity: bucket.identity,
                 visible_items: bucket.visible,
                 target,
-            });
+            };
+            if let Some(&order) = pinned_order.get(group.identity.key.as_str()) {
+                pinned_roles.push((order, group));
+            } else {
+                roles.push(group);
+            }
         }
-        groups.sort_by(|a, b| {
+        pinned_roles.sort_by_key(|(order, _)| *order);
+        let pinned_roles = pinned_roles.into_iter().map(|(_, group)| group).collect();
+        roles.sort_by(|a, b| {
             a.identity
                 .handle
                 .to_lowercase()
@@ -376,7 +405,11 @@ impl Sidebar {
                 .then_with(|| a.identity.handle.cmp(&b.identity.handle))
                 .then_with(|| a.identity.key.cmp(&b.identity.key))
         });
-        (groups, remaining)
+        PartitionedRoles {
+            pinned_roles,
+            roles,
+            remaining,
+        }
     }
 
     pub(super) fn resolved_workspace_projection(
@@ -390,6 +423,7 @@ impl Sidebar {
         let Some(shell) = self.shell.upgrade() else {
             return WorkspaceProjection {
                 pinned: Vec::new(),
+                pinned_roles: Vec::new(),
                 roles: Vec::new(),
                 projects: Vec::new(),
                 recents: Vec::new(),
@@ -460,9 +494,14 @@ impl Sidebar {
             .collect();
         all_unpinned.extend(raw_recents.iter().cloned());
 
-        let (roles, _) = self.partition_role_groups(&pinned, all_unpinned, view, |row| row, cx);
-        let role_tab_ids: HashSet<&str> = roles
+        let PartitionedRoles {
+            pinned_roles,
+            roles,
+            ..
+        } = self.partition_role_groups(&pinned, all_unpinned, view, |row| row, cx);
+        let role_tab_ids: HashSet<&str> = pinned_roles
             .iter()
+            .chain(roles.iter())
             .flat_map(|group| group.visible_items.iter())
             .map(|item| item.head.node().id.as_str())
             .collect();
@@ -470,8 +509,9 @@ impl Sidebar {
         let projects = raw_projects
             .into_iter()
             .map(|(node, project, items)| {
-                let role_chat_count = roles
+                let role_chat_count = pinned_roles
                     .iter()
+                    .chain(roles.iter())
                     .flat_map(|group| group.visible_items.iter())
                     .filter(|item| item.head.node().parent_id.as_deref() == Some(node.id.as_str()))
                     .count();
@@ -494,6 +534,7 @@ impl Sidebar {
 
         WorkspaceProjection {
             pinned,
+            pinned_roles,
             roles,
             projects,
             recents,
@@ -512,10 +553,102 @@ impl Sidebar {
         cx.notify();
     }
 
-    pub(crate) fn expand_role(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, true, |settings| {
-            settings.sidebar_collapsed_roles.remove(key)
+    pub(super) fn toggle_role_pin(&mut self, role_key: &str, cx: &mut Context<Self>) {
+        let reveal_key = role_key.to_owned();
+        let role_key = role_key.to_owned();
+        self.update_app_settings(cx, true, move |settings| {
+            if let Some(index) = settings
+                .sidebar_pinned_roles
+                .iter()
+                .position(|key| key == &role_key)
+            {
+                settings.sidebar_pinned_roles.remove(index);
+                settings.sidebar_roles_open = true;
+                settings.sidebar_collapsed_active_groups.remove("roles");
+            } else {
+                settings.sidebar_pinned_roles.push(role_key);
+                settings.sidebar_collapsed_active_groups.remove("pinned");
+            }
+            true
         });
+        self.pending_reveal_role = Some(reveal_key);
+        if self.front_page.is_remote() {
+            self.refresh_shortcut_rows(&TabSet::default(), cx);
+        }
+        cx.notify();
+    }
+
+    fn reveal_role_header_bounds(
+        &mut self,
+        role_key: &str,
+        header_bounds: gpui::Bounds<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_reveal_role.as_deref() != Some(role_key) {
+            return;
+        }
+        self.pending_reveal_role = None;
+        let viewport = self.scroll.bounds();
+        if viewport.size.height <= px(0.) || header_bounds.size.height <= px(0.) {
+            return;
+        }
+        let offset = self.scroll.offset();
+        let max_y = self.scroll.max_offset().y.max(px(0.));
+        let target_y = if header_bounds.top() < viewport.top() {
+            (offset.y + (viewport.top() - header_bounds.top()) + px(28.)).clamp(-max_y, px(0.))
+        } else if header_bounds.bottom() > viewport.bottom() {
+            (offset.y - (header_bounds.bottom() - viewport.bottom()) - px(12.))
+                .clamp(-max_y, px(0.))
+        } else {
+            return;
+        };
+        if (target_y - offset.y).abs() > px(0.5) {
+            self.scroll.set_offset(gpui::point(offset.x, target_y));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn expand_role(&mut self, key: &str, cx: &mut Context<Self>) {
+        let pinned_section = self.active_session_view(cx).pinned_section;
+        self.update_app_settings(cx, true, |settings| {
+            let mut changed = settings.sidebar_collapsed_roles.remove(key);
+            if pinned_section && settings.sidebar_pinned_roles.iter().any(|k| k == key) {
+                changed |= settings.sidebar_collapsed_active_groups.remove("pinned");
+            } else {
+                if !settings.sidebar_roles_open {
+                    settings.sidebar_roles_open = true;
+                    changed = true;
+                }
+                changed |= settings.sidebar_collapsed_active_groups.remove("roles");
+            }
+            changed
+        });
+    }
+
+    pub(super) fn ensure_role_action_focus<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a str>,
+        cx: &mut Context<Self>,
+    ) {
+        let live: HashSet<String> = keys.into_iter().map(str::to_owned).collect();
+        self.role_action_focus.retain(|key, _| live.contains(key));
+        for key in live {
+            self.role_action_focus.entry(key).or_insert_with(|| {
+                (
+                    cx.focus_handle().tab_stop(true).tab_index(0),
+                    cx.focus_handle().tab_stop(true).tab_index(0),
+                    cx.focus_handle().tab_stop(true).tab_index(0),
+                )
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn role_action_focus_handles(
+        &self,
+        key: &str,
+    ) -> Option<(gpui::FocusHandle, gpui::FocusHandle, gpui::FocusHandle)> {
+        self.role_action_focus.get(key).cloned()
     }
 
     pub(super) fn open_role_chat_launcher(
@@ -534,11 +667,15 @@ impl Sidebar {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_roles_section<R>(
         &self,
         roles: &[ProjectedRoleGroup<R>],
         as_row: impl Fn(&R) -> &SidebarRow,
+        render_item: impl Fn(&ProjectedItem<R>, &mut Context<Self>) -> AnyElement,
         style: RolesSectionStyle,
+        allow_role_pin: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let in_active_view = matches!(style, RolesSectionStyle::Active);
@@ -687,8 +824,10 @@ impl Sidebar {
                         self.render_role_groups(
                             roles,
                             as_row,
-                            &self.tab_index_by_node,
-                            in_active_view,
+                            render_item,
+                            false,
+                            allow_role_pin,
+                            window,
                             cx,
                         )
                     })
@@ -696,12 +835,15 @@ impl Sidebar {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_role_groups<R>(
         &self,
         roles: &[ProjectedRoleGroup<R>],
         as_row: impl Fn(&R) -> &SidebarRow,
-        tab_index_by_node: &HashMap<String, u8>,
-        in_active_view: bool,
+        render_item: impl Fn(&ProjectedItem<R>, &mut Context<Self>) -> AnyElement,
+        in_pinned_section: bool,
+        allow_role_pin: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let collapsed_roles = self.settings(cx).sidebar_collapsed_roles.clone();
@@ -750,6 +892,40 @@ impl Sidebar {
                                 cx,
                             ))
                     });
+                let (header_focus, pin_focus, add_focus) = self
+                    .role_action_focus
+                    .get(&role_key)
+                    .map(|(header, pin, add)| (Some(header), Some(pin), Some(add)))
+                    .unwrap_or((None, None, None));
+                let actions_focused = header_focus.is_some_and(|handle| handle.is_focused(window))
+                    || pin_focus.is_some_and(|handle| handle.is_focused(window))
+                    || add_focus.is_some_and(|handle| handle.is_focused(window));
+                let pin_button = allow_role_pin.then(|| {
+                    let pin_root = cx.entity();
+                    let pin_key = role_key.clone();
+                    let pin_selector_key = role_key.clone();
+                    let (icon, tooltip) = if in_pinned_section {
+                        ("pin-off.svg", crate::i18n::text("ui.unpin_role"))
+                    } else {
+                        ("pin.svg", crate::i18n::text("ui.pin_role"))
+                    };
+                    div()
+                        .debug_selector(move || format!("SIDEBAR_ROLE_PIN:{pin_selector_key}"))
+                        .flex_none()
+                        .child(project_row_action_with_focus(
+                            SharedString::from(format!("sidebar-role-pin-{role_key}")),
+                            icon,
+                            12.,
+                            tooltip,
+                            pin_focus,
+                            actions_focused,
+                            move |_, _, cx| {
+                                pin_root.update(cx, |this, cx| {
+                                    this.toggle_role_pin(&pin_key, cx);
+                                });
+                            },
+                        ))
+                });
                 let add_button = can_add.then(|| {
                     let add_root = cx.entity();
                     let preselect = if self.front_page.is_remote() {
@@ -761,11 +937,13 @@ impl Sidebar {
                     div()
                         .debug_selector(move || format!("SIDEBAR_ROLE_ADD:{add_selector_key}"))
                         .flex_none()
-                        .child(project_row_action(
+                        .child(project_row_action_with_focus(
                             SharedString::from(format!("sidebar-role-add-{role_key}")),
                             "plus.svg",
                             12.,
                             crate::i18n::tf("format.new_role_chat", &[("role", label.clone())]),
+                            add_focus,
+                            actions_focused,
                             move |_, window, cx| {
                                 add_root.update(cx, |this, cx| {
                                     this.open_role_chat_launcher(
@@ -812,18 +990,78 @@ impl Sidebar {
                         }))
                         .child(sidebar_row_chevron(collapsed, selected))
                 };
-                let trailing = (collapsed_attention.is_some() || add_button.is_some()).then(|| {
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(rems(4. / 16.))
-                        .children(collapsed_attention)
-                        .children(add_button)
-                });
+                let pinned_drop_marker = format!("pinned-role-unpin:{role_key}");
+                let pinned_drop_active = in_pinned_section
+                    && self.drop_marker.as_deref() == Some(pinned_drop_marker.as_str());
+                let trailing = if pinned_drop_active {
+                    let pill_key = role_key.clone();
+                    Some(
+                        super::rows_render::drop_pill(
+                            "pin-off.svg",
+                            crate::i18n::text("ui.unpin").to_owned(),
+                        )
+                        .flex_shrink_0()
+                        .debug_selector(move || format!("PINNED_ROLE_UNPIN_PILL:{pill_key}"))
+                        .into_any_element(),
+                    )
+                } else {
+                    (collapsed_attention.is_some()
+                        || pin_button.is_some()
+                        || add_button.is_some())
+                    .then(|| {
+                        div()
+                            .relative()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(rems(4. / 16.))
+                            .children((in_pinned_section && !actions_focused).then(|| {
+                                let indicator_key = role_key.clone();
+                                div()
+                                    .debug_selector(move || {
+                                        format!("SIDEBAR_ROLE_PINNED_INDICATOR:{indicator_key}")
+                                    })
+                                    .absolute()
+                                    .right_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(rems(1.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .group_hover("sidebar-row-actions", |el| el.opacity(0.))
+                                    .child(pin_indicator())
+                            }))
+                            .children(collapsed_attention)
+                            .children(pin_button)
+                            .children(add_button)
+                            .into_any_element()
+                    })
+                };
+                let reveal_canvas =
+                    (self.pending_reveal_role.as_deref() == Some(role_key.as_str())).then(|| {
+                        let reveal_root = cx.weak_entity();
+                        let reveal_key = role_key.clone();
+                        gpui::canvas(
+                            move |bounds, _, cx| {
+                                let root = reveal_root.clone();
+                                let key = reveal_key.clone();
+                                cx.defer(move |cx| {
+                                    let _ = root.update(cx, |sidebar, cx| {
+                                        sidebar.reveal_role_header_bounds(&key, bounds, cx);
+                                    });
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    });
                 let header_key = role_key.clone();
                 let avatar_key = role_key.clone();
                 let name_key = role_key.clone();
+                let header_role_key = role_key.clone();
+                let header_drop_marker = pinned_drop_marker.clone();
                 let header = sidebar_row_shell(
                     SharedString::from(format!("sidebar-role-{role_key}")),
                     selected,
@@ -832,12 +1070,14 @@ impl Sidebar {
                     self.hairline,
                 )
                 .debug_selector(move || format!("SIDEBAR_ROLE:{header_key}"))
+                .when_some(header_focus, |row, handle| row.track_focus(handle))
                 .tab_index(0)
                 .tab_stop(true)
                 .h(rems(34. / 16.))
                 .px(rems(8. / 16.))
                 .py_0()
                 .focus_visible(|row| row.shadow(focus_ring(theme::border_strong())))
+                .children(reveal_canvas)
                 .child(leading_toggle)
                 .child(
                     div()
@@ -862,7 +1102,24 @@ impl Sidebar {
                     }
                 }))
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    let modifiers = event.keystroke.modifiers;
+                    if event.keystroke.key == "tab"
+                        && !(modifiers.control
+                            || modifiers.platform
+                            || modifiers.alt
+                            || modifiers.function)
+                    {
+                        cx.stop_propagation();
+                        if modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        return;
+                    }
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        && !modifiers.modified()
+                    {
                         cx.stop_propagation();
                         if !key_tab.is_empty() && !key_session.is_empty() {
                             this.activate_sidebar_session(&key_tab, &key_session, window, cx);
@@ -870,22 +1127,35 @@ impl Sidebar {
                     }
                 }))
                 .on_drag_move::<SidebarNodeDrag>(cx.listener(
-                    |this, event: &gpui::DragMoveEvent<SidebarNodeDrag>, _, cx| {
+                    move |this, event: &gpui::DragMoveEvent<SidebarNodeDrag>, _, cx| {
                         if !event.bounds.contains(&event.event.position) {
                             return;
                         }
                         let dragged = event.drag(cx).node_id.clone();
                         // Dropping a mission on a role header cannot pick an arbitrary chat;
-                        // pinned role chats unpin onto the ROLES section.
-                        if let Some(drop) = this.roles_section_unpin_drop(&dragged, cx) {
+                        // pinned role chats unpin onto their own pinned role or the ROLES section.
+                        if in_pinned_section {
+                            if let Some(drop) =
+                                this.pinned_role_unpin_drop(&dragged, &header_role_key, cx)
+                            {
+                                this.set_active_drop(
+                                    &dragged,
+                                    drop,
+                                    header_drop_marker.clone(),
+                                    cx,
+                                );
+                                return;
+                            }
+                        } else if let Some(drop) = this.roles_section_unpin_drop(&dragged, cx) {
                             this.set_active_drop(&dragged, drop, "active:roles".into(), cx);
-                        } else {
-                            this.clear_drop_target(&dragged, cx);
+                            return;
                         }
+                        this.clear_drop_target(&dragged, cx);
                     },
                 ));
 
                 let mut container = div()
+                    .relative()
                     .debug_selector({
                         let key = role_key.clone();
                         move || format!("SIDEBAR_ROLE_GROUP:{key}:selected={selected}")
@@ -893,6 +1163,21 @@ impl Sidebar {
                     .flex()
                     .flex_col()
                     .gap(rems(2. / 16.))
+                    .when(pinned_drop_active, |group| {
+                        let outline_key = role_key.clone();
+                        group.child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("PINNED_ROLE_DROP_OUTLINE:{outline_key}")
+                                })
+                                .absolute()
+                                .inset_0()
+                                .rounded(rems(8. / 16.))
+                                .border_1()
+                                .border_color(theme::accent())
+                                .bg(theme::with_alpha(theme::accent(), 0.06)),
+                        )
+                    })
                     .child(header);
 
                 if !collapsed {
@@ -900,35 +1185,7 @@ impl Sidebar {
                     let children = group
                         .visible_items
                         .iter()
-                        .map(|item| {
-                            let head_row = as_row(&item.head).clone();
-                            let project_id =
-                                node_project_id(&self.source_nodes(cx), head_row.node());
-                            let shortcut_index =
-                                tab_index_by_node.get(&head_row.node().id).copied();
-                            let missions: Vec<SidebarRow> =
-                                item.missions.iter().map(|m| as_row(m).clone()).collect();
-                            if missions.is_empty() {
-                                self.render_sidebar_row(
-                                    head_row,
-                                    project_id,
-                                    shortcut_index,
-                                    RowDropMode::RoleChild,
-                                    cx,
-                                )
-                            } else {
-                                self.render_link_group(
-                                    head_row,
-                                    missions,
-                                    project_id,
-                                    shortcut_index,
-                                    RowDropMode::RoleChild,
-                                    in_active_view,
-                                    tab_index_by_node,
-                                    cx,
-                                )
-                            }
-                        })
+                        .map(|item| render_item(item, cx))
                         .collect::<Vec<_>>();
                     container = container.child(
                         project_children()
@@ -946,9 +1203,80 @@ impl Sidebar {
                     );
                 }
 
+                if in_pinned_section {
+                    let container_role_key = role_key.clone();
+                    let container_marker = pinned_drop_marker;
+                    let clear_marker = container_marker.clone();
+                    container = container
+                        .on_drag_move::<SidebarNodeDrag>(cx.listener(
+                            move |this, event: &gpui::DragMoveEvent<SidebarNodeDrag>, _, cx| {
+                                let dragged = event.drag(cx).node_id.clone();
+                                if !event.bounds.contains(&event.event.position) {
+                                    if this.drop_marker.as_deref() == Some(clear_marker.as_str()) {
+                                        this.clear_drop_target(&dragged, cx);
+                                    }
+                                    return;
+                                }
+                                if let Some(drop) =
+                                    this.pinned_role_unpin_drop(&dragged, &container_role_key, cx)
+                                {
+                                    this.set_active_drop(
+                                        &dragged,
+                                        drop,
+                                        container_marker.clone(),
+                                        cx,
+                                    );
+                                }
+                            },
+                        ))
+                        .on_drop(cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
+                            this.commit_sidebar_drop(&drag.node_id, window, cx);
+                        }));
+                }
+
                 container.into_any_element()
             })
             .collect()
+    }
+
+    pub(super) fn render_workspace_role_item(
+        &self,
+        item: &ProjectedItem<SidebarRow>,
+        in_pinned_section: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let head_row = item.head.clone();
+        let project_id = node_project_id(&self.source_nodes(cx), head_row.node());
+        let shortcut_index = self.tab_index_by_node.get(&head_row.node().id).copied();
+        let pinned_role = in_pinned_section
+            .then(|| self.role_key_for_node(&head_row.node().id, cx))
+            .flatten();
+        let drop_mode = RowDropMode::RoleChild { pinned_role };
+        if item.missions.is_empty() {
+            self.render_sidebar_row(head_row, project_id, shortcut_index, drop_mode, cx)
+        } else {
+            self.render_link_group(
+                head_row,
+                item.missions.clone(),
+                project_id,
+                shortcut_index,
+                drop_mode,
+                &self.tab_index_by_node,
+                cx,
+            )
+        }
+    }
+
+    pub(super) fn pinned_role_unpin_drop(
+        &self,
+        dragged_id: &str,
+        role_key: &str,
+        cx: &App,
+    ) -> Option<super::active::ActiveDrop> {
+        if self.role_key_for_node(dragged_id, cx).as_deref() != Some(role_key) {
+            return None;
+        }
+        self.roles_section_unpin_drop(dragged_id, cx)
     }
 
     pub(super) fn roles_section_unpin_drop(

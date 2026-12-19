@@ -3995,6 +3995,42 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     );
     assert!(
         visual
+            .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-reviewer")
+            .is_none()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-rei")
+                .is_none()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m1")
+                .is_none()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m2")
+                .is_none(),
+        "Workspace sample preview keeps role chats (pinned and unpinned) and linked missions compact without location subtitles"
+    );
+    let ws_pinned_role = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROLE:rei")
+        .expect("Workspace sample preview renders pinned role Rei");
+    let ws_pinned_frontman = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-frontman")
+        .expect("Workspace sample preview renders individually pinned frontman");
+    let ws_roles_heading = visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
+        .expect("Workspace sample preview renders Roles heading");
+    assert!(
+        ws_pinned_frontman.bottom() <= ws_pinned_role.top()
+            && ws_pinned_role.bottom() <= ws_roles_heading.top()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:rei")
+                .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:reviewer")
+                .is_none(),
+        "Workspace sample preview places pinned role Rei inside PINNED after individually pinned rows with a quiet pin"
+    );
+    let ws_sample_role_height = sample_role_row.size.height;
+    assert!(
+        visual
             .debug_bounds("SETTINGS_PREVIEW_MARK:sample-frontman")
             .is_some()
             && visual
@@ -4029,6 +4065,48 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
             .is_some(),
         "Active sample preview shows the chat runtime"
     );
+    let active_sample_role_row = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-reviewer")
+        .expect("Active sample preview renders sample-reviewer row");
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-reviewer")
+            .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-rei")
+                .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-epub")
+                .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m1")
+                .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-m2")
+                .is_some()
+            && active_sample_role_row.size.height > ws_sample_role_height + px(4.0),
+        "Active sample preview shows two-line location rows under Roles (pinned and unpinned) and linked missions matching Sessions (ws={ws_sample_role_height:?}, active={active_sample_role_row:?})"
+    );
+    let active_pinned_role = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROLE:rei")
+        .expect("Active sample preview renders pinned role Rei");
+    let active_pinned_frontman = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-frontman")
+        .expect("Active sample preview renders individually pinned frontman");
+    let active_roles_heading = visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
+        .expect("Active sample preview renders Roles heading");
+    assert!(
+        active_pinned_frontman.bottom() <= active_pinned_role.top()
+            && active_pinned_role.bottom() <= active_roles_heading.top()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:rei")
+                .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:reviewer")
+                .is_none(),
+        "Active sample preview places pinned role Rei inside PINNED after individually pinned rows with a quiet pin"
+    );
     assert!(
         visual
             .debug_bounds("SETTINGS_PREVIEW_MARK:sample-frontman")
@@ -4053,9 +4131,22 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
         .is_none());
+    assert!(visual.debug_bounds("SETTINGS_PREVIEW_ROLE:rei").is_none());
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_MARK:sample-reviewer")
         .is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_MARK:sample-rei")
+        .is_some());
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-reviewer")
+            .is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SUBTITLE:sample-rei")
+                .is_some(),
+        "Turning Roles off in Active falls back both pinned and unpinned role chats into Sessions with location lines"
+    );
     store.read_with(&visual, |store, _| {
         assert!(
             !store
@@ -4091,6 +4182,31 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
                 .pinned_section
         );
     });
+    // With Roles back on and Pinned still off, pinned sample role Rei falls back under ROLES without a pin badge.
+    let roles_toggle = visual
+        .debug_bounds("SETTINGS_SIDEBAR_ROLES_TOGGLE")
+        .unwrap();
+    visual.simulate_click(roles_toggle.center(), Default::default());
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("SETTINGS_PREVIEW_SECTION:pinned")
+            .is_none()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
+                .is_some()
+            && visual.debug_bounds("SETTINGS_PREVIEW_ROLE:rei").is_some()
+            && visual
+                .debug_bounds("SETTINGS_PREVIEW_ROLE_PIN:rei")
+                .is_none(),
+        "Turning Pinned off with Roles on places pinned role Rei in ROLES fallback without pin indicator"
+    );
+    // Restore Roles off so subsequent assertions see the expected state.
+    let roles_toggle = visual
+        .debug_bounds("SETTINGS_SIDEBAR_ROLES_TOGGLE")
+        .unwrap();
+    visual.simulate_click(roles_toggle.center(), Default::default());
+    visual.run_until_parked();
 
     // Opening Status menu allows toggling Stopped without closing the menu.
     // Status trigger and unchecked checkbox use solid theme::bg() (matching StyledSelect),

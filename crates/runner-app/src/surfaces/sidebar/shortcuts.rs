@@ -36,8 +36,15 @@ impl Sidebar {
                 };
             // Each heading in the order it draws, skipping section and role headers.
             let mut walk = Vec::new();
-            if !projection.pinned.is_empty() && !collapsed.contains("pinned") {
+            if (!projection.pinned.is_empty() || !projection.pinned_roles.is_empty())
+                && !collapsed.contains("pinned")
+            {
                 push_items(&mut walk, &projection.pinned);
+                for role in &projection.pinned_roles {
+                    if !role.is_collapsed(collapsed_roles) {
+                        push_items(&mut walk, &role.visible_items);
+                    }
+                }
             }
             if !projection.roles.is_empty() && !collapsed.contains("roles") {
                 for role in &projection.roles {
@@ -75,6 +82,11 @@ impl Sidebar {
                 };
             let mut walk = Vec::new();
             push_items(&mut walk, &projection.pinned);
+            for role in &projection.pinned_roles {
+                if !role.is_collapsed(collapsed_roles) {
+                    push_items(&mut walk, &role.visible_items);
+                }
+            }
             if settings.sidebar_roles_open {
                 for role in &projection.roles {
                     if !role.is_collapsed(collapsed_roles) {

@@ -30,21 +30,23 @@ pub(super) enum RowDropMode {
         /// inside PINNED or ROLES), where dropping a role chat moves its project.
         allow_role_scope: bool,
     },
-    /// A role chat (or active-view linked mission under one) inside ROLES:
+    /// A role chat inside a role group (in ROLES when `pinned_role` is `None`,
+    /// or inside a pinned role group in PINNED when `Some(role_key)`):
     /// draggable and a full-row mission link target, with no reorder lines.
-    RoleChild,
-    /// A Workspace linked mission under a role chat inside ROLES: keeps
+    RoleChild { pinned_role: Option<String> },
+    /// A Workspace linked mission under a role chat inside a role group: keeps
     /// mission-to-group linking and mission reordering, lets pinned role chats
-    /// unpin onto ROLES, and never moves a role chat's project.
+    /// unpin onto the role group or ROLES, and never moves a role chat's project.
     RoleLinkedMission {
         parent_id: Option<String>,
         visible_ids: Vec<String>,
+        pinned_role: Option<String>,
     },
 }
 
 enum RowHoverAction<'a> {
     Link,
-    UnpinToRoles,
+    UnpinToRoles(Option<&'a str>),
     RoleScope(Option<&'a str>),
     Reorder {
         kind: DropKind,
@@ -73,7 +75,7 @@ impl RowDropMode {
         match self {
             Self::Normal { kind, .. } => Some(*kind),
             Self::RoleLinkedMission { .. } => Some(DropKind::Leaf),
-            Self::RoleChild => None,
+            Self::RoleChild { .. } => None,
         }
     }
 
@@ -87,19 +89,20 @@ impl RowDropMode {
     ) -> RowHoverAction<'_> {
         let after_center = position_y > bounds.center().y;
         match self {
-            Self::RoleChild => {
+            Self::RoleChild { pinned_role } => {
                 if has_link_chats && is_mission {
                     RowHoverAction::Link
                 } else {
-                    RowHoverAction::UnpinToRoles
+                    RowHoverAction::UnpinToRoles(pinned_role.as_deref())
                 }
             }
             Self::RoleLinkedMission {
                 parent_id,
                 visible_ids,
+                pinned_role,
             } => {
                 if is_role_chat {
-                    RowHoverAction::UnpinToRoles
+                    RowHoverAction::UnpinToRoles(pinned_role.as_deref())
                 } else if !is_mission {
                     RowHoverAction::Clear
                 } else {
@@ -161,8 +164,12 @@ pub(super) struct GroupHead {
 }
 
 /// A group head's count of linked missions, shown while the group is expanded.
-fn link_count(count: usize) -> gpui::Div {
+pub(super) fn link_count(node_id: &str, count: usize) -> gpui::Div {
+    let id = node_id.to_owned();
     div()
+        .when(cfg!(test), |el| {
+            el.debug_selector(move || format!("LINK_GROUP_COUNT {id} {count}"))
+        })
         .flex_none()
         .flex()
         .items_center()
@@ -353,7 +360,7 @@ impl Sidebar {
         group: GroupHead,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_role_child = matches!(drop_mode, RowDropMode::RoleChild);
+        let is_role_child = matches!(drop_mode, RowDropMode::RoleChild { .. });
         let active = self.tab_selected(&node.id, cx);
         // An expanded group's head drops after the whole group, so the group draws that line.
         let after_group = group.in_group && group.links.is_some();
@@ -481,7 +488,7 @@ impl Sidebar {
                 };
                 row
             })
-            .children(group.links.map(link_count))
+            .children(group.links.map(|count| link_count(&node.id, count)))
             .child(trailing)
             .on_hover({
                 let id = node.id.clone();
@@ -1289,9 +1296,17 @@ impl Sidebar {
                             this.clear_drop_target(&dragged, cx);
                         }
                     }
-                    RowHoverAction::UnpinToRoles => {
-                        if let Some(drop) = this.roles_section_unpin_drop(&dragged, cx) {
-                            this.set_active_drop(&dragged, drop, "active:roles".into(), cx);
+                    RowHoverAction::UnpinToRoles(pinned_role) => {
+                        let drop_and_marker = match pinned_role {
+                            Some(role_key) => this
+                                .pinned_role_unpin_drop(&dragged, role_key, cx)
+                                .map(|drop| (drop, format!("pinned-role-unpin:{role_key}"))),
+                            None => this
+                                .roles_section_unpin_drop(&dragged, cx)
+                                .map(|drop| (drop, "active:roles".to_owned())),
+                        };
+                        if let Some((drop, marker)) = drop_and_marker {
+                            this.set_active_drop(&dragged, drop, marker, cx);
                         } else {
                             this.clear_drop_target(&dragged, cx);
                         }
@@ -1391,7 +1406,7 @@ impl Sidebar {
                 Some(summary) => row.child(field.flex().flex_col().child(summary)),
                 None => row.child(field),
             })
-            .children(group.links.map(link_count))
+            .children(group.links.map(|count| link_count(id, count)))
             .child(match group.attention {
                 Some(attention) => group_state_glyph(id, attention).into_any_element(),
                 None => attention_indicator(attention).into_any_element(),
