@@ -171,6 +171,9 @@ impl RemoteClient {
             return;
         };
         remote.sidebar_width = width;
+        remote.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_remote_sidebar_width(width, cx);
+        });
         remote.mission_workspace.update(cx, |workspace, cx| {
             workspace.set_remote_sidebar_width(width, cx)
         });

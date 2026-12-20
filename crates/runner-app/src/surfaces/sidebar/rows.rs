@@ -375,16 +375,7 @@ impl Sidebar {
                 .as_ref()
                 .filter(|_| active_view.shows_roles_section())
             {
-                if active_view.pinned_section
-                    && settings
-                        .sidebar_pinned_roles
-                        .iter()
-                        .any(|key| key == role_key)
-                {
-                    settings.sidebar_collapsed_active_groups.remove("pinned");
-                } else {
-                    settings.sidebar_collapsed_active_groups.remove("roles");
-                }
+                settings.sidebar_collapsed_active_groups.remove("roles");
                 settings.sidebar_collapsed_roles.remove(role_key);
             } else {
                 if head_pinned {
@@ -441,12 +432,15 @@ impl Sidebar {
         }
     }
 
-    pub(super) fn render_status_attention<'a>(
+    fn collect_status_attention<'a>(
         &self,
         rows: impl IntoIterator<Item = &'a SidebarRow>,
-        id: SharedString,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &App,
+    ) -> (
+        runner_app::ui::agent_status::StatusRollup,
+        Option<String>,
+        bool,
+    ) {
         let rows: Vec<_> = rows.into_iter().collect();
         let per_row: Vec<(
             String,
@@ -495,7 +489,30 @@ impl Sidebar {
                 self.archiving_missions.contains(&summary.mission.id)
             }
         });
+        (rollup, node_id, archiving)
+    }
+
+    pub(super) fn render_status_attention<'a>(
+        &self,
+        rows: impl IntoIterator<Item = &'a SidebarRow>,
+        id: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (rollup, node_id, archiving) = self.collect_status_attention(rows, cx);
         self.render_rollup_attention(rollup, node_id, archiving, false, id, cx)
+    }
+
+    pub(super) fn render_status_attention_if_any<'a>(
+        &self,
+        rows: impl IntoIterator<Item = &'a SidebarRow>,
+        id: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (rollup, node_id, archiving) = self.collect_status_attention(rows, cx);
+        if !archiving && rollup.priority_value() == 0 {
+            return None;
+        }
+        Some(self.render_rollup_attention(rollup, node_id, archiving, false, id, cx))
     }
 
     pub(super) fn render_rollup_attention(

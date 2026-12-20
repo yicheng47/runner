@@ -62,7 +62,6 @@ pub(super) type ActiveGroupItem = super::roles::ProjectedItem<ActiveSidebarRow>;
 
 pub(super) struct ActiveProjection {
     pub(super) pinned: Vec<ActiveGroupItem>,
-    pub(super) pinned_roles: Vec<super::roles::ProjectedRoleGroup<ActiveSidebarRow>>,
     pub(super) roles: Vec<super::roles::ProjectedRoleGroup<ActiveSidebarRow>>,
     pub(super) sessions: Vec<ActiveGroupItem>,
     pub(super) missions: Vec<ActiveGroupItem>,
@@ -71,7 +70,6 @@ pub(super) struct ActiveProjection {
 impl ActiveProjection {
     pub(super) fn is_empty(&self) -> bool {
         self.pinned.is_empty()
-            && self.pinned_roles.is_empty()
             && self.roles.is_empty()
             && self.sessions.is_empty()
             && self.missions.is_empty()
@@ -87,11 +85,6 @@ impl ActiveProjection {
     fn rows(&self) -> impl Iterator<Item = &ActiveSidebarRow> {
         self.pinned
             .iter()
-            .chain(
-                self.pinned_roles
-                    .iter()
-                    .flat_map(|group| group.visible_items.iter()),
-            )
             .chain(
                 self.roles
                     .iter()
@@ -272,7 +265,6 @@ impl Sidebar {
         let Some(shell) = self.shell.upgrade() else {
             return ActiveProjection {
                 pinned: Vec::new(),
-                pinned_roles: Vec::new(),
                 roles: Vec::new(),
                 sessions: Vec::new(),
                 missions: Vec::new(),
@@ -531,14 +523,12 @@ impl Sidebar {
         let pinned = group_items(&pinned, None);
         let raw_sessions = group_items(&rows, Some(ActiveGroup::Sessions));
         let super::roles::PartitionedRoles {
-            pinned_roles,
             roles,
             remaining: sessions,
         } = self.partition_role_groups(raw_sessions, view, |row| &row.source, cx);
         let missions = group_items(&rows, Some(ActiveGroup::Missions));
         ActiveProjection {
             pinned,
-            pinned_roles,
             roles,
             sessions,
             missions,
@@ -573,7 +563,7 @@ impl Sidebar {
         };
         let pinned_section = view.pinned_section;
         let dragged_id = self.dragged_id.as_deref();
-        let has_pinned = !projection.pinned.is_empty() || !projection.pinned_roles.is_empty();
+        let has_pinned = !projection.pinned.is_empty();
 
         if pinned_section && !has_pinned {
             if dragged_id.is_some_and(|id| self.empty_pin_drop(id, cx).is_some()) {
@@ -585,10 +575,8 @@ impl Sidebar {
                 "heading.pinned",
                 None,
                 &projection.pinned,
-                &projection.pinned_roles,
                 true,
                 pinned_section,
-                window,
                 cx,
             ));
         }
@@ -597,7 +585,6 @@ impl Sidebar {
                 &projection.roles,
                 |row| &row.source,
                 |item, cx| self.render_active_role_item(item, pinned_section, cx),
-                pinned_section,
                 window,
                 cx,
             ));
@@ -618,10 +605,8 @@ impl Sidebar {
                 label,
                 Some(group),
                 items,
-                &[],
                 false,
                 pinned_section,
-                window,
                 cx,
             ));
         }
@@ -987,10 +972,8 @@ impl Sidebar {
         label: &'static str,
         active_group: Option<ActiveGroup>,
         items: &[ActiveGroupItem],
-        pinned_roles: &[super::roles::ProjectedRoleGroup<ActiveSidebarRow>],
         in_pinned_section: bool,
         pinned_section: bool,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self
@@ -1142,17 +1125,10 @@ impl Sidebar {
         let trailing = header_pill.or_else(|| {
             collapsed.then(|| {
                 let badge = self.render_status_attention(
-                    items
-                        .iter()
-                        .chain(
-                            pinned_roles
-                                .iter()
-                                .flat_map(|group| group.visible_items.iter()),
-                        )
-                        .flat_map(|item| {
-                            std::iter::once(&item.head.source)
-                                .chain(item.missions.iter().map(|m| &m.source))
-                        }),
+                    items.iter().flat_map(|item| {
+                        std::iter::once(&item.head.source)
+                            .chain(item.missions.iter().map(|m| &m.source))
+                    }),
                     SharedString::from(format!("active-{key}-section-attention")),
                     cx,
                 );
@@ -1163,14 +1139,6 @@ impl Sidebar {
                     .into_any_element()
             })
         });
-        let show_inline_pin_drop = in_pinned_section
-            && pinned_section
-            && items.is_empty()
-            && !pinned_roles.is_empty()
-            && self
-                .dragged_id
-                .as_deref()
-                .is_some_and(|id| self.empty_pin_drop(id, cx).is_some());
         section
             .child(self.render_active_section_header(
                 key,
@@ -1195,47 +1163,28 @@ impl Sidebar {
                     });
                 if in_pinned_section {
                     body = body
-                        .children((!items.is_empty()).then(|| {
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(2. / 16.))
-                                .children(items.iter().map(|item| {
-                                    self.render_active_group_item(
-                                        item,
-                                        ActiveItemContext {
-                                            pinned_section,
-                                            in_pinned_section,
-                                            in_role_group: false,
-                                            visible_pinned: &visible_pinned,
-                                        },
-                                        cx,
-                                    )
-                                }))
-                                .children(self.dragged_id.is_some().then(|| {
-                                    self.render_end_drop_divider(
-                                        DropKind::Pinned,
-                                        None,
-                                        visible_pinned,
-                                        px(0.).into(),
-                                        px(0.).into(),
-                                        cx,
-                                    )
-                                }))
+                        .children(items.iter().map(|item| {
+                            self.render_active_group_item(
+                                item,
+                                ActiveItemContext {
+                                    pinned_section,
+                                    in_pinned_section,
+                                    in_role_group: false,
+                                    visible_pinned: &visible_pinned,
+                                },
+                                cx,
+                            )
                         }))
-                        .children(
-                            show_inline_pin_drop.then(|| self.render_active_drop_to_pin_box(cx)),
-                        )
-                        .children(self.render_role_groups(
-                            pinned_roles,
-                            |row| &row.source,
-                            |item, cx| self.render_active_role_item(item, pinned_section, cx),
-                            true,
-                            pinned_section,
-                            window,
-                            cx,
-                        ));
+                        .children(self.dragged_id.is_some().then(|| {
+                            self.render_end_drop_divider(
+                                DropKind::Pinned,
+                                None,
+                                visible_pinned,
+                                px(0.).into(),
+                                px(0.).into(),
+                                cx,
+                            )
+                        }));
                 } else {
                     body = body.children(items.iter().map(|item| {
                         self.render_active_group_item(
@@ -2021,11 +1970,9 @@ impl Sidebar {
                             })
                             .collect()
                     };
-                let pinned_roles = build_roles(&projection.pinned_roles);
                 let roles = build_roles(&projection.roles);
                 Some(SidebarPreviewData::Active {
                     pinned: build_list(&projection.pinned, true, false),
-                    pinned_roles,
                     roles,
                     sessions: build_list(&projection.sessions, false, false),
                     missions: build_list(&projection.missions, false, false),
@@ -2072,7 +2019,6 @@ pub(crate) enum SidebarPreviewData {
     },
     Active {
         pinned: Vec<SidebarPreviewRow>,
-        pinned_roles: Vec<SidebarPreviewRoleGroup>,
         roles: Vec<SidebarPreviewRoleGroup>,
         sessions: Vec<SidebarPreviewRow>,
         missions: Vec<SidebarPreviewRow>,

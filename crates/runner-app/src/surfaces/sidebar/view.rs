@@ -73,9 +73,8 @@ impl Sidebar {
             PresetKind::Active if view.shows_roles_section() => {
                 let projection = self.resolved_active_projection_for_tabs(&shell.tabs, &view, cx);
                 projection
-                    .pinned_roles
+                    .roles
                     .iter()
-                    .chain(projection.roles.iter())
                     .any(|group| group.identity.key == key)
             }
             PresetKind::Projects | PresetKind::Active | PresetKind::AllHosts => false,
@@ -95,14 +94,7 @@ impl Sidebar {
             };
             let view = settings.sidebar.view(preset);
             if view.shows_roles_section() {
-                let is_pinned_role = view.pinned_section
-                    && settings
-                        .sidebar_pinned_roles
-                        .iter()
-                        .any(|pinned| pinned == key);
-                let open = !settings
-                    .sidebar_collapsed_active_groups
-                    .contains(if is_pinned_role { "pinned" } else { "roles" });
+                let open = !settings.sidebar_collapsed_active_groups.contains("roles");
                 return (open && !settings.sidebar_collapsed_roles.contains(key))
                     .then(|| LauncherRow::Role(key.to_owned()));
             }
@@ -172,6 +164,7 @@ impl Sidebar {
             }),
         );
         if is_projects {
+            self.hovered_role = None;
             let projection = self.resolved_workspace_projection(&session_view, cx);
             let rows = &projection.all_rows;
             let groups = super::link::LinkGroups::of(rows);
@@ -527,9 +520,8 @@ impl Sidebar {
             let projection = self.resolved_active_projection(&session_view, cx);
             self.ensure_role_action_focus(
                 projection
-                    .pinned_roles
+                    .roles
                     .iter()
-                    .chain(projection.roles.iter())
                     .map(|group| group.identity.key.as_str()),
                 cx,
             );

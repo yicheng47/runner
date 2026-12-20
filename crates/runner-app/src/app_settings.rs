@@ -960,6 +960,7 @@ struct RemoteSidebarSettingsSerde {
     roles_open: bool,
     projects_open: bool,
     chats_open: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default_vec")]
     pinned_roles: Vec<String>,
     collapsed_roles: BTreeSet<String>,
     collapsed_projects: BTreeSet<String>,
@@ -1022,6 +1023,7 @@ pub struct RemoteSidebarSettings {
     pub roles_open: bool,
     pub projects_open: bool,
     pub chats_open: bool,
+    /// Preserved non-destructively from older settings; ignored by the UI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_roles: Vec<String>,
     pub collapsed_roles: BTreeSet<String>,
@@ -1111,7 +1113,12 @@ pub struct AppSettings {
     pub sidebar_roles_open: bool,
     pub sidebar_projects_open: bool,
     pub sidebar_chats_open: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Preserved non-destructively from older settings; ignored by the UI.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub sidebar_pinned_roles: Vec<String>,
     pub sidebar_collapsed_roles: BTreeSet<String>,
     pub sidebar_collapsed_projects: BTreeSet<String>,
@@ -2215,4 +2222,36 @@ fn role_sidebar_settings_and_view_history_round_trip_migrate_and_prune() {
         reloaded.chat_view_history_for(Some("host-other")),
         &["other-1".to_owned()]
     );
+
+    // Null legacy role pin lists load cleanly alongside explicit Active opt-outs.
+    let null_pins_path = temp.path().join("null-role-pins.json");
+    std::fs::write(
+        &null_pins_path,
+        r#"{
+            "sidebar": {
+                "current": { "view": "active" },
+                "lastView": "active",
+                "views": [
+                    { "preset": "projects", "enabled": true, "rolesSection": true },
+                    { "preset": "active", "enabled": true, "rolesSection": false }
+                ]
+            },
+            "sidebarPinnedRoles": null,
+            "remoteSidebars": {
+                "host-null": {
+                    "current": { "view": "active" },
+                    "lastView": "active",
+                    "pinnedRoles": null
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let null_loaded = AppSettings::load(&null_pins_path).unwrap();
+    assert!(null_loaded.sidebar_pinned_roles.is_empty());
+    assert!(null_loaded.remote_sidebars["host-null"]
+        .pinned_roles
+        .is_empty());
+    assert!(!null_loaded.sidebar.view(PresetKind::Projects).roles_section);
+    assert!(!null_loaded.sidebar.view(PresetKind::Active).roles_section);
 }
