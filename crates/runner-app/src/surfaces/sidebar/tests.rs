@@ -1153,7 +1153,6 @@ fn project_menu_has_edit_and_delete_with_optional_path_header() {
             id: "project-1".into(),
             name: "Runner".into(),
             cwd: Some("/Users/me/repos/runner".into()),
-            local: None,
         },
         Some("/Users/me"),
     );
@@ -1174,7 +1173,6 @@ fn project_menu_has_edit_and_delete_with_optional_path_header() {
             id: "project-2".into(),
             name: "Research".into(),
             cwd: None,
-            local: None,
         },
         Some("/Users/me"),
     );
@@ -6704,7 +6702,6 @@ fn compact_project_path_preserves_distinguishing_folder_name_at_narrow_sidebar()
             id: "pa".into(),
             name: "Service A".into(),
             cwd: Some(a.into()),
-            local: None,
         },
         Some("/Users/alice"),
     );
@@ -6713,7 +6710,6 @@ fn compact_project_path_preserves_distinguishing_folder_name_at_narrow_sidebar()
             id: "pb".into(),
             name: "Service B".into(),
             cwd: Some(b.into()),
-            local: None,
         },
         Some("/Users/alice"),
     );
@@ -7065,7 +7061,6 @@ fn project_delete_confirm_from_context_menu_handles_escape_and_enter_without_lea
                         id: project.id.clone(),
                         name: "Keyboard Project".into(),
                         cwd: None,
-                        local: None,
                     },
                     menus::MenuOrigin::Pointer(gpui::point(px(120.), px(160.))),
                     window,

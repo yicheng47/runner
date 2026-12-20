@@ -530,15 +530,13 @@ pub(crate) struct ProjectDisplay {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) cwd: Option<String>,
-    pub(crate) local: Option<runner_core::protocol::project::ProjectRow>,
 }
 impl From<runner_core::protocol::project::ProjectRow> for ProjectDisplay {
     fn from(project: runner_core::protocol::project::ProjectRow) -> Self {
         Self {
-            id: project.id.clone(),
-            name: project.name.clone(),
-            cwd: project.cwd.clone(),
-            local: Some(project),
+            id: project.id,
+            name: project.name,
+            cwd: project.cwd,
         }
     }
 }

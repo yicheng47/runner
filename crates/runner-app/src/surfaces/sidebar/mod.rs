@@ -15,6 +15,9 @@ mod menus;
 mod model;
 mod project;
 mod project_editor;
+mod projection_index;
+#[cfg(test)]
+mod projection_index_tests;
 mod roles;
 #[cfg(test)]
 mod roles_tests;
@@ -62,6 +65,7 @@ use crate::surfaces::sidebar::logic::{
 };
 use crate::*;
 use gpui::WeakEntity;
+use projection_index::{SidebarNodeRef, SidebarProjectionIndex};
 use runner_app::ui::TextField;
 use runner_core::protocol::node::NodeType;
 use runner_core::protocol::project::ProjectScope;
@@ -111,7 +115,10 @@ impl SidebarRow {
         }
     }
 
-    fn shortcut_row(&self, nodes: &[impl Clone + Into<NodeRow>]) -> SidebarShortcutRow {
+    fn shortcut_row_with_project(
+        &self,
+        resolve_project: impl FnOnce(&NodeRow) -> Option<String>,
+    ) -> SidebarShortcutRow {
         let node = self.node();
         let target = match self {
             Self::Tab {
@@ -125,13 +132,22 @@ impl SidebarRow {
             }
             Self::Mission { summary, .. } => SidebarActivationTarget::Mission {
                 mission_id: summary.mission.id.clone(),
-                project_id: node_project_id(nodes, node),
+                project_id: resolve_project(node),
             },
         };
         SidebarShortcutRow {
             node_id: node.id.clone(),
             target,
         }
+    }
+
+    fn shortcut_row_with_index(&self, index: &SidebarProjectionIndex) -> SidebarShortcutRow {
+        self.shortcut_row_with_project(|node| index.node_project_id(node).map(str::to_owned))
+    }
+
+    #[cfg(test)]
+    fn shortcut_row(&self, nodes: &[impl SidebarNodeRef]) -> SidebarShortcutRow {
+        self.shortcut_row_with_project(|node| node_project_id(nodes, node))
     }
 }
 
@@ -311,21 +327,20 @@ impl Render for Sidebar {
     }
 }
 
-pub(crate) fn node_project_id<N: Clone + Into<NodeRow>, M: Clone + Into<NodeRow>>(
+pub(crate) fn node_project_id<N: SidebarNodeRef, M: SidebarNodeRef>(
     nodes: &[N],
     node: &M,
 ) -> Option<String> {
-    let node = node.clone().into();
-    let nodes = nodes
-        .iter()
-        .cloned()
-        .map(Into::into)
-        .collect::<Vec<NodeRow>>();
-    let parent = nodes
-        .iter()
-        .find(|candidate| node.parent_id.as_deref() == Some(candidate.id.as_str()))?;
-    (parent.node_type == NodeType::Project)
-        .then(|| parent.ref_id.clone())
+    let parent_id = node.sidebar_parent_id()?;
+    #[cfg(test)]
+    projection_index::metrics::record_linear_helper_scan();
+    let parent = nodes.iter().find(|candidate| {
+        #[cfg(test)]
+        projection_index::metrics::record_lookup_visit();
+        candidate.sidebar_node_id() == parent_id
+    })?;
+    (parent.sidebar_node_type() == NodeType::Project)
+        .then(|| parent.sidebar_ref_id().map(str::to_owned))
         .flatten()
 }
 

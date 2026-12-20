@@ -141,31 +141,43 @@ fn tab_session_target(row: &SidebarRow) -> Option<(String, String)> {
     Some((node.id.clone(), target.session_id.clone()))
 }
 
-pub(super) fn resolve_role_target<R>(
+fn chat_history_ranks(history: &[String]) -> HashMap<&str, usize> {
+    let mut ranks = HashMap::with_capacity(history.len());
+    for (rank, session_id) in history.iter().enumerate() {
+        ranks.entry(session_id.as_str()).or_insert(rank);
+    }
+    ranks
+}
+
+fn resolve_role_target_with_ranks<R>(
     visible_items: &[ProjectedItem<R>],
-    history: &[String],
+    history_rank: &HashMap<&str, usize>,
     as_row: impl Fn(&R) -> &SidebarRow,
 ) -> (String, String) {
-    let eligible: Vec<_> = visible_items
-        .iter()
-        .filter_map(|item| {
-            let row = as_row(&item.head);
-            let target = tab_session_target(row)?;
-            Some((target, created_at_sort_key(row)))
-        })
-        .collect();
-    for viewed_session in history {
-        if let Some((target, _)) = eligible
-            .iter()
-            .find(|((_, session_id), _)| session_id == viewed_session)
+    let mut best_viewed = None;
+    let mut newest = None;
+    for item in visible_items {
+        let row = as_row(&item.head);
+        let Some(target) = tab_session_target(row) else {
+            continue;
+        };
+        if let Some(&rank) = history_rank.get(target.1.as_str()) {
+            // Strictly `<` preserves first-match order when duplicate session IDs exist.
+            if best_viewed.as_ref().is_none_or(|(best, _)| rank < *best) {
+                best_viewed = Some((rank, target.clone()));
+            }
+        }
+        let sort_key = created_at_sort_key(row);
+        if newest
+            .as_ref()
+            .is_none_or(|(best_key, _)| sort_key >= *best_key)
         {
-            return target.clone();
+            newest = Some((sort_key, target));
         }
     }
-    eligible
-        .into_iter()
-        .max_by(|(_, a), (_, b)| a.cmp(b))
-        .map(|(target, _)| target)
+    best_viewed
+        .map(|(_, target)| target)
+        .or_else(|| newest.map(|(_, target)| target))
         .unwrap_or_default()
 }
 
@@ -174,6 +186,15 @@ impl Sidebar {
     /// Multi-pane split tabs, plain agent chats, terminals, missions, and tabs
     /// from older hosts lacking role identity return `None`.
     pub(super) fn role_identity_for_row(&self, row: &SidebarRow, cx: &App) -> Option<RoleIdentity> {
+        let index = self.projection_index(cx);
+        self.role_identity_for_row_in(row, &index)
+    }
+
+    pub(super) fn role_identity_for_row_in(
+        &self,
+        row: &SidebarRow,
+        index: &SidebarProjectionIndex,
+    ) -> Option<RoleIdentity> {
         let SidebarRow::Tab {
             layout, members, ..
         } = row
@@ -213,14 +234,9 @@ impl Sidebar {
             .as_deref()
             .map(str::trim)
             .filter(|id| !id.is_empty())?;
-        let label = self
-            .app_store
-            .read(cx)
-            .roles
-            .iter()
-            .find(|role| role.id == role_id)
-            .map(|role| role.display_name.trim().to_owned())
-            .filter(|name| !name.is_empty())
+        let label = index
+            .local_role_label(role_id)
+            .map(str::to_owned)
             .unwrap_or_else(|| handle.to_owned());
         Some(RoleIdentity {
             key: role_id.to_owned(),
@@ -418,11 +434,12 @@ impl Sidebar {
             .map(str::to_owned)
     }
 
-    pub(super) fn partition_role_groups<R: Clone>(
+    pub(super) fn partition_role_groups_in<R: Clone>(
         &self,
         unpinned: Vec<ProjectedItem<R>>,
         view: &SidebarView,
         as_row: impl Fn(&R) -> &SidebarRow,
+        index: &SidebarProjectionIndex,
         cx: &App,
     ) -> PartitionedRoles<R> {
         if !view.shows_roles_section() {
@@ -438,7 +455,7 @@ impl Sidebar {
         let mut by_role: HashMap<String, RoleBucket<R>> = HashMap::new();
         let mut remaining = Vec::with_capacity(unpinned.len());
         for item in unpinned {
-            if let Some(identity) = self.role_identity_for_row(as_row(&item.head), cx) {
+            if let Some(identity) = self.role_identity_for_row_in(as_row(&item.head), index) {
                 by_role
                     .entry(identity.key.clone())
                     .or_insert_with(|| RoleBucket {
@@ -451,18 +468,18 @@ impl Sidebar {
                 remaining.push(item);
             }
         }
-        let history = self
-            .app_store
-            .read(cx)
-            .settings
-            .chat_view_history_for(self.remote_computer_id())
-            .to_vec();
+        let store = self.app_store.read(cx);
+        let history_rank = chat_history_ranks(
+            store
+                .settings
+                .chat_view_history_for(self.remote_computer_id()),
+        );
         let mut roles = Vec::with_capacity(by_role.len());
         for (_, mut bucket) in by_role {
             bucket
                 .visible
                 .sort_by_cached_key(|item| created_at_sort_key(as_row(&item.head)));
-            let target = resolve_role_target(&bucket.visible, &history, &as_row);
+            let target = resolve_role_target_with_ranks(&bucket.visible, &history_rank, &as_row);
             roles.push(ProjectedRoleGroup {
                 identity: bucket.identity,
                 visible_items: bucket.visible,
@@ -485,8 +502,23 @@ impl Sidebar {
         view: &SidebarView,
         cx: &App,
     ) -> WorkspaceProjection {
+        let index = self.projection_index(cx);
+        self.resolved_workspace_projection_with_index(view, &index, cx)
+    }
+
+    pub(super) fn resolved_workspace_projection_with_index(
+        &self,
+        view: &SidebarView,
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> WorkspaceProjection {
         if self.front_page.is_remote() {
-            return self.resolved_workspace_projection_for_tabs(&TabSet::default(), view, cx);
+            return self.resolved_workspace_projection_for_tabs_with_index(
+                &TabSet::default(),
+                view,
+                index,
+                cx,
+            );
         }
         let Some(shell) = self.shell.upgrade() else {
             return WorkspaceProjection {
@@ -497,7 +529,7 @@ impl Sidebar {
             };
         };
         let shell = shell.read(cx);
-        self.resolved_workspace_projection_for_tabs(&shell.tabs, view, cx)
+        self.resolved_workspace_projection_for_tabs_with_index(&shell.tabs, view, index, cx)
     }
 
     pub(super) fn resolved_workspace_projection_for_tabs(
@@ -506,11 +538,45 @@ impl Sidebar {
         view: &SidebarView,
         cx: &App,
     ) -> WorkspaceProjection {
-        let all_rows = self.projected_projects_rows_for_tabs(tabs, view, cx);
+        let index = self.projection_index(cx);
+        self.resolved_workspace_projection_for_tabs_with_index(tabs, view, &index, cx)
+    }
+
+    pub(super) fn resolved_workspace_projection_for_tabs_with_index(
+        &self,
+        tabs: &TabSet,
+        view: &SidebarView,
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> WorkspaceProjection {
+        let all_rows = self.resolved_sidebar_rows_for_tabs(tabs, cx);
+        self.resolved_workspace_projection_from_rows(all_rows, view, index, cx)
+    }
+
+    pub(super) fn resolved_workspace_projection_from_rows(
+        &self,
+        all_rows: Vec<SidebarRow>,
+        view: &SidebarView,
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> WorkspaceProjection {
+        let all_rows = self.project_projects_rows(all_rows, view, cx);
         let groups = super::link::LinkGroups::of(&all_rows);
-        let nodes = self.source_nodes(cx);
-        let source_projects = self.source_projects(cx);
-        let tree = super::logic::SidebarTree::from_local_with_pinned(&nodes, view.pinned_section);
+        let tree = if self.front_page.is_remote() {
+            self.remote_overview_ref(cx)
+                .map(|overview| {
+                    super::logic::SidebarTree::from_remote_overview_with_pinned(
+                        overview,
+                        view.pinned_section,
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            super::logic::SidebarTree::from_local_with_pinned(
+                &self.app_store.read(cx).nodes,
+                view.pinned_section,
+            )
+        };
         let by_id: HashMap<&str, &SidebarRow> = all_rows
             .iter()
             .map(|row| (row.node().id.as_str(), row))
@@ -534,15 +600,15 @@ impl Sidebar {
             .filter_map(|node| build_item(&node.id))
             .collect();
 
-        let mut projects = Vec::new();
+        let mut projects = Vec::with_capacity(tree.projects.len());
         for project_tree_node in &tree.projects {
-            let Some(node) = nodes.iter().find(|n| n.id == project_tree_node.id).cloned() else {
+            let Some(node) = index.project_node(&project_tree_node.id).cloned() else {
                 continue;
             };
-            let Some(project) = source_projects
-                .iter()
-                .find(|project| node.ref_id.as_deref() == Some(project.id.as_str()))
-                .cloned()
+            let Some(project) = node
+                .ref_id
+                .as_deref()
+                .and_then(|id| index.project_display(id))
             else {
                 continue;
             };
@@ -664,9 +730,11 @@ impl Sidebar {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_roles_section<R>(
         &self,
         roles: &[ProjectedRoleGroup<R>],
+        launcher: Option<&super::view::LauncherRow>,
         as_row: impl Fn(&R) -> &SidebarRow,
         render_item: impl Fn(&ProjectedItem<R>, &mut Context<Self>) -> AnyElement,
         window: &Window,
@@ -723,21 +791,29 @@ impl Sidebar {
                     .flex()
                     .flex_col()
                     .gap(rems(2. / 16.))
-                    .children(self.render_role_groups(roles, as_row, render_item, window, cx))
+                    .children(self.render_role_groups(
+                        roles,
+                        launcher,
+                        as_row,
+                        render_item,
+                        window,
+                        cx,
+                    ))
             }))
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_role_groups<R>(
         &self,
         roles: &[ProjectedRoleGroup<R>],
+        launcher: Option<&super::view::LauncherRow>,
         as_row: impl Fn(&R) -> &SidebarRow,
         render_item: impl Fn(&ProjectedItem<R>, &mut Context<Self>) -> AnyElement,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let collapsed_roles = self.settings(cx).sidebar_collapsed_roles.clone();
-        let launcher = self.launcher_row_location(cx);
         let can_add = !self.front_page.is_remote()
             || self
                 .front_page
@@ -754,7 +830,7 @@ impl Sidebar {
                     &roles[index],
                     collapsed_flags[index],
                     false,
-                    launcher.as_ref(),
+                    launcher,
                     can_add,
                     &as_row,
                     &render_item,
@@ -768,7 +844,7 @@ impl Sidebar {
                         &roles[left],
                         true,
                         true,
-                        launcher.as_ref(),
+                        launcher,
                         can_add,
                         &as_row,
                         &render_item,
@@ -779,7 +855,7 @@ impl Sidebar {
                         &roles[right],
                         true,
                         true,
-                        launcher.as_ref(),
+                        launcher,
                         can_add,
                         &as_row,
                         &render_item,

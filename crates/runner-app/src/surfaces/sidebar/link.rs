@@ -3,11 +3,13 @@
 //! the Link to chat picker's list.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{prelude::*, relative, rems, AnyElement, Context, SharedString};
 use runner_core::protocol::model::Runtime;
 use runner_core::protocol::MissionPhase;
 
+use super::projection_index::SidebarProjectionIndex;
 use super::{MissionSummary, SessionDisplay, Sidebar, SidebarRow};
 use crate::surfaces::sidebar::logic::{AttentionState, DropKind};
 use crate::theme;
@@ -33,31 +35,36 @@ impl LinkGroups {
     /// A mission joins the group of the tab that holds its linked chat. A mission
     /// whose chat is archived, or in no tab, stays a flat row.
     pub(super) fn of(rows: &[SidebarRow]) -> Self {
-        let tab_of_session = rows
-            .iter()
-            .filter_map(|row| match row {
-                SidebarRow::Tab { node, members, .. } => Some((node, members)),
-                SidebarRow::Mission { .. } => None,
-            })
-            .flat_map(|(node, members)| {
-                members
-                    .iter()
-                    .filter(|member| is_agent_chat(member))
-                    .map(move |member| (member.session_id.as_str(), node.id.as_str()))
-            })
-            .collect::<HashMap<_, _>>();
-        let mut missions = rows
-            .iter()
-            .filter_map(|row| match row {
-                SidebarRow::Mission { node, summary, .. } => summary
-                    .mission
-                    .linked_chat
-                    .as_ref()
-                    .filter(|chat| !chat.archived && summary.mission.archived_at.is_none())
-                    .and_then(|chat| tab_of_session.get(chat.session_id.as_str()))
-                    .map(|tab| (*tab, node)),
-                SidebarRow::Tab { .. } => None,
-            })
+        Self::of_rows(rows.iter())
+    }
+
+    pub(super) fn of_rows<'a>(rows: impl IntoIterator<Item = &'a SidebarRow>) -> Self {
+        let mut tab_of_session = HashMap::new();
+        let mut mission_rows = Vec::new();
+        for row in rows {
+            match row {
+                SidebarRow::Tab { node, members, .. } => {
+                    for member in members {
+                        if is_agent_chat(member) {
+                            tab_of_session.insert(member.session_id.as_str(), node.id.as_str());
+                        }
+                    }
+                }
+                SidebarRow::Mission { node, summary, .. } => {
+                    if let Some(chat) = summary
+                        .mission
+                        .linked_chat
+                        .as_ref()
+                        .filter(|chat| !chat.archived && summary.mission.archived_at.is_none())
+                    {
+                        mission_rows.push((chat.session_id.as_str(), node));
+                    }
+                }
+            }
+        }
+        let mut missions = mission_rows
+            .into_iter()
+            .filter_map(|(session_id, node)| tab_of_session.get(session_id).map(|tab| (*tab, node)))
             .collect::<Vec<_>>();
         missions.sort_by_key(|(_, node)| (node.position, node.id.clone()));
         let mut groups = Self::default();
@@ -1094,9 +1101,7 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// One scope's rows, with each linked mission inside its chat's group and
-    /// out of the scope's own list. Returns the elements and the ids a drop
-    /// among the scope's own rows orders.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_scope(
         &self,
@@ -1109,42 +1114,78 @@ impl Sidebar {
         tab_index_by_node: &HashMap<String, u8>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let flat = scope
+        let index = self.projection_index(cx);
+        let by_id: HashMap<&str, &SidebarRow> = rows
+            .iter()
+            .map(|row| (row.node().id.as_str(), row))
+            .collect();
+        let items = scope
             .into_iter()
             .filter(|row| groups.head(&row.node().id).is_none())
-            .collect::<Vec<_>>();
-        let visible = flat
-            .iter()
-            .map(|row| row.node().id.clone())
-            .collect::<Vec<_>>();
-        flat.into_iter()
-            .map(|row| {
-                let shortcut_index = tab_index_by_node.get(&row.node().id).copied();
+            .map(|head| {
                 let missions = groups
-                    .missions(&row.node().id)
+                    .missions(&head.node().id)
                     .iter()
-                    .filter_map(|id| rows.iter().find(|row| &row.node().id == id).cloned())
-                    .collect::<Vec<_>>();
-                if missions.is_empty() {
-                    self.render_sidebar_row(
-                        row,
+                    .filter_map(|id| by_id.get(id.as_str()).copied().cloned())
+                    .collect();
+                super::roles::ProjectedItem { head, missions }
+            })
+            .collect();
+        self.render_projected_scope(
+            items,
+            project_id,
+            drop_kind,
+            parent_id,
+            tab_index_by_node,
+            &index,
+            cx,
+        )
+    }
+
+    /// One scope's projected items, with each linked mission already grouped
+    /// beneath its chat head.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_projected_scope(
+        &self,
+        items: Vec<super::roles::ProjectedItem<SidebarRow>>,
+        project_id: Option<String>,
+        drop_kind: DropKind,
+        parent_id: Option<String>,
+        tab_index_by_node: &HashMap<String, u8>,
+        index: &SidebarProjectionIndex,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let visible: Rc<[String]> = items
+            .iter()
+            .map(|item| item.head.node().id.clone())
+            .collect::<Vec<_>>()
+            .into();
+        items
+            .into_iter()
+            .map(|item| {
+                let shortcut_index = tab_index_by_node.get(&item.head.node().id).copied();
+                if item.missions.is_empty() {
+                    self.render_sidebar_row_with_index(
+                        item.head,
                         project_id.clone(),
                         shortcut_index,
                         drop_kind,
                         parent_id.clone(),
-                        visible.clone(),
+                        Rc::clone(&visible),
+                        index,
                         cx,
                     )
                 } else {
                     self.render_link_group(
-                        row,
-                        missions,
+                        item.head,
+                        item.missions,
                         project_id.clone(),
                         shortcut_index,
                         drop_kind,
                         parent_id.clone(),
-                        visible.clone(),
+                        Rc::clone(&visible),
                         tab_index_by_node,
+                        index,
                         cx,
                     )
                 }
@@ -1154,10 +1195,22 @@ impl Sidebar {
 
     /// What the current reorder line says: Link to the chat whose group it sits
     /// in, or Unlink from the chat a grouped mission would leave.
+    #[cfg(test)]
     pub(super) fn drop_hint(
         &self,
         rows: &[SidebarRow],
         groups: &LinkGroups,
+        cx: &gpui::App,
+    ) -> Option<DropHint> {
+        let index = self.projection_index(cx);
+        self.drop_hint_with_index(rows, groups, &index, cx)
+    }
+
+    pub(super) fn drop_hint_with_index(
+        &self,
+        rows: &[SidebarRow],
+        groups: &LinkGroups,
+        index: &SidebarProjectionIndex,
         cx: &gpui::App,
     ) -> Option<DropHint> {
         let dragged = self.dragged_id.as_deref()?;
@@ -1176,10 +1229,11 @@ impl Sidebar {
                     layout,
                     members,
                     ..
-                } if node.id == tab => Some(self.link_drop_hint(
+                } if node.id == tab => Some(self.link_drop_hint_with_index(
                     dragged,
                     &node.id,
                     self.tab_link_label(layout, members, cx),
+                    index,
                     cx,
                 )),
                 _ => None,
@@ -1204,8 +1258,9 @@ impl Sidebar {
         shortcut_index: Option<u8>,
         drop_kind: DropKind,
         parent_id: Option<String>,
-        visible_ids: Vec<String>,
+        visible_ids: Rc<[String]>,
         tab_index_by_node: &HashMap<String, u8>,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tab_id = head.node().id.clone();
@@ -1264,15 +1319,17 @@ impl Sidebar {
                     in_group: true,
                     flush,
                 },
+                index,
                 cx,
             ),
-            head => self.render_sidebar_row(
+            head => self.render_sidebar_row_with_index(
                 head,
                 project_id.clone(),
                 shortcut_index,
                 drop_kind,
                 parent_id,
                 visible_ids,
+                index,
                 cx,
             ),
         };
@@ -1307,12 +1364,13 @@ impl Sidebar {
                 .child(group_outline(&tab_id, self.hairline))
                 .into_any_element();
         }
-        let group_ids = missions
+        let group_ids: Rc<[String]> = missions
             .iter()
             .map(|row| row.node().id.clone())
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+            .into();
         let last = missions.len().saturating_sub(1);
-        for (index, row) in missions.into_iter().enumerate() {
+        for (position, row) in missions.into_iter().enumerate() {
             let SidebarRow::Mission {
                 node,
                 summary,
@@ -1331,23 +1389,24 @@ impl Sidebar {
                 shortcut_index,
                 DropKind::Leaf,
                 mission_parent,
-                group_ids.clone(),
+                Rc::clone(&group_ids),
                 Some((
                     tab_id.clone(),
                     if flush {
-                        MissionShape::flush(mark, index == last)
+                        MissionShape::flush(mark, position == last)
                     } else {
-                        MissionShape::projects(mark, index == last)
+                        MissionShape::projects(mark, position == last)
                     },
                 )),
+                index,
                 cx,
             );
             group = group.child(linked_mission(
                 element,
                 &tab_id,
-                index,
+                position,
                 mark,
-                index == last,
+                position == last,
                 reach,
             ));
         }

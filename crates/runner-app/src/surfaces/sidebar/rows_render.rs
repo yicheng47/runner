@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use super::elements::attention_indicator;
 use super::elements::empty_sidebar_label;
 use super::elements::project_row_action;
@@ -229,10 +231,13 @@ impl Sidebar {
         shortcut_index: Option<u8>,
         drop_kind: DropKind,
         parent_id: Option<String>,
-        visible_ids: Vec<String>,
+        visible_ids: Rc<[String]>,
         group: GroupHead,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(test)]
+        super::projection_index::metrics::record_rendered_row();
         let active = self.tab_selected(&node.id, cx);
         #[cfg(test)]
         crate::render_counts::record_selected_row(&node.id, active, cx);
@@ -255,7 +260,7 @@ impl Sidebar {
             .then(|| members.first().map(|member| &member.identity))
             .flatten();
         let leaf_icon = sidebar_tab_icon(pane_count, single_identity, false);
-        let location = self.tab_location(&node, &members, cx);
+        let location = self.tab_location_in(&node, &members, index, cx);
         let menu_node = node.clone();
         let menu_layout = layout.clone();
         let menu_members = members.clone();
@@ -400,6 +405,7 @@ impl Sidebar {
             None,
             link_chats,
             after_group,
+            index,
             cx,
         )
     }
@@ -447,10 +453,13 @@ impl Sidebar {
         shortcut_index: Option<u8>,
         drop_kind: DropKind,
         parent_id: Option<String>,
-        visible_ids: Vec<String>,
+        visible_ids: Rc<[String]>,
         group: Option<(String, super::link::MissionShape)>,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(test)]
+        super::projection_index::metrics::record_rendered_row();
         let (group, shape) = group.unzip();
         let active = self.mission_selected(&summary.mission.id, cx);
         let renaming = self.rename.as_ref().is_some_and(|rename| {
@@ -459,7 +468,7 @@ impl Sidebar {
                 .matches(NodeType::Mission, &summary.mission.id)
         });
         let label = summary.mission.title.clone();
-        let location = self.mission_location(&node, &summary, project_id.as_deref(), cx);
+        let location = self.mission_location_in(&node, &summary, project_id.as_deref(), index, cx);
         let menu_node = node.clone();
         let menu_summary = summary.clone();
         let menu_root = cx.entity();
@@ -586,6 +595,7 @@ impl Sidebar {
             group,
             Vec::new(),
             false,
+            index,
             cx,
         )
     }
@@ -595,20 +605,21 @@ impl Sidebar {
         &self,
         node: NodeRow,
         project: crate::surfaces::front_page::model::ProjectDisplay,
-        nested: Vec<SidebarRow>,
+        items: Vec<super::roles::ProjectedItem<SidebarRow>>,
         _attention: AttentionState,
-        visible_projects: Vec<String>,
+        visible_projects: Rc<[String]>,
         tab_index_by_node: &HashMap<String, u8>,
         launcher_row: Option<&super::view::LauncherRow>,
-        rows: &[SidebarRow],
-        groups: &super::link::LinkGroups,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self
             .settings(cx)
             .sidebar_collapsed_projects
             .contains(&project.id);
-        let live = nested.iter().any(SidebarRow::is_live);
+        let live = items
+            .iter()
+            .any(|item| item.head.is_live() || item.missions.iter().any(SidebarRow::is_live));
         let launcher_here = matches!(launcher_row, Some(super::view::LauncherRow::Scope(ProjectScope::Project(id))) if *id == project.id);
         let selected = launcher_row.is_none()
             && self.active_project_id.as_deref() == Some(project.id.as_str());
@@ -651,7 +662,9 @@ impl Sidebar {
             })
             .children(collapsed.then(|| {
                 self.render_status_attention(
-                    &nested,
+                    items
+                        .iter()
+                        .flat_map(|item| std::iter::once(&item.head).chain(item.missions.iter())),
                     SharedString::from(format!("project-attention-{}", project.id)),
                     cx,
                 )
@@ -717,19 +730,19 @@ impl Sidebar {
         };
         let label = project.name.clone();
         let project_id = project.id.clone();
-        let nested_ids = nested
+        let nested_ids: Rc<[String]> = items
             .iter()
-            .map(|row| row.node().id.clone())
-            .filter(|id| groups.head(id).is_none())
-            .collect::<Vec<_>>();
+            .map(|item| item.head.node().id.clone())
+            .collect::<Vec<_>>()
+            .into();
         let has_nested = !nested_ids.is_empty();
         let project_node_id = node.id.clone();
         let drag_node_id = node.id.clone();
         let drag_label = label.clone();
         let drag_root = cx.entity();
-        let over_projects = visible_projects.clone();
+        let over_projects = visible_projects;
         let over_project_id = node.id.clone();
-        let over_children = nested_ids.clone();
+        let over_children = Rc::clone(&nested_ids);
         let mut header_wrap = crate::platform_ui::sidebar_row_wrapper(SharedString::from(format!(
             "project-drag-wrap-{}",
             node.id
@@ -845,21 +858,20 @@ impl Sidebar {
                 project_children()
                     .relative()
                     .children(launcher_here.then(|| self.launcher_row(cx)))
-                    .children(if nested.is_empty() {
+                    .children(if items.is_empty() {
                         if launcher_here {
                             Vec::new()
                         } else {
                             vec![self.render_empty_project_drop_area(node.id.clone(), cx)]
                         }
                     } else {
-                        self.render_scope(
-                            nested,
-                            rows,
-                            groups,
+                        self.render_projected_scope(
+                            items,
                             Some(project_id.clone()),
                             DropKind::Leaf,
                             Some(node.id.clone()),
                             tab_index_by_node,
+                            index,
                             cx,
                         )
                     })
@@ -962,7 +974,7 @@ impl Sidebar {
         &self,
         kind: DropKind,
         parent_id: Option<String>,
-        visible_ids: Vec<String>,
+        visible_ids: Rc<[String]>,
         inset_left: gpui::Length,
         inset_right: gpui::Length,
         cx: &mut Context<Self>,
@@ -1029,10 +1041,11 @@ impl Sidebar {
         icon: Option<(ChatIcon, bool)>,
         kind: DropKind,
         parent_id: Option<String>,
-        visible_ids: Vec<String>,
+        visible_ids: Rc<[String]>,
         group: Option<String>,
         link_chats: Vec<(String, String)>,
         after_group: bool,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if !self.front_page.supports(&["move"])
@@ -1142,7 +1155,13 @@ impl Sidebar {
                 .link_drop
                 .as_ref()
                 .map(|drop| {
-                    self.link_drop_hint(&drop.mission_node, &drop.tab_node, link_label.clone(), cx)
+                    self.link_drop_hint_with_index(
+                        &drop.mission_node,
+                        &drop.tab_node,
+                        link_label.clone(),
+                        index,
+                        cx,
+                    )
                 })
                 .unwrap_or_else(|| super::link::DropHint::Link(link_label));
             wrapper = wrapper.child(link_drop_overlay(&node.id, &hint, false));

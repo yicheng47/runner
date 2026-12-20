@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use super::elements::{
     sidebar_row_label, sidebar_row_shell, sidebar_row_trailing_slot, tab_shortcut_pill,
 };
@@ -109,7 +111,7 @@ struct ActiveItemContext<'a> {
     pinned_section: bool,
     in_pinned_section: bool,
     in_role_group: bool,
-    visible_pinned: &'a [String],
+    visible_pinned: &'a Rc<[String]>,
 }
 
 struct ActiveRowDrag {
@@ -117,7 +119,7 @@ struct ActiveRowDrag {
     in_pinned_section: bool,
     in_role_group: bool,
     is_linked_mission: bool,
-    visible_pinned: Vec<String>,
+    visible_pinned: Rc<[String]>,
     after_group: bool,
 }
 
@@ -167,14 +169,25 @@ impl ActiveSidebarRow {
         }
     }
 
-    pub(super) fn shortcut_row(&self, nodes: &[impl Clone + Into<NodeRow>]) -> SidebarShortcutRow {
-        let mut row = self.source.shortcut_row(nodes);
+    fn apply_rollup_target(&self, mut row: SidebarShortcutRow) -> SidebarShortcutRow {
         if let (SidebarActivationTarget::Tab { session_id, .. }, Some(target)) =
             (&mut row.target, self.rollup.target())
         {
             *session_id = target.to_owned();
         }
         row
+    }
+
+    pub(super) fn shortcut_row_with_index(
+        &self,
+        index: &SidebarProjectionIndex,
+    ) -> SidebarShortcutRow {
+        self.apply_rollup_target(self.source.shortcut_row_with_index(index))
+    }
+
+    #[cfg(test)]
+    pub(super) fn shortcut_row(&self, nodes: &[impl SidebarNodeRef]) -> SidebarShortcutRow {
+        self.apply_rollup_target(self.source.shortcut_row(nodes))
     }
 }
 
@@ -262,6 +275,16 @@ impl Sidebar {
         view: &crate::app_settings::SidebarView,
         cx: &App,
     ) -> ActiveProjection {
+        let index = self.projection_index(cx);
+        self.resolved_active_projection_with_index(view, &index, cx)
+    }
+
+    pub(super) fn resolved_active_projection_with_index(
+        &self,
+        view: &crate::app_settings::SidebarView,
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> ActiveProjection {
         let Some(shell) = self.shell.upgrade() else {
             return ActiveProjection {
                 pinned: Vec::new(),
@@ -271,7 +294,7 @@ impl Sidebar {
             };
         };
         let shell = shell.read(cx);
-        self.resolved_active_projection_for_tabs(&shell.tabs, view, cx)
+        self.resolved_active_projection_for_tabs_with_index(&shell.tabs, view, index, cx)
     }
 
     #[cfg(test)]
@@ -303,6 +326,28 @@ impl Sidebar {
         view: &crate::app_settings::SidebarView,
         cx: &App,
     ) -> ActiveProjection {
+        let index = self.projection_index(cx);
+        self.resolved_active_projection_for_tabs_with_index(tabs, view, &index, cx)
+    }
+
+    pub(super) fn resolved_active_projection_for_tabs_with_index(
+        &self,
+        tabs: &TabSet,
+        view: &crate::app_settings::SidebarView,
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> ActiveProjection {
+        let all_rows = self.resolved_sidebar_rows_for_tabs(tabs, cx);
+        self.resolved_active_projection_from_rows(all_rows, view, index, cx)
+    }
+
+    pub(super) fn resolved_active_projection_from_rows(
+        &self,
+        all_rows: Vec<SidebarRow>,
+        view: &crate::app_settings::SidebarView,
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> ActiveProjection {
         let store = self.app_store.read(cx);
         let mission_members = if self.front_page.is_remote() {
             HashSet::new()
@@ -314,7 +359,7 @@ impl Sidebar {
                 .collect::<HashSet<_>>()
         };
         let mut candidates = Vec::new();
-        for source in self.resolved_sidebar_rows_for_tabs(tabs, cx) {
+        for source in all_rows {
             let (group, rollup, live, archiving, mandatory) = match &source {
                 SidebarRow::Tab { members, .. } => {
                     let members = members
@@ -413,17 +458,14 @@ impl Sidebar {
         // and a shown group keeps every linked mission, Ended included, until it
         // is archived. When the Pinned section is on, every pinned item and its
         // linked group render only under PINNED and never repeat below.
-        let sources = candidates
-            .iter()
-            .map(|(_, row)| row.source.clone())
-            .collect::<Vec<_>>();
-        let groups = super::link::LinkGroups::of(&sources);
+        let groups =
+            super::link::LinkGroups::of_rows(candidates.iter().map(|(_, row)| &row.source));
         let roles_grouped = view.shows_roles_section();
         let grouped_role_heads: HashSet<&str> = if roles_grouped {
             candidates
                 .iter()
                 .filter_map(|(_, row)| {
-                    self.role_identity_for_row(&row.source, cx)
+                    self.role_identity_for_row_in(&row.source, index)
                         .map(|_| row.source.node().id.as_str())
                 })
                 .collect()
@@ -488,13 +530,10 @@ impl Sidebar {
         sort_active_rows(&mut rows);
 
         let group_items = |section_rows: &[ActiveSidebarRow],
+                           section_groups: &super::link::LinkGroups,
+                           by_id: &HashMap<&str, &ActiveSidebarRow>,
                            group_filter: Option<ActiveGroup>|
          -> Vec<ActiveGroupItem> {
-            let sources = section_rows
-                .iter()
-                .map(|row| row.source.clone())
-                .collect::<Vec<_>>();
-            let section_groups = super::link::LinkGroups::of(&sources);
             section_rows
                 .iter()
                 .filter(|row| {
@@ -506,10 +545,9 @@ impl Sidebar {
                         .missions(&head.source.node().id)
                         .iter()
                         .filter_map(|id| {
-                            section_rows
-                                .iter()
-                                .find(|row| &row.source.node().id == id)
-                                .cloned()
+                            #[cfg(test)]
+                            super::projection_index::metrics::record_lookup_visit();
+                            by_id.get(id.as_str()).copied().cloned()
                         })
                         .collect();
                     ActiveGroupItem {
@@ -520,13 +558,34 @@ impl Sidebar {
                 .collect()
         };
 
-        let pinned = group_items(&pinned, None);
-        let raw_sessions = group_items(&rows, Some(ActiveGroup::Sessions));
+        let pinned_groups = super::link::LinkGroups::of_rows(pinned.iter().map(|row| &row.source));
+        let pinned_by_id: HashMap<&str, &ActiveSidebarRow> = pinned
+            .iter()
+            .map(|row| (row.source.node().id.as_str(), row))
+            .collect();
+        let pinned = group_items(&pinned, &pinned_groups, &pinned_by_id, None);
+
+        let rows_groups = super::link::LinkGroups::of_rows(rows.iter().map(|row| &row.source));
+        let rows_by_id: HashMap<&str, &ActiveSidebarRow> = rows
+            .iter()
+            .map(|row| (row.source.node().id.as_str(), row))
+            .collect();
+        let raw_sessions = group_items(
+            &rows,
+            &rows_groups,
+            &rows_by_id,
+            Some(ActiveGroup::Sessions),
+        );
         let super::roles::PartitionedRoles {
             roles,
             remaining: sessions,
-        } = self.partition_role_groups(raw_sessions, view, |row| &row.source, cx);
-        let missions = group_items(&rows, Some(ActiveGroup::Missions));
+        } = self.partition_role_groups_in(raw_sessions, view, |row| &row.source, index, cx);
+        let missions = group_items(
+            &rows,
+            &rows_groups,
+            &rows_by_id,
+            Some(ActiveGroup::Missions),
+        );
         ActiveProjection {
             pinned,
             roles,
@@ -535,9 +594,23 @@ impl Sidebar {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn render_active_groups(
         &self,
         projection: ActiveProjection,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let index = self.projection_index(cx);
+        let launcher = self.launcher_row_location_with_index(&index, cx);
+        self.render_active_groups_with_index(projection, launcher.as_ref(), &index, window, cx)
+    }
+
+    pub(super) fn render_active_groups_with_index(
+        &self,
+        projection: ActiveProjection,
+        launcher: Option<&super::view::LauncherRow>,
+        index: &SidebarProjectionIndex,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -577,14 +650,16 @@ impl Sidebar {
                 &projection.pinned,
                 true,
                 pinned_section,
+                index,
                 cx,
             ));
         }
         if !projection.roles.is_empty() {
             list = list.child(self.render_roles_section(
                 &projection.roles,
+                launcher,
                 |row| &row.source,
-                |item, cx| self.render_active_role_item(item, pinned_section, cx),
+                |item, cx| self.render_active_role_item(item, pinned_section, index, cx),
                 window,
                 cx,
             ));
@@ -607,6 +682,7 @@ impl Sidebar {
                 items,
                 false,
                 pinned_section,
+                index,
                 cx,
             ));
         }
@@ -974,6 +1050,7 @@ impl Sidebar {
         items: &[ActiveGroupItem],
         in_pinned_section: bool,
         pinned_section: bool,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self
@@ -1023,13 +1100,14 @@ impl Sidebar {
                 }
             })
             .flatten();
-        let visible_pinned = if in_pinned_section {
+        let visible_pinned: Rc<[String]> = if in_pinned_section {
             items
                 .iter()
                 .map(|item| item.head.source.node().id.clone())
                 .collect::<Vec<_>>()
+                .into()
         } else {
-            Vec::new()
+            Rc::from([])
         };
         let mut section = div()
             .id(SharedString::from(format!("active-section-{key}")))
@@ -1065,7 +1143,7 @@ impl Sidebar {
                 }));
         } else if in_pinned_section && collapsed {
             if let Some(last_pinned) = visible_pinned.last().cloned() {
-                let visible_pinned = visible_pinned.clone();
+                let visible_pinned = Rc::clone(&visible_pinned);
                 section = section
                     .on_drag_move::<SidebarNodeDrag>(cx.listener(
                         move |this, event: &gpui::DragMoveEvent<SidebarNodeDrag>, _, cx| {
@@ -1172,6 +1250,7 @@ impl Sidebar {
                                     in_role_group: false,
                                     visible_pinned: &visible_pinned,
                                 },
+                                index,
                                 cx,
                             )
                         }))
@@ -1195,6 +1274,7 @@ impl Sidebar {
                                 in_role_group: false,
                                 visible_pinned: &visible_pinned,
                             },
+                            index,
                             cx,
                         )
                     }));
@@ -1208,16 +1288,19 @@ impl Sidebar {
         &self,
         item: &ActiveGroupItem,
         pinned_section: bool,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let empty_pinned: Rc<[String]> = Rc::from([]);
         self.render_active_group_item(
             item,
             ActiveItemContext {
                 pinned_section,
                 in_pinned_section: false,
                 in_role_group: true,
-                visible_pinned: &[],
+                visible_pinned: &empty_pinned,
             },
+            index,
             cx,
         )
     }
@@ -1226,6 +1309,7 @@ impl Sidebar {
         &self,
         item: &ActiveGroupItem,
         ctx: ActiveItemContext<'_>,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row = &item.head;
@@ -1249,9 +1333,10 @@ impl Sidebar {
                     in_pinned_section: ctx.in_pinned_section,
                     in_role_group: ctx.in_role_group,
                     is_linked_mission: false,
-                    visible_pinned: ctx.visible_pinned.to_vec(),
+                    visible_pinned: Rc::clone(ctx.visible_pinned),
                     after_group: false,
                 },
+                index,
                 cx,
             );
         }
@@ -1292,9 +1377,10 @@ impl Sidebar {
                 in_pinned_section: ctx.in_pinned_section,
                 in_role_group: ctx.in_role_group,
                 is_linked_mission: false,
-                visible_pinned: ctx.visible_pinned.to_vec(),
+                visible_pinned: Rc::clone(ctx.visible_pinned),
                 after_group,
             },
+            index,
             cx,
         );
         let selected = self.tab_selected(&head_id, cx)
@@ -1309,6 +1395,7 @@ impl Sidebar {
         let missions = if group_collapsed {
             Vec::new()
         } else {
+            let empty_pinned: Rc<[String]> = Rc::from([]);
             let last = missions.len().saturating_sub(1);
             missions
                 .iter()
@@ -1332,9 +1419,10 @@ impl Sidebar {
                             in_pinned_section: ctx.in_pinned_section,
                             in_role_group: ctx.in_role_group,
                             is_linked_mission: true,
-                            visible_pinned: Vec::new(),
+                            visible_pinned: Rc::clone(&empty_pinned),
                             after_group: false,
                         },
+                        index,
                         cx,
                     )
                 })
@@ -1414,9 +1502,12 @@ impl Sidebar {
         group: GroupHead,
         shape: Option<super::link::MissionShape>,
         drag: ActiveRowDrag,
+        projection_index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let shortcut = row.shortcut_row(&self.source_nodes(cx));
+        #[cfg(test)]
+        super::projection_index::metrics::record_rendered_row();
+        let shortcut = row.shortcut_row_with_index(projection_index);
         let active = match &shortcut.target {
             SidebarActivationTarget::Tab { tab_id, .. } => self.tab_selected(tab_id, cx),
             SidebarActivationTarget::Mission { mission_id, .. } => {
@@ -1425,9 +1516,11 @@ impl Sidebar {
         };
         let (label, icon) = row.title_and_icon_in(|id| self.live_title(id, cx), in_role_group);
         let location = match &row.source {
-            SidebarRow::Tab { node, members, .. } => self.tab_location(node, members, cx),
+            SidebarRow::Tab { node, members, .. } => {
+                self.tab_location_in(node, members, projection_index, cx)
+            }
             SidebarRow::Mission { node, summary, .. } => {
-                self.mission_location(node, summary, None, cx)
+                self.mission_location_in(node, summary, None, projection_index, cx)
             }
         };
         let live = row.source.is_live();
@@ -1481,7 +1574,7 @@ impl Sidebar {
         let tooltip = if in_role_group {
             match &row.source {
                 SidebarRow::Tab { node, members, .. } => {
-                    self.role_chat_tooltip(node, members, &location, cx)
+                    self.role_chat_tooltip_in(node, members, &location, projection_index)
                 }
                 SidebarRow::Mission { .. } => (!collapsed_head)
                     .then(|| location.tooltip.clone())
@@ -1605,9 +1698,18 @@ impl Sidebar {
         if renaming {
             return base;
         }
-        self.decorate_active_row(base, row, drag_label, (icon, live), drag, cx)
+        self.decorate_active_row(
+            base,
+            row,
+            drag_label,
+            (icon, live),
+            drag,
+            projection_index,
+            cx,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decorate_active_row(
         &self,
         base: AnyElement,
@@ -1615,6 +1717,7 @@ impl Sidebar {
         label: String,
         icon: (ChatIcon, bool),
         drag: ActiveRowDrag,
+        projection_index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let node = row.source.node();
@@ -1652,12 +1755,6 @@ impl Sidebar {
             SidebarRow::Tab { members, .. } => self.tab_link_chats(members, cx),
             SidebarRow::Mission { .. } => Vec::new(),
         };
-        let link_label = match &row.source {
-            SidebarRow::Tab {
-                layout, members, ..
-            } => self.tab_link_label(layout, members, cx),
-            SidebarRow::Mission { .. } => label.clone(),
-        };
         let accepts_pinned_reorder = drag.in_pinned_section && !drag.is_linked_mission;
         let accepts_link = !link_chats.is_empty();
         if !can_drag && !accepts_pinned_reorder && !accepts_link {
@@ -1672,6 +1769,16 @@ impl Sidebar {
         .relative()
         .when(dragged_here, |wrapper| wrapper.opacity(0.45))
         .child(base);
+
+        let link_marker = format!("link:{}", node.id);
+        let link_active = self.drop_marker.as_deref() == Some(link_marker.as_str());
+        let link_label = link_active.then(|| match &row.source {
+            SidebarRow::Tab { .. } => match link_chats.as_slice() {
+                [(_, title)] => title.clone(),
+                _ => label.clone(),
+            },
+            SidebarRow::Mission { .. } => label.clone(),
+        });
 
         if can_drag {
             let drag_payload = SidebarNodeDrag::new(node.id.clone(), label, Some(icon));
@@ -1689,7 +1796,6 @@ impl Sidebar {
 
         let marker_before = format!("pinned:{}:false", node.id);
         let marker_after = format!("pinned:{}:true", node.id);
-        let link_marker = format!("link:{}", node.id);
         if accepts_pinned_reorder {
             let hovered_id = node.id.clone();
             let visible_pinned = drag.visible_pinned;
@@ -1779,18 +1885,23 @@ impl Sidebar {
             this.commit_sidebar_drop(&drag.node_id, window, cx);
         }));
 
-        let link_active = self.drop_marker.as_deref() == Some(link_marker.as_str());
         let active_before =
             accepts_pinned_reorder && self.drop_marker.as_deref() == Some(marker_before.as_str());
         let active_after = accepts_pinned_reorder
             && !drag.after_group
             && self.drop_marker.as_deref() == Some(marker_after.as_str());
-        if link_active {
+        if let Some(link_label) = link_label {
             let hint = self
                 .link_drop
                 .as_ref()
                 .map(|drop| {
-                    self.link_drop_hint(&drop.mission_node, &drop.tab_node, link_label.clone(), cx)
+                    self.link_drop_hint_with_index(
+                        &drop.mission_node,
+                        &drop.tab_node,
+                        link_label.clone(),
+                        projection_index,
+                        cx,
+                    )
                 })
                 .unwrap_or_else(|| super::link::DropHint::Link(link_label));
             wrapper = wrapper.child(super::rows_render::link_drop_overlay(&node.id, &hint, true));
@@ -1819,13 +1930,14 @@ impl Sidebar {
         if all.is_empty() {
             return None;
         }
+        let index = self.projection_index(cx);
         let active_subtitle = |row: &SidebarRow| -> Option<String> {
             let location = match row {
                 SidebarRow::Tab { node, members, .. } => {
-                    self.tab_location_with_live_title(node, members, &live_title, cx)
+                    self.tab_location_with_live_title_in(node, members, &live_title, &index, cx)
                 }
                 SidebarRow::Mission { node, summary, .. } => {
-                    self.mission_location(node, summary, None, cx)
+                    self.mission_location_in(node, summary, None, &index, cx)
                 }
             };
             (!location.active_line.is_empty()).then_some(location.active_line)
@@ -1900,7 +2012,8 @@ impl Sidebar {
 
         match view.preset {
             crate::app_settings::PresetKind::Projects => {
-                let projection = self.resolved_workspace_projection_for_tabs(tabs, view, cx);
+                let projection =
+                    self.resolved_workspace_projection_from_rows(all, view, &index, cx);
                 let build_items = |items: &[super::roles::ProjectedItem<SidebarRow>],
                                    mark_pinned: bool|
                  -> Vec<SidebarPreviewRow> {
@@ -1935,7 +2048,7 @@ impl Sidebar {
                 })
             }
             crate::app_settings::PresetKind::Active | crate::app_settings::PresetKind::AllHosts => {
-                let projection = self.resolved_active_projection_for_tabs(tabs, view, cx);
+                let projection = self.resolved_active_projection_from_rows(all, view, &index, cx);
                 let build_list = |items: &[ActiveGroupItem],
                                   mark_pinned: bool,
                                   in_role_group: bool|

@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use super::elements::empty_sidebar_label;
 use super::elements::launcher_tab_row;
 use super::elements::section_title;
@@ -56,13 +58,23 @@ impl Sidebar {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn launcher_row_location(&self, cx: &App) -> Option<LauncherRow> {
         let shell = self.shell.upgrade()?;
-        self.launcher_row_location_for(shell.read(cx), cx)
+        self.launcher_row_location_for(shell.read(cx), None, cx)
+    }
+
+    pub(super) fn launcher_row_location_with_index(
+        &self,
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> Option<LauncherRow> {
+        let shell = self.shell.upgrade()?;
+        self.launcher_row_location_for(shell.read(cx), Some(index), cx)
     }
 
     pub(crate) fn has_launcher_row_for(&self, shell: &NativeRoot, cx: &App) -> bool {
-        let key = match self.launcher_row_location_for(shell, cx) {
+        let key = match self.launcher_row_location_for(shell, None, cx) {
             Some(LauncherRow::Role(key)) => key,
             Some(LauncherRow::Scope(_)) => return true,
             None => return false,
@@ -81,8 +93,28 @@ impl Sidebar {
         }
     }
 
+    fn has_project(&self, id: &str, cx: &App) -> bool {
+        #[cfg(test)]
+        super::projection_index::metrics::record_linear_helper_scan();
+        if self.front_page.is_remote() {
+            self.remote_overview_ref(cx)
+                .is_some_and(|overview| overview.projects.iter().any(|project| project.id == id))
+        } else {
+            self.app_store
+                .read(cx)
+                .projects
+                .iter()
+                .any(|project| project.id == id)
+        }
+    }
+
     /// The opening action anchors the row independently of the editable picker.
-    fn launcher_row_location_for(&self, shell: &NativeRoot, cx: &App) -> Option<LauncherRow> {
+    fn launcher_row_location_for(
+        &self,
+        shell: &NativeRoot,
+        index: Option<&SidebarProjectionIndex>,
+        cx: &App,
+    ) -> Option<LauncherRow> {
         if !shell.launcher_page_visible() || shell.launcher_is_empty_state() {
             return None;
         }
@@ -105,10 +137,10 @@ impl Sidebar {
                 ProjectScope::Project(id) => {
                     settings.sidebar_projects_open
                         && !settings.sidebar_collapsed_projects.contains(id)
-                        && self
-                            .source_projects(cx)
-                            .iter()
-                            .any(|project| &project.id == id)
+                        && match index {
+                            Some(index) => index.has_project(id),
+                            None => self.has_project(id, cx),
+                        }
                 }
                 _ => settings.sidebar_chats_open,
             };
@@ -125,6 +157,15 @@ impl Sidebar {
 
     pub(crate) fn render_sidebar_contents(
         &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_sidebar_contents_with_tabs(None, window, cx)
+    }
+
+    pub(super) fn render_sidebar_contents_with_tabs(
+        &mut self,
+        tabs: Option<&TabSet>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -157,7 +198,8 @@ impl Sidebar {
         }
         let session_view = self.active_session_view(cx);
         let is_projects = session_view.preset == PresetKind::Projects;
-        let launcher_row = self.launcher_row_location(cx);
+        let index = self.projection_index(cx);
+        let launcher_row = self.launcher_row_location_with_index(&index, cx);
         let mut scroll = sidebar_scroll_container("sidebar-node-scroll", &self.scroll).on_drop(
             cx.listener(|this, drag: &SidebarNodeDrag, window, cx| {
                 this.commit_sidebar_drop(&drag.node_id, window, cx);
@@ -165,10 +207,21 @@ impl Sidebar {
         );
         if is_projects {
             self.hovered_role = None;
-            let projection = self.resolved_workspace_projection(&session_view, cx);
-            let rows = &projection.all_rows;
-            let groups = super::link::LinkGroups::of(rows);
-            self.drop_hint = self.drop_hint(rows, &groups, cx);
+            let projection = match tabs {
+                Some(tabs) => self.resolved_workspace_projection_for_tabs_with_index(
+                    tabs,
+                    &session_view,
+                    &index,
+                    cx,
+                ),
+                None => self.resolved_workspace_projection_with_index(&session_view, &index, cx),
+            };
+            self.drop_hint = if self.dragged_id.is_some() && self.drop_target.is_some() {
+                let groups = super::link::LinkGroups::of(&projection.all_rows);
+                self.drop_hint_with_index(&projection.all_rows, &groups, &index, cx)
+            } else {
+                None
+            };
             let has_pinned = !projection.pinned.is_empty();
             let tab_index_by_node = self.tab_index_by_node.clone();
             let rollups = attention_rollups(projection.projects.iter().flat_map(|project_group| {
@@ -180,11 +233,12 @@ impl Sidebar {
                 })
             }));
             if has_pinned {
-                let visible = projection
+                let visible: Rc<[String]> = projection
                     .pinned
                     .iter()
                     .map(|item| item.head.node().id.clone())
-                    .collect::<Vec<_>>();
+                    .collect::<Vec<_>>()
+                    .into();
                 scroll = scroll.child(
                     div()
                         .debug_selector(|| "WORKSPACE_PINNED_SECTION".into())
@@ -199,32 +253,33 @@ impl Sidebar {
                                 .flex()
                                 .flex_col()
                                 .gap(rems(2. / 16.))
-                                .children(projection.pinned.iter().map(|item| {
-                                    let row = item.head.clone();
+                                .children(projection.pinned.into_iter().map(|item| {
                                     let project_id =
-                                        node_project_id(&self.source_nodes(cx), row.node());
+                                        index.node_project_id(item.head.node()).map(str::to_owned);
                                     let shortcut_index =
-                                        tab_index_by_node.get(&row.node().id).copied();
+                                        tab_index_by_node.get(&item.head.node().id).copied();
                                     if item.missions.is_empty() {
-                                        self.render_sidebar_row(
-                                            row,
+                                        self.render_sidebar_row_with_index(
+                                            item.head,
                                             project_id,
                                             shortcut_index,
                                             DropKind::Pinned,
                                             None,
-                                            visible.clone(),
+                                            Rc::clone(&visible),
+                                            &index,
                                             cx,
                                         )
                                     } else {
                                         self.render_link_group(
-                                            row,
-                                            item.missions.clone(),
+                                            item.head,
+                                            item.missions,
                                             project_id,
                                             shortcut_index,
                                             DropKind::Pinned,
                                             None,
-                                            visible.clone(),
+                                            Rc::clone(&visible),
                                             &tab_index_by_node,
+                                            &index,
                                             cx,
                                         )
                                     }
@@ -246,54 +301,54 @@ impl Sidebar {
             let projects_open = self.settings(cx).sidebar_projects_open;
             let project_header_root = cx.entity();
             let project_add_root = project_header_root.clone();
+            let project_section_header = self.render_section_header(
+                crate::i18n::text("heading.projects"),
+                projects_open,
+                (!projects_open).then(|| {
+                    self.render_status_attention(
+                        projection.projects.iter().flat_map(|project_group| {
+                            project_group.items.iter().flat_map(|item| {
+                                std::iter::once(&item.head).chain(item.missions.iter())
+                            })
+                        }),
+                        "project-section-attention".into(),
+                        cx,
+                    )
+                }),
+                crate::i18n::text("ui.add_project"),
+                move |this, cx| {
+                    let open = !this.settings(cx).sidebar_projects_open;
+                    this.update_app_settings(cx, true, |settings| {
+                        settings.sidebar_projects_open = open;
+                        true
+                    });
+                    cx.notify();
+                },
+                move |window, cx| {
+                    project_add_root
+                        .update(cx, |this, cx| this.start_create_project(false, window, cx));
+                },
+                cx,
+            );
             scroll = scroll.child(
                 div()
                     .when(has_pinned, |el| el.mt(rems(20. / 16.)))
                     .flex()
                     .flex_col()
-                    .child(self.render_section_header(
-                        crate::i18n::text("heading.projects"),
-                        projects_open,
-                        (!projects_open).then(|| {
-                            self.render_status_attention(
-                                projection.projects.iter().flat_map(|project_group| {
-                                    project_group.items.iter().flat_map(|item| {
-                                        std::iter::once(&item.head).chain(item.missions.iter())
-                                    })
-                                }),
-                                "project-section-attention".into(),
-                                cx,
-                            )
-                        }),
-                        crate::i18n::text("ui.add_project"),
-                        move |this, cx| {
-                            let open = !this.settings(cx).sidebar_projects_open;
-                            this.update_app_settings(cx, true, |settings| {
-                                settings.sidebar_projects_open = open;
-                                true
-                            });
-                            cx.notify();
-                        },
-                        move |window, cx| {
-                            project_add_root.update(cx, |this, cx| {
-                                this.start_create_project(false, window, cx)
-                            });
-                        },
-                        cx,
-                    ))
+                    .child(project_section_header)
                     .children(projects_open.then(|| {
-                        let visible_projects = projection
+                        let visible_projects: Rc<[String]> = projection
                             .projects
                             .iter()
                             .map(|project_group| project_group.node.id.clone())
-                            .collect::<Vec<_>>();
+                            .collect::<Vec<_>>()
+                            .into();
                         let has_projects = !projection.projects.is_empty();
                         let creating_project = self.is_creating_project();
-                        let dragging_project = self.dragged_id.as_deref().is_some_and(|id| {
-                            self.source_nodes(cx)
-                                .iter()
-                                .any(|node| node.id == id && node.node_type == NodeType::Project)
-                        });
+                        let dragging_project = self
+                            .dragged_id
+                            .as_deref()
+                            .is_some_and(|id| index.is_project_node(id));
                         div()
                             .relative()
                             .px_3()
@@ -306,30 +361,21 @@ impl Sidebar {
                             } else {
                                 projection
                                     .projects
-                                    .iter()
+                                    .into_iter()
                                     .map(|project_group| {
-                                        let nested: Vec<SidebarRow> = project_group
-                                            .items
-                                            .iter()
-                                            .flat_map(|item| {
-                                                std::iter::once(item.head.clone())
-                                                    .chain(item.missions.iter().cloned())
-                                            })
-                                            .collect();
                                         let attention = rollups
                                             .get(&Some(project_group.node.id.clone()))
                                             .copied()
                                             .unwrap_or_default();
                                         self.render_project(
-                                            project_group.node.clone(),
-                                            project_group.project.clone(),
-                                            nested,
+                                            project_group.node,
+                                            project_group.project,
+                                            project_group.items,
                                             attention,
-                                            visible_projects.clone(),
+                                            Rc::clone(&visible_projects),
                                             &tab_index_by_node,
                                             launcher_row.as_ref(),
-                                            rows,
-                                            &groups,
+                                            &index,
                                             cx,
                                         )
                                     })
@@ -349,13 +395,6 @@ impl Sidebar {
                     })),
             );
 
-            let root_rows: Vec<SidebarRow> = projection
-                .recents
-                .iter()
-                .flat_map(|item| {
-                    std::iter::once(item.head.clone()).chain(item.missions.iter().cloned())
-                })
-                .collect();
             let chats_open = self.settings(cx).sidebar_chats_open;
             let create_root = cx.entity();
             let create = IconButton::new("sidebar-create", "plus.svg")
@@ -365,14 +404,15 @@ impl Sidebar {
                         this.open_launcher_in(ProjectScope::Root, window, cx)
                     });
                 });
-            let root_visible = projection
+            let root_visible: Rc<[String]> = projection
                 .recents
                 .iter()
                 .map(|item| item.head.node().id.clone())
-                .collect::<Vec<_>>();
-            let recents_header_visible = root_visible.clone();
+                .collect::<Vec<_>>()
+                .into();
+            let recents_header_visible = Rc::clone(&root_visible);
             let has_empty_root_drop = chats_open
-                && root_rows.is_empty()
+                && projection.recents.is_empty()
                 && launcher_row != Some(LauncherRow::Scope(ProjectScope::Root));
             let mut recents_header = div()
                 .id("sidebar-recents-drop-header")
@@ -406,7 +446,9 @@ impl Sidebar {
                         .gap(rems(6. / 16.))
                         .children((!chats_open).then(|| {
                             self.render_status_attention(
-                                &root_rows,
+                                projection.recents.iter().flat_map(|item| {
+                                    std::iter::once(&item.head).chain(item.missions.iter())
+                                }),
                                 "recent-section-attention".into(),
                                 cx,
                             )
@@ -469,19 +511,18 @@ impl Sidebar {
                                     .flex()
                                     .flex_col()
                                     .gap(rems(2. / 16.))
-                                    .children(if launcher_here && root_rows.is_empty() {
+                                    .children(if launcher_here && projection.recents.is_empty() {
                                         Vec::new()
-                                    } else if root_rows.is_empty() {
+                                    } else if projection.recents.is_empty() {
                                         vec![self.render_empty_root_drop_area(cx)]
                                     } else {
-                                        self.render_scope(
-                                            root_rows,
-                                            rows,
-                                            &groups,
+                                        self.render_projected_scope(
+                                            projection.recents,
                                             None,
                                             DropKind::Leaf,
                                             None,
                                             &tab_index_by_node,
+                                            &index,
                                             cx,
                                         )
                                     })
@@ -517,7 +558,15 @@ impl Sidebar {
                     })),
             );
         } else {
-            let projection = self.resolved_active_projection(&session_view, cx);
+            let projection = match tabs {
+                Some(tabs) => self.resolved_active_projection_for_tabs_with_index(
+                    tabs,
+                    &session_view,
+                    &index,
+                    cx,
+                ),
+                None => self.resolved_active_projection_with_index(&session_view, &index, cx),
+            };
             self.ensure_role_action_focus(
                 projection
                     .roles
@@ -525,10 +574,20 @@ impl Sidebar {
                     .map(|group| group.identity.key.as_str()),
                 cx,
             );
-            let all_sources = projection.all_sources();
-            let groups = super::link::LinkGroups::of(&all_sources);
-            self.drop_hint = self.drop_hint(&all_sources, &groups, cx);
-            scroll = scroll.child(self.render_active_groups(projection, window, cx));
+            self.drop_hint = if self.dragged_id.is_some() && self.drop_target.is_some() {
+                let all_sources = projection.all_sources();
+                let groups = super::link::LinkGroups::of(&all_sources);
+                self.drop_hint_with_index(&all_sources, &groups, &index, cx)
+            } else {
+                None
+            };
+            scroll = scroll.child(self.render_active_groups_with_index(
+                projection,
+                launcher_row.as_ref(),
+                &index,
+                window,
+                cx,
+            ));
         }
         sidebar_contents(
             sidebar_scroll_frame()
@@ -611,6 +670,7 @@ impl Sidebar {
         .into_any_element()
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_sidebar_row(
         &self,
@@ -620,6 +680,31 @@ impl Sidebar {
         drop_kind: DropKind,
         parent_id: Option<String>,
         visible_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let index = self.projection_index(cx);
+        self.render_sidebar_row_with_index(
+            row,
+            project_id,
+            shortcut_index,
+            drop_kind,
+            parent_id,
+            visible_ids.into(),
+            &index,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_sidebar_row_with_index(
+        &self,
+        row: SidebarRow,
+        project_id: Option<String>,
+        shortcut_index: Option<u8>,
+        drop_kind: DropKind,
+        parent_id: Option<String>,
+        visible_ids: Rc<[String]>,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         #[cfg(test)]
@@ -642,6 +727,7 @@ impl Sidebar {
                 parent_id,
                 visible_ids,
                 Default::default(),
+                index,
                 cx,
             ),
             SidebarRow::Mission {
@@ -658,6 +744,7 @@ impl Sidebar {
                 parent_id,
                 visible_ids,
                 None,
+                index,
                 cx,
             ),
         };

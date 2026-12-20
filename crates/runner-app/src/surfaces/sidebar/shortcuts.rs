@@ -15,12 +15,15 @@ impl Sidebar {
         let settings = self.settings(cx);
         let collapsed_links = &settings.sidebar_collapsed_link_groups;
         let collapsed_roles = &settings.sidebar_collapsed_roles;
-        let nodes = self.source_nodes(cx);
+        let index = self.projection_index(cx);
         let walk = if view.preset == crate::app_settings::PresetKind::Active {
             let collapsed = &settings.sidebar_collapsed_active_groups;
-            let projection = self.resolved_active_projection_for_tabs(tabs, &view, cx);
+            let projection =
+                self.resolved_active_projection_for_tabs_with_index(tabs, &view, &index, cx);
             let activatable = |row: &super::active::ActiveSidebarRow| {
-                VisibleSidebarRow::Activatable(row.shortcut_row(&nodes))
+                #[cfg(test)]
+                super::projection_index::metrics::record_shortcut_row_walked();
+                VisibleSidebarRow::Activatable(row.shortcut_row_with_index(&index))
             };
             let push_items =
                 |walk: &mut Vec<VisibleSidebarRow>, items: &[super::active::ActiveGroupItem]| {
@@ -57,9 +60,13 @@ impl Sidebar {
             }
             walk
         } else {
-            let projection = self.resolved_workspace_projection_for_tabs(tabs, &view, cx);
-            let activatable =
-                |row: &SidebarRow| VisibleSidebarRow::Activatable(row.shortcut_row(&nodes));
+            let projection =
+                self.resolved_workspace_projection_for_tabs_with_index(tabs, &view, &index, cx);
+            let activatable = |row: &SidebarRow| {
+                #[cfg(test)]
+                super::projection_index::metrics::record_shortcut_row_walked();
+                VisibleSidebarRow::Activatable(row.shortcut_row_with_index(&index))
+            };
             let push_items =
                 |walk: &mut Vec<VisibleSidebarRow>,
                  items: &[super::roles::ProjectedItem<SidebarRow>]| {
