@@ -1093,7 +1093,7 @@ impl Sidebar {
             div()
                 .min_w(px(0.))
                 .flex_1()
-                .when(paired, |col| col.pl(rems(1. / 16.)))
+                .pl(rems(if paired { 1. / 16. } else { 4. / 16. }))
                 .flex()
                 .flex_col()
                 .gap(rems(2. / 16.))
