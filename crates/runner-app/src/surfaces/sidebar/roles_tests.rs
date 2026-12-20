@@ -985,6 +985,22 @@ fn active_projection_shares_role_grouping_counts_shortcuts_and_settings_preview(
         alpha_toggle.right() <= alpha_avatar.left(),
         "role chevron must sit left of its avatar (toggle={alpha_toggle:?}, avatar={alpha_avatar:?})"
     );
+    let chat_icon = f
+        .harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_MARK active-{}", f.tab_alpha_old)))
+        .expect("role chat icon rendered");
+    let chat_title = f
+        .harness
+        .visual
+        .debug_bounds(leak_sel(format!("ACTIVE_TITLE {}", f.tab_alpha_old)))
+        .expect("role chat title rendered");
+    assert_eq!(
+        alpha_name.left() - alpha_avatar.right(),
+        chat_title.left() - chat_icon.right(),
+        "full-width role and session rows must use the same icon-to-text gap"
+    );
+    assert_eq!(alpha_count.left(), alpha_name.left());
     assert!(
         alpha_avatar.right() <= alpha_name.left()
             && alpha_name.bottom() <= alpha_count.top()
