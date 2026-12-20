@@ -11,7 +11,7 @@ impl Sidebar {
         if self.front_page.target != client.target {
             self.dismiss_transients(cx);
             self.remote_role_names.clear();
-            self.pending_reveal_role = None;
+            self.hovered_role = None;
         }
         self.front_page = client;
         if let crate::surfaces::front_page::FrontPageTarget::Remote { computer, .. } =
@@ -124,6 +124,27 @@ impl Sidebar {
         if self.remote_role_names != names {
             self.remote_role_names = names;
             cx.notify();
+        }
+    }
+
+    pub(crate) fn set_remote_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if let Some(settings) = self.remote_settings.as_mut() {
+            if settings.sidebar_width == width {
+                return;
+            }
+            settings.sidebar_width = width;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sidebar_logical_width(&self, cx: &App) -> f32 {
+        if self.front_page.is_remote() {
+            self.shell
+                .upgrade()
+                .and_then(|shell| shell.read(cx).remote_client.sidebar_width())
+                .unwrap_or_else(|| self.settings(cx).sidebar_width)
+        } else {
+            self.settings(cx).sidebar_width
         }
     }
 

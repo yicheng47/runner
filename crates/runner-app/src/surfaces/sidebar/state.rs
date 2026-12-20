@@ -53,12 +53,12 @@ impl Sidebar {
             drop_hint: None,
             link_picker: None,
             hovered_row: None,
+            hovered_role: None,
             shortcut_pills: logic::ShortcutPillState::Idle,
             shortcut_pill_timer: None,
             numbered_shortcut_rows: Vec::new(),
             tab_index_by_node: HashMap::new(),
             role_action_focus: HashMap::new(),
-            pending_reveal_role: None,
             hairline: px(1.),
             _rename_focus_subscription: None,
             _store_subscription: cx.observe(&app_store, |this, _, cx| {

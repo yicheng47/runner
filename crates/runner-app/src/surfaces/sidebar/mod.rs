@@ -288,12 +288,13 @@ pub(crate) struct Sidebar {
     drop_hint: Option<link::DropHint>,
     link_picker: Option<Entity<link_picker::LinkPicker>>,
     hovered_row: Option<String>,
+    hovered_role: Option<String>,
     shortcut_pills: logic::ShortcutPillState,
     shortcut_pill_timer: Option<gpui::Task<()>>,
     numbered_shortcut_rows: Vec<NumberedSidebarRow>,
     tab_index_by_node: HashMap<String, u8>,
+    /// `(header, disclosure_toggle, add_button)` focus handles per role group.
     role_action_focus: HashMap<String, (gpui::FocusHandle, gpui::FocusHandle, gpui::FocusHandle)>,
-    pending_reveal_role: Option<String>,
     /// One device pixel on this window, for selection rims and group outlines.
     hairline: Pixels,
     _rename_focus_subscription: Option<Subscription>,

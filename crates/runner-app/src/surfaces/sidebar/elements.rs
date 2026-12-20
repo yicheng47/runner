@@ -224,14 +224,25 @@ pub(super) fn project_row_action_with_focus(
 ) -> AnyElement {
     let id = gpui::ElementId::from(id);
     let tooltip_id = (id.clone(), "tooltip");
+    let label: SharedString = tooltip.into();
     let on_press = Rc::new(on_press);
     let key_press = Rc::clone(&on_press);
+    let a11y_press = Rc::clone(&on_press);
     let bounds = Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
     let painted_bounds = Rc::clone(&bounds);
     let key_bounds = Rc::clone(&bounds);
+    let a11y_bounds = Rc::clone(&bounds);
     let button = div()
         .id(id)
-        .when_some(focus, |button, handle| button.track_focus(handle))
+        .when_some(focus, |button, handle| {
+            button
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .track_focus(handle)
+                .on_a11y_action(gpui::AccessibleAction::Click, move |_, window, cx| {
+                    a11y_press(a11y_bounds.get(), window, cx);
+                })
+        })
         .tab_index(0)
         .tab_stop(true)
         .relative()
@@ -280,7 +291,7 @@ pub(super) fn project_row_action_with_focus(
                 key_press(key_bounds.get(), window, cx);
             }
         });
-    Tooltip::new(tooltip_id, tooltip, button).into_any_element()
+    Tooltip::new(tooltip_id, label, button).into_any_element()
 }
 
 pub(crate) fn empty_sidebar_label(label: impl Into<SharedString>) -> AnyElement {
