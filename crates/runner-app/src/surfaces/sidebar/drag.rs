@@ -17,23 +17,10 @@ impl Sidebar {
         }
     }
 
-    /// The project name for a node's `parent_id`, if it belongs to a project.
-    pub(super) fn parent_project_name(&self, parent_id: Option<&str>, cx: &App) -> Option<String> {
-        let parent_id = parent_id?;
-        let nodes = self.source_nodes(cx);
-        let project_id = nodes
-            .iter()
-            .find(|node| node.id == parent_id && node.node_type == NodeType::Project)
-            .and_then(|node| node.ref_id.as_deref())?;
-        self.source_projects(cx)
-            .into_iter()
-            .find(|project| project.id == project_id)
-            .map(|project| project.name)
-    }
-
     /// The link pill label for dropping `mission_node_id` onto `tab_node_id`:
     /// `Link to <chat>` in the same scope, `Move to <project> & link` or
     /// `Move to Recents & link` across projects (#1588, Option L1).
+    #[cfg(test)]
     pub(super) fn link_drop_hint(
         &self,
         mission_node_id: &str,
@@ -41,19 +28,61 @@ impl Sidebar {
         chat_label: String,
         cx: &App,
     ) -> super::link::DropHint {
-        let nodes = self.source_nodes(cx);
-        let mission_parent = nodes
-            .iter()
-            .find(|node| node.id == mission_node_id)
-            .and_then(|node| node.parent_id.as_deref());
-        let tab_parent = nodes
-            .iter()
-            .find(|node| node.id == tab_node_id)
-            .and_then(|node| node.parent_id.as_deref());
+        let index = self.projection_index(cx);
+        self.link_drop_hint_with_index(mission_node_id, tab_node_id, chat_label, &index, cx)
+    }
+
+    pub(super) fn link_drop_hint_with_index(
+        &self,
+        mission_node_id: &str,
+        tab_node_id: &str,
+        chat_label: String,
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> super::link::DropHint {
+        let (mission_parent, tab_parent) = if self.front_page.is_remote() {
+            self.remote_overview_ref(cx)
+                .map(|overview| {
+                    let find_parent = |target_id: &str| -> Option<String> {
+                        if let Some(nodes) = &overview.sidebar {
+                            nodes
+                                .iter()
+                                .find(|node| node.id == target_id)
+                                .and_then(|node| node.parent.clone())
+                        } else {
+                            overview
+                                .tabs
+                                .iter()
+                                .find(|tab| tab.id == target_id)
+                                .and_then(|tab| tab.project.clone())
+                                .or_else(|| {
+                                    overview
+                                        .missions
+                                        .iter()
+                                        .find(|mission| mission.id == target_id)
+                                        .and_then(|mission| mission.project.clone())
+                                })
+                        }
+                    };
+                    (find_parent(mission_node_id), find_parent(tab_node_id))
+                })
+                .unwrap_or((None, None))
+        } else {
+            let nodes = &self.app_store.read(cx).nodes;
+            let mission_parent = nodes
+                .iter()
+                .find(|node| node.id == mission_node_id)
+                .and_then(|node| node.parent_id.clone());
+            let tab_parent = nodes
+                .iter()
+                .find(|node| node.id == tab_node_id)
+                .and_then(|node| node.parent_id.clone());
+            (mission_parent, tab_parent)
+        };
         if mission_parent == tab_parent {
             super::link::DropHint::Link(chat_label)
-        } else if let Some(project) = self.parent_project_name(tab_parent, cx) {
-            super::link::DropHint::MoveAndLinkProject(project)
+        } else if let Some(project) = index.parent_project_name(tab_parent.as_deref()) {
+            super::link::DropHint::MoveAndLinkProject(project.to_owned())
         } else {
             super::link::DropHint::MoveAndLinkRecents
         }

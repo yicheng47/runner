@@ -418,7 +418,6 @@ impl Sidebar {
                         .get(&project_id)
                         .cloned()
                         .flatten(),
-                    local: None,
                 };
                 if let Some(shell) = this.shell.upgrade() {
                     shell.update(cx, |root, cx| {
@@ -495,7 +494,6 @@ impl Sidebar {
                 id: project_id.to_owned(),
                 name: name.to_owned(),
                 cwd,
-                local: None,
             },
             MenuOrigin::Pointer(gpui::point(px(120.), px(160.))),
             window,

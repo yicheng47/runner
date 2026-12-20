@@ -1,49 +1,57 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use runner_core::companion::{SidebarNode, SidebarNodeKind};
+use runner_core::companion::{Overview, SidebarNode, SidebarNodeKind};
 #[cfg(test)]
 use runner_core::protocol::node::NodeRow;
 use runner_core::protocol::node::NodeType;
 
-#[derive(Debug, PartialEq, Eq)]
+use super::projection_index::SidebarNodeRef;
+
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SidebarTree {
     pub(crate) pinned: Vec<SidebarNode>,
     pub(crate) projects: Vec<SidebarNode>,
     leaves: Vec<SidebarNode>,
+    root_leaf_indices: Vec<usize>,
+    project_leaf_indices: HashMap<String, Vec<usize>>,
 }
 
 impl SidebarTree {
     #[cfg(test)]
-    pub(crate) fn from_local(
-        nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
-    ) -> Self {
+    pub(crate) fn from_local(nodes: &[impl SidebarNodeRef]) -> Self {
         Self::from_local_with_pinned(nodes, true)
     }
 
     pub(crate) fn from_local_with_pinned(
-        nodes: &[impl Clone + Into<crate::surfaces::front_page::model::SidebarNodeDisplay>],
+        nodes: &[impl SidebarNodeRef],
         pinned_section: bool,
     ) -> Self {
         Self::new_with_pinned(
             nodes
                 .iter()
-                .cloned()
-                .map(Into::into)
-                .map(
-                    |node: crate::surfaces::front_page::model::SidebarNodeDisplay| SidebarNode {
-                        kind: match node.node_type {
-                            NodeType::Project => SidebarNodeKind::Project,
-                            NodeType::Tab => SidebarNodeKind::Tab,
-                            NodeType::Mission => SidebarNodeKind::Mission,
-                        },
-                        id: node.id.clone(),
-                        parent: node.parent_id.clone(),
-                        position: node.position,
-                        pinned_position: node.pinned_position,
+                .map(|node| SidebarNode {
+                    kind: match node.sidebar_node_type() {
+                        NodeType::Project => SidebarNodeKind::Project,
+                        NodeType::Tab => SidebarNodeKind::Tab,
+                        NodeType::Mission => SidebarNodeKind::Mission,
                     },
-                )
+                    id: node.sidebar_node_id().to_owned(),
+                    parent: node.sidebar_parent_id().map(str::to_owned),
+                    position: node.sidebar_position(),
+                    pinned_position: node.sidebar_pinned_position(),
+                })
                 .collect(),
+            pinned_section,
+        )
+    }
+
+    pub(crate) fn from_remote_overview_with_pinned(
+        overview: &Overview,
+        pinned_section: bool,
+    ) -> Self {
+        Self::new_with_pinned(
+            crate::surfaces::remote_client::sidebar_nodes(overview),
             pinned_section,
         )
     }
@@ -58,9 +66,12 @@ impl SidebarTree {
             pinned: Vec::new(),
             projects: Vec::new(),
             leaves: Vec::new(),
+            root_leaf_indices: Vec::new(),
+            project_leaf_indices: HashMap::new(),
         };
-        for node in nodes {
-            match node.kind {
+        for mut node in nodes {
+            node.kind = node.kind.effective();
+            match &node.kind {
                 SidebarNodeKind::Project if node.parent.is_none() => tree.projects.push(node),
                 SidebarNodeKind::Tab | SidebarNodeKind::Mission => {
                     if pinned_section && node.pinned_position.is_some() {
@@ -85,6 +96,16 @@ impl SidebarTree {
                 )
             });
         }
+        for (index, leaf) in tree.leaves.iter().enumerate() {
+            match leaf.parent.as_ref() {
+                Some(parent) => tree
+                    .project_leaf_indices
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(index),
+                None => tree.root_leaf_indices.push(index),
+            }
+        }
         tree
     }
 
@@ -92,9 +113,19 @@ impl SidebarTree {
         &'a self,
         parent: Option<&'a str>,
     ) -> impl Iterator<Item = &'a SidebarNode> {
-        self.leaves
-            .iter()
-            .filter(move |node| node.parent.as_deref() == parent)
+        let indices: &'a [usize] = match parent {
+            Some(parent) => self
+                .project_leaf_indices
+                .get(parent)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            None => self.root_leaf_indices.as_slice(),
+        };
+        indices.iter().map(|&index| {
+            #[cfg(test)]
+            super::projection_index::metrics::record_lookup_visit();
+            &self.leaves[index]
+        })
     }
 }
 

@@ -206,7 +206,10 @@ impl Sidebar {
             .contains_key(computer)
     }
 
-    pub(super) fn remote_overview(&self, cx: &App) -> Option<runner_core::companion::Overview> {
+    pub(super) fn remote_overview_ref<'a>(
+        &self,
+        cx: &'a App,
+    ) -> Option<&'a runner_core::companion::Overview> {
         let crate::surfaces::front_page::FrontPageTarget::Remote { computer, .. } =
             &self.front_page.target
         else {
@@ -218,14 +221,22 @@ impl Sidebar {
             .read(cx)
             .overviews
             .get(computer)
-            .cloned()
+    }
+
+    pub(super) fn remote_overview(&self, cx: &App) -> Option<runner_core::companion::Overview> {
+        let overview = self.remote_overview_ref(cx)?;
+        #[cfg(test)]
+        super::projection_index::metrics::record_remote_overview_clone();
+        Some(overview.clone())
     }
 
     pub(crate) fn source_nodes(&self, cx: &App) -> Vec<NodeRow> {
+        #[cfg(test)]
+        super::projection_index::metrics::record_source_nodes_copy();
         if self.front_page.is_remote() {
-            self.remote_overview(cx)
+            self.remote_overview_ref(cx)
                 .map(|overview| {
-                    crate::surfaces::remote_client::sidebar_nodes(&overview)
+                    crate::surfaces::remote_client::sidebar_nodes(overview)
                         .into_iter()
                         .map(Into::into)
                         .collect()
@@ -243,12 +254,14 @@ impl Sidebar {
     }
 
     pub(super) fn source_projects(&self, cx: &App) -> Vec<ProjectDisplay> {
+        #[cfg(test)]
+        super::projection_index::metrics::record_source_projects_copy();
         if self.front_page.is_remote() {
-            self.remote_overview(cx)
+            self.remote_overview_ref(cx)
                 .map(|overview| {
                     overview
                         .projects
-                        .into_iter()
+                        .iter()
                         .map(|project| {
                             let cwd = self
                                 .remote_project_paths
@@ -256,10 +269,9 @@ impl Sidebar {
                                 .cloned()
                                 .flatten();
                             ProjectDisplay {
-                                id: project.id,
-                                name: project.name,
+                                id: project.id.clone(),
+                                name: project.name.clone(),
                                 cwd,
-                                local: None,
                             }
                         })
                         .collect()
@@ -277,12 +289,16 @@ impl Sidebar {
     }
 
     pub(super) fn remote_rows(&self, cx: &App) -> Vec<SidebarRow> {
-        let Some(overview) = self.remote_overview(cx) else {
+        let Some(overview) = self.remote_overview_ref(cx) else {
             return Vec::new();
         };
-        self.source_nodes(cx)
-            .into_iter()
-            .filter_map(|node| match node.node_type {
+        let missions_by_id: HashMap<&str, &runner_core::companion::Mission> = overview
+            .missions
+            .iter()
+            .map(|mission| (mission.id.as_str(), mission))
+            .collect();
+        let build_row = |node: NodeRow| -> Option<SidebarRow> {
+            match node.node_type {
                 NodeType::Tab => {
                     let layout = self.remote_layouts.get(&node.id)?.clone();
                     let members = layout
@@ -312,10 +328,9 @@ impl Sidebar {
                     })
                 }
                 NodeType::Mission => {
-                    let mission = overview
-                        .missions
-                        .iter()
-                        .find(|mission| mission.id == node.id)?;
+                    #[cfg(test)]
+                    super::projection_index::metrics::record_lookup_visit();
+                    let mission = missions_by_id.get(node.id.as_str()).copied()?;
                     let mut statuses = mission
                         .members
                         .iter()
@@ -396,8 +411,45 @@ impl Sidebar {
                     })
                 }
                 NodeType::Project => None,
-            })
-            .collect()
+            }
+        };
+        if let Some(nodes) = &overview.sidebar {
+            nodes
+                .iter()
+                .filter(|node| {
+                    node.kind.effective() != runner_core::companion::SidebarNodeKind::Project
+                })
+                .filter_map(|node| build_row(NodeRow::from(node.clone())))
+                .collect()
+        } else {
+            let mut rows = Vec::with_capacity(overview.tabs.len() + overview.missions.len());
+            for (position, tab) in overview.tabs.iter().enumerate() {
+                let node = NodeRow::from(runner_core::companion::SidebarNode {
+                    kind: runner_core::companion::SidebarNodeKind::Tab,
+                    id: tab.id.clone(),
+                    parent: tab.project.clone(),
+                    position: position as i64,
+                    pinned_position: tab.pinned.then_some(position as i64),
+                });
+                if let Some(row) = build_row(node) {
+                    rows.push(row);
+                }
+            }
+            for (position, mission) in overview.missions.iter().enumerate() {
+                let position = (overview.tabs.len() + position) as i64;
+                let node = NodeRow::from(runner_core::companion::SidebarNode {
+                    kind: runner_core::companion::SidebarNodeKind::Mission,
+                    id: mission.id.clone(),
+                    parent: mission.project.clone(),
+                    position,
+                    pinned_position: mission.pinned.then_some(position),
+                });
+                if let Some(row) = build_row(node) {
+                    rows.push(row);
+                }
+            }
+            rows
+        }
     }
 
     #[cfg(test)]
@@ -421,7 +473,7 @@ impl Sidebar {
         cx: &App,
     ) -> Option<runner_core::protocol::AgentStatus> {
         if self.front_page.is_remote() {
-            self.remote_overview(cx)?
+            self.remote_overview_ref(cx)?
                 .sessions
                 .get(id)
                 .map(|session| crate::surfaces::remote_client::model::agent_status(&session.status))
@@ -455,7 +507,7 @@ impl Sidebar {
                         .is_some_and(|session| session.native_fork)
             }
             SidebarMenuAction::ArchiveTab { session_ids, .. } => {
-                let shells = self.remote_overview(cx).is_some_and(|overview| {
+                let shells = self.remote_overview_ref(cx).is_some_and(|overview| {
                     session_ids.iter().any(|id| {
                         overview.sessions.get(id).is_some_and(|session| {
                             session.kind == runner_core::companion::SessionKind::Shell

@@ -12,7 +12,8 @@ use runner_core::protocol::files::WorktreeKind;
 use runner_core::protocol::project::ProjectRow;
 use runner_core::protocol::worktree::WorktreeCheckout;
 
-use super::{node_project_id, MissionSummary, NodeRow, SessionDisplay, Sidebar};
+use super::projection_index::SidebarProjectionIndex;
+use super::{MissionSummary, NodeRow, SessionDisplay, Sidebar};
 use crate::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,30 +437,45 @@ fn missing_branch_label(branch: Option<&str>, top: &Path, cwd: Option<&str>) -> 
 }
 
 impl Sidebar {
+    #[cfg(test)]
     pub(super) fn tab_location(
         &self,
         node: &NodeRow,
         members: &[SessionDisplay],
         cx: &App,
     ) -> RowLocation {
-        self.tab_location_with_live_title(node, members, |id| self.live_title(id, cx), cx)
+        let index = self.projection_index(cx);
+        self.tab_location_in(node, members, &index, cx)
     }
 
-    pub(super) fn tab_location_with_live_title(
+    pub(super) fn tab_location_in(
+        &self,
+        node: &NodeRow,
+        members: &[SessionDisplay],
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> RowLocation {
+        self.tab_location_with_live_title_in(node, members, |id| self.live_title(id, cx), index, cx)
+    }
+
+    pub(super) fn tab_location_with_live_title_in(
         &self,
         node: &NodeRow,
         members: &[SessionDisplay],
         live_title: impl Fn(&str) -> Option<String>,
+        index: &SidebarProjectionIndex,
         cx: &App,
     ) -> RowLocation {
         let store = self.app_store.read(cx);
-        let fallback_project = members.iter().find_map(|member| member.project_id.clone());
-        let project_id = node_project_id(&self.source_nodes(cx), node).or(fallback_project);
-        let projects = self.source_projects(cx);
-        let project = project_for_id(&projects, project_id.as_deref());
+        let fallback_project = members
+            .iter()
+            .find_map(|member| member.project_id.as_deref());
+        let project_id = index.node_project_id(node).or(fallback_project);
+        let project = project_id.and_then(|id| index.project_row(id));
         let remote = self.remote_computer_id();
         let clients = remote.map(|_| store.remote_clients.read(cx));
-        let (mode, home) = location_mode_and_home(remote, clients, store);
+        let mode = index.location_mode();
+        let home = index.home_dir();
         let pane_labels = members
             .iter()
             .map(|member| member.label(live_title(&member.session_id).as_deref()))
@@ -477,9 +493,10 @@ impl Sidebar {
                         )
                         .map(|entry| &entry.checkout),
                     (None, _) => member.cwd.as_deref().and_then(|cwd| {
-                        store.worktree_checkout_for(
+                        index.local_worktree_checkout_for(
+                            store,
                             cwd,
-                            project_id.as_deref().or(member.project_id.as_deref()),
+                            project_id.or(member.project_id.as_deref()),
                         )
                     }),
                     (Some(_), None) => None,
@@ -491,11 +508,12 @@ impl Sidebar {
                 }
             })
             .collect::<Vec<_>>();
-        resolve_row_location_with_resolver(project.as_ref(), &panes, home, mode, |path| {
+        resolve_row_location_with_resolver(project, &panes, home, mode, |path| {
             store.resolve_cached_checkout_path(path)
         })
     }
 
+    #[cfg(test)]
     pub(super) fn role_chat_tooltip(
         &self,
         node: &NodeRow,
@@ -503,16 +521,26 @@ impl Sidebar {
         location: &RowLocation,
         cx: &App,
     ) -> Option<String> {
-        let store = self.app_store.read(cx);
-        let fallback_project = members.iter().find_map(|member| member.project_id.clone());
-        let project_id = node_project_id(&self.source_nodes(cx), node).or(fallback_project);
-        let projects = self.source_projects(cx);
-        let project_name = project_for_id(&projects, project_id.as_deref())
-            .map(|project| project.name)
+        let index = self.projection_index(cx);
+        self.role_chat_tooltip_in(node, members, location, &index)
+    }
+
+    pub(super) fn role_chat_tooltip_in(
+        &self,
+        node: &NodeRow,
+        members: &[SessionDisplay],
+        location: &RowLocation,
+        index: &SidebarProjectionIndex,
+    ) -> Option<String> {
+        let fallback_project = members
+            .iter()
+            .find_map(|member| member.project_id.as_deref());
+        let project_id = index.node_project_id(node).or(fallback_project);
+        let project_name = project_id
+            .and_then(|id| index.project_row(id))
+            .map(|project| project.name.as_str())
             .filter(|name| !name.trim().is_empty());
-        let remote = self.remote_computer_id();
-        let clients = remote.map(|_| store.remote_clients.read(cx));
-        let (_, home) = location_mode_and_home(remote, clients, store);
+        let home = index.home_dir();
         let cwd = members
             .iter()
             .find_map(|member| member.cwd.as_deref())
@@ -539,7 +567,7 @@ impl Sidebar {
             parts.push(runtime);
         }
         if let Some(project) = project_name {
-            parts.push(project);
+            parts.push(project.to_owned());
         }
         if let Some(branch) = branch {
             parts.push(branch.to_owned());
@@ -554,6 +582,7 @@ impl Sidebar {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn mission_location(
         &self,
         node: &NodeRow,
@@ -561,15 +590,28 @@ impl Sidebar {
         project_id_hint: Option<&str>,
         cx: &App,
     ) -> RowLocation {
+        let index = self.projection_index(cx);
+        self.mission_location_in(node, summary, project_id_hint, &index, cx)
+    }
+
+    pub(super) fn mission_location_in(
+        &self,
+        node: &NodeRow,
+        summary: &MissionSummary,
+        project_id_hint: Option<&str>,
+        index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> RowLocation {
         let store = self.app_store.read(cx);
-        let project_id = node_project_id(&self.source_nodes(cx), node)
-            .or_else(|| project_id_hint.map(str::to_owned))
-            .or_else(|| summary.mission.project_id.clone());
-        let projects = self.source_projects(cx);
-        let project = project_for_id(&projects, project_id.as_deref());
+        let project_id = index
+            .node_project_id(node)
+            .or(project_id_hint)
+            .or(summary.mission.project_id.as_deref());
+        let project = project_id.and_then(|id| index.project_row(id));
         let remote = self.remote_computer_id();
         let clients = remote.map(|_| store.remote_clients.read(cx));
-        let (mode, home) = location_mode_and_home(remote, clients, store);
+        let mode = index.location_mode();
+        let home = index.home_dir();
         let checkout = match (remote, clients) {
             (Some(computer), Some(clients)) => clients
                 .remote_mission_checkout(
@@ -582,7 +624,7 @@ impl Sidebar {
                 .mission
                 .cwd
                 .as_deref()
-                .and_then(|cwd| store.worktree_checkout_for(cwd, project_id.as_deref())),
+                .and_then(|cwd| index.local_worktree_checkout_for(store, cwd, project_id)),
             (Some(_), None) => None,
         };
         let pane = PaneLocationInput {
@@ -590,28 +632,13 @@ impl Sidebar {
             cwd: summary.mission.cwd.as_deref(),
             checkout,
         };
-        resolve_row_location_with_resolver(project.as_ref(), &[pane], home, mode, |path| {
+        resolve_row_location_with_resolver(project, &[pane], home, mode, |path| {
             store.resolve_cached_checkout_path(path)
         })
     }
 }
 
-fn project_for_id(
-    projects: &[crate::surfaces::front_page::model::ProjectDisplay],
-    project_id: Option<&str>,
-) -> Option<ProjectRow> {
-    let id = project_id?;
-    let project = projects.iter().find(|project| project.id == id)?;
-    Some(project.local.clone().unwrap_or_else(|| ProjectRow {
-        id: project.id.clone(),
-        name: project.name.clone(),
-        cwd: project.cwd.clone(),
-        position: 0,
-        created_at: String::new(),
-    }))
-}
-
-fn location_mode_and_home<'a>(
+pub(super) fn location_mode_and_home<'a>(
     remote: Option<&str>,
     clients: Option<&crate::surfaces::remote_client::model::ClientState>,
     store: &'a crate::app_store::AppStore,

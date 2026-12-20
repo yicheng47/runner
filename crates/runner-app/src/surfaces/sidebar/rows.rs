@@ -606,6 +606,7 @@ impl Sidebar {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn projected_projects_rows_for_tabs(
         &self,
         tabs: &TabSet,
