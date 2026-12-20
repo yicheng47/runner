@@ -182,7 +182,7 @@ pub enum DeviceKind {
 impl DeviceKind {
     pub fn from_client(client: &str) -> Self {
         match client {
-            "ios" => Self::Phone,
+            "ios" | "android" => Self::Phone,
             "runner" => Self::Computer,
             _ => Self::Unknown,
         }
@@ -211,8 +211,9 @@ mod tests {
     #[test]
     fn client_names_map_to_kinds_and_anything_else_is_unknown() {
         assert_eq!(DeviceKind::from_client("ios"), DeviceKind::Phone);
+        assert_eq!(DeviceKind::from_client("android"), DeviceKind::Phone);
         assert_eq!(DeviceKind::from_client("runner"), DeviceKind::Computer);
-        for client in ["", "iOS", "android", "test", "runner "] {
+        for client in ["", "iOS", "Android", "test", "runner "] {
             assert_eq!(DeviceKind::from_client(client), DeviceKind::Unknown);
         }
     }
