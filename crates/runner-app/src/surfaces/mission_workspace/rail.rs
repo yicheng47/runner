@@ -920,8 +920,16 @@ impl MissionWorkspace {
                 || self.archiving
                 || self.slot_actions.contains(&session_id)
                 || self.transitions.contains_key(&session_id);
+            let unavailable = session.unsupported_launch_definition_version.is_some();
             let available_controls = slot_controls(session.session.status)
                 .into_iter()
+                .filter(|action| {
+                    !(unavailable
+                        && matches!(
+                            action,
+                            SessionControlKind::Resume | SessionControlKind::Restart
+                        ))
+                })
                 .filter(|action| {
                     self.remote_supports(&[match action {
                         SessionControlKind::Stop => "stop",

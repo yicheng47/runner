@@ -34,6 +34,11 @@ pub struct SessionRow {
     /// Execution target pinned at creation (`Native` or `Wsl2 { distro, user }`).
     #[serde(default, skip_serializing_if = "ExecutionTarget::is_native")]
     pub execution_target: ExecutionTarget,
+    /// Set when `launch_definition_json` uses a newer schema version that this
+    /// build cannot decode; the slot is shown read-only and cannot be resumed
+    /// or restarted until Runner is upgraded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_launch_definition_version: Option<u32>,
 }
 
 /// One row per direct-chat *session* in the sidebar SESSION tray. Each
@@ -192,6 +197,20 @@ pub struct StartDirectSessionArgs {
     /// When omitted, inherits the runtime's configured preference in Settings → Agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_target: Option<TargetOverride>,
+}
+
+impl DaemonClient {
+    pub fn start_chat(
+        &self,
+        args: StartDirectSessionArgs,
+    ) -> Result<StartDirectSessionOutput, ClientError> {
+        // An older daemon would silently ignore `execution_target` on the legacy request.
+        if args.execution_target.is_none() {
+            self.session_start_chat(args)
+        } else {
+            self.session_start_chat_with_target(args)
+        }
+    }
 }
 
 /// Maximum formatted byte length returned by `runner session capture`.

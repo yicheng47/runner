@@ -106,7 +106,11 @@ pub(crate) fn status_list_with_wsl(
         crate::runtimes::claude_code::accounts::sharing::config_env(pool, shell_env.vars.clone());
     let overrides = db::runtime_overrides(pool)?;
     let launch_options = db::runtime_launch_options(pool)?;
-    let execution_preferences = db::runtime_execution_preferences(pool)?;
+    let execution_preferences = if cfg!(windows) {
+        db::runtime_execution_preferences(pool)?
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let path = direct_chat_path(&shell_env);
     let mut tools = std::collections::HashMap::new();
     let mut find_tool = |tool: &'static str| {
@@ -234,7 +238,7 @@ pub(crate) fn status_list_with_wsl(
                     .map(str::to_owned)
             });
             let wsl_supported = runner_core::wsl_paths::wsl_v1_supported(runtime.name);
-            let execution_preference = if wsl_supported {
+            let execution_preference = if cfg!(windows) && wsl_supported {
                 execution_preferences
                     .get(runtime.name.key())
                     .copied()

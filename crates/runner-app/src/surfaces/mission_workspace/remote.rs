@@ -819,6 +819,7 @@ pub(super) fn members_from_overview(
                     Some(false) => crate::surfaces::front_page::model::SlotResumability::Fresh,
                     None => crate::surfaces::front_page::model::SlotResumability::Unknown,
                 },
+                unsupported_launch_definition_version: None,
             }
         })
         .collect()

@@ -49,6 +49,7 @@ pub fn list_for_mission(
             lead: false,
             agent_session_key: row.agent_session_key,
             execution_target: row.execution_target,
+            unsupported_launch_definition_version: row.unsupported_launch_definition_version,
         })
         .collect();
     let mission = super::mission::get(conn, mission_id)?;

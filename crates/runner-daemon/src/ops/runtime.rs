@@ -232,10 +232,15 @@ pub fn runtime_set_execution_preference(
     runtime: Runtime,
     preference: runner_core::wsl_paths::ExecutionPreference,
 ) -> Result<RuntimeStatusResponse> {
-    if !preference.is_native() && !runner_core::wsl_paths::wsl_v1_supported(runtime) {
-        return Err(Error::msg(format!(
-            "{runtime} does not support WSL2 execution yet."
-        )));
+    if !preference.is_native() {
+        if !cfg!(windows) {
+            return Err(Error::msg("WSL2 execution is only supported on Windows."));
+        }
+        if !runner_core::wsl_paths::wsl_v1_supported(runtime) {
+            return Err(Error::msg(format!(
+                "{runtime} does not support WSL2 execution yet."
+            )));
+        }
     }
     crate::db::set_runtime_execution_preference(&state.db, runtime, preference)?;
     state

@@ -144,6 +144,15 @@ fn find_project_in_snapshot(
     if projects.is_empty() {
         return Ok(None);
     }
+    if runner_core::app_paths::is_wsl_unc_lexical(cwd) {
+        let bound: Vec<&ProjectRow> = projects.iter().filter(|p| p.cwd.is_some()).collect();
+        return Ok(runner_core::protocol::project::deepest_folder_of(
+            bound.iter().map(|p| p.cwd.as_deref().unwrap()),
+            cwd,
+            false,
+        )
+        .map(|i| bound[i].id.clone()));
+    }
     let Some(files) = files else {
         let bound: Vec<&ProjectRow> = projects.iter().filter(|p| p.cwd.is_some()).collect();
         return Ok(runner_core::protocol::project::deepest_folder_of(
@@ -155,13 +164,17 @@ fn find_project_in_snapshot(
     };
     let target = std::path::Path::new(cwd);
     let owned = target.to_path_buf();
-    let resolved_target = files
-        .path_lookup
-        .run(target, move |_| Ok(owned.canonicalize().ok()))?;
+    let resolved_target = files.path_lookup.run(target, move |_| {
+        #[cfg(any(test, feature = "test-support"))]
+        runner_core::app_paths::test_hooks::record_fs_syscall("find_project_in_snapshot", &owned);
+        Ok(owned.canonicalize().ok())
+    })?;
 
     // Deduplicate only exact stored path strings so case-sensitive directories
     // on Windows (where the gate's admission key ASCII-folds) never share a
     // canonicalized result across distinct spellings.
+    // Skip saved WSL UNC projects when matching a native path so inferring a
+    // native folder never probes `\\wsl.localhost\...` and wakes a stopped distro.
     let mut unique_paths: Vec<std::path::PathBuf> = Vec::new();
     let mut path_to_probe: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::new();
@@ -169,6 +182,9 @@ fn find_project_in_snapshot(
         .iter()
         .map(|project| {
             let project_cwd = project.cwd.as_deref()?;
+            if runner_core::app_paths::is_wsl_unc_lexical(project_cwd) {
+                return None;
+            }
             let probe_idx = *path_to_probe.entry(project_cwd).or_insert_with(|| {
                 let idx = unique_paths.len();
                 unique_paths.push(std::path::PathBuf::from(project_cwd));
@@ -184,7 +200,14 @@ fn find_project_in_snapshot(
             &unique_paths,
             None,
             MAX_CONCURRENT_PROJECT_PROBES,
-            |folder, _| Ok(folder.canonicalize().ok()),
+            |folder, _| {
+                #[cfg(any(test, feature = "test-support"))]
+                runner_core::app_paths::test_hooks::record_fs_syscall(
+                    "find_project_in_snapshot",
+                    folder,
+                );
+                Ok(folder.canonicalize().ok())
+            },
         )
         .into_iter()
         .map(|res| res.ok().flatten())
@@ -195,6 +218,9 @@ fn find_project_in_snapshot(
         .enumerate()
         .filter_map(|(idx, project)| {
             let project_cwd = project.cwd.as_deref()?;
+            if runner_core::app_paths::is_wsl_unc_lexical(project_cwd) {
+                return None;
+            }
             let folder = std::path::Path::new(project_cwd);
             let resolved_folder =
                 project_probe_idx[idx].and_then(|probe_idx| resolved_folders[probe_idx].as_deref());
@@ -1336,5 +1362,81 @@ mod client_tests {
 
         assert_eq!(listed, vec![created.clone()]);
         assert_eq!(fetched, created);
+    }
+
+    #[test]
+    fn infer_project_for_native_cwd_skips_saved_wsl_project_without_unc_probes() {
+        use runner_core::protocol::project::ProjectScope;
+        let handler = test_core();
+        handler.wsl.set_test_running_distros(Some(&[]));
+        let temp = tempfile::tempdir().unwrap();
+        let native_root = temp.path().join("native-repo");
+        let native_sub = native_root.join("src");
+        std::fs::create_dir_all(&native_sub).unwrap();
+
+        let conn = handler.db.get().unwrap();
+        let wsl_project = repo::project::create(
+            &conn,
+            "WSL Repo",
+            Some(r"\\wsl.localhost\Ubuntu\home\alice\repo"),
+        )
+        .unwrap();
+        let wsl_upper = repo::project::create(
+            &conn,
+            "WSL Upper",
+            Some(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\Foo"),
+        )
+        .unwrap();
+        let native_project =
+            repo::project::create(&conn, "Native Repo", Some(&native_root.to_string_lossy()))
+                .unwrap();
+        let projects = repo::project::list(&conn).unwrap();
+        drop(conn);
+
+        // Picking or inferring a native folder with a saved stopped WSL project
+        // must never touch `\\wsl.localhost\Ubuntu` while still resolving the native project.
+        let (inferred_native, _) = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+            std::path::Path::new(r"\\wsl.localhost\Ubuntu"),
+            || {
+                project::resolve_scope_from_projects(
+                    &projects,
+                    Some(&handler.files),
+                    &ProjectScope::Infer,
+                    Some(native_sub.to_string_lossy().into_owned()),
+                )
+                .unwrap()
+            },
+        );
+        assert_eq!(inferred_native.as_deref(), Some(native_project.id.as_str()));
+
+        // Inferring a WSL path uses pure lexical matching (case-sensitive Linux suffix,
+        // case-insensitive server/distro) with zero FS probes under the stopped distro.
+        let (inferred_lower, _) = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+            std::path::Path::new(r"\\wsl.localhost\Ubuntu"),
+            || {
+                project::resolve_scope_from_projects(
+                    &projects,
+                    Some(&handler.files),
+                    &ProjectScope::Infer,
+                    Some(r"\\wsl$\UBUNTU\home\alice\repo\.worktrees\foo\src".into()),
+                )
+                .unwrap()
+            },
+        );
+        assert_eq!(inferred_lower.as_deref(), Some(wsl_project.id.as_str()));
+
+        let (inferred_upper, _) = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+            std::path::Path::new(r"\\wsl.localhost\Ubuntu"),
+            || {
+                project::resolve_scope_from_projects(
+                    &projects,
+                    Some(&handler.files),
+                    &ProjectScope::Infer,
+                    Some(r"\\wsl$\ubuntu\home\alice\repo\.worktrees\Foo\src".into()),
+                )
+                .unwrap()
+            },
+        );
+        assert_eq!(inferred_upper.as_deref(), Some(wsl_upper.id.as_str()));
     }
 }

@@ -421,6 +421,16 @@ impl Watch {
         BTreeMap<String, Option<super::WslPathStamp>>,
         BTreeMap<String, Option<super::WslPathStamp>>,
     ) {
+        self.snapshot_wsl_stamps_with_lru_key(super::wsl_lru_key(&self.root).as_deref())
+    }
+
+    fn snapshot_wsl_stamps_with_lru_key(
+        &self,
+        lru_key: Option<&Path>,
+    ) -> (
+        BTreeMap<String, Option<super::WslPathStamp>>,
+        BTreeMap<String, Option<super::WslPathStamp>>,
+    ) {
         let mut stamps = BTreeMap::new();
         let mut lru_baselines = BTreeMap::new();
         stamps.insert(String::new(), super::wsl_path_stamp(&self.root));
@@ -464,13 +474,14 @@ impl Watch {
                 super::wsl_path_stamp(&repo.common_dir.join("reftable/tables.list")),
             );
         }
-        let lru_key = super::wsl_lru_key(&self.root);
-        let lru_entries: Vec<(String, Option<super::WslPathStamp>)> = self
-            .wsl_lru
-            .lock()
-            .unwrap()
-            .get(&lru_key)
-            .map(|queue| queue.iter().cloned().collect())
+        let lru_entries: Vec<(String, Option<super::WslPathStamp>)> = lru_key
+            .and_then(|lru_key| {
+                self.wsl_lru
+                    .lock()
+                    .unwrap()
+                    .get(lru_key)
+                    .map(|queue| queue.iter().cloned().collect())
+            })
             .unwrap_or_default();
         for (rel, baseline) in lru_entries {
             if rel.is_empty() {
@@ -483,7 +494,14 @@ impl Watch {
     }
 
     fn poll_wsl_stamps(&mut self) -> (Vec<String>, Vec<String>, bool) {
-        let (next, lru_baselines) = self.snapshot_wsl_stamps();
+        self.poll_wsl_stamps_with_lru_key(super::wsl_lru_key(&self.root).as_deref())
+    }
+
+    fn poll_wsl_stamps_with_lru_key(
+        &mut self,
+        lru_key: Option<&Path>,
+    ) -> (Vec<String>, Vec<String>, bool) {
+        let (next, lru_baselines) = self.snapshot_wsl_stamps_with_lru_key(lru_key);
         let mut folders = BTreeSet::new();
         let mut paths = BTreeSet::new();
         let mut git_meta_changed = false;
@@ -978,9 +996,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut watch = test_watch(dir.path());
         let name = "__git_index";
+        // Native roots never populate the WSL LRU (MF-1).
         super::super::record_wsl_lru_entry(&watch.wsl_lru, dir.path(), name, None);
+        assert!(watch.wsl_lru.lock().unwrap().is_empty());
+
+        // Supply a WSL lexical key for the LRU while stamping the tempdir on disk.
+        let wsl_root = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+        super::super::record_wsl_lru_entry(&watch.wsl_lru, wsl_root, name, None);
+        let lru_key = super::super::wsl_lru_key(wsl_root).expect("WSL UNC root yields LRU key");
         std::fs::write(dir.path().join(name), "content").unwrap();
-        let (folders, paths, git_changed) = watch.poll_wsl_stamps();
+        let (folders, paths, git_changed) = watch.poll_wsl_stamps_with_lru_key(Some(&lru_key));
         assert_eq!(folders, [""]);
         assert_eq!(paths, [name]);
         assert!(!git_changed);

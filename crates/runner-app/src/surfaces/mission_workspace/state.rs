@@ -535,12 +535,8 @@ impl MissionWorkspace {
         self.generation == generation && self.mission_id.as_deref() == Some(mission_id)
     }
 
-    pub(super) fn all_sessions_live(&self) -> bool {
-        !self.members().is_empty()
-            && self
-                .members()
-                .iter()
-                .all(|session| session.session.status == SessionStatus::Running)
+    pub(super) fn any_resumable_stopped_session(&self) -> bool {
+        !super::resumable_stopped_session_ids(&self.members()).is_empty()
     }
 
     pub(super) fn any_session_live(&self) -> bool {

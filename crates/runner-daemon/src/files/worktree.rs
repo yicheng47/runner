@@ -3,9 +3,9 @@ use crate::error::{Error, Result};
 use crate::repo;
 use crate::AppCore;
 use runner_core::app_paths::{
-    is_existing_dir, normalize_checkout_path, normalize_checkout_path_lexical,
-    normalized_checkout_starts_with, path_contains_parent_dir, same_checkout_path,
-    same_normalized_checkout_path,
+    checkout_path_lookup_key, is_existing_dir, normalize_checkout_path,
+    normalize_checkout_path_lexical, normalized_checkout_starts_with, path_contains_parent_dir,
+    same_checkout_path, same_normalized_checkout_path,
 };
 use runner_core::protocol::files::{WorktreeEntry, WorktreeKind};
 use runner_core::protocol::worktree::{
@@ -641,6 +641,17 @@ fn detect_missing_worktree(
     detect_missing_worktree_with_hint(git, cwd, || Ok(project_cwd_hint.map(Path::to_path_buf)))
 }
 
+fn same_wsl_scope(a: &Path, b: &Path) -> bool {
+    match (
+        runner_core::wsl_paths::parse_wsl_unc(&a.to_string_lossy()),
+        runner_core::wsl_paths::parse_wsl_unc(&b.to_string_lossy()),
+    ) {
+        (None, None) => true,
+        (Some(ua), Some(ub)) => ua.distro.eq_ignore_ascii_case(&ub.distro),
+        _ => false,
+    }
+}
+
 fn detect_missing_worktree_with_hint(
     git: &Git,
     cwd: &Path,
@@ -670,6 +681,10 @@ fn detect_missing_worktree_with_hint(
     }
 
     if let Some(hint) = resolve_hint()? {
+        // Never stat or pass a hint on a different filesystem/distro through `cwd`'s Git backend (#988 SF-14).
+        if !same_wsl_scope(cwd, &hint) {
+            return Ok(None);
+        }
         let norm_cwd = normalize_checkout_path(cwd);
         if let Some(ctx) = ignore_non_timeout(repo_context(git, &hint))? {
             if let Some(entry) = ctx.entries.iter().find(|entry| {
@@ -713,7 +728,7 @@ fn resolve_worktree_target<'a>(
         return Some(by_branch);
     }
     let raw = Path::new(trimmed);
-    if raw.is_absolute() {
+    if raw.is_absolute() || runner_core::wsl_paths::parse_wsl_unc(trimmed).is_some() {
         let candidate = normalize_checkout_path(raw);
         return entries
             .iter()
@@ -1002,7 +1017,7 @@ impl FilesService {
     }
 
     fn repo_lock(&self, main_checkout: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
-        let key = normalize_checkout_path(main_checkout);
+        let key = checkout_path_lookup_key(main_checkout);
         let mut locks = self
             .worktree_locks
             .lock()
@@ -1217,6 +1232,11 @@ impl FilesService {
         branch: &str,
         base: Option<&str>,
     ) -> Result<WorktreeCreated> {
+        if let Some(distro) = self.stopped_wsl_distro(dir) {
+            return Err(Error::wsl(format!(
+                "WSL2 distribution `{distro}` is stopped. Wake WSL2 to create worktrees."
+            )));
+        }
         let git = require_git(self, dir)?;
         let initial_ctx = repo_context(&git, dir)?;
         validate_branch_name(&git, &initial_ctx.main_checkout, branch)?;
@@ -1350,6 +1370,14 @@ impl FilesService {
         dir: &Path,
         target: &str,
     ) -> Result<WorktreeRemoved> {
+        if let Some(distro) = self
+            .stopped_wsl_distro(dir)
+            .or_else(|| self.stopped_wsl_distro(Path::new(target)))
+        {
+            return Err(Error::wsl(format!(
+                "WSL2 distribution `{distro}` is stopped. Wake WSL2 to remove worktrees."
+            )));
+        }
         let _gate = self.worktree_gate.write();
         let git = require_git(self, dir)?;
         let initial_ctx = repo_context(&git, dir)?;
@@ -1365,6 +1393,14 @@ impl FilesService {
         dir: &Path,
         target: &str,
     ) -> Result<WorktreeRemoved> {
+        if let Some(distro) = self
+            .stopped_wsl_distro(dir)
+            .or_else(|| self.stopped_wsl_distro(Path::new(target)))
+        {
+            return Err(Error::wsl(format!(
+                "WSL2 distribution `{distro}` is stopped. Wake WSL2 to remove worktrees."
+            )));
+        }
         // Lock order: worktree_gate -> repo_lock -> db pool, matching start/unarchive paths.
         let _gate = self.worktree_gate.write();
         let git = require_git(self, dir)?;
@@ -1394,9 +1430,20 @@ impl FilesService {
                 "expected branch or detached commit is required",
             ));
         }
-        if !expected_main_checkout.is_absolute()
+        if let Some(distro) = self
+            .stopped_wsl_distro(expected_main_checkout)
+            .or_else(|| self.stopped_wsl_distro(expected_path))
+        {
+            return Err(Error::wsl(format!(
+                "WSL2 distribution `{distro}` is stopped. Wake WSL2 to remove worktrees."
+            )));
+        }
+        let is_abs_or_wsl = |p: &Path| {
+            p.is_absolute() || runner_core::wsl_paths::parse_wsl_unc(&p.to_string_lossy()).is_some()
+        };
+        if !is_abs_or_wsl(expected_main_checkout)
             || path_contains_parent_dir(expected_main_checkout)
-            || !expected_path.is_absolute()
+            || !is_abs_or_wsl(expected_path)
             || path_contains_parent_dir(expected_path)
         {
             return Err(Error::worktree(
@@ -1616,7 +1663,7 @@ impl FilesService {
         #[cfg(test)]
         self.worktree_gate.fire_before_git_remove();
 
-        let path_str = norm_path.to_string_lossy().into_owned();
+        let path_str = git.path_arg_for_git(&norm_path);
         if let Err(error) = run_git_checked(
             &git,
             &ctx.main_checkout,
@@ -1709,6 +1756,7 @@ impl FilesService {
             return Ok(WorktreeCheckout::Plain { missing: false });
         }
         let git_lookup = self.git_lookup();
+        let wsl = self.wsl();
         let cwd_owned = cwd.to_path_buf();
         self.path_lookup
             .run_with_deadline(cwd, deadline, move |budget| {
@@ -1718,7 +1766,18 @@ impl FilesService {
                         op_deadline.saturating_duration_since(std::time::Instant::now()),
                     )
                 });
-                Self::worktree_checkout_state_inner(git.as_ref(), &cwd_owned, resolve_hint)
+                Self::worktree_checkout_state_inner(git.as_ref(), &cwd_owned, || {
+                    let Some(hint) = resolve_hint()? else {
+                        return Ok(None);
+                    };
+                    if !same_wsl_scope(&cwd_owned, &hint)
+                        || runner_core::wsl_paths::parse_wsl_unc(&hint.to_string_lossy())
+                            .is_some_and(|unc| !wsl.is_distro_running(&unc.distro))
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(hint))
+                })
             })
     }
 
@@ -1841,9 +1900,11 @@ impl FilesService {
         if self.stopped_wsl_distro(cwd).is_some() {
             return Ok(None);
         }
+        let hint_owned = project_cwd_hint
+            .filter(|hint| same_wsl_scope(cwd, hint) && self.stopped_wsl_distro(hint).is_none())
+            .map(Path::to_path_buf);
         let git_lookup = self.git_lookup();
         let cwd_owned = cwd.to_path_buf();
-        let hint_owned = project_cwd_hint.map(Path::to_path_buf);
         self.path_lookup.run(cwd, move |budget| {
             let op_deadline = std::time::Instant::now() + budget;
             if is_existing_dir(&cwd_owned) {
@@ -1972,7 +2033,10 @@ impl FilesService {
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> Result<bool> {
-        let Some(git) = self.git() else {
+        if self.stopped_wsl_distro(cwd).is_some() {
+            return Ok(false);
+        }
+        let Some(git) = self.git_for(cwd) else {
             return Ok(false);
         };
         if is_existing_dir(cwd) {
@@ -1996,6 +2060,7 @@ impl FilesService {
             }
         }
         if let Some(hint) = project_cwd_hint
+            .filter(|hint| same_wsl_scope(cwd, hint) && self.stopped_wsl_distro(hint).is_none())
             && let Some(ctx) = ignore_non_timeout(repo_context(&git, hint))?
         {
             let norm_cwd = normalize_checkout_path(cwd);
@@ -2018,7 +2083,12 @@ impl FilesService {
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> Result<Option<PathBuf>> {
-        if self.worktree_checkout_exists_again(cwd, project_cwd_hint)? {
+        if self.stopped_wsl_distro(cwd).is_some() {
+            return Ok(None);
+        }
+        let scoped_hint = project_cwd_hint
+            .filter(|hint| same_wsl_scope(cwd, hint) && self.stopped_wsl_distro(hint).is_none());
+        if self.worktree_checkout_exists_again(cwd, scoped_hint)? {
             return Err(Error::worktree(
                 WorktreeError::checkout_reappeared(),
                 "worktree checkout exists again; resume normally",
@@ -2027,12 +2097,12 @@ impl FilesService {
         if is_existing_dir(cwd) {
             return Ok(None);
         }
-        let Some(git) = self.git() else {
+        let Some(git) = self.git_for(cwd) else {
             return Ok(None);
         };
 
         let (target, missing_root) = if let Some(info) =
-            detect_missing_worktree(&git, cwd, project_cwd_hint)?
+            detect_missing_worktree(&git, cwd, scoped_hint)?
         {
             let live_roots: Vec<PathBuf> = git
                 .worktrees(&info.main_checkout)?
@@ -2049,7 +2119,7 @@ impl FilesService {
                 )),
                 Some(info.worktree_root),
             )
-        } else if let Some(hint) = project_cwd_hint {
+        } else if let Some(hint) = scoped_hint {
             match repo_context(&git, hint) {
                 Ok(ctx) => {
                     let live_roots: Vec<PathBuf> = ctx
@@ -2100,7 +2170,7 @@ impl FilesService {
         if target.is_some()
             && (is_existing_dir(cwd)
                 || missing_root.as_deref().is_some_and(is_existing_dir)
-                || self.worktree_checkout_exists_again(cwd, project_cwd_hint)?)
+                || self.worktree_checkout_exists_again(cwd, scoped_hint)?)
         {
             return Err(Error::worktree(
                 WorktreeError::checkout_reappeared(),
@@ -2119,6 +2189,8 @@ impl FilesService {
         if self.stopped_wsl_distro(cwd).is_some() {
             return Ok(None);
         }
+        let scoped_hint = project_cwd_hint
+            .filter(|hint| same_wsl_scope(cwd, hint) && self.stopped_wsl_distro(hint).is_none());
         let Some(git) = self.git_for(cwd) else {
             return Ok(None);
         };
@@ -2142,7 +2214,7 @@ impl FilesService {
             )));
         }
 
-        if let Some(info) = detect_missing_worktree(&git, cwd, project_cwd_hint)? {
+        if let Some(info) = detect_missing_worktree(&git, cwd, scoped_hint)? {
             return Ok(Some(main_checkout_with_subfolder(
                 &info.main_checkout,
                 cwd,
@@ -2150,7 +2222,7 @@ impl FilesService {
             )));
         }
 
-        if let Some(hint) = project_cwd_hint {
+        if let Some(hint) = scoped_hint {
             if let Ok(ctx) = repo_context(&git, hint) {
                 let norm_cwd = normalize_checkout_path(cwd);
                 if !normalized_checkout_starts_with(&norm_cwd, &ctx.main_checkout) {
@@ -2304,4 +2376,157 @@ pub(crate) fn resolve_worktree_base_dir<'a>(
                 "cannot create a worktree without a folder or project repository",
             )
         })
+}
+
+#[cfg(test)]
+mod wsl_worktree_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_worktree_target_keeps_wsl_linux_suffix_case_sensitive() {
+        let main = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+        let upper = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\Foo");
+        let lower = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\foo");
+        let entries = vec![
+            WorktreeEntry {
+                path: main.clone(),
+                kind: WorktreeKind::Main,
+                branch: Some("main".into()),
+                commit: Some("aaaaaaa".into()),
+                locked: false,
+                prunable: false,
+                uncommitted: None,
+            },
+            WorktreeEntry {
+                path: upper.clone(),
+                kind: WorktreeKind::Linked,
+                branch: Some("feat/Foo".into()),
+                commit: Some("bbbbbbb".into()),
+                locked: false,
+                prunable: false,
+                uncommitted: None,
+            },
+            WorktreeEntry {
+                path: lower.clone(),
+                kind: WorktreeKind::Linked,
+                branch: Some("feat/foo".into()),
+                commit: Some("ccccccc".into()),
+                locked: false,
+                prunable: false,
+                uncommitted: None,
+            },
+        ];
+
+        // Removing lowercase `.worktrees/foo` by absolute WSL UNC path must not match `Foo`.
+        let matched_lower = resolve_worktree_target(
+            &entries,
+            &main,
+            &main,
+            r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\foo",
+        )
+        .expect("matches lowercase foo");
+        assert_eq!(matched_lower.path, lower);
+
+        // Legacy `\\wsl$\UBUNTU` server/distro casing folds while Linux suffix stays exact.
+        let matched_lower_alias = resolve_worktree_target(
+            &entries,
+            &main,
+            &main,
+            r"\\wsl$\UBUNTU\home\alice\repo\.worktrees\foo",
+        )
+        .expect("matches lowercase foo via legacy alias");
+        assert_eq!(matched_lower_alias.path, lower);
+
+        let matched_upper = resolve_worktree_target(
+            &entries,
+            &main,
+            &main,
+            r"\\wsl$\ubuntu\home\alice\repo\.worktrees\Foo",
+        )
+        .expect("matches uppercase Foo");
+        assert_eq!(matched_upper.path, upper);
+
+        // Relative target also distinguishes `Foo` from `foo`.
+        let matched_rel_lower =
+            resolve_worktree_target(&entries, &main, &main, ".worktrees/foo").unwrap();
+        assert_eq!(matched_rel_lower.path, lower);
+    }
+
+    #[test]
+    fn worktree_checkout_state_with_hint_skips_stopped_wsl_hint_without_fs_syscalls() {
+        let core = crate::test_support::test_core();
+        core.wsl.set_test_running_distros(Some(&[]));
+        let temp = tempfile::tempdir().unwrap();
+        let missing_native = temp.path().join("missing-worktree");
+        let stopped_wsl_hint = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+
+        let checkout = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+            Path::new(r"\\wsl.localhost\Ubuntu"),
+            || {
+                core.files
+                    .worktree_checkout_state(&missing_native, Some(&stopped_wsl_hint))
+                    .expect("missing native cwd with stopped WSL hint must succeed")
+            },
+        );
+        assert_eq!(checkout, WorktreeCheckout::Plain { missing: true });
+
+        let fallback = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+            Path::new(r"\\wsl.localhost\Ubuntu"),
+            || {
+                core.files
+                    .resolve_main_checkout_fallback(&missing_native, Some(&stopped_wsl_hint))
+                    .expect("resolve_main_checkout_fallback must ignore stopped WSL hint")
+            },
+        );
+        assert_eq!(fallback, None);
+    }
+
+    #[test]
+    fn worktree_create_and_remove_guard_stopped_wsl_distro_before_worktree_gate() {
+        let core = crate::test_support::test_core();
+        core.wsl.set_test_running_distros(Some(&[]));
+        let stopped_repo = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+
+        let create_err = core
+            .files
+            .worktree_create(&stopped_repo, "feat/test", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            create_err.contains("Ubuntu") && create_err.contains("stopped"),
+            "{create_err}"
+        );
+
+        // Hold `worktree_gate.read()` to prove `worktree_remove_from_pool` and
+        // `worktree_remove_verified_from_pool` reject a stopped WSL distro BEFORE
+        // attempting to acquire `worktree_gate.write()`.
+        let _read_guard = core.files.worktree_gate().read();
+
+        let remove_err = core
+            .files
+            .worktree_remove_from_pool(&core.db, &stopped_repo, "feat/test")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            remove_err.contains("Ubuntu") && remove_err.contains("stopped"),
+            "{remove_err}"
+        );
+
+        let verified_err = core
+            .files
+            .worktree_remove_verified_from_pool(
+                &core.db,
+                &stopped_repo,
+                &PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\feat-test"),
+                Some("feat/test"),
+                None,
+                |_| None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            verified_err.contains("Ubuntu") && verified_err.contains("stopped"),
+            "{verified_err}"
+        );
+    }
 }

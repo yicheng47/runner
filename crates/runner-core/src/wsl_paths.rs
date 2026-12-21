@@ -295,7 +295,14 @@ pub fn windows_drive_to_linux(raw: &str, automount_root: &str) -> Option<String>
 /// Normalize drive paths for `wslpath -u`. Use `wsl.exe --exec` to pass this
 /// argument literally, including spaces and shell metacharacters.
 pub fn windows_path_for_wslpath(raw: &str) -> String {
-    raw.replace('\\', "/")
+    let normalized = if let Some(after) = strip_prefix_ascii_case(raw, r"\\?\UNC\") {
+        format!(r"\\{after}")
+    } else if let Some(after) = strip_prefix_ascii_case(raw, r"\\?\") {
+        after.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    normalized.replace('\\', "/")
 }
 
 /// Converts a Linux automount path (`/mnt/d/work/my repo` or `/d/work` when
@@ -571,7 +578,15 @@ mod tests {
         assert_eq!(windows_path_for_wslpath(r"C:\"), "C:/");
         assert_eq!(
             windows_path_for_wslpath(r"\\?\C:\Users\alice"),
-            "//?/C:/Users/alice"
+            "C:/Users/alice"
+        );
+        assert_eq!(
+            windows_path_for_wslpath(r"\\?\UNC\server\share\dir"),
+            "//server/share/dir"
+        );
+        assert_eq!(
+            windows_path_for_wslpath(r"\\?\unc\wsl.localhost\Ubuntu\home\alice"),
+            "//wsl.localhost/Ubuntu/home/alice"
         );
     }
 

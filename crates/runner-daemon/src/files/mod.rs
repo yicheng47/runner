@@ -186,14 +186,14 @@ pub(crate) type WslWatchedLru =
 /// Canonical lexical key for `WslWatchedLru` so trailing slashes, distro casing,
 /// or legacy `\\wsl$\` vs `\\wsl.localhost\` variants all map to the same root
 /// across platforms while preserving case-sensitive Linux paths.
-pub(crate) fn wsl_lru_key(root: &Path) -> PathBuf {
-    if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy()) {
-        return PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(
-            &unc.distro.to_ascii_lowercase(),
-            &unc.linux_path,
-        ));
-    }
-    runner_core::app_paths::normalize_checkout_path(root)
+///
+/// Returns `None` for non-WSL roots without touching the filesystem (#988 MF-1).
+pub(crate) fn wsl_lru_key(root: &Path) -> Option<PathBuf> {
+    let unc = runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy())?;
+    Some(PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(
+        &unc.distro.to_ascii_lowercase(),
+        &unc.linux_path,
+    )))
 }
 
 /// Records a relative path access against a watched WSL2 root along with its
@@ -205,8 +205,10 @@ fn record_wsl_lru_entry(
     relative: &str,
     baseline: Option<WslPathStamp>,
 ) {
+    let Some(key) = wsl_lru_key(root) else {
+        return;
+    };
     let trimmed = relative.trim_matches('/');
-    let key = wsl_lru_key(root);
     let mut map = lru.lock().unwrap();
     let queue = map.entry(key).or_default();
     if let Some(pos) = queue.iter().position(|(existing, _)| existing == trimmed) {
@@ -650,8 +652,11 @@ impl FilesService {
         }
         if watched.subscribers.is_empty() {
             watches.remove(root);
-            let key = wsl_lru_key(root);
-            if !watches.keys().any(|other| wsl_lru_key(other) == key) {
+            if let Some(key) = wsl_lru_key(root)
+                && !watches
+                    .keys()
+                    .any(|other| wsl_lru_key(other).as_ref() == Some(&key))
+            {
                 self.wsl_watched_lru.lock().unwrap().remove(&key);
             }
         }
@@ -664,14 +669,16 @@ impl FilesService {
         watches.retain(|root, watched| {
             watched.subscribers.remove(&client);
             let keep = !watched.subscribers.is_empty();
-            if !keep {
-                removed.push(wsl_lru_key(root));
+            if !keep && let Some(key) = wsl_lru_key(root) {
+                removed.push(key);
             }
             keep
         });
         if !removed.is_empty() {
-            let active_keys: std::collections::HashSet<PathBuf> =
-                watches.keys().map(|other| wsl_lru_key(other)).collect();
+            let active_keys: std::collections::HashSet<PathBuf> = watches
+                .keys()
+                .filter_map(|other| wsl_lru_key(other))
+                .collect();
             drop(watches);
             let mut lru = self.wsl_watched_lru.lock().unwrap();
             for key in removed {
@@ -883,7 +890,7 @@ pub fn root(core: &crate::AppCore, subject: &FilesSubject) -> Result<FilesRootOu
 }
 
 /// Explicitly wakes a stopped WSL2 distribution backing `subject`'s root and
-/// resolves it (#988). Full pre-P9NP stopped handling is completed in Step 3.
+/// resolves it (#988).
 pub fn root_wake(core: &crate::AppCore, subject: &FilesSubject) -> Result<FilesRootOutcome> {
     let (saved, own) = subject_dirs(&*core.db.get()?, subject)?;
     for candidate in saved.iter().chain(own.iter()) {

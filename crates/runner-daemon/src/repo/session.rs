@@ -1198,6 +1198,7 @@ pub struct MissionSessionRow {
     pub agent_effort: Option<String>,
     pub lead: bool,
     pub execution_target: ExecutionTarget,
+    pub unsupported_launch_definition_version: Option<u32>,
 }
 
 fn session_from_row_db(row: SessionRowDb) -> rusqlite::Result<Session> {
@@ -1260,6 +1261,7 @@ pub fn list_for_mission(
         let agent_session_key = db_row.agent_session_key.clone();
         let live_title = db_row.live_title.clone();
         let execution_target = db_row.execution_target();
+        let unsupported_launch_definition_version = db_row.unsupported_launch_definition_version;
         let agent_model = known_launch_setting(
             db_row
                 .launch_definition
@@ -1282,6 +1284,7 @@ pub fn list_for_mission(
             agent_effort,
             lead,
             execution_target,
+            unsupported_launch_definition_version,
         })
     })?;
     rows.collect()
@@ -2758,6 +2761,139 @@ mod launch_definition_tests {
         assert!(
             err.contains("unsupported launch definition version: 99"),
             "{err}"
+        );
+
+        // Guarded writes (`set_launch`, `set_live_agent_session_key`) refuse to
+        // overwrite a future-version row and leave its raw JSON + key intact (#988 SF-19).
+        let future_raw = r#"{"version":99,"future_only_field":true}"#;
+        let started_str = future.started_at.unwrap().to_rfc3339();
+        conn.execute(
+            "UPDATE sessions SET agent_session_key = 'saved-key-99', started_at = ?1 WHERE id = 'future-chat'",
+            [&started_str],
+        )
+        .unwrap();
+        let err = set_launch(
+            &conn,
+            "future-chat",
+            "codex",
+            &crate::test_support::session_definition("codex", "codex"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unsupported schema version 99"), "{err}");
+
+        let err = set_live_agent_session_key(&conn, "future-chat", Some("new-key"), &started_str)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unsupported launch definition version: 99"),
+            "{err}"
+        );
+        let (stored_json, stored_key): (String, Option<String>) = conn
+            .query_row(
+                "SELECT launch_definition_json, agent_session_key FROM sessions WHERE id = 'future-chat'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_json, future_raw);
+        assert_eq!(stored_key.as_deref(), Some("saved-key-99"));
+
+        // Archived direct list also tolerates and preserves the unsupported flag.
+        conn.execute(
+            "UPDATE sessions SET archived_at = ?1 WHERE id = 'future-chat'",
+            [chrono::Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+        let archived = list_archived_direct(&conn).unwrap();
+        let archived_future = archived.iter().find(|r| r.row.id == "future-chat").unwrap();
+        assert_eq!(
+            archived_future.row.unsupported_launch_definition_version,
+            Some(99)
+        );
+        assert_eq!(
+            archived_future.row.agent_session_key.as_deref(),
+            Some("saved-key-99")
+        );
+
+        // Local mission list (`list_for_mission`) and roster list (`roster_rows_for_mission`)
+        // tolerate mixed known + future rows and propagate `unsupported_launch_definition_version`.
+        let now_str = "2026-04-22T00:00:00Z";
+        conn.execute(
+            "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+             VALUES ('r-future', 'coder', 'Coder', 'codex', 'codex', ?1, ?1)",
+            [now_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO crews (id, name, created_at, updated_at) VALUES ('c-future', 'Crew', ?1, ?1)",
+            [now_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO slots (id, crew_id, role_id, slot_handle, lead, position, added_at)
+             VALUES ('sl-ok', 'c-future', 'r-future', 'coder-1', 0, 0, ?1),
+                    ('sl-future', 'c-future', 'r-future', 'coder-2', 0, 1, ?1)",
+            [now_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO missions (id, crew_id, title, goal_override, cwd, status, started_at)
+             VALUES ('m-future', 'c-future', 'Future Mission', 'goal', '/tmp', 'stopped', ?1)",
+            [now_str],
+        )
+        .unwrap();
+
+        let mut ok_member = SessionRowDb::new_running("m-slot-ok".into());
+        ok_member.mission_id = Some("m-future".into());
+        ok_member.role_id = Some("r-future".into());
+        ok_member.slot_id = Some("sl-ok".into());
+        ok_member.status = SessionStatus::Stopped;
+        ok_member.agent_runtime = Some("codex".into());
+        ok_member.agent_session_key = Some("ok-key".into());
+        ok_member.launch_definition =
+            Some(crate::test_support::session_definition("codex", "codex"));
+        insert(&conn, &ok_member).unwrap();
+
+        let mut future_member = SessionRowDb::new_running("m-slot-future".into());
+        future_member.mission_id = Some("m-future".into());
+        future_member.role_id = Some("r-future".into());
+        future_member.slot_id = Some("sl-future".into());
+        future_member.status = SessionStatus::Stopped;
+        future_member.agent_runtime = Some("codex".into());
+        future_member.agent_session_key = Some("future-key".into());
+        insert(&conn, &future_member).unwrap();
+        conn.execute(
+            "UPDATE sessions SET launch_definition_json = ?1 WHERE id = 'm-slot-future'",
+            [future_raw],
+        )
+        .unwrap();
+
+        let mission_rows = list_for_mission(&conn, "m-future").unwrap();
+        assert_eq!(mission_rows.len(), 2);
+        let ok_out = mission_rows
+            .iter()
+            .find(|r| r.session.id == "m-slot-ok")
+            .unwrap();
+        assert_eq!(ok_out.unsupported_launch_definition_version, None);
+        assert_eq!(ok_out.agent_session_key.as_deref(), Some("ok-key"));
+
+        let future_out = mission_rows
+            .iter()
+            .find(|r| r.session.id == "m-slot-future")
+            .unwrap();
+        assert_eq!(future_out.unsupported_launch_definition_version, Some(99));
+        assert_eq!(future_out.agent_session_key.as_deref(), Some("future-key"));
+
+        let roster_rows = roster_rows_for_mission(&conn, "m-future").unwrap();
+        assert_eq!(roster_rows.len(), 2);
+        let roster_future = roster_rows
+            .iter()
+            .find(|r| r.id == "m-slot-future")
+            .unwrap();
+        assert_eq!(
+            roster_future.unsupported_launch_definition_version,
+            Some(99)
         );
     }
 }

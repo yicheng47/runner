@@ -1598,7 +1598,10 @@ fn wsl_watched_lru_caps_at_128_and_evicts_least_recently_accessed() {
     let lru: super::WslWatchedLru = Default::default();
     let root = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo");
     let alias = PathBuf::from(r"\\wsl$\UBUNTU\home\alice\repo\");
-    assert_eq!(super::wsl_lru_key(&root), super::wsl_lru_key(&alias));
+    let native = PathBuf::from("/tmp/native-repo");
+    assert_eq!(super::wsl_lru_key(&native), None);
+    let key = super::wsl_lru_key(&root).expect("WSL UNC root produces lexical key");
+    assert_eq!(Some(key.clone()), super::wsl_lru_key(&alias));
     for i in 0..140 {
         super::record_wsl_lru_entry(&lru, &root, &format!("src/file_{i}.rs"), None);
     }
@@ -1607,10 +1610,32 @@ fn wsl_watched_lru_caps_at_128_and_evicts_least_recently_accessed() {
     super::record_wsl_lru_entry(&lru, &root, "src/new_file.rs", None);
 
     let guard = lru.lock().unwrap();
-    let entries = guard.get(&super::wsl_lru_key(&root)).unwrap();
+    let entries = guard.get(&key).unwrap();
     assert_eq!(entries.len(), super::WSL_WATCH_LRU_LIMIT);
     assert!(entries.iter().any(|(p, _)| p == "src/file_12.rs"));
     assert!(entries.iter().any(|(p, _)| p == "src/new_file.rs"));
     assert!(!entries.iter().any(|(p, _)| p == "src/file_0.rs"));
     assert!(!entries.iter().any(|(p, _)| p == "src/file_13.rs"));
+}
+
+#[test]
+fn unwatch_and_client_gone_on_native_roots_perform_zero_fs_syscalls() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let core = crate::test_support::test_core();
+
+    core.files.watch(1, dir_a.path().to_path_buf()).unwrap();
+    core.files.watch(2, dir_b.path().to_path_buf()).unwrap();
+    let watched_a = core
+        .files
+        .watched_roots()
+        .into_iter()
+        .find(|p| p.ends_with(dir_a.path().file_name().unwrap()))
+        .unwrap();
+
+    runner_core::app_paths::test_hooks::assert_no_fs_syscalls(|| {
+        core.files.unwatch(1, &watched_a);
+        core.files.client_gone(2);
+    });
+    assert!(core.files.watched_roots().is_empty());
 }

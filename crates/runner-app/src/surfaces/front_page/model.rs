@@ -638,6 +638,9 @@ pub(crate) enum SlotResumability {
     Saved,
     Fresh,
     Unknown,
+    /// Row was persisted by a newer Runner version (`launch_definition_json.version > 2`)
+    /// and cannot be resumed or restarted by this build (#988 SF-19).
+    Unavailable,
 }
 
 #[derive(Clone)]
@@ -650,6 +653,7 @@ pub(crate) struct MissionMemberDisplay {
     pub(crate) live_title: Option<String>,
     pub(crate) agent_session_key: Option<String>,
     pub(crate) resumability: SlotResumability,
+    pub(crate) unsupported_launch_definition_version: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -675,11 +679,14 @@ impl From<&runner_core::protocol::session::SessionRow> for MissionMemberDisplay 
             agent_effort: row.agent_effort.clone(),
             live_title: row.live_title.clone(),
             agent_session_key: row.agent_session_key.clone(),
-            resumability: if row.agent_session_key.is_some() {
+            resumability: if row.unsupported_launch_definition_version.is_some() {
+                SlotResumability::Unavailable
+            } else if row.agent_session_key.is_some() {
                 SlotResumability::Saved
             } else {
                 SlotResumability::Fresh
             },
+            unsupported_launch_definition_version: row.unsupported_launch_definition_version,
         }
     }
 }

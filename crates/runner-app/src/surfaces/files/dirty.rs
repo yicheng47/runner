@@ -449,7 +449,7 @@ impl DirtyTracker {
         let git_changed = self.is_git != next_is_git;
         self.is_git = next_is_git;
         let same_watched = match (self.watched.as_deref(), root.as_ref()) {
-            (Some(a), Some((b, _))) => runner_core::app_paths::same_checkout_path(a, b),
+            (Some(a), Some((b, _))) => runner_core::app_paths::same_normalized_checkout_path(a, b),
             (None, None) => true,
             _ => false,
         };
@@ -520,7 +520,7 @@ impl DirtyTracker {
                 if self
                     .watched
                     .as_deref()
-                    .is_some_and(|w| runner_core::app_paths::same_checkout_path(w, root))
+                    .is_some_and(|w| runner_core::app_paths::same_normalized_checkout_path(w, root))
                 {
                     if self.watched_wsl_stopped {
                         if let Some((subject, _, _)) = self.key.clone() {
@@ -537,11 +537,9 @@ impl DirtyTracker {
                 }
             }
             FilesEvent::Changed(changed) => {
-                if self
-                    .watched
-                    .as_deref()
-                    .is_some_and(|w| runner_core::app_paths::same_checkout_path(w, &changed.root))
-                {
+                if self.watched.as_deref().is_some_and(|w| {
+                    runner_core::app_paths::same_normalized_checkout_path(w, &changed.root)
+                }) {
                     let is_wsl_root =
                         runner_core::wsl_paths::parse_wsl_unc(&changed.root.to_string_lossy())
                             .is_some();
@@ -574,5 +572,73 @@ impl DirtyTracker {
             }
             FilesEvent::Viewed(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surfaces::files::tree::PreparedStatus;
+    use runner_core::protocol::files::{FilesChanged, GitStatus};
+
+    #[test]
+    fn dirty_tracker_root_switch_and_events_perform_zero_fs_syscalls_on_native_roots() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let root_a = dir_a.path().to_path_buf();
+        let root_b = dir_b.path().to_path_buf();
+
+        let mut cx = gpui::TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, dir_a.path());
+        cx.update(|cx| cx.set_global(crate::app_store::GlobalAppStore(store.clone())));
+
+        let tracker = cx.new(DirtyTracker::new);
+        tracker.update(&mut cx, |tracker, cx| {
+            tracker.active = true;
+            tracker.watched = Some(root_a.clone());
+
+            runner_core::app_paths::test_hooks::assert_no_fs_syscalls(|| {
+                // Status event for a different native root must compare purely lexically.
+                tracker.on_event(
+                    &FilesEvent::Status {
+                        root: root_b.clone(),
+                        status: PreparedStatus::new(GitStatus {
+                            changed: 3,
+                            ..Default::default()
+                        }),
+                    },
+                    cx,
+                );
+                assert!(!tracker.dirty);
+
+                // Status event for the watched native root updates dirty without touching disk.
+                tracker.on_event(
+                    &FilesEvent::Status {
+                        root: root_a.clone(),
+                        status: PreparedStatus::new(GitStatus {
+                            changed: 2,
+                            ..Default::default()
+                        }),
+                    },
+                    cx,
+                );
+                assert!(tracker.dirty);
+
+                // Changed event for another native root must also perform zero disk calls.
+                tracker.on_event(
+                    &FilesEvent::Changed(FilesChanged {
+                        root: root_b.clone(),
+                        folders: vec![],
+                        paths: vec![],
+                        root_missing: false,
+                    }),
+                    cx,
+                );
+
+                // Switching the watched root between two native roots must not touch disk on GPUI thread.
+                tracker.set_watched_root(Some((root_b.clone(), false)), 0, cx);
+            });
+            assert_eq!(tracker.watched.as_deref(), Some(root_b.as_path()));
+        });
     }
 }

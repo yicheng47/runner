@@ -299,6 +299,7 @@ impl MissionWorkspace {
         let restart = resume.clone();
         let resume_id = session.session.id.clone();
         let restart_id = resume_id.clone();
+        let unavailable = session.unsupported_launch_definition_version.is_some();
         let overlay = SessionOverlay::ended(
             format!("slot-stopped-{resume_id}"),
             description,
@@ -313,7 +314,8 @@ impl MissionWorkspace {
                 })
             },
         )
-        .slot_stopped();
+        .slot_stopped()
+        .actions_visible(!unavailable, !unavailable);
         let overlay = if wsl_interrupted.is_some() {
             overlay.title(crate::i18n::text("wsl.interrupted_title"))
         } else {
@@ -350,6 +352,11 @@ impl MissionWorkspace {
                 mission_paused_description(&self.members(), &[]).to_owned(),
             )
         };
+        let members = self.members();
+        let all_unavailable = !members.is_empty()
+            && members
+                .iter()
+                .all(|member| member.unsupported_launch_definition_version.is_some());
         let root = cx.entity();
         let resume_root = root.clone();
         let archive_root = root;
@@ -364,6 +371,7 @@ impl MissionWorkspace {
             },
         )
         .mission_paused()
+        .actions_visible(!all_unavailable, true)
         .title(title)
         .into_any_element()
     }

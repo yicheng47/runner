@@ -1632,6 +1632,37 @@ fn codex_install_spec_suppresses_launch_without_changing_display_command() {
 }
 
 #[test]
+fn runtime_execution_preference_storage_round_trip() {
+    use runner_core::wsl_paths::ExecutionPreference;
+
+    let state = crate::test_support::test_core();
+    for rt in [
+        Runtime::Codex,
+        Runtime::ClaudeCode,
+        Runtime::Antigravity,
+        Runtime::Pi,
+    ] {
+        crate::db::set_runtime_execution_preference(&state.db, rt, ExecutionPreference::Wsl2)
+            .unwrap();
+    }
+    let stored = crate::db::runtime_execution_preferences(&state.db).unwrap();
+    assert_eq!(stored.get("codex"), Some(&ExecutionPreference::Wsl2));
+    assert_eq!(stored.get("claude-code"), Some(&ExecutionPreference::Wsl2));
+    assert_eq!(stored.get("antigravity"), Some(&ExecutionPreference::Wsl2));
+    assert_eq!(stored.get("pi"), Some(&ExecutionPreference::Wsl2));
+
+    crate::db::set_runtime_execution_preference(
+        &state.db,
+        Runtime::Codex,
+        ExecutionPreference::Native,
+    )
+    .unwrap();
+    let stored = crate::db::runtime_execution_preferences(&state.db).unwrap();
+    assert!(!stored.contains_key("codex"));
+}
+
+#[cfg(windows)]
+#[test]
 fn runtime_execution_preference_persists_for_v1_runtimes_and_rejects_community_runtimes() {
     use runner_core::wsl_paths::ExecutionPreference;
 
@@ -1679,5 +1710,75 @@ fn runtime_execution_preference_persists_for_v1_runtimes_and_rejects_community_r
     assert!(
         saw_change,
         "execution preference change must emit runtime/changed"
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn runtime_execution_preference_rejects_and_ignores_wsl2_off_windows() {
+    use runner_core::wsl_paths::ExecutionPreference;
+
+    let state = crate::test_support::test_core();
+
+    // Setting Wsl2 off Windows is rejected for every runtime.
+    for rt in [
+        Runtime::Codex,
+        Runtime::ClaudeCode,
+        Runtime::Antigravity,
+        Runtime::Pi,
+        Runtime::OpenCode,
+        Runtime::Shell,
+    ] {
+        let err = runtime_set_execution_preference(&state, rt, ExecutionPreference::Wsl2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only supported on Windows"), "{rt}: {err}");
+    }
+
+    // Setting Native remains accepted.
+    let native =
+        runtime_set_execution_preference(&state, Runtime::Codex, ExecutionPreference::Native)
+            .unwrap();
+    assert_eq!(
+        native
+            .runtimes
+            .iter()
+            .find(|r| r.name == Runtime::Codex)
+            .unwrap()
+            .execution_preference,
+        ExecutionPreference::Native
+    );
+
+    // Even if a database copied from Windows contains persisted Wsl2 preferences,
+    // non-Windows status and catalog ignore them so native agents stay usable.
+    crate::db::set_runtime_execution_preference(
+        &state.db,
+        Runtime::Codex,
+        ExecutionPreference::Wsl2,
+    )
+    .unwrap();
+    let status = runtime_status_list(&state).unwrap();
+    let codex = status
+        .runtimes
+        .iter()
+        .find(|r| r.name == Runtime::Codex)
+        .unwrap();
+    assert_eq!(codex.execution_preference, ExecutionPreference::Native);
+
+    // Confirm a detected native Codex stays available in runtime_catalog despite stored Wsl2.
+    let bin = tempfile::tempdir().unwrap();
+    let codex_bin = bin.path().join("codex");
+    std::fs::write(&codex_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    crate::test_support::isolate_runtime_path(&state, Some(bin.path()));
+    let catalog = runtime_catalog(&state).unwrap();
+    let entry = catalog.iter().find(|r| r.name == Runtime::Codex).unwrap();
+    assert!(
+        entry.available,
+        "stored Wsl2 preference must not hide native Codex off Windows"
     );
 }

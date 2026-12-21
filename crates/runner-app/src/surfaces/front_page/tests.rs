@@ -1027,6 +1027,12 @@ fn local_mission_resume_preserves_concurrent_refresh_partial_failure_and_dimensi
         lead: false,
         agent_session_key: None,
         execution_target: Default::default(),
+        unsupported_launch_definition_version: None,
+    };
+    let unsupported_member = |id: &str| {
+        let mut row = member(id, SessionStatus::Stopped);
+        row.unsupported_launch_definition_version = Some(99);
+        row
     };
     let list = || Request::session_list {
         mission_id: "mission".into(),
@@ -1039,18 +1045,21 @@ fn local_mission_resume_preserves_concurrent_refresh_partial_failure_and_dimensi
     };
     let initial = vec![
         member("running", SessionStatus::Running),
+        unsupported_member("unsupported"),
         member("concurrent", SessionStatus::Stopped),
         member("failed", SessionStatus::Stopped),
         member("last", SessionStatus::Stopped),
     ];
     let refreshed = vec![
         member("running", SessionStatus::Running),
+        unsupported_member("unsupported"),
         member("concurrent", SessionStatus::Running),
         member("failed", SessionStatus::Stopped),
         member("last", SessionStatus::Stopped),
     ];
     let final_rows = vec![
         member("running", SessionStatus::Running),
+        unsupported_member("unsupported"),
         member("concurrent", SessionStatus::Running),
         member("failed", SessionStatus::Stopped),
         member("last", SessionStatus::Running),

@@ -306,6 +306,15 @@ impl MissionWorkspace {
         }]) {
             return;
         }
+        if matches!(
+            action,
+            SessionControlKind::Resume | SessionControlKind::Restart
+        ) && self.members().iter().any(|member| {
+            member.session.id == session_id
+                && member.unsupported_launch_definition_version.is_some()
+        }) {
+            return;
+        }
         if action == SessionControlKind::Restart {
             self.open_restart_confirm(session_id, window, cx);
         } else {
@@ -609,6 +618,15 @@ impl MissionWorkspace {
                     .iter()
                     .any(|member| member.session.id == session_id))
         {
+            return;
+        }
+        if matches!(
+            action,
+            SessionControlKind::Resume | SessionControlKind::Restart
+        ) && self.members().iter().any(|member| {
+            member.session.id == session_id
+                && member.unsupported_launch_definition_version.is_some()
+        }) {
             return;
         }
         if self.stopping
@@ -1084,12 +1102,7 @@ impl MissionWorkspace {
         {
             return;
         }
-        let stopped = self
-            .members()
-            .iter()
-            .filter(|session| session.session.status != SessionStatus::Running)
-            .map(|session| session.session.id.clone())
-            .collect::<Vec<_>>();
+        let stopped = super::resumable_stopped_session_ids(&self.members());
         if !remote && stopped.is_empty() {
             return;
         }

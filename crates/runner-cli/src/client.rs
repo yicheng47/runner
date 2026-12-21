@@ -578,7 +578,7 @@ pub fn call_daemon(
             parse::<runner_core::protocol::StartMissionInput>(args)?.into(),
             None,
         )),
-        "mission_add_role" => response(client.mission_add_role(parse(args)?)),
+        "mission_add_role" => response(client.add_mission_role(parse(args)?)),
         "mission_remove_role" => response(client.mission_remove_role(
             &argument::<String>(&args, "mission_id")?,
             &argument::<String>(&args, "handle")?,
@@ -605,7 +605,7 @@ pub fn call_daemon(
         "session_get" => {
             response(client.session_get_with_status(&argument::<String>(&args, "session_id")?))
         }
-        "session_start_direct" => response(client.session_start_chat(parse(args)?)),
+        "session_start_direct" => response(client.start_chat(parse(args)?)),
         "mission_stop" => response(client.mission_stop_impl(argument(&args, "id")?)),
         "mission_archive" => response(client.mission_archive_impl(argument(&args, "id")?)),
         "mission_unarchive" => {
@@ -1104,5 +1104,128 @@ mod remote_tests {
         )
         .unwrap_err();
         assert!(matches!(forged, ClientError::Refused(msg) if msg.contains("caller")));
+    }
+
+    #[test]
+    fn explicit_target_override_uses_distinct_request_rejected_by_pre_988_decoder() {
+        use std::sync::{Arc, Mutex};
+
+        // Mirrors a pre-#988 runnerd wire decoder that only recognizes the legacy
+        // variants and ignores unknown JSON fields inside their payloads.
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(non_camel_case_types, dead_code)]
+        enum Pre988Request {
+            session_start_chat { args: serde_json::Value },
+            mission_add_role { input: serde_json::Value },
+        }
+
+        struct LegacyDecoderTransport {
+            seen_methods: Mutex<Vec<String>>,
+        }
+        impl runner_core::protocol::Transport for LegacyDecoderTransport {
+            fn call(
+                &self,
+                request: runner_core::protocol::Request,
+            ) -> Result<runner_core::protocol::Response, runner_core::protocol::ClientError>
+            {
+                let wire = serde_json::to_string(&request).unwrap();
+                self.seen_methods
+                    .lock()
+                    .unwrap()
+                    .push(request.method_name().to_owned());
+                if serde_json::from_str::<Pre988Request>(&wire).is_err() {
+                    return Err(runner_core::protocol::ClientError::msg(
+                        runner_core::protocol::wire::PROTOCOL_MISMATCH,
+                    ));
+                }
+                match request {
+                    runner_core::protocol::Request::session_start_chat { .. } => {
+                        Ok(runner_core::protocol::Response::session_start_chat(Ok(
+                            runner_core::protocol::session::StartDirectSessionOutput {
+                                session: runner_core::protocol::session::SpawnedSession {
+                                    id: "s1".into(),
+                                    mission_id: None,
+                                    role_id: None,
+                                    handle: "codex".into(),
+                                    pid: None,
+                                },
+                                project_id: None,
+                                cwd: None,
+                            },
+                        )))
+                    }
+                    runner_core::protocol::Request::mission_add_role { .. } => {
+                        Ok(runner_core::protocol::Response::mission_add_role(Ok(
+                            runner_core::protocol::mission::MissionRoleChange {
+                                mission_id: "m1".into(),
+                                handle: "coder".into(),
+                                session_id: "s2".into(),
+                            },
+                        )))
+                    }
+                    other => panic!("unexpected legacy request: {other:?}"),
+                }
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                panic!("no subscription expected");
+            }
+        }
+
+        let transport = Arc::new(LegacyDecoderTransport {
+            seen_methods: Mutex::new(Vec::new()),
+        });
+        let client = DaemonClient::new(transport.clone());
+
+        // Omitted `--target` uses legacy wire ops and succeeds on a pre-#988 daemon.
+        assert!(call_daemon(
+            &client,
+            "session_start_direct",
+            json!({ "runtime": "codex" }),
+        )
+        .is_ok());
+        assert!(call_daemon(
+            &client,
+            "mission_add_role",
+            json!({ "mission_id": "m1", "role_id": "r1" }),
+        )
+        .is_ok());
+
+        // Explicit `--target wsl` (`wsl2`) or `--target native` uses the new wire op and
+        // is rejected by the pre-#988 decoder instead of silently running natively.
+        for target in ["wsl2", "native"] {
+            let chat_err = call_daemon(
+                &client,
+                "session_start_direct",
+                json!({ "runtime": "codex", "execution_target": target }),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(chat_err, ClientError::Refused(ref msg) if msg == runner_core::protocol::wire::PROTOCOL_MISMATCH),
+                "target={target}: {chat_err:?}"
+            );
+
+            let role_err = call_daemon(
+                &client,
+                "mission_add_role",
+                json!({ "mission_id": "m1", "role_id": "r1", "execution_target": target }),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(role_err, ClientError::Refused(ref msg) if msg == runner_core::protocol::wire::PROTOCOL_MISMATCH),
+                "target={target}: {role_err:?}"
+            );
+        }
+
+        assert_eq!(
+            *transport.seen_methods.lock().unwrap(),
+            vec![
+                "session_start_chat",
+                "mission_add_role",
+                "session_start_chat_with_target",
+                "mission_add_role_with_target",
+                "session_start_chat_with_target",
+                "mission_add_role_with_target",
+            ]
+        );
     }
 }
