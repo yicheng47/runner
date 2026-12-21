@@ -55,8 +55,12 @@ impl NativeRoot {
                         ) {
                             this.refresh_agents_live_sessions(cx);
                         }
+                        // Status is rendered from the store snapshot once it arrives.
+                        let status = event.name == "session/status";
                         this.handle_chat_lifecycle_event(event, window, cx);
-                        cx.notify();
+                        if !status {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -530,14 +534,24 @@ impl NativeRoot {
             ),
             _store_subscription: cx.observe_in(&app_store, window, |this, _, window, cx| {
                 this.leave_other_computers_when_signed_out(window, cx);
-                let prev_tab = (this.route == AppRoute::Chat && this.remote_client.is_local())
-                    .then(|| {
-                        this.tabs
-                            .active()
-                            .map(|layout| (layout.id.clone(), layout.all_session_ids()))
-                    })
-                    .flatten();
+                let check_attachments = this
+                    .app_store
+                    .read(cx)
+                    .revisions
+                    .attachment_inputs_changed(this.store_revisions);
+                let prev_tab = (check_attachments
+                    && this.route == AppRoute::Chat
+                    && this.remote_client.is_local())
+                .then(|| {
+                    this.tabs
+                        .active()
+                        .map(|layout| (layout.id.clone(), layout.all_session_ids()))
+                })
+                .flatten();
                 this.handle_app_store_update(cx);
+                if !check_attachments {
+                    return;
+                }
                 if this.route == AppRoute::Chat && this.remote_client.is_local() {
                     let next_tab = this
                         .tabs
@@ -550,9 +564,13 @@ impl NativeRoot {
                         this.ensure_active_chat_detail(cx);
                         cx.notify();
                     } else if let Some((_, ids)) = next_tab.as_ref() {
+                        #[cfg(test)]
+                        crate::render_counts::count_render("scan:chat", cx);
                         let ready_unattached: Vec<String> = ids
                             .iter()
                             .filter(|id| {
+                                #[cfg(test)]
+                                crate::render_counts::count_render("visit:chat", cx);
                                 this.session_entry(id, cx)
                                     .is_some_and(|entry| entry.status == SessionStatus::Running)
                                     && this.app_store.read(cx).bridge.session(id).is_some_and(

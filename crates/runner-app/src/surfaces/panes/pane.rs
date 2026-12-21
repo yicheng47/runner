@@ -19,6 +19,21 @@ impl NativeRoot {
         let grouped = layout.root.leaves().len() > 1;
         let maximized = self.panes.is_pane_maximized(layout, &leaf.id);
         let pane_id = leaf.id.clone();
+        if self.remote_client.is_local() {
+            let status = leaf
+                .session_id
+                .as_ref()
+                .and_then(|id| self.app_store.read(cx).session_statuses.get(id));
+            if self.panes.rendered_statuses.get(&pane_id) != status {
+                if let Some(status) = status {
+                    self.panes
+                        .rendered_statuses
+                        .insert(pane_id.clone(), status.clone());
+                } else {
+                    self.panes.rendered_statuses.remove(&pane_id);
+                }
+            }
+        }
         let pane_id_for_focus = pane_id.clone();
         let entry = leaf
             .session_id

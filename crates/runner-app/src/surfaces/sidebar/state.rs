@@ -125,20 +125,31 @@ impl Sidebar {
     fn handle_store_update(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         crate::render_counts::count_render("wake:sidebar-store", cx);
+        #[cfg(test)]
         if self.front_page.is_remote() {
-            let views = self.app_store.read(cx).settings.sidebar.views.clone();
-            if let Some(remote) = self.remote_settings.as_mut() {
-                if remote.sidebar.views != views {
-                    remote.sidebar.views = views;
-                    remote.sidebar.normalize();
-                }
-            }
-            cx.notify();
-            return;
+            crate::render_counts::count_render("wake:remote-sidebar-store", cx);
         }
         let revisions = self.app_store.read(cx).revisions;
         let previous = self.store_revisions;
         self.store_revisions = revisions;
+        if self.front_page.is_remote() {
+            let mut redraw = revisions.locale != previous.locale
+                || revisions.shell_settings != previous.shell_settings;
+            if revisions.settings != previous.settings
+                && let Some(remote) = self.remote_settings.as_mut()
+            {
+                let views = &self.app_store.read(cx).settings.sidebar.views;
+                if remote.sidebar.views != *views {
+                    remote.sidebar.views.clone_from(views);
+                    remote.sidebar.normalize();
+                    redraw = true;
+                }
+            }
+            if redraw {
+                cx.notify();
+            }
+            return;
+        }
         let titles_changed =
             self.live_titles_changed(revisions.terminal_wake != previous.terminal_wake, cx);
         if revisions.nodes != previous.nodes

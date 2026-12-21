@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use gpui::{px, size, Entity, TestAppContext, VisualTestContext};
 
+use crate::app_settings::{PresetKind, SidebarSelection};
 use crate::render_counts::RenderCounts;
 use crate::{AppRoute, NativeRoot, PaneLayout, SplitOrientation};
 
@@ -661,6 +662,7 @@ fn rapid_raw_shell_osc2_title_updates_do_not_rerender_sibling_panes_or_side_pane
     // 2. Rapid sub-cooldown burst (6 changes in 60 ms) coalesces to at most 2 sidebar repaints
     // (leading edge + trailing edge) and still triggers 0 sibling/side-panel renders.
     counts.0.borrow_mut().clear();
+    let start = std::time::Instant::now();
     for i in 0..6u64 {
         let seq = 20 + i;
         let payload = format!("\x1b]2;burst-{i}\x1b\\");
@@ -675,6 +677,10 @@ fn rapid_raw_shell_osc2_title_updates_do_not_rerender_sibling_panes_or_side_pane
     cx.executor().advance_clock(Duration::from_millis(150));
     cx.run_until_parked();
 
+    counts.report("title_burst", start);
+    counts.assert_no_attachment_scans("title_burst");
+    counts.assert_budget("title_burst", "wake:root-store", 1, 2);
+    counts.assert_budget("title_burst", "project:local", 1, 4);
     let burst = counts.0.borrow().clone();
     for key in [
         "side-panel",
@@ -1162,6 +1168,32 @@ impl UiWorkFixture {
         }
     }
 
+    fn set_checkout(&mut self, path: &std::path::Path, branch: &str) {
+        use runner_core::protocol::{files::WorktreeKind, worktree::WorktreeCheckout};
+        self.store.update(&mut self.cx, |store, cx| {
+            let key = crate::app_store::WorktreeQueryKey {
+                cwd: path.to_string_lossy().into_owned(),
+                project_id: None,
+            };
+            store.worktree_checkouts.insert(
+                key,
+                WorktreeCheckout::Git {
+                    top: path.into(),
+                    main_checkout: path.parent().unwrap().into(),
+                    kind: WorktreeKind::Linked,
+                    managed: true,
+                    branch: Some(branch.into()),
+                    commit: None,
+                    missing: false,
+                    missing_branch: None,
+                    candidate_branches: vec![],
+                },
+            );
+            store.revisions.worktrees += 1;
+            cx.notify();
+        });
+    }
+
     fn wait_for(
         &mut self,
         timeout: Duration,
@@ -1483,19 +1515,12 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
     // Action 2a: Change one session's sidebar status (Idle -> Working via real
     // OSC 7501 program_status on the hidden second-tab agent).
     //
-    // Observed on unchanged code (repeated runs, 1440x900 2-tab fixture):
-    // - wake:root-store=1, wake:sidebar-store=1
-    // - affected row (other_row): view=2, layout=2 (ceiling 1..=2)
-    // - #1770/#1772 excess work: unaffected row (split_row) also re-renders and
-    //   re-lays-out 2 times when sidebar invalidates (ceiling 0..=2)
-    // - #1770/#1773 excess work: NativeRoot::handle_app_store_update calls
-    //   cx.notify() on revisions.activity, invalidating all cached regions so
-    //   shell, side-panel, split:s2, pane:p1, pane:p3, and unrelated visible
-    //   terminals (busy-shell, direct-agent) each render/layout/prepaint/paint
-    //   2 times (ceiling 0..=2). Hidden second-tab terminal stays at 0.
+    // The sidebar redraw still visits its shell and split ancestors.
+    // The cached pane regions and the side panel must stay clean.
     // -------------------------------------------------------------------------
     settle(&mut f.cx, &f.store, &f.counts);
     f.counts.clear();
+    let start = std::time::Instant::now();
     let second_tx = f.runtime.outputs.lock().unwrap()[&f.second_session_id].clone();
     second_tx
         .send(runner_daemon::session::runtime::RuntimeOutput::Stream(
@@ -1518,28 +1543,28 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
         },
     );
     settle(&mut f.cx, &f.store, &f.counts);
+    f.counts.report("hidden_status", start);
+    for key in [
+        "wake:root-store",
+        "wake:sidebar-store",
+        "sidebar",
+        other_row.as_str(),
+        other_row_layout.as_str(),
+    ] {
+        f.counts.assert_budget("sidebar_status_change", key, 1, 1);
+    }
+    for key in [split_row.as_str(), split_row_layout.as_str()] {
+        f.counts.assert_budget("sidebar_status_change", key, 0, 1);
+    }
+    f.counts.assert_no_attachment_scans("sidebar_status_change");
     f.counts
-        .assert_budget("sidebar_status_change", "wake:root-store", 1, 2);
-    f.counts
-        .assert_budget("sidebar_status_change", "wake:sidebar-store", 1, 2);
-    f.counts
-        .assert_budget("sidebar_status_change", "sidebar", 1, 2);
-    // Affected sidebar row must update (observed 2; ceiling 1..=2).
-    f.counts
-        .assert_budget("sidebar_status_change", &other_row, 1, 2);
-    f.counts
-        .assert_budget("sidebar_status_change", &other_row_layout, 1, 2);
-    // Unaffected sidebar row counted separately (observed 2 on unchanged code; #1770/#1772).
-    f.counts
-        .assert_budget("sidebar_status_change", &split_row, 0, 2);
-    f.counts
-        .assert_budget("sidebar_status_change", &split_row_layout, 0, 2);
-    // Unrelated visible views currently invalidated by revisions.activity (observed 2; #1770/#1773).
-    for excess in [
-        "shell",
+        .assert_budget("sidebar_status_change", "project:local", 1, 2);
+    for ancestor in ["shell", split_key.as_str(), split_layout_key.as_str()] {
+        f.counts
+            .assert_budget("sidebar_status_change", ancestor, 0, 1);
+    }
+    for unchanged in [
         "side-panel",
-        split_key.as_str(),
-        split_layout_key.as_str(),
         "pane:p1",
         "layout:pane:p1",
         idle_pane.as_str(),
@@ -1553,8 +1578,7 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
         "terminal:direct-agent",
         "paint:terminal:direct-agent",
     ] {
-        f.counts
-            .assert_budget("sidebar_status_change", excess, 0, 2);
+        f.counts.assert_zero("sidebar_status_change", unchanged);
     }
     // Hidden second-tab terminal receives no paint or layout while off-screen.
     for hidden in [
@@ -1646,13 +1670,14 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
     // session, and verify hidden Split-tab terminals receive zero paints.
     //
     // Observed on unchanged code (repeated runs, 1440x900 2-tab fixture):
-    // - #1770/#1773 excess work: switching tabs runs 4..=5 store wakes and
+    // - Parent: switching tabs ran 4..=5 store wakes and
     //   6..=8 full window/sidebar/pane/terminal renders & layout passes while
     //   async focus/session/activity refreshes land (ceiling: 1..=10 for active
     //   pane/terminal/shell, 1..=9 for sidebar/rows/side-panel, 1..=7 for wakes).
     // - Hidden Split-tab terminals (busy-shell, direct-agent) and split:s2: 0.
     // -------------------------------------------------------------------------
     f.counts.clear();
+    let start = std::time::Instant::now();
     let other_tab_id = f.other_tab_id.clone();
     f.host
         .update(&mut f.cx, |root, window, cx| {
@@ -1683,6 +1708,10 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
         Some(f.second_session_id.as_str()),
         "displayed session must be second-tab agent after switch"
     );
+    f.counts.report("switch_away", start);
+    f.counts.assert_budget("tab_switch_away", "scan:chat", 1, 2);
+    f.counts
+        .assert_budget("tab_switch_away", "visit:chat", 1, 2);
     f.counts
         .assert_row_selected("tab_switch_away", &f.other_tab_id, true);
     f.counts
@@ -1760,12 +1789,13 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
     // sessions and zero paint/layout on hidden Second tab terminal.
     //
     // Observed on unchanged code (repeated runs, 1440x900 2-tab fixture):
-    // - #1770/#1773 excess work: switching back runs 4..=5 store wakes and
+    // - Parent: switching back ran 4..=5 store wakes and
     //   5..=6 full renders/layout passes across visible views (ceiling: 1..=8
     //   renders/layouts, 1..=7 store wakes).
     // - Hidden Second-tab terminal receives 0 views, 0 layouts, 0 prepaints, 0 paints.
     // -------------------------------------------------------------------------
     f.counts.clear();
+    let start = std::time::Instant::now();
     let split_tab_id = f.split_tab_id.clone();
     f.host
         .update(&mut f.cx, |root, window, cx| {
@@ -1814,6 +1844,10 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
         vec![Some("busy-shell".into()), Some("direct-agent".into())],
         "Split tab must display both busy-shell and direct-agent panes"
     );
+    f.counts.report("switch_back", start);
+    f.counts.assert_budget("tab_switch_back", "scan:chat", 1, 2);
+    f.counts
+        .assert_budget("tab_switch_back", "visit:chat", 2, 4);
     f.counts
         .assert_row_selected("tab_switch_back", &f.split_tab_id, true);
     f.counts
@@ -1858,5 +1892,536 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
         second_paint.as_str(),
     ] {
         f.counts.assert_zero("tab_switch_back", hidden);
+    }
+}
+
+#[test]
+fn store_updates_in_two_split_windows() {
+    use runner_core::protocol::status::Activity;
+    let mut f = UiWorkFixture::new();
+    let second = crate::surfaces::remote_client::tests::add_window(
+        &mut f.cx,
+        &f.store,
+        f._temp.path(),
+        "second-split",
+    );
+    second
+        .update(&mut f.cx, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.route = AppRoute::Chat;
+            root.activate_tab(&f.split_tab_id, window, cx);
+        })
+        .unwrap();
+    f.wait_for(Duration::from_secs(5), "second window registration", |f| {
+        f.store.read_with(&f.cx, |s, _| {
+            s.refresh_idle() && s.window_entries.iter().any(|e| e.label == "second-split")
+        })
+    });
+    settle(&mut f.cx, &f.store, &f.counts);
+    for window in [f.host, second] {
+        window
+            .update(&mut f.cx, |root, _, cx| {
+                assert_eq!(root.route, AppRoute::Chat);
+                assert_eq!(root.tabs.active_tab_id(), Some(f.split_tab_id.as_str()));
+                assert_eq!(root.tabs.active().unwrap().session_ids().len(), 2);
+                cx.notify();
+            })
+            .unwrap();
+    }
+    settle(&mut f.cx, &f.store, &f.counts);
+    f.counts.clear();
+    let start = std::time::Instant::now();
+    let hidden_path = f._temp.path().to_owned();
+    f.set_checkout(&hidden_path, "hidden-branch");
+    settle(&mut f.cx, &f.store, &f.counts);
+    f.counts.report("hidden_checkout", start);
+    f.counts.assert_no_attachment_scans("hidden_checkout");
+    f.counts
+        .assert_budget("hidden_checkout", "wake:root-store", 2, 2);
+    f.counts
+        .assert_budget("hidden_checkout", "project:local", 2, 4);
+    for key in [
+        "pane:p1",
+        "pane:p3",
+        "side-panel",
+        "paint:terminal:busy-shell",
+        "paint:terminal:direct-agent",
+    ] {
+        f.counts.assert_zero("hidden_checkout", key);
+    }
+    f.counts
+        .assert_budget("hidden_checkout", "sidebar-branch:hidden-branch", 2, 2);
+    f.counts.clear();
+    let start = std::time::Instant::now();
+    f.store.update(&mut f.cx, |store, cx| {
+        let mut status = store.session_statuses["direct-agent"].clone();
+        status.lifecycle = runner_core::protocol::status::Lifecycle::Running;
+        status.observation.activity = runner_core::protocol::status::Activity::Idle;
+        status.unread_since = Some(123);
+        store.set_test_session_status("direct-agent", status, cx);
+    });
+    settle(&mut f.cx, &f.store, &f.counts);
+    f.counts.report("visible_unread", start);
+    f.counts.assert_no_attachment_scans("visible_unread");
+    f.counts.assert_budget("visible_unread", "pane:p3", 2, 2);
+    f.counts.assert_zero("visible_unread", "pane:p1");
+    f.counts
+        .assert_zero("visible_unread", "paint:terminal:busy-shell");
+    f.counts.assert_zero("visible_unread", "side-panel");
+    assert!(f.visual.debug_bounds("STATUS_ROLLUP:Unread").is_some());
+    let focused = |f: &UiWorkFixture| {
+        [f.host, second].map(|window| {
+            window
+                .read_with(&f.cx, |root, _| root.active_focused_session_id().unwrap())
+                .unwrap()
+        })
+    };
+    let before = focused(&f);
+    f.counts.clear();
+    f.store.update(&mut f.cx, |store, cx| {
+        let mut status = store.session_statuses["direct-agent"].clone();
+        status.unread_since = None;
+        for activity in [Activity::Working, Activity::Idle, Activity::Working] {
+            status.observation.activity = activity;
+            store.set_test_session_status("direct-agent", status.clone(), cx);
+        }
+    });
+    settle(&mut f.cx, &f.store, &f.counts);
+    f.counts.assert_no_attachment_scans("status_burst");
+    f.counts.assert_zero("status_burst", "pane:p1");
+    f.counts.assert_budget("status_burst", "pane:p3", 2, 2);
+    assert!(f.visual.debug_bounds("STATUS_ROLLUP:Working").is_some());
+    assert!(f.visual.debug_bounds("STATUS_ROLLUP:Unread").is_none());
+    assert_eq!(focused(&f), before);
+
+    let previous = f.busy_shell.mirror_id();
+    f.store.read_with(&f.cx, |store, _| {
+        store
+            .bridge
+            .handle_event(&runner_core::protocol::ClientEvent {
+                name: "session/spawned".into(),
+                payload: serde_json::json!({"session_id": "busy-shell"}),
+            });
+    });
+    f.wait_for(
+        Duration::from_secs(5),
+        "replacement mirror on primary",
+        |f| {
+            [f.host, second].iter().any(|window| {
+                window
+                    .read_with(&f.cx, |root, cx| {
+                        !root.chat_secondary_state("busy-shell", cx).secondary
+                            && root
+                                .attached
+                                .get("busy-shell")
+                                .is_some_and(|chat| chat.terminal.mirror_id() != previous)
+                    })
+                    .unwrap()
+            })
+        },
+    );
+    let full = f.store.read_with(&f.cx, |s, _| s.revisions.full_refresh);
+    f.core.events.emit(
+        "daemon/reconnected",
+        &serde_json::json!({"same_daemon":true}),
+    );
+    f.wait_for(Duration::from_secs(5), "reconnect snapshot", |f| {
+        f.store.read_with(&f.cx, |s, _| {
+            s.refresh_idle() && s.revisions.full_refresh != full
+        })
+    });
+    settle(&mut f.cx, &f.store, &f.counts);
+    assert_eq!(focused(&f), before);
+    for window in [f.host, second] {
+        window
+            .read_with(&f.cx, |root, cx| {
+                for id in ["busy-shell", "direct-agent"] {
+                    let primary = !root.chat_secondary_state(id, cx).secondary;
+                    assert_eq!(root.attached.contains_key(id), primary);
+                    if primary {
+                        assert_eq!(
+                            root.attached[id].terminal.mirror_id(),
+                            root.app_store
+                                .read(cx)
+                                .bridge
+                                .session(id)
+                                .unwrap()
+                                .mirror_id()
+                        );
+                    }
+                }
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn local_updates_beside_remote_sidebar() {
+    use crate::surfaces::remote_client::tests::{add_window, choose_host, fixture};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.background_executor.allow_parking();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    let tab = store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        let core = store.test_core.clone();
+        let events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("direct-agent", (80, 24), &core.db, &events)
+            .unwrap();
+        let mirror = store.bridge.attach("direct-agent").unwrap();
+        mirror.test_stop_frames();
+        mirror.test_stop_metadata_refreshes();
+        let layout = PaneLayout::single(Some("direct-agent"), &[]);
+        let conn = core.db.get().unwrap();
+        let tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Local",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        tab.id
+    });
+    let local = add_window(&mut cx, &store, temp.path(), "local");
+    local
+        .update(&mut cx, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.route = AppRoute::Chat;
+            root.activate_tab(&tab, window, cx);
+        })
+        .unwrap();
+    let remote = add_window(&mut cx, &store, temp.path(), "remote");
+    remote.update(&mut cx, choose_host).unwrap();
+    let counts = RenderCounts::default();
+    cx.update(|cx| cx.set_global(counts.clone()));
+    let mut visual = VisualTestContext::from_window(remote.into(), &cx);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(10));
+        if store.read_with(&cx, |s, _| s.refresh_idle() && s.window_entries.len() == 2)
+            && visual.debug_bounds("REMOTE_SIDEBAR_ROW").is_some()
+            && counts.get("paint:terminal:remote:host:s") > 0
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "remote sidebar did not load"
+        );
+        std::thread::yield_now();
+    }
+    settle(&mut cx, &store, &counts);
+    counts.clear();
+    let start = std::time::Instant::now();
+    store.update(&mut cx, |store, cx| {
+        store.set_test_session_status(
+            "direct-agent",
+            runner_core::protocol::status::AgentStatus {
+                unread_since: Some(1),
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    settle(&mut cx, &store, &counts);
+    counts.report("local_status", start);
+    counts.assert_no_attachment_scans("local_status");
+    counts.assert_budget("local_status", "wake:remote-sidebar-store", 1, 1);
+    counts.assert_budget("local_status", "paint:terminal:direct-agent", 1, 1);
+    counts.assert_budget("local_status", "sidebar", 1, 1);
+    counts.assert_budget("local_status", "pane:p1", 1, 1);
+    for key in [
+        "sidebar:remote",
+        "project:remote",
+        "sidebar-row:remote-tab",
+        "paint:terminal:remote:host:s",
+    ] {
+        counts.assert_zero("local_status", key);
+    }
+    counts.clear();
+    let start = std::time::Instant::now();
+    store.update(&mut cx, |store, cx| {
+        store.update_settings(
+            |settings| settings.sidebar.set_enabled(PresetKind::Active, false),
+            false,
+            cx,
+        );
+    });
+    settle(&mut cx, &store, &counts);
+    counts.report("shared_settings", start);
+    counts.assert_no_attachment_scans("shared_settings");
+    counts.assert_budget("shared_settings", "sidebar:remote", 1, 1);
+    counts.assert_budget("shared_settings", "sidebar", 2, 2);
+    counts.assert_zero("shared_settings", "pane:p1");
+    counts.assert_zero("shared_settings", "paint:terminal:remote:host:s");
+    counts.assert_zero("shared_settings", "paint:terminal:direct-agent");
+    for window in [local, remote] {
+        window
+            .read_with(&cx, |root, cx| {
+                assert_eq!(
+                    root.front_page_sidebar()
+                        .read(cx)
+                        .settings(cx)
+                        .sidebar
+                        .enabled_count(),
+                    1
+                );
+            })
+            .unwrap();
+    }
+    counts.clear();
+    let start = std::time::Instant::now();
+    fake.emit("remote/session-status", serde_json::json!({"computer":"host","status":{"session":"s","status":"working","unread":false}}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !remote
+        .read_with(&cx, |root, cx| {
+            root.front_page_status("s", cx)
+                .is_some_and(|s| s.kind == runner_app::ui::agent_status::StatusKind::Working)
+        })
+        .unwrap()
+    {
+        assert!(std::time::Instant::now() < deadline);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(10));
+        std::thread::yield_now();
+    }
+    settle(&mut cx, &store, &counts);
+    counts.report("host_status", start);
+    counts.assert_no_attachment_scans("host_status");
+    counts.assert_budget("host_status", "sidebar-row:remote-tab", 1, 1);
+    counts.assert_budget("host_status", "paint:terminal:remote:host:s", 1, 1);
+    counts.assert_budget("host_status", "pane:p1", 1, 1);
+    counts.assert_zero("host_status", "paint:terminal:direct-agent");
+    assert!(visual.debug_bounds("STATUS_ROLLUP:Working").is_some());
+
+    store.update(&mut cx, |store, cx| {
+        store.update_settings(
+            |settings| settings.sidebar.set_enabled(PresetKind::Active, true),
+            false,
+            cx,
+        );
+    });
+    remote
+        .update(&mut cx, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Active), window, cx);
+        })
+        .unwrap();
+    settle(&mut cx, &store, &counts);
+    assert!(counts.get("remote-header:active") > 0);
+    counts.clear();
+    store.update(&mut cx, |store, cx| {
+        store.update_settings(
+            |settings| settings.sidebar.set_enabled(PresetKind::Active, false),
+            false,
+            cx,
+        );
+    });
+    settle(&mut cx, &store, &counts);
+    counts.assert_budget("remote_fallback", "remote-header:projects", 1, 1);
+    counts.assert_budget("remote_fallback", "sidebar-row:remote-tab", 1, 1);
+    counts.assert_zero("remote_fallback", "pane:p1");
+    counts.assert_no_attachment_scans("remote_fallback");
+}
+
+#[test]
+fn team_sidebar_popovers_follow_store_updates_without_rendering_panes() {
+    use runner_app::updater::{global_updater, UpdateInfo, UpdateState};
+    let mut f = UiWorkFixture::new();
+    f.host
+        .update(&mut f.cx, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+            global_updater(cx).update(cx, |updater, cx| {
+                updater.set_state_for_test(
+                    UpdateState::Ready {
+                        info: UpdateInfo::new("0.19.5"),
+                        size: 40_400_000,
+                    },
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+    settle(&mut f.cx, &f.store, &f.counts);
+    let icon = f.visual.debug_bounds("SIDEBAR_UPDATE").unwrap();
+    f.visual
+        .simulate_click(icon.center(), gpui::Modifiers::default());
+    settle(&mut f.cx, &f.store, &f.counts);
+    assert!(f.visual.debug_bounds("UPDATE_POPOVER").is_some());
+    assert!(f.visual.debug_bounds("UPDATE_WORKING_NOTE").is_none());
+    f.counts.clear();
+    f.store.update(&mut f.cx, |store, cx| {
+        let mut status = store.session_statuses[&f.second_session_id].clone();
+        status.observation.activity = runner_core::protocol::status::Activity::Working;
+        store.set_test_session_status(&f.second_session_id, status, cx);
+    });
+    settle(&mut f.cx, &f.store, &f.counts);
+    assert!(f.visual.debug_bounds("UPDATE_WORKING_NOTE").is_some());
+    for key in ["pane:p1", "pane:p3", "sidebar"] {
+        f.counts.assert_zero("update_popover", key);
+    }
+    f.visual.simulate_keystrokes("escape");
+    f.visual.run_until_parked();
+    let button = f.visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    f.visual
+        .simulate_click(button.center(), gpui::Modifiers::default());
+    settle(&mut f.cx, &f.store, &f.counts);
+    assert!(f
+        .visual
+        .debug_bounds("SIDEBAR_SWITCHER_VIEW:active")
+        .is_some());
+    f.counts.clear();
+    f.store.update(&mut f.cx, |store, cx| {
+        store.update_settings(
+            |settings| settings.sidebar.set_enabled(PresetKind::Active, false),
+            false,
+            cx,
+        );
+    });
+    settle(&mut f.cx, &f.store, &f.counts);
+    assert!(f
+        .visual
+        .debug_bounds("SIDEBAR_SWITCHER_VIEW:projects")
+        .is_some());
+    assert!(f
+        .visual
+        .debug_bounds("SIDEBAR_SWITCHER_VIEW:active")
+        .is_none());
+    for key in ["pane:p1", "pane:p3", "sidebar"] {
+        f.counts.assert_zero("open_switcher", key);
+    }
+}
+
+#[test]
+fn lagged_store_recovers_status_checkout_and_missing_attachment() {
+    use runner_core::protocol::{status::Activity, worktree::WorktreeCheckout};
+    let mut f = UiWorkFixture::new();
+    let path = f._temp.path().to_owned();
+    f.set_checkout(&path, "stale");
+    f.store.update(&mut f.cx, |store, cx| {
+        let mut status = store.session_statuses[&f.second_session_id].clone();
+        status.observation.activity = Activity::Working;
+        store.set_test_session_status(&f.second_session_id, status, cx);
+    });
+    settle(&mut f.cx, &f.store, &f.counts);
+    f.host
+        .update(&mut f.cx, |root, _, _| {
+            assert!(root.attached.remove("busy-shell").is_some());
+        })
+        .unwrap();
+    let full = f.store.read_with(&f.cx, |s, _| s.revisions.full_refresh);
+    f.counts.clear();
+    // Starve the store subscriber until the daemon's 8192-event buffer overflows.
+    for i in 0..8500u64 {
+        f.core.events.emit("test/flood", &i);
+    }
+    f.wait_for(
+        Duration::from_secs(5),
+        "lagged snapshot and attachment",
+        |f| {
+            f.store.read_with(&f.cx, |s, _| {
+                s.refresh_idle()
+                    && s.revisions.full_refresh != full
+                    && s.session_statuses[&f.second_session_id]
+                        .observation
+                        .activity
+                        == Activity::Idle
+                    && matches!(
+                        s.worktree_checkout_for(&path.to_string_lossy(), None),
+                        Some(WorktreeCheckout::Plain { .. })
+                    )
+            }) && f
+                .host
+                .read_with(&f.cx, |root, cx| {
+                    root.attached.get("busy-shell").is_some_and(|chat| {
+                        root.app_store
+                            .read(cx)
+                            .bridge
+                            .session("busy-shell")
+                            .is_some_and(|mirror| mirror.mirror_id() == chat.terminal.mirror_id())
+                    })
+                })
+                .unwrap()
+        },
+    );
+    assert!(f.counts.get("scan:chat") > 0);
+}
+
+#[test]
+fn open_chat_info_and_split_badge_follow_displayed_checkout() {
+    let mut f = UiWorkFixture::new();
+    let path = f._temp.path().to_owned();
+    f.set_checkout(&path, "previous");
+    let other = f._temp.path().join("other");
+    f.host
+        .update(&mut f.cx, |root, _, cx| {
+            root.tabs
+                .active_mut()
+                .unwrap()
+                .focus_session("direct-agent");
+            root.app_store.update(cx, |store, _| {
+                store.worktree_auto_bases.insert(path.clone(), None);
+                for (id, cwd) in [("direct-agent", &path), ("busy-shell", &other)] {
+                    store.session_details.get_mut(id).unwrap().cwd =
+                        Some(cwd.to_string_lossy().into_owned());
+                }
+            });
+            root.sync_cached_active_chat_detail(cx);
+            cx.notify();
+        })
+        .unwrap();
+    settle(&mut f.cx, &f.store, &f.counts);
+    f.host
+        .update(&mut f.cx, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+    settle(&mut f.cx, &f.store, &f.counts);
+    assert!(f.visual.debug_bounds("S2_CHAT_INFO_CARD").is_some());
+    assert!(f.visual.debug_bounds("CHAT_PANEL_META previous").is_some());
+    f.counts.clear();
+    f.set_checkout(&other, "unrelated");
+    settle(&mut f.cx, &f.store, &f.counts);
+    for key in ["pane:p1", "pane:p3", "side-panel"] {
+        f.counts.assert_zero("other_checkout", key);
+    }
+    f.counts.assert_no_attachment_scans("other_checkout");
+    f.counts.clear();
+    f.set_checkout(&path, "displayed");
+    settle(&mut f.cx, &f.store, &f.counts);
+    assert!(f.visual.debug_bounds("CHAT_PANEL_META displayed").is_some());
+    assert!(f
+        .host
+        .read_with(&f.cx, |root, _| root
+            .side_panel
+            .rendered_following
+            .as_deref()
+            .is_some_and(|label| label.contains("displayed")))
+        .unwrap());
+    f.counts
+        .assert_budget("displayed_checkout", "side-panel", 1, 1);
+    f.counts.assert_no_attachment_scans("displayed_checkout");
+    f.counts.clear();
+    // The files view receives its new context during the panel render.
+    // Deliver the next frame so that work stays with the branch change.
+    f.host
+        .update(&mut f.cx, |root, _, cx| {
+            root.composition.update(cx, |_, cx| cx.notify());
+        })
+        .unwrap();
+    settle(&mut f.cx, &f.store, &f.counts);
+    f.counts
+        .assert_budget("following_settle", "side-panel", 0, 1);
+    f.counts.assert_zero("following_settle", "pane:p3");
+    f.counts.clear();
+    f.set_checkout(&other, "another");
+    settle(&mut f.cx, &f.store, &f.counts);
+    for key in ["pane:p1", "pane:p3", "side-panel"] {
+        f.counts.assert_zero("other_checkout_after_switch", key);
     }
 }

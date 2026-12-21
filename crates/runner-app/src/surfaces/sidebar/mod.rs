@@ -321,6 +321,10 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         crate::render_counts::count_render("sidebar", cx);
+        #[cfg(test)]
+        if self.front_page.is_remote() {
+            crate::render_counts::count_render("sidebar:remote", cx);
+        }
         self.window_id = window.window_handle().window_id().as_u64();
         self.hairline = runner_app::ui::work_card::island_hairline(window);
         self.render_sidebar_contents(window, cx)

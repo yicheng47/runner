@@ -19,6 +19,9 @@ impl NativeRoot {
             .collect::<HashSet<_>>();
         self.render_regions
             .retain(|key, _| !key.starts_with("pane:") || region_keys.contains(key));
+        self.panes
+            .rendered_statuses
+            .retain(|id, _| panes.contains(id.as_str()));
         self.panes.retain_split_menus_for_tab(tab_id, &panes);
         self.front_page_pane_bounds_mut()
             .retain(|key, _| key.tab_id == tab_id && panes.contains(key.pane_id.as_str()));

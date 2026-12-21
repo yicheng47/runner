@@ -1007,7 +1007,7 @@ impl NativeRoot {
                                             store.error = Some(crate::surfaces::settings::claude_accounts::account_error(&error.to_string()).into());
                                         }
                                         store.refresh(
-                                            crate::app_store::StoreRefreshKind::Activity,
+                                            crate::app_store::StoreRefreshKind::Usage,
                                             cx,
                                         );
                                     });

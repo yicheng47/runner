@@ -392,10 +392,14 @@ impl MissionWorkspace {
     }
 
     pub(super) fn unattached_ready_mission_session_ids(&self, cx: &App) -> Vec<String> {
+        #[cfg(test)]
+        crate::render_counts::count_render("scan:mission", cx);
         let secondary = self.secondary_state(cx).secondary;
         let store = self.app_store.read(cx);
         let mut ready = Vec::new();
         for session in &self.sessions {
+            #[cfg(test)]
+            crate::render_counts::count_render("visit:mission", cx);
             if session.session.status != SessionStatus::Running {
                 continue;
             }
@@ -417,6 +421,8 @@ impl MissionWorkspace {
             }
         }
         for session_id in self.layout.drawer.shells() {
+            #[cfg(test)]
+            crate::render_counts::count_render("visit:mission", cx);
             if self
                 .drawer_session_entry(session_id, cx)
                 .is_none_or(|entry| entry.status != SessionStatus::Running)

@@ -109,6 +109,11 @@ pub(crate) enum ArchiveAllSource {
 /// resizing, and close/archive confirmation state owned by `NativeRoot`.
 #[derive(Default)]
 pub(crate) struct PaneState {
+    pub(crate) rendered_statuses: HashMap<String, runner_core::protocol::status::AgentStatus>,
+    pub(super) info_checkouts: HashMap<
+        gpui::WeakEntity<PopoverMenu>,
+        (crate::app_store::WorktreeQueryKey, Option<InfoBranchRow>),
+    >,
     pub(crate) session_key_copies: HashMap<String, Entity<CopyValueButton>>,
     pub(crate) worktree_copies: HashMap<String, Entity<CopyValueButton>>,
     pub(crate) action_menus: HashMap<String, Entity<PopoverMenu>>,

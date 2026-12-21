@@ -348,6 +348,12 @@ fn same_daemon_reconnect_suppresses_stopped_session_toast_and_transport_limit_cl
 
 #[test]
 fn refresh_kinds_preserve_each_data_dependency() {
+    for name in ["usage/updated", "claude_accounts/changed"] {
+        let refresh = StoreRefreshKind::for_event(&event(name)).unwrap();
+        assert_eq!(refresh, StoreRefreshKind::Usage);
+        assert_eq!(refresh.merge(StoreRefreshKind::Activity), refresh);
+        assert_eq!(StoreRefreshKind::Activity.merge(refresh), refresh);
+    }
     assert_eq!(
         StoreRefreshKind::for_event(&event("window_focus_map")),
         Some(StoreRefreshKind::Windows)
@@ -484,6 +490,58 @@ fn entity_refresh_merge_covers_every_pair() {
     ] {
         assert_eq!(left.merge(right), expected, "{left:?} + {right:?}");
     }
+}
+
+#[test]
+fn attachment_guards_preserve_structure_ownership_and_recovery() {
+    let before = StoreRevisions::default();
+    let sidebar_only = StoreRevisions {
+        activity: 1,
+        worktrees: 1,
+        terminal_wake: 1,
+        settings: 1,
+        ..before
+    };
+    assert!(!sidebar_only.reactions_since(before).notify_shell());
+    assert!(!sidebar_only.attachment_inputs_changed(before));
+    for changed in [
+        StoreRevisions {
+            terminal_structure: 1,
+            ..sidebar_only
+        },
+        StoreRevisions {
+            window_ownership: 1,
+            ..sidebar_only
+        },
+        StoreRevisions {
+            sessions: 1,
+            ..sidebar_only
+        },
+        StoreRevisions {
+            tab_rows: 1,
+            ..sidebar_only
+        },
+        StoreRevisions {
+            full_refresh: 1,
+            ..sidebar_only
+        },
+        StoreRevisions {
+            error: 1,
+            ..sidebar_only
+        },
+        StoreRevisions {
+            restart: 1,
+            ..sidebar_only
+        },
+    ] {
+        assert!(changed.attachment_inputs_changed(before));
+    }
+    let usage = StoreRevisions {
+        usage: 1,
+        ..sidebar_only
+    };
+    assert!(usage.reactions_since(before).notify_shell());
+    assert!(!usage.attachment_inputs_changed(before));
 }
 
 #[test]

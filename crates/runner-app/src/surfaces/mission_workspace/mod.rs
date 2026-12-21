@@ -393,6 +393,7 @@ pub(crate) struct MissionWorkspace {
     app_store: Entity<AppStore>,
     store_revisions: StoreRevisions,
     drawer_title_revisions: HashMap<String, u64>,
+    rendered_slot_statuses: RefCell<HashMap<String, Option<runner_core::protocol::AgentStatus>>>,
     attached: HashMap<String, AttachedChat>,
     mission_node_id: Option<String>,
     layout: MissionLayout,
