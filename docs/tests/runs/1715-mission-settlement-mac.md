@@ -1,0 +1,37 @@
+# #1715 mission settlement — macOS live QA
+
+2026-12-21, 09:35–09:43 UTC. Tested reviewed candidate `d50771b32cc4a611a042348a2b0b7bfa0ea6ab33` from the clean `fix/1715-mission-settlement` worktree. The live scope was the linked handoff and the two [MIS-LINK-07](../regression/missions.md#feed-linked-chats-and-reports) cases. Native Windows QA was skipped because the brief selected the Mac run. Automated checks and CI are recorded separately.
+
+## Environment and evidence
+
+macOS 26.6.2 (25G83), arm64, Runner 0.22.2 development app and CLI, Claude Code 2.1.353. Runner showed the requested Haiku override and Low effort. Claude Code displayed the existing DeepSeek Flash backend and bypass permissions. The run used the existing development configuration and did not change account, model defaults, or permissions.
+
+Acquired `script/qa-lock acquire --timeout 540` and built with `make run`. Relaunched byte-identical copies of `target/debug/Runner` and `target/debug/runner-agent-cli` in the temporary `Runner 1715 QA.app` wrapper with mission identity and `NO_COLOR` removed. The app SHA-256 was `4c101e88c1e9ef98223e5a67f3589ad409623027a0b7423aa9678a462889412b`. The CLI and development daemon SHA-256 was `a66f3de67ab8ba580c28b7ae658b9ed681af74c90b7de04238d2f0a8353d8029`. The absolute development CLI's `status --json` confirmed `com.wycstudios.runner-dev/runnerd.sock`. Opened and dismissed New tab in the native wrapper to verify keyboard routing.
+
+Evidence is under `/private/tmp/r1715.SwOL5g/evidence/`. Native screenshots have UTC sidecars. The absolute development CLI sampled `mission show --json` at approximately 250 ms intervals. Mission feed timestamps identify member observations, the daemon log identifies settlement and delivery, and the owned Claude transcripts supply typed report timestamps and exact counts by mission ID. The CLI created the bounded fixtures in canonical scratch folders. Native computer use exercised Projects and Active and linked the background retry from its own chat.
+
+## Results
+
+| Check | Result | Observations and evidence |
+| --- | --- | --- |
+| Linked two-member handoff | Passed | The external `runner mission wait` started at 09:38:44.205 with the sender busy and receiver Idle. The sender posted at 09:38:52.654 and 09:38:53.695. The receiver took the handoff, ran a 40 s foreground command and posted its reply at 09:39:34.557. The CLI and the native Projects and Active rows, including the collapsed summaries, showed Working while the receiver worked. The idle linked chat had no settlement report and the wait was still running. The final member's Idle observation was 09:39:36.101. The final inbox confirmation was 09:39:36.430, settlement was 09:39:41.660 (+5.23 s from confirmation), and the wait returned Settled with exit 0 at 09:39:41.662. The spinner cleared and the expanded mission's unread dot remained in both views. The collapsed Active summary showed “1 mission · 1 settled”. The chat got exactly one settlement report at 09:39:41.969. See `handoff-projects-expanded-working.png`, `handoff-projects-collapsed-working.png`, `handoff-active-expanded-working.png`, `handoff-active-collapsed-chat-working.png`, the three `handoff-*-settled.png` captures, `handoff-wait.txt`, and `handoff-settled-reports.json`. |
+| MIS-LINK-07 without background work | Passed | The Claude member posted `QA1715-PLAIN` and became Idle at 09:38:29.081. Settlement was at 09:38:34.088 (+5.01 s) and the sole linked report arrived at 09:38:34.418 (+5.34 s). See `plain-member-idle.png`, `plain-chat-report.png`, `plain-feed-final.json`, and `plain-settled-reports.json`. |
+| MIS-LINK-07 with background work, first attempt | Failed fixture timing, Blocked Ready observation | The member ran Bash `sleep 90` with `run_in_background=true` and ended the foreground turn. At 09:38:45.613 (+40 s) and 09:39:25.614 (+80 s), the mission was Working with no settled report. Claude Code's native status showed the member as Working with one background shell. Completion woke the member, which became Idle at 09:39:35.964. Settlement followed at 09:39:41.161 (+5.20 s). The linked chat started its own bounded wait after the link notice and was still processing it at settlement, so the daemon held the report until the chat became idle. The sole report arrived at 09:40:02.601 (+26.64 s from member Idle). See `background-terminal.png`, `background-at40-*.txt`, `background-at80-*.txt`, `background-member-end.txt`, `background-chat-first-report.png`, and `background-settled-reports.json`. |
+| MIS-LINK-07 with background work, retry with idle chat | Passed timing and delivery, Blocked Ready observation | Linked from the chat itself and instructed it to respond with an ACK on settlement. At 09:41:26.426 (+40 s) and 09:42:06.425 (+80 s), the mission stayed Working and the idle chat had no settled report. The member again showed Working with one background task. The completion woke it at 09:42:15.979 and it became Idle at 09:42:17.612. Settlement followed at 09:42:22.659 (+5.05 s) and exactly one report arrived at 09:42:22.970 (+5.36 s). See `background-retry-chat-at40.png`, `background-retry-chat-at80.png`, `background-retry-chat-report.png`, `background-retry-at{40,80}-*.txt`, `background-retry-member-end.txt`, and `background-retry-settled-reports.json`. |
+
+The required Ready-with-background member state remains **Blocked** in this live setup. Both runs showed the foreground turn had ended and a shell was still running. The candidate received native program status with `activity: working` and `background_tasks: 1`. The earlier [#1183 run](../archive/1183-background-settle-live.md#results) observed Ready through the older status hooks. No same-environment baseline was run to classify the runtime difference as a regression. Keep `needs-live-test` pending resolution of the missing state.
+
+Three initial empty missions settled before members were installed. They were archived and replaced with the tracked missions below. The receiver was initially idle before the handoff and handled a join notice during sender startup. The sender executed the post twice, which produced two separate inbox messages and one receiver reply. Settlement report counts include only reports for the measured mission IDs.
+
+## Cleanup
+
+| Owned fixture | IDs | Final state |
+| --- | --- | --- |
+| Handoff mission | `01MABZETQEFAFASD5HKJ1MR5YT`, members `01MABZETR71N1ZD90H630EDY2R` and `01MABZFE9N1EM3K5BVHJAC5W6E` | Archived, zero live members. |
+| Background missions | `01MABZE5Z5P5SY5VXJQK8J1V6Z` and `01MABZK2JXCXF9DWYW59JD34AM`, members `01MABZE6059A072JBEMKNV3SQM` and `01MABZK2M1NJDCX6V0AKZDDYYM` | Archived, zero live members. |
+| Plain mission | `01MABZETQCJGZKHYZPTYD90N7E`, member `01MABZETR8ERQF8HK2RPZNEWR2` | Archived, zero live members. |
+| Linked chats | `01MABZD0X639Q1ZJSMM38TFRX1`, `01MABZD11AGHR811Y8Y1QRYYXQ`, `01MABZD2G5CSQ3TXXXX0CCKZKN` | Stopped and archived. |
+| Empty setup missions | `01MABZD0ZMVT9KEG49V58DVK7R`, `01MABZD2EEGYASVZGMBWCD0AKP`, `01MABZD3XQVS4XJ62HACKM76GB` | Archived. |
+| Temporary role | `qa1715` / `01MABZD0WAGCD7V2E9BE941J2S` | Retained with the run's history. |
+
+Removed the seven run-owned Claude trust entries. The unrelated project entries matched their pre-run snapshot (`trust-cleanup.json`). Restored the Projects section expansion, quit and unregistered the wrapper, stopped the development daemon, verified neither process remained, and released the QA lock. The scratch folders, transcripts, and evidence were retained.
