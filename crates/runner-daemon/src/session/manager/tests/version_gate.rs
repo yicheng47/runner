@@ -569,3 +569,149 @@ fn unprobed_antigravity_below_minimum_is_probed_synchronously_and_refused_on_sta
         "must refuse agy < 1.5.8 before spawning"
     );
 }
+
+#[test]
+fn wsl_role_executable_preflight_fails_closed_after_warm_probe_when_binary_moves_or_downgrades() {
+    use runner_core::protocol::runtime::WslRuntimeProbe;
+    use runner_core::wsl_paths::ExecutionTarget;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let pool = pool_with_schema();
+    let fake = fake_runtime();
+    let manager = mgr_with_fake(None, fake);
+    let target = ExecutionTarget::Wsl2 {
+        distro: "Ubuntu".into(),
+        user: "jason".into(),
+    };
+    let wsl_env = crate::wsl::WslSessionEnv {
+        distro: "Ubuntu".into(),
+        user: "jason".into(),
+        linux_home: "/home/jason".into(),
+        shell: "/bin/bash".into(),
+        automount_root: "/mnt".into(),
+        env: BTreeMap::new(),
+    };
+
+    #[derive(Clone)]
+    enum State {
+        Present(&'static str, &'static str, bool),
+        Missing,
+    }
+
+    let custom_cmd = "/home/jason/qa-mixed";
+    let custom_state = Arc::new(Mutex::new(State::Present(custom_cmd, "0.179.0", false)));
+    let default_state = Arc::new(Mutex::new(State::Present(
+        "/usr/local/bin/codex",
+        "0.179.0",
+        false,
+    )));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let custom_cb = Arc::clone(&custom_state);
+    let default_cb = Arc::clone(&default_state);
+    let calls_cb = Arc::clone(&calls);
+    manager
+        .wsl()
+        .set_test_command_probe(Some(Arc::new(move |_env, runtime, cmd, _deadline| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            let current = if cmd == custom_cmd {
+                custom_cb.lock().unwrap().clone()
+            } else {
+                default_cb.lock().unwrap().clone()
+            };
+            match current {
+                State::Present(path, version, below_minimum) => Ok(WslRuntimeProbe {
+                    runtime,
+                    probed: true,
+                    detected_path: Some(path.to_owned()),
+                    installed_version: Some(version.to_owned()),
+                    min_version: Some("0.164.0".into()),
+                    below_minimum,
+                    default_model: None,
+                    default_effort: None,
+                    error: None,
+                }),
+                State::Missing => Ok(WslRuntimeProbe {
+                    runtime,
+                    probed: true,
+                    detected_path: None,
+                    installed_version: None,
+                    min_version: Some("0.164.0".into()),
+                    below_minimum: false,
+                    default_model: None,
+                    default_effort: None,
+                    error: None,
+                }),
+            }
+        })));
+
+    // Custom WSL executable: warm probe on initial start/restart, then moved aside within 30 s.
+    let mut custom_role = role(custom_cmd, &[]);
+    custom_role.runtime = "codex".into();
+    let resolved = manager
+        .resolve_role_executable_for_target(&custom_role, &pool, &target, Some(&wsl_env), None)
+        .unwrap();
+    assert_eq!(resolved.command, custom_cmd);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Passive cached lookup sees the warmed probe without re-probing.
+    assert_eq!(
+        manager
+            .wsl()
+            .resolve_cached_command_in_wsl(&wsl_env, Runtime::Codex, custom_cmd)
+            .unwrap()
+            .detected_path
+            .as_deref(),
+        Some(custom_cmd)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    *custom_state.lock().unwrap() = State::Missing;
+    let err = manager
+        .resolve_role_executable_for_target(&custom_role, &pool, &target, Some(&wsl_env), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(custom_cmd) && err.contains("was not found inside WSL2 distribution `Ubuntu`"),
+        "expected fail-closed missing-command diagnostic, got: {err}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Default runtime command: warm probe, then removed, then downgraded, then upgraded within 30 s.
+    let mut default_role = role("codex", &[]);
+    default_role.runtime = "codex".into();
+    let resolved_default = manager
+        .resolve_role_executable_for_target(&default_role, &pool, &target, Some(&wsl_env), None)
+        .unwrap();
+    assert_eq!(resolved_default.command, "/usr/local/bin/codex");
+
+    *default_state.lock().unwrap() = State::Missing;
+    let missing_default = manager
+        .resolve_role_executable_for_target(&default_role, &pool, &target, Some(&wsl_env), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing_default.contains("Codex (codex) was not found inside WSL2 distribution `Ubuntu`"),
+        "expected fail-closed default command error, got: {missing_default}"
+    );
+
+    *default_state.lock().unwrap() = State::Present("/usr/local/bin/codex", "0.163.0", true);
+    let old_err = manager
+        .resolve_role_executable_for_target(&default_role, &pool, &target, Some(&wsl_env), None)
+        .unwrap_err();
+    assert!(
+        matches!(old_err, Error::Wsl(_)),
+        "expected WSL-specific upgrade error, got: {old_err:?}"
+    );
+    assert!(
+        old_err.to_string().contains("0.163.0") && old_err.to_string().contains("0.164.0"),
+        "expected version details in WSL upgrade error, got: {old_err}"
+    );
+
+    *default_state.lock().unwrap() = State::Present("/usr/local/bin/codex", "0.179.0", false);
+    let upgraded = manager
+        .resolve_role_executable_for_target(&default_role, &pool, &target, Some(&wsl_env), None)
+        .unwrap();
+    assert_eq!(upgraded.command, "/usr/local/bin/codex");
+}

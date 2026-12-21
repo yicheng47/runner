@@ -1819,3 +1819,420 @@ fn direct_quota_preserves_inherited_proxy_and_no_proxy() {
         );
     }
 }
+
+#[test]
+fn login_status_subcommand_selection_by_version() {
+    assert!(!cli_probe::uses_login_status_subcommand(None));
+    assert!(!cli_probe::uses_login_status_subcommand(Some("1.5.8")));
+    assert!(!cli_probe::uses_login_status_subcommand(Some("1.5.27")));
+    assert!(!cli_probe::uses_login_status_subcommand(Some(
+        "1.5.28-rc.1"
+    )));
+    assert!(cli_probe::uses_login_status_subcommand(Some("1.5.28")));
+    assert!(cli_probe::uses_login_status_subcommand(Some("1.6.0")));
+    assert!(cli_probe::uses_login_status_subcommand(Some("1.6.1")));
+}
+
+#[test]
+fn wsl_cli_probe_stage_guards_stop_without_waking_and_distinguish_confirmed_sign_out() {
+    use std::cell::RefCell;
+    use std::process::Command;
+
+    const USAGE_OK: &[u8] = br#"{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.88},{"window":"5h","remaining_fraction":0.96}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1.0},{"window":"5h","remaining_fraction":1.0}]}]}},"status":"SUCCESS"}"#;
+
+    let cmd_args = |cmd: &Command| -> (bool, Vec<String>) {
+        let auth_check = cmd.get_envs().any(|(k, v)| {
+            k == "AGY_CLI_CDE_AUTH_ACTION" && v.and_then(|s| s.to_str()) == Some("check")
+        });
+        let args = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        (auth_check, args)
+    };
+    let build = |auth_check: bool| {
+        let mut cmd = Command::new("agy");
+        if auth_check {
+            cmd.env("AGY_CLI_CDE_AUTH_ACTION", "check");
+        }
+        cmd
+    };
+
+    // 1. Distro already stopped before stage 1 (`--version`): zero commands spawned.
+    let calls = RefCell::new(Vec::new());
+    let res = cli_probe::fetch_with_runner(
+        build,
+        Duration::from_secs(4),
+        Duration::from_secs(15),
+        true,
+        || false,
+        |cmd, _| {
+            calls.borrow_mut().push(cmd_args(&cmd));
+            unreachable!("stopped distro must not spawn any probe command");
+        },
+    );
+    assert_eq!(res, Err(UnavailableReason::AntigravityNoAnswer));
+    assert!(calls.borrow().is_empty());
+
+    // 2. Distro stops after `--version` succeeds: never spawns `login --status` or `/usage`.
+    let running = RefCell::new(true);
+    let calls = RefCell::new(Vec::new());
+    let res = cli_probe::fetch_with_runner(
+        build,
+        Duration::from_secs(4),
+        Duration::from_secs(15),
+        true,
+        || *running.borrow(),
+        |cmd, _| {
+            let recorded = cmd_args(&cmd);
+            calls.borrow_mut().push(recorded.clone());
+            assert_eq!(recorded, (false, vec!["--version".into()]));
+            *running.borrow_mut() = false;
+            Ok(cli_probe::ProbeOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: b"1.6.1\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        },
+    );
+    assert_eq!(res, Err(UnavailableReason::AntigravityNoAnswer));
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(false, vec!["--version".into()])]
+    );
+
+    // 3. Distro stops DURING `login --status` (exit 1): maps to AntigravityNoAnswer (preserves LKG), never spawns `/usage`.
+    let running = RefCell::new(true);
+    let calls = RefCell::new(Vec::new());
+    let res = cli_probe::fetch_with_runner(
+        build,
+        Duration::from_secs(4),
+        Duration::from_secs(15),
+        true,
+        || *running.borrow(),
+        |cmd, _| {
+            let recorded = cmd_args(&cmd);
+            calls.borrow_mut().push(recorded.clone());
+            match recorded.1.as_slice() {
+                [arg] if arg == "--version" => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: b"1.6.1\n".to_vec(),
+                    stderr: Vec::new(),
+                }),
+                [a, b] if a == "login" && b == "--status" => {
+                    *running.borrow_mut() = false;
+                    Ok(cli_probe::ProbeOutput {
+                        exit_code: Some(1),
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }
+                other => panic!("unexpected stage after auth failure: {other:?}"),
+            }
+        },
+    );
+    assert_eq!(res, Err(UnavailableReason::AntigravityNoAnswer));
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[
+            (false, vec!["--version".into()]),
+            (false, vec!["login".into(), "--status".into()]),
+        ]
+    );
+
+    // 4. Distro stays running DURING `login --status` (exit 1): confirmed SignIn, never spawns `/usage`.
+    let calls = RefCell::new(Vec::new());
+    let res = cli_probe::fetch_with_runner(
+        build,
+        Duration::from_secs(4),
+        Duration::from_secs(15),
+        true,
+        || true,
+        |cmd, _| {
+            let recorded = cmd_args(&cmd);
+            calls.borrow_mut().push(recorded.clone());
+            match recorded.1.as_slice() {
+                [arg] if arg == "--version" => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: b"1.6.1\n".to_vec(),
+                    stderr: Vec::new(),
+                }),
+                [a, b] if a == "login" && b == "--status" => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(1),
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"Error: not signed in; run 'agy login' to sign in\n".to_vec(),
+                }),
+                other => panic!("unexpected stage after confirmed sign-out: {other:?}"),
+            }
+        },
+    );
+    assert_eq!(res, Err(UnavailableReason::SignIn));
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[
+            (false, vec!["--version".into()]),
+            (false, vec!["login".into(), "--status".into()]),
+        ]
+    );
+
+    // 5. Distro stops AFTER `login --status` succeeds: never spawns `/usage`.
+    let running = RefCell::new(true);
+    let calls = RefCell::new(Vec::new());
+    let res = cli_probe::fetch_with_runner(
+        build,
+        Duration::from_secs(4),
+        Duration::from_secs(15),
+        true,
+        || *running.borrow(),
+        |cmd, _| {
+            let recorded = cmd_args(&cmd);
+            calls.borrow_mut().push(recorded.clone());
+            match recorded.1.as_slice() {
+                [arg] if arg == "--version" => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: b"1.6.1\n".to_vec(),
+                    stderr: Vec::new(),
+                }),
+                [a, b] if a == "login" && b == "--status" => {
+                    *running.borrow_mut() = false;
+                    Ok(cli_probe::ProbeOutput {
+                        exit_code: Some(0),
+                        success: true,
+                        stdout: b"Signed in as user@example.com.\n".to_vec(),
+                        stderr: Vec::new(),
+                    })
+                }
+                other => panic!("stopped distro must not spawn /usage: {other:?}"),
+            }
+        },
+    );
+    assert_eq!(res, Err(UnavailableReason::AntigravityNoAnswer));
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[
+            (false, vec!["--version".into()]),
+            (false, vec!["login".into(), "--status".into()]),
+        ]
+    );
+
+    // 6. Distro stops DURING `/usage` with sign-in text: maps to AntigravityNoAnswer (preserves LKG).
+    let running = RefCell::new(true);
+    let res = cli_probe::fetch_with_runner(
+        build,
+        Duration::from_secs(4),
+        Duration::from_secs(15),
+        true,
+        || *running.borrow(),
+        |cmd, _| match cmd_args(&cmd).1.as_slice() {
+            [arg] if arg == "--version" => Ok(cli_probe::ProbeOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: b"1.6.1\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+            [a, b] if a == "login" && b == "--status" => Ok(cli_probe::ProbeOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: b"Signed in.\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+            _ => {
+                *running.borrow_mut() = false;
+                Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(1),
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"Not authenticated; run agy login\n".to_vec(),
+                })
+            }
+        },
+    );
+    assert_eq!(res, Err(UnavailableReason::AntigravityNoAnswer));
+
+    // 7. Native policy (`allow_login_status == false`) keeps bare CDE check even on 1.6.1.
+    let calls = RefCell::new(Vec::new());
+    let reading = cli_probe::fetch_with_runner(
+        build,
+        Duration::from_secs(4),
+        Duration::from_secs(15),
+        false,
+        || true,
+        |cmd, _| {
+            let recorded = cmd_args(&cmd);
+            calls.borrow_mut().push(recorded.clone());
+            match recorded {
+                (false, ref args) if args == &["--version"] => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: b"1.6.1\n".to_vec(),
+                    stderr: Vec::new(),
+                }),
+                (true, ref args) if args.is_empty() => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: b"Already authenticated.\n".to_vec(),
+                    stderr: Vec::new(),
+                }),
+                (false, ref args) if args == &["-p", "/usage", "--output-format", "json"] => {
+                    Ok(cli_probe::ProbeOutput {
+                        exit_code: Some(0),
+                        success: true,
+                        stdout: USAGE_OK.to_vec(),
+                        stderr: Vec::new(),
+                    })
+                }
+                other => panic!("native path must not invoke login --status: {other:?}"),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(reading.windows.len(), 4);
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[
+            (false, vec!["--version".into()]),
+            (true, vec![]),
+            (
+                false,
+                vec![
+                    "-p".into(),
+                    "/usage".into(),
+                    "--output-format".into(),
+                    "json".into()
+                ]
+            ),
+        ]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn wsl_cli_probe_uses_login_status_for_1_5_28_plus_and_legacy_cde_check_for_older() {
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("invocations.log");
+    let usage_json = dir.path().join("usage.json");
+    std::fs::write(
+        &usage_json,
+        r#"{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.88},{"window":"5h","remaining_fraction":0.96}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1.0},{"window":"5h","remaining_fraction":1.0}]}]}},"status":"SUCCESS"}"#,
+    )
+    .unwrap();
+    let script = dir.path().join("fake-agy.cmd");
+    std::fs::write(
+        &script,
+        concat!(
+            "@echo off\r\n",
+            ">> \"%~dp0invocations.log\" echo auth=%AGY_CLI_CDE_AUTH_ACTION% args=%*\r\n",
+            "if \"%~1\"==\"--version\" (\r\n",
+            "  echo %TEST_VERSION%\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "if \"%AGY_CLI_CDE_AUTH_ACTION%\"==\"check\" (\r\n",
+            "  exit /b %TEST_CDE_EXIT%\r\n",
+            ")\r\n",
+            "if \"%~1\"==\"login\" if \"%~2\"==\"--status\" (\r\n",
+            "  if \"%TEST_LOGIN_EXIT%\"==\"1\" >&2 echo Error: not signed in; run agy login\r\n",
+            "  exit /b %TEST_LOGIN_EXIT%\r\n",
+            ")\r\n",
+            "if \"%~1\"==\"-p\" if \"%~2\"==\"/usage\" (\r\n",
+            "  type \"%~dp0usage.json\"\r\n",
+            "  echo.\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "exit /b 99\r\n",
+        ),
+    )
+    .unwrap();
+
+    let run_case = |version: &str, cde_exit: &str, login_exit: &str| {
+        let _ = std::fs::remove_file(&log);
+        let script = script.clone();
+        let version = version.to_owned();
+        let cde_exit = cde_exit.to_owned();
+        let login_exit = login_exit.to_owned();
+        fetch_wsl(
+            move |auth_check| {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.arg("/c")
+                    .arg(&script)
+                    .env_remove("AGY_CLI_CDE_AUTH_ACTION")
+                    .env("TEST_VERSION", &version)
+                    .env("TEST_CDE_EXIT", &cde_exit)
+                    .env("TEST_LOGIN_EXIT", &login_exit)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                if auth_check {
+                    cmd.env("AGY_CLI_CDE_AUTH_ACTION", "check");
+                }
+                cmd
+            },
+            || true,
+        )
+    };
+
+    // 1. 1.6.1 signed in (legacy CDE check would exit 1, `login --status` exits 0).
+    let reading = run_case("1.6.1", "1", "0").unwrap();
+    assert_eq!(reading.windows.len(), 4);
+    assert_eq!(reading.windows[0].name, "Gemini Models · 5 hours used");
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>(),
+        [
+            "auth= args=--version",
+            "auth= args=login --status",
+            "auth= args=-p /usage --output-format json",
+        ]
+    );
+
+    // 2. 1.6.1 signed out (`login --status` exits 1 -> SignIn, never invokes `/usage`).
+    assert_eq!(run_case("1.6.1", "0", "1"), Err(UnavailableReason::SignIn));
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>(),
+        ["auth= args=--version", "auth= args=login --status"]
+    );
+
+    // 3. 1.6.1 non-auth error (`login --status` exits 2 -> AntigravityNoAnswer, never invokes `/usage`).
+    assert_eq!(
+        run_case("1.6.1", "0", "2"),
+        Err(UnavailableReason::AntigravityNoAnswer)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>(),
+        ["auth= args=--version", "auth= args=login --status"]
+    );
+
+    // 4. 1.5.27 legacy build uses bare `AGY_CLI_CDE_AUTH_ACTION=check`, never `login --status`.
+    let legacy = run_case("1.5.27", "0", "99").unwrap();
+    assert_eq!(legacy.windows.len(), 4);
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>(),
+        [
+            "auth= args=--version",
+            "auth=check args=",
+            "auth= args=-p /usage --output-format json",
+        ]
+    );
+}

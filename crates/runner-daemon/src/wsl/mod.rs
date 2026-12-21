@@ -1156,6 +1156,9 @@ struct WslStatusCache {
 type SessionEnvCache = HashMap<(String, Option<String>), CachedSessionEnv>;
 #[cfg(any(windows, test))]
 type RuntimeProbeCache = HashMap<(String, String, Runtime, String), (WslRuntimeProbe, Instant)>;
+#[cfg(test)]
+pub(crate) type TestCommandProbeFn =
+    dyn Fn(&WslSessionEnv, Runtime, &str, Instant) -> Result<WslRuntimeProbe> + Send + Sync;
 #[cfg(any(windows, test))]
 type InteropCache = HashMap<(String, String, PathBuf), (String, Instant)>;
 type TranslatedPathCache = HashMap<(String, String), (String, Instant)>;
@@ -1218,6 +1221,8 @@ pub struct WslService {
     status_cache: Arc<Mutex<WslStatusCache>>,
     #[cfg(test)]
     test_running: Mutex<Option<std::collections::HashSet<String>>>,
+    #[cfg(test)]
+    test_command_probe: Mutex<Option<Arc<TestCommandProbeFn>>>,
 }
 
 impl WslService {
@@ -1396,6 +1401,13 @@ impl WslService {
     pub(crate) fn set_test_running_distros(&self, distros: Option<&[&str]>) {
         if let Ok(mut guard) = self.test_running.lock() {
             *guard = distros.map(|list| list.iter().map(|s| (*s).to_owned()).collect());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_command_probe(&self, probe: Option<Arc<TestCommandProbeFn>>) {
+        if let Ok(mut guard) = self.test_command_probe.lock() {
+            *guard = probe;
         }
     }
 
@@ -1863,7 +1875,8 @@ impl WslService {
     }
 
     /// Resolves `runtime`'s default CLI command on `session_env`'s Linux-only
-    /// `PATH` and probes its version.
+    /// `PATH` and probes its version freshly (never reusing a stale cached
+    /// probe during active launch/resume/restart/fork preflight).
     pub fn resolve_runtime_in_wsl(
         &self,
         session_env: &WslSessionEnv,
@@ -1890,7 +1903,7 @@ impl WslService {
     }
 
     /// Resolves an explicit command (absolute Linux path or bare command name)
-    /// inside `session_env`'s distro and probes its `--version`.
+    /// inside `session_env`'s distro and probes its `--version` freshly.
     pub fn resolve_command_in_wsl(
         &self,
         session_env: &WslSessionEnv,
@@ -1905,6 +1918,11 @@ impl WslService {
         )
     }
 
+    /// Probes an explicit command freshly inside `session_env`'s distro within
+    /// `deadline`. Updates [`Self::runtime_probes`] on a valid hit and evicts
+    /// any stale cached entry when the binary is missing, below minimum, or
+    /// probing fails, so launch/resume/restart/fork preflight always fails
+    /// closed (Decision 7 of #988).
     pub fn resolve_command_in_wsl_with_deadline(
         &self,
         session_env: &WslSessionEnv,
@@ -1912,9 +1930,48 @@ impl WslService {
         command: &str,
         deadline: Instant,
     ) -> Result<WslRuntimeProbe> {
+        self.resolve_command_in_wsl_impl(session_env, runtime, command, false, deadline)
+    }
+
+    /// Passive cached command lookup for non-launch callers (such as quota
+    /// polling on an already-running distro) that may reuse a warm valid probe
+    /// within [`SESSION_ENV_CACHE_TTL`].
+    pub fn resolve_cached_command_in_wsl(
+        &self,
+        session_env: &WslSessionEnv,
+        runtime: Runtime,
+        command: &str,
+    ) -> Result<WslRuntimeProbe> {
+        self.resolve_command_in_wsl_impl(
+            session_env,
+            runtime,
+            command,
+            true,
+            Instant::now() + Duration::from_secs(12),
+        )
+    }
+
+    fn resolve_command_in_wsl_impl(
+        &self,
+        session_env: &WslSessionEnv,
+        runtime: Runtime,
+        command: &str,
+        allow_cache: bool,
+        deadline: Instant,
+    ) -> Result<WslRuntimeProbe> {
+        #[cfg(test)]
+        if let Some(probe_fn) = self.test_command_probe.lock().ok().and_then(|g| g.clone()) {
+            return self.resolve_command_with_probe(
+                session_env,
+                runtime,
+                command,
+                allow_cache,
+                || probe_fn(session_env, runtime, command, deadline),
+            );
+        }
         #[cfg(not(windows))]
         {
-            let _ = (session_env, runtime, command, deadline);
+            let _ = (session_env, runtime, command, allow_cache, deadline);
             Err(Error::wsl(
                 "WSL2 command resolution is only supported on Windows hosts.",
             ))
@@ -1927,27 +1984,51 @@ impl WslService {
                     "WSL2 interop verification is disabled in isolated test mode.",
                 ));
             }
-            let key = (
-                session_env.distro.to_ascii_lowercase(),
-                session_env.user.clone(),
-                runtime,
-                command.to_owned(),
-            );
-            if let Ok(cache) = self.runtime_probes.lock()
-                && let Some((probe, at)) = cache.get(&key)
-                && at.elapsed() < SESSION_ENV_CACHE_TTL
-            {
-                return Ok(probe.clone());
-            }
-            let probe =
-                windows::probe_command_in_wsl(session_env, runtime, command, false, deadline)?;
-            if probe.detected_path.is_some()
-                && let Ok(mut cache) = self.runtime_probes.lock()
-            {
-                cache.insert(key, (probe.clone(), Instant::now()));
-            }
-            Ok(probe)
+            self.resolve_command_with_probe(session_env, runtime, command, allow_cache, || {
+                windows::probe_command_in_wsl(session_env, runtime, command, false, deadline)
+            })
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn resolve_command_with_probe<F>(
+        &self,
+        session_env: &WslSessionEnv,
+        runtime: Runtime,
+        command: &str,
+        allow_cache: bool,
+        probe_fn: F,
+    ) -> Result<WslRuntimeProbe>
+    where
+        F: FnOnce() -> Result<WslRuntimeProbe>,
+    {
+        let key = (
+            session_env.distro.to_ascii_lowercase(),
+            session_env.user.clone(),
+            runtime,
+            command.to_owned(),
+        );
+        if allow_cache
+            && let Ok(cache) = self.runtime_probes.lock()
+            && let Some((probe, at)) = cache.get(&key)
+            && at.elapsed() < SESSION_ENV_CACHE_TTL
+        {
+            return Ok(probe.clone());
+        }
+        let result = probe_fn();
+        match &result {
+            Ok(probe) if probe.detected_path.is_some() && !probe.below_minimum => {
+                if let Ok(mut cache) = self.runtime_probes.lock() {
+                    cache.insert(key, (probe.clone(), Instant::now()));
+                }
+            }
+            Ok(_) | Err(_) => {
+                if let Ok(mut cache) = self.runtime_probes.lock() {
+                    cache.remove(&key);
+                }
+            }
+        }
+        result
     }
 
     /// Executes a bounded headless command inside a running WSL2 distribution
@@ -3806,5 +3887,131 @@ trailing\n";
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok-bare");
+    }
+
+    #[test]
+    fn active_command_resolution_bypasses_warm_probe_cache_and_evicts_stale_entries() {
+        let service = WslService::without_host_discovery();
+        let env = WslSessionEnv {
+            distro: "Ubuntu".into(),
+            user: "jason".into(),
+            linux_home: "/home/jason".into(),
+            shell: "/bin/bash".into(),
+            automount_root: "/mnt".into(),
+            env: BTreeMap::new(),
+        };
+        let custom_cmd = "/home/jason/qa/custom-codex";
+
+        #[derive(Clone)]
+        enum ProbeOutcome {
+            Present(&'static str, bool),
+            Missing,
+            Error(&'static str),
+        }
+
+        let state = Arc::new(Mutex::new(ProbeOutcome::Present("0.179.0", false)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state_cb = Arc::clone(&state);
+        let calls_cb = Arc::clone(&calls);
+        service.set_test_command_probe(Some(Arc::new(move |_env, runtime, cmd, _deadline| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            match state_cb.lock().unwrap().clone() {
+                ProbeOutcome::Present(ver, below_minimum) => Ok(WslRuntimeProbe {
+                    runtime,
+                    probed: true,
+                    detected_path: Some(cmd.to_owned()),
+                    installed_version: Some(ver.to_owned()),
+                    min_version: Some("0.164.0".into()),
+                    below_minimum,
+                    default_model: None,
+                    default_effort: None,
+                    error: None,
+                }),
+                ProbeOutcome::Missing => Ok(WslRuntimeProbe {
+                    runtime,
+                    probed: true,
+                    detected_path: None,
+                    installed_version: None,
+                    min_version: Some("0.164.0".into()),
+                    below_minimum: false,
+                    default_model: None,
+                    default_effort: None,
+                    error: None,
+                }),
+                ProbeOutcome::Error(msg) => Err(Error::wsl(msg)),
+            }
+        })));
+
+        // 1. Active resolution warms the cache for passive callers.
+        let warm = service
+            .resolve_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .unwrap();
+        assert_eq!(warm.detected_path.as_deref(), Some(custom_cmd));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Passive cached lookup reuses the warm probe within TTL without re-probing.
+        let cached = service
+            .resolve_cached_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .unwrap();
+        assert_eq!(cached.detected_path.as_deref(), Some(custom_cmd));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Binary moves aside within the 30 s window: active resolution must
+        //    probe freshly, report missing, and evict the stale cached entry.
+        *state.lock().unwrap() = ProbeOutcome::Missing;
+        let missing = service
+            .resolve_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .unwrap();
+        assert!(missing.detected_path.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent passive lookup must not resurrect the evicted stale hit.
+        let cached_after_evict = service
+            .resolve_cached_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .unwrap();
+        assert!(cached_after_evict.detected_path.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 3. Re-warm with a valid binary, then downgrade below minimum: active
+        //    resolution must detect the downgrade and evict the warm entry.
+        *state.lock().unwrap() = ProbeOutcome::Present("0.179.0", false);
+        assert!(service
+            .resolve_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .unwrap()
+            .detected_path
+            .is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        *state.lock().unwrap() = ProbeOutcome::Present("0.163.0", true);
+        let downgraded = service
+            .resolve_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .unwrap();
+        assert!(downgraded.below_minimum);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        // Downgraded probe is not cached for passive callers either.
+        let _ = service
+            .resolve_cached_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        // 4. Probe failure evicts any warm entry instead of leaving stale hits behind.
+        *state.lock().unwrap() = ProbeOutcome::Present("0.179.0", false);
+        assert!(service
+            .resolve_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .unwrap()
+            .detected_path
+            .is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+
+        *state.lock().unwrap() = ProbeOutcome::Error("probe failed");
+        assert!(service
+            .resolve_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
+
+        assert!(service
+            .resolve_cached_command_in_wsl(&env, Runtime::Codex, custom_cmd)
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
     }
 }

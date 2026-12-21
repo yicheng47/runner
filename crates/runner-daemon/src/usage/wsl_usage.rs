@@ -148,7 +148,7 @@ pub(super) fn fetch(
         };
         let Ok(probe) = core
             .wsl
-            .resolve_command_in_wsl(&env, runtime, catalog.command)
+            .resolve_cached_command_in_wsl(&env, runtime, catalog.command)
         else {
             continue;
         };
@@ -163,7 +163,9 @@ pub(super) fn fetch(
             Runtime::Codex => {
                 crate::runtimes::codex::usage::fetch_process(build(false), FETCH_TIMEOUT)
             }
-            Runtime::Antigravity => crate::runtimes::antigravity::usage::fetch_wsl(build),
+            Runtime::Antigravity => crate::runtimes::antigravity::usage::fetch_wsl(build, || {
+                core.wsl.is_distro_running(&env.distro)
+            }),
             Runtime::ClaudeCode => fetch_claude(core, &env),
             _ => continue,
         };

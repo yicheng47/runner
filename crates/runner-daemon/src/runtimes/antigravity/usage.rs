@@ -15,7 +15,12 @@
 //! 2. Preflight runs bare `agy` with `AGY_CLI_CDE_AUTH_ACTION=check`, a
 //!    closed-pipe `stdin`, and `setsid()`. This checks OS credentials and
 //!    `~/.gemini` state without starting printmode or browser OAuth (`exit 0`
-//!    signed in, `exit 1` signed out on macOS `1.5.8`).
+//!    signed in, `exit 1` signed out on macOS `1.5.8`). On WSL2 (`fetch_wsl`),
+//!    `agy >= 1.5.28` uses `agy login --status` instead (covering unified OAuth
+//!    storage in `1.6.x` where `AGY_CLI_CDE_AUTH_ACTION=check` exits `1` even
+//!    when signed in) and rechecks distro running state before every `wsl.exe`
+//!    command and after any `SignIn` failure so a stopped distro is never woken
+//!    and never clears LKG.
 //! 3. Only when version >= `1.5.8` and preflight exits `0` does Runner spawn
 //!    `agy -p /usage --output-format json` with closed-pipe `stdin` and
 //!    `setsid()`.
@@ -200,8 +205,16 @@ mod token_paths {
 #[cfg(windows)]
 pub(crate) fn fetch_wsl(
     build: impl Fn(bool) -> std::process::Command,
+    is_running: impl Fn() -> bool,
 ) -> Result<UsageReading, UnavailableReason> {
-    cli_probe::fetch(build, AUTH_CHECK_TIMEOUT, USAGE_TIMEOUT)
+    cli_probe::fetch_with_runner(
+        build,
+        AUTH_CHECK_TIMEOUT,
+        USAGE_TIMEOUT,
+        true,
+        is_running,
+        cli_probe::run_probe_command,
+    )
 }
 
 mod cli_probe {
@@ -218,56 +231,118 @@ mod cli_probe {
     use std::process::Stdio;
 
     const MIN_USAGE_VERSION: &str = "1.5.8";
+    const LOGIN_STATUS_VERSION: &str = "1.5.28";
 
+    pub(super) struct ProbeOutput {
+        pub(super) exit_code: Option<i32>,
+        pub(super) success: bool,
+        pub(super) stdout: Vec<u8>,
+        pub(super) stderr: Vec<u8>,
+    }
+
+    pub(super) fn uses_login_status_subcommand(version: Option<&str>) -> bool {
+        version.is_some_and(|v| !below_minimum(Some(v), Some(LOGIN_STATUS_VERSION)))
+    }
+
+    pub(super) fn run_probe_command(
+        mut process: Command,
+        timeout: Duration,
+    ) -> Result<ProbeOutput, UnavailableReason> {
+        prepare_isolated_fork(&mut process);
+        let output = run_command_with_timeout(process, timeout)
+            .map_err(|_| UnavailableReason::AntigravityNoAnswer)?;
+        Ok(ProbeOutput {
+            exit_code: output.status.code(),
+            success: output.status.success(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn fetch(
         build: impl Fn(bool) -> Command,
         auth_timeout: Duration,
         usage_timeout: Duration,
     ) -> Result<UsageReading, UnavailableReason> {
-        verify_supported_version(&build, auth_timeout)?;
-        verify_signed_in(&build, auth_timeout)?;
+        fetch_with_runner(
+            build,
+            auth_timeout,
+            usage_timeout,
+            false,
+            || true,
+            run_probe_command,
+        )
+    }
 
+    pub(super) fn fetch_with_runner(
+        build: impl Fn(bool) -> Command,
+        auth_timeout: Duration,
+        usage_timeout: Duration,
+        allow_login_status: bool,
+        is_running: impl Fn() -> bool,
+        mut run: impl FnMut(Command, Duration) -> Result<ProbeOutput, UnavailableReason>,
+    ) -> Result<UsageReading, UnavailableReason> {
+        let version = verify_supported_version(&build, auth_timeout, &is_running, &mut run)?;
+        verify_signed_in(
+            &build,
+            allow_login_status.then_some(version.as_deref()).flatten(),
+            auth_timeout,
+            &is_running,
+            &mut run,
+        )?;
+
+        if !is_running() {
+            return Err(UnavailableReason::AntigravityNoAnswer);
+        }
         let mut process = build(false);
         process.args(["-p", "/usage", "--output-format", "json"]);
         #[cfg(test)]
         if crate::golden::record_command(&process, None, usage_timeout) {
             return Err(UnavailableReason::AntigravityNoAnswer);
         }
-        prepare_isolated_fork(&mut process);
 
-        let output = run_command_with_timeout(process, usage_timeout)
-            .map_err(|_| UnavailableReason::AntigravityNoAnswer)?;
+        let output = run(process, usage_timeout)?;
 
-        if !output.status.success() {
+        if !output.success {
             let combined = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            if looks_like_sign_in(&combined) {
+            if looks_like_sign_in(&combined) && is_running() {
                 return Err(UnavailableReason::SignIn);
             }
             return Err(UnavailableReason::AntigravityNoAnswer);
         }
 
-        parse_antigravity_output(&output.stdout).map(Into::into)
+        match parse_antigravity_output(&output.stdout) {
+            Ok(windows) => Ok(windows.into()),
+            Err(UnavailableReason::SignIn) if !is_running() => {
+                Err(UnavailableReason::AntigravityNoAnswer)
+            }
+            Err(reason) => Err(reason),
+        }
     }
 
     fn verify_supported_version(
-        build: impl Fn(bool) -> Command,
+        build: &impl Fn(bool) -> Command,
         timeout: Duration,
-    ) -> Result<(), UnavailableReason> {
+        is_running: &impl Fn() -> bool,
+        run: &mut impl FnMut(Command, Duration) -> Result<ProbeOutput, UnavailableReason>,
+    ) -> Result<Option<String>, UnavailableReason> {
+        if !is_running() {
+            return Err(UnavailableReason::AntigravityNoAnswer);
+        }
         let mut process = build(false);
         process.arg("--version");
         #[cfg(test)]
         if crate::golden::record_command(&process, None, timeout) {
-            return Ok(());
+            return Ok(None);
         }
-        prepare_isolated_fork(&mut process);
 
-        let output = run_command_with_timeout(process, timeout)
-            .map_err(|_| UnavailableReason::AntigravityNoAnswer)?;
-        if !output.status.success() {
+        let output = run(process, timeout)?;
+        if !output.success {
             return Err(UnavailableReason::AntigravityNoAnswer);
         }
         let Some(version) = parse_version(&output.stdout) else {
@@ -276,26 +351,39 @@ mod cli_probe {
         if below_minimum(Some(version.as_str()), Some(MIN_USAGE_VERSION)) {
             return Err(UnavailableReason::AntigravityNoAnswer);
         }
-        Ok(())
+        Ok(Some(version))
     }
 
     fn verify_signed_in(
-        build: impl Fn(bool) -> Command,
+        build: &impl Fn(bool) -> Command,
+        login_status_version: Option<&str>,
         timeout: Duration,
+        is_running: &impl Fn() -> bool,
+        run: &mut impl FnMut(Command, Duration) -> Result<ProbeOutput, UnavailableReason>,
     ) -> Result<(), UnavailableReason> {
-        // Bare `agy` with `AGY_CLI_CDE_AUTH_ACTION=check` evaluates `len(os.Args) <= 1`
-        // before TUI, printmode, or browser OAuth setup.
-        let mut process = build(true);
+        if !is_running() {
+            return Err(UnavailableReason::AntigravityNoAnswer);
+        }
+        // On WSL2 (`fetch_wsl`), `agy >= 1.5.28` provides `agy login --status`
+        // (exit 0 when signed in, 1 when signed out), covering unified OAuth
+        // storage in `1.6.x` where legacy `AGY_CLI_CDE_AUTH_ACTION=check` exits
+        // 1 even when signed in. Native Unix and older `1.5.8..1.5.27` builds
+        // use bare `agy` with `AGY_CLI_CDE_AUTH_ACTION=check`.
+        let process = if uses_login_status_subcommand(login_status_version) {
+            let mut cmd = build(false);
+            cmd.args(["login", "--status"]);
+            cmd
+        } else {
+            build(true)
+        };
         #[cfg(test)]
         if crate::golden::record_command(&process, None, timeout) {
             return Ok(());
         }
-        prepare_isolated_fork(&mut process);
 
-        let output = run_command_with_timeout(process, timeout)
-            .map_err(|_| UnavailableReason::AntigravityNoAnswer)?;
+        let output = run(process, timeout)?;
 
-        if output.status.success() {
+        if output.success {
             return Ok(());
         }
 
@@ -304,7 +392,7 @@ mod cli_probe {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        if output.status.code() == Some(1) || looks_like_sign_in(&combined) {
+        if (output.exit_code == Some(1) || looks_like_sign_in(&combined)) && is_running() {
             Err(UnavailableReason::SignIn)
         } else {
             Err(UnavailableReason::AntigravityNoAnswer)
