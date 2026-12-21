@@ -92,6 +92,57 @@ impl RemoteAccess {
 }
 
 #[derive(Clone)]
+pub(crate) struct LocalPlacement {
+    new_tab: bool,
+    before: Option<runner_core::protocol::node::NodeRow>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    started: u64,
+}
+
+impl LocalPlacement {
+    pub(crate) fn capture(store: &crate::app_store::AppStore, id: Option<&str>) -> Self {
+        Self {
+            new_tab: id.is_none(),
+            before: id
+                .and_then(|id| store.nodes.iter().find(|node| node.id == id))
+                .cloned(),
+            epoch: store.launch_epoch.clone(),
+            started: store
+                .launch_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn check_connection(&self) -> ClientResult<()> {
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != self.started {
+            return Err(ClientError::msg("Daemon connection changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(
+        &self,
+        current: Option<&runner_core::protocol::node::NodeRow>,
+    ) -> ClientResult<()> {
+        self.check_connection()?;
+        if self.new_tab && current.is_none() {
+            return Ok(());
+        }
+        if let (Some(before), Some(current)) = (&self.before, current) {
+            if current.parent_id == before.parent_id
+                && current.layout == before.layout
+                && current.name == before.name
+            {
+                return Ok(());
+            }
+        }
+        Err(ClientError::msg(crate::i18n::text(
+            "ui.the_target_tab_is_no_longer_active",
+        )))
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct FrontPageClient {
     pub(crate) target: FrontPageTarget,
     daemon: DaemonClient,
@@ -502,6 +553,17 @@ impl FrontPageClient {
     }
 
     pub(crate) fn launch_chat(&self, launch: &mut ChatLaunch) -> ClientResult<ChatLaunched> {
+        self.launch_chat_checked(launch, None)
+    }
+
+    pub(crate) fn launch_chat_checked(
+        &self,
+        launch: &mut ChatLaunch,
+        expected: Option<&LocalPlacement>,
+    ) -> ClientResult<ChatLaunched> {
+        if let Some(expected) = expected {
+            expected.check_connection()?;
+        }
         let session = if let Some(session) = &launch.started {
             session.clone()
         } else {
@@ -517,7 +579,7 @@ impl FrontPageClient {
             if self.is_remote() {
                 self.layout(&layout, layout.parent_id.clone())?;
             } else {
-                self.launcher_layout(&layout, launch.input.project.clone())?;
+                self.place_launch(&layout, launch.input.project.clone(), expected)?;
             }
             Some(layout)
         } else {
@@ -526,6 +588,7 @@ impl FrontPageClient {
         Ok(ChatLaunched { session, layout })
     }
 
+    #[cfg(test)]
     pub(crate) fn launcher_layout(
         &self,
         layout: &runner_app::pane_layout::PaneLayout,
@@ -534,8 +597,20 @@ impl FrontPageClient {
         if self.is_remote() {
             return self.layout(layout, project);
         }
+        self.place_launch(layout, project, None)
+    }
+
+    pub(crate) fn place_launch(
+        &self,
+        layout: &runner_app::pane_layout::PaneLayout,
+        project: Option<String>,
+        expected: Option<&LocalPlacement>,
+    ) -> ClientResult<()> {
         let nodes = self.daemon.node_list()?;
         let existing = nodes.iter().find(|node| node.id == layout.id);
+        if let Some(expected) = expected {
+            expected.check(existing)?;
+        }
         let existing_project =
             existing.and_then(|node| crate::surfaces::sidebar::node_project_id(&nodes, node));
         let parent = if existing.is_some() && existing_project == project {
@@ -570,6 +645,9 @@ impl FrontPageClient {
             order.push(existing.id.clone());
             self.daemon
                 .node_move(existing.id.clone(), parent.clone(), order)?;
+        }
+        if let Some(expected) = expected {
+            expected.check_connection()?;
         }
         let mut draft = layout.clone();
         draft.parent_id = parent;
@@ -1592,6 +1670,22 @@ impl FrontPageClient {
                 text,
             }),
         )
+    }
+
+    pub(crate) fn mission_presentation(
+        &self,
+        node: Option<&str>,
+    ) -> ClientResult<runner_app::pane_layout::MissionLayout> {
+        let rows = self.daemon.node_list()?;
+        let row = rows
+            .iter()
+            .find(|row| {
+                Some(row.id.as_str()) == node
+                    && row.node_type == runner_core::protocol::node::NodeType::Mission
+            })
+            .ok_or_else(|| ClientError::msg("mission node is missing"))?;
+        runner_app::pane_layout::MissionLayout::from_node_row(row)
+            .map_err(|error| ClientError::msg(error.to_string()))
     }
 
     pub(crate) fn save_mission_presentation(

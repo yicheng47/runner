@@ -292,6 +292,11 @@ impl MissionWorkspace {
             #[cfg(test)]
             drawer_close_gates: std::collections::VecDeque::new(),
             drawer_resizing: false,
+            pending_drawer_resizes: 0,
+            pending_drawer_selections: 0,
+            drawer_selection_seq: 0,
+            starting_drawer_shells: HashSet::new(),
+            drawer_write: None,
             closing_drawer_shells: HashSet::new(),
             drawer_exit_codes: HashMap::new(),
             active: false,
@@ -449,6 +454,8 @@ impl MissionWorkspace {
         self.drawer_close_focus_token = self.drawer_close_focus_token.wrapping_add(1);
         self.drawer_close_focus_subscription = None;
         self.drawer_resizing = false;
+        self.pending_drawer_resizes = 0;
+        self.pending_drawer_selections = 0;
         self.closing_drawer_shells.clear();
         self.drawer_exit_codes.clear();
         self.mission = None;
@@ -924,14 +931,102 @@ impl MissionWorkspace {
             return Ok(());
         };
         self.mission_node_id = Some(row.id.clone());
-        self.layout = MissionLayout::from_node_row(&row)?;
+        let mut layout = MissionLayout::from_node_row(&row)?;
+        // A launch can publish its updated shell list before the user's next edit is saved.
+        if self.drawer_resizing || self.pending_drawer_resizes > 0 {
+            layout.drawer.set_height(self.layout.drawer.height());
+        }
+        if self.pending_drawer_selections > 0 {
+            if let Some(active) = self.layout.drawer.active_shell() {
+                layout.drawer.activate(active);
+            }
+            layout
+                .drawer
+                .set_open(self.layout.drawer.open() && !layout.drawer.shells().is_empty());
+        }
+        self.layout = layout;
         Ok(())
     }
 
-    pub(super) fn persist_mission_layout(&self, _cx: &App) -> Result<()> {
-        self.client
-            .save_mission_presentation(self.mission_node_id.as_deref(), &self.layout)?;
-        Ok(())
+    // Layout writes replace the entire drawer. Run them in submission order and
+    // read the current shell list after the previous writer finishes.
+    pub(super) fn queue_drawer_write<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        write: impl FnOnce() -> T + Send + 'static,
+    ) -> gpui::Task<T> {
+        let (done, next) = futures::channel::oneshot::channel();
+        let previous = self.drawer_write.replace(next);
+        cx.spawn(async move |_, cx| {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let result = cx.background_spawn(async move { write() }).await;
+            let _ = done.send(());
+            result
+        })
+    }
+
+    pub(super) fn persist_mission_layout(&mut self, resize: bool, cx: &mut Context<Self>) {
+        if self.presentation.is_remote() {
+            return;
+        }
+        let client = self.client.clone();
+        let node = self.mission_node_id.clone();
+        let generation = self.generation;
+        let desired = self.layout.drawer.clone();
+        if resize {
+            self.pending_drawer_resizes += 1;
+        } else {
+            self.pending_drawer_selections += 1;
+            self.drawer_selection_seq = self.drawer_selection_seq.wrapping_add(1);
+        }
+        let store = self.app_store.clone();
+        let connection =
+            crate::surfaces::front_page::client::LocalPlacement::capture(store.read(cx), None);
+        let epoch = connection.clone();
+        let task = self.queue_drawer_write(cx, move || {
+            connection.check_connection()?;
+            let mut layout = client.mission_presentation(node.as_deref())?;
+            if resize {
+                layout.drawer.set_height(desired.height());
+            } else {
+                if let Some(id) = desired.active_shell() {
+                    layout.drawer.activate(id);
+                }
+                layout
+                    .drawer
+                    .set_open(desired.open() && !layout.drawer.shells().is_empty());
+            }
+            connection.check_connection()?;
+            client.save_mission_presentation(node.as_deref(), &layout)
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let refreshed = AppStore::refresh_after_write(&store, false, cx).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                if resize {
+                    this.pending_drawer_resizes -= 1;
+                } else {
+                    this.pending_drawer_selections -= 1;
+                }
+                if epoch.check_connection().is_ok() && !store.read(cx).daemon_disconnected {
+                    let loaded = this.load_mission_layout(cx);
+                    if let Err(error) = result
+                        .and(refreshed)
+                        .map_err(anyhow::Error::from)
+                        .and(loaded)
+                    {
+                        this.report_error(error.to_string(), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn drawer_session_entry(

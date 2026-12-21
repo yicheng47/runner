@@ -527,10 +527,19 @@ pub(super) mod tests {
 
         pub(in crate::surfaces) fn wait(
             &mut self,
+            done: impl FnMut(&mut Self) -> bool,
+            what: &str,
+        ) {
+            self.wait_with_timeout(std::time::Duration::from_secs(5), done, what);
+        }
+
+        pub(in crate::surfaces) fn wait_with_timeout(
+            &mut self,
+            timeout: std::time::Duration,
             mut done: impl FnMut(&mut Self) -> bool,
             what: &str,
         ) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + timeout;
             loop {
                 self.visual.run_until_parked();
                 if done(self) {

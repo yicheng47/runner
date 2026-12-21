@@ -309,6 +309,8 @@ fn successful_chat_terminal_and_mission_starts_reveal_their_collapsed_destinatio
                             &conn, parent.as_deref(), "Started chat", 0, &layout.serialize().unwrap(),
                         ).unwrap();
                         drop(conn);
+                        root.refresh_sessions(cx);
+                        root.reload_tabs(cx).unwrap();
                         root.finish_local_chat_launch(
                             Some("started-chat".into()),
                             Ok(crate::surfaces::front_page::client::ChatLaunched {

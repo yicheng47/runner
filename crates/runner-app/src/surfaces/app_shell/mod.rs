@@ -139,7 +139,19 @@ impl NativeRoot {
         window.set_background_appearance(background);
         window.set_rem_size(px(16. * self.settings(cx).app_zoom));
         if let Some(error) = self.error.take() {
-            self.show_toast(error, ToastTone::Error, cx);
+            // A store refresh may repeat the drawer failure without its mission owner.
+            let reported = self.toasts.active().is_some_and(|toast| {
+                matches!(
+                    toast.owner,
+                    Some(crate::toast::ToastOwner::MissionAction {
+                        computer_id: None,
+                        ..
+                    })
+                ) && toast.message == error.resolve().as_ref()
+            });
+            if !reported {
+                self.show_toast(error, ToastTone::Error, cx);
+            }
         }
 
         let workspace = if self.remote_client.is_active() {

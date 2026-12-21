@@ -677,7 +677,10 @@ impl MissionWorkspace {
                     );
                     if settled {
                         this.transitions.remove(&tracked_id);
-                        if drawer_session_should_take_focus(&this.layout, &tracked_id) {
+                        if drawer_session_should_take_focus(&this.layout, &tracked_id)
+                            && (transition.kind != MissionTransitionKind::Starting
+                                || this.drawer_focus.is_focused(window))
+                        {
                             this.focus_mission_drawer_terminal(&tracked_id, window, cx);
                         }
                         cx.notify();

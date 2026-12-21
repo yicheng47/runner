@@ -720,15 +720,22 @@ impl NativeRoot {
                         self.chat_lifecycle
                             .update_transition_baseline(&session_id, seq);
                     }
-                    self.refresh_sessions(cx);
-                    if let Some(layout) = self.tabs.active().cloned().filter(|layout| {
-                        layout.all_session_ids().iter().any(|id| id == &session_id)
-                    }) {
-                        if let Err(error) = self.ensure_attached(&layout, &session_id, window, cx) {
-                            self.show_chat_error(error.to_string(), cx);
+                    // AppStore already queues a full refresh for session/spawned.
+                    if self.session_entry(&session_id, cx).is_some() {
+                        if let Some(layout) = self
+                            .tabs
+                            .active()
+                            .cloned()
+                            .filter(|layout| layout.all_session_ids().contains(&session_id))
+                        {
+                            if let Err(error) =
+                                self.ensure_attached(&layout, &session_id, window, cx)
+                            {
+                                self.show_chat_error(error.to_string(), cx);
+                            }
                         }
                     }
-                    self.sync_active_chat_detail(cx);
+                    self.sync_cached_active_chat_detail(cx);
                 }
             }
             "session/fork-started" => {
@@ -956,6 +963,8 @@ impl NativeRoot {
                                 this.focus_drawer_terminal(&tracked_id, window, cx);
                             } else if this.active_focused_session_id().as_deref()
                                 == Some(tracked_id.as_str())
+                                && (transition.kind != chat_lifecycle::TransitionKind::Starting
+                                    || this.chat_focus.is_focused(window))
                             {
                                 this.focus_active_terminal(window, cx);
                             }

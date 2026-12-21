@@ -1,7 +1,9 @@
+use super::launch::LaunchOrigin;
 use super::launcher_model::{
     self as model, CrewEntry, EntryKey, KeyResult, RecentStore, SearchEntry, SlotLine,
 };
 use super::*;
+use crate::surfaces::front_page::client::LocalPlacement;
 use crate::surfaces::front_page::folder_picker::{FolderChosen, FolderPicker};
 use crate::surfaces::front_page::{
     client::{ChatLaunch, ChatStart},
@@ -3362,10 +3364,7 @@ fn prepare_shell_start(
     cwd: Option<String>,
     worktree: Option<WorktreeSpec>,
     size: (u16, u16),
-) -> (
-    crate::surfaces::front_page::actions::ShellStart,
-    (PaneLayout, String),
-) {
+) -> crate::surfaces::front_page::actions::ShellStart {
     let mut draft = placement
         .as_ref()
         .map(|(layout, _)| layout.clone())
@@ -3379,70 +3378,30 @@ fn prepare_shell_start(
     let pane = placement
         .map(|(_, pane)| pane)
         .unwrap_or_else(|| draft.focused_pane_id.clone());
-    let local_placement = (draft.clone(), pane.clone());
-    let input = crate::surfaces::front_page::actions::ShellStart {
+    crate::surfaces::front_page::actions::ShellStart {
         draft,
         pane: Some(pane),
         project: scope.project_id().map(str::to_owned),
         cwd,
         worktree,
         size,
-    };
-    (input, local_placement)
-}
-
-fn spawn_shell_launch_task(
-    remote: bool,
-    operation: impl FnOnce() -> Result<crate::surfaces::front_page::actions::Completion, String>
-        + Send
-        + 'static,
-    local_placement: (PaneLayout, String),
-    placement_client: FrontPageClient,
-    placement_project: Option<String>,
-    mut tab_guard: Option<TabStart>,
-    cx: &App,
-) -> gpui::Task<(
-    Option<TabStart>,
-    Result<crate::surfaces::front_page::actions::Completion, String>,
-)> {
-    cx.background_spawn(async move {
-        let result = (|| {
-            let mut done = operation()?;
-            if !remote {
-                let (mut layout, pane) = local_placement;
-                layout
-                    .assign_session(&pane, done.session.as_ref().unwrap())
-                    .map_err(|error| error.to_string())?;
-                if let Err(error) = placement_client.launcher_layout(&layout, placement_project) {
-                    let _ = placement_client.close(done.session.as_ref().unwrap());
-                    return Err(error.to_string());
-                }
-                done.layout = Some(layout);
-            }
-            Ok(done)
-        })();
-        if remote {
-            if let (Some(guard), Ok(_)) = (tab_guard.as_mut(), &result) {
-                guard.await_host();
-            }
-        }
-        (tab_guard, result)
-    })
+    }
 }
 
 fn spawn_chat_launch_task(
     client: FrontPageClient,
     mut launch: ChatLaunch,
-    directory: PathBuf,
-    recent_key: EntryKey,
+    recent: (PathBuf, EntryKey),
     use_role_directory: bool,
     mut tab_guard: Option<TabStart>,
+    expected: Option<LocalPlacement>,
     cx: &App,
 ) -> gpui::Task<(
     Option<TabStart>,
     ChatLaunch,
     runner_core::protocol::ClientResult<crate::surfaces::front_page::client::ChatLaunched>,
 )> {
+    let (directory, recent_key) = recent;
     let target = client.target.clone();
     let remote_target = client.is_remote();
     cx.background_spawn(async move {
@@ -3454,7 +3413,7 @@ fn spawn_chat_launch_task(
                     }
                 }
             }
-            client.launch_chat(&mut launch)
+            client.launch_chat_checked(&mut launch, expected.as_ref())
         })();
         if launch.started.is_some() {
             record_launcher_use(&directory, &target, recent_key);
@@ -3624,6 +3583,20 @@ impl NativeRoot {
             LauncherState::reconcile_cached(&launcher, &target, &store, computer, window, cx);
             return launcher;
         }
+        // A node event may render the reserved pane before the write reply rekeys its page.
+        if let Some(key) = pane.as_ref().filter(|_| !self.remote_client.is_active()) {
+            if let Some(waiting) = self.launchers.snapshot().into_iter().find(|candidate| {
+                let view = candidate.read(cx);
+                view.client.target == target
+                    && view.pane.is_none()
+                    && matches!(
+                        view.update_retry.as_ref().map(|retry| &retry.action),
+                        Some(UpdateAction::Chat(request)) if request.pane.as_ref() == Some(key)
+                    )
+            }) {
+                return waiting;
+            }
+        }
         let locked_project = pane
             .is_none()
             .then(|| self.launchers.take_replaced_page_project(&target, cx))
@@ -3791,6 +3764,7 @@ impl NativeRoot {
         launcher: &Entity<ChatLauncher>,
         pane: Option<PaneKey>,
         scope: &ProjectScope,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneKey> {
         if pane.is_some() || launcher.read(cx).client.is_remote() {
@@ -3799,21 +3773,274 @@ impl NativeRoot {
         let mut layout = PaneLayout::single(None, &[]);
         layout.id = runner_core::event_log::UlidGen::new().next().unwrap();
         layout.parent_id = scope.project_id().map(str::to_owned);
-        if let Err(error) = launcher
-            .read(cx)
-            .client
-            .launcher_layout(&layout, layout.parent_id.clone())
-        {
-            launcher.update(cx, |view, cx| view.set_error(error.to_string(), cx));
-            return None;
-        }
-        let _ = self.reload_tabs(cx);
-        self.tabs.activate(&layout.id);
-        self.set_route(AppRoute::Chat, cx);
         let pane = PaneKey::new(&layout.id, &layout.focused_pane_id);
-        self.launchers
-            .bind_reserved_pane(launcher, pane.clone(), scope, cx);
+        let store = self.app_store.clone();
+        let reservation = TabStart::begin(
+            store.read(cx).launcher_tabs_pending.clone(),
+            format!("local:{}", layout.id),
+            layout.clone(),
+        )?;
+        let origin = LaunchOrigin::capture(self, window, cx);
+        let client = launcher.read(cx).client.clone();
+        let scope = scope.clone();
+        let reserved = pane.clone();
+        let expected = LocalPlacement::capture(store.read(cx), None);
+        let view = launcher.clone();
+        let tab_id = layout.id.clone();
+        let task = cx.background_spawn(async move {
+            expected.check_connection()?;
+            client.place_launch(&layout, layout.parent_id.clone(), Some(&expected))
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let refreshed = AppStore::refresh_after_launch(&store, cx).await;
+            drop(reservation);
+            let _ = weak.update_in(cx, |root, window, cx| {
+                let page = root.launchers.page(&view.read(cx).client.target) == Some(&view);
+                let current =
+                    page && origin.current(root, window, cx, |layout| layout.id == tab_id);
+                if !origin.connected(root, cx) {
+                    view.update(cx, |view, cx| {
+                        view.update_retry = None;
+                        view.clear_pending(cx);
+                    });
+                    if !page {
+                        root.launchers.remove(&view);
+                    }
+                } else if result.is_ok() || root.tabs.tabs().iter().any(|tab| tab.id == tab_id) {
+                    root.launchers
+                        .bind_reserved_pane(&view, reserved, &scope, cx);
+                    if current {
+                        root.apply_tab_rows(cx);
+                        if root.tabs.activate(&tab_id) {
+                            root.set_route(AppRoute::Chat, cx);
+                        }
+                    }
+                    if let Err(error) = result.and(refreshed) {
+                        root.show_chat_error(error.to_string(), cx);
+                    }
+                } else if let Err(error) = result {
+                    view.update(cx, |view, cx| {
+                        view.update_retry = None;
+                        view.set_error(error.to_string(), cx);
+                    });
+                    if !page {
+                        root.launchers.remove(&view);
+                        root.show_chat_error(error.to_string(), cx);
+                    }
+                }
+                root.drain_ready_launches(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
         Some(pane)
+    }
+
+    pub(crate) fn launch_local_shell(
+        &mut self,
+        input: crate::surfaces::front_page::actions::ShellStart,
+        launcher: Option<Entity<ChatLauncher>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.app_store.clone();
+        let mut draft = input.draft;
+        let existing = !draft.id.is_empty()
+            && launcher
+                .as_ref()
+                .is_none_or(|view| view.read(cx).pane.is_some());
+        let key = if existing {
+            format!("local:{}", draft.id)
+        } else {
+            format!("new-shell:{}", self.window_label)
+        };
+        let Some(guard) = TabStart::begin(
+            store.read(cx).launcher_tabs_pending.clone(),
+            key,
+            draft.clone(),
+        ) else {
+            if let Some(launcher) = launcher {
+                launcher.update(cx, |view, cx| view.clear_pending(cx));
+            }
+            return;
+        };
+        let expected =
+            LocalPlacement::capture(store.read(cx), existing.then_some(draft.id.as_str()));
+        let direct = launcher.is_none();
+        let target = PaneKey::new(&draft.id, input.pane.as_deref().expect("shell pane"));
+        let origin = LaunchOrigin::capture(self, window, cx);
+        let scope = ProjectScope::or_root(input.project.clone());
+        let client = FrontPageClient::local(store.read(cx).client.clone());
+        let place = !draft.id.is_empty();
+        let destination = target.clone();
+        let task = cx.background_spawn(async move {
+            expected.check_connection()?;
+            let session =
+                client.start_shell(input.project.clone(), input.cwd, input.worktree, input.size)?;
+            if place {
+                draft
+                    .assign_session(&destination.pane_id, &session)
+                    .map_err(|error| runner_core::protocol::ClientError::msg(error.to_string()))?;
+                if direct {
+                    let rows = client.local_daemon().node_list()?;
+                    expected.check(rows.iter().find(|row| row.id == draft.id))?;
+                    client.layout(&draft, input.project)?;
+                } else {
+                    expected.check_connection()?;
+                    client.place_launch(&draft, input.project, Some(&expected))?;
+                }
+            }
+            Ok::<_, runner_core::protocol::ClientError>(session)
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let refreshed = AppStore::refresh_after_launch(&store, cx).await;
+            drop(guard);
+            let _ = weak.update_in(cx, |root, window, cx| {
+                cx.defer_in(window, |root, window, cx| {
+                    root.drain_ready_launches(window, cx)
+                });
+                let current = origin.current(root, window, cx, |tab| {
+                    result.as_ref().is_ok_and(|id| tab.contains_session(id))
+                }) && launcher
+                    .as_ref()
+                    .is_none_or(|view| root.local_launcher_selected(view, cx));
+                if direct && existing && (result.is_err() || refreshed.is_err()) {
+                    root.panes.clear_transition_for_tab(&target.tab_id);
+                }
+                if !origin.connected(root, cx) {
+                    if let Some(launcher) = launcher {
+                        launcher.update(cx, |view, cx| view.clear_pending(cx));
+                        if result.is_ok() || !root.launcher_target_available(&launcher, cx) {
+                            root.launchers.remove(&launcher);
+                        }
+                    }
+                    return;
+                }
+                if root.remote_client.is_local() {
+                    root.apply_tab_rows(cx);
+                }
+                if let (Some(launcher), Ok(session), Err(error)) = (&launcher, &result, &refreshed)
+                {
+                    if root.await_placed_launcher(launcher, session, error, cx) {
+                        return;
+                    }
+                }
+                let result = result.map_err(|error| error.to_string());
+                let mut inline_error = false;
+                if let Some(launcher) = &launcher {
+                    let placed = place
+                        && root.tabs.tabs().iter().any(|tab| {
+                            tab.id == target.tab_id
+                                && tab.root.leaves().iter().any(|leaf| {
+                                    leaf.id == target.pane_id && leaf.session_id.is_some()
+                                })
+                        });
+                    inline_error =
+                        result.is_err() && !placed && root.launcher_target_available(launcher, cx);
+                    launcher.update(cx, |view, cx| {
+                        view.finish_shell_launch(
+                            false,
+                            &result.clone().map(Some),
+                            !inline_error,
+                            cx,
+                        )
+                    });
+                    if !inline_error {
+                        root.launchers.remove(launcher);
+                    }
+                }
+                cx.notify();
+                let result = result.map_err(anyhow::Error::msg).and_then(|session| {
+                    refreshed?;
+                    if !current {
+                        return Ok(());
+                    }
+                    if place && !root.launch_pane_contains(&target, &session) {
+                        return Ok(());
+                    }
+                    if !root.tabs.activate_session(&session) {
+                        bail!("terminal tab was not created");
+                    }
+                    root.sync_active_project_from_active_tab(cx);
+                    root.set_route(AppRoute::Chat, cx);
+                    root.ensure_active_tab_attached(window, cx)?;
+                    if launcher.is_some() {
+                        root.reveal_started_scope(&scope, cx);
+                    }
+                    root.mark_active_tab_viewed(window, cx);
+                    root.sync_cached_active_chat_detail(cx);
+                    root.begin_chat_transition(
+                        &session,
+                        chat_lifecycle::TransitionKind::Starting,
+                        Some(0),
+                        window,
+                        cx,
+                    );
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    if !inline_error {
+                        root.show_chat_error(error.to_string(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn await_placed_launcher(
+        &mut self,
+        launcher: &Entity<ChatLauncher>,
+        session: &str,
+        error: &runner_core::protocol::ClientError,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if launcher.read(cx).pane.is_none() || !self.launcher_target_available(launcher, cx) {
+            return false;
+        }
+        // The write succeeded but the node read failed. Keep the existing launcher
+        // non-submittable until the next node event replaces it with the terminal.
+        launcher.update(cx, |view, cx| {
+            view.launched_session = Some(session.to_owned());
+            cx.notify();
+        });
+        self.show_chat_error(error.to_string(), cx);
+        true
+    }
+
+    fn local_launcher_selected(&self, launcher: &Entity<ChatLauncher>, cx: &App) -> bool {
+        let view = launcher.read(cx);
+        if view.pane.is_none() {
+            self.launchers.page(&view.client.target) == Some(launcher)
+        } else {
+            self.update_launcher_visible(launcher, cx)
+        }
+    }
+
+    fn launcher_target_available(&self, launcher: &Entity<ChatLauncher>, cx: &App) -> bool {
+        let view = launcher.read(cx);
+        self.launchers.get(&view.client.target, view.pane.as_ref()) == Some(launcher)
+            && view.pane.as_ref().is_none_or(|pane| {
+                self.tabs.tabs().iter().any(|tab| {
+                    tab.id == pane.tab_id
+                        && tab
+                            .root
+                            .leaves()
+                            .iter()
+                            .any(|leaf| leaf.id == pane.pane_id && leaf.session_id.is_none())
+                })
+            })
+    }
+
+    fn launch_pane_contains(&self, target: &PaneKey, session: &str) -> bool {
+        self.tabs.tabs().iter().any(|layout| {
+            layout.id == target.tab_id
+                && layout.root.leaves().iter().any(|leaf| {
+                    leaf.id == target.pane_id && leaf.session_id.as_deref() == Some(session)
+                })
+        })
     }
 
     pub(super) fn launch_from_launcher(
@@ -3851,7 +4078,8 @@ impl NativeRoot {
                 runtime,
                 installed.as_deref(),
             );
-            let pane = self.reserve_update_pane(&launcher, request.pane, &request.scope, cx);
+            let pane =
+                self.reserve_update_pane(&launcher, request.pane, &request.scope, window, cx);
             let retry_request = LaunchRequest {
                 pane,
                 initial_prompt,
@@ -3882,6 +4110,21 @@ impl NativeRoot {
                 layout.parent_id = request.scope.project_id().map(str::to_owned);
             }
         }
+        let size = placement
+            .as_ref()
+            .map(|(layout, pane)| self.estimated_terminal_size(layout, pane, window, cx))
+            .unwrap_or((INITIAL_COLS, INITIAL_ROWS));
+        if request.key.is_none() && !client.is_remote() {
+            let input = prepare_shell_start(
+                placement,
+                &request.scope,
+                request.cwd,
+                request.worktree,
+                size,
+            );
+            self.launch_local_shell(input, Some(launcher), window, cx);
+            return;
+        }
         let tab_guard = if let Some((layout, _)) = &placement {
             let displayed_target = self.front_page_client(cx).target;
             let Some(guard) = LauncherState::begin_tab_start(
@@ -3899,12 +4142,8 @@ impl NativeRoot {
         } else {
             None
         };
-        let size = placement
-            .as_ref()
-            .map(|(layout, pane)| self.estimated_terminal_size(layout, pane, window, cx))
-            .unwrap_or((INITIAL_COLS, INITIAL_ROWS));
         let Some(key) = request.key else {
-            let (input, local_placement) = prepare_shell_start(
+            let input = prepare_shell_start(
                 placement,
                 &request.scope,
                 request.cwd,
@@ -3920,15 +4159,14 @@ impl NativeRoot {
             };
             let remote = action.client.is_remote();
             let scope = request.scope;
-            let task = spawn_shell_launch_task(
-                remote,
-                operation,
-                local_placement,
-                client,
-                scope.project_id().map(str::to_owned),
-                tab_guard,
-                cx,
-            );
+            let task = cx.background_spawn(async move {
+                let mut tab_guard = tab_guard;
+                let result = operation();
+                if let (Some(guard), Ok(_)) = (tab_guard.as_mut(), &result) {
+                    guard.await_host();
+                }
+                (tab_guard, result)
+            });
             cx.spawn_in(window, async move |weak, cx| {
                 let (tab_guard, result) = task.await;
                 drop(tab_guard);
@@ -3961,45 +4199,13 @@ impl NativeRoot {
                         && result.is_ok()
                         && action.client.valid()
                         && root.front_page_client(cx).target == action.client.target;
-                    let (result, toast_took_error) =
+                    let (_, toast_took_error) =
                         WorkspaceAction::complete_shell(root, action, result, cx);
                     launcher.update(cx, |launcher, cx| {
                         launcher.finish_shell_launch(remote, &launch_outcome, toast_took_error, cx);
                     });
                     if reveal_remote {
                         root.reveal_started_scope(&scope, cx);
-                    }
-                    if !remote {
-                        if let Some(Ok(done)) = result {
-                            if let Some(session) = done.session {
-                                root.refresh_sessions(cx);
-                                let result = root.reload_tabs(cx).and_then(|_| {
-                                    root.tabs.activate_session(&session);
-                                    root.sync_active_project_from_active_tab(cx);
-                                    root.set_route(AppRoute::Chat, cx);
-                                    root.ensure_active_tab_attached(window, cx)
-                                });
-                                if let Err(error) = result {
-                                    launcher.update(cx, |launcher, cx| {
-                                        launcher.set_error(error.to_string(), cx);
-                                    });
-                                } else {
-                                    if root.remote_client.is_local() {
-                                        root.reveal_started_scope(&scope, cx);
-                                    }
-                                    root.launchers.remove(&launcher);
-                                    root.mark_active_tab_viewed(window, cx);
-                                    root.sync_active_chat_detail(cx);
-                                    root.begin_chat_transition(
-                                        &session,
-                                        chat_lifecycle::TransitionKind::Starting,
-                                        Some(0),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }
-                        }
                     }
                     cx.notify();
                 });
@@ -4037,23 +4243,45 @@ impl NativeRoot {
             return;
         }
         let directory = self.app_store.read(cx).app_data_dir.clone();
-        let completion_target = client.target.clone();
+        let store = self.app_store.clone();
+        let origin = LaunchOrigin::capture(self, window, cx);
+        let expected = (!client.is_remote()).then(|| {
+            LocalPlacement::capture(
+                store.read(cx),
+                launch
+                    .placement
+                    .as_ref()
+                    .map(|(layout, _)| layout.id.as_str()),
+            )
+        });
         let task = spawn_chat_launch_task(
             client,
             launch,
-            directory,
-            key.clone(),
+            (directory, key.clone()),
             use_role_directory,
             tab_guard,
+            expected,
             cx,
         );
         cx.spawn_in(window, async move |weak, cx| {
             let (tab_guard, launch, result) = task.await;
+            let refreshed = if remote.is_none() {
+                AppStore::refresh_after_launch(&store, cx).await
+            } else {
+                Ok(())
+            };
             drop(tab_guard);
             let _ = weak.update_in(cx, |root, window, cx| {
                 cx.defer_in(window, |root, window, cx| {
                     root.drain_ready_launches(window, cx)
                 });
+                if remote.is_none() && !origin.connected(root, cx) {
+                    launcher.update(cx, |view, cx| view.clear_pending(cx));
+                    if result.is_ok() || !root.launcher_target_available(&launcher, cx) {
+                        root.launchers.remove(&launcher);
+                    }
+                    return;
+                }
                 if let Some(gate) = result
                     .as_ref()
                     .err()
@@ -4066,6 +4294,7 @@ impl NativeRoot {
                             .as_ref()
                             .map(|(layout, pane)| PaneKey::new(&layout.id, pane)),
                         &scope,
+                        window,
                         cx,
                     );
                     let retry_request = LaunchRequest {
@@ -4123,6 +4352,14 @@ impl NativeRoot {
                         root.reveal_started_chat(single_pane_role, &scope, cx);
                     }
                 } else {
+                    if root.remote_client.is_local() {
+                        root.apply_tab_rows(cx);
+                    }
+                    if let (Ok(output), Err(error)) = (&result, &refreshed) {
+                        if root.await_placed_launcher(&launcher, &output.session, error, cx) {
+                            return;
+                        }
+                    }
                     launcher.update(cx, |launcher, cx| {
                         launcher.finish_local_chat_launch(
                             started_key,
@@ -4131,28 +4368,35 @@ impl NativeRoot {
                             cx,
                         );
                     });
-                    if root.front_page_client(cx).target != completion_target {
-                        root.refresh_sessions(cx);
-                        let _ = root.reload_tabs(cx);
-                        return;
-                    }
-                    if result.is_ok() {
-                        let visible = root.front_page_is_chat()
-                            && launcher.read(cx).pane.as_ref().map_or_else(
-                                || root.launcher_page_visible(),
-                                |pane| {
-                                    root.front_page_layout().is_some_and(|layout| {
-                                        layout.id == pane.tab_id
-                                            && layout.focused_pane_id == pane.pane_id
-                                    })
-                                },
-                            );
+                    let current = origin.current(root, window, cx, |tab| {
+                        launch
+                            .started
+                            .as_deref()
+                            .is_some_and(|id| tab.contains_session(id))
+                    }) && root.local_launcher_selected(&launcher, cx);
+                    if result.is_ok() || !root.launcher_target_available(&launcher, cx) {
                         root.launchers.remove(&launcher);
-                        if background && !visible {
-                            root.refresh_sessions(cx);
-                            let _ = root.reload_tabs(cx);
-                        } else {
-                            root.finish_local_chat_launch(launch.started, result, window, cx);
+                        match result {
+                            Err(error) => root.show_chat_error(error.to_string(), cx),
+                            Ok(output) => {
+                                if let Err(error) = refreshed {
+                                    root.show_chat_error(error.to_string(), cx);
+                                } else if current
+                                    && launch.placement.as_ref().is_none_or(|(layout, pane)| {
+                                        root.launch_pane_contains(
+                                            &PaneKey::new(&layout.id, pane),
+                                            &output.session,
+                                        )
+                                    })
+                                {
+                                    root.finish_local_chat_launch(
+                                        launch.started,
+                                        Ok(output),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -4165,6 +4409,10 @@ impl NativeRoot {
 
 #[cfg(test)]
 impl ChatLauncher {
+    pub(crate) fn error_for_test(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub(crate) fn step_for_test(&self) -> &Step {
         &self.step
     }
@@ -4221,11 +4469,49 @@ impl NativeRoot {
         self.render_launcher(Some(pane), false, window, cx);
     }
 
+    pub(crate) fn test_start_local_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self
+            .front_page_layout()
+            .map(|layout| PaneKey::new(&layout.id, &layout.focused_pane_id));
+        let launcher = self.render_launcher(pane.clone(), pane.is_none(), window, cx);
+        launcher.update(cx, |launcher, _| {
+            let mut agent = RuntimeCatalogEntry::for_runtime(Runtime::Codex).unwrap();
+            agent.available = true;
+            launcher.runtimes = vec![agent.into()];
+        });
+        self.test_start_launcher(window, cx);
+    }
+
+    pub(crate) fn test_reserve_local_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.render_launcher(None, true, window, cx);
+        let pane = self.reserve_update_pane(&page, None, &ProjectScope::Root, window, cx);
+        page.update(cx, |view, cx| {
+            view.set_chat_update_retry(
+                Runtime::Codex,
+                None,
+                LaunchRequest {
+                    key: Some(EntryKey::Agent("codex".into())),
+                    pane,
+                    scope: ProjectScope::Root,
+                    cwd: None,
+                    worktree: None,
+                    initial_prompt: None,
+                },
+                false,
+                cx,
+            );
+        });
+        assert!(self.update_launcher_visible(&page, cx));
+    }
+
     pub(crate) fn test_start_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = self.front_page_layout().unwrap();
-        let pane = PaneKey::new(&layout.id, &layout.focused_pane_id);
-        let launcher =
-            self.render_launcher(Some(pane), layout.root.leaves().len() == 1, window, cx);
+        let launcher = if self.launcher_page_visible() {
+            self.render_launcher(None, true, window, cx)
+        } else {
+            let layout = self.front_page_layout().unwrap();
+            let pane = PaneKey::new(&layout.id, &layout.focused_pane_id);
+            self.render_launcher(Some(pane), layout.root.leaves().len() == 1, window, cx)
+        };
         let (key, scope, cwd) = launcher.update(cx, |launcher, cx| {
             let (rows, _) = launcher.rows(cx);
             let row = &rows[0];

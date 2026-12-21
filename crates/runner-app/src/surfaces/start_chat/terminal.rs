@@ -140,43 +140,7 @@ impl NativeRoot {
             worktree: None,
             size,
         };
-        self.launch_workspace_shell(input, window, cx, move |this, result, window, cx| {
-            let spawned_id = result.as_ref().ok().cloned();
-            let result = result.and_then(|spawned| {
-                this.refresh_sessions(cx);
-                this.reload_tabs(cx)?;
-                if !this.tabs.activate_session(&spawned) {
-                    bail!("terminal tab was not created");
-                }
-                this.sync_active_project_from_active_tab(cx);
-                this.set_route(AppRoute::Chat, cx);
-                this.ensure_active_tab_attached(window, cx)?;
-                Ok(spawned)
-            });
-
-            match result {
-                Ok(session_id) => {
-                    this.mark_active_tab_viewed(window, cx);
-                    this.sync_active_chat_detail(cx);
-                    this.begin_chat_transition(
-                        &session_id,
-                        chat_lifecycle::TransitionKind::Starting,
-                        Some(0),
-                        window,
-                        cx,
-                    );
-                }
-                Err(error) => {
-                    if let Some(session_id) = spawned_id {
-                        let _ = this.front_page_client(cx).close(&session_id);
-                    }
-                    this.refresh_sessions(cx);
-                    let _ = this.reload_tabs(cx);
-                    this.show_chat_error(error.to_string(), cx);
-                }
-            }
-            cx.notify();
-        });
+        self.launch_workspace_shell(input, window, cx);
     }
 
     pub(crate) fn toggle_terminal_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -291,58 +255,15 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let initial_size = if self.front_page_client(cx).is_remote() {
-            self.estimated_terminal_size(&original, &pane_id, window, cx)
-        } else {
-            self.front_page_layout()
-                .map(|layout| self.estimated_terminal_size(layout, &pane_id, window, cx))
-                .unwrap_or((INITIAL_COLS, INITIAL_ROWS))
-        };
+        let initial_size = self.estimated_terminal_size(&original, &pane_id, window, cx);
         let input = crate::surfaces::front_page::actions::ShellStart {
-            draft: original.clone(),
+            draft: original,
             pane: Some(pane_id.clone()),
             project: scope.project_id().map(str::to_owned),
             cwd,
             worktree: None,
             size: initial_size,
         };
-        self.launch_workspace_shell(input, window, cx, move |this, result, window, cx| {
-            let spawned_id = result.as_ref().ok().cloned();
-            let result = result.and_then(|spawned| {
-                this.refresh_sessions(cx);
-                this.tabs.assign_to_active(&pane_id, &spawned)?;
-                this.persist_active_tab(cx)?;
-                this.reload_tabs(cx)?;
-                this.tabs.activate_session(&spawned);
-                this.sync_active_project_from_active_tab(cx);
-                this.set_route(AppRoute::Chat, cx);
-                this.ensure_active_tab_attached(window, cx)?;
-                Ok(spawned)
-            });
-
-            match result {
-                Ok(session_id) => {
-                    this.mark_active_tab_viewed(window, cx);
-                    this.sync_active_chat_detail(cx);
-                    this.begin_chat_transition(
-                        &session_id,
-                        chat_lifecycle::TransitionKind::Starting,
-                        Some(0),
-                        window,
-                        cx,
-                    );
-                }
-                Err(error) => {
-                    if let Some(session_id) = spawned_id {
-                        let _ = this.front_page_client(cx).close(&session_id);
-                    }
-                    let _ = this.front_page_client(cx).layout(&original, None);
-                    this.refresh_sessions(cx);
-                    let _ = this.reload_tabs(cx);
-                    this.show_chat_error(error.to_string(), cx);
-                }
-            }
-            cx.notify();
-        });
+        self.launch_workspace_shell(input, window, cx);
     }
 }

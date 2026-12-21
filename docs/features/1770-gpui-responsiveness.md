@@ -1,12 +1,12 @@
 # Keep GPUI responsive during launches, sidebar updates and background changes
 
-[Tracking issue #1770](https://github.com/yicheng47/runner/issues/1770) · Active slice [#1772](https://github.com/yicheng47/runner/issues/1772) · Deferred slices [#1771](https://github.com/yicheng47/runner/issues/1771), [#1773](https://github.com/yicheng47/runner/issues/1773) · Base `e0f2c1dc`
+[Tracking issue #1770](https://github.com/yicheng47/runner/issues/1770) · Active slice [#1771](https://github.com/yicheng47/runner/issues/1771) · Merged [#1772](https://github.com/yicheng47/runner/pull/1785) · Deferred [#1773](https://github.com/yicheng47/runner/issues/1773)
 
 ## Motivation
 
 Runner’s GPUI frontend does three distinct kinds of avoidable foreground work identified during the audit behind [#1770](https://github.com/yicheng47/runner/issues/1770): synchronous local launch/layout/refresh waits ([#1771](https://github.com/yicheng47/runner/issues/1771)), repeated full-collection node and project copies/scans while projecting sidebar rows ([#1772](https://github.com/yicheng47/runner/issues/1772)), and broad `AppStore` update fan-out to unaffected views ([#1773](https://github.com/yicheng47/runner/issues/1773)). Each slice keeps all changes inside `runner-app`, preserves existing GPUI, terminal, and daemon contracts, and lands independently with its own before/after work counts, local timing evidence, and targeted live checks measured against its parent commit.
 
-This spec ships first with [#1772](https://github.com/yicheng47/runner/issues/1772) so the sidebar projection work lands cleanly before a release, while [#1771](https://github.com/yicheng47/runner/issues/1771) and [#1773](https://github.com/yicheng47/runner/issues/1773) remain open in [#1770](https://github.com/yicheng47/runner/issues/1770) (and [#1773](https://github.com/yicheng47/runner/issues/1773) will measure its observer workload after [#1772](https://github.com/yicheng47/runner/issues/1772) is on `main`).
+The sidebar change landed in [#1785](https://github.com/yicheng47/runner/pull/1785). The launch and observer measurements use baselines that include that change.
 
 ## Slice 1 — Resolve project and location data once per sidebar projection (#1772)
 
@@ -47,7 +47,25 @@ Build or borrow a per-projection lookup index once for each sidebar projection/r
 4. **Existing UI work-count and crate checks:** keep `cargo test --locked -p runner-app --lib redraw_tests`, scoped `runner-app` sidebar/workspace tests, `make clippy`, and `make fmt-check` green without weakening any assertions.
 5. **Live QA (macOS via `qa`):** exercise **Projects** and **Active** after `#1769`/`#1781` (role pinning/grouping, linked groups, changing worktree/branch labels, and remote sidebar isolation) covering the affected parts of `WS-SIDEBAR-01`, `WS-ACTIVE-04`, `WS-ACTIVE-05`, and `REMOTE-WIN-02` (using the same-Mac two-host relay fixture for remote checks). Record candidate identity, evidence, and Windows/Linux platform gaps in `docs/tests/runs/1772-sidebar-projection-index-mac.md`.
 
-## Deferred slices (tracked in #1770, out of scope for #1772)
+## Slice 2 — Keep local chat and shell launches responsive (#1771)
 
-- **#1771 — Move local chat and shell launch waits off the GPUI foreground thread:** tracked in [#1771](https://github.com/yicheng47/runner/issues/1771); will move local chat completion, new terminal tabs, workspace shell creation, and mission drawer creation/persistence off the foreground thread with held-reply concurrency tests.
+### Problem on `90fd0583`
+
+The launcher already dispatches chat work in the background. On completion, `finish_local_chat_launch` and the paths for a changed target or hidden launcher can still reload sessions and tabs synchronously. `launch_workspace_shell` runs the local operation inline. New terminal tabs and split panes then refresh, assign or persist layout and attach a terminal. A local mission drawer also creates its shell, saves the layout and refreshes nodes inline. A slow daemon reply in any of these steps can stall unrelated input.
+
+### Scope and behavior
+
+- Move blocking local launch, layout and refresh work off the GPUI foreground thread, including follow-up requests on errors and partial success. Reuse returned state where possible or fetch a coherent snapshot in the background. Apply UI state on the foreground thread.
+- Preserve mutation order and the original computer, window, tab, pane or mission target. A user who stays on the launch target gets one usable session in the expected place. A user who moves away keeps the new selection and focus. A late completion must never apply to whichever pane happens to be active, overwrite a newer layout or close another session.
+- Keep errors associated with the initiating action. Distinguish a known failure from a lost reply after dispatch. Never automatically retry a mutation with an unknown outcome. Preserve existing session recovery, terminal ownership, working directory and launch behavior.
+- Keep remote paths, daemon contracts and UI unchanged. Drawer placement (#1585), typing and output round trips (#818) and observer narrowing (#1773) remain separate. No guide changes are expected.
+
+### Verification for #1771
+
+1. Compare the parent and candidate on the same machine, profile and workload. For each path record daemon methods and call counts, foreground waits, input latency in another pane and time until the intended pane accepts input. Report any simulated delays separately from normal timings.
+2. Hold each affected reply in a deterministic test and show that an unrelated foreground action finishes before releasing it. Require zero foreground waits for the affected requests. Cover double submission, switching targets, closed targets, reversed completions, timeout after dispatch and reconnect. Check focus, session identity, persisted layout and error ownership.
+3. Live-check a local chat, a new terminal tab, a shell in a split or empty pane and a mission drawer shell. Switch away mid-launch and verify focus and layout after completion. Use the relevant parts of `WS-CREATE-01`, `WS-CREATE-15`, `WS-PANE-01` and `WS-DRAWER-01`. Record evidence and platform gaps in `docs/tests/runs/1771-local-launch-waits-mac.md`.
+
+## Deferred slice
+
 - **#1773 — Narrow `AppStore` updates to views with changed inputs:** tracked in [#1773](https://github.com/yicheng47/runner/issues/1773); will measure observer calls, attachment scans, row projections, and renders separately after `#1772` lands and tighten the `#1770` ceilings in `redraw_tests.rs`.
