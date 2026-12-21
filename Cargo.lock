@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "ghostty-vt-sys"
-version = "0.22.1"
+version = "0.22.2"
 dependencies = [
  "base64 0.22.1",
  "bindgen",
@@ -5584,7 +5584,7 @@ dependencies = [
 
 [[package]]
 name = "runner-app"
-version = "0.22.1"
+version = "0.22.2"
 dependencies = [
  "anyhow",
  "ashpd 0.13.13",
@@ -5663,7 +5663,7 @@ dependencies = [
 
 [[package]]
 name = "runner-cli"
-version = "0.22.1"
+version = "0.22.2"
 dependencies = [
  "chrono",
  "clap",
@@ -5684,7 +5684,7 @@ dependencies = [
 
 [[package]]
 name = "runner-core"
-version = "0.22.1"
+version = "0.22.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5717,7 +5717,7 @@ dependencies = [
 
 [[package]]
 name = "runner-daemon"
-version = "0.22.1"
+version = "0.22.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5762,7 +5762,7 @@ dependencies = [
 
 [[package]]
 name = "runner-terminal"
-version = "0.22.1"
+version = "0.22.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
