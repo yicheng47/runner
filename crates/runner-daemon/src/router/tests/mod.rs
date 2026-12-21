@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+type InjectHook = Box<dyn FnMut(&str, &[u8]) + Send>;
+type ResubmitHook = Box<dyn FnMut(&str) + Send>;
+
 #[derive(Default)]
 struct FakeState {
     readiness: HashMap<String, DeliveryReadiness>,
@@ -33,6 +36,9 @@ struct FakeState {
     recheck_releases: bool,
     clock: Option<Instant>,
     write_delay: Duration,
+    fail_resubmit: bool,
+    on_inject: Option<InjectHook>,
+    on_resubmit: Option<ResubmitHook>,
 }
 #[derive(Default)]
 struct Fake(Mutex<FakeState>);
@@ -69,7 +75,14 @@ impl StdinInjector for Fake {
         }
     }
     fn inject_reserved(&self, session: &str, token: u64, bytes: &[u8]) -> Result<bool> {
+        let mut hook = self.0.lock().unwrap().on_inject.take();
+        if let Some(ref mut hook) = hook {
+            hook(session, bytes);
+        }
         let mut state = self.0.lock().unwrap();
+        if hook.is_some() && state.on_inject.is_none() {
+            state.on_inject = hook;
+        }
         if state.reserved.get(session) != Some(&token) {
             return Ok(false);
         }
@@ -121,6 +134,19 @@ impl StdinInjector for Fake {
         snapshot: &DeliverySnapshot,
         probe: &runner_terminal::delivery_probe::InputProbe,
     ) -> Result<bool> {
+        let mut hook = self.0.lock().unwrap().on_resubmit.take();
+        if let Some(ref mut hook) = hook {
+            hook(session);
+        }
+        let mut restore = self.0.lock().unwrap();
+        if hook.is_some() && restore.on_resubmit.is_none() {
+            restore.on_resubmit = hook;
+        }
+        let fail = restore.fail_resubmit;
+        drop(restore);
+        if fail {
+            return Ok(false);
+        }
         let current = self.delivery_snapshot(session).unwrap();
         if current.input_revision != snapshot.input_revision
             || (probe.state(&current.rows) != runner_terminal::delivery_probe::ProbeState::Present
@@ -276,16 +302,19 @@ impl Fixture {
         self.dispatcher.advance(&self.router, input, self.now)
     }
     fn backlog(&mut self, count: usize) {
+        self.backlog_for("worker", count);
+    }
+    fn backlog_for(&mut self, handle: &str, count: usize) {
         self.latest += u128::from(count > 0);
         self.router.state.lock().unwrap().backlogs.insert(
-            "worker".into(),
+            handle.into(),
             Backlog {
                 unread: count,
                 last_id: ulid::Ulid::from(self.latest).to_string(),
             },
         );
         self.tick(Some(Input::Backlog {
-            handle: "worker".into(),
+            handle: handle.into(),
             initial_backlog: false,
         }));
     }
@@ -2624,6 +2653,472 @@ fn multi_target_human_messages_keep_recipients_live_and_during_reopen_repair() {
         assert_eq!(entry.event.recipients(), &["lead", "worker"]);
         assert!(!entry.event.addresses("qa"));
     }
+}
+
+#[test]
+fn delivery_activity_stays_continuously_active_across_attempt_and_never_locks_router() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut f = Fixture::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let seen_transitions = Arc::new(Mutex::new(Vec::<DeliveryActivity>::new()));
+    let router_for_listener = Arc::downgrade(&f.router);
+    let wakes_for_listener = Arc::clone(&wakes);
+    let seen_for_listener = Arc::clone(&seen_transitions);
+    f.router.set_delivery_activity_listener(move || {
+        let router = router_for_listener.upgrade().unwrap();
+        // Wake callbacks must observe the already-published state without holding router locks.
+        assert!(
+            router.state.try_lock().is_ok(),
+            "router state lock must not be held during wake callback"
+        );
+        wakes_for_listener.fetch_add(1, Ordering::SeqCst);
+        seen_for_listener
+            .lock()
+            .unwrap()
+            .push(router.delivery_activity());
+    });
+
+    let inject_observations = Arc::new(Mutex::new(Vec::<(DeliveryActivity, usize, bool)>::new()));
+    let router_for_inject = Arc::downgrade(&f.router);
+    let wakes_for_inject = Arc::clone(&wakes);
+    let obs_for_inject = Arc::clone(&inject_observations);
+    f.port.0.lock().unwrap().on_inject = Some(Box::new(move |_session, _bytes| {
+        let router = router_for_inject.upgrade().unwrap();
+        let unlocked = router.state.try_lock().is_ok();
+        obs_for_inject.lock().unwrap().push((
+            router.delivery_activity(),
+            wakes_for_inject.load(Ordering::SeqCst),
+            unlocked,
+        ));
+    }));
+
+    let resubmit_observations = Arc::new(Mutex::new(Vec::<(DeliveryActivity, usize, bool)>::new()));
+    let router_for_resubmit = Arc::downgrade(&f.router);
+    let wakes_for_resubmit = Arc::clone(&wakes);
+    let obs_for_resubmit = Arc::clone(&resubmit_observations);
+    f.port.0.lock().unwrap().on_resubmit = Some(Box::new(move |_session| {
+        let router = router_for_resubmit.upgrade().unwrap();
+        let unlocked = router.state.try_lock().is_ok();
+        obs_for_resubmit.lock().unwrap().push((
+            router.delivery_activity(),
+            wakes_for_resubmit.load(Ordering::SeqCst),
+            unlocked,
+        ));
+    }));
+
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 0,
+        }
+    );
+
+    // Sticky input forces the Enter + retry resubmit + second confirmation path.
+    f.port.0.lock().unwrap().sticky = true;
+    f.backlog(1);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 0,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Advance through SUBMIT_DELAY (Enter write) -> must stay continuously active with no extra wake.
+    f.after(SUBMIT_DELAY);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 0,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Advance through first CONFIRM_WINDOW (triggers in-attempt resubmit) -> still continuously active.
+    f.after(dispatch::CONFIRM_WINDOW);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 0,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Allow second confirmation to clear -> attempt completes, clears active, advances seq, wakes once.
+    f.port.0.lock().unwrap().sticky = false;
+    f.port.0.lock().unwrap().input.clear();
+    f.after(dispatch::CONFIRM_WINDOW);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 1,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *seen_transitions.lock().unwrap(),
+        [
+            DeliveryActivity {
+                active: true,
+                seq: 0,
+            },
+            DeliveryActivity {
+                active: false,
+                seq: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        *inject_observations.lock().unwrap(),
+        [
+            (
+                DeliveryActivity {
+                    active: true,
+                    seq: 0,
+                },
+                1,
+                true,
+            ),
+            (
+                DeliveryActivity {
+                    active: true,
+                    seq: 0,
+                },
+                1,
+                true,
+            ),
+        ]
+    );
+    assert_eq!(
+        *resubmit_observations.lock().unwrap(),
+        [(
+            DeliveryActivity {
+                active: true,
+                seq: 0,
+            },
+            1,
+            true,
+        )]
+    );
+
+    // Confirmed unread mail left behind does not keep delivery active.
+    f.after(Duration::from_secs(300));
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 1,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn delivery_activity_cleans_up_on_refused_write_and_leftover_resubmit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut f = Fixture::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_for_listener = Arc::clone(&wakes);
+    f.router.set_delivery_activity_listener(move || {
+        wakes_for_listener.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // Refused/failed notice write publishes active before inject_reserved, then cleans up.
+    let active_in_write = Arc::new(Mutex::new(Vec::<DeliveryActivity>::new()));
+    let router_for_write = Arc::downgrade(&f.router);
+    let active_for_write = Arc::clone(&active_in_write);
+    f.port.0.lock().unwrap().fail_write = true;
+    f.port.0.lock().unwrap().on_inject = Some(Box::new(move |_, _| {
+        active_for_write
+            .lock()
+            .unwrap()
+            .push(router_for_write.upgrade().unwrap().delivery_activity());
+    }));
+    f.backlog(1);
+    assert_eq!(
+        *active_in_write.lock().unwrap(),
+        [DeliveryActivity {
+            active: true,
+            seq: 0,
+        }]
+    );
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 1,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+    // Now leave an unsubmitted leftover notice and verify:
+    // 1. Waiting for a scheduled retry is NOT active.
+    // 2. A refused leftover resubmit publishes active before resubmit and cleans up on refusal.
+    // 3. A successful leftover resubmit stays continuously active through confirmation.
+    {
+        let mut state = f.port.0.lock().unwrap();
+        state.fail_write = false;
+        state.on_inject = None;
+        state.sticky = true;
+    }
+    f.after(Duration::from_secs(30));
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    f.after(dispatch::CONFIRM_WINDOW);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 2,
+        }
+    );
+    let wakes_before_resubmit = wakes.load(Ordering::SeqCst);
+
+    // Pause check / backoff waiting does not activate delivery.
+    f.after(Duration::from_secs(60));
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 2,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before_resubmit);
+
+    // Refused leftover resubmit: active during resubmit, cleared with seq+1 on refusal.
+    let active_in_resubmit = Arc::new(Mutex::new(Vec::<DeliveryActivity>::new()));
+    let router_for_resubmit = Arc::downgrade(&f.router);
+    let active_for_resubmit = Arc::clone(&active_in_resubmit);
+    {
+        let mut state = f.port.0.lock().unwrap();
+        state.fail_resubmit = true;
+        state.on_resubmit = Some(Box::new(move |_| {
+            active_for_resubmit
+                .lock()
+                .unwrap()
+                .push(router_for_resubmit.upgrade().unwrap().delivery_activity());
+        }));
+    }
+    f.session(SessionDeliveryEvent::Idle);
+    assert_eq!(
+        *active_in_resubmit.lock().unwrap(),
+        [DeliveryActivity {
+            active: true,
+            seq: 2,
+        }]
+    );
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 3,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before_resubmit + 2);
+
+    // Successful leftover resubmit: active before resubmit, stays active continuously until confirmed.
+    active_in_resubmit.lock().unwrap().clear();
+    {
+        let mut state = f.port.0.lock().unwrap();
+        state.fail_resubmit = false;
+        state.sticky = false;
+    }
+    let wakes_before_ok = wakes.load(Ordering::SeqCst);
+    f.session(SessionDeliveryEvent::Idle);
+    assert_eq!(
+        *active_in_resubmit.lock().unwrap(),
+        [DeliveryActivity {
+            active: true,
+            seq: 3,
+        }]
+    );
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 3,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before_ok + 1);
+    f.after(dispatch::CONFIRM_WINDOW);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 4,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before_ok + 2);
+}
+
+#[test]
+fn delivery_activity_handles_overlapping_members_removal_exit_and_stop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut f = Fixture::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_for_listener = Arc::clone(&wakes);
+    f.router.set_delivery_activity_listener(move || {
+        wakes_for_listener.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // Overlapping deliveries across worker and lead stay active until the last finishes.
+    f.backlog_for("worker", 1);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 0,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    f.after(Duration::from_millis(100));
+    f.backlog_for("lead", 1);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 0,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Advance to worker's Enter (300 ms), then lead's Enter (400 ms), then worker's Confirm (1800 ms).
+    f.after(Duration::from_millis(200));
+    f.after(Duration::from_millis(100));
+    f.after(Duration::from_millis(1_400));
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 0,
+        },
+        "lead's attempt is still in flight"
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Finish lead at 1900 ms -> clears active and advances seq once.
+    f.after(Duration::from_millis(100));
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 1,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+    // Cancellation via session Exited (session becomes Unavailable) clears active and advances seq.
+    f.after(SUBMIT_DELAY);
+    f.backlog_for("worker", 2);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 1,
+        }
+    );
+    f.readiness(DeliveryReadiness::Unavailable);
+    f.session(SessionDeliveryEvent::Exited);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 2,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 4);
+    f.readiness(DeliveryReadiness::Ready { idle: true });
+
+    // Cancellation via member removal clears active and advances seq.
+    f.backlog_for("worker", 3);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 2,
+        }
+    );
+    f.router.remove_roster_member("worker");
+    f.tick(Some(Input::RosterChanged));
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 3,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 6);
+
+    // Cancellation via Input::Stop early return clears active and advances seq.
+    f.backlog_for("lead", 2);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: true,
+            seq: 3,
+        }
+    );
+    assert_eq!(f.tick(Some(Input::Stop)), None);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 4,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 8);
+}
+
+#[test]
+fn delivery_activity_excludes_draft_holds_and_scheduled_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut f = Fixture::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_for_listener = Arc::clone(&wakes);
+    f.router.set_delivery_activity_listener(move || {
+        wakes_for_listener.fetch_add(1, Ordering::SeqCst);
+    });
+
+    for readiness in [
+        DeliveryReadiness::Drafting,
+        DeliveryReadiness::NeedsYou,
+        DeliveryReadiness::RecentlyTyping(Duration::from_secs(2)),
+        DeliveryReadiness::Ready { idle: false },
+        DeliveryReadiness::Unconfirmed,
+        DeliveryReadiness::Unavailable,
+    ] {
+        f.readiness(readiness);
+        f.backlog(1);
+        assert_eq!(
+            f.router.delivery_activity(),
+            DeliveryActivity {
+                active: false,
+                seq: 0,
+            },
+            "{readiness:?} must not count as active delivery"
+        );
+    }
+    // InputCleared schedules a retry timer without starting an attempt yet.
+    f.readiness(DeliveryReadiness::Ready { idle: true });
+    f.session(SessionDeliveryEvent::InputCleared);
+    assert_eq!(
+        f.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 0,
+        }
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
 }
 
 mod report {

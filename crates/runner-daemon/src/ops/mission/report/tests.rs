@@ -19,6 +19,7 @@ fn running(members: Vec<Member>) -> PhaseInput {
         members,
         pending_asks: 0,
         spawning: false,
+        delivering: false,
     }
 }
 
@@ -92,8 +93,65 @@ fn the_first_state_that_applies_wins() {
             Working,
         ),
         (
+            PhaseInput {
+                delivering: true,
+                ..running(vec![idle, idle])
+            },
+            settled,
+            Working,
+        ),
+        (
+            PhaseInput {
+                delivering: true,
+                ..running(vec![stopped, stopped])
+            },
+            settled,
+            Ended,
+        ),
+        (
+            PhaseInput {
+                delivering: true,
+                pending_asks: 1,
+                ..running(vec![idle])
+            },
+            settled,
+            NeedsYou,
+        ),
+        (
+            PhaseInput {
+                delivering: true,
+                ..running(vec![waiting, idle])
+            },
+            settled,
+            NeedsYou,
+        ),
+        (
+            PhaseInput {
+                delivering: true,
+                ..running(vec![crashed, idle])
+            },
+            settled,
+            Failed,
+        ),
+        (
+            PhaseInput {
+                delivering: true,
+                ..running(vec![failed, idle])
+            },
+            settled,
+            Failed,
+        ),
+        (
+            PhaseInput {
+                delivering: true,
+                ..running(vec![interrupted, idle])
+            },
+            settled,
+            Interrupted,
+        ),
+        (
             running(vec![idle, idle]),
-            Some(Duration::from_secs(29)),
+            Some(SETTLE_WINDOW - Duration::from_millis(1)),
             Working,
         ),
         (running(vec![idle, stopped]), settled, Settled),
@@ -285,17 +343,17 @@ impl Fixture {
 
     /// Re-read the states `seconds` after the fixture's start.
     fn at(&self, seconds: u64) {
+        let now = self.now + Duration::from_secs(seconds);
         self.core.reports.refresh_now();
-        self.core
-            .reports
-            .tick(&self.core, self.now + Duration::from_secs(seconds), None);
+        crate::session::clock::at(now, 0, || {
+            self.core.reports.tick(&self.core, now, None);
+        });
     }
 
     /// Advance the service `ms` after the fixture's start without asking for a refresh.
     fn tick_ms(&self, ms: u64) -> Option<Instant> {
-        self.core
-            .reports
-            .tick(&self.core, self.now + Duration::from_millis(ms), None)
+        let now = self.now + Duration::from_millis(ms);
+        crate::session::clock::at(now, 0, || self.core.reports.tick(&self.core, now, None))
     }
 
     fn ask(&self, mission: &Mission) {
@@ -974,13 +1032,13 @@ fn background_work_holds_the_settle_until_the_woken_turn_ends() {
     f.at(90);
     turn(stop(false));
     f.at(95);
-    f.at(124);
+    f.at(99);
     assert_eq!(
         f.core.reports.phase(&mission.id),
         Some(MissionPhase::Working)
     );
     assert!(f.pending("chat").is_empty());
-    f.at(125);
+    f.at(100);
     assert_eq!(
         f.core.reports.phase(&mission.id),
         Some(MissionPhase::Settled)
@@ -1031,13 +1089,13 @@ fn a_member_without_idle_evidence_restarts_the_settle_clock() {
     f.at(20);
     f.activity(&mission, SessionActivityState::Idle);
     f.at(25);
-    f.at(54);
+    f.at(29);
     assert_eq!(
         f.core.reports.phase(&mission.id),
         Some(MissionPhase::Working)
     );
     assert!(f.pending("chat").is_empty());
-    f.at(55);
+    f.at(30);
     assert_eq!(
         f.core.reports.phase(&mission.id),
         Some(MissionPhase::Settled)
@@ -1061,24 +1119,24 @@ fn an_overdue_settle_waits_for_the_throttle_instead_of_spinning() {
     let mission = f.mission(Some("chat"), false);
     f.at(0);
     f.core.reports.refresh_now();
-    f.tick_ms(29_900);
+    f.tick_ms(4_900);
     assert_eq!(
         f.core.reports.phase(&mission.id),
         Some(MissionPhase::Working)
     );
 
-    let deadline = f.tick_ms(30_000).unwrap();
-    assert_eq!(deadline, f.now + Duration::from_millis(30_150));
+    let deadline = f.tick_ms(5_000).unwrap();
+    assert_eq!(deadline, f.now + Duration::from_millis(5_150));
     assert_eq!(
         f.core.reports.phase(&mission.id),
         Some(MissionPhase::Working)
     );
     assert_eq!(
-        f.tick_ms(30_100),
+        f.tick_ms(5_100),
         Some(deadline),
         "the deadline holds until it can act"
     );
-    f.tick_ms(30_150);
+    f.tick_ms(5_150);
     assert_eq!(
         f.core.reports.phase(&mission.id),
         Some(MissionPhase::Settled)
@@ -1128,6 +1186,8 @@ fn a_failed_refresh_backs_off() {
                 phase: MissionPhase::Working,
                 quiet_since: Some(start),
                 crashed: Default::default(),
+                delivery_seq: 0,
+                post_delivery: false,
             },
         )]),
         last_refresh: Some(start + SETTLE_WINDOW - Duration::from_millis(100)),
@@ -1247,5 +1307,1335 @@ fn line_source_reports_drop_reasons() {
     assert_eq!(
         source(MissionPhase::Settled).line("chat", &mission.id, ReportKind::State),
         Line::Drop(DropReason::MissionArchived)
+    );
+}
+
+#[derive(Default)]
+struct ControlledInjectorState {
+    readiness: HashMap<String, crate::router::DeliveryReadiness>,
+    reserved: HashMap<String, u64>,
+    input: HashMap<String, String>,
+    sticky: bool,
+    fail_write: bool,
+    fail_resubmit: bool,
+    clock: Option<Instant>,
+    on_write: Option<Box<dyn FnOnce() + Send>>,
+    on_resubmit: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[derive(Default)]
+struct ControlledInjector(Mutex<ControlledInjectorState>);
+
+impl crate::router::StdinInjector for ControlledInjector {
+    fn delivery_readiness(&self, session_id: &str) -> crate::router::DeliveryReadiness {
+        let state = self.0.lock().unwrap();
+        if state.reserved.contains_key(session_id) {
+            return crate::router::DeliveryReadiness::InFlight;
+        }
+        state
+            .readiness
+            .get(session_id)
+            .copied()
+            .unwrap_or(crate::router::DeliveryReadiness::Ready { idle: true })
+    }
+
+    fn reserve_delivery(
+        &self,
+        session_id: &str,
+    ) -> crate::error::Result<crate::router::DeliveryReservation> {
+        if matches!(
+            self.delivery_readiness(session_id),
+            crate::router::DeliveryReadiness::Ready { .. }
+                | crate::router::DeliveryReadiness::Working
+        ) {
+            self.0.lock().unwrap().reserved.insert(session_id.into(), 1);
+            Ok(crate::router::DeliveryReservation::Ready(1))
+        } else {
+            Ok(crate::router::DeliveryReservation::Unavailable)
+        }
+    }
+
+    fn draft_action(
+        &self,
+        _: &str,
+        _: crate::router::DeliveryPolicy,
+    ) -> crate::router::DraftAction {
+        crate::router::DraftAction::Native
+    }
+
+    fn reserve_now(
+        &self,
+        _: &str,
+        _: crate::router::DeliveryPolicy,
+        _: crate::router::DeliveryInput,
+    ) -> Option<(u64, bool)> {
+        None
+    }
+
+    fn delivery_blocked(
+        &self,
+        _: &str,
+        _: bool,
+        _: Option<runner_core::protocol::terminal::DeliveryHold>,
+    ) {
+    }
+
+    fn inject_reserved(
+        &self,
+        session_id: &str,
+        token: u64,
+        bytes: &[u8],
+    ) -> crate::error::Result<bool> {
+        let hook = if bytes != b"\r" {
+            self.0.lock().unwrap().on_write.take()
+        } else {
+            None
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        let mut state = self.0.lock().unwrap();
+        if state.reserved.get(session_id) != Some(&token) || state.fail_write {
+            return Ok(false);
+        }
+        if bytes == b"\r" {
+            if !state.sticky {
+                state.input.remove(session_id);
+            }
+        } else {
+            state.input.insert(
+                session_id.into(),
+                String::from_utf8_lossy(bytes).into_owned(),
+            );
+        }
+        Ok(true)
+    }
+
+    fn finish_delivery(&self, session_id: &str, _: u64) {
+        self.0.lock().unwrap().reserved.remove(session_id);
+    }
+
+    fn delivery_snapshot(&self, session_id: &str) -> Option<crate::router::DeliverySnapshot> {
+        let state = self.0.lock().unwrap();
+        let line = state.input.get(session_id).cloned().unwrap_or_default();
+        Some(crate::router::DeliverySnapshot {
+            rows: vec!["output".into(), format!("› {line}")],
+            generation: 1,
+            input_revision: (0, 0),
+            turn_started: 0,
+            prompted: false,
+            runtime: "fake".into(),
+            unsent: !line.is_empty(),
+            held: false,
+        })
+    }
+
+    fn resubmit(
+        &self,
+        session_id: &str,
+        snapshot: &crate::router::DeliverySnapshot,
+        probe: &runner_terminal::delivery_probe::InputProbe,
+    ) -> crate::error::Result<bool> {
+        let hook = self.0.lock().unwrap().on_resubmit.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if self.0.lock().unwrap().fail_resubmit {
+            return Ok(false);
+        }
+        let current = self.delivery_snapshot(session_id).unwrap();
+        if current.input_revision != snapshot.input_revision
+            || (probe.state(&current.rows) != runner_terminal::delivery_probe::ProbeState::Present
+                && !current.unsent)
+        {
+            return Ok(false);
+        }
+        let mut state = self.0.lock().unwrap();
+        if !state.sticky {
+            state.input.remove(session_id);
+        }
+        Ok(true)
+    }
+
+    fn synthesize_wake_busy(&self, _: &str, _: EventDraft) -> crate::error::Result<()> {
+        Ok(())
+    }
+
+    fn confirm_delivery(&self, _: &str, _: &crate::router::DeliverySnapshot) {}
+
+    fn recheck_composer(&self, _: &str) {}
+
+    fn register_delivery_listener(&self, _: &str, _: Weak<dyn SessionDeliveryListener>) {}
+
+    fn report_readiness(&self, session_id: &str) -> crate::router::DeliveryReadiness {
+        self.delivery_readiness(session_id)
+    }
+
+    fn reserve_report(&self, _: &str) -> crate::error::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    fn synthesize_report_busy(&self, _: &str) {}
+
+    fn now(&self) -> Instant {
+        self.0.lock().unwrap().clock.unwrap_or_else(Instant::now)
+    }
+}
+
+struct DeliveryHarness {
+    router: Arc<Router>,
+    injector: Arc<ControlledInjector>,
+    dispatcher: crate::router::dispatch::Dispatcher,
+    latest: u128,
+}
+
+impl DeliveryHarness {
+    fn mount(f: &Fixture, mission: &Mission, members: &[(&str, String)]) -> Self {
+        let injector = Arc::new(ControlledInjector::default());
+        injector.0.lock().unwrap().clock = Some(f.now);
+        let roster = crate::ops::mission::roster::load(
+            &f.core.db.get().unwrap(),
+            &f.core.app_data_dir,
+            mission,
+        )
+        .unwrap()
+        .slots;
+        let router = Router::new(
+            mission.id.clone(),
+            mission.crew_id.clone(),
+            "Crew".into(),
+            &roster,
+            vec![],
+            None,
+            Arc::new(f.log(mission)),
+            Arc::clone(&injector) as Arc<dyn crate::router::StdinInjector>,
+        )
+        .unwrap();
+        let reports = Arc::downgrade(&f.core.reports);
+        router.set_delivery_activity_listener(move || {
+            if let Some(reports) = reports.upgrade() {
+                reports.wake_refresh();
+            }
+        });
+        let pairs: Vec<(String, String)> = members
+            .iter()
+            .map(|(handle, sid)| ((*handle).to_owned(), sid.clone()))
+            .collect();
+        router.register_sessions(&pairs);
+        f.core
+            .routers
+            .insert_without_driver(mission.id.clone(), Arc::clone(&router));
+        let mut dispatcher = crate::router::dispatch::Dispatcher::new(f.now);
+        router.dispatch_at(&mut dispatcher, f.now);
+        Self {
+            router,
+            injector,
+            dispatcher,
+            latest: 0,
+        }
+    }
+
+    fn backlog(&mut self, f: &Fixture, handle: &str, unread: usize, ms: u64) {
+        use crate::event_bus::{BusEmitter, InboxUpdate};
+        let now = f.now + Duration::from_millis(ms);
+        self.injector.0.lock().unwrap().clock = Some(now);
+        self.latest += u128::from(unread > 0);
+        let sub = crate::router::RouterSubscriber(Arc::clone(&self.router));
+        sub.inbox_updated(&InboxUpdate {
+            mission_id: "mission".into(),
+            role_handle: handle.into(),
+            last_id: Some(ulid::Ulid::from(self.latest).to_string()),
+            watermark: None,
+            unread_count: unread,
+        });
+        sub.caught_up();
+        self.router.dispatch_at(&mut self.dispatcher, now);
+    }
+
+    fn advance(&mut self, f: &Fixture, ms: u64) {
+        let now = f.now + Duration::from_millis(ms);
+        self.injector.0.lock().unwrap().clock = Some(now);
+        self.router.dispatch_at(&mut self.dispatcher, now);
+    }
+
+    fn cancel_attempt(&mut self, f: &Fixture, session_id: &str, ms: u64) {
+        self.injector.0.lock().unwrap().readiness.insert(
+            session_id.into(),
+            crate::router::DeliveryReadiness::Unavailable,
+        );
+        self.session_event(f, session_id, SessionDeliveryEvent::Exited, ms);
+        self.injector.0.lock().unwrap().readiness.insert(
+            session_id.into(),
+            crate::router::DeliveryReadiness::Ready { idle: true },
+        );
+    }
+
+    fn session_event(
+        &mut self,
+        f: &Fixture,
+        session_id: &str,
+        event: SessionDeliveryEvent,
+        ms: u64,
+    ) {
+        let now = f.now + Duration::from_millis(ms);
+        self.injector.0.lock().unwrap().clock = Some(now);
+        self.dispatcher.advance(
+            &self.router,
+            Some(crate::router::dispatch::Input::Session {
+                session_id: session_id.into(),
+                event,
+            }),
+            now,
+        );
+    }
+}
+
+fn drain_mission_changed(
+    rx: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if event.name == "mission/changed" {
+            if let Some(id) = event.payload["mission_id"].as_str() {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
+#[test]
+fn five_second_settle_boundary_settles_once_without_forcing_refresh() {
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let mut events = f.core.events.subscribe();
+
+    f.at(0);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert_eq!(drain_mission_changed(&mut events), [mission.id.as_str()]);
+
+    let deadline = f.tick_ms(4_999).unwrap();
+    assert_eq!(deadline, f.now + Duration::from_secs(5));
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert!(f.pending("chat").is_empty());
+    assert!(drain_mission_changed(&mut events).is_empty());
+
+    f.tick_ms(5_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.pending("chat"), [(mission.id.clone(), ReportKind::State)]);
+    assert_eq!(f.core.reports.queue_calls(), 1);
+    assert_eq!(drain_mission_changed(&mut events), [mission.id.as_str()]);
+
+    // Subsequent refreshes emit no second report or mission/changed.
+    f.core.reports.drain_reports(&mission.id);
+    f.at(10);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert!(f.pending("chat").is_empty());
+    assert_eq!(f.core.reports.queue_calls(), 1);
+    assert!(drain_mission_changed(&mut events).is_empty());
+}
+
+#[test]
+fn overlapping_deliveries_wake_reports_and_restart_five_second_clock_without_forcing_refresh() {
+    let f = Fixture::two_members();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let helper = f.helper(&mission);
+    let mut h = DeliveryHarness::mount(
+        &f,
+        &mission,
+        &[("worker", worker.clone()), ("helper", helper.clone())],
+    );
+
+    let (wake_tx, wake_rx) = mpsc::channel();
+    *f.core.reports.wake.lock().unwrap() = Some(wake_tx);
+    let mut events = f.core.events.subscribe();
+
+    f.at(0);
+    let _ = drain_mission_changed(&mut events);
+    assert!(wake_rx.try_recv().is_err());
+
+    // Start delivery to worker 4 s into the countdown -> wakes Reports without forcing refresh.
+    h.backlog(&f, "worker", 1, 4_000);
+    assert!(matches!(wake_rx.try_recv(), Ok(Wake::Refresh)));
+    assert_eq!(
+        f.tick_ms(4_000),
+        None,
+        "active delivery clears quiet_since so no 5 s settle deadline remains"
+    );
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert!(
+        drain_mission_changed(&mut events).is_empty(),
+        "no mission/changed when phase stays Working"
+    );
+
+    // Submit worker's Enter at 4_300 ms, then start overlapping delivery to helper at 4_500 ms.
+    h.advance(&f, 4_300);
+    h.backlog(&f, "helper", 1, 4_500);
+    assert!(wake_rx.try_recv().is_err(), "already active; no extra wake");
+    h.advance(&f, 4_800); // Helper's Enter; confirmation is due at 6_300 ms.
+    assert_eq!(f.tick_ms(5_000), None);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert!(f.pending("chat").is_empty());
+
+    // Worker confirms at 5_800 ms (4_300 + 1_500), leaving only helper active until 6_300 ms.
+    h.advance(&f, 5_800);
+    assert!(h.dispatcher.notified_through("worker").is_some());
+    assert!(h.dispatcher.notified_through("helper").is_none());
+    assert!(h.router.delivery_activity().active);
+    assert!(wake_rx.try_recv().is_err());
+    assert_eq!(f.tick_ms(5_800), None);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+
+    // Cancel helper's delivery at 6_200 ms without any status event -> wakes Reports and starts fresh 5 s.
+    h.cancel_attempt(&f, &helper, 6_200);
+    assert!(!h.router.delivery_activity().active);
+    assert!(matches!(wake_rx.try_recv(), Ok(Wake::Refresh)));
+    assert_eq!(
+        f.tick_ms(6_200),
+        Some(f.now + Duration::from_millis(11_200))
+    );
+    assert!(drain_mission_changed(&mut events).is_empty());
+
+    assert_eq!(
+        f.tick_ms(11_199),
+        Some(f.now + Duration::from_millis(11_200))
+    );
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert!(f.pending("chat").is_empty());
+
+    f.tick_ms(11_200);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.pending("chat"), [(mission.id.clone(), ReportKind::State)]);
+    assert_eq!(drain_mission_changed(&mut events), [mission.id.as_str()]);
+}
+
+#[test]
+fn delayed_blocking_write_and_resubmit_cross_five_second_boundary_without_settling() {
+    // Subcase 1: blocking notice write (`inject_reserved`) crosses the 5 s boundary then fails.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+    f.at(0);
+
+    let core = f.core.clone();
+    let mission_id = mission.id.clone();
+    let now = f.now;
+    let router = Arc::clone(&h.router);
+    {
+        let mut state = h.injector.0.lock().unwrap();
+        state.fail_write = true;
+        state.on_write = Some(Box::new(move || {
+            assert!(router.delivery_activity().active);
+            // Cross the 5 s boundary while the blocking write is still in flight.
+            for ms in [4_000_u64, 5_000, 6_000] {
+                let tick_now = now + Duration::from_millis(ms);
+                crate::session::clock::at(tick_now, 0, || {
+                    core.reports.tick(&core, tick_now, None);
+                });
+                assert_eq!(
+                    core.reports.phase(&mission_id),
+                    Some(MissionPhase::Working),
+                    "must stay Working at {ms}ms during blocking write"
+                );
+                assert!(core.reports.pending("chat").is_empty());
+            }
+        }));
+    }
+    h.backlog(&f, "worker", 1, 4_000);
+    assert!(!h.router.delivery_activity().active);
+    assert_eq!(h.router.delivery_activity().seq, 1);
+
+    // After the failed write returns at 6_000 ms, a fresh 5 s settle window starts.
+    assert_eq!(
+        f.tick_ms(6_000),
+        Some(f.now + Duration::from_millis(11_000))
+    );
+    f.tick_ms(10_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(11_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+
+    // Subcase 2: blocking leftover `resubmit` crosses the 5 s boundary then succeeds.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+    h.injector.0.lock().unwrap().sticky = true;
+    f.at(0);
+
+    // Leave an unsubmitted notice (attempt ends at 3_300 ms).
+    h.backlog(&f, "worker", 1, 0);
+    h.advance(&f, 300);
+    h.advance(&f, 1_800);
+    h.advance(&f, 3_300);
+    assert!(!h.router.delivery_activity().active);
+    // Start a fresh 5 s idle clock at 3_300 ms (settle deadline would be 8_300 ms).
+    assert_eq!(f.tick_ms(3_300), Some(f.now + Duration::from_millis(8_300)));
+
+    // Trigger leftover resubmit at 7_000 ms, blocking past the 8_300 ms settle deadline.
+    let core = f.core.clone();
+    let mission_id = mission.id.clone();
+    let now = f.now;
+    let router = Arc::clone(&h.router);
+    {
+        let mut state = h.injector.0.lock().unwrap();
+        state.sticky = false;
+        state.on_resubmit = Some(Box::new(move || {
+            assert!(router.delivery_activity().active);
+            for ms in [7_000_u64, 8_300, 9_000] {
+                let tick_now = now + Duration::from_millis(ms);
+                crate::session::clock::at(tick_now, 0, || {
+                    core.reports.tick(&core, tick_now, None);
+                });
+                assert_eq!(
+                    core.reports.phase(&mission_id),
+                    Some(MissionPhase::Working),
+                    "must stay Working at {ms}ms during blocking resubmit"
+                );
+                assert!(core.reports.pending("chat").is_empty());
+            }
+        }));
+    }
+    h.session_event(&f, &worker, SessionDeliveryEvent::Idle, 7_000);
+    assert!(h.router.delivery_activity().active);
+    // Confirmation ends at 7_000 + 1_500 = 8_500 ms (or 9_500 ms after blocking).
+    h.advance(&f, 9_500);
+    assert!(!h.router.delivery_activity().active);
+    assert_eq!(
+        f.tick_ms(9_500),
+        Some(f.now + Duration::from_millis(14_500))
+    );
+    f.tick_ms(14_499);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(14_500);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+}
+
+#[test]
+fn pre_commit_delivery_vetoes_settled_and_rolls_back_events_reports_and_restarts() {
+    // Case 1: delivery starts and stays active between `read_states` and `apply`.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+
+    // Record a Restart::Settled entry + a turn after offset 0 so `apply` tentatively
+    // schedules `mission/changed`, a `State` report, AND `restarts` consumption.
+    f.status(&mission, "busy", "input-submit");
+    f.core
+        .reports
+        .restarted(HashMap::from([(mission.id.clone(), Restart::Settled(0))]));
+    f.at(0);
+
+    let mut events = f.core.events.subscribe();
+    let (previous, baselined, restarts) = {
+        let tracking = f.core.reports.tracking.lock().unwrap();
+        (
+            tracking.missions.clone(),
+            tracking.baselined,
+            tracking.restarts.clone(),
+        )
+    };
+    let at_5s = f.now + Duration::from_secs(5);
+    let states = read_states(&f.core, &previous, &restarts, at_5s).unwrap();
+    assert_eq!(
+        states
+            .iter()
+            .find(|s| s.mission.id == mission.id)
+            .unwrap()
+            .tracked
+            .phase,
+        MissionPhase::Settled,
+        "stale read_states tentatively computed Settled"
+    );
+
+    // Delivery starts while the refresh is in flight before commit.
+    h.backlog(&f, "worker", 1, 5_000);
+    assert!(h.router.delivery_activity().active);
+
+    f.core
+        .reports
+        .apply(&f.core, previous, baselined, &restarts, states, at_5s);
+
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert!(
+        drain_mission_changed(&mut events).is_empty(),
+        "vetoed transition must discard tentative mission/changed"
+    );
+    assert!(f.pending("chat").is_empty());
+    assert_eq!(
+        f.core.reports.queue_calls(),
+        0,
+        "vetoed transition must discard tentative report"
+    );
+    assert!(
+        f.core
+            .reports
+            .tracking
+            .lock()
+            .unwrap()
+            .restarts
+            .contains_key(&mission.id),
+        "vetoed transition must not consume restarts entry"
+    );
+
+    // Finish delivery at 6_800 ms -> settles 5 s later at 11_800 ms with one report and consumes restart.
+    h.advance(&f, 5_300);
+    h.advance(&f, 6_800);
+    assert!(!h.router.delivery_activity().active);
+    f.tick_ms(6_800);
+    f.tick_ms(11_799);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(11_800);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.pending("chat"), [(mission.id.clone(), ReportKind::State)]);
+    assert_eq!(f.core.reports.queue_calls(), 1);
+    assert_eq!(drain_mission_changed(&mut events), [mission.id.as_str()]);
+    assert!(!f
+        .core
+        .reports
+        .tracking
+        .lock()
+        .unwrap()
+        .restarts
+        .contains_key(&mission.id));
+
+    // Case 2: short delivery starts and cancels at t = 7_000 ms while a refresh that started at
+    // t = 5_000 ms is in flight before commit -> veto starts a full 5 s window from 7_000 ms.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+    f.status(&mission, "busy", "input-submit");
+    f.core
+        .reports
+        .restarted(HashMap::from([(mission.id.clone(), Restart::Settled(0))]));
+    f.at(0);
+
+    let mut events = f.core.events.subscribe();
+    let (previous, baselined, restarts) = {
+        let tracking = f.core.reports.tracking.lock().unwrap();
+        (
+            tracking.missions.clone(),
+            tracking.baselined,
+            tracking.restarts.clone(),
+        )
+    };
+    let at_5s = f.now + Duration::from_secs(5);
+    let at_7s = f.now + Duration::from_secs(7);
+    let states = crate::session::clock::at(at_5s, 0, || {
+        read_states(&f.core, &previous, &restarts, at_5s)
+    })
+    .unwrap();
+
+    h.backlog(&f, "worker", 1, 6_000);
+    h.cancel_attempt(&f, &worker, 7_000);
+    assert_eq!(
+        h.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 1,
+        }
+    );
+
+    crate::session::clock::at(at_7s, 0, || {
+        f.core
+            .reports
+            .apply(&f.core, previous, baselined, &restarts, states, at_5s);
+    });
+
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert!(drain_mission_changed(&mut events).is_empty());
+    assert!(f.pending("chat").is_empty());
+    assert_eq!(f.core.reports.queue_calls(), 0);
+    assert!(f
+        .core
+        .reports
+        .tracking
+        .lock()
+        .unwrap()
+        .restarts
+        .contains_key(&mission.id));
+
+    // The follow-up wake refresh preserves quiet_since = 7_000 ms (full 5 s after cancel -> 12_000 ms).
+    assert_eq!(
+        f.tick_ms(7_250),
+        Some(f.now + Duration::from_millis(12_000))
+    );
+    f.tick_ms(10_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working),
+        "must not settle at tick-start + 5 s (10_000 ms)"
+    );
+    assert!(f.pending("chat").is_empty());
+    f.tick_ms(11_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(12_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.pending("chat"), [(mission.id.clone(), ReportKind::State)]);
+}
+
+#[test]
+fn late_read_observing_completed_delivery_starts_full_five_second_window() {
+    // Subcase 1: refresh starts at t = 5_000 ms, waits on DB/log work while a delivery completes
+    // at t = 7_000 ms before `read_states` samples the router; settles at 12_000 ms, not 10_000 ms.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+    f.at(0);
+
+    let (previous, baselined, restarts) = {
+        let tracking = f.core.reports.tracking.lock().unwrap();
+        (
+            tracking.missions.clone(),
+            tracking.baselined,
+            tracking.restarts.clone(),
+        )
+    };
+    h.backlog(&f, "worker", 1, 6_000);
+    h.cancel_attempt(&f, &worker, 7_000);
+
+    let at_5s = f.now + Duration::from_secs(5);
+    let at_7s = f.now + Duration::from_secs(7);
+    let states = crate::session::clock::at(at_7s, 0, || {
+        read_states(&f.core, &previous, &restarts, at_5s)
+    })
+    .unwrap();
+    crate::session::clock::at(at_7s, 0, || {
+        f.core
+            .reports
+            .apply(&f.core, previous, baselined, &restarts, states, at_5s);
+    });
+
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert_eq!(
+        f.tick_ms(7_250),
+        Some(f.now + Duration::from_millis(12_000))
+    );
+    f.tick_ms(10_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert!(f.pending("chat").is_empty());
+    f.tick_ms(11_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(12_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.pending("chat"), [(mission.id.clone(), ReportKind::State)]);
+
+    // Subcase 2: a Working hook arriving at t = 11_000 ms (4 s after completion at 7_000 ms)
+    // prevents settlement rather than settling prematurely at 10_000 ms.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+    f.at(0);
+
+    let (previous, baselined, restarts) = {
+        let tracking = f.core.reports.tracking.lock().unwrap();
+        (
+            tracking.missions.clone(),
+            tracking.baselined,
+            tracking.restarts.clone(),
+        )
+    };
+    h.backlog(&f, "worker", 1, 6_000);
+    h.cancel_attempt(&f, &worker, 7_000);
+
+    let at_5s = f.now + Duration::from_secs(5);
+    let at_7s = f.now + Duration::from_secs(7);
+    let states = crate::session::clock::at(at_7s, 0, || {
+        read_states(&f.core, &previous, &restarts, at_5s)
+    })
+    .unwrap();
+    crate::session::clock::at(at_7s, 0, || {
+        f.core
+            .reports
+            .apply(&f.core, previous, baselined, &restarts, states, at_5s);
+    });
+
+    assert_eq!(
+        f.tick_ms(7_250),
+        Some(f.now + Duration::from_millis(12_000))
+    );
+    f.tick_ms(10_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.activity(&mission, SessionActivityState::Busy);
+    f.at(11);
+    f.at(13);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert!(f.pending("chat").is_empty());
+
+    f.activity(&mission, SessionActivityState::Idle);
+    f.at(14);
+    f.tick_ms(18_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(19_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.core.reports.queue_calls(), 1);
+}
+
+#[test]
+fn short_cancelled_attempt_inside_refresh_throttle_and_backoff_restarts_five_second_clock() {
+    // Subcase 1: inside REFRESH_INTERVAL (250 ms).
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+
+    f.at(0);
+    f.at(4); // last_refresh = 4_000 ms; next allowed refresh = 4_250 ms.
+
+    // Delivery starts at 4_050 ms and cancels at 4_100 ms before the throttle expires.
+    h.backlog(&f, "worker", 1, 4_050);
+    h.cancel_attempt(&f, &worker, 4_100);
+    assert_eq!(
+        h.router.delivery_activity(),
+        DeliveryActivity {
+            active: false,
+            seq: 1,
+        }
+    );
+
+    assert_eq!(f.tick_ms(4_150), Some(f.now + Duration::from_millis(4_250)));
+    // Throttle expires at 4_250 ms -> seq moved, resets quiet_since to 4_250 ms (settles at 9_250 ms).
+    assert_eq!(f.tick_ms(4_250), Some(f.now + Duration::from_millis(9_250)));
+    f.tick_ms(5_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(9_249);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(9_250);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+
+    // Subcase 2: inside REFRESH_BACKOFF (5 s).
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+
+    f.at(0);
+    f.core.reports.tracking.lock().unwrap().backoff_until =
+        Some(f.now + Duration::from_millis(6_000));
+    h.backlog(&f, "worker", 1, 2_000);
+    h.cancel_attempt(&f, &worker, 2_050);
+
+    assert_eq!(f.tick_ms(5_500), Some(f.now + Duration::from_millis(6_000)));
+    // Backoff expires at 6_000 ms (past the old 5_000 ms deadline), but seq moved -> fresh 5 s.
+    assert_eq!(
+        f.tick_ms(6_000),
+        Some(f.now + Duration::from_millis(11_000))
+    );
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(10_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(11_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+}
+
+#[test]
+fn post_confirmation_hook_boundary_before_and_after_five_seconds() {
+    // Subcase 1: Working observation just before +5 s prevents settlement.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+
+    f.at(0);
+    h.backlog(&f, "worker", 1, 200);
+    h.advance(&f, 500);
+    h.advance(&f, 2_000); // Confirmed at 2_000 ms without changing AgentStatus.observation.activity.
+    assert!(!h.router.delivery_activity().active);
+    assert_eq!(f.tick_ms(2_000), Some(f.now + Duration::from_millis(7_000)));
+
+    // Just before +5 s (6_999 ms), recipient reports Working.
+    f.tick_ms(6_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.activity(&mission, SessionActivityState::Busy);
+    f.core.reports.refresh_now();
+    f.tick_ms(6_999);
+    f.at(12);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert!(f.pending("chat").is_empty());
+
+    // Recipient finishes turn at 15 s -> settles 5 s later at 20 s.
+    f.activity(&mission, SessionActivityState::Idle);
+    f.at(15);
+    f.tick_ms(19_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(20_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.core.reports.queue_calls(), 1);
+
+    // Subcase 2: first Working observation after +5 s follows settlement and starts a new cycle.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+
+    f.at(0);
+    h.backlog(&f, "worker", 1, 200);
+    h.advance(&f, 500);
+    h.advance(&f, 2_000);
+    f.tick_ms(2_000);
+    f.tick_ms(7_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.core.reports.queue_calls(), 1);
+    f.core.reports.drain_reports(&mission.id);
+
+    // Working arrives after +5 s (7_250 ms, past REFRESH_INTERVAL) -> returns to Working, then settles once more at 15 s.
+    f.activity(&mission, SessionActivityState::Busy);
+    f.core.reports.refresh_now();
+    f.tick_ms(7_250);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.activity(&mission, SessionActivityState::Idle);
+    f.at(10);
+    f.tick_ms(14_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(15_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.pending("chat"), [(mission.id.clone(), ReportKind::State)]);
+    assert_eq!(f.core.reports.queue_calls(), 2);
+}
+
+#[test]
+fn settled_mission_ignores_active_delivery_and_failed_retry_until_real_turn() {
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+    h.injector.0.lock().unwrap().sticky = true;
+
+    // Initial unsubmitted attempt ends at 3_300 ms, then mission settles at 8_300 ms.
+    f.at(0);
+    h.backlog(&f, "worker", 1, 0);
+    h.advance(&f, 300);
+    h.advance(&f, 1_800);
+    h.advance(&f, 3_300);
+    f.tick_ms(3_300);
+    f.tick_ms(8_300);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.pending("chat"), [(mission.id.clone(), ReportKind::State)]);
+    assert_eq!(f.core.reports.queue_calls(), 1);
+
+    // Drain the first report so coalescing in `pending()` cannot mask a duplicate.
+    f.core.reports.drain_reports(&mission.id);
+    assert!(f.pending("chat").is_empty());
+
+    let settled_quiet_since = f
+        .core
+        .reports
+        .tracking
+        .lock()
+        .unwrap()
+        .missions
+        .get(&mission.id)
+        .unwrap()
+        .quiet_since;
+    let mut events = f.core.events.subscribe();
+
+    // Two-minute periodic retry starts a new active delivery on the already-Settled mission.
+    // Reconciliation ticks every 30 s and retries after 120 s backoff (120_000 ms).
+    h.advance(&f, 120_000);
+    assert!(
+        h.router.delivery_activity().active,
+        "periodic retry must enter active delivery"
+    );
+    f.tick_ms(120_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(
+        f.core
+            .reports
+            .tracking
+            .lock()
+            .unwrap()
+            .missions
+            .get(&mission.id)
+            .unwrap()
+            .quiet_since,
+        settled_quiet_since,
+        "quiet_since must be preserved during active retry on Settled mission"
+    );
+    assert!(f.pending("chat").is_empty());
+    assert_eq!(f.core.reports.queue_calls(), 1);
+    assert!(drain_mission_changed(&mut events).is_empty());
+
+    // Periodic retry fails at 121_500 ms -> stays Settled, preserves quiet_since, queues nothing.
+    h.advance(&f, 121_500);
+    assert!(!h.router.delivery_activity().active);
+    f.tick_ms(121_500);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(
+        f.core
+            .reports
+            .tracking
+            .lock()
+            .unwrap()
+            .missions
+            .get(&mission.id)
+            .unwrap()
+            .quiet_since,
+        settled_quiet_since
+    );
+    assert!(f.pending("chat").is_empty());
+    assert_eq!(f.core.reports.queue_calls(), 1);
+    assert!(drain_mission_changed(&mut events).is_empty());
+
+    // Subsequent unchanged refreshes keep Settled and quiet_since unchanged.
+    f.at(130);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(
+        f.core
+            .reports
+            .tracking
+            .lock()
+            .unwrap()
+            .missions
+            .get(&mission.id)
+            .unwrap()
+            .quiet_since,
+        settled_quiet_since
+    );
+    assert!(f.pending("chat").is_empty());
+    assert_eq!(f.core.reports.queue_calls(), 1);
+    assert!(drain_mission_changed(&mut events).is_empty());
+
+    // A real turn returns the mission to Working and settles once afterward.
+    f.activity(&mission, SessionActivityState::Busy);
+    f.at(131);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    assert_eq!(drain_mission_changed(&mut events), [mission.id.as_str()]);
+
+    f.activity(&mission, SessionActivityState::Idle);
+    f.at(135);
+    f.tick_ms(139_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(140_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(f.pending("chat"), [(mission.id.clone(), ReportKind::State)]);
+    assert_eq!(f.core.reports.queue_calls(), 2);
+}
+
+#[test]
+fn held_draft_and_confirmed_unread_mail_do_not_pin_working() {
+    // Subcase 1: held draft does not pin Working.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+    h.injector
+        .0
+        .lock()
+        .unwrap()
+        .readiness
+        .insert(worker.clone(), crate::router::DeliveryReadiness::Drafting);
+
+    f.at(0);
+    h.backlog(&f, "worker", 2, 1_000);
+    assert!(!h.router.delivery_activity().active);
+    f.tick_ms(4_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(5_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+
+    // Subcase 2: confirmed unread mail does not pin Working.
+    let f = Fixture::new();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let mut h = DeliveryHarness::mount(&f, &mission, &[("worker", worker.clone())]);
+
+    f.at(0);
+    h.backlog(&f, "worker", 2, 200);
+    h.advance(&f, 500);
+    h.advance(&f, 2_000); // Confirmed, but member never runs `runner msg read` (unread stays 2).
+    assert!(!h.router.delivery_activity().active);
+    f.tick_ms(2_000);
+    h.advance(&f, 2_500);
+    assert!(!h.router.delivery_activity().active);
+    f.tick_ms(6_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(7_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+}
+
+#[test]
+fn restart_settled_uses_five_second_window_and_does_not_backdate_post_delivery() {
+    // Subcase 1: restart recovery shares the 5 s SETTLE_WINDOW (4_999 ms -> Working, 5_000 ms -> Settled).
+    let f = Fixture::new();
+    let settled = f.mission(Some("chat"), false);
+    let recent = f.mission(Some("other"), false);
+    f.status(&settled, "idle", "hook");
+    f.status(&recent, "idle", "hook");
+    let stop = |mission: &Mission, after_ms: i64| {
+        let last_ts = f
+            .log(mission)
+            .read_from_lossy(0)
+            .unwrap()
+            .0
+            .last()
+            .unwrap()
+            .event
+            .ts;
+        f.core
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET status = 'stopped', resume_on_launch = 1, stopped_at = ?1
+                      WHERE mission_id = ?2",
+                [
+                    (last_ts + chrono::Duration::milliseconds(after_ms)).to_rfc3339(),
+                    mission.id.clone(),
+                ],
+            )
+            .unwrap();
+    };
+    stop(&settled, 5_000);
+    stop(&recent, 4_999);
+    f.boot(&[&settled, &recent]);
+    f.at(0);
+    f.resume(&[&settled, &recent]);
+    f.at(1);
+    assert_eq!(
+        f.core.reports.phase(&settled.id),
+        Some(MissionPhase::Settled)
+    );
+    assert_eq!(
+        f.core.reports.phase(&recent.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(5_999);
+    assert_eq!(
+        f.core.reports.phase(&recent.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(6_000);
+    assert_eq!(
+        f.core.reports.phase(&recent.id),
+        Some(MissionPhase::Settled)
+    );
+    assert!(f.pending("chat").is_empty());
+    assert_eq!(f.pending("other").len(), 1);
+
+    // Subcase 2: a delivery on a non-settled mission with Restart::Settled must not be backdated.
+    let f = Fixture::two_members();
+    let mission = f.mission(Some("chat"), false);
+    let worker = format!("{}-member", mission.id);
+    let helper = f.helper(&mission);
+    f.status(&mission, "idle", "hook");
+    f.status_from(
+        &mission,
+        "helper",
+        serde_json::json!({"state": "idle", "source": "hook"}),
+    );
+    let offset = f
+        .log(&mission)
+        .read_from_lossy(0)
+        .unwrap()
+        .0
+        .last()
+        .map_or(0, |entry| entry.next_offset);
+    f.core.reports.restarted(HashMap::from([(
+        mission.id.clone(),
+        Restart::Settled(offset),
+    )]));
+    let mut h = DeliveryHarness::mount(
+        &f,
+        &mission,
+        &[("worker", worker.clone()), ("helper", helper.clone())],
+    );
+
+    // Baseline while helper is still resuming (non-settled Working).
+    f.core.sessions.test_resuming(&helper);
+    f.at(0);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+
+    // A delivery runs and completes before helper finishes resuming.
+    h.backlog(&f, "worker", 1, 1_000);
+    f.tick_ms(1_000);
+    h.cancel_attempt(&f, &worker, 1_200);
+    f.tick_ms(1_200);
+
+    // Helper finishes resuming at 2_000 ms -> Restart::Settled must NOT backdate quiet_since.
+    f.idle(&helper);
+    f.at(2);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working),
+        "post-delivery window must not be backdated by Restart::Settled"
+    );
+    f.tick_ms(6_999);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Working)
+    );
+    f.tick_ms(7_000);
+    assert_eq!(
+        f.core.reports.phase(&mission.id),
+        Some(MissionPhase::Settled)
+    );
+    assert!(
+        f.pending("chat").is_empty(),
+        "no turn ran, so Restart::Settled still stays silent on settle"
     );
 }

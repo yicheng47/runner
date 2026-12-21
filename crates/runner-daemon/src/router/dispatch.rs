@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::{mpsc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,113 @@ pub(crate) enum Input {
     Stop,
 }
 
+/// Snapshot of active inbox delivery state for a mission's router.
+/// `active` is true while any member has an attempt or blocking delivery write in flight;
+/// `seq` advances monotonically whenever the last active delivery ends or is cancelled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeliveryActivity {
+    pub active: bool,
+    pub seq: u64,
+}
+
+const DELIVERY_COUNT_BITS: u32 = 16;
+const DELIVERY_COUNT_MASK: u64 = (1 << DELIVERY_COUNT_BITS) - 1;
+
+#[derive(Default)]
+pub(super) struct DeliveryTracker {
+    state: AtomicU64,
+    listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl DeliveryTracker {
+    pub(super) fn snapshot(&self) -> DeliveryActivity {
+        let raw = self.state.load(Ordering::Acquire);
+        DeliveryActivity {
+            active: (raw & DELIVERY_COUNT_MASK) != 0,
+            seq: raw >> DELIVERY_COUNT_BITS,
+        }
+    }
+
+    pub(super) fn set_listener(&self, listener: impl Fn() + Send + Sync + 'static) {
+        *self.listener.lock().unwrap() = Some(Arc::new(listener));
+    }
+
+    pub(super) fn begin(self: &Arc<Self>) -> ActiveDelivery {
+        let mut current = self.state.load(Ordering::Acquire);
+        let transitioned = loop {
+            let count = current & DELIVERY_COUNT_MASK;
+            assert!(
+                count < DELIVERY_COUNT_MASK,
+                "active delivery count overflow"
+            );
+            let next = (current & !DELIVERY_COUNT_MASK) | (count + 1);
+            match self.state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break count == 0,
+                Err(actual) => current = actual,
+            }
+        };
+        if transitioned {
+            self.notify();
+        }
+        ActiveDelivery {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    fn end(&self) {
+        let mut current = self.state.load(Ordering::Acquire);
+        let transitioned = loop {
+            let count = current & DELIVERY_COUNT_MASK;
+            debug_assert!(count > 0, "active delivery count underflow");
+            if count == 0 {
+                return;
+            }
+            let next_count = count - 1;
+            let seq = current >> DELIVERY_COUNT_BITS;
+            let next_seq = if next_count == 0 {
+                seq.wrapping_add(1)
+            } else {
+                seq
+            };
+            let next = (next_seq << DELIVERY_COUNT_BITS) | next_count;
+            match self.state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next_count == 0,
+                Err(actual) => current = actual,
+            }
+        };
+        if transitioned {
+            self.notify();
+        }
+    }
+
+    fn notify(&self) {
+        let listener = self.listener.lock().unwrap().clone();
+        if let Some(listener) = listener {
+            listener();
+        }
+    }
+}
+
+pub(super) struct ActiveDelivery {
+    tracker: Arc<DeliveryTracker>,
+}
+
+impl Drop for ActiveDelivery {
+    fn drop(&mut self) {
+        self.tracker.end();
+    }
+}
+
 struct Attempt {
     through: String,
     token: u64,
@@ -40,6 +148,7 @@ struct Attempt {
     snapshot: Option<DeliverySnapshot>,
     probe: InputProbe,
     enter: Enter,
+    _delivery: ActiveDelivery,
 }
 
 #[derive(PartialEq, Eq)]
@@ -102,7 +211,7 @@ impl Dispatcher {
     }
 
     #[cfg(test)]
-    pub(super) fn notified_through(&self, handle: &str) -> Option<&str> {
+    pub(crate) fn notified_through(&self, handle: &str) -> Option<&str> {
         self.subscribers.get(handle)?.notified_through.as_deref()
     }
 
@@ -228,15 +337,17 @@ impl Dispatcher {
                                 0,
                                 None,
                             );
-                            if let Some(attempt) = subscriber.attempt.take() {
+                            let delivery = subscriber.attempt.take().map(|attempt| {
                                 log::info!("router attempt outcome=Unverified mission={} session={session_id} runtime={} reason={event:?}", router.mission_id, attempt.snapshot.as_ref().map(|s| s.runtime.as_str()).unwrap_or("unknown"));
                                 router.injector.finish_delivery(&session_id, attempt.token);
-                            }
+                                attempt._delivery
+                            });
                             *subscriber = Subscriber {
                                 session_id: session_id.clone(),
                                 wanted: true,
                                 ..Default::default()
                             };
+                            drop(delivery);
                         }
                         SessionDeliveryEvent::ReadinessChanged => {
                             subscriber.retry = Some(now + INPUT_CLEAR_GRACE);
@@ -371,6 +482,7 @@ impl Dispatcher {
                         .map(|snapshot| snapshot.runtime.as_str())
                         .unwrap_or("unknown");
                     log::info!("router attempt outcome={outcome} mission={} session={} handle=@{handle} runtime={runtime}", router.mission_id, subscriber.session_id);
+                    let delivery = attempt._delivery;
                     if outcome == "Confirmed" {
                         subscriber.notified_through = Some(attempt.through);
                         if let Some(snapshot) = &attempt.snapshot {
@@ -405,6 +517,7 @@ impl Dispatcher {
                         subscriber.nudged = false;
                     }
                     subscriber.retry = Some(now + SUBMIT_DELAY);
+                    drop(delivery);
                 }
             }
             let backoff_passed = subscriber
@@ -463,6 +576,7 @@ impl Dispatcher {
                         )
                     {
                         if let Some(current) = current {
+                            let delivery = router.begin_delivery();
                             match router.injector.resubmit(
                                 &subscriber.session_id,
                                 &current,
@@ -479,6 +593,7 @@ impl Dispatcher {
                                         snapshot: Some(current),
                                         probe: unsent.probe,
                                         enter: Enter::Retried,
+                                        _delivery: delivery,
                                     });
                                     continue;
                                 }
@@ -729,6 +844,7 @@ impl Dispatcher {
             return;
         };
         let body = format!("[inbox] {unread} new messages — run `runner msg read` to view.");
+        let delivery = router.begin_delivery();
         match router
             .injector
             .inject_reserved(&subscriber.session_id, token, body.as_bytes())
@@ -751,6 +867,7 @@ impl Dispatcher {
                     ),
                     snapshot,
                     enter: Enter::Pending,
+                    _delivery: delivery,
                 });
             }
             _ => {
@@ -844,15 +961,17 @@ impl Dispatcher {
     }
 
     fn clear(router: &Router, handle: &str, subscriber: &mut Subscriber) {
-        if let Some(attempt) = subscriber.attempt.take() {
+        let delivery = subscriber.attempt.take().map(|attempt| {
             log::info!("router attempt outcome=Unverified mission={} session={} handle=@{handle} runtime={} reason=Unmounted", router.mission_id, subscriber.session_id, attempt.snapshot.as_ref().map(|s| s.runtime.as_str()).unwrap_or("unknown"));
             router
                 .injector
                 .finish_delivery(&subscriber.session_id, attempt.token);
-        }
+            attempt._delivery
+        });
         subscriber
             .indicator
             .update(router.injector.as_ref(), &subscriber.session_id, 0, None);
+        drop(delivery);
     }
 }
 
