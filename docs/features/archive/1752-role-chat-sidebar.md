@@ -54,7 +54,7 @@ The change stays strictly in the desktop client (`crates/runner-app`), localizat
 
 Automated tests in `runner-app` cover saved preference handling (pre-#1753 JSON, older `projects.rolesSection=true`, explicit Active opt-outs, non-destructive inert legacy `sidebarPinnedRoles` / remote `pinnedRoles`, and reset defaults), **Projects** vs **Active** (Roles on/off) projections, Option C 44 px headers and localized chat counts (excluding linked missions and launcher rows), 240 logical px pairing boundaries and reflow across resize/fold/filter/launcher expansion, tight-pair stacked `+` over activity and keyboard traversal order, hidden-pin order preservation across unrelated pin operations and reorders, status filtering without hidden-pin forced visibility, every individual Pin/Unpin gating route (sidebar menus, pane title menu, mission header menu, `⌥⌘P`, command palette and drag/drop), sample and populated **Settings → Left sidebar** previews, and remote parity.
 
-For live checks, run only the affected portions of the [regression suite](../tests/regression/README.md) in the locked development app and record results in `docs/tests/runs/1752-active-role-groups-mac.md`:
+For live checks, run only the affected portions of the [regression suite](../../tests/regression/README.md) in the locked development app and record results in `docs/tests/runs/1752-active-role-groups-mac.md`:
 
 | Check | What to verify and why |
 | --- | --- |

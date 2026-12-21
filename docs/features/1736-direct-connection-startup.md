@@ -6,7 +6,7 @@ Part 3 of [#1736](https://github.com/yicheng47/runner/issues/1736). When a paire
 
 Opening a computer that has no live route goes through `Client::route` in the [remote client](../../crates/runner-daemon/src/remote/client/mod.rs). While signed in, it calls `computer()`, which waits for `ListAccountHosts` whenever the five-second list cache has expired. Only then can the first LAN or Tailscale dial start. A slow relay therefore delays a connection that never needed it, by up to the 15-second HTTP timeout. In the issue's fixture, a list response held for five seconds produced zero LAN dials until it was released.
 
-Everything a direct dial needs is already saved: the pinned key, addresses, route order and switches. [#1742](1742-remote-control-routes.md) added `local_paired_computer` and `effective_dial_plan`, and already uses them to start a route when a computer is switched back on.
+Everything a direct dial needs is already saved: the pinned key, addresses, route order and switches. [#1742](archive/1742-remote-control-routes.md) added `local_paired_computer` and `effective_dial_plan`, and already uses them to start a route when a computer is switched back on.
 
 ## Scope
 

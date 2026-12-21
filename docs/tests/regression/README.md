@@ -10,14 +10,14 @@ Use [Full smoke test procedure](../full-smoke-test.md) for authorization, candid
 | --- | --- | ---: | ---: | ---: |
 | Runtime lifecycle, conversation identity, status and hooks | [runtimes.md](runtimes.md) | 67 | 10 | 57 |
 | Native terminal rendering, input, resize, history, find, clipboard and settings | [terminal.md](terminal.md) | 62 | 5 | 57 |
-| Windows, tabs, panes, sidebar and its Active view, cwd, drawers, worktrees and right sidebar files and changes | [workspace.md](workspace.md) | 96 | 6 | 90 |
-| Crews, missions, membership, delivery, asks, feed, linked chats and reports | [missions.md](missions.md) | 60 | 5 | 55 |
-| Quit, daemon lifetime, reconnect and recovery | [daemon.md](daemon.md) | 26 | 4 | 22 |
+| Windows, tabs, panes, sidebar and its Active view, cwd, drawers, worktrees and right sidebar files and changes | [workspace.md](workspace.md) | 98 | 6 | 92 |
+| Crews, missions, membership, delivery, asks, feed, linked chats and reports | [missions.md](missions.md) | 61 | 5 | 56 |
+| Quit, daemon lifetime, reconnect and recovery | [daemon.md](daemon.md) | 27 | 4 | 23 |
 | Agents, first-run setup, Claude accounts, settings, themes, list preferences, language, notifications, privacy, skills, MCP, right sidebar, launch flags, installation and updates | [settings.md](settings.md) | 93 | 4 | 89 |
-| Candidate CLI commands, output, feeds and connection | [cli.md](cli.md) | 18 | 4 | 14 |
-| Remote access: account, pairing, remote windows, terminals and missions | [remote.md](remote.md) | 70 | 6 | 64 |
+| Candidate CLI commands, output, feeds and connection | [cli.md](cli.md) | 20 | 4 | 16 |
+| Remote access: account, pairing, remote windows, terminals and missions | [remote.md](remote.md) | 72 | 6 | 66 |
 | Linux desktop, input, packages, updates, service and hosted remote acceptance | [linux.md](linux.md) | 8 | 0 | 8 |
-| **Total** | | **500** | **44** | **456** |
+| **Total** | | **508** | **44** | **464** |
 
 `regression/` holds this README and one table file per area, with feature sections. Historical feature records remain in `../archive/` and are never edited to turn their old result into a current result. New run results live separately under `docs/tests/runs/`: feature/bug QA runs use `<issue>-<slug>-<platform>.md`, and full smoke or release runs use `YYYY-MM-DD-<platform>.md`, where platform is `mac`, `win`, `linux` or `both`. Repeated runs on the same issue or smoke date append a separately identified candidate/attempt block to that file. Existing dated filenames remain stable. No run record is needed merely to edit this suite.
 
@@ -67,6 +67,8 @@ Follow the results table with findings (expected/actual, minimal repro, severity
 When a feature's test record is archived in a [release's docs sweep](../../../AGENTS.md#docs-sweep-at-release), add its lasting live checks here, or have the record state why none apply. Trace every promoted case to its record/spec/issue/code, reconcile its expectation with current code, set platform/needs/tier and retain the evidence requirements. Results, temporary investigation recipes and automated-only assertions stay with the run/archive or owning test. Change navigation/counts when adding or retiring rows, check all relative links with a script and review at least two cases per area against origin and current code.
 
 ## Not carried over
+
+The 0.22.2 sweep added 8 full-tier cases (0 retired, net +8): `MIS-FEED-06` (#987/#1733), `REMOTE-WT-01` (#1414/#1764), `REMOTE-TERM-16` (#1734/#1735), `CLI-IO-01` (#1530/#1748/#1762), `CLI-PROJ-01` (#1609/#1724), `WS-CHANGES-15` (#1630/#1747), `WS-SIDEBAR-10` (#1777/#1779) and `DAE-MAC-02` (#1776/#1780), while reconciling `REMOTE-PAIR-10`, `REMOTE-ROUTE-01`, `REMOTE-ROUTE-02`, `REMOTE-WIN-02`, `REMOTE-WIN-05`, `REMOTE-WS-05`, `REMOTE-LINK-01`, `WS-CREATE-17`, `WS-SIDEBAR-01`/`04`/`05`/`08`/`09`, `WS-ACTIVE-04`/`05`/`06` and `SET-SIDEBAR-01` to the archived `#1742` and `#1752` specs and 0.22.2 run records (including `#1736` Parts 2–4, `#1757` and `#1763`; `#1736` remains open for any follow-through). `#1772` (`SidebarProjectionIndex` refactor, #1785), `#1782` (Android `DeviceKind::Phone` enum mapping), `#831` (Cargo benchmarks and macOS perf harness, #1775, owned by [performance-benchmarks.md](../performance-benchmarks.md)) and `#1741`/`#1755`/`#1758` (CI, test stability and nightly coalescing) are covered by existing suites and CI without adding separate rows. Promotion establishes no new pass: recorded run gaps — including native Windows and Linux desktop live checks (notably the blocked Windows CRLF diff run for `#1630`), physical multi-machine remote checks, Android phone UI checks (`#1782`), and macOS microphone denial, post-consent audio capture and post–Keep running voice (`#1776`) — remain in their run records and PRs.
 
 The 0.22.1 sweep added 3 full-tier cases (0 retired, net +3): `TERM-FONT-03` (#1579/#1730), `MIS-MSG-10` (#1604/#1732, also citing `#1604`'s run on `MIS-DRAFT-05`), and `MIS-LIFE-06` (#1739/#1740), while reconciling `REMOTE-ROUTE-01` and `REMOTE-ROUTE-02` with `#1736` Part 1 (#1737; `#1736` stays open for remaining parts, with two-target isolation covered by daemon tests) and citing `#1729` (#1727) on `SET-AGENT-04` (which already lists the 16 Settings pages without Missions). `#1728` (Settings sidebar bottom padding) is small layout polish covered by GPUI layout tests and `SET-AGENT-04` without adding a separate row. Promotion establishes no new pass: recorded run gaps — including native Windows and Linux live checks for `#1579`, `#1739`, `#1604` and `#1736`, the pre-existing pre-fix crash fixture for `#1739`, physical multi-machine remote coverage and the unattributed first-attempt native paste observation in `#1736`, and unrun live checks for `#1727` (#1729) and `#1728` — remain in their run records and PRs.
 

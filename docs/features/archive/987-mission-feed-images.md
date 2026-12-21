@@ -103,13 +103,13 @@ Extend the existing `message` payload with an optional ordered `attachments` arr
 1. **Message and storage.** Define the shared attachment metadata and preparation rules in `runner-core`. Extend local `PostMessageInput` and `runner-daemon/src/ops/mission.rs`, plus the companion Feed projection. Cover old events, atomic failure and archive lifetime.
 2. **CLI.** Update argument parsing, direct `msg post`, daemon-backed `mission_post`, `msg read` and Feed summaries together. Prove that both post paths produce equivalent events and usable paths.
 3. **Desktop.** In `runner-app/src/surfaces/mission_workspace/`, extend the composer state, input handling, post and Feed rendering. Scope native paste interception to this field. Reuse the existing work card and controls. Localize actions, errors and accessible names.
-4. **Guide.** Update [Missions](../guide/concepts/missions.md#feed-and-terminals), [Drive Runner from agents](../guide/guides/drive-runner-from-agents.md) and [Remote access](../guide/guides/remote-access.md), including their `zh-CN` counterparts. Regenerate the CLI reference with `make guide-cli`.
+4. **Guide.** Update [Missions](../../guide/concepts/missions.md#feed-and-terminals), [Drive Runner from agents](../../guide/guides/drive-runner-from-agents.md) and [Remote access](../../guide/guides/remote-access.md), including their `zh-CN` counterparts. Regenerate the CLI reference with `make guide-cli`.
 
 ## Verification
 
 Run the affected core, daemon, CLI and app tests, workspace Clippy and formatting checks. Cover file-list versus bitmap versus text precedence, source order, empty bodies, eight versus nine items, the exact image size boundary, corrupt or excessive dimensions, partial copy failure, invalid managed paths, missing files, old text events and count-only remote projection. Test paths with spaces and Unicode and verify the original file survives permanent deletion in an isolated temporary mission.
 
-Use the [mission regression cases](../tests/regression/missions.md) below for targeted live QA in the development app. Record event IDs, CLI output, screenshots and platform gaps in `docs/tests/runs/987-mission-feed-images-<platform>.md`.
+Use the [mission regression cases](../../tests/regression/missions.md) below for targeted live QA in the development app. Record event IDs, CLI output, screenshots and platform gaps in `docs/tests/runs/987-mission-feed-images-<platform>.md`.
 
 | Check | Why it matters and what must pass |
 | --- | --- |
