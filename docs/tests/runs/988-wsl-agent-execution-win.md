@@ -182,3 +182,55 @@ Local changes on `e95ac3b7`, Windows development build, Ubuntu-22.04.
   20 nextest stress iterations each. The 91 backend and terminal checks,
   workspace Clippy with warnings denied, formatting, guide parity and diff
   checks passed on the final changes.
+
+## 2026-12-21 — PR #1774 Windows 11 live QA (`ed849611`)
+
+**Verdict: Fail.** Tested `ed849611d1e99c2da8ccca5efe39d8b3ae3afb77` in Runner 0.22.2 (dev) on Windows 11 Pro x64 build 26300 (Chinese OS display language) with Ubuntu on WSL 3.0.5.0 (Linux 6.18.58.1, Git 2.34.1). Native runtime inventory was Codex 0.179.0, Claude Code 2.1.351, Antigravity CLI 1.5.26, and pi 1.3.0. Local evidence stored outside Git under `runner-988-win-qa-20261221-220045/evidence/`.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| 1. Discovery and usage | Blocked in part | Settings Refresh, Files, Changes, Windows folder selection, usage refresh, and pointer movement over a WSL path left Ubuntu stopped. Wake & refresh started Ubuntu and detected the missing/outdated Linux tools. Windows Codex usage disappeared under WSL2 and returned when restored to Windows. Runner Light rendered the discovery card. Signed-in Linux runtimes were required for WSL LKG usage. |
+| 2. Four WSL runtimes | Blocked | Ubuntu Codex, Antigravity CLI, and Linux pi were missing; Claude Code was 2.0.25 (below 2.1.295 minimum). A controlled executable verified Windows and Linux directories with spaces and CJK characters, pinned WSL2 Resume, Info, `TERM_PROGRAM=ghostty`, unset `TERM_PROGRAM_VERSION`, and `bootstrap.sh` self-unlink. |
+| 3. Mixed mission | Fail | Native Codex and a controlled WSL role exchanged readable file and image attachments via the bundled CLI. The WSL slot stayed pinned after UI Restart slot with Codex defaulted to Windows. Fresh preflight isolated a missing WSL command while Windows resumed. With a warm probe (1.83 s after restart), `runner mission resume` exited 0 reporting both slots running, then the WSL slot crashed with exit 127 while Windows stayed running (`crates/runner-daemon/src/wsl/mod.rs:1936`, Decision 7). |
+| 4. WSL Files, Changes, worktrees and shell | Pass | Saved WSL root showed Wake controls in Files and Changes while Ubuntu stayed stopped. Wake WSL2 loaded both views; external edits refreshed Linux Git diff and statuses. `.worktrees/Foo` and `.worktrees/foo` coexisted and were removed independently. PowerShell started on the Windows project while Ubuntu was stopped. |
+| 5. WSL stop and recovery | Blocked in part | Controlled HUP and KILL cases stopped in 0.29 s and 3.29 s; target process groups disappeared and an unrelated sleep survived. Exit 42 with Ubuntu running showed the ordinary error state. Unrelated interactive WSL activity left external termination and recovery open. |
+| 6. Windows native regression | Pass | Two separate native Files views refreshed during terminal input; the Git view kept updating after the non-Git view closed. Native Codex stopped in 0.12 s and resumed with the same key and marker. Launcher, Add role, and the pane header retained native controls. |
+| 7. Fail-closed diagnostics | Pass | Fresh launches for missing Codex/Antigravity and below-minimum Claude Code returned actionable WSL errors, including when inheriting WSL2 from Settings. |
+
+QA sessions and mission were archived/closed, development preferences and trust entries were restored, owned development processes exited, and `qa-lock` was released.
+
+## 2026-12-21 — PR #1774 Windows 11 retest after preflight fix & Linux CLI setup
+
+**Verdict: Fail (Antigravity WSL quota).** Tested reviewed three-file preflight fix over `ed849611d1e99c2da8ccca5efe39d8b3ae3afb77` (committed in `c7efab46`) on Runner 0.22.2 (dev), Windows 11 Pro x64 build 26300, Ubuntu WSL2 3.0.5.0 with Codex 0.179.0, Claude Code 2.1.353, Antigravity CLI 1.6.1, and pi 1.10.0 on the normal Linux login PATH. Local evidence stored outside Git under `runner-988-win-retest-20261221-225832/evidence/`.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Mixed mission Resume, missing WSL executable (warm & expired probe) | Pass | Exit 1 at 5.15 s and 31.59 s after seeding. Both named the Ubuntu WSL slot and install guidance, returned only the resumed Windows slot ID, kept WSL stopped with spawn count unchanged, and never produced exit 127. |
+| Warm same-path WSL downgrade, restore, and pinned Restart/Resume | Pass | Fixture downgraded from 0.179.0 to 0.100.0 failed closed at 0.53 s with exit 1, 0.164.0 minimum, and Ubuntu upgrade guidance while Windows resumed. After restoration, the original WSL slot restarted and resumed pinned on Ubuntu. |
+| RT-LIFE-01 / 05 / 07 / 08 (all 4 real WSL runtimes) | Pass | Codex 0.179.0, Claude Code 2.1.353 (DeepSeek Flash), Antigravity 1.6.1, and pi 1.10.0 (DeepSeek Flash) completed turns (`Working` → `Idle`), Escape cancel to `Idle`, blind recall with matching marker and conversation key across Stop/Resume, and `/new` or `/clear` rekeying. |
+| Codex Fork through daemon API | Pass | WSL fork received a new native key, stayed on Ubuntu in the original Linux working directory, and recalled the original marker. Title-menu UI click remained blocked with the desktop pipe. |
+| RT-START-01 (unattended startup in fresh working directories) | Pass | Four single-slot peer crews appended one line and replied with the expected ACK without typing, trust acceptance, or resend, including a 7,220-byte multiline goal in a Windows-drive path with spaces/CJK, two native Linux paths, and an Antigravity linked WSL Git worktree with spaces/CJK. |
+| MIS-MSG-01 (live mixed Windows + WSL attachment routing) | Pass (tested exchange) | Real WSL pi slot fetched a Windows text file and PNG through the managed shim, verified both, and posted the marker back to native Codex. Full runtime/state matrix not run. |
+| MIS-DRAFT-01 / 04 (selected live pi hold and release) | Pass (tested cases) | Draft held before submit and while `x` sat in the composer for 8.8 s; Backspace released one read and ACK. `/reload` kept the conversation key; Stop/Resume kept Ubuntu and the key, and the next notice produced one read and ACK. |
+| WSL Codex usage (warm refresh & persisted LKG) | Pass | Usage returned a weekly window and stored it in the dev DB WSL quota record keyed to Ubuntu. Cold replay and UI display remained blocked. |
+| WSL Antigravity quota | Fail | Repeatedly reported `SignIn` with no quota/LKG even though signed-in Ubuntu `agy 1.6.1` returned `SUCCESS` (2 groups, 4 buckets) on `agy -p /usage --output-format json` and exit 0 on `agy login --status`; legacy `AGY_CLI_CDE_AUTH_ACTION=check` exited 1 on unified OAuth storage. |
+| WSL Claude Code OAuth quota | Not applicable | Waived by Jason for Windows QA (Claude Code turns passed via DeepSeek API; fixture had no Anthropic OAuth access token). |
+| Ubuntu stopped / passive discovery / Files / usage LKG / terminate & recovery | Blocked | Non-QA interactive login and services kept Ubuntu running throughout the retest. |
+| Desktop-only UI checks (Settings, Title Info, links/paste/drop, Files/Changes, relaunch) | Blocked | Windows computer-use native pipe was unavailable from both tool surfaces during the retest. |
+
+QA built cleanly with `.\make.cmd build` (22.33 s) and `git diff --check`, cleaned up all test chats/missions/roles/crews, restored development preferences and QA trust entries, stopped dev app/daemon, and released `qa-lock`.
+
+## 2026-12-21 — PR #1774 targeted Windows retest for Antigravity 1.6.1 WSL quota (`c7efab46`)
+
+**Verdict: Incomplete (executed quota checks passed; desktop and stopped-distro checks remain blocked).** Tested the clean-reviewed five-file diff over `ed849611d1e99c2da8ccca5efe39d8b3ae3afb77` (committed as `c7efab462f5294c8f0385123a36b44892b016ebc`) on Runner 0.22.2 (dev), Windows 11 Pro x64 build 26300, Ubuntu WSL2 3.0.5.0, Ubuntu Antigravity CLI 1.6.1, Windows Antigravity CLI 1.5.26. Local evidence stored outside Git under `runner-988-win-agy-retest-20261221-233236/evidence/`.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Signed-in Ubuntu `agy 1.6.1` usage and manual refreshes | Pass | With Antigravity set to WSL2, three manual refreshes (two initial plus one after switching back from Windows) completed with no `SignIn` or error. All three Runner readings matched direct `agy -p /usage --output-format json` across 2 groups, 4 windows, percentages, and reset times. |
+| WSL LKG partition and Windows ↔ WSL2 isolation | Pass | Read-only dev DB inspection confirmed a WSL quota entry keyed to Ubuntu and its default Linux user. Native Windows refresh advanced only native LKG; switching back to WSL2 immediately surfaced the saved Ubuntu reading before refreshing; the third Ubuntu refresh updated only WSL LKG and preserved native. Restored baseline Windows preference. |
+| No browser, terminal, or TUI popup during refresh | Blocked | Windows computer-use native pipe was unavailable and CIM process-creation tracing was denied; desktop visual observation across refreshes remains pending. |
+| Passive usage with Ubuntu stopped and explicit Wake & refresh | Blocked | Unrelated interactive Ubuntu login/services kept Ubuntu running; cold LKG retention and wake update remain pending a stopped-distro window. |
+| Other #988 desktop & forced-stop checks | Blocked | Retains prior run's desktop UI, WSL links/paste/drop, Files/Changes on final build, relaunch, and forced-stop interruption gaps. |
+| Claude Code OAuth quota | Not applicable | Waived by Jason for Windows QA. |
+
+Automated validation on `c7efab46`: `cargo fmt --all -- --check`, `git diff --check`, `runner-daemon` `antigravity::usage` (19/19), `wsl` (62/62), `version_gate` (5/5), `mission_resume` (13/13), `golden` (5/5), 20/20 `cargo nextest run --stress-count 20` on `wsl_cli_probe_uses_login_status_for_1_5_28_plus_and_legacy_cde_check_for_older`, and `cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings` all passed. QA independently ran `.\make.cmd build` (18.40 s) and `git diff --check`, restored the Windows preference, stopped dev app/daemon, and released `qa-lock`. PR #1774 retains `needs-live-test` and draft status.
