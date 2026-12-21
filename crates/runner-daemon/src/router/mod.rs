@@ -345,6 +345,7 @@ pub trait SessionDeliveryListener: Send + Sync + 'static {
 }
 
 pub use crate::session::runtime::SessionActivityState;
+pub(crate) use dispatch::DeliveryActivity;
 
 pub(crate) struct LaunchInputs {
     roster: Mutex<Vec<RosterRow>>,
@@ -514,6 +515,7 @@ pub struct Router {
     dispatch_tx: mpsc::Sender<dispatch::Input>,
     dispatch_rx: Mutex<Option<mpsc::Receiver<dispatch::Input>>>,
     driver: Mutex<Option<dispatch::Driver>>,
+    delivery: Arc<dispatch::DeliveryTracker>,
     weak_self: Weak<Router>,
 }
 
@@ -544,8 +546,24 @@ impl Router {
             dispatch_tx,
             dispatch_rx: Mutex::new(Some(dispatch_rx)),
             driver: Mutex::new(None),
+            delivery: Arc::new(dispatch::DeliveryTracker::default()),
             weak_self: weak_self.clone(),
         }))
+    }
+
+    pub(crate) fn delivery_activity(&self) -> DeliveryActivity {
+        self.delivery.snapshot()
+    }
+
+    pub(crate) fn set_delivery_activity_listener(
+        &self,
+        listener: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.delivery.set_listener(listener);
+    }
+
+    fn begin_delivery(&self) -> dispatch::ActiveDelivery {
+        self.delivery.begin()
     }
 
     pub fn add_roster_member(&self, member: &SlotWithRole) {
@@ -1125,6 +1143,11 @@ impl RouterRegistry {
 
     pub fn get(&self, mission_id: &str) -> Option<Arc<Router>> {
         self.routers.lock().unwrap().get(mission_id).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_without_driver(&self, mission_id: String, router: Arc<Router>) {
+        self.routers.lock().unwrap().insert(mission_id, router);
     }
 
     #[cfg(test)]

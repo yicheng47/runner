@@ -15,11 +15,11 @@ use runner_core::protocol::MissionPhase;
 
 use crate::model::{Mission, MissionStatus, Runtime, SessionStatus};
 use crate::router::report::{DropReason, Line, ReportDispatcher, ReportKind, ReportSource};
-use crate::router::{SessionDeliveryEvent, SessionDeliveryListener};
+use crate::router::{DeliveryActivity, Router, SessionDeliveryEvent, SessionDeliveryListener};
 use crate::{repo, AppCore};
 
 /// How long every member stays idle, with nothing pending, before a mission settles.
-pub const SETTLE_WINDOW: Duration = Duration::from_secs(30);
+pub const SETTLE_WINDOW: Duration = Duration::from_secs(5);
 /// Status events can arrive in bursts; the state is re-read at most this often.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 /// A missed event still reaches the state within this long.
@@ -63,6 +63,7 @@ pub(crate) struct PhaseInput {
     pub members: Vec<Member>,
     pub pending_asks: usize,
     pub spawning: bool,
+    pub delivering: bool,
 }
 
 /// The mission's state, the first that applies winning. `idle_for` is how long
@@ -98,6 +99,7 @@ pub(crate) fn derive(input: &PhaseInput, idle_for: Option<Duration>) -> MissionP
         return MissionPhase::Interrupted;
     }
     if input.spawning
+        || input.delivering
         || input
             .members
             .iter()
@@ -125,6 +127,21 @@ pub(crate) fn phase_input(
     statuses: &BTreeMap<String, AgentStatus>,
     pending_asks: usize,
 ) -> PhaseInput {
+    let delivering = core
+        .routers
+        .get(&mission.id)
+        .is_some_and(|router| router.delivery_activity().active);
+    phase_input_with_delivery(core, mission, sessions, statuses, pending_asks, delivering)
+}
+
+fn phase_input_with_delivery(
+    core: &AppCore,
+    mission: &Mission,
+    sessions: &[SessionRow],
+    statuses: &BTreeMap<String, AgentStatus>,
+    pending_asks: usize,
+    delivering: bool,
+) -> PhaseInput {
     PhaseInput {
         running: mission.status == MissionStatus::Running && mission.archived_at.is_none(),
         members: members(sessions, statuses)
@@ -132,6 +149,7 @@ pub(crate) fn phase_input(
             .collect(),
         pending_asks,
         spawning: core.sessions.has_pending_mission_spawns(&mission.id),
+        delivering,
     }
 }
 
@@ -161,8 +179,8 @@ fn members<'a>(
 
 /// The mission's pending questions: the live router's when it is mounted,
 /// else a scan of its log.
-pub(crate) fn pending_asks(core: &AppCore, mission: &Mission) -> usize {
-    match core.routers.get(&mission.id) {
+fn pending_asks(core: &AppCore, mission: &Mission, router: Option<&Router>) -> usize {
+    match router {
         Some(router) => router.pending_ask_count(),
         None => super::count_pending_asks_from_log(&runner_core::event_log::mission_dir(
             &core.app_data_dir,
@@ -190,6 +208,18 @@ struct Tracked {
     quiet_since: Option<Instant>,
     /// Members that crashed. A new one is reported even when it leaves the mission Ended.
     crashed: std::collections::BTreeSet<String>,
+    /// Last observed router delivery completion sequence.
+    delivery_seq: u64,
+    /// A delivery ran while this mission was non-settled, so `Restart::Settled` must not
+    /// backdate the fresh settle window before the mission settles.
+    post_delivery: bool,
+}
+
+struct ReadState {
+    mission: Mission,
+    tracked: Tracked,
+    read_delivery: DeliveryActivity,
+    router: Option<Arc<Router>>,
 }
 
 /// The derived states. Never held across database or session-manager work,
@@ -277,6 +307,13 @@ impl Reports {
         self.send(Wake::DeliverNow(session_id, action));
     }
 
+    /// Wake the refresh path directly after a router's delivery activity transitions on or off.
+    /// Never takes `delivery`, preserving the `delivery` → `tracking` lock order.
+    pub(crate) fn wake_refresh(&self) {
+        self.tracking.lock().unwrap().refresh_due = true;
+        self.send(Wake::Refresh);
+    }
+
     fn send(&self, wake: Wake) {
         if let Some(tx) = self.wake.lock().unwrap().as_ref() {
             let _ = tx.send(wake);
@@ -326,6 +363,20 @@ impl Reports {
     }
 
     #[cfg(test)]
+    pub(crate) fn queue_calls(&self) -> u64 {
+        self.delivery.lock().unwrap().dispatcher.queue_calls()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_reports(&self, mission: &str) {
+        self.delivery
+            .lock()
+            .unwrap()
+            .dispatcher
+            .drop_mission(mission);
+    }
+
+    #[cfg(test)]
     fn refresh_now(&self) {
         self.tracking.lock().unwrap().refresh_due = true;
     }
@@ -353,10 +404,12 @@ impl Reports {
         std::thread::Builder::new()
             .name("mission-reports".into())
             .spawn(move || {
-                let mut deadline = Some(Instant::now());
+                let mut deadline = Some(crate::session::clock::now());
                 loop {
                     let timeout = deadline
-                        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                        .map(|deadline| {
+                            deadline.saturating_duration_since(crate::session::clock::now())
+                        })
                         .unwrap_or(HEARTBEAT)
                         .min(HEARTBEAT);
                     let mut request = match rx.recv_timeout(timeout) {
@@ -371,7 +424,9 @@ impl Reports {
                         let Ok(wake) = rx.try_recv() else { break };
                         request = core.reports.wake_with(&core, wake);
                     }
-                    deadline = core.reports.tick(&core, Instant::now(), request);
+                    deadline = core
+                        .reports
+                        .tick(&core, crate::session::clock::now(), request);
                 }
             })
             .expect("start mission reports");
@@ -416,7 +471,7 @@ impl Reports {
         };
         if let Some((previous, baselined, restarts)) = previous {
             match read_states(core, &previous, &restarts, now) {
-                Ok(states) => self.apply(core, previous, baselined, &restarts, states),
+                Ok(states) => self.apply(core, previous, baselined, &restarts, states, now),
                 Err(error) => {
                     request = None;
                     log::warn!("mission state refresh failed: {error}");
@@ -465,12 +520,15 @@ impl Reports {
         previous: HashMap<String, Tracked>,
         baselined: bool,
         restarts: &HashMap<String, Restart>,
-        states: Vec<(Mission, Tracked)>,
+        mut states: Vec<ReadState>,
+        now: Instant,
     ) {
         let mut changed = Vec::new();
         let mut reports = Vec::new();
         let mut consumed_restarts = Vec::new();
-        for (mission, tracked) in &states {
+        for state in &states {
+            let mission = &state.mission;
+            let tracked = &state.tracked;
             let before = previous.get(&mission.id);
             let phase_changed = before.map(|before| before.phase) != Some(tracked.phase);
             if phase_changed {
@@ -519,25 +577,65 @@ impl Reports {
                 .as_ref()
                 .filter(|chat| chat.reports && !chat.archived)
             {
-                log::info!(
-                    "mission {} is {:?}; reporting {kind:?} to chat {}",
-                    mission.id,
+                reports.push((
+                    chat.session_id.clone(),
+                    mission.id.clone(),
                     tracked.phase,
-                    chat.session_id
-                );
-                reports.push((chat.session_id.clone(), mission.id.clone(), kind));
+                    kind,
+                ));
+            }
+        }
+        // Resolve any router mounted since `read_states` before taking `tracking`, so the
+        // pre-commit check under `tracking` stays lock-free.
+        for state in &mut states {
+            let new_settled = state.tracked.phase == MissionPhase::Settled
+                && previous.get(&state.mission.id).map(|b| b.phase) != Some(MissionPhase::Settled);
+            if new_settled && state.router.is_none() {
+                state.router = core.routers.get(&state.mission.id);
             }
         }
         let gone: Vec<String> = previous
             .keys()
-            .filter(|id| !states.iter().any(|(mission, _)| &mission.id == *id))
+            .filter(|id| !states.iter().any(|state| &state.mission.id == *id))
             .cloned()
             .collect();
         {
             let mut tracking = self.tracking.lock().unwrap();
+            let mut vetoed = std::collections::HashSet::new();
+            let mut vetoed_unchanged = std::collections::HashSet::new();
+            for state in &mut states {
+                let before_phase = previous.get(&state.mission.id).map(|b| b.phase);
+                if state.tracked.phase == MissionPhase::Settled
+                    && before_phase != Some(MissionPhase::Settled)
+                {
+                    let latest = state
+                        .router
+                        .as_ref()
+                        .map(|router| router.delivery_activity())
+                        .unwrap_or_default();
+                    if latest.active || latest.seq != state.read_delivery.seq {
+                        // Sample the clock after observing the moved sequence so a slow refresh
+                        // cannot backdate the fresh post-delivery quiet window to tick start.
+                        let observed_at = now.max(crate::session::clock::now());
+                        state.tracked.phase = MissionPhase::Working;
+                        state.tracked.quiet_since = (!latest.active).then_some(observed_at);
+                        state.tracked.delivery_seq = latest.seq;
+                        state.tracked.post_delivery = true;
+                        vetoed.insert(state.mission.id.clone());
+                        if before_phase == Some(MissionPhase::Working) {
+                            vetoed_unchanged.insert(state.mission.id.clone());
+                        }
+                    }
+                }
+            }
+            if !vetoed.is_empty() {
+                changed.retain(|id| !vetoed_unchanged.contains(id));
+                reports.retain(|(_, id, _, _)| !vetoed.contains(id));
+                consumed_restarts.retain(|id| !vetoed.contains(id));
+            }
             tracking.missions = states
                 .into_iter()
-                .map(|(mission, tracked)| (mission.id, tracked))
+                .map(|state| (state.mission.id, state.tracked))
                 .collect();
             tracking.baselined = true;
             tracking.backoff_until = None;
@@ -545,12 +643,15 @@ impl Reports {
                 tracking.restarts.remove(id);
             }
         }
+        for (chat, mission, phase, kind) in &reports {
+            log::info!("mission {mission} is {phase:?}; reporting {kind:?} to chat {chat}");
+        }
         {
             let mut delivery = self.delivery.lock().unwrap();
             for id in &gone {
                 delivery.dispatcher.drop_mission(id);
             }
-            for (chat, mission, kind) in reports {
+            for (chat, mission, _, kind) in reports {
                 delivery.dispatcher.queue(&chat, &mission, kind);
             }
         }
@@ -569,7 +670,7 @@ fn read_states(
     previous: &HashMap<String, Tracked>,
     restarts: &HashMap<String, Restart>,
     now: Instant,
-) -> crate::error::Result<Vec<(Mission, Tracked)>> {
+) -> crate::error::Result<Vec<ReadState>> {
     let statuses = crate::ops::session::session_status_snapshot(core)?;
     let mission_rows = {
         let conn = core.db.get()?;
@@ -595,48 +696,95 @@ fn read_states(
                         quiet_since,
                         ..tracked.clone()
                     };
-                    states.push((mission, tracked));
+                    states.push(ReadState {
+                        mission,
+                        tracked,
+                        read_delivery: DeliveryActivity::default(),
+                        router: None,
+                    });
                 }
                 continue;
             }
         };
-        let input = phase_input(
-            core,
-            &mission,
-            &sessions,
-            &statuses,
-            pending_asks(core, &mission),
-        );
-        let quiet_since = quiet(&input).then(|| {
-            previous
-                .get(&mission.id)
-                .and_then(|tracked| tracked.quiet_since)
-                .unwrap_or_else(|| match restarts.get(&mission.id) {
-                    // Settled before the restart and nobody has worked since: it stays Settled.
-                    Some(Restart::Settled(offset))
-                        if !super::interrupt::turn_since(core, &mission, *offset) =>
-                    {
-                        now.checked_sub(SETTLE_WINDOW).unwrap_or(now)
-                    }
-                    _ => now,
-                })
-        });
-        let phase = derive(
-            &input,
-            quiet_since.map(|since| now.saturating_duration_since(since)),
-        );
+        let router = core.routers.get(&mission.id);
+        let delivery = router
+            .as_ref()
+            .map(|router| router.delivery_activity())
+            .unwrap_or_default();
+        let asks = pending_asks(core, &mission, router.as_deref());
+        let before = previous.get(&mission.id);
+        let already_settled = before.is_some_and(|tracked| tracked.phase == MissionPhase::Settled);
+        let base_input =
+            phase_input_with_delivery(core, &mission, &sessions, &statuses, asks, false);
+        let members_quiet = quiet(&base_input);
+        let (phase, quiet_since, post_delivery) = if already_settled && members_quiet {
+            (
+                MissionPhase::Settled,
+                before.and_then(|tracked| tracked.quiet_since),
+                false,
+            )
+        } else {
+            let input = PhaseInput {
+                delivering: delivery.active,
+                ..base_input
+            };
+            let delivery_moved = delivery.seq != before.map_or(0, |tracked| tracked.delivery_seq);
+            let post_delivery = delivery.active
+                || delivery_moved
+                || before.is_some_and(|tracked| tracked.post_delivery);
+            let quiet_since = quiet(&input).then(|| {
+                if delivery_moved {
+                    // Sample after reading the moved sequence so DB/log latency before this read
+                    // never shortens the fresh five-second post-delivery window.
+                    now.max(crate::session::clock::now())
+                } else {
+                    before
+                        .and_then(|tracked| tracked.quiet_since)
+                        .unwrap_or_else(|| {
+                            if post_delivery {
+                                now
+                            } else {
+                                match restarts.get(&mission.id) {
+                                    // Settled before the restart and nobody has worked since: it stays Settled.
+                                    Some(Restart::Settled(offset))
+                                        if !super::interrupt::turn_since(
+                                            core, &mission, *offset,
+                                        ) =>
+                                    {
+                                        now.checked_sub(SETTLE_WINDOW).unwrap_or(now)
+                                    }
+                                    _ => now,
+                                }
+                            }
+                        })
+                }
+            });
+            let phase = derive(
+                &input,
+                quiet_since.map(|since| now.saturating_duration_since(since)),
+            );
+            (
+                phase,
+                quiet_since,
+                post_delivery && phase != MissionPhase::Settled,
+            )
+        };
         let crashed = members(&sessions, &statuses)
             .filter(|(_, member)| member.lifecycle == Lifecycle::Error)
             .map(|(id, _)| id.to_owned())
             .collect();
-        states.push((
+        states.push(ReadState {
             mission,
-            Tracked {
+            tracked: Tracked {
                 phase,
                 quiet_since,
                 crashed,
+                delivery_seq: delivery.seq,
+                post_delivery,
             },
-        ));
+            read_delivery: delivery,
+            router,
+        });
     }
     Ok(states)
 }

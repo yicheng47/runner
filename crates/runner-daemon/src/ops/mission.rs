@@ -1099,6 +1099,12 @@ fn mount_mission_router(state: &AppCore, mission: &Mission, mount: Mount<'_>) ->
         Arc::clone(&log_arc),
         injector,
     )?;
+    let reports = Arc::downgrade(&state.reports);
+    router.set_delivery_activity_listener(move || {
+        if let Some(reports) = reports.upgrade() {
+            reports.wake_refresh();
+        }
+    });
     router.register_sessions(&session_pairs);
 
     // Restore pending asks and skip replaying historical events through live handlers.

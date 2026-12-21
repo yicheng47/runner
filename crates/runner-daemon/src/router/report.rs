@@ -156,6 +156,11 @@ impl ReportDispatcher {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_calls(&self) -> u64 {
+        self.seq
+    }
+
     pub(crate) fn chats(&self) -> impl Iterator<Item = &str> {
         self.chats.keys().map(String::as_str)
     }
