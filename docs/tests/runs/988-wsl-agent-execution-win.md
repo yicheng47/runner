@@ -234,3 +234,38 @@ QA built cleanly with `.\make.cmd build` (22.33 s) and `git diff --check`, clean
 | Claude Code OAuth quota | Not applicable | Waived by Jason for Windows QA. |
 
 Automated validation on `c7efab46`: `cargo fmt --all -- --check`, `git diff --check`, `runner-daemon` `antigravity::usage` (19/19), `wsl` (62/62), `version_gate` (5/5), `mission_resume` (13/13), `golden` (5/5), 20/20 `cargo nextest run --stress-count 20` on `wsl_cli_probe_uses_login_status_for_1_5_28_plus_and_legacy_cde_check_for_older`, and `cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings` all passed. QA independently ran `.\make.cmd build` (18.40 s) and `git diff --check`, restored the Windows preference, stopped dev app/daemon, and released `qa-lock`. PR #1774 retains `needs-live-test` and draft status.
+
+## 2026-12-21 — PR #1774 Windows desktop UI QA (`d8fba732` / `c7efab46`)
+
+**Verdict: Fail (untracked WSL2 symlink omitted in Changes).** Tested `d8fba732174cf83ff2989ca425ce517b8b205577` (code commit `c7efab46`) after the Windows computer-use bridge recovered, using the same verified Runner 0.22.2 (dev) app and sidecar on Windows 11 Pro x64 build 26300, Ubuntu WSL2 3.0.5.0, Antigravity 1.6.1, and Codex 0.179.0. Local evidence stored outside Git under `runner-988-win-desktop-qa-20261221-233940/evidence/`.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| WSL Antigravity usage in Settings and sidebar | Pass | Selected `Run in: WSL2 (Ubuntu)`, verified `Ready · 1.6.1`, and ran two manual refreshes. Settings and the sidebar popover displayed Gemini 5-hour/weekly (5% / 12%) plus both zero-valued Claude/GPT windows matching direct CLI quota. |
+| Popup check during manual refreshes | Pass (sampled windows) | No new browser, terminal, or TUI window appeared across 94 window samples per refresh over 15 s each (max 175 ms sampling interval). |
+| Launcher, WSL pane, and Title Info | Pass | Launcher showed no environment selector. WSL pane Title Info showed WSL2, Ubuntu, effective Linux user, Windows host path, Linux cwd, and conversation key. |
+| WSL Codex Fork via title menu | Pass | Fork created a new conversation key, kept Ubuntu and the same cwd, and recalled the original marker on a blind prompt. |
+| WSL Explorer file copy and bitmap paste | Pass | Copying a Windows file with spaces and CJK characters in Explorer and pressing Ctrl+V pasted a single-quoted translated Linux path; pasting a 32×32 Paint bitmap attached `[Image #1]` in WSL Codex. |
+| Ubuntu Files, tracked diff, and regular untracked diff | Pass | Files mounted the Ubuntu Git root, listed tracked and untracked CJK files, and revealed selection in Explorer. Changes rendered tracked appends (updating live without manual refresh) and the regular untracked file diff. |
+| Ubuntu Changes, untracked symlink | Fail | In a disposable Ubuntu Git repo, `ln -s fixture.txt symlink-fixture` appeared in Files and Linux `git diff --no-index` (mode `120000`, `+fixture.txt`), but Windows Changes omitted it and `changes_diff` returned `"symlink-fixture" has no changes in target` (Win32 `std::fs::read_link` fails on P9NP `IO_REPARSE_TAG_LX_SYMLINK`; fixed in `2df6a5ca`). |
+| Stopped distro, passive LKG/Files, cold relaunch, explicit wake, and forced interruption | Blocked | Unrelated interactive shells and services kept Ubuntu running. |
+| Terminal Ctrl-click, cross-window drag/drop, Branch/Commit matrix, and macOS | Not run | Desktop click tool lacked Ctrl-click modifier; out of scope for this retry. |
+| Claude Code OAuth quota | Not applicable | Jason's Windows waiver remains in effect. |
+
+QA archived both disposable chats, removed the empty dev project, restored Antigravity preference and Codex trust, closed the owned app/daemon, and released `qa-lock`.
+
+## 2026-12-22 — PR #1774 targeted Windows WSL2 symlink QA retest (`2df6a5ca`)
+
+**Verdict: Pass for the symlink fix (overall Windows feature verdict retains stopped-distro and previously unrun gaps).** Tested the clean-reviewed five-file WSL2 symlink diff over `d8fba732174cf83ff2989ca425ce517b8b205577` (committed as `2df6a5cae392c1acba560b82970afc211fb2e9e2`) on Runner 0.22.2 (dev), Windows 11 Pro x64 build 26300, Ubuntu WSL2 3.0.5.0 (kernel 6.18.58.1). Local evidence stored outside Git under `runner-988-win-symlink-qa-20261222-000523/evidence/`.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| WS-FILES-01 / WS-CHANGES-13, untracked `symlink-fixture → fixture.txt` | Pass | Appeared in Files and Changes → Uncommitted as `+1` with exact target `fixture.txt` (never referent file content). Daemon bytes and blob `e0aeaf5943239be64b01d51f7b5783c7342b87cf` matched Linux mode-`120000` Git diff. |
+| Live retarget to dangling link with spaces and CJK | Pass | Retargeting to `missing target 空格.txt` while the preview was open refreshed automatically without manual Refresh; native Git and daemon requests agreed on exact bytes and fresh blob `c5cc403f3f23d0ac43aed35341b8d432544eea9a`. |
+| Tracked symlink modification & regular-file controls | Pass | Retargeting `tracked-link` (`fixture.txt` → `other.txt`) rendered `+1 −1` with matching old/new Git blobs; modified regular file and untracked CJK file opened with real contents alongside both symlinks (4 changed files total). |
+| Ownership and request completion | Pass | Zero dubious-ownership errors or timeouts across 3 native Git stages, 9 daemon list/detail requests (0.87–3.02 s including harness), and desktop previews; all 17 byte/hash/status/mode/count assertions passed. |
+| Stopped-distro LKG, cold Files/Changes, and forced interruption | Blocked | Unrelated Ubuntu login shells and services stayed running. |
+| Broader Branch/Commit matrix, drag/drop, terminal Ctrl-click, and macOS | Not run | Outside this targeted symlink retest. |
+| Claude Code OAuth quota | Not applicable | Jason's Windows waiver remains in effect. |
+
+Automated validation on `2df6a5ca`: `cargo fmt --all -- --check`, `git diff --check`, `runner-daemon` `files::changes` (27/27), `wsl` (66/66), and `cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings` all passed. QA independently ran `.\make.cmd build` (19.35 s) and `git diff --check`, archived the disposable chat, removed its empty dev project and QA trust entry, confirmed Codex config matched its backup byte-for-byte, closed dev app/daemon, and released `qa-lock`. PR #1774 retains `needs-live-test` and draft status.
