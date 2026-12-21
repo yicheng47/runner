@@ -94,6 +94,7 @@ fn boot_inner(
         event_channel.clone(),
     ));
     let wsl = Arc::new(crate::wsl::WslService::new());
+    wsl.set_events(event_channel.clone());
     files.set_wsl(Arc::clone(&wsl));
     files.set_app_data_dir(paths.app_data_dir.clone());
     sessions.set_runtime_events(event_channel.clone());
@@ -168,7 +169,7 @@ fn boot_inner(
         ops::session::close_exited_shells(&mut conn).context("close exited shells")?;
     }
     core.usage.set_enabled(model_runtimes);
-    core.usage.restore(&pool);
+    core.usage.restore(&pool, &core.wsl);
     if background {
         runtime_status::start_background_discovery(
             event_channel,

@@ -585,7 +585,36 @@ impl SessionManager {
                 }
             }
             #[cfg(windows)]
+            let wsl_crashed_distro = (final_status == crate::model::SessionStatus::Crashed)
+                .then(|| {
+                    session_end
+                        .snapshot
+                        .as_ref()
+                        .and_then(|row| match row.execution_target() {
+                            runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } => {
+                                Some(distro)
+                            }
+                            runner_core::wsl_paths::ExecutionTarget::Native => None,
+                        })
+                })
+                .flatten();
+            // Drop `session_end` BEFORE running any `wsl.exe` check so Windows
+            // shutdown exit guards never block waiting on a slow WSL probe (#988).
+            #[cfg(windows)]
             drop(session_end);
+            #[cfg(windows)]
+            if let Some(distro) = wsl_crashed_distro
+                && manager_t.wsl().is_distro_confirmed_stopped(&distro)
+            {
+                // Distro confirmed absent from a successful running-list check:
+                // drop stale warm envs, record confirmed stop, invalidate cached
+                // WSL status, and notify the UI so recovery copy reflects the
+                // confirmed stop rather than an ordinary crash (#988 SF-8).
+                manager_t.wsl().forget_distro_env(&distro);
+                manager_t.wsl().mark_distro_confirmed_stopped(&distro);
+                manager_t.wsl().invalidate_status_snapshot_cache();
+                manager_t.wsl().emit_runtime_changed();
+            }
             if resume_failed {
                 events.warning(&WarningEvent {
                     session_id: session_id.clone(),

@@ -5726,6 +5726,17 @@ impl TerminalMirror {
         if !top_safe || !bottom_safe {
             return LinkLookup::NeedsOffscreen;
         }
+        // Keep WSL UNC `std::fs::metadata` probes off the GPUI foreground thread
+        // so hover never blocks or stalls on 9P/WSL even if status is stale (#988 MF-3).
+        if context.wsl.is_some()
+            || context
+                .extra_root
+                .as_deref()
+                .and_then(Path::to_str)
+                .is_some_and(runner_core::app_paths::is_wsl_unc_lexical)
+        {
+            return LinkLookup::NeedsOffscreen;
+        }
 
         let cwds = self.resolve_link_cwds(context);
         let cwd_refs: Vec<&Path> = cwds.iter().map(PathBuf::as_path).collect();

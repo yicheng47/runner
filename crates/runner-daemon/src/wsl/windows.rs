@@ -213,20 +213,29 @@ pub(super) fn is_distro_running(distro: &str) -> bool {
 }
 
 pub(super) fn is_distro_running_within(distro: &str, timeout: Duration) -> bool {
+    query_distro_running_within(distro, timeout).unwrap_or(false)
+}
+
+/// Returns `Some(true)` if `wsl.exe --list --running --quiet` succeeded and
+/// listed `distro`, `Some(false)` if it succeeded and `distro` was absent, or
+/// `None` if `wsl.exe` timed out or failed (#988 SF-8).
+pub(super) fn query_distro_running_within(distro: &str, timeout: Duration) -> Option<bool> {
     if timeout.is_zero() {
-        return false;
+        return None;
     }
     let mut cmd = wsl_command();
     cmd.args(["--list", "--running", "--quiet"]);
     let Ok(output) = run_with_timeout(cmd, timeout) else {
-        return false;
+        return None;
     };
     if !output.status.success() {
-        return false;
+        return None;
     }
-    parse_running_distros_bytes(&output.stdout)
-        .iter()
-        .any(|running| running.eq_ignore_ascii_case(distro))
+    Some(
+        parse_running_distros_bytes(&output.stdout)
+            .iter()
+            .any(|running| running.eq_ignore_ascii_case(distro)),
+    )
 }
 
 pub(super) fn boot_distro(distro: &str, timeout: Duration) -> Result<()> {

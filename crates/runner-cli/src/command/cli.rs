@@ -765,8 +765,14 @@ impl clap::FromArgMatches for AttachmentArgs {
             let indices = matches.indices_of(flag).into_iter().flatten();
             let paths = matches.get_many::<PathBuf>(flag).into_iter().flatten();
             for (index, path) in indices.zip(paths) {
-                let path = std::path::absolute(path)
-                    .map_err(|e| clap::Error::raw(clap::error::ErrorKind::Io, e))?;
+                let path = super::shared::resolve_attachment_path(path).map_err(|error| {
+                    let kind = if error.code == 2 {
+                        clap::error::ErrorKind::InvalidValue
+                    } else {
+                        clap::error::ErrorKind::Io
+                    };
+                    clap::Error::raw(kind, error.message)
+                })?;
                 items.push((
                     index,
                     runner_core::attachments::AttachmentSource::new(path, flag == "image"),

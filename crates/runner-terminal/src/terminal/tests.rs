@@ -11058,4 +11058,45 @@ fn wsl_file_link_context_maps_linux_paths_and_mounts_to_host_paths() {
         }
     );
     assert!(!probed.is_empty());
+
+    // Stopped WSL distro must never probe `\\wsl.localhost\…` via `std::fs::metadata` (MF-3).
+    let stopped_wsl = WslLinkContext {
+        running: false,
+        ..wsl.clone()
+    };
+    let stopped_link = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+        Path::new(r"\\wsl.localhost\Ubuntu"),
+        || {
+            super::links::terminal_link_at_with_wsl(
+                &term.screen(),
+                Point::new(Line(0), Column(10)),
+                &[],
+                Some(&stopped_wsl),
+            )
+        },
+    );
+    assert!(stopped_link.is_none());
+
+    // Published foreground hover lookup defers all WSL link probing off the GPUI thread (MF-3).
+    let (mirror, _tx, _) = scripted_mirror(false);
+    mirror.resize_local(80, 24);
+    mirror.test_feed(1, b"open /home/alice/repo/src/main.rs:42:7 now");
+    let snap = mirror.viewport_snapshot();
+    let lookup = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+        Path::new(r"\\wsl.localhost\Ubuntu"),
+        || {
+            mirror.try_link_at_published(
+                &snap,
+                Point::new(Line(0), Column(10)),
+                &FileLinkContext {
+                    extra_root: None,
+                    wsl: Some(wsl),
+                },
+            )
+        },
+    );
+    assert!(matches!(
+        lookup,
+        crate::terminal::LinkLookup::NeedsOffscreen
+    ));
 }

@@ -284,7 +284,9 @@ impl MissionWorkspace {
         }
         let wsl_interrupted = match &session.session.execution_target {
             runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. }
-                if session.session.status == SessionStatus::Crashed =>
+                if session.session.status == SessionStatus::Crashed
+                    && !self.presentation.is_remote()
+                    && self.app_store.read(cx).wsl_distro_known_stopped(distro) =>
             {
                 Some(distro.clone())
             }
@@ -330,17 +332,22 @@ impl MissionWorkspace {
         {
             return div().into_any_element();
         }
-        let wsl_interrupted =
-            self.members()
-                .iter()
-                .find_map(|member| match &member.session.execution_target {
-                    runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. }
-                        if member.session.status == SessionStatus::Crashed =>
-                    {
-                        Some(distro.clone())
-                    }
-                    _ => None,
-                });
+        let wsl_interrupted = (!self.presentation.is_remote())
+            .then(|| {
+                let store = self.app_store.read(cx);
+                self.members()
+                    .iter()
+                    .find_map(|member| match &member.session.execution_target {
+                        runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. }
+                            if member.session.status == SessionStatus::Crashed
+                                && store.wsl_distro_known_stopped(distro) =>
+                        {
+                            Some(distro.clone())
+                        }
+                        _ => None,
+                    })
+            })
+            .flatten();
         let (title, body) = if let Some(distro) = wsl_interrupted {
             (
                 crate::i18n::text("wsl.interrupted_title"),

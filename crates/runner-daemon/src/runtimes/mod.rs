@@ -928,8 +928,17 @@ pub trait RuntimeAdapter: Send + Sync {
     fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
+    fn launch_env_for_target(
+        &self,
+        _target_os: TargetOs,
+    ) -> &'static [(&'static str, &'static str)] {
+        self.launch_env()
+    }
     fn launch_env_remove(&self) -> &'static [&'static str] {
         &[]
+    }
+    fn launch_env_remove_for_target(&self, _target_os: TargetOs) -> &'static [&'static str] {
+        self.launch_env_remove()
     }
     fn launch_context_env(
         &self,

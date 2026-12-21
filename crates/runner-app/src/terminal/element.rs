@@ -172,9 +172,11 @@ pub(crate) struct TerminalInteraction {
     last_hover_motion: Option<(ReportedPosition, MouseModifiers)>,
     next_generation: u64,
     hovered_link: Option<TerminalLink>,
+    hovered_link_signature: Option<HoverSignature>,
     hover_link_generation: u64,
     hover_signature: Option<HoverSignature>,
     hover_lookup_task: Option<Task<()>>,
+    link_click_task: Option<Task<()>>,
     hover_tooltip_task: Option<Task<()>>,
     hover_tooltip_ready: bool,
     hover_modifiers: Option<(bool, bool, bool, bool)>,
@@ -204,9 +206,11 @@ impl TerminalInteraction {
             last_hover_motion: None,
             next_generation: 0,
             hovered_link: None,
+            hovered_link_signature: None,
             hover_link_generation: 0,
             hover_signature: None,
             hover_lookup_task: None,
+            link_click_task: None,
             hover_tooltip_task: None,
             hover_tooltip_ready: false,
             hover_modifiers: None,
@@ -422,6 +426,7 @@ impl TerminalInteraction {
     ) -> bool {
         if !hovered {
             self.hover_signature = None;
+            self.hovered_link_signature = None;
             self.hover_lookup_task = None;
             self.hover_tooltip_task = None;
             self.hover_tooltip_ready = false;
@@ -446,6 +451,7 @@ impl TerminalInteraction {
         self.link_modifier_held = link_modifier(modifiers);
         if !interactive {
             self.hover_signature = None;
+            self.hovered_link_signature = None;
             self.hover_lookup_task = None;
             self.hover_tooltip_task = None;
             self.hover_tooltip_ready = false;
@@ -479,6 +485,7 @@ impl TerminalInteraction {
         {
             LinkLookup::Ready(hovered_link) => {
                 self.hover_lookup_task = None;
+                self.hovered_link_signature = hovered_link.as_ref().map(|_| signature);
                 let changed = self.set_hovered_link(hovered_link, window_handle, cx);
                 changed || modifiers_changed
             }
@@ -491,6 +498,7 @@ impl TerminalInteraction {
                     .as_ref()
                     .is_some_and(|link| !link.contains(point))
                 {
+                    self.hovered_link_signature = None;
                     changed = self.set_hovered_link(None, window_handle, cx);
                 }
                 let session = Arc::clone(&self.session);
@@ -506,6 +514,7 @@ impl TerminalInteraction {
                             if this.hover_signature.as_ref() != Some(&signature) {
                                 return false;
                             }
+                            this.hovered_link_signature = resolved.as_ref().map(|_| signature);
                             if this.set_hovered_link(resolved, window_handle, cx) {
                                 cx.notify();
                                 return true;
@@ -522,6 +531,55 @@ impl TerminalInteraction {
         }
     }
 
+    fn is_wsl_link_context(link_context: &FileLinkContext) -> bool {
+        link_context.wsl.is_some()
+            || link_context
+                .extra_root
+                .as_deref()
+                .and_then(std::path::Path::to_str)
+                .is_some_and(runner_core::app_paths::is_wsl_unc_lexical)
+    }
+
+    fn current_hover_link_at(
+        &self,
+        point: GridPoint,
+        link_context: &FileLinkContext,
+    ) -> Option<TerminalLink> {
+        // Never treat a retained `hovered_link` as fresh while an offscreen/WSL
+        // hover lookup is still in flight, and always validate against the
+        // completed lookup's signature rather than the pending `hover_signature` (#988 MF-3).
+        if self.hover_lookup_task.is_some() {
+            return None;
+        }
+        let link = self
+            .hovered_link
+            .as_ref()
+            .filter(|link| link.contains(point))?;
+        let (_, seq, display_offset, size, extra_root, wsl) =
+            self.hovered_link_signature.as_ref()?;
+        let snapshot = self.session.viewport_snapshot();
+        let activity = self.session.output_activity();
+        (*seq == activity.last_seq
+            && *display_offset == snapshot.display_offset()
+            && *size == (snapshot.cols() as u16, snapshot.rows() as u16)
+            && *extra_root == link_context.extra_root
+            && *wsl == link_context.wsl)
+            .then(|| link.clone())
+    }
+
+    fn open_link_target(target: LinkTarget, file_links: Option<FileLinkRoute>, cx: &mut App) {
+        match target {
+            LinkTarget::Url(uri) => cx.open_url(&uri),
+            LinkTarget::File { path, line, column } => {
+                let target = crate::file_links::FileLinkTarget { path, line, column };
+                match file_links {
+                    Some(route) => cx.defer(move |cx| route.open(target, cx)),
+                    None => crate::file_links::open_file_in_editor(target, cx),
+                }
+            }
+        }
+    }
+
     fn mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -534,6 +592,7 @@ impl TerminalInteraction {
             return;
         };
         self.last_hover_motion = None;
+        self.link_click_task = None;
         let hit = hit_test(&self.session, geometry, event.position);
         let mode = self.session.mode();
         let modifiers = mouse_modifiers(event.modifiers);
@@ -543,7 +602,14 @@ impl TerminalInteraction {
         let generation = self.next_generation;
 
         if interactive && button == MouseButton::Left && link_modifier(event.modifiers) {
-            if let Some(link) = self.session.link_at_with(hit.point, link_context) {
+            // Never run synchronous UNC `std::fs::metadata` on the GPUI foreground
+            // thread: WSL links resolve asynchronously via `refresh_hovered_link` (#988 MF-3).
+            let link = if Self::is_wsl_link_context(link_context) {
+                self.current_hover_link_at(hit.point, link_context)
+            } else {
+                self.session.link_at_with(hit.point, link_context)
+            };
+            if let Some(link) = link {
                 self.drag = Some(DragState {
                     generation,
                     button,
@@ -759,22 +825,39 @@ impl TerminalInteraction {
                 target,
                 moved: false,
                 ..
-            } if interactive
-                && link_modifier(event.modifiers)
-                && self
+            } if interactive && link_modifier(event.modifiers) => {
+                if Self::is_wsl_link_context(link_context) {
+                    if self
+                        .current_hover_link_at(hit.point, link_context)
+                        .is_some_and(|link| link.target == target)
+                    {
+                        Self::open_link_target(target, file_links.cloned(), cx);
+                    } else {
+                        // Revalidate stale WSL links off the GPUI foreground thread so
+                        // `mouse_up` never blocks on synchronous UNC `metadata` (#988 MF-3).
+                        let session = Arc::clone(&self.session);
+                        let context = link_context.clone();
+                        let point = hit.point;
+                        let file_links = file_links.cloned();
+                        self.link_click_task = Some(cx.spawn(async move |this, cx| {
+                            let resolved = cx
+                                .background_executor()
+                                .spawn(async move { session.link_at_with(point, &context) })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.link_click_task = None;
+                                if resolved.is_some_and(|link| link.target == target) {
+                                    Self::open_link_target(target, file_links, cx);
+                                }
+                            });
+                        }));
+                    }
+                } else if self
                     .session
                     .link_at_with(hit.point, link_context)
-                    .is_some_and(|link| link.target == target) =>
-            {
-                match target {
-                    LinkTarget::Url(uri) => cx.open_url(&uri),
-                    LinkTarget::File { path, line, column } => {
-                        let target = crate::file_links::FileLinkTarget { path, line, column };
-                        match file_links.cloned() {
-                            Some(route) => cx.defer(move |cx| route.open(target, cx)),
-                            None => crate::file_links::open_file_in_editor(target, cx),
-                        }
-                    }
+                    .is_some_and(|link| link.target == target)
+                {
+                    Self::open_link_target(target, file_links.cloned(), cx);
                 }
             }
             DragKind::Link { .. } => {}
@@ -10895,6 +10978,290 @@ mod tests {
                 .map(|c| (c.col, c.x_offset_dp))
                 .collect::<Vec<_>>(),
             vec![(margin_lead, 0)]
+        );
+    }
+
+    #[test]
+    fn wsl_link_click_avoids_sync_unc_fs_syscalls_and_revalidates_changed_target() {
+        use crate::file_links::{FileLinkRoute, FileLinkRouteState, FileLinkWslTarget};
+        use gpui::MouseButton;
+        use runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under;
+        use runner_terminal::terminal::LinkTarget;
+
+        struct WslLinkHost {
+            pane: WheelPane,
+            font_size: f32,
+        }
+
+        impl Render for WslLinkHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let route = FileLinkRoute::new(
+                    cx.entity().downgrade(),
+                    |_, _| None,
+                    |_, _| None,
+                    |_, _| {},
+                    |_, _| FileLinkRouteState {
+                        local: true,
+                        panel_open: false,
+                        wsl: Some(FileLinkWslTarget {
+                            distro: "Ubuntu".into(),
+                            user: "alice".into(),
+                            // Keep the fixture distro stopped so draining background
+                            // revalidation never performs real UNC `metadata` on a
+                            // developer's Windows Ubuntu install (#988 MF-3).
+                            session_running: false,
+                        }),
+                    },
+                );
+                let style = TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: self.font_size,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    icon_font: None,
+                    copy_on_select: false,
+                };
+                div().size_full().p(px(20.)).child(
+                    div()
+                        .debug_selector(|| "WSL_LINK_PANE".into())
+                        .w(px(420.))
+                        .h(px(180.))
+                        .p(px(10.))
+                        .child(
+                            TerminalElement::new(
+                                Arc::clone(&self.pane.terminal),
+                                self.pane.interaction.clone(),
+                                self.pane.input.clone(),
+                                self.pane.focus.clone(),
+                                true,
+                                true,
+                                style,
+                            )
+                            .file_links(Some(route)),
+                        ),
+                )
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let role = probe_role(&core);
+        let terminal = spawn_terminal(&core, &runtime, &role, temp.path());
+        let mut cx = TestAppContext::single();
+        let store_dir = temp.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        crate::app_store::test_lifecycle_store(&mut cx, &store_dir);
+        let pane = wheel_pane(&mut cx, &terminal);
+        let interaction = pane.interaction.clone();
+        let window = cx.add_window(|_, _| WslLinkHost {
+            pane,
+            font_size: 14.,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(500.), px(260.)));
+        visual.refresh().unwrap();
+
+        let bounds = visual.debug_bounds("WSL_LINK_PANE").unwrap();
+        let cell_width = visual.update(|window, cx| {
+            let font = crate::app_settings::AppSettings::default()
+                .terminal_font_family
+                .font(cx);
+            let id = window.text_system().resolve_font(&font);
+            window
+                .text_system()
+                .em_advance(id, px(14.))
+                .unwrap_or(px(8.4))
+        });
+        let row_h = px(super::row_height(
+            14.,
+            crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+        ));
+        let line0_cell = point(
+            bounds.left() + px(10.) + cell_width * 4. + px(1.),
+            bounds.top() + px(10.) + row_h * 0.5,
+        );
+        let link_mod = if cfg!(target_os = "macos") {
+            gpui::Modifiers::command()
+        } else {
+            gpui::Modifiers::control()
+        };
+        let unc_root = std::path::Path::new(r"\\wsl.localhost\Ubuntu");
+
+        let dispatch_move = |visual: &mut VisualTestContext, pos, mods| {
+            visual.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: pos,
+                        pressed_button: None,
+                        modifiers: mods,
+                    }),
+                    cx,
+                )
+            });
+        };
+        let dispatch_down = |visual: &mut VisualTestContext, pos, mods| {
+            visual.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: pos,
+                        modifiers: mods,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                )
+            });
+        };
+        let dispatch_up = |visual: &mut VisualTestContext, pos, mods| {
+            visual.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: pos,
+                        modifiers: mods,
+                        click_count: 1,
+                    }),
+                    cx,
+                )
+            });
+        };
+
+        // 1. Unhovered WSL Linux path on `mouse_down`/`mouse_up`: zero UNC FS
+        // syscalls on both the foreground GPUI thread and after background drain.
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b[2J\x1b[H/home/alice/repo/src/main.rs",
+            |t| snapshot_cell_char(t, 0, 0) == Some('/'),
+        );
+        visual.refresh().unwrap();
+        assert_no_fs_syscalls_under(unc_root, || {
+            dispatch_down(&mut visual, line0_cell, link_mod);
+            dispatch_up(&mut visual, line0_cell, link_mod);
+            visual.run_until_parked();
+        });
+        assert_eq!(visual.cx.opened_url(), None);
+
+        // 2. Stale-click interleaving: hover URL A, press link-click down, replace
+        // the exact same cells with URL B, trigger hover refresh so `hover_signature`
+        // advances while the old `hovered_link` (A) stays cached with a pending
+        // `hover_lookup_task`, and release BEFORE draining the executor.
+        // `mouse_up` must NOT fast-path open stale URL A, and async revalidation
+        // must drop the click without ever touching real UNC paths.
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b[2J\x1b[Hhttps://example.org/stale",
+            |t| snapshot_cell_char(t, 0, 20) == Some('s'),
+        );
+        visual.refresh().unwrap();
+        visual.simulate_mouse_move(line0_cell, None, link_mod);
+        visual.run_until_parked();
+        assert_eq!(
+            interaction.read_with(&visual, |i, _| i.hovered_link().map(|l| l.target.clone())),
+            Some(LinkTarget::Url("https://example.org/stale".into()))
+        );
+        assert_no_fs_syscalls_under(unc_root, || {
+            dispatch_down(&mut visual, line0_cell, link_mod);
+        });
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b[2J\x1b[Hhttps://example.org/other",
+            |t| snapshot_cell_char(t, 0, 20) == Some('o'),
+        );
+        visual.refresh().unwrap();
+        // Force hover refresh WITHOUT draining the background executor so
+        // `hover_signature` is updated while `hovered_link` still holds stale A.
+        assert_no_fs_syscalls_under(unc_root, || {
+            dispatch_move(&mut visual, line0_cell, link_mod);
+        });
+        let (retained_target, lookup_pending) = interaction.read_with(&visual, |i, _| {
+            (
+                i.hovered_link().map(|l| l.target.clone()),
+                i.hover_lookup_task.is_some(),
+            )
+        });
+        assert_eq!(
+            retained_target,
+            Some(LinkTarget::Url("https://example.org/stale".into())),
+            "hover refresh must retain old overlapping link while async lookup is pending"
+        );
+        assert!(
+            lookup_pending,
+            "WSL hover refresh must have a pending async lookup before mouse_up"
+        );
+        assert_no_fs_syscalls_under(unc_root, || {
+            dispatch_up(&mut visual, line0_cell, link_mod);
+        });
+        assert_eq!(
+            visual.cx.opened_url(),
+            None,
+            "pending hover lookup must prevent fast-path opening stale URL A"
+        );
+        assert_no_fs_syscalls_under(unc_root, || {
+            visual.run_until_parked();
+        });
+        assert_eq!(visual.cx.opened_url(), None);
+
+        // 3. Matching completed hover target: `mouse_down` + `mouse_up` opens
+        // immediately with zero UNC FS syscalls.
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b[2J\x1b[Hhttps://example.org/fast",
+            |t| snapshot_cell_char(t, 0, 20) == Some('f'),
+        );
+        visual.refresh().unwrap();
+        visual.simulate_mouse_move(line0_cell, None, link_mod);
+        visual.run_until_parked();
+        assert_no_fs_syscalls_under(unc_root, || {
+            dispatch_down(&mut visual, line0_cell, link_mod);
+            dispatch_up(&mut visual, line0_cell, link_mod);
+        });
+        assert_eq!(
+            visual.cx.opened_url().as_deref(),
+            Some("https://example.org/fast")
+        );
+
+        // 4. Unrelated output changes `last_seq` between `mouse_down` and `mouse_up`
+        // while the hovered target stays in place: `mouse_up` does zero UNC FS
+        // syscalls and opens via async background revalidation.
+        emit_output(
+            &runtime,
+            &terminal,
+            b"\x1b[2J\x1b[Hhttps://example.org/async-ok",
+            |t| snapshot_cell_char(t, 0, 20) == Some('a'),
+        );
+        visual.refresh().unwrap();
+        visual.simulate_mouse_move(line0_cell, None, link_mod);
+        visual.run_until_parked();
+        assert_no_fs_syscalls_under(unc_root, || {
+            dispatch_down(&mut visual, line0_cell, link_mod);
+        });
+        emit_output(&runtime, &terminal, b"\r\n\r\nstatus line", |t| {
+            snapshot_cell_char(t, 2, 0) == Some('s')
+        });
+        visual.refresh().unwrap();
+        assert_no_fs_syscalls_under(unc_root, || {
+            dispatch_up(&mut visual, line0_cell, link_mod);
+        });
+        assert_eq!(
+            visual.cx.opened_url().as_deref(),
+            Some("https://example.org/fast"),
+            "stale-signature click must wait for async background revalidation"
+        );
+        assert_no_fs_syscalls_under(unc_root, || {
+            visual.run_until_parked();
+        });
+        assert_eq!(
+            visual.cx.opened_url().as_deref(),
+            Some("https://example.org/async-ok")
         );
     }
 }

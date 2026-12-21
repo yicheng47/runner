@@ -873,7 +873,13 @@ impl NativeRoot {
                                         runner_core::wsl_paths::ExecutionTarget::Wsl2 {
                                             distro,
                                             ..
-                                        } if status == SessionStatus::Crashed => {
+                                        } if status == SessionStatus::Crashed
+                                            && self.remote_client.is_local()
+                                            && self
+                                                .app_store
+                                                .read(cx)
+                                                .wsl_distro_known_stopped(distro) =>
+                                        {
                                             Some(distro.clone())
                                         }
                                         _ => None,

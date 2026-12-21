@@ -176,6 +176,22 @@ pub struct WslRuntimeProbe {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslDistroMetadata {
+    pub distro: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub linux_home: Option<String>,
+    #[serde(default = "default_wsl_automount_root")]
+    pub automount_root: String,
+    /// `Some(true)` = confirmed running, `Some(false)` = confirmed absent from a
+    /// successful `wsl --list --running --quiet` check, `None` = unknown (LKG-only
+    /// or probe failure) (#988 SF-8).
+    #[serde(default)]
+    pub running: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WslStatusSnapshot {
     pub available: bool,
     pub distro: Option<String>,
@@ -193,6 +209,8 @@ pub struct WslStatusSnapshot {
     pub error: Option<String>,
     #[serde(default)]
     pub runtimes: Vec<WslRuntimeProbe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_distros: Vec<WslDistroMetadata>,
 }
 
 fn default_wsl_automount_root() -> String {

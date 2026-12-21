@@ -356,6 +356,89 @@ fn antigravity_conversation_probe_reads_the_global_store() {
 }
 
 #[test]
+fn antigravity_conversation_probe_honors_wsl_role_env_home() {
+    let default_home = tempfile::tempdir().unwrap();
+    let custom_home = tempfile::tempdir().unwrap();
+    let key = uuid::Uuid::new_v4().to_string();
+    let store = custom_home
+        .path()
+        .join(".gemini/antigravity-cli/conversations");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(format!("{key}.db")), "").unwrap();
+
+    // Map a custom WSL `HOME` override on host via a fake target context whose
+    // `host_home` points to `default_home` (which does NOT contain `{key}.db`).
+    let target = crate::runtimes::RuntimeTargetContext {
+        target_os: crate::runtimes::TargetOs::Linux,
+        execution_target: runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+        },
+        automount_root: "/mnt".into(),
+        target_home: Some("/home/alice".into()),
+        host_home: Some(default_home.path().to_path_buf()),
+        target_cwd: None,
+        host_cwd: None,
+        target_session_dir: None,
+        host_session_dir: None,
+        target_runner_exe: None,
+        captured_env: Default::default(),
+    };
+
+    // Without `role_env["HOME"]`, probing `default_home` finds no conversation.
+    assert_eq!(
+        antigravity_conversation_exists_opt(&key, &std::collections::HashMap::new(), Some(&target)),
+        Some(false)
+    );
+
+    // On Unix/Windows native paths, `role_env["HOME"]` / `USERPROFILE` overrides
+    // the default home directly; on WSL, `resolve_target_env_dir_on_host` resolves
+    // `role_env["HOME"]` into the WSL target host path (matching summaries DB lookup).
+    let mut native_env = std::collections::HashMap::new();
+    native_env.insert(
+        if cfg!(windows) { "USERPROFILE" } else { "HOME" }.into(),
+        custom_home.path().to_string_lossy().into_owned(),
+    );
+    assert_eq!(
+        antigravity_conversation_exists_opt(&key, &native_env, None),
+        Some(true)
+    );
+
+    // Verify pure WSL `role_env["HOME"]` path resolution (absolute and `~/`),
+    // never touching real `\\wsl.localhost\Ubuntu` on disk (so Windows tests never
+    // wake an installed distro or depend on P9NP errors).
+    let mut wsl_abs_env = std::collections::HashMap::new();
+    wsl_abs_env.insert("HOME".into(), "/custom/home".into());
+    let resolved_abs = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+        Path::new(r"\\wsl.localhost\Ubuntu"),
+        || antigravity_conversation_path_for_target(&key, &wsl_abs_env, Some(&target)),
+    );
+    assert_eq!(
+        resolved_abs,
+        Some(
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\custom\home")
+                .join(".gemini/antigravity-cli/conversations")
+                .join(format!("{key}.db"))
+        )
+    );
+
+    let mut wsl_tilde_env = std::collections::HashMap::new();
+    wsl_tilde_env.insert("HOME".into(), "~/alt-home".into());
+    let resolved_tilde = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+        Path::new(r"\\wsl.localhost\Ubuntu"),
+        || antigravity_conversation_path_for_target(&key, &wsl_tilde_env, Some(&target)),
+    );
+    assert_eq!(
+        resolved_tilde,
+        Some(
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\alt-home")
+                .join(".gemini/antigravity-cli/conversations")
+                .join(format!("{key}.db"))
+        )
+    );
+}
+
+#[test]
 fn antigravity_model_and_effort_respect_catalog_and_dynamic_models() {
     let args = |model: Option<&str>, effort: Option<&str>| {
         model_effort_args(Runtime::Antigravity.key(), model, effort)

@@ -468,12 +468,24 @@ impl RuntimeAdapter for Codex {
         true
     }
     fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
-        codex_launch_env(cfg!(unix))
+        self.launch_env_for_target(TargetOs::Host)
     }
-    #[cfg(unix)]
+    fn launch_env_for_target(
+        &self,
+        target_os: TargetOs,
+    ) -> &'static [(&'static str, &'static str)] {
+        codex_launch_env(!target_os.is_windows())
+    }
     fn launch_env_remove(&self) -> &'static [&'static str] {
+        self.launch_env_remove_for_target(TargetOs::Host)
+    }
+    fn launch_env_remove_for_target(&self, target_os: TargetOs) -> &'static [&'static str] {
         // A parent terminal's version can make Codex assume Ghostty 1.2+ copy shortcuts.
-        &["TERM_PROGRAM_VERSION"]
+        if !target_os.is_windows() {
+            &["TERM_PROGRAM_VERSION"]
+        } else {
+            &[]
+        }
     }
     fn conversation_exists(&self, key: &str, ctx: &ProbeContext<'_>) -> Option<bool> {
         conversation::conversation_exists(&probe_home(ctx)?, key)

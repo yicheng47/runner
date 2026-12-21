@@ -2242,7 +2242,7 @@ mod tests {
             },
         )
         .unwrap();
-        core.usage.restore(&core.db);
+        core.usage.restore(&core.db, &core.wsl);
         core.usage.set_polling_enabled(false);
         let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
         let request = || ActionRequest::Usage {

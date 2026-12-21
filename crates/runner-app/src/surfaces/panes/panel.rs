@@ -326,10 +326,25 @@ fn info_identity_slot(role_handle: Option<&str>, runtime: &str) -> AnyElement {
         .into_any_element()
 }
 
+fn resolve_wsl_info_linux_cwd(
+    distro: &str,
+    host_cwd: &str,
+    known_automount_root: Option<&str>,
+) -> Option<String> {
+    if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(host_cwd) {
+        return unc
+            .distro
+            .eq_ignore_ascii_case(distro)
+            .then_some(unc.linux_path);
+    }
+    let automount_root = known_automount_root?;
+    runner_core::wsl_paths::host_to_linux_path(distro, host_cwd, automount_root).ok()
+}
+
 fn wsl_info_rows(
     target: &runner_core::wsl_paths::ExecutionTarget,
     cwd: Option<&str>,
-    automount_root: &str,
+    known_automount_root: Option<&str>,
 ) -> Vec<AnyElement> {
     let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } = target else {
         return Vec::new();
@@ -346,8 +361,7 @@ fn wsl_info_rows(
             crate::i18n::text("wsl.info_host_path"),
             side_panel_value(host_cwd.to_owned()),
         ));
-        if let Ok(linux_cwd) =
-            runner_core::wsl_paths::host_to_linux_path(distro, host_cwd, automount_root)
+        if let Some(linux_cwd) = resolve_wsl_info_linux_cwd(distro, host_cwd, known_automount_root)
         {
             rows.push(side_panel_row(
                 crate::i18n::text("wsl.info_linux_cwd"),
@@ -367,11 +381,9 @@ pub(super) fn render_s2_remote_chat_info_card(
     let runtime = &session.identity.runtime;
     let role_handle = session.identity.role_handle.as_deref();
     let location = resolve_info_location_rows(session.cwd.as_deref(), branch.as_ref());
-    let wsl_rows = wsl_info_rows(
-        &session.execution_target,
-        session.cwd.as_deref(),
-        runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT,
-    );
+    // Remote hosts may use a custom `[automount] root`; only show `LINUX CWD`
+    // for unambiguous UNC paths instead of fabricating `/mnt/…` (#988 MF-3).
+    let wsl_rows = wsl_info_rows(&session.execution_target, session.cwd.as_deref(), None);
     let has_wsl_rows = !wsl_rows.is_empty();
     div()
         .when(cfg!(test), |el| {
@@ -697,15 +709,15 @@ pub(super) fn render_s2_chat_info_card(
         )
     });
 
-    let automount_root = detail
-        .execution_target
-        .wsl_distro()
-        .and_then(|distro| {
-            cx.try_global::<crate::app_store::GlobalAppStore>()
-                .map(|store| store.0.read(cx).wsl_automount_root(distro))
-        })
-        .unwrap_or_else(|| runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned());
-    let wsl_rows = wsl_info_rows(&detail.execution_target, cwd.as_deref(), &automount_root);
+    let known_automount_root = detail.execution_target.wsl_distro().and_then(|distro| {
+        cx.try_global::<crate::app_store::GlobalAppStore>()
+            .and_then(|store| store.0.read(cx).wsl_known_automount_root(distro))
+    });
+    let wsl_rows = wsl_info_rows(
+        &detail.execution_target,
+        cwd.as_deref(),
+        known_automount_root.as_deref(),
+    );
     let has_wsl_rows = !wsl_rows.is_empty();
     let metadata_rows = div()
         .flex()
@@ -978,5 +990,33 @@ mod info_dedup_tests {
         assert!(should_show_cmd("claude-code", "/usr/local/bin/claude-wrap"));
         assert!(should_show_cmd("codex", "codex-custom"));
         assert!(!should_show_cmd("claude-code", "   "));
+    }
+
+    #[test]
+    fn wsl_info_linux_cwd_uses_unc_or_known_automount_and_never_fabricates_remote_mnt() {
+        assert_eq!(
+            resolve_wsl_info_linux_cwd("Ubuntu", r"\\wsl.localhost\Ubuntu\home\alice\repo", None)
+                .as_deref(),
+            Some("/home/alice/repo")
+        );
+        // Remote Info or unknown non-default distro omits guessed Linux cwd for drive paths.
+        assert_eq!(
+            resolve_wsl_info_linux_cwd("Ubuntu", r"C:\work\repo", None),
+            None
+        );
+        // Known custom automount root maps drive paths accurately.
+        assert_eq!(
+            resolve_wsl_info_linux_cwd("Debian", r"C:\work\repo", Some("/")).as_deref(),
+            Some("/c/work/repo")
+        );
+        // Cross-distro UNC does not fabricate a path for another distro.
+        assert_eq!(
+            resolve_wsl_info_linux_cwd(
+                "Debian",
+                r"\\wsl.localhost\Ubuntu\home\alice\repo",
+                Some("/")
+            ),
+            None
+        );
     }
 }

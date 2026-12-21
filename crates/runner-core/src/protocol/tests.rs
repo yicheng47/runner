@@ -255,6 +255,13 @@ record!(WslRuntimeProbe {
     default_effort,
     error
 });
+record!(WslDistroMetadata {
+    distro,
+    user,
+    linux_home,
+    automount_root,
+    running
+});
 record!(WslStatusSnapshot {
     available,
     distro,
@@ -266,7 +273,8 @@ record!(WslStatusSnapshot {
     cached,
     captured_at,
     error,
-    runtimes
+    runtimes,
+    known_distros
 });
 record!(DirectSessionEntry {
     claude_account,

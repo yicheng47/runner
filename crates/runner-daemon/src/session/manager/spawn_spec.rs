@@ -643,15 +643,26 @@ impl SessionManager {
         }
         linux_extra_env.insert("TERM".into(), "xterm-256color".into());
         linux_extra_env.insert("COLORTERM".into(), "truecolor".into());
+        let mut bootstrap_env_remove: Vec<String> = Vec::new();
         if let Some(rt) = spec.agent_runtime {
-            for &(k, v) in crate::runtimes::adapter(rt).launch_env() {
-                if rt == Runtime::Antigravity && k == "AGY_CLI_DISABLE_AUTO_UPDATE" {
-                    continue;
+            let adapter = crate::runtimes::adapter(rt);
+            for &(k, v) in adapter.launch_env_for_target(crate::runtimes::TargetOs::Linux) {
+                if !role_env.contains_key(k) {
+                    linux_extra_env.insert(k.to_owned(), v.to_owned());
                 }
-                linux_extra_env.insert(k.to_owned(), v.to_owned());
+            }
+            for &key in adapter.launch_env_remove_for_target(crate::runtimes::TargetOs::Linux) {
+                if !role_env.contains_key(key) && !bootstrap_env_remove.iter().any(|k| k == key) {
+                    bootstrap_env_remove.push(key.to_owned());
+                }
             }
         }
         for key in &spec.env_remove {
+            if !bootstrap_env_remove.iter().any(|k| k == key) {
+                bootstrap_env_remove.push(key.clone());
+            }
+        }
+        for key in &bootstrap_env_remove {
             linux_extra_env.remove(key);
         }
 
@@ -662,6 +673,7 @@ impl SessionManager {
             linux_home: wsl_env.linux_home.clone(),
             captured_env: wsl_env.env.clone(),
             extra_env: linux_extra_env,
+            env_remove: bootstrap_env_remove,
             private_files,
             program: spec.command.clone(),
             args: spec.args.clone(),

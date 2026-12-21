@@ -2122,41 +2122,95 @@ impl AppStore {
         self.wsl_status = status;
     }
 
-    pub(crate) fn wsl_automount_root(&self, distro: &str) -> String {
-        self.wsl_status
-            .as_ref()
-            .filter(|wsl| {
-                wsl.distro
-                    .as_deref()
-                    .is_some_and(|d| d.eq_ignore_ascii_case(distro))
-            })
-            .map(|wsl| wsl.automount_root.trim())
+    pub(crate) fn wsl_known_automount_root(&self, distro: &str) -> Option<String> {
+        let wsl = self.wsl_status.as_ref()?;
+        if wsl
+            .distro
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(distro))
+        {
+            let root = wsl.automount_root.trim();
+            if !root.is_empty() {
+                return Some(root.to_owned());
+            }
+        }
+        wsl.known_distros
+            .iter()
+            .find(|meta| meta.distro.eq_ignore_ascii_case(distro))
+            .map(|meta| meta.automount_root.trim())
             .filter(|root| !root.is_empty())
-            .unwrap_or(runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT)
-            .to_owned()
+            .map(str::to_owned)
     }
 
-    pub(crate) fn wsl_linux_home(&self, distro: &str) -> Option<String> {
-        self.wsl_status
-            .as_ref()
-            .filter(|wsl| {
-                wsl.distro
-                    .as_deref()
-                    .is_some_and(|d| d.eq_ignore_ascii_case(distro))
+    pub(crate) fn wsl_automount_root(&self, distro: &str) -> String {
+        self.wsl_known_automount_root(distro)
+            .unwrap_or_else(|| runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned())
+    }
+
+    pub(crate) fn wsl_linux_home(&self, distro: &str, user: Option<&str>) -> Option<String> {
+        let wsl = self.wsl_status.as_ref()?;
+        if wsl
+            .distro
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(distro))
+            && user.is_none_or(|u| wsl.user.as_deref() == Some(u))
+            && let Some(home) = wsl
+                .linux_home
+                .as_deref()
+                .map(str::trim)
+                .filter(|home| !home.is_empty())
+        {
+            return Some(home.to_owned());
+        }
+        wsl.known_distros
+            .iter()
+            .find(|meta| {
+                meta.distro.eq_ignore_ascii_case(distro)
+                    && user.is_none_or(|u| meta.user.as_deref() == Some(u))
             })
-            .and_then(|wsl| wsl.linux_home.as_deref())
+            .and_then(|meta| meta.linux_home.as_deref())
             .map(str::trim)
             .filter(|home| !home.is_empty())
             .map(str::to_owned)
     }
 
     pub(crate) fn wsl_distro_running(&self, distro: &str) -> bool {
-        self.wsl_status.as_ref().is_some_and(|wsl| {
-            wsl.distro
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case(distro))
-                && wsl.state == runner_core::protocol::runtime::WslDistroState::Running
-        })
+        let Some(wsl) = self.wsl_status.as_ref() else {
+            return false;
+        };
+        if wsl
+            .distro
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(distro))
+        {
+            return wsl.state == runner_core::protocol::runtime::WslDistroState::Running;
+        }
+        wsl.known_distros
+            .iter()
+            .find(|meta| meta.distro.eq_ignore_ascii_case(distro))
+            .is_some_and(|meta| meta.running == Some(true))
+    }
+
+    /// Returns true ONLY when `wsl_status` has a confirmed running-list observation
+    /// showing `distro` absent (no probe/login error, and not LKG-only unknown),
+    /// distinguishing `wsl --terminate` / shutdown from ordinary non-zero exits
+    /// or transient probe failures (#988 SF-8).
+    pub(crate) fn wsl_distro_known_stopped(&self, distro: &str) -> bool {
+        let Some(wsl) = self.wsl_status.as_ref() else {
+            return false;
+        };
+        if wsl
+            .distro
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(distro))
+        {
+            return wsl.state == runner_core::protocol::runtime::WslDistroState::Stopped
+                && wsl.error.is_none();
+        }
+        wsl.known_distros
+            .iter()
+            .find(|meta| meta.distro.eq_ignore_ascii_case(distro))
+            .is_some_and(|meta| meta.running == Some(false))
     }
 
     pub(crate) fn live_terminal_cwd(&self, session_id: &str) -> Option<&Path> {

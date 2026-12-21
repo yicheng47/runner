@@ -429,15 +429,15 @@ pub(super) fn terminal_link_at_with_wsl(
     wsl: Option<&WslLinkContext>,
 ) -> Option<TerminalLink> {
     let mut is_file = |path: &Path| {
-        if cfg!(windows)
-            && let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&path.to_string_lossy())
-        {
+        if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&path.to_string_lossy()) {
             let allowed =
                 wsl.is_some_and(|ctx| ctx.running && unc.distro.eq_ignore_ascii_case(&ctx.distro));
             if !allowed {
                 return false;
             }
         }
+        #[cfg(any(test, feature = "test-support"))]
+        runner_core::app_paths::test_hooks::record_fs_syscall("terminal_link_metadata", path);
         std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
     };
     terminal_link_at_with_prober_and_wsl(view, point, cwds, wsl, &mut is_file)

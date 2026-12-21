@@ -191,23 +191,52 @@ pub(crate) fn antigravity_conversation_exists_for_target(
     key: &str,
     target: Option<&RuntimeTargetContext>,
 ) -> bool {
-    antigravity_conversation_exists_opt(key, target).unwrap_or(true)
+    antigravity_conversation_exists_opt(key, &std::collections::HashMap::new(), target)
+        .unwrap_or(true)
+}
+
+pub(crate) fn antigravity_conversation_path_for_target(
+    key: &str,
+    role_env: &std::collections::HashMap<String, String>,
+    target: Option<&RuntimeTargetContext>,
+) -> Option<PathBuf> {
+    if let Some(wsl) = target.filter(|t| t.is_wsl()) {
+        let env_home = role_env
+            .get("HOME")
+            .map(String::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .and_then(|dir| wsl.resolve_target_env_dir_on_host(dir, wsl.target_cwd.as_deref()));
+        let home = env_home.or_else(|| wsl.host_home.clone())?;
+        return Some(
+            home.join(".gemini/antigravity-cli/conversations")
+                .join(format!("{key}.db")),
+        );
+    }
+    role_env
+        .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|home| {
+            home.join(".gemini/antigravity-cli/conversations")
+                .join(format!("{key}.db"))
+        })
 }
 
 pub(crate) fn antigravity_conversation_exists_opt(
     key: &str,
+    role_env: &std::collections::HashMap<String, String>,
     target: Option<&RuntimeTargetContext>,
 ) -> Option<bool> {
-    if let Some(wsl) = target.filter(|t| t.is_wsl()) {
-        let home = wsl.host_home.as_deref()?;
-        let path = home
-            .join(".gemini/antigravity-cli/conversations")
-            .join(format!("{key}.db"));
+    if target.is_some_and(RuntimeTargetContext::is_wsl) {
+        let path = antigravity_conversation_path_for_target(key, role_env, target)?;
         return match std::fs::metadata(&path) {
             Ok(meta) => Some(meta.is_file()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
             Err(_) => None,
         };
+    }
+    if let Some(path) = antigravity_conversation_path_for_target(key, role_env, target) {
+        return Some(path.is_file());
     }
     #[cfg(test)]
     {
@@ -451,10 +480,16 @@ impl RuntimeAdapter for Antigravity {
     // agy sorts active workspaces lexicographically to choose run_command's cwd;
     // missions already use --dangerously-skip-permissions and reach the bus via `runner`.
     fn conversation_exists(&self, key: &str, ctx: &ProbeContext<'_>) -> Option<bool> {
-        antigravity_conversation_exists_opt(key, ctx.target)
+        antigravity_conversation_exists_opt(key, ctx.role_env, ctx.target)
     }
     fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
-        antigravity_launch_env(cfg!(windows))
+        self.launch_env_for_target(TargetOs::Host)
+    }
+    fn launch_env_for_target(
+        &self,
+        target_os: TargetOs,
+    ) -> &'static [(&'static str, &'static str)] {
+        antigravity_launch_env(target_os.is_windows())
     }
     fn launch_args(&self, ctx: &LaunchContext<'_>) -> Vec<String> {
         let mut out = Vec::new();

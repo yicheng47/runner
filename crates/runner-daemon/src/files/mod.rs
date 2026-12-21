@@ -897,12 +897,21 @@ pub fn root(core: &crate::AppCore, subject: &FilesSubject) -> Result<FilesRootOu
 /// resolves it (#988).
 pub fn root_wake(core: &crate::AppCore, subject: &FilesSubject) -> Result<FilesRootOutcome> {
     let (saved, own) = subject_dirs(&*core.db.get()?, subject)?;
+    let mut woke = false;
+    let mut already_notified = false;
     for candidate in saved.iter().chain(own.iter()) {
         if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&candidate.to_string_lossy()) {
-            core.wsl
-                .ensure_distro_ready(&unc.distro, None, Some(&core.db))?;
+            let (_, notified) =
+                core.wsl
+                    .ensure_distro_ready_reporting(&unc.distro, None, Some(&core.db))?;
+            woke = true;
+            already_notified = notified;
             break;
         }
+    }
+    if woke && !already_notified {
+        core.wsl.invalidate_status_snapshot_cache();
+        core.events.emit("runtime/changed", &());
     }
     root(core, subject)
 }

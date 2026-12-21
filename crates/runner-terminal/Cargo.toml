@@ -41,6 +41,9 @@ unicode-width = "0.2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+runner-core = { path = "../runner-core", features = ["test-support"] }
+
 [features]
 test-support = ["runner-core/test-support"]
 

@@ -304,6 +304,7 @@ impl ReadBatch {
                 recipient_label(event),
                 event.payload["text"].as_str().unwrap_or("")
             )?;
+            let wsl_display = wsl_display_context();
             for item in attachments::items(&event.payload) {
                 let (kind, dimensions) = match &item {
                     Attachment::Image { width, height, .. } => {
@@ -320,7 +321,8 @@ impl ReadBatch {
                 let label = path
                     .as_deref()
                     .and_then(|p| p.to_str())
-                    .unwrap_or_else(|| item.name());
+                    .map(|raw| format_attachment_path_for_wsl(raw, wsl_display.as_ref()))
+                    .unwrap_or_else(|| item.name().to_owned());
                 writeln!(output, "  {kind}: {label}{dimensions}{missing}")?;
             }
             writeln!(output, "  id: {}", event.id)?;
@@ -674,4 +676,63 @@ mod attachment_tests {
             .messages
             .is_empty());
     }
+
+    #[test]
+    fn msg_read_translates_host_attachment_paths_for_wsl_agents() {
+        let wsl = ("Ubuntu".to_owned(), "/mnt".to_owned());
+        let custom = ("Ubuntu".to_owned(), "/".to_owned());
+
+        assert_eq!(
+            format_attachment_path_for_wsl(
+                r"C:\Users\alice\AppData\Roaming\runner\attachments\shot.png",
+                Some(&wsl),
+            ),
+            "/mnt/c/Users/alice/AppData/Roaming/runner/attachments/shot.png"
+        );
+        assert_eq!(
+            format_attachment_path_for_wsl(
+                r"C:\Users\alice\AppData\Roaming\runner\attachments\shot.png",
+                Some(&custom),
+            ),
+            "/c/Users/alice/AppData/Roaming/runner/attachments/shot.png"
+        );
+        assert_eq!(
+            format_attachment_path_for_wsl(
+                r"\\wsl.localhost\Ubuntu\home\alice\report.md",
+                Some(&wsl),
+            ),
+            "/home/alice/report.md"
+        );
+        // Cross-distro UNC paths fall back to the raw path instead of failing.
+        assert_eq!(
+            format_attachment_path_for_wsl(r"\\wsl.localhost\Debian\tmp\note.txt", Some(&wsl)),
+            r"\\wsl.localhost\Debian\tmp\note.txt"
+        );
+        // Native callers keep the host path unchanged.
+        assert_eq!(
+            format_attachment_path_for_wsl(r"C:\work\report.md", None),
+            r"C:\work\report.md"
+        );
+    }
+}
+
+fn wsl_display_context() -> Option<(String, String)> {
+    let distro = std::env::var(runner_core::wsl_paths::RUNNER_WSL_DISTRO_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let automount_root = std::env::var(runner_core::wsl_paths::RUNNER_WSL_AUTOMOUNT_ROOT_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned());
+    Some((distro, automount_root))
+}
+
+fn format_attachment_path_for_wsl(raw: &str, wsl: Option<&(String, String)>) -> String {
+    let Some((distro, automount_root)) = wsl else {
+        return raw.to_owned();
+    };
+    runner_core::wsl_paths::host_to_linux_path(distro, raw, automount_root)
+        .unwrap_or_else(|_| raw.to_owned())
 }

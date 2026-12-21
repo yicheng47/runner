@@ -71,6 +71,7 @@ pub(crate) fn test_core_in_with_runtime(
         runtime,
     );
     let wsl = Arc::new(crate::wsl::WslService::without_host_discovery());
+    wsl.set_events(events.clone());
     files.set_wsl(Arc::clone(&wsl));
     files.set_app_data_dir(app_data_dir.clone());
     sessions.set_runtime_events(events.clone());

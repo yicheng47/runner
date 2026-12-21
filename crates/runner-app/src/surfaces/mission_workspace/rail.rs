@@ -537,12 +537,19 @@ impl MissionWorkspace {
             move |this: &Self, cx| crate::file_links::FileLinkRouteState {
                 local: !this.presentation.is_remote(),
                 panel_open: this.rail_is_open(cx),
-                wsl_distro: state_session.as_deref().and_then(|id| {
+                wsl: state_session.as_deref().and_then(|id| {
                     this.members()
                         .iter()
                         .find(|row| row.session.id == id)
-                        .and_then(|row| {
-                            row.session.execution_target.wsl_distro().map(str::to_owned)
+                        .and_then(|row| match &row.session.execution_target {
+                            runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } => {
+                                Some(crate::file_links::FileLinkWslTarget {
+                                    distro: distro.clone(),
+                                    user: user.clone(),
+                                    session_running: row.session.status == SessionStatus::Running,
+                                })
+                            }
+                            runner_core::wsl_paths::ExecutionTarget::Native => None,
                         })
                 }),
             },

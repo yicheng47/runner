@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use runner_core::protocol::runtime::WslDistroState;
-use runner_core::protocol::runtime::{WslRuntimeProbe, WslStatusSnapshot};
+use runner_core::protocol::runtime::{
+    WslDistroMetadata, WslDistroState, WslRuntimeProbe, WslStatusSnapshot,
+};
 use runner_core::protocol::socket::WSL_BOOT_TIMEOUT;
 #[cfg(windows)]
 use runner_core::wsl_paths::parse_wsl_unc;
@@ -25,7 +25,6 @@ use runner_core::wsl_paths::{
 use runner_core::Runtime;
 use serde::{Deserialize, Serialize};
 
-#[cfg(windows)]
 use crate::db;
 use crate::db::DbPool;
 use crate::error::{Error, Result};
@@ -33,6 +32,39 @@ use crate::events::EventChannel;
 
 #[cfg(windows)]
 mod windows;
+
+/// Renders the POSIX `/bin/sh` execution tail for [`usage_command`], resolving
+/// `timeout` and (when `needs_setsid`) `setsid` via `command -v` instead of
+/// hardcoded `/usr/bin/*` paths, with graceful fallbacks for NixOS, Alpine, and
+/// BusyBox (#988).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn render_usage_exec_tail(needs_setsid: bool) -> &'static str {
+    if needs_setsid {
+        "_s=\"$(command -v setsid 2>/dev/null || true)\"\n\
+if [ -n \"$_s\" ] && \"$_s\" --wait true 2>/dev/null; then\n\
+  set -- \"$_s\" --wait \"$@\"\n\
+fi\n\
+_t=\"$(command -v timeout 2>/dev/null || true)\"\n\
+if [ -n \"$_t\" ]; then\n\
+  if \"$_t\" -k 2 1 true 2>/dev/null; then\n\
+    exec \"$_t\" -k 2 25 \"$@\"\n\
+  else\n\
+    exec \"$_t\" 25 \"$@\"\n\
+  fi\n\
+fi\n\
+exec \"$@\"\n"
+    } else {
+        "_t=\"$(command -v timeout 2>/dev/null || true)\"\n\
+if [ -n \"$_t\" ]; then\n\
+  if \"$_t\" -k 2 1 true 2>/dev/null; then\n\
+    exec \"$_t\" -k 2 25 \"$@\"\n\
+  else\n\
+    exec \"$_t\" 25 \"$@\"\n\
+  fi\n\
+fi\n\
+exec \"$@\"\n"
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn usage_command(
@@ -52,7 +84,7 @@ pub(crate) fn usage_command(
         }
     }
     // The Windows process tree owns wsl.exe, not its Linux descendants.
-    script.push_str(r#"exec /usr/bin/timeout -k 2 25 "$@""#);
+    script.push_str(render_usage_exec_tail(runtime == Runtime::Antigravity));
     cmd.args([
         "-d",
         &env.distro,
@@ -66,9 +98,6 @@ pub(crate) fn usage_command(
         &script,
         "runner-usage",
     ]);
-    if runtime == Runtime::Antigravity {
-        cmd.args(["/usr/bin/setsid", "--wait"]);
-    }
     cmd.arg(program).stdin(std::process::Stdio::piped());
     cmd
 }
@@ -764,6 +793,7 @@ pub struct BootstrapSpec {
     pub linux_home: String,
     pub captured_env: BTreeMap<String, String>,
     pub extra_env: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
     pub private_files: Vec<String>,
     pub program: String,
     pub args: Vec<String>,
@@ -830,6 +860,11 @@ pub fn render_bootstrap_script(spec: &BootstrapSpec) -> String {
             merged.insert(key.clone(), value.clone());
         }
     }
+    for key in &spec.env_remove {
+        if !spec.extra_env.contains_key(key) {
+            merged.remove(key);
+        }
+    }
     let full_path = format!("{bin_dir}:{base_path}");
     merged.insert("PATH".to_owned(), full_path);
     merged.insert(RUNNER_WSL_DISTRO_ENV.to_owned(), spec.distro.clone());
@@ -839,6 +874,14 @@ pub fn render_bootstrap_script(spec: &BootstrapSpec) -> String {
     );
     merged.insert(RUNNER_WSL_HOME_ENV.to_owned(), spec.linux_home.clone());
 
+    for key in &spec.env_remove {
+        if !spec.extra_env.contains_key(key)
+            && key != runner_core::protocol::mission::SESSION_CLI_ENV
+            && is_valid_posix_var(key)
+        {
+            out.push_str(&format!("unset {key}\n"));
+        }
+    }
     for (key, value) in &merged {
         if key == "WSLENV" || !is_valid_posix_var(key) {
             continue;
@@ -1164,6 +1207,8 @@ pub struct WslService {
     boot_barrier: Arc<WslBootBarrier>,
     session_envs: Arc<Mutex<SessionEnvCache>>,
     lkg_homes: Arc<Mutex<HashMap<String, String>>>,
+    known_distros: Arc<Mutex<HashMap<String, WslDistroMetadata>>>,
+    events: Mutex<Option<EventChannel>>,
     #[cfg(any(windows, test))]
     runtime_probes: Arc<Mutex<RuntimeProbeCache>>,
     #[cfg(any(windows, test))]
@@ -1178,6 +1223,71 @@ pub struct WslService {
 impl WslService {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attaches the daemon event channel so cold boots and confirmed distro
+    /// stops emit `"runtime/changed"` to keep UI WSL context fresh (#988 MF-3, SF-8).
+    pub fn set_events(&self, events: EventChannel) {
+        if let Ok(mut guard) = self.events.lock() {
+            *guard = Some(events);
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn emit_runtime_changed(&self) {
+        if let Ok(guard) = self.events.lock()
+            && let Some(events) = guard.as_ref()
+        {
+            events.emit("runtime/changed", &());
+        }
+    }
+
+    /// Clears only the cached `WslStatusSnapshot` so the next status poll
+    /// reflects a freshly booted or stopped distro without discarding warm
+    /// session login environments (#988 MF-3).
+    pub fn invalidate_status_snapshot_cache(&self) {
+        #[cfg(windows)]
+        if let Ok(mut cache) = self.status_cache.lock() {
+            cache.snapshot = None;
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn record_known_distro(&self, env: &WslSessionEnv, running: Option<bool>) {
+        if let Ok(mut map) = self.known_distros.lock() {
+            map.insert(
+                env.distro.to_ascii_lowercase(),
+                WslDistroMetadata {
+                    distro: env.distro.clone(),
+                    user: Some(env.user.clone()),
+                    linux_home: Some(env.linux_home.clone()),
+                    automount_root: env.automount_root.clone(),
+                    running,
+                },
+            );
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn mark_distro_confirmed_stopped(&self, distro: &str) {
+        let key = distro.to_ascii_lowercase();
+        if let Ok(mut known) = self.known_distros.lock() {
+            match known.get_mut(&key) {
+                Some(meta) => meta.running = Some(false),
+                None => {
+                    known.insert(
+                        key,
+                        WslDistroMetadata {
+                            distro: distro.to_owned(),
+                            user: None,
+                            linux_home: None,
+                            automount_root: String::new(),
+                            running: Some(false),
+                        },
+                    );
+                }
+            }
+        }
     }
 
     /// GPUI fixtures supply their own runtime statuses. Host discovery would
@@ -1227,6 +1337,10 @@ impl WslService {
     /// Reads default WSL distribution metadata from `HKCU\…\Lxss` without
     /// spawning any subprocess or waking a stopped distro.
     pub fn default_lxss(&self) -> Option<LxssDistroInfo> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.skip_host_discovery {
+            return None;
+        }
         #[cfg(windows)]
         {
             windows::read_default_lxss()
@@ -1239,6 +1353,10 @@ impl WslService {
 
     /// Looks up a named WSL distribution in `HKCU\…\Lxss` without waking it.
     pub fn find_lxss_by_name(&self, distro: &str) -> Option<LxssDistroInfo> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.skip_host_discovery {
+            return None;
+        }
         #[cfg(windows)]
         {
             windows::find_lxss_by_name(distro)
@@ -1256,7 +1374,22 @@ impl WslService {
         if let Some(running) = self.test_running.lock().ok().and_then(|g| g.clone()) {
             return running.iter().any(|name| name.eq_ignore_ascii_case(distro));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.skip_host_discovery {
+            return false;
+        }
         Self::is_distro_running_static(distro)
+    }
+
+    /// Returns `true` only when `wsl --list --running --quiet` succeeds and
+    /// confirms `distro` is absent (never on probe errors or timeouts, #988 SF-8).
+    #[cfg(windows)]
+    pub fn is_distro_confirmed_stopped(&self, distro: &str) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.skip_host_discovery {
+            return false;
+        }
+        windows::query_distro_running_within(distro, Duration::from_secs(2)) == Some(false)
     }
 
     #[cfg(test)]
@@ -1351,7 +1484,7 @@ impl WslService {
     }
 
     #[cfg(any(windows, test))]
-    fn forget_distro_env(&self, distro: &str) {
+    pub(crate) fn forget_distro_env(&self, distro: &str) {
         if let Ok(mut cache) = self.session_envs.lock() {
             cache.retain(|(name, _), _| !name.eq_ignore_ascii_case(distro));
         }
@@ -1363,6 +1496,11 @@ impl WslService {
         }
         if let Ok(mut paths) = self.translated_paths.lock() {
             paths.retain(|(name, _), _| !name.eq_ignore_ascii_case(distro));
+        }
+        if let Ok(mut known) = self.known_distros.lock()
+            && let Some(meta) = known.get_mut(&distro.to_ascii_lowercase())
+        {
+            meta.running = None;
         }
     }
 
@@ -1491,6 +1629,21 @@ impl WslService {
         )
     }
 
+    pub fn ensure_distro_ready_reporting(
+        &self,
+        distro: &str,
+        pinned_user: Option<&str>,
+        pool: Option<&DbPool>,
+    ) -> Result<(WslSessionEnv, bool)> {
+        self.ensure_distro_ready_impl(
+            distro,
+            pinned_user,
+            pool,
+            false,
+            Instant::now() + WSL_BOOT_TIMEOUT,
+        )
+    }
+
     pub fn ensure_distro_ready_with_deadline(
         &self,
         distro: &str,
@@ -1499,6 +1652,7 @@ impl WslService {
         deadline: Instant,
     ) -> Result<WslSessionEnv> {
         self.ensure_distro_ready_impl(distro, pinned_user, pool, false, deadline)
+            .map(|(env, _)| env)
     }
 
     fn ensure_distro_ready_impl(
@@ -1508,7 +1662,7 @@ impl WslService {
         pool: Option<&DbPool>,
         force_probe: bool,
         deadline: Instant,
-    ) -> Result<WslSessionEnv> {
+    ) -> Result<(WslSessionEnv, bool)> {
         #[cfg(not(windows))]
         {
             let _ = (distro, pinned_user, pool, force_probe, deadline);
@@ -1556,7 +1710,19 @@ impl WslService {
                     Err(_) => Ok(None),
                 };
                 match cached {
-                    Ok(Some(warm)) => return Ok(warm),
+                    Ok(Some(warm)) => {
+                        let needs_refresh = self.status_cache.lock().ok().is_some_and(|cache| {
+                            status_snapshot_needs_refresh(
+                                cache.snapshot.as_ref().map(|(snap, _)| snap),
+                                &warm,
+                            )
+                        });
+                        if needs_refresh {
+                            self.invalidate_status_snapshot_cache();
+                            self.emit_runtime_changed();
+                        }
+                        return Ok((warm, needs_refresh));
+                    }
                     Ok(None) => {
                         // Default user changed or cache cold; drop stale entries and reuse `id -un`.
                         self.forget_distro_env(canonical);
@@ -1587,6 +1753,7 @@ impl WslService {
                 deadline,
             )?;
             self.record_lkg_home(canonical, Some(&session_env.linux_home));
+            self.record_known_distro(&session_env, Some(true));
             if let Ok(mut cache) = self.session_envs.lock() {
                 cache.insert(
                     cache_key,
@@ -1616,7 +1783,21 @@ impl WslService {
                     );
                 }
             }
-            Ok(session_env)
+            // If this distro just cold-booted (or status cache has stale state or
+            // user/home/automount metadata), invalidate the snapshot cache and
+            // notify UI listeners (#988 MF-3).
+            let notified = !running
+                || self.status_cache.lock().ok().is_some_and(|cache| {
+                    status_snapshot_needs_refresh(
+                        cache.snapshot.as_ref().map(|(snap, _)| snap),
+                        &session_env,
+                    )
+                });
+            if notified {
+                self.invalidate_status_snapshot_cache();
+                self.emit_runtime_changed();
+            }
+            Ok((session_env, notified))
         }
     }
 
@@ -2061,6 +2242,7 @@ impl WslService {
             return WslStatusSnapshot {
                 available: false,
                 state: WslDistroState::Unavailable,
+                known_distros: collect_known_distros(pool, &self.known_distros, None),
                 ..Default::default()
             };
         };
@@ -2076,6 +2258,7 @@ impl WslService {
                 error: Some(format!(
                     "Runner requires WSL2. Upgrade `{distro}` in PowerShell: wsl --set-version {distro} 2"
                 )),
+                known_distros: collect_known_distros(pool, &self.known_distros, None),
                 ..Default::default()
             };
         }
@@ -2090,6 +2273,7 @@ impl WslService {
                 error: Some(format!(
                     "Windows interop is disabled in `{distro}`. Enable [interop] enabled=true in /etc/wsl.conf, restart WSL, then click Wake & refresh."
                 )),
+                known_distros: collect_known_distros(pool, &self.known_distros, None),
                 ..Default::default()
             };
         }
@@ -2109,56 +2293,114 @@ impl WslService {
                 return snap;
             }
 
-            let running = windows::is_distro_running(&distro);
-            if !running {
-                self.forget_distro_env(&distro);
-                if let Ok(mut cache) = self.status_cache.lock() {
-                    cache.snapshot = None;
+            let running_query =
+                windows::query_distro_running_within(&distro, Duration::from_secs(5));
+            match running_query {
+                Some(false) => {
+                    self.forget_distro_env(&distro);
+                    self.mark_distro_confirmed_stopped(&distro);
+                    if let Ok(mut cache) = self.status_cache.lock() {
+                        cache.snapshot = None;
+                    }
+                    let lkg = db::wsl_discovery_lkg(pool)
+                        .ok()
+                        .and_then(|map| map.get(&distro).cloned());
+                    if let Some(ref cached) = lkg {
+                        self.record_lkg_home(&distro, cached.linux_home.as_deref());
+                    }
+                    let known_distros = collect_known_distros(
+                        pool,
+                        &self.known_distros,
+                        Some((&distro, Some(false))),
+                    );
+                    return match lkg {
+                        Some(cached) => WslStatusSnapshot {
+                            available: true,
+                            distro: Some(distro),
+                            user: cached.user,
+                            linux_home: cached.linux_home,
+                            shell: cached.shell,
+                            automount_root: cached.automount_root,
+                            state: WslDistroState::Stopped,
+                            cached: true,
+                            captured_at: Some(cached.captured_at),
+                            error: None,
+                            runtimes: normalize_lkg_probes(cached.runtimes),
+                            known_distros,
+                        },
+                        None => WslStatusSnapshot {
+                            available: true,
+                            distro: Some(distro),
+                            state: WslDistroState::Stopped,
+                            cached: false,
+                            runtimes: default_empty_wsl_probes(),
+                            known_distros,
+                            ..Default::default()
+                        },
+                    };
                 }
-                let lkg = db::wsl_discovery_lkg(pool)
-                    .ok()
-                    .and_then(|map| map.get(&distro).cloned());
-                if let Some(ref cached) = lkg {
-                    self.record_lkg_home(&distro, cached.linux_home.as_deref());
+                None => {
+                    // `wsl --list --running` failed or timed out: preserve an explicit
+                    // error and unknown running state so UI never mistakes a probe
+                    // error for a confirmed distro shutdown (#988 SF-8).
+                    let lkg = db::wsl_discovery_lkg(pool)
+                        .ok()
+                        .and_then(|map| map.get(&distro).cloned());
+                    if let Some(ref cached) = lkg {
+                        self.record_lkg_home(&distro, cached.linux_home.as_deref());
+                    }
+                    let known_distros =
+                        collect_known_distros(pool, &self.known_distros, Some((&distro, None)));
+                    let error = Some(format!(
+                        "Could not query WSL2 status for `{distro}` (`wsl --list --running` timed out or failed)."
+                    ));
+                    return match lkg {
+                        Some(cached) => WslStatusSnapshot {
+                            available: true,
+                            distro: Some(distro),
+                            user: cached.user,
+                            linux_home: cached.linux_home,
+                            shell: cached.shell,
+                            automount_root: cached.automount_root,
+                            state: WslDistroState::Stopped,
+                            cached: true,
+                            captured_at: Some(cached.captured_at),
+                            error,
+                            runtimes: normalize_lkg_probes(cached.runtimes),
+                            known_distros,
+                        },
+                        None => WslStatusSnapshot {
+                            available: true,
+                            distro: Some(distro),
+                            state: WslDistroState::Stopped,
+                            cached: false,
+                            error,
+                            runtimes: default_empty_wsl_probes(),
+                            known_distros,
+                            ..Default::default()
+                        },
+                    };
                 }
-                return match lkg {
-                    Some(cached) => WslStatusSnapshot {
-                        available: true,
-                        distro: Some(distro),
-                        user: cached.user,
-                        linux_home: cached.linux_home,
-                        shell: cached.shell,
-                        automount_root: cached.automount_root,
-                        state: WslDistroState::Stopped,
-                        cached: true,
-                        captured_at: Some(cached.captured_at),
-                        error: None,
-                        runtimes: normalize_lkg_probes(cached.runtimes),
-                    },
-                    None => WslStatusSnapshot {
-                        available: true,
-                        distro: Some(distro),
-                        state: WslDistroState::Stopped,
-                        cached: false,
-                        runtimes: default_empty_wsl_probes(),
-                        ..Default::default()
-                    },
-                };
+                Some(true) => {}
             }
 
             // Distro is running, cache is cold or stale: kick off a single
             // deduplicated background probe so this RPC stays well below the
             // 10 s `REQUEST_TIMEOUT`, and return the best available snapshot now.
             self.spawn_background_status_refresh(distro.clone(), pool.clone(), events.cloned());
-            if let Some(stale) = self.status_cache.lock().ok().and_then(|cache| {
+            if let Some(mut stale) = self.status_cache.lock().ok().and_then(|cache| {
                 cache
                     .snapshot
                     .as_ref()
                     .filter(|(snap, _)| snap.distro.as_deref() == Some(distro.as_str()))
                     .map(|(snap, _)| snap.clone())
             }) {
+                stale.known_distros =
+                    collect_known_distros(pool, &self.known_distros, Some((&distro, Some(true))));
                 return stale;
             }
+            let known_distros =
+                collect_known_distros(pool, &self.known_distros, Some((&distro, Some(true))));
             if let Some(cached) = db::wsl_discovery_lkg(pool)
                 .ok()
                 .and_then(|map| map.get(&distro).cloned())
@@ -2176,6 +2418,7 @@ impl WslService {
                     captured_at: Some(cached.captured_at),
                     error: None,
                     runtimes: normalize_lkg_probes(cached.runtimes),
+                    known_distros,
                 };
             }
             return WslStatusSnapshot {
@@ -2184,6 +2427,7 @@ impl WslService {
                 state: WslDistroState::Running,
                 cached: false,
                 runtimes: default_empty_wsl_probes(),
+                known_distros,
                 ..Default::default()
             };
         }
@@ -2196,6 +2440,7 @@ impl WslService {
             pool,
             &self.boot_barrier,
             &self.session_envs,
+            &self.known_distros,
             true,
             true,
         );
@@ -2229,6 +2474,7 @@ impl WslService {
         }
         let boot_barrier = Arc::clone(&self.boot_barrier);
         let session_envs = Arc::clone(&self.session_envs);
+        let known_distros = Arc::clone(&self.known_distros);
         let status_cache = Arc::clone(&self.status_cache);
         struct RefreshReset(Arc<Mutex<WslStatusCache>>);
         impl Drop for RefreshReset {
@@ -2247,6 +2493,7 @@ impl WslService {
                     &pool,
                     &boot_barrier,
                     &session_envs,
+                    &known_distros,
                     false,
                     false,
                 );
@@ -2271,6 +2518,7 @@ impl WslService {
         pool: &DbPool,
         boot_barrier: &WslBootBarrier,
         session_envs: &Mutex<SessionEnvCache>,
+        known_distros_cache: &Mutex<HashMap<String, WslDistroMetadata>>,
         force_probe: bool,
         allow_boot: bool,
     ) -> WslStatusSnapshot {
@@ -2279,12 +2527,24 @@ impl WslService {
         // Reserve time for persisting the snapshot and returning the RPC.
         let refresh_deadline = start + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT
             - Duration::from_secs(5);
-        let running = windows::is_distro_running(distro);
+        let running_query = windows::query_distro_running_within(distro, Duration::from_secs(5));
+        let running = running_query == Some(true);
         if !running {
             if !allow_boot {
                 let lkg = db::wsl_discovery_lkg(pool)
                     .ok()
                     .and_then(|map| map.get(distro).cloned());
+                let confirmed_stopped = running_query == Some(false);
+                let known_distros = collect_known_distros(
+                    pool,
+                    known_distros_cache,
+                    Some((distro, confirmed_stopped.then_some(false))),
+                );
+                let error = (!confirmed_stopped).then(|| {
+                    format!(
+                        "Could not query WSL2 status for `{distro}` (`wsl --list --running` timed out or failed)."
+                    )
+                });
                 return match lkg {
                     Some(cached) => WslStatusSnapshot {
                         available: true,
@@ -2296,15 +2556,18 @@ impl WslService {
                         state: WslDistroState::Stopped,
                         cached: true,
                         captured_at: Some(cached.captured_at),
-                        error: None,
+                        error,
                         runtimes: normalize_lkg_probes(cached.runtimes),
+                        known_distros,
                     },
                     None => WslStatusSnapshot {
                         available: true,
                         distro: Some(distro.to_owned()),
                         state: WslDistroState::Stopped,
                         cached: false,
+                        error,
                         runtimes: default_empty_wsl_probes(),
+                        known_distros,
                         ..Default::default()
                     },
                 };
@@ -2320,6 +2583,11 @@ impl WslService {
                     state: WslDistroState::Stopped,
                     error: Some(error.to_string()),
                     runtimes: default_empty_wsl_probes(),
+                    known_distros: collect_known_distros(
+                        pool,
+                        known_distros_cache,
+                        Some((distro, None)),
+                    ),
                     ..Default::default()
                 };
             }
@@ -2356,10 +2624,28 @@ impl WslService {
                     state: WslDistroState::Stopped,
                     error: Some(error.to_string()),
                     runtimes: default_empty_wsl_probes(),
+                    known_distros: collect_known_distros(
+                        pool,
+                        known_distros_cache,
+                        Some((distro, None)),
+                    ),
                     ..Default::default()
                 };
             }
         };
+
+        if let Ok(mut known) = known_distros_cache.lock() {
+            known.insert(
+                distro.to_ascii_lowercase(),
+                WslDistroMetadata {
+                    distro: distro.to_owned(),
+                    user: Some(session_env.user.clone()),
+                    linux_home: Some(session_env.linux_home.clone()),
+                    automount_root: session_env.automount_root.clone(),
+                    running: Some(true),
+                },
+            );
+        }
 
         if !windows::binfmt_interop_enabled_within(
             distro,
@@ -2379,6 +2665,11 @@ impl WslService {
                     "Windows interop is disabled in `{distro}`. Enable [interop] enabled=true in /etc/wsl.conf, restart WSL, then click Wake & refresh."
                 )),
                 runtimes: default_empty_wsl_probes(),
+                known_distros: collect_known_distros(
+                    pool,
+                    known_distros_cache,
+                    Some((distro, Some(true))),
+                ),
                 ..Default::default()
             };
         }
@@ -2412,6 +2703,8 @@ impl WslService {
             runtimes: runtimes.clone(),
         };
         let _ = db::set_wsl_discovery_lkg(pool, distro, lkg);
+        let known_distros =
+            collect_known_distros(pool, known_distros_cache, Some((distro, Some(true))));
 
         WslStatusSnapshot {
             available: true,
@@ -2425,8 +2718,98 @@ impl WslService {
             captured_at: Some(captured_at),
             error: None,
             runtimes,
+            known_distros,
         }
     }
+}
+
+/// Returns true when the cached `WslStatusSnapshot` does not yet reflect `env`'s
+/// running state or current `user`/`linux_home`/`automount_root` metadata (#988 MF-3).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn status_snapshot_needs_refresh(snap: Option<&WslStatusSnapshot>, env: &WslSessionEnv) -> bool {
+    let Some(snap) = snap else {
+        return true;
+    };
+    if snap
+        .distro
+        .as_deref()
+        .is_some_and(|d| d.eq_ignore_ascii_case(&env.distro))
+    {
+        return snap.state != WslDistroState::Running
+            || snap.user.as_deref() != Some(env.user.as_str())
+            || snap.linux_home.as_deref() != Some(env.linux_home.as_str())
+            || snap.automount_root != env.automount_root;
+    }
+    !snap.known_distros.iter().any(|d| {
+        d.distro.eq_ignore_ascii_case(&env.distro)
+            && d.running == Some(true)
+            && d.user.as_deref() == Some(env.user.as_str())
+            && d.linux_home.as_deref() == Some(env.linux_home.as_str())
+            && d.automount_root == env.automount_root
+    })
+}
+
+/// Builds the sorted per-distro metadata table attached to `WslStatusSnapshot`,
+/// merging persisted LKG rows with live in-memory metadata so non-default
+/// distros expose their own `automount_root`, `linux_home`, and running state
+/// (#988 MF-3, SF-8).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn collect_known_distros(
+    pool: &DbPool,
+    known_cache: &Mutex<HashMap<String, WslDistroMetadata>>,
+    default_state: Option<(&str, Option<bool>)>,
+) -> Vec<WslDistroMetadata> {
+    let mut merged: BTreeMap<String, WslDistroMetadata> = BTreeMap::new();
+    if let Ok(lkg_map) = db::wsl_discovery_lkg(pool) {
+        for (name, lkg) in lkg_map {
+            let distro = if lkg.distro.trim().is_empty() {
+                name
+            } else {
+                lkg.distro
+            };
+            merged.insert(
+                distro.to_ascii_lowercase(),
+                WslDistroMetadata {
+                    distro,
+                    user: lkg.user,
+                    linux_home: lkg.linux_home,
+                    automount_root: lkg.automount_root,
+                    running: None,
+                },
+            );
+        }
+    }
+    if let Ok(known) = known_cache.lock() {
+        for (key, meta) in known.iter() {
+            match merged.get_mut(key) {
+                Some(existing) => {
+                    if meta.user.is_some() {
+                        existing.user = meta.user.clone();
+                    }
+                    if meta.linux_home.is_some() {
+                        existing.linux_home = meta.linux_home.clone();
+                    }
+                    if !meta.automount_root.is_empty() {
+                        existing.automount_root = meta.automount_root.clone();
+                    }
+                    existing.running = meta.running;
+                }
+                None => {
+                    let mut entry = meta.clone();
+                    if entry.automount_root.is_empty() {
+                        entry.automount_root = DEFAULT_AUTOMOUNT_ROOT.to_owned();
+                    }
+                    merged.insert(key.clone(), entry);
+                }
+            }
+        }
+    }
+    if let Some((default_distro, running)) = default_state
+        && let Some(entry) = merged.get_mut(&default_distro.to_ascii_lowercase())
+    {
+        entry.running = running;
+    }
+    merged.into_values().collect()
 }
 
 #[cfg(windows)]
@@ -2722,6 +3105,7 @@ trailing\n";
             linux_home: "/home/alice".into(),
             captured_env: captured,
             extra_env: extra,
+            env_remove: vec!["TERM_PROGRAM_VERSION".into()],
             private_files: vec![
                 "/home/alice/.cache/runner-dev/sessions/sess-1/gen-1/prompt.md".into(),
             ],
@@ -2737,6 +3121,7 @@ trailing\n";
         assert!(!script.contains('\r'));
         assert!(script.contains("/proc/$$/stat"));
         assert!(script.contains("wsl-interop.env"));
+        assert!(script.contains("unset TERM_PROGRAM_VERSION"));
         assert!(script.contains("unset RUNNER_SESSION_CLI"));
         assert!(script.contains("export HTTPS_PROXY='http://proxy:8080'"));
         assert!(script.contains("export RUNNER_WSL_DISTRO='Ubuntu'"));
@@ -2985,6 +3370,7 @@ trailing\n";
             linux_home: temp.path().to_string_lossy().into_owned(),
             captured_env: BTreeMap::from([("ANTHROPIC_API_KEY".into(), "sk-secret-123".into())]),
             extra_env: BTreeMap::new(),
+            env_remove: vec![],
             private_files: vec![],
             program: "/bin/sh".into(),
             args: vec![
@@ -3202,5 +3588,223 @@ trailing\n";
             false,
         )
         .is_err());
+    }
+
+    #[test]
+    fn collect_known_distros_merges_lkg_and_live_non_default_distros() {
+        let pool = crate::db::open_in_memory().unwrap();
+        crate::db::set_wsl_discovery_lkg(
+            &pool,
+            "Ubuntu",
+            WslLkgSnapshot {
+                distro: "Ubuntu".into(),
+                user: Some("alice".into()),
+                linux_home: Some("/home/alice".into()),
+                shell: Some("/bin/bash".into()),
+                automount_root: "/mnt".into(),
+                captured_at: "2026-12-21T00:00:00Z".into(),
+                runtimes: Vec::new(),
+            },
+        )
+        .unwrap();
+        let service = WslService::new();
+        let debian_env = WslSessionEnv {
+            distro: "Debian".into(),
+            user: "bob".into(),
+            linux_home: "/home/bob".into(),
+            shell: "/bin/zsh".into(),
+            automount_root: "/".into(),
+            env: BTreeMap::new(),
+        };
+        service.record_known_distro(&debian_env, Some(true));
+
+        // LKG-only distros start with unknown running state (`None`); confirmed stops
+        // are set explicitly (`Some(false)`) so probe failures or LKG rows never
+        // fabricate a WSL shutdown notice (#988 SF-8).
+        let distros = collect_known_distros(&pool, &service.known_distros, None);
+        assert_eq!(distros.len(), 2);
+        let debian = distros.iter().find(|d| d.distro == "Debian").unwrap();
+        assert_eq!(debian.automount_root, "/");
+        assert_eq!(debian.linux_home.as_deref(), Some("/home/bob"));
+        assert_eq!(debian.running, Some(true));
+        let ubuntu = distros.iter().find(|d| d.distro == "Ubuntu").unwrap();
+        assert_eq!(ubuntu.automount_root, "/mnt");
+        assert_eq!(ubuntu.running, None);
+
+        // `forget_distro_env` resets live running knowledge to unknown (`None`),
+        // whereas `mark_distro_confirmed_stopped` records `Some(false)`.
+        service.forget_distro_env("Debian");
+        let distros =
+            collect_known_distros(&pool, &service.known_distros, Some(("Ubuntu", Some(false))));
+        assert_eq!(
+            distros
+                .iter()
+                .find(|d| d.distro == "Debian")
+                .unwrap()
+                .running,
+            None
+        );
+        assert_eq!(
+            distros
+                .iter()
+                .find(|d| d.distro == "Ubuntu")
+                .unwrap()
+                .running,
+            Some(false)
+        );
+
+        service.mark_distro_confirmed_stopped("Debian");
+        let distros = collect_known_distros(&pool, &service.known_distros, None);
+        assert_eq!(
+            distros
+                .iter()
+                .find(|d| d.distro == "Debian")
+                .unwrap()
+                .running,
+            Some(false)
+        );
+
+        // `without_host_discovery` never reads host registry or probes distros.
+        let isolated = WslService::without_host_discovery();
+        assert!(isolated.default_lxss().is_none());
+        assert!(isolated.find_lxss_by_name("Ubuntu").is_none());
+        assert!(!isolated.is_distro_running("Ubuntu"));
+
+        // `status_snapshot_needs_refresh` detects state, user, linux_home, and
+        // automount_root drift for both default and non-default distros (#988 MF-3).
+        let snap = WslStatusSnapshot {
+            available: true,
+            distro: Some("Ubuntu".into()),
+            user: Some("alice".into()),
+            linux_home: Some("/home/alice".into()),
+            automount_root: "/mnt".into(),
+            state: WslDistroState::Running,
+            known_distros: vec![WslDistroMetadata {
+                distro: "Debian".into(),
+                user: Some("bob".into()),
+                linux_home: Some("/home/bob".into()),
+                automount_root: "/".into(),
+                running: Some(true),
+            }],
+            ..Default::default()
+        };
+        let ubuntu_env = WslSessionEnv {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+            linux_home: "/home/alice".into(),
+            shell: "/bin/bash".into(),
+            automount_root: "/mnt".into(),
+            env: BTreeMap::new(),
+        };
+        assert!(!status_snapshot_needs_refresh(Some(&snap), &ubuntu_env));
+        assert!(!status_snapshot_needs_refresh(Some(&snap), &debian_env));
+
+        let mut drifted_default = ubuntu_env.clone();
+        drifted_default.automount_root = "/drives".into();
+        assert!(status_snapshot_needs_refresh(Some(&snap), &drifted_default));
+
+        let mut drifted_user = ubuntu_env;
+        drifted_user.user = "carol".into();
+        assert!(status_snapshot_needs_refresh(Some(&snap), &drifted_user));
+
+        let mut drifted_non_default = debian_env;
+        drifted_non_default.linux_home = "/home/robert".into();
+        assert!(status_snapshot_needs_refresh(
+            Some(&snap),
+            &drifted_non_default
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_exec_tail_resolves_custom_path_and_falls_back_on_busybox_or_missing_tools() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("custom-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // 1. Custom PATH with fake `timeout` (accepting `-k 2`) and `setsid` (accepting `--wait`).
+        let fake_timeout = bin_dir.join("timeout");
+        std::fs::write(
+            &fake_timeout,
+            "#!/bin/sh\nif [ \"$1\" = \"-k\" ]; then shift 3; else shift 1; fi\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_timeout, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_setsid = bin_dir.join("setsid");
+        std::fs::write(
+            &fake_setsid,
+            "#!/bin/sh\nif [ \"$1\" = \"--wait\" ]; then shift; fi\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_setsid, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = std::process::Command::new("/bin/sh")
+            .env("PATH", bin_dir.as_os_str())
+            .args([
+                "-c",
+                render_usage_exec_tail(true),
+                "runner-usage",
+                "/bin/sh",
+                "-c",
+                "printf ok-custom",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok-custom");
+
+        // 2. BusyBox-like `timeout` rejecting `-k` and `setsid` rejecting `--wait` fall back cleanly.
+        let busybox_dir = temp.path().join("busybox-bin");
+        std::fs::create_dir_all(&busybox_dir).unwrap();
+        let bb_timeout = busybox_dir.join("timeout");
+        std::fs::write(
+            &bb_timeout,
+            "#!/bin/sh\nif [ \"$1\" = \"-k\" ]; then exit 2; fi\nshift 1\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bb_timeout, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bb_setsid = busybox_dir.join("setsid");
+        std::fs::write(
+            &bb_setsid,
+            "#!/bin/sh\nif [ \"$1\" = \"--wait\" ]; then exit 2; fi\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bb_setsid, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = std::process::Command::new("/bin/sh")
+            .env("PATH", busybox_dir.as_os_str())
+            .args([
+                "-c",
+                render_usage_exec_tail(true),
+                "runner-usage",
+                "/bin/sh",
+                "-c",
+                "printf ok-busybox",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok-busybox");
+
+        // 3. Minimal PATH without `timeout` or `setsid` falls back directly to `exec "$@"`.
+        let empty_dir = temp.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .env("PATH", empty_dir.as_os_str())
+            .args([
+                "-c",
+                render_usage_exec_tail(true),
+                "runner-usage",
+                "/bin/sh",
+                "-c",
+                "printf ok-bare",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok-bare");
     }
 }

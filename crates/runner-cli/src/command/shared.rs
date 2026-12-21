@@ -747,7 +747,14 @@ pub(super) fn wsl_context() -> Option<WslCliContext> {
 /// Windows path (`\\wsl.localhost\<distro>\…` or `C:\…`) when `RUNNER_WSL_DISTRO`
 /// is set; leaves host paths unchanged otherwise.
 pub(super) fn resolve_host_path(path: &Path) -> Result<PathBuf, CliError> {
-    let Some(ctx) = wsl_context() else {
+    resolve_host_path_with_context(path, wsl_context().as_ref())
+}
+
+pub(super) fn resolve_host_path_with_context(
+    path: &Path,
+    wsl_ctx: Option<&WslCliContext>,
+) -> Result<PathBuf, CliError> {
+    let Some(ctx) = wsl_ctx else {
         return Ok(path.to_path_buf());
     };
     let raw = path.to_string_lossy();
@@ -760,6 +767,27 @@ pub(super) fn resolve_host_path(path: &Path) -> Result<PathBuf, CliError> {
     )
     .map(PathBuf::from)
     .map_err(CliError::usage)
+}
+
+/// Resolves a `--file` / `--image` attachment path: translates Linux paths via
+/// WSL context when `RUNNER_WSL_DISTRO` is set (#988 SF-15), and absolutizes
+/// native paths via `std::path::absolute` otherwise.
+pub(super) fn resolve_attachment_path(path: &Path) -> Result<PathBuf, CliError> {
+    resolve_attachment_path_with_context(path, wsl_context().as_ref())
+}
+
+pub(super) fn resolve_attachment_path_with_context(
+    path: &Path,
+    wsl_ctx: Option<&WslCliContext>,
+) -> Result<PathBuf, CliError> {
+    if wsl_ctx.is_some() {
+        resolve_host_path_with_context(path, wsl_ctx)
+    } else {
+        std::path::absolute(path).map_err(|error| CliError {
+            code: 1,
+            message: error.to_string(),
+        })
+    }
 }
 
 /// Translates a `String`-typed argument that may be either a branch name or a
@@ -912,5 +940,42 @@ pub(super) fn nullable(value: &str) -> Value {
         Value::Null
     } else {
         json!(value)
+    }
+}
+
+#[cfg(test)]
+mod attachment_path_tests {
+    use super::*;
+
+    #[test]
+    fn attachment_paths_translate_linux_paths_in_wsl_context() {
+        let ctx = WslCliContext {
+            distro: "Ubuntu".into(),
+            pwd: "/mnt/c/work/repo".into(),
+            automount_root: "/mnt".into(),
+            linux_home: Some("/home/alice".into()),
+        };
+
+        assert_eq!(
+            resolve_attachment_path_with_context(Path::new("/tmp/report.md"), Some(&ctx)).unwrap(),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\tmp\report.md")
+        );
+        assert_eq!(
+            resolve_attachment_path_with_context(Path::new("./shot.png"), Some(&ctx)).unwrap(),
+            PathBuf::from(r"C:\work\repo\shot.png")
+        );
+        assert_eq!(
+            resolve_attachment_path_with_context(Path::new("~/notes/pic.png"), Some(&ctx)).unwrap(),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\notes\pic.png")
+        );
+        assert_eq!(
+            resolve_attachment_path_with_context(Path::new("/mnt/d/assets/log.txt"), Some(&ctx))
+                .unwrap(),
+            PathBuf::from(r"D:\assets\log.txt")
+        );
+
+        let native = resolve_attachment_path_with_context(Path::new("relative.txt"), None).unwrap();
+        assert!(native.is_absolute());
+        assert!(native.ends_with("relative.txt"));
     }
 }

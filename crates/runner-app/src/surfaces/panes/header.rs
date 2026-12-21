@@ -770,9 +770,18 @@ impl NativeRoot {
             move |this: &Self, cx| crate::file_links::FileLinkRouteState {
                 local: this.remote_client.is_local(),
                 panel_open: this.chat_panel_is_open(cx),
-                wsl_distro: this
-                    .session_entry(&state_session, cx)
-                    .and_then(|entry| entry.execution_target.wsl_distro().map(str::to_owned)),
+                wsl: this.session_entry(&state_session, cx).and_then(|entry| {
+                    match &entry.execution_target {
+                        runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } => {
+                            Some(crate::file_links::FileLinkWslTarget {
+                                distro: distro.clone(),
+                                user: user.clone(),
+                                session_running: entry.status == SessionStatus::Running,
+                            })
+                        }
+                        runner_core::wsl_paths::ExecutionTarget::Native => None,
+                    }
+                }),
             },
         )
     }
