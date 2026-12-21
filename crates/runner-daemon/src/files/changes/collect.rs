@@ -30,6 +30,10 @@ pub(super) struct InternalDiffEntry {
     pub(super) conflicted: bool,
     pub(super) in_index: bool,
     pub(super) raw_diff_needed: bool,
+    /// Per-request working-tree symlink target bytes captured during collection
+    /// so `changes_diff` reuses them within the same request without extra
+    /// `readlink` calls (never cached across requests).
+    pub(super) symlink_target_bytes: Option<Vec<u8>>,
 }
 
 pub(super) fn collect_changed_entries(
@@ -175,6 +179,7 @@ fn diff_tree_entries(
             conflicted: false,
             in_index: true,
             raw_diff_needed: false,
+            symlink_target_bytes: None,
         });
     }
     entries.sort_by(|a, b| a.root_rel_path.cmp(&b.root_rel_path));
@@ -339,34 +344,42 @@ fn collect_uncommitted_entries(
 
         let old_blob_id = non_zero_oid(item.old_blob);
         let index_or_git_blob = non_zero_oid(item.new_blob);
-        let new_blob_id = match index_or_git_blob {
+        let (new_blob_id, symlink_target_bytes) = match index_or_git_blob {
             Some(oid) => {
+                let mut sym_bytes = None;
                 if item.new_mode != "000000" && item.new_mode != "160000" {
-                    if let Some((_, None)) = inspect_working_meta(&repo.top.join(&item.path)) {
-                        raw_paths_to_hash.push(item.path.clone());
+                    if let Some(meta) = inspect_working_meta(&repo.top.join(&item.path)) {
+                        match meta.symlink {
+                            Some((_, bytes)) => sym_bytes = Some(bytes),
+                            None => raw_paths_to_hash.push(item.path.clone()),
+                        }
                     }
                 }
-                Some(oid)
+                (Some(oid), sym_bytes)
             }
-            None if item.new_mode == "000000" => None,
+            None if item.new_mode == "000000" => (None, None),
             None if item.new_mode == "160000" => {
                 let sub_dir = repo.top.join(&item.path);
-                try_run_git(
+                let commit = try_run_git(
                     git,
                     &sub_dir,
                     &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
                 )?
                 .map(trimmed_utf8)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty());
+                (commit, None)
             }
             None => match inspect_working_meta(&repo.top.join(&item.path)) {
-                Some((_, Some(sym_oid))) => Some(sym_oid),
-                Some((_, None)) => {
+                Some(WorkingMetaInfo {
+                    symlink: Some((sym_oid, bytes)),
+                    ..
+                }) => (Some(sym_oid), Some(bytes)),
+                Some(WorkingMetaInfo { symlink: None, .. }) => {
                     git_paths_to_hash.push(item.path.clone());
                     raw_paths_to_hash.push(item.path.clone());
-                    None
+                    (None, None)
                 }
-                None => None,
+                None => (None, None),
             },
         };
 
@@ -385,6 +398,7 @@ fn collect_uncommitted_entries(
             conflicted: is_unmerged,
             in_index: true,
             raw_diff_needed: false,
+            symlink_target_bytes,
         });
     }
 
@@ -405,16 +419,19 @@ fn collect_uncommitted_entries(
         let meta = inspect_working_meta(&repo.top.join(checkout_rel));
         let new_mode = meta
             .as_ref()
-            .map(|(mode, _)| (*mode).to_owned())
+            .map(|info| info.mode.to_owned())
             .unwrap_or_else(|| "000000".to_owned());
-        let new_blob_id = match meta {
-            Some((_, Some(sym_oid))) => Some(sym_oid),
-            Some((_, None)) => {
+        let (new_blob_id, symlink_target_bytes) = match meta {
+            Some(WorkingMetaInfo {
+                symlink: Some((sym_oid, bytes)),
+                ..
+            }) => (Some(sym_oid), Some(bytes)),
+            Some(WorkingMetaInfo { symlink: None, .. }) => {
                 git_paths_to_hash.push(checkout_rel.clone());
                 raw_paths_to_hash.push(checkout_rel.clone());
-                None
+                (None, None)
             }
-            None => None,
+            None => (None, None),
         };
 
         let idx = entries.len();
@@ -435,6 +452,7 @@ fn collect_uncommitted_entries(
             conflicted: true,
             in_index: true,
             raw_diff_needed: false,
+            symlink_target_bytes,
         });
     }
 
@@ -537,6 +555,7 @@ fn collect_uncommitted_entries(
             entry.counts = counts;
             entry.in_index = false;
             entry.raw_diff_needed = true;
+            entry.symlink_target_bytes = pending.raw.symlink_target_bytes;
             continue;
         }
 
@@ -566,6 +585,7 @@ fn collect_uncommitted_entries(
             conflicted: false,
             in_index: false,
             raw_diff_needed: false,
+            symlink_target_bytes: pending.raw.symlink_target_bytes,
         });
     }
 

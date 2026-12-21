@@ -478,7 +478,11 @@ pub fn changes_diff(
     let new_size = if entry.new_blob_id.is_none() {
         None
     } else if matches!(target, ChangesTarget::Uncommitted) {
-        Some(working_path_size(&abs_path)?)
+        if let Some(bytes) = entry.symlink_target_bytes.as_deref() {
+            Some(bytes.len() as u64)
+        } else {
+            Some(working_path_size(&abs_path)?)
+        }
     } else if let Some(oid) = entry.new_blob_id.as_deref() {
         Some(git_blob_size(&git, &repo.top, oid)?)
     } else {
@@ -506,7 +510,11 @@ pub fn changes_diff(
     let new_bytes = if entry.new_blob_id.is_none() {
         Vec::new()
     } else if matches!(target, ChangesTarget::Uncommitted) {
-        read_working_bytes(&abs_path)?
+        if let Some(bytes) = entry.symlink_target_bytes {
+            bytes
+        } else {
+            read_working_bytes(&abs_path)?
+        }
     } else if let Some(oid) = entry.new_blob_id.as_deref() {
         git_cat_blob(&git, &repo.top, oid)?
     } else {

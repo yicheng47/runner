@@ -15,21 +15,30 @@ use runner_core::wsl_paths::{
     DEFAULT_AUTOMOUNT_ROOT,
 };
 use runner_core::Runtime;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     REG_DWORD, REG_SZ,
 };
 
 use super::{
-    filter_wsl_linux_path, is_windows_mounted_binary, parse_passwd_entry,
-    parse_running_distros_bytes, parse_sentinel_env_nul_bytes, render_private_atomic_write_script,
-    render_private_diff_dir_script, render_signal_pgid_file_script, validate_pinned_wsl_user,
-    wsl_signal_helper_budget, LxssDistroInfo, WslSessionEnv, DEFAULT_LINUX_PATH,
+    classify_lx_readlink_result, filter_wsl_linux_path, is_windows_mounted_binary,
+    parse_passwd_entry, parse_running_distros_bytes, parse_sentinel_env_nul_bytes,
+    render_private_atomic_write_script, render_private_diff_dir_script,
+    render_signal_pgid_file_script, validate_pinned_wsl_user, wsl_signal_helper_budget,
+    LxssDistroInfo, WslSessionEnv, DEFAULT_LINUX_PATH,
 };
 use crate::error::{Error, Result};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(super) const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
 const LXSS_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -852,4 +861,139 @@ fn wsl_signal_script_reads_and_validates_pgid_in_one_shell() {
     assert!(args[7].contains("$((i + 1))"));
     assert_eq!(args[8], "runner-stop");
     assert_eq!(args[9], "/home/alice/.cache/runner/sessions/s1/pgid");
+}
+
+/// Queries the Win32 reparse tag for `abs_path` without following symlinks.
+/// Returns `Ok(Some(tag))` when `FILE_ATTRIBUTE_REPARSE_POINT` is set,
+/// `Ok(None)` when the path is not a reparse point, and `Err` on indeterminate
+/// handle/query failures so callers never fall back to opening a symlink target
+/// as a regular file (#988).
+pub(super) fn wsl_reparse_tag(abs_path: &Path) -> Result<Option<u32>> {
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an open Win32 file handle owned by this guard.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let wide: Vec<u16> = abs_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `CreateFileW` opens only
+    // reparse-point attributes without following the link target.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(Error::wsl(format!(
+            "cannot inspect WSL2 reparse point `{}`: {}",
+            abs_path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    let _guard = HandleGuard(handle);
+    let mut info = FILE_ATTRIBUTE_TAG_INFO {
+        FileAttributes: 0,
+        ReparseTag: 0,
+    };
+    // SAFETY: `info` is a properly sized `FILE_ATTRIBUTE_TAG_INFO` matching `FileAttributeTagInfo`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(Error::wsl(format!(
+            "cannot query WSL2 reparse tag for `{}`: {}",
+            abs_path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return Ok(None);
+    }
+    Ok(Some(info.ReparseTag))
+}
+
+fn read_wsl_symlink_target_command(distro: &str, linux_path: &str) -> Command {
+    let mut cmd = wsl_command();
+    cmd.args(["-d", distro, "--exec", "readlink", "--", linux_path]);
+    cmd
+}
+
+/// Reads raw symlink target bytes for a confirmed `IO_REPARSE_TAG_LX_SYMLINK`
+/// entry inside a running WSL2 distro via `wsl.exe -d <distro> --exec readlink -- <linux_path>`
+/// within a single shared `timeout` budget and without waking a stopped distro (#988).
+pub(super) fn read_wsl_symlink_target_within(
+    distro: &str,
+    linux_path: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let running_budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(2));
+    if running_budget.is_zero() || !is_distro_running_within(distro, running_budget) {
+        return Err(Error::wsl(format!(
+            "WSL2 distribution `{distro}` is not running."
+        )));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Error::wsl(format!(
+            "Timed out reading WSL2 symlink `{linux_path}` in `{distro}`."
+        )));
+    }
+    let cmd = read_wsl_symlink_target_command(distro, linux_path);
+    let output = run_with_timeout(cmd, remaining)?;
+    classify_lx_readlink_result(
+        distro,
+        linux_path,
+        output.status.code(),
+        output.status.success(),
+        &output.stdout,
+        &output.stderr,
+    )
+}
+
+#[test]
+fn wsl_readlink_command_passes_path_literally_and_reparse_tag_distinguishes_regular_and_missing() {
+    let cmd = read_wsl_symlink_target_command("Ubuntu", "/home/alice/-leading dash/中文");
+    let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+    assert_eq!(
+        args,
+        [
+            "-d",
+            "Ubuntu",
+            "--exec",
+            "readlink",
+            "--",
+            "/home/alice/-leading dash/中文",
+        ]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let regular = dir.path().join("fixture.txt");
+    std::fs::write(&regular, b"hello\n").unwrap();
+    assert_eq!(wsl_reparse_tag(&regular).unwrap(), None);
+    assert_eq!(wsl_reparse_tag(dir.path()).unwrap(), None);
+    // Missing/unopenable path returns an indeterminate Err rather than Ok(None).
+    assert!(wsl_reparse_tag(&dir.path().join("missing")).is_err());
 }

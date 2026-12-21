@@ -733,6 +733,87 @@ pub(crate) fn ensure_private_diff_dir_unc(
     }
 }
 
+/// Strips the single trailing `\n` appended by POSIX/GNU `readlink` while
+/// preserving all raw bytes of the symlink target (spaces, CJK, embedded `\n`).
+#[cfg(any(windows, test))]
+pub(crate) fn parse_readlink_output(stdout: &[u8]) -> Option<Vec<u8>> {
+    let target = stdout.strip_suffix(b"\n").unwrap_or(stdout);
+    (!target.is_empty()).then(|| target.to_vec())
+}
+
+/// Classifies `readlink -- <linux_path>` output after `IO_REPARSE_TAG_LX_SYMLINK`
+/// has already been confirmed. Never returns `Ok(None)`: any non-zero exit
+/// (including exit 1 with empty stderr) or empty stdout fails closed so callers
+/// never fall back to opening the symlink target as a regular file (#988).
+#[cfg(any(windows, test))]
+pub(crate) fn classify_lx_readlink_result(
+    distro: &str,
+    linux_path: &str,
+    exit_code: Option<i32>,
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Vec<u8>> {
+    if success {
+        return parse_readlink_output(stdout).ok_or_else(|| {
+            Error::wsl(format!(
+                "readlink returned empty symlink target for `{linux_path}` in WSL2 distribution `{distro}`"
+            ))
+        });
+    }
+    let detail = String::from_utf8_lossy(stderr).trim().to_owned();
+    Err(Error::wsl(format!(
+        "readlink failed for `{linux_path}` in WSL2 distribution `{distro}`{}",
+        if detail.is_empty() {
+            format!(" (exit {exit_code:?})")
+        } else {
+            format!(": {detail}")
+        }
+    )))
+}
+
+/// Reads the raw Linux symlink target bytes when `abs_path` is a WSL2 UNC
+/// `IO_REPARSE_TAG_LX_SYMLINK` reparse point on Windows (where Win32
+/// `std::fs::read_link` fails with `ERROR_INVALID_FUNCTION` over P9NP even
+/// though rustc reports `meta.file_type().is_symlink() == true`, #988).
+/// Returns `Ok(None)` only for positively non-reparse, non-WSL, or non-LX
+/// entries; propagates indeterminate tag errors and `readlink` failures loudly
+/// and never wakes a stopped WSL2 distribution.
+pub(crate) fn read_wsl_symlink_target(
+    abs_path: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<Option<Vec<u8>>> {
+    #[cfg(not(windows))]
+    {
+        let _ = (abs_path, meta);
+        Ok(None)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return Ok(None);
+        }
+        let Some(unc) = parse_wsl_unc(&abs_path.to_string_lossy()) else {
+            return Ok(None);
+        };
+        let Some(tag) = windows::wsl_reparse_tag(abs_path)? else {
+            return Ok(None);
+        };
+        if tag != windows::IO_REPARSE_TAG_LX_SYMLINK {
+            return Ok(None);
+        }
+        windows::read_wsl_symlink_target_within(
+            &unc.distro,
+            &unc.linux_path,
+            Duration::from_secs(5),
+        )
+        .map(Some)
+    }
+}
+
 /// Renders the per-session Linux `bin/runner` wrapper delegating to the exact
 /// pinned Windows `runner.exe` sidecar (zero CLI flag parsing in shell).
 pub fn render_runner_shim(
@@ -4013,5 +4094,60 @@ trailing\n";
             .resolve_cached_command_in_wsl(&env, Runtime::Codex, custom_cmd)
             .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 9);
+    }
+
+    #[test]
+    fn readlink_output_and_lx_result_classification_preserve_raw_targets_and_fail_closed() {
+        assert_eq!(
+            parse_readlink_output(b"fixture.txt\n"),
+            Some(b"fixture.txt".to_vec())
+        );
+        assert_eq!(
+            parse_readlink_output("/nonexistent/中文/with space\n".as_bytes()),
+            Some("/nonexistent/中文/with space".as_bytes().to_vec())
+        );
+        // Only the single trailing newline added by `readlink` is stripped.
+        assert_eq!(
+            parse_readlink_output(b"line1\nline2\n\n"),
+            Some(b"line1\nline2\n".to_vec())
+        );
+        assert_eq!(parse_readlink_output(b"\n"), None);
+        assert_eq!(parse_readlink_output(b""), None);
+
+        assert_eq!(
+            classify_lx_readlink_result(
+                "Ubuntu",
+                "/repo/sym",
+                Some(0),
+                true,
+                b"fixture.txt\n",
+                b""
+            )
+            .unwrap(),
+            b"fixture.txt".to_vec()
+        );
+        // Once LX symlink tag is confirmed, silent exit 1 and empty outputs must
+        // ALL fail closed (never Ok(None) that could fall back to File::open).
+        assert!(
+            classify_lx_readlink_result("Ubuntu", "/repo/sym", Some(1), false, b"", b"").is_err()
+        );
+        assert!(
+            classify_lx_readlink_result("Ubuntu", "/repo/sym", Some(0), true, b"", b"").is_err()
+        );
+        assert!(
+            classify_lx_readlink_result("Ubuntu", "/repo/sym", Some(0), true, b"\n", b"").is_err()
+        );
+        assert!(classify_lx_readlink_result(
+            "Ubuntu",
+            "/repo/sym",
+            Some(1),
+            false,
+            b"",
+            b"readlink: permission denied\n"
+        )
+        .is_err());
+        assert!(
+            classify_lx_readlink_result("Ubuntu", "/repo/sym", Some(127), false, b"", b"").is_err()
+        );
     }
 }
