@@ -257,7 +257,6 @@ pub(super) fn output_view(command: &Command) -> output::View {
             SessionCommand::Restart { .. } => View::Confirmation("Restarted session"),
         },
         Command::Msg { .. } => View::Confirmation("Posted message"),
-        Command::Signal { .. } => View::Confirmation("Posted signal"),
         Command::Ask(_) => View::Confirmation("Posted question"),
         Command::Call { .. } => View::Generic,
         Command::Help { .. } => unreachable!(),
@@ -289,13 +288,13 @@ pub(super) fn postprocess_response(cli: &Cli, response: ToolResponse) -> ToolRes
 
 pub(super) fn mission_signal_args(
     mission_id: &str,
-    signal_type: &str,
+    signal_type: SignalKind,
     payload: Value,
     from: Option<&str>,
 ) -> Value {
     let mut args = json!({
         "mission_id": mission_id,
-        "signal_type": signal_type,
+        "signal_type": signal_type.as_str(),
         "payload": payload,
     });
     insert_string(&mut args, "from", from);

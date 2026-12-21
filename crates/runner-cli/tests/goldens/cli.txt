@@ -446,6 +446,9 @@ STARTED     2026-09-18T10:20:30Z
 STARTED BY  -
 LINKED TO   -
 
+GOAL
+Fixture goal
+
 HANDLE  ROLE   RUNTIME  STATUS   STATE  SESSION ID
 coder   coder  codex    stopped  idle   session-mission
 
@@ -454,7 +457,7 @@ QUESTION ID                 ASKER  PROMPT  CHOICES
 
 $ runner mission show mission-fixture --json
 exit 0
-{"mission":{"id":"mission-fixture","crew_id":"crew-fixture","project_id":"project-fixture","title":"Fixture mission","status":"completed","goal_override":"Fixture goal","cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","pinned_at":null,"archived_at":null,"linked_chat":null},"phase":"ended","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[{"id":"session-mission","mission_id":"mission-fixture","role_id":"role-coder","slot_id":"slot-coder","cwd":"<ROOT>","status":"stopped","pid":null,"started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","live_title":null,"handle":"coder","role_handle":"coder","runtime":"codex","agent_model":"fixture-model","agent_effort":"high","lead":false,"agent_session_key":null}],"latest_session_status_by_handle":{"coder":{"state":"idle","event_id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","source":"fixture"}},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":1,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000003","last_event_offset":692,"skipped_event_count":0}
+{"mission":{"id":"mission-fixture","crew_id":"crew-fixture","project_id":"project-fixture","title":"Fixture mission","status":"completed","goal_override":"Fixture goal","cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","pinned_at":null,"archived_at":null,"linked_chat":null},"phase":"ended","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[{"id":"session-mission","mission_id":"mission-fixture","role_id":"role-coder","slot_id":"slot-coder","cwd":"<ROOT>","status":"stopped","pid":null,"started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","live_title":null,"handle":"coder","role_handle":"coder","runtime":"codex","agent_model":"fixture-model","agent_effort":"high","lead":false,"agent_session_key":null}],"latest_session_status_by_handle":{"coder":{"state":"idle","event_id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","source":"fixture"}},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":1,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000003","last_event_offset":681,"skipped_event_count":0}
 
 $ runner mission start --crew Peer --title ship --goal ship --cwd not-a-directory
 exit 0
@@ -740,7 +743,7 @@ QUESTION ID                 ASKER  PROMPT  CHOICES
 
 $ runner mission show mission-running --json
 exit 0
-{"mission":{"id":"mission-running","crew_id":"crew-fixture","project_id":null,"title":"Active fixture","status":"running","goal_override":null,"cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":null,"pinned_at":null,"archived_at":null,"linked_chat":{"session_id":"session-fixture","title":"Fixture chat","archived":false,"reports":false}},"phase":"needs_you","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[],"latest_session_status_by_handle":{},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":0,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000002","last_event_offset":250,"skipped_event_count":0}
+{"mission":{"id":"mission-running","crew_id":"crew-fixture","project_id":null,"title":"Active fixture","status":"running","goal_override":null,"cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":null,"pinned_at":null,"archived_at":null,"linked_chat":{"session_id":"session-fixture","title":"Fixture chat","archived":false,"reports":false}},"phase":"needs_you","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[],"latest_session_status_by_handle":{},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":0,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000002","last_event_offset":239,"skipped_event_count":0}
 
 $ runner mission list --linked-here
 exit 2
@@ -755,12 +758,12 @@ runner mission list --linked-here is for a Runner chat; outside one, use runner 
 $ runner mission feed mission-fixture --oldest-first
 exit 0
 10:20:30  reviewer -> coder  message  Ready for review Checks passed
-10:20:30  coder -> all  human_question  Ship?
-next_offset  692
+10:20:30  coder -> all  ask  Ship?
+next_offset  681
 
 $ runner mission feed mission-fixture --oldest-first --json
 exit 0
-{"mission_id":"mission-fixture","events":[{"next_offset":221,"event":{"id":"01K5ZCJNP00000000000000001","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"message","from":"reviewer","to":"coder","payload":{"text":"Ready for review\nChecks passed"}}},{"next_offset":471,"event":{"id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"human_question","payload":{"prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder"}}},{"next_offset":692,"event":{"id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"session_status","payload":{"state":"idle","source":"fixture"}}}],"next_offset":692,"skipped":[]}
+{"mission_id":"mission-fixture","events":[{"next_offset":221,"event":{"id":"01K5ZCJNP00000000000000001","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"message","from":"reviewer","to":"coder","payload":{"text":"Ready for review\nChecks passed"}}},{"next_offset":460,"event":{"id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"ask","payload":{"prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder"}}},{"next_offset":681,"event":{"id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"session_status","payload":{"state":"idle","source":"fixture"}}}],"next_offset":681,"skipped":[]}
 
 $ runner mission wait mission-fixture
 exit 12
@@ -775,6 +778,9 @@ STARTED     2026-09-18T10:20:30Z
 STARTED BY  -
 LINKED TO   -
 
+GOAL
+Fixture goal
+
 HANDLE  ROLE   RUNTIME  STATUS   STATE  SESSION ID
 coder   coder  codex    stopped  idle   session-mission
 
@@ -783,7 +789,7 @@ QUESTION ID                 ASKER  PROMPT  CHOICES
 
 $ runner mission wait mission-fixture --json
 exit 12
-{"mission":{"id":"mission-fixture","crew_id":"crew-fixture","project_id":"project-fixture","title":"Fixture mission","status":"completed","goal_override":"Fixture goal","cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","pinned_at":null,"archived_at":null,"linked_chat":null},"phase":"ended","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[{"id":"session-mission","mission_id":"mission-fixture","role_id":"role-coder","slot_id":"slot-coder","cwd":"<ROOT>","status":"stopped","pid":null,"started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","live_title":null,"handle":"coder","role_handle":"coder","runtime":"codex","agent_model":"fixture-model","agent_effort":"high","lead":false,"agent_session_key":null}],"latest_session_status_by_handle":{"coder":{"state":"idle","event_id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","source":"fixture"}},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":1,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000003","last_event_offset":692,"skipped_event_count":0}
+{"mission":{"id":"mission-fixture","crew_id":"crew-fixture","project_id":"project-fixture","title":"Fixture mission","status":"completed","goal_override":"Fixture goal","cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","pinned_at":null,"archived_at":null,"linked_chat":null},"phase":"ended","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[{"id":"session-mission","mission_id":"mission-fixture","role_id":"role-coder","slot_id":"slot-coder","cwd":"<ROOT>","status":"stopped","pid":null,"started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","live_title":null,"handle":"coder","role_handle":"coder","runtime":"codex","agent_model":"fixture-model","agent_effort":"high","lead":false,"agent_session_key":null}],"latest_session_status_by_handle":{"coder":{"state":"idle","event_id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","source":"fixture"}},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":1,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000003","last_event_offset":681,"skipped_event_count":0}
 
 $ runner mission wait mission-running
 exit 10
@@ -803,7 +809,7 @@ QUESTION ID                 ASKER  PROMPT  CHOICES
 
 $ runner mission wait mission-running --json
 exit 10
-{"mission":{"id":"mission-running","crew_id":"crew-fixture","project_id":null,"title":"Active fixture","status":"running","goal_override":null,"cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":null,"pinned_at":null,"archived_at":null,"linked_chat":null},"phase":"needs_you","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[],"latest_session_status_by_handle":{},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":0,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000002","last_event_offset":250,"skipped_event_count":0}
+{"mission":{"id":"mission-running","crew_id":"crew-fixture","project_id":null,"title":"Active fixture","status":"running","goal_override":null,"cwd":"<ROOT>","started_at":"2026-09-18T10:20:30Z","stopped_at":null,"pinned_at":null,"archived_at":null,"linked_chat":null},"phase":"needs_you","started_by":null,"crew":{"id":"crew-fixture","name":"Peer","system_prompt_addendum":"Fixture crew conventions","created_at":"2026-09-18T10:20:30Z","updated_at":"2026-09-18T10:20:30Z"},"sessions":[],"latest_session_status_by_handle":{},"pending_asks":[{"question_id":"01K5ZCJNP00000000000000002","asker":"coder","prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder","event_id":"01K5ZCJNP00000000000000002","ts":"2026-09-18T10:20:30Z"}],"pending_ask_count":1,"live_session_count":0,"stopped_session_count":0,"crashed_session_count":0,"recent_warnings":[],"last_event_id":"01K5ZCJNP00000000000000002","last_event_offset":239,"skipped_event_count":0}
 
 $ runner mission answer mission-fixture 01K5ZCJNP00000000000000002 yes
 exit 1
@@ -973,16 +979,6 @@ exit 2
 [stderr]
 runner msg read is available only inside a mission; use runner mission feed <mission>
 
-$ runner signal ask_lead --mission mission-fixture --as coder --payload '{"question":"Review?"}'
-exit 2
-[stderr]
-message a member with `runner msg post --to <handle>`, or ask the person with `runner ask`
-
-$ runner signal ask_lead --mission mission-fixture --as coder --payload '{"question":"Review?"}' --json
-exit 2
-[stderr]
-message a member with `runner msg post --to <handle>`, or ask the person with `runner ask`
-
 $ runner ask 'Review?' --mission mission-fixture --as coder
 exit 1
 [stderr]
@@ -1032,23 +1028,13 @@ $ runner msg post Hello --mission mission-running --json
 exit 0
 {"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"message","from":"human","to":null,"payload":{"text":"Hello"}}
 
-$ runner signal ask_lead --mission mission-running --as coder --payload '{"question":"Review?"}'
-exit 2
-[stderr]
-message a member with `runner msg post --to <handle>`, or ask the person with `runner ask`
-
-$ runner signal ask_lead --mission mission-running --as coder --payload '{"question":"Review?"}' --json
-exit 2
-[stderr]
-message a member with `runner msg post --to <handle>`, or ask the person with `runner ask`
-
 $ runner ask 'Review?' --mission mission-running --as coder
 exit 0
 Posted question <ULID_1>
 
 $ runner ask 'Review?' --mission mission-running --as coder --json
 exit 0
-{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"coder","to":null,"type":"ask_human","payload":{"prompt":"Review?","choices":[]}}
+{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"coder","to":null,"type":"ask","payload":{"prompt":"Review?","choices":[]}}
 
 $ runner ask --human 'Ship?' --choices 'yes,no' --mission mission-running --as coder
 exit 0
@@ -1056,7 +1042,7 @@ Posted question <ULID_1>
 
 $ runner ask --human 'Ship?' --choices 'yes,no' --mission mission-running --as coder --json
 exit 0
-{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"coder","to":null,"type":"ask_human","payload":{"prompt":"Ship?","choices":["yes","no"]}}
+{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"coder","to":null,"type":"ask","payload":{"prompt":"Ship?","choices":["yes","no"]}}
 
 $ runner mission answer mission-running 01K5ZCJNP00000000000000002 yes
 exit 0
@@ -1064,7 +1050,7 @@ Answered question <ULID_1>
 
 $ runner mission answer mission-running 01K5ZCJNP00000000000000002 yes --json
 exit 0
-{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"human","to":null,"type":"human_response","payload":{"question_id":"01K5ZCJNP00000000000000002","choice":"yes","delivery":"inbox"}}
+{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"human","to":null,"type":"respond","payload":{"question_id":"01K5ZCJNP00000000000000002","choice":"yes","delivery":"inbox"}}
 
 $ runner mission answer mission-running 01K5ZCJNP00000000000000002 yes --note 'Only on Friday'
 exit 0
@@ -1072,7 +1058,7 @@ Answered question <ULID_1>
 
 $ runner mission answer mission-running 01K5ZCJNP00000000000000002 yes --note 'Only on Friday' --json
 exit 0
-{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"human","to":null,"type":"human_response","payload":{"question_id":"01K5ZCJNP00000000000000002","choice":"yes","note":"Only on Friday","delivery":"inbox"}}
+{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"human","to":null,"type":"respond","payload":{"question_id":"01K5ZCJNP00000000000000002","choice":"yes","note":"Only on Friday","delivery":"inbox"}}
 
 $ runner mission answer mission-running 01K5ZCJNP00000000000000002 yes --note '  '
 exit 2
@@ -1144,32 +1130,22 @@ exit 1
 [stderr]
 @ghost is not in the mission roster
 
-$ runner signal ask_lead --mission mission-fixture --as ghost
-exit 2
-[stderr]
-message a member with `runner msg post --to <handle>`, or ask the person with `runner ask`
-
-$ runner signal ask_lead --mission mission-fixture --as ghost --json
-exit 2
-[stderr]
-message a member with `runner msg post --to <handle>`, or ask the person with `runner ask`
-
 $ runner mission feed mission-fixture --since 0 --limit 1
 exit 0
-next_offset  692
+next_offset  681
 
 $ runner mission feed mission-fixture --since 0 --limit 1 --json
 exit 0
-{"mission_id":"mission-fixture","events":[{"next_offset":692,"event":{"id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"session_status","payload":{"state":"idle","source":"fixture"}}}],"next_offset":692,"skipped":[]}
+{"mission_id":"mission-fixture","events":[{"next_offset":681,"event":{"id":"01K5ZCJNP00000000000000003","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"session_status","payload":{"state":"idle","source":"fixture"}}}],"next_offset":681,"skipped":[]}
 
 $ runner mission feed mission-fixture --types message --from reviewer
 exit 0
 10:20:30  reviewer -> coder  message  Ready for review Checks passed
-next_offset  692
+next_offset  681
 
 $ runner mission feed mission-fixture --types message --from reviewer --json
 exit 0
-{"mission_id":"mission-fixture","events":[{"next_offset":221,"event":{"id":"01K5ZCJNP00000000000000001","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"message","from":"reviewer","to":"coder","payload":{"text":"Ready for review\nChecks passed"}}}],"next_offset":692,"skipped":[]}
+{"mission_id":"mission-fixture","events":[{"next_offset":221,"event":{"id":"01K5ZCJNP00000000000000001","ts":"2026-09-18T10:20:30Z","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"message","from":"reviewer","to":"coder","payload":{"text":"Ready for review\nChecks passed"}}}],"next_offset":681,"skipped":[]}
 
 $ runner mission move mission-fixture --project Runner
 exit 0
@@ -1214,16 +1190,6 @@ $ runner mission move mission-fixture --json
 exit 2
 [stderr]
 runner mission move requires exactly one of --project or --unfile
-
-$ runner signal unknown --mission mission-fixture
-exit 2
-[stderr]
-runner signal: unknown type "unknown"
-
-$ runner signal unknown --mission mission-fixture --json
-exit 2
-[stderr]
-runner signal: unknown type "unknown"
 
 # context: inside mission
 $ runner mission add-role mission-running reviewer
@@ -1270,18 +1236,6 @@ exit 0
 # context: inside mission
 $ runner msg post 'Direct message' --to reviewer --json
 exit 0
-
-# context: inside mission
-$ runner signal ask_lead --payload '{"question":"Review?"}'
-exit 2
-[stderr]
-runner signal: message a member with `runner msg post --to <handle>`, or ask the person with `runner ask`
-
-# context: inside mission
-$ runner signal ask_lead --payload '{"question":"Review?"}' --json
-exit 2
-[stderr]
-runner signal: message a member with `runner msg post --to <handle>`, or ask the person with `runner ask`
 
 # context: inside mission
 $ runner ask 'Review?'
@@ -1378,7 +1332,6 @@ USAGE
   runner chat start
   runner session list|capture|send|send-key|show|stop|archive|resume|restart
   runner msg post|read
-  runner signal <type>
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
   runner call <tool> [<json>]
 
@@ -1387,7 +1340,7 @@ OUTPUT
   -q       print only result ids
 
 CONTEXT
-  Inside a mission, msg post/read, signal, and ask apply only to the caller's own mission
+  Inside a mission, msg post/read and ask apply only to the caller's own mission
   and use the event log directly; --mission naming another mission is refused.
   msg read optionally queries the existing daemon for a read cursor; offline reads still work.
   Outside, mission-scoped writes require --mission; --as names a roster handle.
@@ -1412,7 +1365,6 @@ DISCOVER
   runner session --help
   runner daemon --help
   runner msg --help
-  runner signal --help
   runner ask --help
   runner call --help
   runner help
@@ -1539,8 +1491,9 @@ OUTSIDE RUNNER
 
 IDENTITY
   Inside a mission, mission commands carry the caller's own handle.
-  Inside a mission, msg post, signal, and ask apply only to your own mission; passing --mission
+  Inside a mission, msg post and ask apply only to your own mission; passing --mission
   for another mission is refused — ask the person instead.
+  Only callers outside a mission can use runner mission answer. Use the ask event ID.
   Outside a mission, --as <handle> names a roster slot and is refused if that handle is not in the roster.
   Outside a mission with no --as, the caller is the person at the app.
   Do not use --as to speak as another agent's slot; it exists for a slot you hold.
@@ -1638,7 +1591,6 @@ Commands:
   chat      Start direct chats
   session   Inspect and manage sessions
   msg       Post to or read a mission log
-  signal    Emit a typed signal
   ask       Ask the person at the app
   call      Call any registered socket tool
   help      Print the command reference
@@ -2721,24 +2673,46 @@ Options:
 # context: not running
 $ runner mission feed --help
 exit 0
-Print a window from the mission event feed
+Print a window from the mission event feed.
+
+Hides routine session_status, inbox_read and answer copies by default, including with --from or --watch. Unfiltered one-shot --json returns raw events.
 
 Usage: runner mission feed [OPTIONS] [MISSION]
 
 Arguments:
-  [MISSION]  
+  [MISSION]
+          
 
 Options:
-      --json           Print the tool result as exact JSON
-      --watch          Watch pushed events until the mission ends or all its sessions exit
-  -q                   Print only result IDs
-      --since <SINCE>  Start after this byte offset
-      --limit <LIMIT>  Maximum events to return
-      --oldest-first   Ask the backend for chronological order
-      --types <TYPES>  Comma-separated signal kinds (or message) to include
-      --from <FROM>    Include only events from this handle
-      --all            Include session_status and inbox_read noise
-  -h, --help           Print help
+      --json
+          Print the tool result as exact JSON
+
+      --watch
+          Watch pushed events until the mission ends or all its sessions exit
+
+  -q
+          Print only result IDs
+
+      --since <SINCE>
+          Start after this byte offset
+
+      --limit <LIMIT>
+          Maximum events to return
+
+      --oldest-first
+          Ask the backend for chronological order
+
+      --types <TYPES>
+          Comma-separated signal kinds (or message) to include
+
+      --from <FROM>
+          Include only events from this handle
+
+      --all
+          Include routine session_status, inbox_read and answer copies
+
+  -h, --help
+          Print help (see a summary with '-h')
 
 # context: not running
 $ runner mission wait --help
@@ -3030,24 +3004,6 @@ Options:
       --since <SINCE>      Return messages after this event ID without marking them read
       --from <FROM>        Filter by sender handle without marking messages read
       --mission <MISSION>  Mission reference; only the caller's mission is supported
-  -h, --help               Print help
-
-# context: not running
-$ runner signal --help
-exit 0
-Emit a typed signal
-
-Usage: runner signal [OPTIONS] <TYPE>
-
-Arguments:
-  <TYPE>  Signal type from the Runner coordination protocol
-
-Options:
-      --json               Print the tool result as exact JSON
-      --payload <PAYLOAD>  JSON object carried by the signal
-      --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
-  -q                       Print only result IDs
-      --as <FROM>          Attribute the signal to this roster handle
   -h, --help               Print help
 
 # context: not running

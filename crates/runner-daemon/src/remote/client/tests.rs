@@ -668,6 +668,7 @@ impl crate::companion::core::Core for TestCore {
         match self.backend.get() {
             Some(core) => core.feed(request),
             None => Ok(c::FeedPage {
+                goal: None,
                 entries: vec![],
                 before: None,
             }),

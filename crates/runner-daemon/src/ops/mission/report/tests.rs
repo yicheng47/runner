@@ -366,8 +366,8 @@ impl Fixture {
         log.append(EventDraft::signal(
             Some(&self.crew),
             &mission.id,
-            "router",
-            SignalType::new("human_question"),
+            "worker",
+            runner_core::SignalKind::Ask,
             serde_json::json!({"prompt": "Ship?"}),
         ))
         .unwrap();
@@ -447,7 +447,7 @@ impl Fixture {
             .iter()
             .filter(|entry| {
                 entry.event.signal_type.as_ref().map(SignalType::as_str)
-                    == Some(crate::router::SESSION_INTERRUPTED)
+                    == Some(runner_core::SignalKind::SessionInterrupted.as_str())
             })
             .count()
     }
@@ -1505,7 +1505,6 @@ impl DeliveryHarness {
             mission.crew_id.clone(),
             "Crew".into(),
             &roster,
-            vec![],
             None,
             Arc::new(f.log(mission)),
             Arc::clone(&injector) as Arc<dyn crate::router::StdinInjector>,

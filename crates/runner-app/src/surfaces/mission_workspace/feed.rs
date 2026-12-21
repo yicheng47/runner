@@ -4,7 +4,7 @@ use gpui::{
     MouseButton, SharedString, Window,
 };
 use runner_app::ui::{app_scrollbar_gutter, Button, ButtonVariant, RoleAvatar, Tooltip};
-use runner_core::protocol::model::{Event, EventKind};
+use runner_core::protocol::model::Event;
 
 use super::*;
 use crate::surfaces::mission_workspace::feed_model::{message_target, FeedBlock};
@@ -824,16 +824,14 @@ impl MissionWorkspace {
                         .text_color(theme::faint())
                         .when(
                             matches!(
-                                event.signal_type.as_ref().map(|kind| kind.as_str()),
-                                Some("role_joined" | "role_removed")
+                                event.signal_kind(),
+                                Some(SignalKind::RoleJoined | SignalKind::RoleRemoved)
                             ),
                             |label| {
                                 label.flex().items_center().gap_2().child(
                                     svg()
                                         .path(
-                                            if event.signal_type.as_ref().map(|kind| kind.as_str())
-                                                == Some("role_joined")
-                                            {
+                                            if event.signal_kind() == Some(SignalKind::RoleJoined) {
                                                 "log-in.svg"
                                             } else {
                                                 "log-out.svg"
@@ -856,7 +854,47 @@ impl MissionWorkspace {
                 .into_any_element(),
             FeedBlock::MessageGroup { .. } => unreachable!(),
             FeedBlock::Signal(event) => self.render_mission_signal_row(event),
-            FeedBlock::AskCard(event) => self.render_mission_ask_card(event, cx),
+            FeedBlock::AskCard { event, question_id } => {
+                self.render_mission_ask_card(event, question_id, cx)
+            }
+            FeedBlock::Goal { id, ts, text } => div()
+                .id(SharedString::from(format!("mission-goal-{id}")))
+                .px_4()
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(RoleAvatar::new("human".to_owned(), 35.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(theme::text_meta())
+                                .text_color(theme::faint())
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::muted())
+                                        .child(crate::i18n::text("heading.goal")),
+                                )
+                                .child(
+                                    ts.with_timezone(&chrono::Local)
+                                        .format(crate::i18n::text("date.time"))
+                                        .to_string(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mt_1()
+                                .text_size(theme::text_body())
+                                .child(self.render_feed_markdown(&id, &text, cx)),
+                        ),
+                )
+                .into_any_element(),
         }
     }
 
@@ -874,13 +912,7 @@ impl MissionWorkspace {
         let human = author == "human";
         let system = author == "runner";
         let author = if system { "system".to_owned() } else { author };
-        let goal = first.kind == EventKind::Signal
-            && first.signal_type.as_ref().map(|kind| kind.as_str()) == Some("mission_goal");
-        let target = if goal {
-            None
-        } else {
-            message_target(first, &self.askers_by_question)
-        };
+        let target = message_target(first, &self.askers_by_question);
         div()
             .id(SharedString::from(if header {
                 format!("mission-message-group-{}", first.id)
@@ -933,17 +965,6 @@ impl MissionWorkspace {
                                         format!("@{author}")
                                     }),
                             )
-                            .children(goal.then(|| {
-                                div()
-                                    .rounded_sm()
-                                    .bg(theme::raised())
-                                    .px_1()
-                                    .py(rems(2. / 16.))
-                                    .text_size(theme::text_micro())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::muted())
-                                    .child(crate::i18n::text("heading.goal"))
-                            }))
                             .children(target.map(|target| {
                                 div()
                                     .debug_selector(|| format!("MISSION_MESSAGE_TARGET {target}"))
@@ -970,12 +991,7 @@ impl MissionWorkspace {
                             })
                             .children({
                                 if markdown.is_empty() {
-                                    goal.then(|| {
-                                        div()
-                                            .text_color(theme::faint())
-                                            .child(crate::i18n::text("ui.no_text"))
-                                            .into_any_element()
-                                    })
+                                    None
                                 } else {
                                     let selection_color = crate::terminal::element::to_hsla(
                                         app_settings::terminal_palette(
@@ -1012,8 +1028,8 @@ impl MissionWorkspace {
             .as_ref()
             .map(|kind| kind.as_str())
             .unwrap_or("?");
-        let interrupted = signal == "session_interrupted";
-        let warning = signal == "mission_warning" || interrupted;
+        let interrupted = event.signal_kind() == Some(SignalKind::SessionInterrupted);
+        let warning = event.signal_kind() == Some(SignalKind::MissionWarning) || interrupted;
         let accent = if interrupted {
             theme::warning()
         } else {
@@ -1022,13 +1038,6 @@ impl MissionWorkspace {
         let restart_summary = slot_restart_signal_summary(&event);
         let payload = if interrupted {
             mission_signal_body(&event)
-        } else if signal == "ask_lead" {
-            event
-                .payload
-                .get("question")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
         } else if warning {
             event
                 .payload
@@ -1153,13 +1162,12 @@ impl MissionWorkspace {
             .into_any_element()
     }
 
-    fn render_mission_ask_card(&self, event: Event, cx: &mut Context<Self>) -> AnyElement {
-        let question_id = event
-            .payload
-            .get("question_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&event.id)
-            .to_owned();
+    fn render_mission_ask_card(
+        &self,
+        event: Event,
+        question_id: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let asker = self
             .askers_by_question
             .get(&question_id)

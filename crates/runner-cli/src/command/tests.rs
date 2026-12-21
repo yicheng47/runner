@@ -388,29 +388,6 @@ fn cross_mission_writes_are_refused_inside_a_mission() {
             "posting to another mission isn't allowed",
         ),
         (
-            &["runner", "signal", "ask_human", "--mission", OTHER_ID],
-            "runner signal",
-            "signaling another mission isn't allowed",
-        ),
-        (
-            &[
-                "runner",
-                "signal",
-                "ask_human",
-                "--mission",
-                "01A",
-                "--as",
-                "coder",
-            ],
-            "runner signal",
-            "signaling another mission isn't allowed",
-        ),
-        (
-            &["runner", "signal", "ask_lead", "--mission", OTHER_ID],
-            "runner signal",
-            "signaling another mission isn't allowed",
-        ),
-        (
             &["runner", "ask", "Ship?", "--mission", OTHER_ID],
             "runner ask",
             "asking in another mission isn't allowed",
@@ -496,7 +473,6 @@ fn cross_mission_writes_are_refused_inside_a_mission() {
     for reference in [OWN_ID, OWN_PREFIX] {
         for argv in [
             vec!["runner", "msg", "post", "local", "--mission", reference],
-            vec!["runner", "signal", "mission_goal", "--mission", reference],
             vec!["runner", "ask", "Ship?", "--mission", reference],
             vec![
                 "runner",
@@ -514,7 +490,7 @@ fn cross_mission_writes_are_refused_inside_a_mission() {
         }
     }
     let event_log = runner_core::event_log::EventLog::open(dir.path()).unwrap();
-    assert_eq!(event_log.read_from(0).unwrap().len(), 8);
+    assert_eq!(event_log.read_from(0).unwrap().len(), 6);
 
     for argv in [
         &["runner", "msg", "post", "hello", "--mission", OTHER_ID][..],
@@ -523,16 +499,6 @@ fn cross_mission_writes_are_refused_inside_a_mission() {
             "msg",
             "post",
             "hello",
-            "--mission",
-            OTHER_ID,
-            "--as",
-            "coder",
-        ],
-        &["runner", "signal", "ask_human", "--mission", OTHER_ID],
-        &[
-            "runner",
-            "signal",
-            "ask_human",
             "--mission",
             OTHER_ID,
             "--as",
@@ -636,9 +602,9 @@ async fn a_blank_answer_note_is_a_usage_error_before_any_request() {
 #[tokio::test]
 async fn follow_prints_each_event_once_across_empty_and_multi_event_drains() {
     let e1 = feed_event("01", 10, "message", "human");
-    let e2 = feed_event("02", 20, "ask_lead", "coder");
+    let e2 = feed_event("02", 20, "ask", "coder");
     let e3 = feed_event("03", 30, "message", "reviewer");
-    let e4 = feed_event("04", 40, "human_question", "human");
+    let e4 = feed_event("04", 40, "ask", "human");
     let running = feed_snapshot("running", &[("coder", "running")], 10);
     let mut archived = feed_snapshot("completed", &[("coder", "stopped")], 40);
     archived["mission"]["archived_at"] = json!("2026-09-18T10:21:00Z");
@@ -729,9 +695,7 @@ async fn follow_drains_terminal_snapshot_pages_before_exiting() {
         ),
         (
             "mission_feed",
-            Ok(
-                json!({"events": [feed_event("02", 20, "human_question", "coder")], "next_offset": 20}),
-            ),
+            Ok(json!({"events": [feed_event("02", 20, "ask", "coder")], "next_offset": 20})),
         ),
         (
             "mission_feed",
@@ -757,7 +721,7 @@ async fn follow_drains_terminal_snapshot_pages_before_exiting() {
     .unwrap();
     let lines = String::from_utf8(output).unwrap();
     assert_eq!(lines.lines().count(), 3);
-    assert!(lines.contains("human_question"));
+    assert!(lines.contains("ask"));
     assert!(lines.contains("mission_stopped"));
     let calls = client.calls.into_inner().unwrap();
     assert_eq!(calls.len(), 4);
@@ -960,7 +924,8 @@ async fn follow_reports_a_broken_cursor_instead_of_spinning() {
 
 #[test]
 fn default_feed_filter_preserves_real_failed_status_payloads() {
-    for kind in ["session_status", "runner_status"] {
+    {
+        let kind = "session_status";
         for state in ["busy", "idle"] {
             for (lifecycle, outcome, visible) in [
                 ("running", "failed", true),
@@ -1231,19 +1196,41 @@ fn feed_filters_types_senders_and_default_noise() {
     let message = feed_event("01", 10, "message", "human");
     let status = feed_event("02", 20, "session_status", "coder");
     let inbox = feed_event("03", 30, "inbox_read", "coder");
-    let ask = feed_event("04", 40, "ask_lead", "reviewer");
+    let ask = feed_event("04", 40, "ask", "reviewer");
     let legacy = feed_event("05", 50, "runner_status", "coder");
+    let mut copy = feed_event("06", 60, "message", "human");
+    copy["event"]["payload"]["question_id"] = json!("04");
     let response = response(json!({
-        "events": [message, status, inbox, ask, legacy],
+        "events": [message, status, inbox, ask, legacy, copy],
         "next_offset": 50,
         "skipped": []
     }))
     .unwrap();
 
     let default = filter_feed_response(&response, &FeedFilter::new(None, None, false).unwrap());
-    assert_eq!(default.value["events"].as_array().unwrap().len(), 2);
+    assert_eq!(default.value["events"].as_array().unwrap().len(), 3);
     let all = filter_feed_response(&response, &FeedFilter::new(None, None, true).unwrap());
-    assert_eq!(all.value["events"].as_array().unwrap().len(), 5);
+    assert_eq!(all.value["events"].as_array().unwrap().len(), 6);
+    for options in [
+        vec!["--from", "human"],
+        vec!["--from", "human", "--json"],
+        vec!["--from", "human", "--all"],
+        vec!["--types", "message"],
+    ] {
+        let cli = Cli::try_parse_from(
+            ["runner", "mission", "feed"]
+                .into_iter()
+                .chain(options.iter().copied()),
+        )
+        .unwrap();
+        let actual = postprocess_response(&cli, self::response(response.value.clone()).unwrap());
+        let expected = if options.contains(&"--all") || options.contains(&"--types") {
+            2
+        } else {
+            1
+        };
+        assert_eq!(actual.value["events"].as_array().unwrap().len(), expected);
+    }
     let statuses = filter_feed_response(
         &response,
         &FeedFilter::new(Some("session_status,inbox_read"), None, false).unwrap(),
@@ -1474,8 +1461,8 @@ fn ask_shorthand_and_human_alias_ask_the_person() {
         from: None,
     };
     assert_eq!(
-        ask_signal(&lead).unwrap(),
-        ("ask_human", json!({"prompt":"Ship?", "choices":[]}))
+        ask_payload(&lead).unwrap(),
+        json!({"prompt":"Ship?", "choices":[]})
     );
     let human = AskArgs {
         question: None,
@@ -1485,11 +1472,8 @@ fn ask_shorthand_and_human_alias_ask_the_person() {
         from: None,
     };
     assert_eq!(
-        ask_signal(&human).unwrap(),
-        (
-            "ask_human",
-            json!({"prompt": "Ship?", "choices": ["yes", "no"]})
-        )
+        ask_payload(&human).unwrap(),
+        json!({"prompt": "Ship?", "choices": ["yes", "no"]})
     );
 }
 
@@ -1504,17 +1488,17 @@ fn outside_identity_is_omitted_for_the_person_and_forwarded_for_a_handle() {
         "coder"
     );
     assert_eq!(
-        mission_signal_args("mission", "ask_lead", json!({}), Some("coder")),
+        mission_signal_args("mission", SignalKind::Ask, json!({}), Some("coder")),
         json!({
             "mission_id": "mission",
             "from": "coder",
-            "signal_type": "ask_lead",
+            "signal_type": "ask",
             "payload": {},
         })
     );
     assert!(mission_signal_args(
         "mission",
-        "human_response",
+        SignalKind::Respond,
         json!({"question_id": "q", "choice": "yes"}),
         None,
     )
@@ -2112,7 +2096,7 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             vec!["mission_list", "mission_signal"],
             json!({
                 "mission_id": MISSION_ID,
-                "signal_type": "human_response",
+                "signal_type": "respond",
                 "payload": {"question_id": "question", "choice": "yes"},
             }),
         ),
@@ -2129,7 +2113,7 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             vec!["mission_list", "mission_signal"],
             json!({
                 "mission_id": MISSION_ID,
-                "signal_type": "human_response",
+                "signal_type": "respond",
                 "payload": {"question_id": "question", "choice": "yes", "note": "Only on Friday"},
             }),
         ),
@@ -2273,25 +2257,6 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         ),
         (
             vec![
-                "signal",
-                "ask_human",
-                "--mission",
-                "01M",
-                "--as",
-                "coder",
-                "--payload",
-                "{}",
-            ],
-            vec!["mission_list", "mission_signal"],
-            json!({
-                "mission_id": MISSION_ID,
-                "signal_type": "ask_human",
-                "payload": {},
-                "from": "coder",
-            }),
-        ),
-        (
-            vec![
                 "ask",
                 "--human",
                 "Ship?",
@@ -2305,7 +2270,7 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             vec!["mission_list", "mission_signal"],
             json!({
                 "mission_id": MISSION_ID,
-                "signal_type": "ask_human",
+                "signal_type": "ask",
                 "payload": {"prompt": "Ship?", "choices": ["yes", "no"]},
                 "from": "coder",
             }),
@@ -2483,7 +2448,6 @@ fn every_command_leaf_parses_without_a_socket() {
         &["session", "restart", "01S"],
         &["msg", "post", "hello", "--mission", "01M"],
         &["msg", "read"],
-        &["signal", "ask_lead", "--mission", "01M"],
         &["ask", "question", "--mission", "01M", "--as", "coder"],
         &[
             "ask",
@@ -2507,7 +2471,7 @@ fn every_command_leaf_parses_without_a_socket() {
             Cli::try_parse_from(&argv).is_ok(),
             "failed to parse {argv:?}"
         );
-        let leaf_len = if matches!(args[0], "status" | "signal" | "ask" | "call") {
+        let leaf_len = if matches!(args[0], "status" | "ask" | "call") {
             1
         } else {
             2

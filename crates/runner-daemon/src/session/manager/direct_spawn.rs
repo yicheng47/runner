@@ -42,7 +42,7 @@ impl SessionManager {
     ///     `RUNNER_CREW_ID` env vars. The bundled `runner` CLI is also
     ///     deliberately NOT on PATH for direct chats: direct sessions
     ///     have no event log or crew/mission identity for the local
-    ///     `runner msg`, `runner signal`, and `runner ask` paths. Direct
+    ///     `runner msg`, and `runner ask` paths. Direct
     ///     chats are off-bus.
     ///   - `cwd` lives on the session row directly, since there's no
     ///     mission to inherit it from.

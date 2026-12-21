@@ -45,15 +45,15 @@ use crate::ops::project::ProjectScope;
 //
 // `mission_start` is the point where config crystallizes into runtime:
 // validate the crew has ≥1 slot, create the mission
-// row, create the mission directory, and emit the two opening events —
-// `mission_start` (system announces the run) and `mission_goal` (the
-// human's intent, shared in every member's first turn).
+// row, create the mission directory, and emit mission_start.
 
 use std::path::Path;
 
 use chrono::Utc;
 use runner_core::event_log::{self, EventLog};
-use runner_core::model::{EventDraft, EventKind, KnownSignalType, SignalType};
+use runner_core::model::{is_reserved_signal_sender, EventDraft, EventKind, SignalKind};
+#[cfg(test)]
+use runner_core::SignalType;
 use rusqlite::Connection;
 use ulid::Ulid as UlidGen;
 
@@ -84,15 +84,6 @@ fn new_id() -> String {
 
 fn now() -> Timestamp {
     Utc::now()
-}
-
-/// Full set of known signal types as `Vec<SignalType>`, the shape the
-/// router + launch-prompt composer take.
-pub(crate) fn all_known_signals() -> Vec<SignalType> {
-    KnownSignalType::ALL
-        .iter()
-        .map(|k| SignalType::new(k.as_str()))
-        .collect()
 }
 
 pub fn list(conn: &Connection, crew_id: Option<&str>) -> Result<Vec<Mission>> {
@@ -384,10 +375,6 @@ fn register_mission_in_db(
 
     roster::write(&mission_dir, &roster::snapshot(crew.as_ref(), &slots))?;
 
-    // The mission states its own goal.
-    let goal_text = input.goal_override.clone().unwrap_or_default();
-
-    // Open the event log and emit the two opening events.
     let log = EventLog::open(&mission_dir)?;
     let mut start_payload = serde_json::json!({
         "title": title,
@@ -403,27 +390,17 @@ fn register_mission_in_db(
         kind: EventKind::Signal,
         from: "system".into(),
         to: Default::default(),
-        signal_type: Some(SignalType::new("mission_start")),
+        signal_type: Some(SignalKind::MissionStart.into()),
         payload: start_payload,
     })?;
-    log.append(EventDraft {
-        crew_id: input.crew_id.clone(),
-        mission_id: id.clone(),
-        kind: EventKind::Signal,
-        from: "human".into(),
-        to: Default::default(),
-        signal_type: Some(SignalType::new("mission_goal")),
-        payload: serde_json::json!({ "text": goal_text }),
-    })?;
-
     // All log writes succeeded — commit the DB row so the mission becomes
     // visible to list/get only after its startup events are durable.
     crate::db::mark_onboarding_completed_conn(&tx)?;
     let mission = get(&tx, &id)?;
     tx.commit()?;
     Ok(StartMissionOutput {
+        goal: mission.goal_override.clone().unwrap_or_default(),
         mission,
-        goal: goal_text,
     })
 }
 
@@ -469,7 +446,7 @@ pub fn stop(conn: &mut Connection, app_data_dir: &Path, id: &str) -> Result<Miss
             kind: EventKind::Signal,
             from: "system".into(),
             to: Default::default(),
-            signal_type: Some(SignalType::new("mission_stopped")),
+            signal_type: Some(SignalKind::MissionStopped.into()),
             payload: serde_json::json!({}),
         })?;
     }
@@ -542,55 +519,32 @@ pub async fn mission_signal_impl(
     state: &AppCore,
     input: PostSignalInput,
 ) -> Result<runner_core::model::Event> {
-    if input.signal_type == "ask_lead" {
-        return Err(Error::msg(runner_core::model::ASK_LEAD_REMOVED_HINT));
-    }
-    let (mission, from, roster_handles) = {
+    let kind = match (
+        input.from.as_deref(),
+        SignalKind::from_name(&input.signal_type),
+    ) {
+        (Some(handle), Some(SignalKind::Ask)) if !is_reserved_signal_sender(handle) => {
+            SignalKind::Ask
+        }
+        (None, Some(SignalKind::Respond)) => SignalKind::Respond,
+        _ => {
+            return Err(Error::msg(format!(
+                "signal_type {:?} is not allowed for this sender",
+                input.signal_type
+            )))
+        }
+    };
+    let (mission, roster) = {
         let conn = state.db.get()?;
         let mission = get(&conn, &input.mission_id)?;
-        validate_roster_handle(&conn, &state.app_data_dir, &mission, input.from.as_deref())?;
-        let from = if let Some(from) = input.from.as_deref() {
-            let Some(signal_type) = KnownSignalType::from_name(&input.signal_type) else {
-                return Err(Error::msg(format!(
-                    "unknown signal_type {:?}",
-                    input.signal_type
-                )));
-            };
-            if matches!(
-                signal_type,
-                KnownSignalType::HumanSaid
-                    | KnownSignalType::HumanResponse
-                    | KnownSignalType::HumanQuestion
-                    | KnownSignalType::MissionGoal
-            ) {
-                return Err(Error::msg(format!(
-                    "signal_type {:?} is reserved for the person or Runner",
-                    input.signal_type
-                )));
-            }
-            from.to_owned()
-        } else {
-            if !matches!(input.signal_type.as_str(), "human_said" | "human_response") {
-                return Err(Error::msg(format!(
-                    "signal_type {:?} is not allowed without --as <handle>",
-                    input.signal_type
-                )));
-            }
-            "human".to_owned()
-        };
-        let roster_handles = if input.signal_type == "human_said" {
-            Some(
-                roster::load(&conn, &state.app_data_dir, &mission)?
-                    .slots
-                    .into_iter()
-                    .map(|member| member.slot.slot_handle)
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            None
-        };
-        (mission, from, roster_handles)
+        let roster = roster::load(&conn, &state.app_data_dir, &mission)?.slots;
+        (mission, roster)
     };
+    if let Some(from) = &input.from {
+        if !roster.iter().any(|member| member.slot.slot_handle == *from) {
+            return Err(Error::msg(format!("@{from} is not in the mission roster")));
+        }
+    }
     if !matches!(mission.status, MissionStatus::Running) {
         return Err(Error::msg(format!(
             "mission {} is not running (status = {:?}); cannot post signals",
@@ -599,63 +553,38 @@ pub async fn mission_signal_impl(
     }
 
     let mut payload = input.payload;
-    if let Some(handles) = roster_handles {
-        let explicit: runner_core::Recipients = serde_json::from_value(payload["target"].clone())?;
-        let resolved = runner_core::addressing::resolve(
-            payload["text"].as_str().unwrap_or_default(),
-            explicit.as_slice(),
-            &handles,
-        )?;
-        let object = payload
-            .as_object_mut()
-            .ok_or_else(|| Error::msg("person signal payload must be an object"))?;
-        object.insert("target".into(), serde_json::to_value(resolved.recipients)?);
-    }
-
     let mission_dir =
         event_log::mission_dir(&state.app_data_dir, mission.crew_id.as_deref(), &mission.id);
     let log = EventLog::open(&mission_dir)?;
-    if input.signal_type == "human_response" && from == "human" {
+    if kind == SignalKind::Respond {
         let question_id = payload["question_id"]
             .as_str()
-            .ok_or_else(|| Error::msg("human_response requires payload.question_id"))?;
-        let question_id = resolve_pending_question(&log, question_id)?;
-        payload["question_id"] = question_id.into();
+            .ok_or_else(|| Error::msg("respond requires payload.question_id"))?;
+        resolve_pending_question(
+            &log,
+            roster.into_iter().map(|member| member.slot.slot_handle),
+            question_id,
+        )?;
+        payload["delivery"] = "inbox".into();
     }
-    if matches!(input.signal_type.as_str(), "human_said" | "human_response") {
-        let object = payload
-            .as_object_mut()
-            .ok_or_else(|| Error::msg("person signal payload must be an object"))?;
-        object.insert("delivery".into(), "inbox".into());
-    }
-    let event = log.append(EventDraft {
-        crew_id: mission.crew_id.clone(),
-        mission_id: mission.id.clone(),
-        kind: EventKind::Signal,
-        from,
-        to: Default::default(),
-        signal_type: Some(SignalType::new(input.signal_type)),
+    Ok(log.append(EventDraft::signal(
+        mission.crew_id.as_deref(),
+        mission.id,
+        input.from.unwrap_or_else(|| "human".into()),
+        kind,
         payload,
-    })?;
-    Ok(event)
+    ))?)
 }
 
-/// The router delivers an answer only to a pending `human_question` card,
-/// and drops any other ID with a feed warning. A member's `ask_human`
-/// event precedes its card in the feed, so its ID names that card too.
-fn resolve_pending_question(log: &EventLog, question_id: &str) -> Result<String> {
-    let (entries, _skipped) = log.read_from_lossy(0)?;
-    let pending = crate::router::pending_asks(&entries);
+fn resolve_pending_question(
+    log: &EventLog,
+    roster: impl IntoIterator<Item = String>,
+    question_id: &str,
+) -> Result<()> {
+    let (entries, _) = log.read_from_lossy(0)?;
+    let pending = crate::router::pending_asks(&entries, roster);
     if pending.contains_key(question_id) {
-        return Ok(question_id.to_owned());
-    }
-    let card = entries.iter().map(|entry| &entry.event).find(|event| {
-        event.signal_type.as_ref().map(SignalType::as_str) == Some("human_question")
-            && event.payload["triggered_by"].as_str() == Some(question_id)
-            && pending.contains_key(&event.id)
-    });
-    if let Some(card) = card {
-        return Ok(card.id.clone());
+        return Ok(());
     }
     let mut ids = pending.into_keys().collect::<Vec<_>>();
     ids.sort();
@@ -874,7 +803,7 @@ pub async fn mission_start_impl_with_size(
         out.mission.title,
     );
 
-    // Mission row + opening events are durable. Now spawn one PTY per
+    // Mission row and opening event are durable. Now spawn one PTY per
     // slot. This loop is **all-or-nothing**: if any spawn fails we kill
     // the sessions we already created, flip the mission to `aborted`,
     // and return the error. Without this the caller could see "err"
@@ -897,8 +826,6 @@ pub async fn mission_start_impl_with_size(
         out.mission.crew_id.as_deref(),
         &out.mission.id,
     );
-    let log_arc = crate::router::open_log_for_mission(&mission_dir)?;
-    let mission_goal = crate::router::LaunchInputs::latest_mission_goal_text(&log_arc);
     let mut prompt_plans = Vec::with_capacity(roster.len());
     let mut roster_targets_updated = false;
     // Reuse pre-resolved targets and verify any newly observed runtime before
@@ -967,7 +894,7 @@ pub async fn mission_start_impl_with_size(
             &member.role,
             &member.slot,
             loaded.file.crew_addendum.as_deref(),
-            Some(&mission_goal),
+            out.mission.goal_override.as_deref(),
         ) {
             Ok(mut plan) => {
                 plan.wsl_deadline = slot_target.is_wsl().then_some(launch_deadline);
@@ -1207,7 +1134,6 @@ fn mount_mission_router(state: &AppCore, mission: &Mission, mount: Mount<'_>) ->
     let crew_name = loaded.file.crew_name;
     let crew_addendum = loaded.file.crew_addendum;
     let roster = loaded.slots;
-    let allowed_signals = all_known_signals();
     let session_pairs: Vec<(String, String)> = if let Mount::Fresh(pending) = mount {
         pending.to_vec()
     } else {
@@ -1234,7 +1160,6 @@ fn mount_mission_router(state: &AppCore, mission: &Mission, mount: Mount<'_>) ->
         mission.crew_id.clone(),
         crew_name,
         &roster,
-        allowed_signals,
         crew_addendum,
         Arc::clone(&log_arc),
         injector,
@@ -1725,7 +1650,7 @@ pub async fn mission_unarchive_impl(
                 mission.crew_id.as_deref(),
                 &id,
                 "system",
-                SignalType::new("mission_reopened"),
+                SignalKind::MissionReopened,
                 serde_json::json!({}),
             ))?;
         }
@@ -1856,14 +1781,6 @@ pub fn mission_get(state: &AppCore, id: &str) -> Result<Mission> {
     get(&conn, id)
 }
 
-/// Count `human_question` events in `mission_dir`'s log that have not yet
-/// been answered by a `human_response` referencing them. The router's
-/// in-memory `pending_asks` map is the live source of truth for mounted
-/// missions; this helper covers the cold path: a mission whose router
-/// isn't registered (post-restart, before the user reopens the workspace,
-/// or any mission still flagged `running` in the DB without a live
-/// process behind it). Without it, `mission_list_summary` would silently
-/// drop the pending-ask flag for orphaned running rows.
 fn count_pending_asks_from_log(mission_dir: &Path) -> usize {
     let log = match EventLog::open(mission_dir) {
         Ok(l) => l,
@@ -1873,7 +1790,15 @@ fn count_pending_asks_from_log(mission_dir: &Path) -> usize {
         Ok((entries, _skipped)) => entries,
         Err(_) => return 0,
     };
-    crate::router::pending_asks(&entries).len()
+    let handles = std::fs::read(mission_dir.join("roster.json"))
+        .ok()
+        .and_then(|bytes| {
+            serde_json::from_slice::<runner_core::mission_roster::MissionRoster>(&bytes).ok()
+        })
+        .into_iter()
+        .flat_map(|roster| roster.slots)
+        .map(|slot| slot.handle);
+    crate::router::pending_asks(&entries, handles).len()
 }
 
 fn latest_session_statuses_from_log(

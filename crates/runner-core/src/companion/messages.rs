@@ -471,6 +471,8 @@ pub struct StatusPush {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedPage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     pub entries: Vec<FeedEntry>,
     pub before: Option<String>,
 }
@@ -511,6 +513,8 @@ pub enum FeedContent {
         choices: Option<Vec<String>>,
     },
     Answer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
         question: String,
         text: String,
     },

@@ -59,9 +59,10 @@ impl MissionWorkspace {
                     return;
                 };
                 let refresh_roster = appended.from == "human"
-                    && appended.signal_type.as_ref().is_some_and(|kind| {
-                        matches!(kind.as_str(), "role_joined" | "role_removed")
-                    });
+                    && matches!(
+                        appended.signal_kind(),
+                        Some(SignalKind::RoleJoined | SignalKind::RoleRemoved)
+                    );
                 if self.append_event(appended) {
                     if refresh_roster {
                         self.refresh_open_mission(window, cx);
@@ -351,9 +352,19 @@ impl MissionWorkspace {
                                 .filter(|session| !previous_ids.contains(&session.session.id))
                                 .map(|session| session.session.id.clone()),
                         );
+                        let rebuild = this.mission.as_ref().map(|m| &m.goal_override)
+                            != Some(&mission.goal_override)
+                            || this
+                                .roster
+                                .iter()
+                                .map(|s| &s.slot.slot_handle)
+                                .ne(roster.iter().map(|s| &s.slot.slot_handle));
                         this.mission = Some(mission);
                         this.sessions = sessions;
                         this.roster = roster;
+                        if rebuild {
+                            this.rebuild_event_projection();
+                        }
                         let drawer_ids = this
                             .layout
                             .drawer

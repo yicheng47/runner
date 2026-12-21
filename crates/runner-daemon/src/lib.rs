@@ -71,12 +71,10 @@ pub struct AppCore {
     pub telemetry: Arc<telemetry::TelemetryService>,
     pub claude_accounts: Arc<runtimes::claude_code::accounts::AccountService>,
     /// Live per-mission event-bus watchers. Mounted by `mission_start` once
-    /// the opening events are durable; unmounted by `mission_stop` and on
+    /// the opening event is durable; unmounted by `mission_stop` and on
     /// any rollback path.
     pub buses: Arc<event_bus::BusRegistry>,
-    /// Live per-mission signal routers. Mounted alongside the bus so the
-    /// router observes the bootstrap `mission_goal` event during initial
-    /// replay and pushes the launch prompt into the lead's stdin.
+    /// Live per-mission signal routers mounted alongside the bus.
     pub routers: Arc<router::RouterRegistry>,
     /// Most recent mission-pane grid measured by the frontend. Backend-only
     /// mission starts use it when their caller cannot provide a size.

@@ -6,16 +6,16 @@ pub(super) async fn run_ask(
     context: &BusContext,
 ) -> Result<ToolResponse, CliError> {
     let mission_id = resolve_scoped_mission(client, args.mission.as_deref(), context).await?;
-    let (signal_type, payload) = ask_signal(args)?;
+    let payload = ask_payload(args)?;
     call(
         client,
         "mission_signal",
-        mission_signal_args(&mission_id, signal_type, payload, args.from.as_deref()),
+        mission_signal_args(&mission_id, SignalKind::Ask, payload, args.from.as_deref()),
     )
     .await
 }
 
-pub(super) fn ask_signal(args: &AskArgs) -> Result<(&'static str, Value), CliError> {
+pub(super) fn ask_payload(args: &AskArgs) -> Result<Value, CliError> {
     let prompt = args
         .question
         .as_ref()
@@ -32,5 +32,5 @@ pub(super) fn ask_signal(args: &AskArgs) -> Result<(&'static str, Value), CliErr
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    Ok(("ask_human", json!({"prompt": prompt, "choices": choices})))
+    Ok(json!({"prompt": prompt, "choices": choices}))
 }

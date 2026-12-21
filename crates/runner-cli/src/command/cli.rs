@@ -98,20 +98,6 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: MsgCommand,
     },
-    /// Emit a typed signal.
-    Signal {
-        /// Signal type from the Runner coordination protocol.
-        r#type: String,
-        /// JSON object carried by the signal.
-        #[arg(long)]
-        payload: Option<String>,
-        /// Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission.
-        #[arg(long)]
-        mission: Option<String>,
-        /// Attribute the signal to this roster handle.
-        #[arg(long = "as")]
-        from: Option<String>,
-    },
     /// Ask the person at the app.
     Ask(AskArgs),
     /// Call any registered socket tool.
@@ -513,6 +499,8 @@ pub(super) enum MissionCommand {
     /// Remove a mission's link to its chat.
     Unlink { mission: String },
     /// Print a window from the mission event feed.
+    ///
+    /// Hides routine session_status, inbox_read and answer copies by default, including with --from or --watch. Unfiltered one-shot --json returns raw events.
     Feed {
         mission: Option<String>,
         /// Watch pushed events until the mission ends or all its sessions exit.
@@ -533,7 +521,7 @@ pub(super) enum MissionCommand {
         /// Include only events from this handle.
         #[arg(long)]
         from: Option<String>,
-        /// Include session_status and inbox_read noise.
+        /// Include routine session_status, inbox_read and answer copies.
         #[arg(long)]
         all: bool,
     },

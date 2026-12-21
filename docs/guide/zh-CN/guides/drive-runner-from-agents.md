@@ -68,17 +68,19 @@ runner mission wait <mission-id> --json --timeout 30m
 ```sh
 runner mission show <mission-id> --json
 runner msg post --mission <mission-id> --to coder "Keep the change limited to the parser."
-runner mission answer <mission-id> <question-id> <choice>
-runner mission answer <mission-id> <question-id> <choice> --note "Only after the migration lands."
+runner mission answer <mission-id> <ask-id> <choice>
+runner mission answer <mission-id> <ask-id> <choice> --note "Only after the migration lands."
 runner mission stop <mission-id>
 runner mission archive <mission-id>
 ```
 
-`mission answer` 接受 `mission show` 列出的待回答问题 ID，也接受消息流中该成员 `ask_human` 事件的 ID。其他 ID（包括已回答问题的 ID）会被拒绝，并列出待回答问题的 ID，因此回答不会被静默丢弃。
+从 `runner mission show <mission-id>` 或 `runner mission feed <mission-id> --json` 获取待回答问题的 `ask` 事件 ID。在任务外运行 `mission answer`。在成员会话中运行该命令会以退出码 2 退出。如果 ID 不存在或问题已经回答，Runner 会拒绝操作并列出待回答问题的 ID。
 
-如果回答需要附带选项无法表达的条件，请添加 `--note <text>` 或 `--note-file <path>`（`-` 表示从标准输入读取）。提问的成员会在同一条收件箱消息中收到选项和备注。空白备注会被拒绝。备注只发送给提问的成员：应用的任务消息流只显示所选选项。
+如果回答需要附带选项无法表达的条件，请添加 `--note <text>` 或 `--note-file <path>`（`-` 表示从标准输入读取）。提问的成员会在同一条收件箱消息中收到选项和备注。空白备注会被拒绝。所有能查看消息流的人都会看到“选项 — 备注”。
 
-在任务内，成员可以使用 `runner msg post --to reviewer "Ready for review"` 和 `runner msg read`，无需任务 ID。在任务内，`msg post`、`signal` 和 `ask` 只作用于调用者所在的任务；传入其他任务的 `--mission` 会被拒绝。任务外的写操作需要 `--mission`。外部调用者未使用 `--as` 时以操作者身份发言；不要用 `--as` 冒充其他成员。
+成员在自己的任务内使用 `runner msg post --to reviewer "Ready for review"`、`runner msg read` 和 `runner ask "Proceed?" --choices "yes,no"`。跨任务写入会被拒绝。上下文压缩后，用 `runner mission show` 查看任务目标。如果恢复的会话早于改用 `ask` 事件的版本，请用 `runner ask` 重新提出尚未回答的问题。在任务外，`runner msg post --mission <mission-id>` 默认以操作者身份发言，除非指定了 `--as`。`runner ask --mission <mission-id> --as <handle> "Proceed?"` 会返回问题 ID。只使用自己持有的代号。
+
+纯文本消息流和 `--watch` 默认隐藏常规状态事件、已读回执和回答的收件箱副本，即使指定了 `--from` 也一样。用 `--all` 查看这些事件，或用 `--types message` 查看全部消息。未指定筛选条件的单次 `--json` 查询返回原始事件。`--watch --json` 保留默认筛选规则，并分别输出 `payload.choice`、`payload.note` 和 `next_offset` 字段。
 
 向本机任务分享证据时，可按所需顺序重复使用 `--image` 和 `--file`。以下命令在任务内运行。
 

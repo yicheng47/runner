@@ -7,7 +7,7 @@ use runner_core::{
     mission_roster::RosterSlot,
     protocol::mission::{MissionAddRoleInput, MissionRoleChange},
     slot_handle::{slot_handle_error, suggest_slot_handle},
-    EventDraft, EventKind, EventLog, SignalType,
+    EventDraft, EventLog, SignalKind,
 };
 
 use crate::{
@@ -57,14 +57,9 @@ pub fn removed_handles(log: &EventLog) -> Result<HashSet<String>> {
         .into_iter()
         .filter_map(|entry| {
             let event = entry.event;
-            (event.kind == EventKind::Signal
-                && event.from == "human"
-                && event
-                    .signal_type
-                    .as_ref()
-                    .is_some_and(|kind| kind.as_str() == "role_removed"))
-            .then(|| event.payload["handle"].as_str().map(str::to_owned))
-            .flatten()
+            (event.from == "human" && event.signal_kind() == Some(SignalKind::RoleRemoved))
+                .then(|| event.payload["handle"].as_str().map(str::to_owned))
+                .flatten()
         })
         .collect())
 }
@@ -96,7 +91,7 @@ fn leave(
     slot_id: &str,
     crew_id: Option<&str>,
 ) -> Result<()> {
-    log.append(EventDraft::signal(crew_id, &change.mission_id, "human", SignalType::new("role_removed"),
+    log.append(EventDraft::signal(crew_id, &change.mission_id, "human", SignalKind::RoleRemoved,
         serde_json::json!({"handle": change.handle, "slot_id": slot_id, "session_id": change.session_id})))?;
     Ok(())
 }
@@ -217,7 +212,6 @@ fn add_checked(
             .wsl
             .verify_interop_with_deadline(distro, user, &sidecar_windows, launch_deadline)?;
     }
-    let mission_goal = crate::router::LaunchInputs::latest_mission_goal_text(&log);
     let mut prompt_plan = state
         .sessions
         .plan_fresh_member_prompt(
@@ -225,7 +219,7 @@ fn add_checked(
             &member.role,
             &member.slot,
             loaded.file.crew_addendum.as_deref(),
-            Some(&mission_goal),
+            mission.goal_override.as_deref(),
         )
         .map_err(|error| {
             if error.to_string().contains("exceeds the") {
@@ -268,7 +262,7 @@ fn add_checked(
         session_id: pending.session_id.clone(),
     };
     let definition = &pending.launch_definition;
-    let joined = log.append(EventDraft::signal(mission.crew_id.as_deref(), &mission.id, "human", SignalType::new("role_joined"),
+    let joined = log.append(EventDraft::signal(mission.crew_id.as_deref(), &mission.id, "human", SignalKind::RoleJoined,
         serde_json::json!({"handle": change.handle, "slot_id": member.slot.id, "session_id": change.session_id,
             "role_id": member.role.id, "lead": false, "runtime": member.slot.runtime_override.as_deref().unwrap_or(&member.role.runtime),
             "model": definition.model, "effort": definition.effort, "speed": definition.codex_speed})));

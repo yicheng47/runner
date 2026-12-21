@@ -85,7 +85,7 @@ impl ForwarderEmitCtx {
             self.crew_id.as_deref(),
             self.mission_id.clone(),
             self.handle.clone(),
-            SignalType::new("session_status"),
+            runner_core::SignalKind::SessionStatus,
             serde_json::json!({ "state": state_str, "source": source, "status": status }),
         )
     }
@@ -143,7 +143,7 @@ impl ForwarderEmitCtx {
             self.crew_id.as_deref(),
             self.mission_id.clone(),
             "router",
-            SignalType::new("mission_warning"),
+            runner_core::SignalKind::MissionWarning,
             serde_json::json!({ "message": message }),
         );
         match self.event_log.try_append(draft.clone()) {

@@ -33,7 +33,9 @@ use rusqlite::params;
 use serde::Serialize;
 
 use runner_core::event_log::{EventLog, TryAppendError};
-use runner_core::model::{EventDraft, SignalType};
+use runner_core::model::EventDraft;
+#[cfg(test)]
+use runner_core::SignalType;
 
 use crate::db::DbPool;
 use crate::error::{Error, Result};

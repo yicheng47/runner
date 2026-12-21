@@ -20,7 +20,6 @@ USAGE
   runner chat start
   runner session list|capture|send|send-key|show|stop|archive|resume|restart
   runner msg post|read
-  runner signal <type>
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
   runner call <tool> [<json>]
 
@@ -29,7 +28,7 @@ OUTPUT
   -q       print only result ids
 
 CONTEXT
-  Inside a mission, msg post/read, signal, and ask apply only to the caller's own mission
+  Inside a mission, msg post/read and ask apply only to the caller's own mission
   and use the event log directly; --mission naming another mission is refused.
   msg read optionally queries the existing daemon for a read cursor; offline reads still work.
   Outside, mission-scoped writes require --mission; --as names a roster handle.
@@ -42,8 +41,8 @@ RESERVED FOR #562
 
 #[cfg(test)]
 pub const AGENT_TOP_LEVEL_COMMANDS: &[&str] = &[
-    "status", "project", "worktree", "role", "crew", "mission", "chat", "session", "msg", "signal",
-    "ask", "call", "help", "daemon",
+    "status", "project", "worktree", "role", "crew", "mission", "chat", "session", "msg", "ask",
+    "call", "help", "daemon",
 ];
 
 pub const AGENT_GUIDE: &str = r#"runner — version-matched guide for agents
@@ -59,7 +58,6 @@ DISCOVER
   runner session --help
   runner daemon --help
   runner msg --help
-  runner signal --help
   runner ask --help
   runner call --help
   runner help
@@ -186,8 +184,9 @@ OUTSIDE RUNNER
 
 IDENTITY
   Inside a mission, mission commands carry the caller's own handle.
-  Inside a mission, msg post, signal, and ask apply only to your own mission; passing --mission
+  Inside a mission, msg post and ask apply only to your own mission; passing --mission
   for another mission is refused — ask the person instead.
+  Only callers outside a mission can use runner mission answer. Use the ask event ID.
   Outside a mission, --as <handle> names a roster slot and is refused if that handle is not in the roster.
   Outside a mission with no --as, the caller is the person at the app.
   Do not use --as to speak as another agent's slot; it exists for a slot you hold.
@@ -258,7 +257,7 @@ mod tests {
         assert!(AGENT_GUIDE
             .contains("runner msg post --mission \"$mission\" --to <handle> \"message\""));
         assert!(AGENT_GUIDE.contains(
-            "Inside a mission, msg post, signal, and ask apply only to your own mission; passing --mission\n  for another mission is refused"
+            "Inside a mission, msg post and ask apply only to your own mission; passing --mission\n  for another mission is refused"
         ));
         assert!(!AGENT_GUIDE.contains("--as <roster_handle>"));
     }

@@ -1339,7 +1339,7 @@ mod tests {
         );
         crate::ops::mission::roster::write(&mission_dir, &roster).unwrap();
         let log = runner_core::event_log::EventLog::open(&mission_dir).unwrap();
-        let ask = log.append(runner_core::model::EventDraft::signal(Some("crew"), "mission", "human", "human_question", serde_json::json!({"prompt":"Proceed?","choices":["yes","no"],"on_behalf_of":"coder"}))).unwrap();
+        let ask = log.append(runner_core::model::EventDraft::signal(Some("crew"), "mission", "coder", "ask", serde_json::json!({"prompt":"Proceed?","choices":["yes","no"],"on_behalf_of":"coder"}))).unwrap();
         drop(conn);
         let overview = overview(&core).unwrap();
         assert_eq!(overview.missions.len(), 1);
@@ -2021,6 +2021,193 @@ mod tests {
     }
 
     #[test]
+    fn feed_and_status_validate_asks_against_full_history_and_recovered_roster() {
+        use crate::ops::mission::{mission_signal_impl, roster};
+        use runner_core::{EventDraft, EventLog};
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+        let dir = seed_cached_mission_fixture(&core, "m", "c", "agent");
+        let log = EventLog::open(&dir).unwrap();
+        let backend = DaemonCore::new(Arc::downgrade(&core));
+        let status =
+            || assert_cached_matches_fresh_mission_status(&core, "m", backend.mission_logs());
+        let signal = |from: &str, kind: &str, payload| {
+            log.append(EventDraft::signal(Some("c"), "m", from, kind, payload))
+                .unwrap()
+                .id
+        };
+        let ask = |from: &str| signal(from, "ask", json!({"prompt":"Go?","question_id":"spoof"}));
+        let coder = ask("coder");
+        assert_eq!(status().pending_ask_count, 1);
+        let mission = status().mission;
+        let mut file = roster::load(&core.db.get().unwrap(), &core.app_data_dir, &mission)
+            .unwrap()
+            .file;
+        file.slots[0].handle = "router".into();
+        roster::write(&dir, &file).unwrap();
+        let router = ask("router");
+        assert_eq!(status().pending_ask_count, 0);
+        file.slots[0].handle = "coder".into();
+        roster::write(&dir, &file).unwrap();
+        assert_eq!(status().pending_ask_count, 1);
+        std::fs::remove_file(dir.join("roster.json")).unwrap();
+        assert_eq!(status().pending_ask_count, 1);
+        assert!(dir.join("roster.json").exists());
+
+        let removed = ask("removed");
+        let early = ask("new");
+        signal("human", "role_joined", json!({"handle":"new"}));
+        let valid = ask("new");
+        let unknown = ask("other");
+        let forged = signal(
+            "coder",
+            "respond",
+            json!({"question_id":valid,"choice":"no"}),
+        );
+        for _ in 8..500 {
+            signal("coder", "inbox_read", json!({}));
+        }
+        signal("human", "role_removed", json!({"handle":"removed"}));
+        signal("human", "role_removed", json!({"handle":"new"}));
+        let late = ask("new");
+        let first = backend.updates("m", 0).unwrap();
+        assert!(first.more);
+        let mut updates = first.entries;
+        updates.extend(backend.updates("m", first.cursor).unwrap().entries);
+        assert_eq!(status().pending_ask_count, 3);
+        let respond = |id: &str| {
+            crate::daemon::block_on(mission_signal_impl(
+                &core,
+                runner_core::protocol::PostSignalInput {
+                    mission_id: "m".into(),
+                    from: None,
+                    signal_type: "respond".into(),
+                    payload: json!({"question_id":id,"choice":"yes","note":" Friday "}),
+                },
+            ))
+        };
+        for id in [&early, &late, &unknown, &router] {
+            assert!(respond(id).is_err());
+        }
+        let response = respond(&valid).unwrap();
+        assert_eq!(status().pending_ask_count, 2);
+        let mut copy = EventDraft::message(Some("c"), "m", "human", Some("new".into()), "answer");
+        copy.payload["question_id"] = valid.clone().into();
+        let copy = log.append(copy).unwrap().id;
+        signal("coder", "session_status", json!({"state":"idle"}));
+        let page = backend
+            .feed_page(FeedRequest {
+                id: 1,
+                mission: "m".into(),
+                limit: 500,
+                before: None,
+            })
+            .unwrap();
+        for entries in [&updates, &page.entries] {
+            let row = |id: &str| entries.iter().find(|row| row.id == id).unwrap();
+            for id in [&early, &late, &unknown, &router, &forged] {
+                assert!(matches!(row(id).content, FeedContent::Signal { .. }));
+            }
+            for (id, from) in [(&coder, "coder"), (&removed, "removed"), (&valid, "new")] {
+                assert_eq!(row(id).from, from);
+                assert!(
+                    matches!(&row(id).content, FeedContent::Ask { question, .. } if question == id)
+                );
+            }
+            assert!(entries.iter().all(|entry| {
+                entry.id != copy
+                    && !matches!(&entry.content, FeedContent::Signal { signal, .. }
+                    if signal == "session_status" || signal == "inbox_read")
+            }));
+        }
+        assert!(
+            matches!(&page.entries[0].content, FeedContent::Answer { note: Some(note), text, .. }
+            if note == "Friday" && text == "yes")
+        );
+        assert_eq!(page.entries[0].id, response.id);
+    }
+
+    #[test]
+    fn feed_goal_cost_includes_escaping_and_preserves_paging_progress() {
+        use runner_core::{EventDraft, EventLog};
+        let temp = tempfile::tempdir().unwrap();
+        let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+        let dir = seed_cached_mission_fixture(&core, "m", "c", "agent");
+        let log = EventLog::open(&dir).unwrap();
+        let backend = DaemonCore::new(Arc::downgrade(&core));
+        let page = |before| {
+            backend
+                .feed_page(FeedRequest {
+                    id: 1,
+                    mission: "m".into(),
+                    limit: 500,
+                    before,
+                })
+                .unwrap()
+        };
+        let set = |text: &str| {
+            core.db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET goal_override = ?1 WHERE id='m'",
+                    [text],
+                )
+                .unwrap()
+        };
+        assert!(page(None).goal.is_none());
+        set("  \n");
+        assert!(page(None).goal.is_none());
+        let goal = "\u{1}".repeat(8192);
+        set(&goal);
+        let ids = [10_000, 10_000, 10_000, 18_000].map(|size| {
+            log.append(EventDraft::message(
+                Some("c"),
+                "m",
+                "coder",
+                None,
+                "x".repeat(size),
+            ))
+            .unwrap()
+            .id
+        });
+        let mut next = page(None);
+        assert_eq!(next.goal.as_ref(), Some(&goal));
+        assert_eq!(next.before.as_ref(), Some(&ids[2]));
+        assert_eq!(next.entries.len(), 2);
+        assert!(matches!(
+            next.entries[1].content,
+            FeedContent::Message { .. }
+        ));
+        assert!(
+            matches!(&next.entries[0].content, FeedContent::Signal { signal, .. } if signal == "feedEntryTooLarge")
+        );
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(serde_json::to_vec(&next).unwrap().len() <= 64 * 1024);
+            assert!(!next.entries.is_empty());
+            seen.extend(next.entries.into_iter().map(|e| e.id));
+            let Some(before) = next.before else {
+                break;
+            };
+            next = page(Some(before));
+            assert!(next.goal.is_none());
+        }
+        assert_eq!(pages, 2);
+        seen.reverse();
+        assert_eq!(seen, ids);
+
+        set(&goal.repeat(2));
+        let historical = page(None);
+        assert!(historical.goal.is_none());
+        assert_eq!(historical.entries.len(), ids.len());
+        assert!(serde_json::to_vec(&historical).unwrap().len() <= 64 * 1024);
+    }
+
+    #[test]
     fn mission_log_cache_rebuilds_10002_events_with_zero_opens_and_field_parity() {
         let temp = tempfile::tempdir().unwrap();
         let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
@@ -2084,23 +2271,13 @@ mod tests {
             serde_json::json!({"text": "big mission"}),
         ))
         .unwrap();
-        let answered_ask = log
-            .append(runner_core::model::EventDraft::signal(
-                Some("crew-rich"),
-                "m-rich",
-                "coder",
-                "ask_human",
-                serde_json::json!({"prompt": "answered?"}),
-            ))
-            .unwrap();
         let answered_q = log
             .append(runner_core::model::EventDraft::signal(
                 Some("crew-rich"),
                 "m-rich",
-                "router",
-                "human_question",
+                "coder",
+                "ask",
                 serde_json::json!({
-                    "triggered_by": answered_ask.id,
                     "prompt": "answered?",
                     "choices": ["yes", "no"],
                     "on_behalf_of": "coder"
@@ -2111,26 +2288,16 @@ mod tests {
             Some("crew-rich"),
             "m-rich",
             "human",
-            "human_response",
+            "respond",
             serde_json::json!({"question_id": answered_q.id, "choice": "yes"}),
         ))
         .unwrap();
-        let pending_ask = log
-            .append(runner_core::model::EventDraft::signal(
-                Some("crew-rich"),
-                "m-rich",
-                "coder",
-                "ask_human",
-                serde_json::json!({"prompt": "ship?"}),
-            ))
-            .unwrap();
         log.append(runner_core::model::EventDraft::signal(
             Some("crew-rich"),
             "m-rich",
-            "router",
-            "human_question",
+            "coder",
+            "ask",
             serde_json::json!({
-                "triggered_by": pending_ask.id,
                 "prompt": "ship?",
                 "choices": ["yes", "no"],
                 "on_behalf_of": "coder"
@@ -2175,7 +2342,7 @@ mod tests {
             Some("crew-rich"),
             "m-rich",
             "coder",
-            crate::router::SESSION_INTERRUPTED,
+            runner_core::SignalKind::SessionInterrupted.as_str(),
             serde_json::json!({"at": now.to_rfc3339()}),
         ))
         .unwrap();
@@ -2362,22 +2529,7 @@ mod tests {
         assert_eq!(snap.last_event_id.as_deref(), Some(post_ev.id.as_str()));
         while opens.try_recv().is_ok() {}
 
-        let ask_id = ulid::Ulid::new().to_string();
         let q_id = ulid::Ulid::new().to_string();
-        append_event_line(
-            &events_path,
-            &runner_core::model::Event {
-                id: ask_id.clone(),
-                ts: now,
-                crew_id: Some("crew1".into()),
-                mission_id: "m1".into(),
-                kind: runner_core::model::EventKind::Signal,
-                from: "coder".into(),
-                to: runner_core::model::Recipients::default(),
-                signal_type: Some(runner_core::model::SignalType::new("ask_human")),
-                payload: serde_json::json!({"prompt": "continue?"}),
-            },
-        );
         append_event_line(
             &events_path,
             &runner_core::model::Event {
@@ -2386,11 +2538,10 @@ mod tests {
                 crew_id: Some("crew1".into()),
                 mission_id: "m1".into(),
                 kind: runner_core::model::EventKind::Signal,
-                from: "router".into(),
+                from: "coder".into(),
                 to: runner_core::model::Recipients::default(),
-                signal_type: Some(runner_core::model::SignalType::new("human_question")),
+                signal_type: Some(runner_core::SignalKind::Ask.into()),
                 payload: serde_json::json!({
-                    "triggered_by": ask_id,
                     "prompt": "continue?",
                     "on_behalf_of": "coder"
                 }),
@@ -2415,7 +2566,7 @@ mod tests {
                 kind: runner_core::model::EventKind::Signal,
                 from: "human".into(),
                 to: runner_core::model::Recipients::default(),
-                signal_type: Some(runner_core::model::SignalType::new("human_response")),
+                signal_type: Some(runner_core::model::SignalType::new("respond")),
                 payload: serde_json::json!({"question_id": q_id, "answer": "yes"}),
             },
         );
@@ -2439,7 +2590,7 @@ mod tests {
                 from: "coder".into(),
                 to: runner_core::model::Recipients::default(),
                 signal_type: Some(runner_core::model::SignalType::new(
-                    crate::router::SESSION_INTERRUPTED,
+                    runner_core::SignalKind::SessionInterrupted.as_str(),
                 )),
                 payload: serde_json::json!({"at": now.to_rfc3339()}),
             },
@@ -2599,7 +2750,7 @@ mod tests {
             Some("crew-db"),
             "m-db",
             "coder",
-            crate::router::SESSION_INTERRUPTED,
+            runner_core::SignalKind::SessionInterrupted.as_str(),
             serde_json::json!({"at": now.to_rfc3339()}),
         ))
         .unwrap();

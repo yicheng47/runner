@@ -315,7 +315,6 @@ impl MissionWorkspace {
             event_ids: HashSet::new(),
             session_statuses: BTreeMap::new(),
             session_observations: BTreeMap::new(),
-            goal: None,
             feed_blocks: Vec::new(),
             feed_rows: Vec::new(),
             feed_block_starts: Vec::new(),
@@ -474,7 +473,6 @@ impl MissionWorkspace {
         self.events.clear();
         self.event_ids.clear();
         self.session_statuses.clear();
-        self.goal = None;
         self.feed_blocks.clear();
         self.feed_rows.clear();
         self.feed_block_starts.clear();
@@ -592,7 +590,15 @@ impl MissionWorkspace {
         self.handle_feed_append(&event);
         let at_tail = self.events.last().is_none_or(|tail| tail.id < event.id);
         if !at_tail
-            || (event.kind == EventKind::Message && event.payload["source_event"].is_string())
+            || matches!(
+                event.signal_kind(),
+                Some(
+                    SignalKind::MissionStart
+                        | SignalKind::Ask
+                        | SignalKind::RoleJoined
+                        | SignalKind::RoleRemoved
+                )
+            )
         {
             let index = self
                 .events
@@ -630,7 +636,27 @@ impl MissionWorkspace {
             .feed_row_key(top.item_ix)
             .map(|(id, part)| (id.to_owned(), part));
         self.event_ids = self.events.iter().map(|event| event.id.clone()).collect();
-        self.feed_blocks = group_feed_blocks(&self.events);
+        let goal = self.goal();
+        for block in &self.feed_blocks {
+            if let FeedBlock::Goal { id, text, .. } = block {
+                if goal.as_ref() != Some(text) {
+                    self.feed_markdown.borrow_mut().remove(id);
+                }
+            }
+        }
+        self.feed_blocks = group_feed_blocks(
+            &self.events,
+            self.roster.iter().map(|slot| slot.slot.slot_handle.clone()),
+            self.presentation
+                .remote()
+                .map(|remote| &remote.generic_signals),
+            goal.as_deref(),
+        );
+        for block in &self.feed_blocks {
+            if let FeedBlock::Goal { id, .. } = block {
+                self.event_ids.insert(id.clone());
+            }
+        }
         self.append_remote_questions();
         self.feed_rows.clear();
         self.feed_block_starts.clear();
@@ -698,7 +724,7 @@ impl MissionWorkspace {
         {
             self.clear_feed_selection();
         }
-        let asks = project_asks(&self.events);
+        let asks = project_asks(&self.feed_blocks);
         for question_id in asks
             .resolved_asks
             .keys()
@@ -708,35 +734,10 @@ impl MissionWorkspace {
         }
         self.askers_by_question = asks.askers_by_question;
         self.resolved_asks = asks.resolved_asks;
-        self.presentation.add_remote_askers(
-            self.mission_id.as_deref(),
-            &self.events,
-            &mut self.askers_by_question,
-        );
+        self.presentation
+            .add_remote_askers(self.mission_id.as_deref(), &mut self.askers_by_question);
         self.pending_ask_choices
             .retain(|question_id, _| !self.resolved_asks.contains_key(question_id));
-        self.goal = if self.events.is_empty() {
-            None
-        } else {
-            Some(
-                self.events
-                    .iter()
-                    .find_map(|event| {
-                        (event.kind == EventKind::Signal
-                            && event.signal_type.as_ref().map(|kind| kind.as_str())
-                                == Some("mission_goal"))
-                        .then(|| {
-                            event
-                                .payload
-                                .get("text")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned()
-                        })
-                    })
-                    .unwrap_or_default(),
-            )
-        };
     }
 
     pub(super) fn slot_agent_status(
@@ -796,7 +797,19 @@ impl MissionWorkspace {
     }
 
     pub(super) fn goal(&self) -> Option<String> {
-        self.goal.clone()
+        let goal = if let Some(remote) = self.presentation.remote() {
+            if !self.remote_feed_history_loaded {
+                return None;
+            }
+            remote.feed_goal.as_deref()
+        } else {
+            self.mission.as_ref()?.goal_override.as_deref()
+        };
+        Some(
+            goal.filter(|text| !text.trim().is_empty())
+                .unwrap_or_default()
+                .to_owned(),
+        )
     }
 
     pub(super) fn permission_mode(&self) -> Option<String> {
@@ -855,14 +868,9 @@ impl MissionWorkspace {
 
     pub(super) fn invalidate_feed_ask(&self, question_id: &str) {
         if let Some(index) = self.feed_blocks.iter().position(|block| match block {
-            FeedBlock::AskCard(event) => {
-                event
-                    .payload
-                    .get("question_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(&event.id)
-                    == question_id
-            }
+            FeedBlock::AskCard {
+                question_id: id, ..
+            } => id == question_id,
             FeedBlock::PendingAsk(ask) => ask.id == question_id,
             _ => false,
         }) {
@@ -1231,8 +1239,7 @@ impl MissionWorkspace {
 }
 
 /// Latest `session_status` row per handle: the busy/idle state and, when the
-/// row carries one, the full hook-era status. `runner_status` rows from logs
-/// written before #632 are read the same way.
+/// row carries one, the full hook-era status.
 pub(super) fn project_session_statuses(
     events: &[Event],
 ) -> (
@@ -1277,27 +1284,14 @@ impl remote::MissionPresentation {
     pub(super) fn add_remote_askers(
         &self,
         mission_id: Option<&str>,
-        events: &[Event],
         askers: &mut HashMap<String, String>,
     ) {
         if self.is_remote() {
-            for event in events {
-                if let (Some(id), Some(from)) = (
-                    event
-                        .payload
-                        .get("question_id")
-                        .and_then(serde_json::Value::as_str),
-                    event
-                        .payload
-                        .get("remote_from")
-                        .and_then(serde_json::Value::as_str),
-                ) {
-                    askers.insert(id.into(), from.into());
-                }
-            }
             if let Some(mission) = self.summary(mission_id).cloned() {
                 for ask in mission.asks {
-                    askers.insert(ask.question, ask.from);
+                    if ask.from != "router" {
+                        askers.entry(ask.question).or_insert(ask.from);
+                    }
                 }
             }
         }

@@ -1,9 +1,10 @@
 use super::core::{failed, DaemonCore, Failure, Result};
 use runner_core::{
     companion::*,
-    model::{Event, EventKind},
+    model::{ActiveAskers, Event, EventKind, SignalKind},
     protocol as p,
 };
+use std::collections::HashSet;
 
 pub const MAX_BATCH_BYTES: usize = 64 * 1024;
 // Leave room for the result/push envelope and cursor.
@@ -14,13 +15,35 @@ pub struct Updates {
     pub cursor: u64,
     pub more: bool,
 }
-fn entry(event: Event) -> Result<Option<(FeedEntry, usize)>> {
-    if event.kind == EventKind::Signal
-        && matches!(
-            event.signal_type.as_ref().map(|s| s.as_str()),
-            Some("session_status" | "runner_status" | "inbox_read" | "ask_human")
-        )
-        || event.kind == EventKind::Message && event.payload.get("question_id").is_some()
+
+fn valid_asks(
+    rows: &[runner_core::event_log::LogEntry],
+    roster: Vec<crate::model::SlotWithRole>,
+) -> HashSet<String> {
+    let mut active = ActiveAskers::at_start(
+        rows.iter().map(|row| &row.event),
+        roster.into_iter().map(|member| member.slot.slot_handle),
+    );
+    let mut valid = HashSet::new();
+    for row in rows {
+        let event = &row.event;
+        active.apply(event);
+        if event.signal_kind() == Some(SignalKind::Ask) && active.accepts(&event.from) {
+            valid.insert(event.id.clone());
+        }
+    }
+    valid
+}
+
+fn entry(
+    event: Event,
+    asks: &HashSet<String>,
+    budget: usize,
+) -> Result<Option<(FeedEntry, usize)>> {
+    if matches!(
+        event.signal_kind(),
+        Some(SignalKind::SessionStatus | SignalKind::InboxRead)
+    ) || event.kind == EventKind::Message && event.payload.get("question_id").is_some()
     {
         return Ok(None);
     }
@@ -34,13 +57,18 @@ fn entry(event: Event) -> Result<Option<(FeedEntry, usize)>> {
                 .unwrap_or_default()
                 .into(),
         },
-        EventKind::Signal => match event.signal_type.as_ref().map(|s| s.as_str()) {
-            Some("human_question") => FeedContent::Ask {
+        EventKind::Signal => match event.signal_kind() {
+            Some(SignalKind::Ask) if asks.contains(&event.id) => FeedContent::Ask {
                 question: event.id.clone(),
                 prompt: event.payload["prompt"].as_str().unwrap_or_default().into(),
                 choices: serde_json::from_value(event.payload["choices"].clone()).unwrap_or(None),
             },
-            Some("human_response") => FeedContent::Answer {
+            Some(SignalKind::Respond) if event.from == "human" => FeedContent::Answer {
+                note: event.payload["note"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 question: event.payload["question_id"]
                     .as_str()
                     .unwrap_or_default()
@@ -61,7 +89,7 @@ fn entry(event: Event) -> Result<Option<(FeedEntry, usize)>> {
         content,
     };
     let mut size = serde_json::to_vec(&entry).map_err(failed)?.len() + 1;
-    if size > ENTRY_BUDGET {
+    if size > budget {
         entry.from = "system".into();
         entry.to.clear();
         entry.content = FeedContent::Signal {
@@ -94,10 +122,20 @@ impl DaemonCore {
         )
         .map_err(failed)?;
         let more = page.events.len() == 500;
+        let asks = if page
+            .events
+            .iter()
+            .any(|row| row.event.signal_kind() == Some(SignalKind::Ask))
+        {
+            let (_, rows, roster) = feed_history(&core, mission)?;
+            valid_asks(&rows, roster)
+        } else {
+            Default::default()
+        };
         let mut entries = vec![];
         let mut bytes = 0;
         for row in page.events {
-            if let Some((entry, size)) = entry(row.event)? {
+            if let Some((entry, size)) = entry(row.event, &asks, ENTRY_BUDGET)? {
                 if bytes + size > ENTRY_BUDGET {
                     return Ok(Updates {
                         entries,
@@ -118,34 +156,67 @@ impl DaemonCore {
     }
     pub(super) fn feed_page(&self, request: FeedRequest) -> Result<FeedPage> {
         let core = self.core()?;
-        let mission = {
-            let conn = core.db.get().map_err(failed)?;
-            crate::ops::mission::get(&conn, &request.mission).map_err(failed)?
-        };
-        let path = runner_core::event_log::mission_dir(
-            &core.app_data_dir,
-            mission.crew_id.as_deref(),
-            &mission.id,
-        );
-        let log = runner_core::event_log::EventLog::open(&path).map_err(failed)?;
-        let (entries, _) = log.read_from_lossy(0).map_err(failed)?;
-        select_page(request, entries.into_iter().map(|row| row.event))
+        let (mission, rows, roster) = feed_history(&core, &request.mission)?;
+        let asks = valid_asks(&rows, roster);
+        let goal = mission
+            .goal_override
+            .filter(|goal| request.before.is_none() && !goal.trim().is_empty());
+        select_page(request, rows.into_iter().map(|row| row.event), &asks, goal)
     }
 }
-fn select_page(request: FeedRequest, events: impl IntoIterator<Item = Event>) -> Result<FeedPage> {
+
+fn feed_history(
+    core: &crate::AppCore,
+    id: &str,
+) -> Result<(
+    p::Mission,
+    Vec<runner_core::event_log::LogEntry>,
+    Vec<crate::model::SlotWithRole>,
+)> {
+    let (mission, roster) = {
+        let conn = core.db.get().map_err(failed)?;
+        let mission = crate::ops::mission::get(&conn, id).map_err(failed)?;
+        let roster = crate::ops::mission::roster::load(&conn, &core.app_data_dir, &mission)
+            .map_err(failed)?;
+        (mission, roster.slots)
+    };
+    let path =
+        runner_core::event_log::mission_dir(&core.app_data_dir, mission.crew_id.as_deref(), id);
+    let log = runner_core::event_log::EventLog::open(&path).map_err(failed)?;
+    let (rows, _) = log.read_from_lossy(0).map_err(failed)?;
+    Ok((mission, rows, roster))
+}
+
+fn select_page(
+    request: FeedRequest,
+    events: impl IntoIterator<Item = Event>,
+    asks: &HashSet<String>,
+    goal: Option<String>,
+) -> Result<FeedPage> {
+    let goal_bytes = match &goal {
+        Some(text) => r#","goal":"#.len() + serde_json::to_vec(text).map_err(failed)?.len(),
+        None => 0,
+    };
+    // Goals saved before the 8 KiB cap can leave too little room even for an oversized-entry marker.
+    let (goal, page_entry_budget) = if goal_bytes > ENTRY_BUDGET - 1024 {
+        (None, ENTRY_BUDGET)
+    } else {
+        (goal, ENTRY_BUDGET - goal_bytes)
+    };
     let mut entries = std::collections::VecDeque::new();
     let mut bytes = 0;
     let mut older = false;
     let mut found = request.before.is_none();
     for event in events {
-        if let Some((entry, size)) = entry(event)? {
+        if let Some((entry, size)) = entry(event, asks, page_entry_budget)? {
             if request.before.as_deref() == Some(&entry.id) {
                 found = true;
                 break;
             }
             bytes += size;
             entries.push_back((entry, size));
-            while entries.len() > request.limit.clamp(1, 500) as usize || bytes > ENTRY_BUDGET {
+            while entries.len() > request.limit.clamp(1, 500) as usize || bytes > page_entry_budget
+            {
                 bytes -= entries.pop_front().unwrap().1;
                 older = true;
             }
@@ -160,6 +231,7 @@ fn select_page(request: FeedRequest, events: impl IntoIterator<Item = Event>) ->
     }
     let before = older.then(|| entries.front().unwrap().0.id.clone());
     Ok(FeedPage {
+        goal,
         entries: entries.into_iter().rev().map(|(entry, _)| entry).collect(),
         before,
     })
@@ -186,7 +258,7 @@ impl DaemonCore {
             p::PostSignalInput {
                 mission_id: request.mission,
                 from: None,
-                signal_type: "human_response".into(),
+                signal_type: SignalKind::Respond.as_str().into(),
                 payload: serde_json::json!({"question_id":request.question,"choice":request.text}),
             },
         ))
@@ -226,13 +298,24 @@ mod tests {
             signal_type: None,
             payload: serde_json::json!({"text":""}),
         };
-        let old = entry(event.clone()).unwrap().unwrap().0.content;
+        let old = entry(event.clone(), &Default::default(), ENTRY_BUDGET)
+            .unwrap()
+            .unwrap()
+            .0
+            .content;
         let wire = serde_json::to_value(&old).unwrap();
         assert_eq!(wire, serde_json::json!({"kind":"message", "text":""}));
         assert_eq!(serde_json::from_value::<FeedContent>(wire).unwrap(), old);
         event.payload["attachments"] =
             serde_json::json!([{"path":"/host/foo","name":"foo"},{"path":"attachments/a.png"}]);
-        let wire = serde_json::to_value(entry(event).unwrap().unwrap().0.content).unwrap();
+        let wire = serde_json::to_value(
+            entry(event, &Default::default(), ENTRY_BUDGET)
+                .unwrap()
+                .unwrap()
+                .0
+                .content,
+        )
+        .unwrap();
         assert_eq!(
             wire,
             serde_json::json!({"kind":"message","text":"","attachmentCount":2})
@@ -256,8 +339,7 @@ mod tests {
                     },
                     from: "human".into(),
                     to: Default::default(),
-                    signal_type: (index % 2 == 1)
-                        .then(|| runner_core::model::SignalType::new("runner_status")),
+                    signal_type: (index % 2 == 1).then(|| SignalKind::SessionStatus.into()),
                     payload: serde_json::json!({"text":"message", "state":"busy"}),
                 })
                 .inspect(|_| visited.set(visited.get() + 1))
@@ -270,6 +352,8 @@ mod tests {
                 limit: 50,
             },
             events(),
+            &Default::default(),
+            None,
         )
         .unwrap();
         assert_eq!(visited.get(), 4000);
@@ -288,6 +372,8 @@ mod tests {
                 limit: 50,
             },
             events(),
+            &Default::default(),
+            None,
         )
         .unwrap();
         assert_eq!(visited.get(), 3901);

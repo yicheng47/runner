@@ -958,6 +958,11 @@ fn slot_respawn_fixture(runtime: &str, lead: bool) -> (Arc<DbPool>, tempfile::Te
     row.cwd = Some(app_data.path().to_string_lossy().into_owned());
     row.agent_session_key = Some(uuid::Uuid::new_v4().to_string());
     crate::test_support::insert_session_row(&conn, &row).unwrap();
+    conn.execute(
+        "UPDATE missions SET goal_override = 'LATEST_GOAL' WHERE id = ?1",
+        params![mission.id],
+    )
+    .unwrap();
     let log =
         open_mission_event_log(app_data.path(), mission.crew_id.as_deref(), &mission.id).unwrap();
     log.append(runner_core::model::EventDraft::signal(
@@ -965,7 +970,7 @@ fn slot_respawn_fixture(runtime: &str, lead: bool) -> (Arc<DbPool>, tempfile::Te
         mission.id,
         "human",
         runner_core::model::SignalType::new("mission_goal"),
-        serde_json::json!({"text": "LATEST_GOAL"}),
+        serde_json::json!({"text": "OBSOLETE_GOAL"}),
     ))
     .unwrap();
     drop(conn);

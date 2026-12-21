@@ -842,17 +842,13 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec!["lead", "worker", "other"]
             );
-            let log =
-                event_log::EventLog::open(&event_log::mission_dir(data.path(), Some("c"), "m"))
-                    .unwrap();
             let loaded = load(&state.db.get().unwrap(), data.path(), &mission).unwrap();
-            let goal = crate::router::LaunchInputs::latest_mission_goal_text(&log);
             let (instructions, goal_turn) = crate::runtimes::for_key("claude-code")
                 .prompt_channels()
                 .member(
                     loaded.slots[0].role.system_prompt.as_deref(),
                     loaded.file.crew_addendum.as_deref(),
-                    Some(&goal),
+                    mission.goal_override.as_deref(),
                     false,
                 );
             let instructions = instructions.unwrap();
@@ -884,8 +880,8 @@ mod tests {
                     PostSignalInput {
                         mission_id: "m".into(),
                         from: Some(handle.into()),
-                        signal_type: "session_status".into(),
-                        payload: serde_json::json!({"state":"idle"}),
+                        signal_type: "ask".into(),
+                        payload: serde_json::json!({"prompt":"Proceed?"}),
                     },
                 )
                 .await
@@ -924,8 +920,8 @@ mod tests {
                 PostSignalInput {
                     mission_id: "m".into(),
                     from: Some("lead".into()),
-                    signal_type: "session_status".into(),
-                    payload: serde_json::json!({"state":"idle"}),
+                    signal_type: "ask".into(),
+                    payload: serde_json::json!({"prompt":"Proceed?"}),
                 },
             )
             .await

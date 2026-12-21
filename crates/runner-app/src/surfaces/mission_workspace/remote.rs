@@ -60,6 +60,8 @@ pub(super) struct RemoteMission {
     pub(super) feed: Option<Entity<MissionFeed>>,
     pub(super) feed_subscription: Option<Subscription>,
     feed_ids: Vec<String>,
+    pub(super) feed_goal: Option<String>,
+    pub(super) generic_signals: HashSet<String>,
     projected_asks: Option<Vec<runner_core::companion::Ask>>,
     pending: HashSet<String>,
     pub(super) shell_pending: bool,
@@ -415,24 +417,19 @@ impl MissionWorkspace {
             return;
         };
         for ask in mission.asks {
-            let represented = self.events.iter().any(|event| {
-                event
-                    .signal_type
-                    .as_ref()
-                    .is_some_and(|kind| kind.as_str() == "human_question")
-                    && event
-                        .payload
-                        .get("question_id")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(&event.id)
-                        == ask.question
+            let represented = self.feed_blocks.iter().any(|block| {
+                matches!(block, FeedBlock::AskCard { question_id, .. } if question_id == &ask.question)
             });
             if !represented {
                 self.feed_blocks.push(FeedBlock::PendingAsk(
                     crate::surfaces::front_page::model::MissionQuestionDisplay {
                         id: ask.question.clone(),
                         markdown_id: ask.question,
-                        asker: ask.from,
+                        asker: if ask.from == "router" {
+                            "?".into()
+                        } else {
+                            ask.from
+                        },
                         prompt: ask.prompt,
                         choices: ask
                             .choices
@@ -501,13 +498,17 @@ fn remote_event(mission: &str, entry: &FeedEntry) -> Option<Event> {
             choices,
         } => (
             EventKind::Signal,
-            Some("human_question".into()),
-            serde_json::json!({"question_id": question, "prompt": prompt, "choices": choices, "remote_from": entry.from}),
+            Some(SignalKind::Ask.into()),
+            serde_json::json!({"question_id": question, "prompt": prompt, "choices": choices}),
         ),
-        FeedContent::Answer { question, text } => (
+        FeedContent::Answer {
+            question,
+            text,
+            note,
+        } => (
             EventKind::Signal,
-            Some("human_response".into()),
-            serde_json::json!({"question_id": question, "choice": text}),
+            Some(SignalKind::Respond.into()),
+            serde_json::json!({"question_id": question, "choice": text, "note":note}),
         ),
         FeedContent::Signal { signal, payload } => (
             EventKind::Signal,
@@ -652,7 +653,7 @@ impl MissionPresentation {
     pub(super) fn is_remote(&self) -> bool {
         matches!(self, Self::Remote(_))
     }
-    fn remote(&self) -> Option<&RemoteMission> {
+    pub(super) fn remote(&self) -> Option<&RemoteMission> {
         match self {
             Self::Local => None,
             Self::Remote(remote) => Some(remote),
@@ -917,9 +918,23 @@ impl MissionPresentation {
             .iter()
             .map(|entry| entry.id.clone())
             .collect::<Vec<_>>();
-        if remote.feed_ids == ids {
+        let goal = remote
+            .feed
+            .as_ref()
+            .and_then(|feed| feed.read(cx).goal.clone());
+        if remote.feed_ids == ids && remote.feed_goal == goal {
             return None;
         }
+        remote.feed_goal = goal;
+        // A host-rejected signal must stay generic even if its name matches a typed card.
+        remote.generic_signals = entries
+            .iter()
+            .filter(|entry| {
+                matches!(&entry.content, FeedContent::Signal { signal, .. }
+                    if matches!(SignalKind::from_name(signal), Some(SignalKind::Ask | SignalKind::Respond)))
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
         let appended = remote
             .feed_ids
             .last()
@@ -927,6 +942,7 @@ impl MissionPresentation {
             .map(|tail| {
                 entries[tail + 1..]
                     .iter()
+                    .filter(|entry| !remote.generic_signals.contains(&entry.id))
                     .filter_map(|entry| remote_event(mission_id?, entry))
                     .collect()
             })
@@ -987,6 +1003,8 @@ impl MissionPresentation {
         remote.feed = None;
         remote.feed_subscription = None;
         remote.feed_ids.clear();
+        remote.feed_goal = None;
+        remote.generic_signals.clear();
         remote.projected_asks = None;
         remote.reset_actions();
         remote.selected_handle = None;
@@ -1305,6 +1323,8 @@ impl MissionPresentation {
             feed: None,
             feed_subscription: None,
             feed_ids: Vec::new(),
+            feed_goal: None,
+            generic_signals: HashSet::new(),
             projected_asks: None,
             pending: HashSet::new(),
             shell_pending: false,

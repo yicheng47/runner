@@ -89,7 +89,6 @@ Every public `runner` command and option below comes from the CLI shipped with t
 - [runner msg](#runner-msg)
 - [runner msg post](#runner-msg-post)
 - [runner msg read](#runner-msg-read)
-- [runner signal](#runner-signal)
 - [runner ask](#runner-ask)
 - [runner call](#runner-call)
 - [runner help](#runner-help)
@@ -109,7 +108,6 @@ USAGE
   runner chat start
   runner session list|capture|send|send-key|show|stop|archive|resume|restart
   runner msg post|read
-  runner signal <type>
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
   runner call <tool> [<json>]
 
@@ -118,7 +116,7 @@ OUTPUT
   -q       print only result ids
 
 CONTEXT
-  Inside a mission, msg post/read, signal, and ask apply only to the caller's own mission
+  Inside a mission, msg post/read and ask apply only to the caller's own mission
   and use the event log directly; --mission naming another mission is refused.
   msg read optionally queries the existing daemon for a read cursor; offline reads still work.
   Outside, mission-scoped writes require --mission; --as names a roster handle.
@@ -143,7 +141,6 @@ DISCOVER
   runner session --help
   runner daemon --help
   runner msg --help
-  runner signal --help
   runner ask --help
   runner call --help
   runner help
@@ -270,8 +267,9 @@ OUTSIDE RUNNER
 
 IDENTITY
   Inside a mission, mission commands carry the caller's own handle.
-  Inside a mission, msg post, signal, and ask apply only to your own mission; passing --mission
+  Inside a mission, msg post and ask apply only to your own mission; passing --mission
   for another mission is refused — ask the person instead.
+  Only callers outside a mission can use runner mission answer. Use the ask event ID.
   Outside a mission, --as <handle> names a roster slot and is refused if that handle is not in the roster.
   Outside a mission with no --as, the caller is the person at the app.
   Do not use --as to speak as another agent's slot; it exists for a slot you hold.
@@ -296,7 +294,6 @@ Commands:
   chat      Start direct chats
   session   Inspect and manage sessions
   msg       Post to or read a mission log
-  signal    Emit a typed signal
   ask       Ask the person at the app
   call      Call any registered socket tool
   help      Print the command reference
@@ -1432,24 +1429,46 @@ Options:
 ## runner mission feed
 
 ```text
-Print a window from the mission event feed
+Print a window from the mission event feed.
+
+Hides routine session_status, inbox_read and answer copies by default, including with --from or --watch. Unfiltered one-shot --json returns raw events.
 
 Usage: runner mission feed [OPTIONS] [MISSION]
 
 Arguments:
   [MISSION]
 
+
 Options:
-      --json           Print the tool result as exact JSON
-      --watch          Watch pushed events until the mission ends or all its sessions exit
-  -q                   Print only result IDs
-      --since <SINCE>  Start after this byte offset
-      --limit <LIMIT>  Maximum events to return
-      --oldest-first   Ask the backend for chronological order
-      --types <TYPES>  Comma-separated signal kinds (or message) to include
-      --from <FROM>    Include only events from this handle
-      --all            Include session_status and inbox_read noise
-  -h, --help           Print help
+      --json
+          Print the tool result as exact JSON
+
+      --watch
+          Watch pushed events until the mission ends or all its sessions exit
+
+  -q
+          Print only result IDs
+
+      --since <SINCE>
+          Start after this byte offset
+
+      --limit <LIMIT>
+          Maximum events to return
+
+      --oldest-first
+          Ask the backend for chronological order
+
+      --types <TYPES>
+          Comma-separated signal kinds (or message) to include
+
+      --from <FROM>
+          Include only events from this handle
+
+      --all
+          Include routine session_status, inbox_read and answer copies
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## runner mission wait
@@ -1812,25 +1831,6 @@ Options:
       --since <SINCE>      Return messages after this event ID without marking them read
       --from <FROM>        Filter by sender handle without marking messages read
       --mission <MISSION>  Mission reference; only the caller's mission is supported
-  -h, --help               Print help
-```
-
-## runner signal
-
-```text
-Emit a typed signal
-
-Usage: runner signal [OPTIONS] <TYPE>
-
-Arguments:
-  <TYPE>  Signal type from the Runner coordination protocol
-
-Options:
-      --json               Print the tool result as exact JSON
-      --payload <PAYLOAD>  JSON object carried by the signal
-      --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
-  -q                       Print only result IDs
-      --as <FROM>          Attribute the signal to this roster handle
   -h, --help               Print help
 ```
 

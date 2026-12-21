@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use runner_core::attachments::{self, Attachment, AttachmentSource};
 use runner_core::event_log::{EventLog, LogEntry};
-use runner_core::model::{Event, EventDraft, EventKind, SignalType};
+use runner_core::model::{Event, EventDraft, EventKind, SignalKind};
 use runner_core::protocol::MissionReadCursor;
 
 use crate::{env, roster};
@@ -165,10 +165,7 @@ fn select(
         let event = &entry.event;
         event.kind == EventKind::Signal
             && event.from == "human"
-            && event
-                .signal_type
-                .as_ref()
-                .is_some_and(|kind| kind.as_str() == "role_joined")
+            && event.signal_kind() == Some(SignalKind::RoleJoined)
             && event.payload["handle"].as_str() == Some(handle)
     });
     if let Some(joined) = joined {
@@ -190,10 +187,7 @@ fn select(
         }
         if event.kind == EventKind::Signal
             && event.from == handle
-            && event
-                .signal_type
-                .as_ref()
-                .is_some_and(|kind| kind.as_str() == "inbox_read")
+            && event.signal_kind() == Some(SignalKind::InboxRead)
         {
             if let Some(id) = event.payload["up_to"]
                 .as_str()
@@ -356,7 +350,7 @@ impl ReadBatch {
                 env.crew_id.as_deref(),
                 &env.mission_id,
                 &env.handle,
-                SignalType::new("inbox_read"),
+                SignalKind::InboxRead,
                 serde_json::json!({"up_to":id}),
             )) {
                 eprintln!("runner msg read: failed to emit inbox_read: {error}");

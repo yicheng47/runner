@@ -199,7 +199,7 @@ impl Fixture {
         .unwrap();
         let events = [
             serde_json::json!({"id":EVENTS[0],"ts":STAMP,"crew_id":CREW,"mission_id":MISSION,"kind":"message","from":"reviewer","to":"coder","payload":{"text":"Ready for review\nChecks passed"}}),
-            serde_json::json!({"id":EVENTS[1],"ts":STAMP,"crew_id":CREW,"mission_id":MISSION,"kind":"signal","from":"coder","type":"human_question","payload":{"prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder"}}),
+            serde_json::json!({"id":EVENTS[1],"ts":STAMP,"crew_id":CREW,"mission_id":MISSION,"kind":"signal","from":"coder","type":"ask","payload":{"prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder"}}),
             serde_json::json!({"id":EVENTS[2],"ts":STAMP,"crew_id":CREW,"mission_id":MISSION,"kind":"signal","from":"coder","type":"session_status","payload":{"state":"idle","source":"fixture"}}),
         ];
         let bytes = events
@@ -215,7 +215,7 @@ impl Fixture {
             .unwrap()
             .join("mission-running");
         std::fs::create_dir_all(&active).unwrap();
-        let question = serde_json::json!({"id":EVENTS[1],"ts":STAMP,"crew_id":CREW,"mission_id":"mission-running","kind":"signal","from":"human","type":"human_question","payload":{"prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder"}});
+        let question = serde_json::json!({"id":EVENTS[1],"ts":STAMP,"crew_id":CREW,"mission_id":"mission-running","kind":"signal","from":"coder","type":"ask","payload":{"prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder"}});
         std::fs::write(active.join("events.ndjson"), format!("{question}\n")).unwrap();
         std::fs::write(self.data.join("ui-settings.json"), r#"{"resumeOnLaunch":false,"disabledAgents":["codex","claude-code","antigravity","pi","copilot","trae"]}"#).unwrap();
         std::fs::write(
@@ -573,16 +573,6 @@ cli_cases! {
     session_restart => vec!["session", "restart", SESSION],
     msg_post => vec!["msg", "post", "Hello", "--mission", MISSION, "--to", "reviewer"],
     msg_read => vec!["msg", "read"],
-    signal_ask_lead => vec![
-        "signal",
-        "ask_lead",
-        "--mission",
-        MISSION,
-        "--as",
-        "coder",
-        "--payload",
-        r#"{"question":"Review?"}"#
-    ],
     ask_person => vec!["ask", "Review?", "--mission", MISSION, "--as", "coder"],
     ask_human => vec![
         "ask",
@@ -597,16 +587,6 @@ cli_cases! {
     ],
     call => vec!["call", "role_get", r#"{"id":"role-coder"}"#],
     msg_post_running => vec!["msg", "post", "Hello", "--mission", "mission-running"],
-    signal_running => vec![
-        "signal",
-        "ask_lead",
-        "--mission",
-        "mission-running",
-        "--as",
-        "coder",
-        "--payload",
-        r#"{"question":"Review?"}"#
-    ],
     ask_running => vec!["ask", "Review?", "--mission", "mission-running", "--as", "coder"],
     ask_human_running => vec![
         "ask",
@@ -644,14 +624,12 @@ cli_cases! {
     mission_missing => vec!["mission", "show", "missing"],
     session_missing => vec!["session", "show", "missing"],
     msg_unknown_sender => vec!["msg", "post", "Hello", "--mission", "mission-running", "--as", "ghost"],
-    signal_unknown_sender => vec!["signal", "ask_lead", "--mission", MISSION, "--as", "ghost"],
     mission_feed_cursor => vec!["mission", "feed", MISSION, "--since", "0", "--limit", "1"],
     mission_feed_filters => vec!["mission", "feed", MISSION, "--types", "message", "--from", "reviewer"],
     mission_move => vec!["mission", "move", MISSION, "--project", "Runner"],
     role_duplicate => vec!["role", "create", "coder"],
     role_shell => vec!["role", "create", "new", "--runtime", "shell"],
     mission_move_invalid => vec!["mission", "move", MISSION],
-    signal_unknown => vec!["signal", "unknown", "--mission", MISSION],
 }
 
 fn quote(arg: &str) -> String {
@@ -786,7 +764,6 @@ offline_goldens! {
     mission_remove_role => vec!["mission", "remove-role", "mission-running", "reviewer"],
     msg_read => vec!["msg", "read"],
     msg_post => vec!["msg", "post", "Direct message", "--to", "reviewer"],
-    signal_ask_lead => vec!["signal", "ask_lead", "--payload", "{\"question\":\"Review?\"}"],
     ask => vec!["ask", "Review?"],
     ask_human => vec!["ask", "--human", "Ship?", "--choices", "yes,no"],
 }
@@ -894,7 +871,6 @@ offline_goldens! {
     session_restart => vec!["session", "restart", "--help"],
     msg_post => vec!["msg", "post", "--help"],
     msg_read => vec!["msg", "read", "--help"],
-    signal => vec!["signal", "--help"],
     ask => vec!["ask", "--help"],
     call => vec!["call", "--help"],
 }
@@ -1056,13 +1032,33 @@ fn assert_help_coverage(visible: &[Vec<String>], cases: &[Case]) {
 fn mission_answer_reads_its_note_from_stdin() {
     let mut fixture = Fixture::new();
     fixture.start();
+    let ask = fixture
+        .command(false)
+        .args([
+            "ask",
+            "Proceed?",
+            "--mission",
+            "mission-running",
+            "--as",
+            "coder",
+            "-q",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ask.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ask.stderr)
+    );
+    let id = std::str::from_utf8(&ask.stdout).unwrap().trim();
+    assert!(!id.is_empty());
     let mut child = fixture
         .command(false)
         .args([
             "mission",
             "answer",
             "mission-running",
-            EVENTS[1],
+            id,
             "yes",
             "--note-file",
             "-",
@@ -1087,6 +1083,21 @@ fn mission_answer_reads_its_note_from_stdin() {
     );
     let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(event["payload"]["note"], "Only on Friday");
+    assert_eq!(event["type"], "respond");
+    assert_eq!(event["payload"]["question_id"], id);
+    let feed = fixture
+        .command(false)
+        .args(["mission", "feed", "mission-running"])
+        .output()
+        .unwrap();
+    assert!(
+        feed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&feed.stderr)
+    );
+    let text = std::str::from_utf8(&feed.stdout).unwrap();
+    assert_eq!(text.matches("Proceed?").count(), 1, "{text}");
+    assert_eq!(text.matches("yes — Only on Friday").count(), 1, "{text}");
 }
 
 #[test]
@@ -1710,16 +1721,25 @@ fn built_mission_wait_isolates_concurrent_missions_and_handles_timeout_and_disco
     assert!(wait_b.0.try_wait().unwrap().is_none());
     assert!(wait_c.0.try_wait().unwrap().is_none());
 
-    // Transition mission_a to Needs you via an in-mission ask_human event; wait_a must exit 10
+    // Transition mission_a to Needs you via an in-mission ask event; wait_a must exit 10
     // while wait_b and wait_c stay blocked.
     let mission_a_dir = runner_core::event_log::mission_dir(&fixture.data, None, &mission_a);
     let log_a = runner_core::event_log::EventLog::open(&mission_a_dir).unwrap();
+    log_a
+        .append(runner_core::EventDraft::signal(
+            None,
+            &mission_a,
+            "human",
+            runner_core::SignalKind::RoleJoined,
+            serde_json::json!({"handle":"coder"}),
+        ))
+        .unwrap();
     log_a
         .append(runner_core::model::EventDraft::signal(
             None,
             &mission_a,
             "coder",
-            runner_core::model::SignalType::new("ask_human"),
+            runner_core::SignalKind::Ask,
             serde_json::json!({"prompt": "Ship?", "choices": ["yes", "no"]}),
         ))
         .unwrap();
@@ -1995,23 +2015,6 @@ fn cross_mission_writes_are_refused_by_built_cli_with_title_and_offline_id_fallb
             ],
             "runner msg post",
             "posting to another mission isn't allowed",
-        ),
-        (
-            &["signal", "ask_human", "--mission", "mission-running"],
-            "runner signal",
-            "signaling another mission isn't allowed",
-        ),
-        (
-            &[
-                "signal",
-                "ask_human",
-                "--mission",
-                "mission-running",
-                "--as",
-                "coder",
-            ],
-            "runner signal",
-            "signaling another mission isn't allowed",
         ),
         (
             &["ask", "Ship?", "--mission", "mission-running"],

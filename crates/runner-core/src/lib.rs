@@ -26,7 +26,9 @@ pub const MAX_SYSTEM_PROMPT_BYTES: usize = 16 * 1024;
 
 pub use error::{Error, Result};
 pub use event_log::{EventLog, EVENTS_FILENAME};
-pub use model::{Event, EventDraft, EventKind, Recipients, SignalType, Timestamp, Ulid};
+pub use model::{
+    Event, EventDraft, EventKind, Recipients, SignalKind, SignalType, Timestamp, Ulid,
+};
 
 pub const RUNNER_SKILL_ROOTS: &[&str] = &[
     ".claude/skills",

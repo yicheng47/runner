@@ -41,7 +41,7 @@ These are the words the product surfaces to the user; they also map 1:1 to the a
 - **Slot** — a position inside a crew, filled by a role. The slot carries the per-crew handle (`@impl`, `@reviewer`, …) and its overrides. Two slots in different crews can both be filled by the same role.
 - **Mission** — a task with its own roster, working directory, goal and coordination bus. A crew seeds its roster or it starts empty; adding, removing or stopping one member does not stop the others.
 - **Session** — the live PTY process for one slot inside a mission, one role-backed direct chat, or one runtime-only direct chat.
-- **Signal** — a typed notification crew members emit for the router to handle. Verb grammar (`ask_human`, `mission_goal`, `session_status`).
+- **Signal** — a typed event such as `ask`, `respond` or `session_status` that Runner uses to coordinate the mission.
 - **Message** — prose posted to the mission, broadcast or addressed to one or more members with `--to` or leading `@handle` mentions.
 - **Inbox** — the broadcasts and directed messages addressed to a member. Runner pushes a notification when delivery is safe; the recipient reads its contents with `runner msg read` and finishes its turn when waiting for another member.
 - **Direct chat** — an off-bus, one-on-one PTY session with a single agent. No mission, no router, no inbox.
@@ -71,17 +71,17 @@ The user-facing surfaces, described by the value they deliver, not by their impl
 - The terminal pane is a real terminal, not a log viewer. The human can type into any session's stdin at any time — answer a prompt, correct a bad plan, kill a tool call, or just chat mid-flight. Human and router share the same writer path, so they are symmetric.
 - Native runtime hooks provide Working, Idle, surfaced waits and turn outcomes where the agent exposes them. Other sessions use an identified terminal-activity baseline; silence alone does not prove a healthy hook-driven turn finished. Agents do not report their own status with a coordination verb.
 
-### 4.4 Coordination — signals and messages
+### 4.4 Coordination — questions, answers and messages
 
-- Crew members emit signals via `runner signal <type> [--payload <json>]` and post prose via `runner msg post [--to <handle>] "<text>"`.
+- Crew members ask the person with `runner ask "<question>"` and post prose with `runner msg post [--to <handle>] "<text>"`.
 - Both flow through one append-only NDJSON file per mission. The file is tailable with `tail -f` for debugging.
-- Signals drive fixed handlers, such as surfacing a question from `ask_human`. The goal is delivered in the opening prompt; its `mission_goal` event records it without injecting it again. Messages create durable inbox backlogs; Runner sends pointer notifications and recipients read the actual messages with `runner msg read`. Drafts and surfaced interactions hold delivery.
+- Runner shows each valid `ask` as a question card. The saved mission goal appears in the opening prompt, Mission Info and Mission Feed. Members can recover it after compaction with `runner mission show`. Messages create durable inbox backlogs. Runner sends pointer notifications and recipients read the actual messages with `runner msg read`. Drafts and surfaced interactions hold delivery.
 - Messages stay flat. The product does not need separate thread or fact primitives; durable conclusions should land in the repo, docs, commits, or ordinary mission prose.
 
 ### 4.5 Human-in-the-loop
 
 - Questions appear as cards in the mission feed with their prompt, choices and optional `on_behalf_of` attribution. Pending questions remain visible until answered.
-- Choosing an answer records the response and delivers a durable message to the asker through the same inbox path.
+- An answer records `respond` against the `ask` event ID. The feed shows the choice and optional note, and the asker receives both through the same inbox path.
 - Sidebar and workspace indicators show attention in the app. Background native notifications are shipped: chat events default on, the four mission switches default off, and clicking a notification opens its target.
 
 ### 4.6 Mission workspace UI
@@ -106,7 +106,7 @@ The user-facing surfaces, described by the value they deliver, not by their impl
 
 ### 4.9 External control
 
-- **The `runner` CLI** — one bundled binary is the external surface for agents, scripts, and people at a terminal: projects, roles, crews and slots, mission and chat lifecycle, the feed (with `--follow`), signals and messages. Inside a mission the caller's mission and handle come from the environment; outside, `--mission` is a flag and the caller acts for the person unless `--as <handle>` names a seat they hold. `--json` is what agents read; the default output is shaped for people.
+- **The `runner` CLI** — one bundled binary is the external surface for agents, scripts, and people at a terminal: projects, roles, crews and slots, mission and chat lifecycle, the feed (with `--follow`), questions, answers and messages. Inside a mission the caller's mission and handle come from the environment; outside, `--mission` is a flag and the caller acts for the person unless `--as <handle>` names a seat they hold. `--json` is what agents read; the default output is shaped for people.
 - **Discovery through a skill, not configuration.** No agent is set up to reach Runner. Each detected runtime finds the CLI through a managed `runner` skill in its native skills root; the development build has a separate `runner-dev` skill. Installation respects foreign folders and the General setting. The [architecture](../arch/arch.md#96-agent-discovery-skill) owns the current roots. A provider Runner has never heard of only needs the binary on PATH.
 - **One way in.** The MCP integration — the `runner-mcp` bridge and the entries Runner wrote into each agent's config — was removed in 0.11.0, the release that shipped the CLI; mission coordination has one CLI surface. The internal optional Codex status helper is separate from this retired workspace API. The CLI uses the same `runnerd.sock` client protocol as the app, with typed requests and pushed mission events. The old MCP endpoint remains only as an accept-and-close guard against a 0.12 app replacing the daemon. Settings → MCP remains as the catalog of the user's own servers.
 - `runnerd` owns state; the app and CLI are local clients. Planned [web remote control](https://github.com/yicheng47/runner/issues/836) adds host enrollment, an outbound relay connection and a versioned encrypted client protocol. A person first reaches existing sessions from a desktop or phone browser; the [iOS companion](https://github.com/yicheng47/runner/issues/912) reuses that foundation, followed by [desktop-to-desktop SSH](https://github.com/yicheng47/runner/issues/808). The relay cannot read session traffic, and rejecting a remote client must leave the host's agents running.
@@ -164,4 +164,4 @@ The issues own unresolved scope; these are the product decisions still needed:
 
 - **PTY and process-lifecycle edge cases.** Orphan reaping, resume, and geometry are the recurring trouble spots. Windows runs a second lifecycle implementation on ConPTY and Job Objects, so every PTY change is checked on both platforms.
 - **TUI rendering edge cases in the terminal renderer.** Claude / codex use rich TUIs (alt-screen, OSC 8 hyperlinks, OSC 52 clipboard); every new TUI quirk is a tuning loop.
-- **Agents that don't know the `runner signal` / `runner msg` conventions.** We ship sensible default briefs per runtime so even an untuned agent participates correctly.
+- **Agents that don't know the `runner ask` / `runner msg` conventions.** We ship sensible default briefs per runtime so even an untuned agent participates correctly.

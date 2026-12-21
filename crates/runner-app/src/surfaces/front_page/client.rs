@@ -1624,7 +1624,7 @@ impl FrontPageClient {
                 .mission_signal_impl(runner_core::protocol::mission::PostSignalInput {
                     mission_id: mission,
                     from: None,
-                    signal_type: "human_response".into(),
+                    signal_type: runner_core::SignalKind::Respond.as_str().into(),
                     payload: serde_json::json!({"question_id": question, "choice": text}),
                 })
                 .map(drop);

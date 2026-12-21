@@ -323,49 +323,6 @@ fn post_message_uses_validated_roster_handle_as_sender() {
     assert_eq!(error.to_string(), "@missing is not in the mission roster");
 }
 
-#[tokio::test]
-async fn person_signals_persist_resolved_recipients_before_conversion() {
-    let temp = tempfile::tempdir().unwrap();
-    let state = crate::test_support::test_core_in(temp.path().to_path_buf());
-    let mission_id = {
-        let mut conn = state.db.get().unwrap();
-        start_message_test_mission(&mut conn, &state.app_data_dir).1
-    };
-    for payload in [
-        serde_json::json!({"text":"@lead @reviewer check"}),
-        serde_json::json!({"text":"@human explicit wins","target":["lead","reviewer"]}),
-    ] {
-        let event = mission_signal_impl(
-            &state,
-            PostSignalInput {
-                mission_id: mission_id.clone(),
-                from: None,
-                signal_type: "human_said".into(),
-                payload,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            event.payload["target"],
-            serde_json::json!(["lead", "reviewer"])
-        );
-        assert_eq!(event.payload["delivery"], "inbox");
-    }
-    let error = mission_signal_impl(
-        &state,
-        PostSignalInput {
-            mission_id,
-            from: None,
-            signal_type: "human_said".into(),
-            payload: serde_json::json!({"text":"@human check"}),
-        },
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("valid handles:"));
-}
-
 #[test]
 fn socket_posts_match_the_shared_resolver() {
     let pool = pool();
@@ -401,7 +358,7 @@ fn socket_posts_match_the_shared_resolver() {
 }
 
 #[tokio::test]
-async fn mission_signal_preserves_human_calls_and_gates_roster_handles() {
+async fn mission_signal_only_accepts_member_asks_and_person_responses() {
     let temp = tempfile::tempdir().unwrap();
     let state = crate::test_support::test_core_in(temp.path().to_path_buf());
     let mission_id = {
@@ -410,25 +367,12 @@ async fn mission_signal_preserves_human_calls_and_gates_roster_handles() {
         mission_id
     };
 
-    let human = mission_signal_impl(
-        &state,
-        PostSignalInput {
-            mission_id: mission_id.clone(),
-            from: None,
-            signal_type: "human_said".into(),
-            payload: serde_json::json!({"text": "hello"}),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(human.from, "human");
-
     let roster = mission_signal_impl(
         &state,
         PostSignalInput {
             mission_id: mission_id.clone(),
             from: Some("reviewer".into()),
-            signal_type: "ask_human".into(),
+            signal_type: "ask".into(),
             payload: serde_json::json!({"question": "ready?"}),
         },
     )
@@ -441,7 +385,7 @@ async fn mission_signal_preserves_human_calls_and_gates_roster_handles() {
         PostSignalInput {
             mission_id: mission_id.clone(),
             from: Some("missing".into()),
-            signal_type: "ask_human".into(),
+            signal_type: "ask".into(),
             payload: serde_json::json!({}),
         },
     )
@@ -449,32 +393,57 @@ async fn mission_signal_preserves_human_calls_and_gates_roster_handles() {
     .unwrap_err();
     assert_eq!(unknown.to_string(), "@missing is not in the mission roster");
 
-    for signal_type in [
-        "human_said",
-        "human_response",
-        "human_question",
-        "mission_goal",
-    ] {
-        let error = mission_signal_impl(
-            &state,
-            PostSignalInput {
-                mission_id: mission_id.clone(),
-                from: Some("reviewer".into()),
-                signal_type: signal_type.into(),
-                payload: serde_json::json!({}),
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("reserved"),
-            "{signal_type}: {error}"
-        );
+    let mission = get(&state.db.get().unwrap(), &mission_id).unwrap();
+    let dir = event_log::mission_dir(&state.app_data_dir, mission.crew_id.as_deref(), &mission_id);
+    let mut file = roster::load(&state.db.get().unwrap(), &state.app_data_dir, &mission)
+        .unwrap()
+        .file;
+    for handle in ["", "human", "router", "runner", "system"] {
+        let mut slot = file.slots[0].clone();
+        slot.handle = handle.into();
+        file.slots.push(slot);
     }
+    roster::write(&dir, &file).unwrap();
+    let log = EventLog::open(&dir).unwrap();
+    let size = log.size().unwrap();
+    for from in [
+        None,
+        Some("reviewer"),
+        Some(""),
+        Some("human"),
+        Some("runner"),
+        Some("system"),
+        Some("router"),
+    ] {
+        for signal_type in SignalKind::ALL.iter().map(|kind| kind.as_str()).chain([
+            "human_said",
+            "ask_human",
+            "unknown",
+        ]) {
+            if matches!(
+                (from, signal_type),
+                (None, "respond") | (Some("reviewer"), "ask")
+            ) {
+                continue;
+            }
+            mission_signal_impl(
+                &state,
+                PostSignalInput {
+                    mission_id: mission_id.clone(),
+                    from: from.map(str::to_owned),
+                    signal_type: signal_type.into(),
+                    payload: serde_json::json!({"question_id":roster.id, "choice":"yes"}),
+                },
+            )
+            .await
+            .unwrap_err();
+        }
+    }
+    assert_eq!(log.size().unwrap(), size);
 }
 
 #[tokio::test]
-async fn human_response_must_name_a_pending_question() {
+async fn respond_must_name_a_pending_question() {
     let temp = tempfile::tempdir().unwrap();
     let state = crate::test_support::test_core_in(temp.path().to_path_buf());
     let mission = {
@@ -488,7 +457,7 @@ async fn human_response_must_name_a_pending_question() {
             PostSignalInput {
                 mission_id: mission.id.clone(),
                 from: None,
-                signal_type: "human_response".into(),
+                signal_type: "respond".into(),
                 payload: serde_json::json!({"question_id": question_id, "choice": "yes"}),
             },
         )
@@ -505,42 +474,26 @@ async fn human_response_must_name_a_pending_question() {
         PostSignalInput {
             mission_id: mission.id.clone(),
             from: Some("reviewer".into()),
-            signal_type: "ask_human".into(),
+            signal_type: "ask".into(),
             payload: serde_json::json!({"prompt": "Proceed?", "choices": ["yes", "no"]}),
         },
     )
     .await
     .unwrap();
-    let log = EventLog::open(&event_log::mission_dir(
-        &state.app_data_dir,
-        mission.crew_id.as_deref(),
-        &mission.id,
-    ))
-    .unwrap();
-    let card = log
-            .append(EventDraft::signal(
-                mission.crew_id.as_deref(),
-                mission.id.clone(),
-                "router",
-                SignalType::new("human_question"),
-                serde_json::json!({"triggered_by": ask.id, "prompt": "Proceed?", "choices": ["yes", "no"]}),
-            ))
-            .unwrap();
-
     let error = answer("missing").await.unwrap_err();
     assert_eq!(
         error.to_string(),
         format!(
             "missing is not a pending question; pending question IDs: {}",
-            card.id
+            ask.id
         )
     );
 
     let response = answer(&ask.id).await.unwrap();
-    assert_eq!(response.payload["question_id"], card.id.as_str());
+    assert_eq!(response.payload["question_id"], ask.id.as_str());
     assert_eq!(response.payload["delivery"], "inbox");
 
-    let error = answer(&card.id).await.unwrap_err();
+    let error = answer(&ask.id).await.unwrap_err();
     assert!(
         error.to_string().contains("the mission has none pending"),
         "an answered question is no longer pending: {error}"
@@ -833,7 +786,7 @@ fn post_message_rejects_non_running_mission() {
 }
 
 #[test]
-fn start_writes_two_opening_events_and_sidecar() {
+fn start_writes_one_opening_event_and_sidecar() {
     let pool = pool();
     let mut conn = pool.get().unwrap();
     let crew_id = seed_crew(&conn, "Alpha");
@@ -864,11 +817,10 @@ fn start_writes_two_opening_events_and_sidecar() {
     // A mission without an explicit goal starts with an empty goal.
     assert_eq!(out.goal, "");
 
-    // Event log has mission_start + mission_goal.
     let mission_dir = event_log::mission_dir(tmp.path(), Some(&crew_id), &out.mission.id);
     let log = EventLog::open(&mission_dir).unwrap();
     let entries = log.read_from(0).unwrap();
-    assert_eq!(entries.len(), 2, "expected two opening events");
+    assert_eq!(entries.len(), 1, "expected only mission_start");
 
     let first = &entries[0].event;
     assert_eq!(first.kind, EventKind::Signal);
@@ -881,18 +833,7 @@ fn start_writes_two_opening_events_and_sidecar() {
     assert_eq!(first.payload["cwd"], "/tmp/work");
     assert_eq!(first.payload["permission_mode"], "bypass");
 
-    let second = &entries[1].event;
-    assert_eq!(second.kind, EventKind::Signal);
-    assert_eq!(second.from, "human");
-    assert_eq!(
-        second.signal_type.as_ref().unwrap().as_str(),
-        "mission_goal"
-    );
-    assert_eq!(second.payload["text"], "");
-    // mission_goal must sort strictly after mission_start.
-    assert!(second.id > first.id);
-
-    // No signal_types sidecar — CLI validation is enum-based now.
+    assert!(out.mission.goal_override.is_none());
     let stale_sidecar = event_log::crew_dir(tmp.path(), &crew_id).join("signal_types.json");
     assert!(
         !stale_sidecar.exists(),
@@ -1110,6 +1051,19 @@ fn start_uses_explicit_mission_goal() {
     .unwrap();
 
     assert_eq!(out.goal, "override goal");
+    assert_eq!(
+        get(&conn, &out.mission.id)
+            .unwrap()
+            .goal_override
+            .as_deref(),
+        Some("override goal")
+    );
+    assert_eq!(
+        read_events(tmp.path(), &conn, &out.mission.id)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -1144,14 +1098,22 @@ fn a_resumed_member_keeps_empty_mission_goal() {
         &out.mission.id,
     ))
     .unwrap();
-    let goal = crate::router::LaunchInputs::latest_mission_goal_text(&log);
+    log.append(EventDraft::signal(
+        Some(&crew_id),
+        &out.mission.id,
+        "human",
+        "mission_goal",
+        serde_json::json!({"text":"obsolete"}),
+    ))
+    .unwrap();
+    let persisted = get(&conn, &out.mission.id).unwrap();
     let snapshot = roster::snapshot(Some(&crew), &roster);
     let (system_prompt, first_turn) = crate::runtimes::for_key(Runtime::ClaudeCode.key())
         .prompt_channels()
         .member(
             roster[0].role.system_prompt.as_deref(),
             snapshot.crew_addendum.as_deref(),
-            Some(&goal),
+            persisted.goal_override.as_deref(),
             false,
         );
     assert_eq!(
@@ -1201,8 +1163,8 @@ fn stop_marks_completed_and_appends_event() {
     ))
     .unwrap();
     let entries = log.read_from(0).unwrap();
-    assert_eq!(entries.len(), 3, "start + goal + stopped");
-    let last = &entries[2].event;
+    assert_eq!(entries.len(), 2, "start + stopped");
+    let last = &entries[1].event;
     assert_eq!(
         last.signal_type.as_ref().unwrap().as_str(),
         "mission_stopped"
@@ -1848,18 +1810,9 @@ fn read_events_returns_appended_in_order() {
     )
     .unwrap();
 
-    // mission_start + mission_goal — that's all the opening events
-    // plant. Mirrors what the workspace UI sees on first mount.
     let events = read_events(tmp.path(), &conn, &out.mission.id).unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(
-        events[0].signal_type.as_ref().unwrap().as_str(),
-        "mission_start"
-    );
-    assert_eq!(
-        events[1].signal_type.as_ref().unwrap().as_str(),
-        "mission_goal"
-    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].signal_kind(), Some(SignalKind::MissionStart));
 }
 
 #[test]
@@ -1938,8 +1891,8 @@ fn mission_activity_from_log_defaults_busy_until_all_live_slots_idle() {
     .unwrap();
     assert_eq!(
         mission_activity_from_log(&mission_dir, &live_handles),
-        Some(MissionActivityState::Busy),
-        "a runner_status row from a pre-#632 log counts the same"
+        Some(MissionActivityState::Idle),
+        "an obsolete runner_status row is ignored"
     );
 }
 
@@ -2025,7 +1978,7 @@ fn mission_activity_uses_running_slot_handles_only() {
 fn pending_ask_count_from_log_pairs_questions_with_responses() {
     // A mission whose router isn't mounted (post-restart, terminal
     // status, etc.) still needs an accurate pending-ask count for the
-    // Missions list flag. Append two human_question events and answer
+    // Missions list flag. Append two ask events and answer
     // only the second one; the helper must report 1 unanswered.
     use runner_core::model::{EventDraft, EventKind, SignalType};
 
@@ -2063,8 +2016,8 @@ fn pending_ask_count_from_log_pairs_questions_with_responses() {
         .append(EventDraft::signal(
             Some(&crew_id),
             out.mission.id.clone(),
-            "router",
-            SignalType::new("human_question"),
+            "lead",
+            SignalKind::Ask,
             serde_json::json!({"prompt": "?"}),
         ))
         .unwrap();
@@ -2072,8 +2025,8 @@ fn pending_ask_count_from_log_pairs_questions_with_responses() {
         .append(EventDraft::signal(
             Some(&crew_id),
             out.mission.id.clone(),
-            "router",
-            SignalType::new("human_question"),
+            "lead",
+            SignalKind::Ask,
             serde_json::json!({"prompt": "??"}),
         ))
         .unwrap();
@@ -2086,7 +2039,7 @@ fn pending_ask_count_from_log_pairs_questions_with_responses() {
         kind: EventKind::Signal,
         from: "human".into(),
         to: Default::default(),
-        signal_type: Some(SignalType::new("human_response")),
+        signal_type: Some(SignalType::new("respond")),
         payload: serde_json::json!({"question_id": q1.id, "choice": "yes"}),
     })
     .unwrap();
@@ -2634,4 +2587,44 @@ fn deleting_an_archived_mission_only_removes_managed_images() {
     assert!(!saved.exists());
     assert_eq!(std::fs::read(&image).unwrap(), test_png());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "log");
+}
+
+#[test]
+fn cold_pending_count_without_roster_uses_only_trusted_membership_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = EventLog::open(dir.path()).unwrap();
+    let signal = |from: &str, kind: &str, payload| {
+        log.append(EventDraft::signal(None, "m", from, kind, payload))
+            .unwrap()
+            .id
+    };
+    let ask = |from: &str| signal(from, "ask", serde_json::json!({}));
+    let initial = ask("initial");
+    ask("unknown");
+    ask("late");
+    signal("human", "role_joined", serde_json::json!({"handle":"late"}));
+    ask("late");
+    signal(
+        "human",
+        "role_removed",
+        serde_json::json!({"handle":"initial"}),
+    );
+    ask("initial");
+    signal(
+        "late",
+        "role_removed",
+        serde_json::json!({"handle":"unknown"}),
+    );
+    signal(
+        "late",
+        "respond",
+        serde_json::json!({"question_id":initial}),
+    );
+    assert_eq!(count_pending_asks_from_log(dir.path()), 2);
+    signal(
+        "human",
+        "respond",
+        serde_json::json!({"question_id":initial}),
+    );
+    assert_eq!(count_pending_asks_from_log(dir.path()), 1);
 }

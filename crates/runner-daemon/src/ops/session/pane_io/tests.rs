@@ -2390,7 +2390,7 @@ fn managed_agent_input_policy_and_draft_inbox_tracking() {
         },
     );
 
-    // 3. Pending Feed ask_human alone does NOT restrict terminal input.
+    // 3. Pending Feed ask alone does NOT restrict terminal input.
     let m1 = "01MISSION_ASK_000000000001";
     let m1_coder = "01MEM_ASK_CODER_0000000001";
     fx.seed_mission(
@@ -2407,7 +2407,7 @@ fn managed_agent_input_policy_and_draft_inbox_tracking() {
         None,
         m1,
         "coder",
-        runner_core::model::SignalType::new("human_question"),
+        runner_core::model::SignalKind::Ask,
         serde_json::json!({"prompt": "Ship?", "choices": ["yes", "no"]}),
     ))
     .unwrap();
