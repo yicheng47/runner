@@ -186,6 +186,11 @@ impl NativeRoot {
                                             cx,
                                         );
                                         let status = status.ok();
+                                        let wsl_snapshot =
+                                            status.as_ref().and_then(|s| s.wsl.clone());
+                                        this.app_store.update(cx, |store, _| {
+                                            store.set_wsl_status(wsl_snapshot);
+                                        });
                                         if !this.remote_client.is_active() {
                                             this.setup.refresh_with(
                                                 &this.app_store,
@@ -194,6 +199,9 @@ impl NativeRoot {
                                                 cx,
                                             );
                                         }
+                                        this.usage.claude_wsl = status.as_ref().is_some_and(|s| {
+                                            s.uses_wsl(runner_core::Runtime::ClaudeCode)
+                                        });
                                         this.usage.installed = status
                                             .as_ref()
                                             .map(
@@ -398,6 +406,13 @@ impl NativeRoot {
             cx,
         );
         let initial_runtime_status = core.runtime_status_list().ok();
+        let initial_wsl_status = initial_runtime_status.as_ref().and_then(|s| s.wsl.clone());
+        app_store.update(cx, |store, _| {
+            store.set_wsl_status(initial_wsl_status);
+        });
+        let claude_wsl = initial_runtime_status
+            .as_ref()
+            .is_some_and(|s| s.uses_wsl(runner_core::Runtime::ClaudeCode));
         let initial_usage_installed = initial_runtime_status
             .as_ref()
             .map(crate::surfaces::app_shell::usage_installed_from_status)
@@ -492,7 +507,10 @@ impl NativeRoot {
             route: initial_route.clone(),
             settings_return_route: initial_route,
             settings_return_remote_drawer_shell: None,
-            usage: surfaces::app_shell::UsageState::new(initial_usage_installed),
+            usage: surfaces::app_shell::UsageState {
+                claude_wsl,
+                ..surfaces::app_shell::UsageState::new(initial_usage_installed)
+            },
             agent_updates: initial_agent_updates,
             runtime_navigation_history,
             runtime_navigation_index,

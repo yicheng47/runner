@@ -5,9 +5,10 @@ use unicode_normalization::UnicodeNormalization;
 use super::agent_config_dir;
 use crate::error::{Error, Result};
 use crate::runtimes::helpers::{
-    is_broad_trust_root, resolve_config_write_path, resolve_project_trust_root,
-    write_config_atomically,
+    is_broad_trust_root, is_broad_wsl_trust_root, resolve_config_write_path,
+    resolve_project_trust_root, resolve_project_trust_root_with_wsl, write_config_atomically,
 };
+use crate::runtimes::RuntimeTargetContext;
 
 const ACCEPTED: &str = "hasTrustDialogAccepted";
 const TRUSTED_PROJECT: &str = concat!(
@@ -42,6 +43,102 @@ pub(super) fn has_project_trust(cwd: &Path, config_dir: Option<&str>) -> bool {
     };
     let config_path = config_path(cwd, &home, agent_config_dir(config_dir));
     has_project_trust_at(cwd, &config_path)
+}
+
+pub(super) fn seed_project_trust_for_wsl(
+    host_cwd: &Path,
+    config_dir: Option<&str>,
+    wsl: &RuntimeTargetContext,
+) -> Result<()> {
+    let Some(config_path) = wsl_config_path(config_dir, wsl) else {
+        return Err(Error::msg("WSL2 home directory is not available"));
+    };
+    let Some(linux_root) = wsl_trust_root(host_cwd, wsl)? else {
+        return Ok(());
+    };
+    if is_broad_wsl_trust_root(&linux_root, wsl.target_home.as_deref(), &wsl.automount_root) {
+        log::debug!(
+            "skipping broad WSL2 Claude Code project trust root: cwd={} root={linux_root}",
+            host_cwd.display()
+        );
+        return Ok(());
+    }
+    let key: String = linux_root.nfc().collect();
+    let _guard = super::onboarding::CONFIG_LOCK
+        .lock()
+        .map_err(|_| Error::msg("Claude Code config lock poisoned"))?;
+    let path = resolve_config_write_path(&config_path)?;
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(contents) = with_project_trust(&raw, &key)? {
+        // On Windows over 9P UNC, write through a Linux-side helper as the pinned
+        // user so `~/.claude.json` preserves its `0600` Unix mode (#988 SF-12).
+        #[cfg(windows)]
+        if let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } =
+            &wsl.execution_target
+            && let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&path.to_string_lossy())
+        {
+            crate::wsl::write_private_linux_file(
+                distro,
+                user,
+                &unc.linux_path,
+                contents.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        write_config_atomically(&path, contents.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub(super) fn has_project_trust_for_wsl(
+    host_cwd: &Path,
+    config_dir: Option<&str>,
+    wsl: &RuntimeTargetContext,
+) -> bool {
+    let Some(config_path) = wsl_config_path(config_dir, wsl) else {
+        return false;
+    };
+    let Ok(Some(linux_root)) = wsl_trust_root(host_cwd, wsl) else {
+        return false;
+    };
+    let key: String = linux_root.nfc().collect();
+    let Ok(raw) = std::fs::read_to_string(&config_path) else {
+        return false;
+    };
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    document
+        .get("projects")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|projects| projects.get(&key))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|project| project.get(ACCEPTED))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+fn wsl_config_path(config_dir: Option<&str>, wsl: &RuntimeTargetContext) -> Option<PathBuf> {
+    if let Some(dir) = config_dir.filter(|s| !s.trim().is_empty()) {
+        return wsl
+            .resolve_target_env_dir_on_host(dir, wsl.target_cwd.as_deref())
+            .map(|dir| dir.join(".claude.json"));
+    }
+    wsl.host_home.as_ref().map(|home| home.join(".claude.json"))
+}
+
+fn wsl_trust_root(host_cwd: &Path, wsl: &RuntimeTargetContext) -> Result<Option<String>> {
+    let wsl_pair = wsl
+        .wsl_distro()
+        .map(|distro| (distro, wsl.automount_root.as_str()));
+    let host_root = resolve_project_trust_root_with_wsl(host_cwd, wsl_pair)?;
+    Ok(wsl
+        .translate_host_path_to_target(&host_root)
+        .or_else(|| wsl.target_cwd.clone()))
 }
 
 fn has_project_trust_at(cwd: &Path, config_path: &Path) -> bool {

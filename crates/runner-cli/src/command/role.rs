@@ -199,6 +199,11 @@ pub(super) fn role_fields(fields: &RoleFields, update: bool) -> Result<Value, Cl
     if !env.is_empty() || !update {
         insert_value(&mut value, "env", json!(env));
     }
-    insert_string(&mut value, "working_dir", fields.cwd.as_deref());
+    let working_dir = fields
+        .cwd
+        .as_deref()
+        .map(|cwd| translate_wsl_path_like_arg(cwd, true))
+        .transpose()?;
+    insert_string(&mut value, "working_dir", working_dir.as_deref());
     Ok(value)
 }

@@ -432,6 +432,7 @@ impl NativeRoot {
             effort: modal.effort_override(),
             speed: modal.speed_override(),
             task: normalized_value(form.task.read(cx).text()),
+            execution_target: None,
         };
         let modal = self.start_chat_modal.as_mut().unwrap();
         modal.submitting = true;

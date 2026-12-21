@@ -36,6 +36,14 @@ impl FilesView {
         }
     }
 
+    pub(super) fn watch_path(&self) -> Option<&Path> {
+        match &self.body {
+            Body::Root(state) => Some(&state.root.path),
+            Body::WslStopped { path, .. } => Some(path.as_path()),
+            _ => None,
+        }
+    }
+
     pub(in super::super) fn generation(&self) -> u64 {
         self.generation
     }
@@ -47,7 +55,7 @@ impl FilesView {
     pub(crate) fn changes_root_is_git(&self) -> Option<bool> {
         match &self.body {
             Body::Loading => None,
-            Body::Remote => Some(true),
+            Body::Remote | Body::WslStopped { .. } => Some(true),
             Body::Root(state) => Some(state.root.git.is_some()),
             Body::Choose | Body::Missing { .. } | Body::Failed(_) => Some(false),
         }
@@ -57,7 +65,11 @@ impl FilesView {
         match &self.body {
             Body::Loading => LinkRoot::Pending,
             Body::Root(state) => LinkRoot::Root(state.root.path.clone()),
-            Body::Remote | Body::Choose | Body::Missing { .. } | Body::Failed(_) => LinkRoot::None,
+            Body::Remote
+            | Body::Choose
+            | Body::Missing { .. }
+            | Body::WslStopped { .. }
+            | Body::Failed(_) => LinkRoot::None,
         }
     }
 
@@ -211,6 +223,17 @@ impl FilesView {
                 self.body = Body::Missing { path };
                 self.notify_owner(cx);
             }
+            Ok(FilesRootOutcome::WslStopped { path, distro }) => {
+                self.pending_restore = None;
+                self.reveal = None;
+                self.body = Body::WslStopped {
+                    path,
+                    distro,
+                    waking: false,
+                    error: None,
+                };
+                self.notify_owner(cx);
+            }
             Err(error) => {
                 self.pending_restore = None;
                 self.reveal = None;
@@ -229,6 +252,50 @@ impl FilesView {
         self.watched_root_changed(cx);
         self.settle_links(cx);
         cx.notify();
+    }
+
+    pub(super) fn wake_wsl_root(&mut self, cx: &mut Context<Self>) {
+        if let Body::WslStopped { waking, error, .. } = &mut self.body {
+            if *waking {
+                return;
+            }
+            *waking = true;
+            *error = None;
+            cx.notify();
+        } else {
+            return;
+        }
+        let subject = subject(&self.context);
+        let panel_subject = self.context.subject.clone();
+        let origin = cx.entity_id();
+        self.request(
+            cx,
+            move |client| client.files_root_wake(&subject),
+            move |this, result, cx| match result {
+                Ok(outcome) => {
+                    let woke_root = matches!(&outcome, FilesRootOutcome::Root(_));
+                    let client = this.client.clone();
+                    this.apply_outcome(Ok(outcome), cx);
+                    if woke_root {
+                        crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
+                            cx.emit(FilesEvent::RootChanged {
+                                subject: panel_subject,
+                                origin,
+                            });
+                        });
+                    }
+                }
+                Err(wake_error) => {
+                    if let Body::WslStopped { waking, error, .. } = &mut this.body {
+                        *waking = false;
+                        *error = Some(wake_error.to_string().into());
+                        cx.notify();
+                    } else {
+                        this.apply_outcome(Err(wake_error), cx);
+                    }
+                }
+            },
+        );
     }
 
     fn load_recent(&mut self, cx: &mut Context<Self>) {
@@ -418,7 +485,7 @@ impl FilesView {
     fn rebuild_picker(&mut self, cx: &mut Context<Self>) {
         let (current, own_checkout_top) = match &self.body {
             Body::Root(state) => (state.root.path.clone(), state.root.own_checkout_top.clone()),
-            Body::Missing { path } => (path.clone(), None),
+            Body::Missing { path } | Body::WslStopped { path, .. } => (path.clone(), None),
             _ => (PathBuf::new(), None),
         };
         let projects = if self.context.project.is_none() {
@@ -622,6 +689,7 @@ impl FilesView {
                 false,
             ),
             Body::Missing { path } => (picker::folder_name(path), "git-branch.svg", true),
+            Body::WslStopped { path, .. } => (picker::folder_name(path), "folder.svg", true),
             _ => return div().into_any_element(),
         };
         let anchor = self.picker_anchor.clone();
@@ -1473,6 +1541,71 @@ impl FilesView {
             "folder-x.svg",
             crate::i18n::text("ui.this_folder_no_longer_exists"),
             crate::i18n::tf("format.folder_was_moved_or_deleted", &[("path", shown)]),
+            Some(actions),
+        )
+    }
+
+    pub(super) fn render_wsl_stopped(
+        &self,
+        path: &Path,
+        distro: &str,
+        waking: bool,
+        error: Option<&SharedString>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let wake_root = cx.entity();
+        let choose_root = cx.entity();
+        let buttons = div()
+            .flex()
+            .gap_2()
+            .justify_center()
+            .child(
+                Button::new(
+                    "files-wake-wsl",
+                    if waking {
+                        crate::i18n::text("wsl.waking")
+                    } else {
+                        crate::i18n::text("wsl.wake_button")
+                    },
+                )
+                .variant(ButtonVariant::Secondary)
+                .loading(waking)
+                .disabled(waking)
+                .debug_selector("FILES_WAKE_WSL")
+                .on_press(move |_, cx| {
+                    wake_root.update(cx, |this, cx| this.wake_wsl_root(cx));
+                }),
+            )
+            .child(
+                Button::new("files-choose-root", crate::i18n::text("ui.choose_ellipsis"))
+                    .variant(ButtonVariant::Outline)
+                    .disabled(waking)
+                    .on_press(move |window, cx| {
+                        choose_root.update(cx, |this, cx| this.toggle_picker(window, cx))
+                    }),
+            );
+        let actions = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(buttons)
+            .children(error.map(|message| {
+                div()
+                    .text_size(theme::text_meta())
+                    .text_color(theme::danger())
+                    .child(message.clone())
+            }))
+            .into_any_element();
+        let shown = compact_missing_path(path);
+        self.render_message(
+            "FILES_WSL_STOPPED",
+            "folder.svg",
+            crate::i18n::text("wsl.files_stopped_title"),
+            crate::i18n::tf(
+                "wsl.files_stopped_body",
+                &[("distro", distro.to_owned()), ("path", shown)],
+            ),
             Some(actions),
         )
     }

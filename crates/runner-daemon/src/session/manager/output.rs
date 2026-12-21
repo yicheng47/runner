@@ -32,6 +32,7 @@ pub(super) type ConversationCheck = Box<dyn FnOnce() -> Option<bool> + Send>;
 
 /// A session with an account origin checks that folder through the adapter's
 /// accounts hook; every other chat asks its runtime adapter directly.
+#[cfg(test)]
 pub(super) fn conversation_exists(
     adapter: &dyn crate::runtimes::RuntimeAdapter,
     account_origin: Option<&Path>,
@@ -40,8 +41,31 @@ pub(super) fn conversation_exists(
     app_data_dir: Option<&Path>,
     key: &str,
 ) -> Option<bool> {
-    if let (Some(accounts), Some(origin)) = (adapter.accounts(), account_origin) {
-        return accounts.conversation_exists_in(origin, cwd, key);
+    conversation_exists_for_target(adapter, account_origin, cwd, env, app_data_dir, key, None)
+}
+
+pub(super) fn conversation_exists_for_target(
+    adapter: &dyn crate::runtimes::RuntimeAdapter,
+    account_origin: Option<&Path>,
+    cwd: Option<&str>,
+    env: &HashMap<String, String>,
+    app_data_dir: Option<&Path>,
+    key: &str,
+    target: Option<&crate::runtimes::RuntimeTargetContext>,
+) -> Option<bool> {
+    #[cfg(windows)]
+    if let Some(distro) = target.and_then(crate::runtimes::RuntimeTargetContext::wsl_distro) {
+        // Never touch `\\wsl.localhost\<distro>\…` when the distro is stopped
+        // (e.g. during `early_resume_exit` after `wsl --terminate`), which would
+        // cold-boot the distro or misclassify P9NP errors as missing history (#988).
+        if !crate::wsl::WslService::is_distro_running_static(distro) {
+            return None;
+        }
+    }
+    if !target.is_some_and(crate::runtimes::RuntimeTargetContext::is_wsl) {
+        if let (Some(accounts), Some(origin)) = (adapter.accounts(), account_origin) {
+            return accounts.conversation_exists_in(origin, cwd, key);
+        }
     }
     adapter.conversation_exists(
         key,
@@ -49,6 +73,7 @@ pub(super) fn conversation_exists(
             cwd,
             role_env: env,
             app_data_dir,
+            target,
         },
     )
 }
@@ -141,6 +166,31 @@ pub(super) fn update_local_input_state(
 }
 
 impl SessionManager {
+    /// Target-aware variant of [`Self::probe_env`]: seeds WSL2 probes from the
+    /// distro's captured Linux login-shell env instead of host Windows `shell_env`
+    /// so Windows `CODEX_HOME`/`CLAUDE_CONFIG_DIR` never corrupt Linux path lookups (#988).
+    pub(super) fn probe_env_for_target(
+        &self,
+        adapter: &dyn crate::runtimes::RuntimeAdapter,
+        role_env: &HashMap<String, String>,
+        wsl_env: Option<&crate::wsl::WslSessionEnv>,
+    ) -> HashMap<String, String> {
+        if let Some(wsl_env) = wsl_env {
+            let mut env: HashMap<String, String> = if adapter.probe_uses_shell_env() {
+                wsl_env
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            env.extend(role_env.clone());
+            return env;
+        }
+        self.probe_env(adapter, role_env)
+    }
+
     /// The environment a runtime's conversation probe reads, matching the
     /// one its agent was spawned with.
     pub(super) fn probe_env(
@@ -535,7 +585,36 @@ impl SessionManager {
                 }
             }
             #[cfg(windows)]
+            let wsl_crashed_distro = (final_status == crate::model::SessionStatus::Crashed)
+                .then(|| {
+                    session_end
+                        .snapshot
+                        .as_ref()
+                        .and_then(|row| match row.execution_target() {
+                            runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } => {
+                                Some(distro)
+                            }
+                            runner_core::wsl_paths::ExecutionTarget::Native => None,
+                        })
+                })
+                .flatten();
+            // Drop `session_end` BEFORE running any `wsl.exe` check so Windows
+            // shutdown exit guards never block waiting on a slow WSL probe (#988).
+            #[cfg(windows)]
             drop(session_end);
+            #[cfg(windows)]
+            if let Some(distro) = wsl_crashed_distro
+                && manager_t.wsl().is_distro_confirmed_stopped(&distro)
+            {
+                // Distro confirmed absent from a successful running-list check:
+                // drop stale warm envs, record confirmed stop, invalidate cached
+                // WSL status, and notify the UI so recovery copy reflects the
+                // confirmed stop rather than an ordinary crash (#988 SF-8).
+                manager_t.wsl().forget_distro_env(&distro);
+                manager_t.wsl().mark_distro_confirmed_stopped(&distro);
+                manager_t.wsl().invalidate_status_snapshot_cache();
+                manager_t.wsl().emit_runtime_changed();
+            }
             if resume_failed {
                 events.warning(&WarningEvent {
                     session_id: session_id.clone(),

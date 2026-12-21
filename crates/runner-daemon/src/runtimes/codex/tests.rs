@@ -6,6 +6,14 @@ fn codex_launch_env_advertises_ghostty_only_on_unix() {
     assert_eq!(codex_launch_env(true), &[("TERM_PROGRAM", "ghostty")]);
     assert!(codex_launch_env(false).is_empty());
     assert_eq!(Codex.launch_env(), codex_launch_env(cfg!(unix)));
+    assert_eq!(
+        Codex.launch_env_for_target(crate::runtimes::TargetOs::Linux),
+        &[("TERM_PROGRAM", "ghostty")]
+    );
+    assert_eq!(
+        Codex.launch_env_remove_for_target(crate::runtimes::TargetOs::Linux),
+        &["TERM_PROGRAM_VERSION"]
+    );
 }
 
 #[test]

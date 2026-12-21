@@ -103,7 +103,12 @@ pub struct CaptureRequest {
     pub session_id: String,
     pub mission_id: Option<String>,
     pub sessions_root: PathBuf,
-    pub spawn_cwd: String,
+    /// Persisted `sessions.cwd` row value used to disambiguate SQLite siblings
+    /// (`fallback_row_is_unambiguous` and `count_capture_siblings`).
+    pub row_cwd: String,
+    /// Cwd string written into Codex rollout `session_meta.payload.cwd`
+    /// (`<linux_cwd>` on WSL2; identical to `row_cwd` on native hosts, #988).
+    pub rollout_cwd: String,
     pub started_at: DateTime<Utc>,
     pub expected_row_started_at: String,
     pub spawn_pid: Option<i32>,
@@ -116,16 +121,63 @@ pub fn spawn_capture(request: CaptureRequest) {
     std::thread::spawn(move || run(request));
 }
 
+const WSL_RUNNING_CHECK_INTERVAL: Duration = Duration::from_millis(2500);
+
+/// Throttles `wsl.exe --list --running --quiet` checks during rollout polling
+/// to once every ~2.5 s while still allowing immediate re-checks on read errors
+/// (#988 SF-21).
+struct WslRunningThrottle {
+    last_checked: Option<Instant>,
+    last_running: bool,
+}
+
+impl WslRunningThrottle {
+    fn new() -> Self {
+        Self {
+            last_checked: None,
+            last_running: true,
+        }
+    }
+
+    fn check(&mut self, now: Instant, force: bool, probe: impl FnOnce() -> bool) -> bool {
+        if !force
+            && let Some(last) = self.last_checked
+            && now.saturating_duration_since(last) < WSL_RUNNING_CHECK_INTERVAL
+        {
+            return self.last_running;
+        }
+        self.last_checked = Some(now);
+        self.last_running = probe();
+        self.last_running
+    }
+}
+
 fn run(request: CaptureRequest) {
-    if !request.sessions_root.is_dir() {
+    let wsl_distro =
+        runner_core::wsl_paths::parse_wsl_unc(&request.sessions_root.to_string_lossy())
+            .map(|unc| unc.distro);
+    let wsl_probe = || -> bool {
+        #[cfg(windows)]
+        if let Some(ref distro) = wsl_distro {
+            return crate::wsl::WslService::is_distro_running_static(distro);
+        }
+        let _ = &wsl_distro;
+        true
+    };
+    let mut wsl_throttle = WslRunningThrottle::new();
+    if !wsl_throttle.check(Instant::now(), true, wsl_probe) || !request.sessions_root.is_dir() {
         return;
     }
 
-    // Rollout dirs are partitioned by *local* date. The user might
-    // start codex right before midnight and the rollout could land in
-    // the next day's dir, so probe both.
+    // Rollout dirs are partitioned by *local* date. Include day - 1 as well
+    // as day + 1 so UTC+ Windows hosts reading UTC WSL2 rollouts between
+    // midnight and offset hours find the previous-day directory (#988).
     let local_started = request.started_at.with_timezone(&Local);
-    let candidates = [local_started, local_started + chrono::Duration::days(1)];
+    let candidates = [
+        local_started - chrono::Duration::days(1),
+        local_started,
+        local_started + chrono::Duration::days(1),
+    ];
 
     let deadline = Instant::now() + Duration::from_secs(CAPTURE_TIMEOUT_SECS);
     // `done` holds paths we've definitively decided about — either
@@ -134,14 +186,33 @@ fn run(request: CaptureRequest) {
     // that returned a transient verdict (empty / mid-write JSON) are
     // intentionally NOT inserted, so the next poll re-reads them.
     let mut done: HashSet<PathBuf> = HashSet::new();
+    let mut force_wsl_check = false;
 
     loop {
+        // Stop polling immediately once the session exits or its WSL2 distro
+        // stops so post-termination polling never cold-boots a stopped distro (#988).
+        if request
+            .manager
+            .upgrade()
+            .is_none_or(|manager| !manager.session_live(&request.session_id))
+            || !wsl_throttle.check(Instant::now(), force_wsl_check, wsl_probe)
+        {
+            return;
+        }
+        force_wsl_check = false;
+        if wsl_distro.is_some() && !request.sessions_root.is_dir() {
+            // Re-check distro liveness immediately if the UNC sessions root becomes unreadable.
+            force_wsl_check = true;
+            if !wsl_throttle.check(Instant::now(), true, wsl_probe) {
+                return;
+            }
+        }
         let (scan, source) = if let Some(pid) = request.spawn_pid {
             scan_pid_result_or_fallback(
                 open_rollout_paths_for_pid(pid, &request.sessions_root),
                 &request.sessions_root,
                 &candidates,
-                &request.spawn_cwd,
+                &request.rollout_cwd,
                 request.started_at,
                 request.prompt_marker.as_deref(),
                 &mut done,
@@ -150,7 +221,7 @@ fn run(request: CaptureRequest) {
             scan_fallback_with_marker(
                 &request.sessions_root,
                 &candidates,
-                &request.spawn_cwd,
+                &request.rollout_cwd,
                 request.started_at,
                 request.prompt_marker.as_deref(),
                 &mut done,
@@ -172,7 +243,7 @@ fn run(request: CaptureRequest) {
                         &request.pool,
                         &request.session_id,
                         &request.expected_row_started_at,
-                        &request.spawn_cwd,
+                        &request.row_cwd,
                     );
                 if row_ok {
                     // Race guard: another watcher may have already
@@ -1264,5 +1335,49 @@ mod tests {
             !fallback_row_is_unambiguous(&pool, &current_id, started, "/repo"),
             "fallback must fail closed when an inherited-cwd row and explicit-cwd row could share the rollout cwd",
         );
+    }
+
+    #[test]
+    fn wsl_running_throttle_checks_at_interval_or_immediately_on_force() {
+        let start = Instant::now();
+        let mut throttle = WslRunningThrottle::new();
+        let mut calls = 0usize;
+
+        assert!(throttle.check(start, false, || {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 1);
+
+        // Polls within 2.5 s reuse the cached result without spawning `wsl.exe`.
+        for ms in [400, 800, 1200, 2000, 2499] {
+            assert!(
+                throttle.check(start + Duration::from_millis(ms), false, || {
+                    calls += 1;
+                    true
+                })
+            );
+        }
+        assert_eq!(calls, 1);
+
+        // Once the 2.5 s interval elapses, the next poll probes again.
+        assert!(
+            throttle.check(start + WSL_RUNNING_CHECK_INTERVAL, false, || {
+                calls += 1;
+                true
+            })
+        );
+        assert_eq!(calls, 2);
+
+        // A read error (`force = true`) bypasses the interval immediately.
+        assert!(!throttle.check(
+            start + WSL_RUNNING_CHECK_INTERVAL + Duration::from_millis(400),
+            true,
+            || {
+                calls += 1;
+                false
+            },
+        ));
+        assert_eq!(calls, 3);
     }
 }

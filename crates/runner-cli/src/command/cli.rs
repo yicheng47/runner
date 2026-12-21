@@ -22,6 +22,23 @@ pub struct Cli {
     pub(super) command: Command,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub(super) enum TargetArg {
+    /// Run natively on the host OS.
+    Native,
+    /// Run inside the default WSL2 distribution (Windows only).
+    Wsl,
+}
+
+impl TargetArg {
+    pub(super) fn protocol_value(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Wsl => "wsl2",
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub(super) enum Command {
     /// Connect this computer to your remote access account.
@@ -453,6 +470,9 @@ pub(super) enum MissionCommand {
         task: Option<String>,
         #[arg(long, conflicts_with = "task")]
         task_file: Option<PathBuf>,
+        /// Execution environment override on Windows: native or wsl.
+        #[arg(long)]
+        target: Option<TargetArg>,
     },
     /// Remove a worker from a running mission (person only).
     RemoveRole { mission: String, handle: String },
@@ -568,6 +588,9 @@ pub(super) enum ChatCommand {
         /// Base ref for a new worktree branch; requires --worktree.
         #[arg(long, requires = "worktree")]
         base: Option<String>,
+        /// Execution environment override on Windows: native or wsl.
+        #[arg(long)]
+        target: Option<TargetArg>,
     },
 }
 
@@ -742,8 +765,14 @@ impl clap::FromArgMatches for AttachmentArgs {
             let indices = matches.indices_of(flag).into_iter().flatten();
             let paths = matches.get_many::<PathBuf>(flag).into_iter().flatten();
             for (index, path) in indices.zip(paths) {
-                let path = std::path::absolute(path)
-                    .map_err(|e| clap::Error::raw(clap::error::ErrorKind::Io, e))?;
+                let path = super::shared::resolve_attachment_path(path).map_err(|error| {
+                    let kind = if error.code == 2 {
+                        clap::error::ErrorKind::InvalidValue
+                    } else {
+                        clap::error::ErrorKind::Io
+                    };
+                    clap::Error::raw(kind, error.message)
+                })?;
                 items.push((
                     index,
                     runner_core::attachments::AttachmentSource::new(path, flag == "image"),

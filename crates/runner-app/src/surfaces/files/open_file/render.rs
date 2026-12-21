@@ -1544,10 +1544,13 @@ impl UnifiedViewer {
                     let open_entity = cx.entity();
                     let toggle_entity = cx.entity();
                     let toggle_key = key.clone();
+                    let exists_on_disk = loaded.status != FileStatus::Deleted
+                        && doc.working_tree_missing != Some(true);
                     render_shared_diff_placeholder(
                         root_path,
                         &loaded.path,
                         &loaded.status,
+                        exists_on_disk,
                         &loaded.kind,
                         Rc::new(move |editor, path, cx| {
                             open_entity.update(cx, |this, cx| {

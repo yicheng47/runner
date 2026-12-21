@@ -48,6 +48,8 @@ pub fn list_for_mission(
             role_handle: String::new(),
             lead: false,
             agent_session_key: row.agent_session_key,
+            execution_target: row.execution_target,
+            unsupported_launch_definition_version: row.unsupported_launch_definition_version,
         })
         .collect();
     let mission = super::mission::get(conn, mission_id)?;
@@ -338,6 +340,7 @@ fn direct_entry_from_repo(
     let has_key = d.row.agent_session_key.is_some();
     let is_direct = d.row.mission_id.is_none();
     let is_archived = d.row.archived_at.is_some();
+    let unsupported = d.row.unsupported_launch_definition_version.is_some();
     let agent_runtime = d
         .row
         .agent_runtime
@@ -348,6 +351,7 @@ fn direct_entry_from_repo(
         .as_ref()
         .map(|definition| definition.command.clone())
         .or(d.row.agent_command)
+        .or_else(|| unsupported.then(|| agent_runtime.clone()))
         .ok_or_else(|| Error::msg(format!("session {} has no agent_command", d.row.id)))?;
     let display_name = d
         .role_display_name
@@ -361,8 +365,17 @@ fn direct_entry_from_repo(
     let native_fork = crate::runtimes::for_key(&agent_runtime)
         .catalog()
         .is_some_and(|catalog| catalog.native_fork);
+    let execution_target = d
+        .row
+        .launch_definition
+        .as_ref()
+        .map(|definition| definition.execution_target.clone())
+        .unwrap_or_default();
     Ok(DirectSessionEntry {
         claude_account: d.row.launch_definition.as_ref().and_then(|definition| {
+            if definition.execution_target.is_wsl() {
+                return None;
+            }
             definition.claude_account.clone().or_else(|| {
                 (agent_runtime == "claude-code")
                     .then(|| definition.env.get("CLAUDE_CONFIG_DIR"))
@@ -398,11 +411,12 @@ fn direct_entry_from_repo(
         title: d.row.title,
         live_title: d.row.live_title,
         cwd: d.row.cwd,
+        execution_target,
         started_at: d.row.started_at,
         stopped_at: d.row.stopped_at,
-        resumable: has_key,
+        resumable: !unsupported && has_key,
         native_fork,
-        forkable: native_fork && has_key && is_direct && !is_archived,
+        forkable: !unsupported && native_fork && has_key && is_direct && !is_archived,
         agent_session_key: if ship_key {
             d.row.agent_session_key
         } else {
@@ -449,7 +463,7 @@ pub fn session_get(state: &AppCore, session_id: &str) -> Result<Option<DirectSes
 pub fn session_get_with_status(state: &AppCore, session_id: &str) -> Result<serde_json::Value> {
     let (mut row, session, project_id, project_name) = {
         let conn = state.db.get()?;
-        let session = repo::session::get_row(&conn, session_id)?
+        let session = repo::session::get_row_tolerant(&conn, session_id)?
             .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
         let row = if let Some(direct) = get_direct(&conn, session_id)? {
             serde_json::to_value(direct)?
@@ -766,11 +780,24 @@ pub(crate) fn acquire_mission_relocation_claims(
 }
 
 pub fn session_unarchive(state: &AppCore, session_id: &str, restore_in_main: bool) -> Result<()> {
+    // Pre-flight any stopped WSL2 cwd BEFORE acquiring `worktree_gate` so a
+    // 30 s cold boot never stalls concurrent worktree operations (#988).
+    let preflight_cwd = {
+        let conn = state.db.get()?;
+        repo::session::get_row_tolerant(&conn, session_id)?
+            .filter(|row| {
+                row.archived_at.is_some() && row.mission_id.is_none() && row.slot_id.is_none()
+            })
+            .and_then(|row| row.cwd)
+    };
+    state
+        .wsl
+        .preflight_for_cwd(&state.db, preflight_cwd.as_deref())?;
     {
         let _reg_guard = state.files.worktree_gate().read();
         let preflight = {
             let conn = state.db.get()?;
-            match repo::session::get_row(&conn, session_id)? {
+            match repo::session::get_row_tolerant(&conn, session_id)? {
                 None => {
                     return Err(Error::msg(format!("session not found: {session_id}")));
                 }
@@ -809,7 +836,7 @@ pub fn session_unarchive(state: &AppCore, session_id: &str, restore_in_main: boo
             repo::session::set_cwd(&tx, session_id, cwd)?;
         }
         let updated = repo::session::unarchive_direct(&tx, session_id)?;
-        if updated == 0 && repo::session::get_row(&tx, session_id)?.is_none() {
+        if updated == 0 && repo::session::get_row_tolerant(&tx, session_id)?.is_none() {
             return Err(Error::msg(format!("session not found: {session_id}")));
         }
         tx.commit()?;
@@ -887,7 +914,7 @@ pub(crate) fn remove_deleted_captures(state: &AppCore, captures: &[DeletedSessio
 pub fn session_delete(state: &AppCore, session_id: &str) -> Result<()> {
     let mut conn = state.db.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let capture = match repo::session::get_row(&tx, session_id)? {
+    let capture = match repo::session::get_row_tolerant(&tx, session_id)? {
         None => return Err(Error::msg(format!("session not found: {session_id}"))),
         Some(row) if row.mission_id.is_some() || row.slot_id.is_some() => {
             return Err(Error::msg(format!(
@@ -1206,6 +1233,26 @@ pub fn session_resume(
     rows: Option<u16>,
     restore_in_main: bool,
 ) -> Result<SpawnedSession> {
+    let launch_deadline =
+        std::time::Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT;
+    session_resume_with_deadline(
+        state,
+        session_id,
+        cols,
+        rows,
+        restore_in_main,
+        launch_deadline,
+    )
+}
+
+pub(crate) fn session_resume_with_deadline(
+    state: &AppCore,
+    session_id: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    restore_in_main: bool,
+    launch_deadline: std::time::Instant,
+) -> Result<SpawnedSession> {
     // Dims decide the PTY fork size; None uses the persisted last-applied
     // size before falling back to 80×24. Logged so a garbled-pane report
     // can be traced back to its resume geometry.
@@ -1216,6 +1263,35 @@ pub fn session_resume(
         .sessions
         .try_claim_resume(session_id)
         .ok_or_else(|| Error::msg(format!("session {session_id} is already being resumed")))?;
+    let mut resume_target_is_wsl = false;
+    // Run WSL2 pre-flight boot BEFORE acquiring `worktree_gate().write()` so
+    // a 30 s cold boot never blocks concurrent launches/worktree ops (#988).
+    {
+        let wsl_preflight = {
+            let conn = state.db.get()?;
+            if let Some(row) = repo::session::get_row(&conn, session_id)? {
+                if row.archived_at.is_none() && row.status != SessionStatus::Running {
+                    let (cwd, _, mission_archived) =
+                        effective_session_cwd_and_project(&conn, &row)?;
+                    (!mission_archived).then(|| (cwd, row.execution_target()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((cwd, execution_target)) = wsl_preflight {
+            resume_target_is_wsl = execution_target.is_wsl();
+            preflight_session_with_deadline(
+                state,
+                &execution_target,
+                cwd.as_deref(),
+                launch_deadline,
+            )
+            .map_err(|e| e.context("session_resume"))?;
+        }
+    }
     let mission_changed = {
         let _write_guard = restore_in_main.then(|| state.files.worktree_gate().write());
         let _read_guard = (!restore_in_main).then(|| state.files.worktree_gate().read());
@@ -1363,7 +1439,7 @@ pub fn session_resume(
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
     let spawned = state
         .sessions
-        .resume_claimed(
+        .resume_claimed_with_deadline(
             target_claim,
             session_id,
             cols,
@@ -1373,6 +1449,7 @@ pub fn session_resume(
             emitter,
             true,
             false,
+            resume_target_is_wsl.then_some(launch_deadline),
         )
         .map_err(|e| e.context("session_resume"))?;
     state.events.emit(
@@ -1421,19 +1498,25 @@ pub fn session_restart(
             None
         }
     };
+    let launch_deadline =
+        std::time::Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT;
+    let execution_target = row.execution_target();
     if let Some((cwd, project_id)) = restore_target {
+        preflight_session_with_deadline(state, &execution_target, cwd.as_deref(), launch_deadline)
+            .map_err(|e| e.context("session_restart"))?;
         restore_missing_worktree_for_cwd(state, cwd.as_deref(), project_id.as_deref())
             .map_err(|e| e.context("session_restart"))?;
     }
     let spawned = state
         .sessions
-        .restart(
+        .restart_with_deadline(
             session_id,
             cols,
             rows,
             &state.app_data_dir,
             state.db.clone(),
             Arc::new(state.session_events()),
+            execution_target.is_wsl().then_some(launch_deadline),
         )
         .map_err(|error| error.context("session_restart"))?;
     if let Err(error) = router.record_slot_restart(
@@ -1470,11 +1553,20 @@ pub fn session_fork(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<SpawnedSession> {
+    let fork_started_at = std::time::Instant::now();
+    let fork_deadline = fork_started_at + runner_core::protocol::socket::FORK_REQUEST_TIMEOUT;
+    if let Some((target, cwd)) = {
+        let conn = state.db.get()?;
+        repo::session::get_row(&conn, source_session_id)?
+            .map(|row| (row.execution_target(), row.cwd))
+    } {
+        preflight_session_with_deadline(state, &target, cwd.as_deref(), fork_deadline)?;
+    }
     let reg_guard = state.files.worktree_gate().read();
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
     let spawned = state
         .sessions
-        .spawn_fork_with_hooks(
+        .spawn_fork_with_hooks_and_start(
             source_session_id,
             title,
             cols,
@@ -1482,6 +1574,7 @@ pub fn session_fork(
             &state.app_data_dir,
             state.db.clone(),
             emitter,
+            fork_started_at,
             || {
                 #[cfg(test)]
                 state.files.worktree_gate().fire_before_registration();
@@ -1566,6 +1659,26 @@ pub(crate) fn session_resume_on_launch_with_permit(
     rows: Option<u16>,
     permit: Option<&crate::session::manager::LaunchResumePermit>,
 ) -> Result<SpawnedSession> {
+    let launch_deadline =
+        std::time::Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT;
+    session_resume_on_launch_with_permit_and_deadline(
+        state,
+        session_id,
+        cols,
+        rows,
+        permit,
+        launch_deadline,
+    )
+}
+
+pub(crate) fn session_resume_on_launch_with_permit_and_deadline(
+    state: &AppCore,
+    session_id: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    permit: Option<&crate::session::manager::LaunchResumePermit>,
+    launch_deadline: std::time::Instant,
+) -> Result<SpawnedSession> {
     log::info!("session_resume: session={session_id} cols={cols:?} rows={rows:?} automatic=true");
     if state.sessions.is_shutting_down() {
         return Err(Error::msg("runnerd is stopping").context("session_resume"));
@@ -1579,6 +1692,7 @@ pub(crate) fn session_resume_on_launch_with_permit(
         let worktree_check = {
             let conn = state.db.get()?;
             if let Some(row) = repo::session::get_row(&conn, session_id)? {
+                let target = row.execution_target();
                 let (cwd, project_id, _) = effective_session_cwd_and_project(&conn, &row)?;
                 let project_cwd = match project_id.as_deref() {
                     Some(id) => repo::project::get(&conn, id)?
@@ -1586,18 +1700,32 @@ pub(crate) fn session_resume_on_launch_with_permit(
                         .map(std::path::PathBuf::from),
                     None => None,
                 };
-                cwd.filter(|cwd| !cwd.trim().is_empty())
-                    .map(|cwd| (cwd, project_cwd))
+                Some((
+                    target,
+                    cwd.filter(|cwd| !cwd.trim().is_empty()),
+                    project_cwd,
+                ))
             } else {
                 None
             }
         };
-        let missing_worktree_cwd = match worktree_check {
-            Some((cwd, project_cwd)) => state
-                .files
-                .check_missing_worktree_path(std::path::Path::new(&cwd), project_cwd.as_deref())?
-                .then_some(cwd),
-            None => None,
+        let (wsl_deadline, missing_worktree_cwd) = match worktree_check {
+            Some((target, cwd, project_cwd)) => {
+                let wsl_deadline = target.is_wsl().then_some(launch_deadline);
+                preflight_session_with_deadline(state, &target, cwd.as_deref(), launch_deadline)?;
+                let missing = match cwd {
+                    Some(cwd) => state
+                        .files
+                        .check_missing_worktree_path(
+                            std::path::Path::new(&cwd),
+                            project_cwd.as_deref(),
+                        )?
+                        .then_some(cwd),
+                    None => None,
+                };
+                (wsl_deadline, missing)
+            }
+            None => (None, None),
         };
         if state.sessions.is_shutting_down() {
             return Err(Error::msg("runnerd is stopping"));
@@ -1619,6 +1747,7 @@ pub(crate) fn session_resume_on_launch_with_permit(
             state.db.clone(),
             emitter,
             permit,
+            wsl_deadline,
         )
     })();
     settle_launch_resume_claim(state, session_id, result.is_ok());
@@ -1739,6 +1868,8 @@ pub struct DirectLaunch {
     pub cols: Option<u16>,
     pub rows: Option<u16>,
     pub initial_prompt: Option<String>,
+    /// Optional explicit execution-target override (CLI `--target`, #988).
+    pub execution_target: Option<runner_core::wsl_paths::TargetOverride>,
 }
 
 impl Default for DirectLaunch {
@@ -1755,8 +1886,165 @@ impl Default for DirectLaunch {
             cols: None,
             rows: None,
             initial_prompt: None,
+            execution_target: None,
         }
     }
+}
+
+pub(crate) fn reject_cross_distro_cwd(
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    cwd: Option<&str>,
+) -> Result<()> {
+    let Some(target_distro) = target.wsl_distro() else {
+        return Ok(());
+    };
+    let Some(cwd) = cwd.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(());
+    };
+    if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(cwd) {
+        if !unc.distro.eq_ignore_ascii_case(target_distro) {
+            return Err(Error::wsl(format!(
+                "Project folder `{cwd}` belongs to WSL distribution `{}`, not `{target_distro}`.",
+                unc.distro
+            )));
+        }
+    }
+    Ok(())
+}
+
+// A WSL target already boots the distro owning its UNC cwd. Probing that cwd
+// again as the current default user would run the wrong user's login scripts.
+fn preflight_session_with_deadline(
+    state: &AppCore,
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    cwd: Option<&str>,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    reject_cross_distro_cwd(target, cwd)?;
+    if target.is_wsl() {
+        state
+            .wsl
+            .preflight_for_target_with_deadline(&state.db, target, deadline)?;
+        Ok(())
+    } else {
+        state
+            .wsl
+            .preflight_for_cwd_with_deadline(&state.db, cwd, deadline)
+    }
+}
+
+/// Resolves the effective base working directory using the exact precedence
+/// (`explicit cwd` → `ProjectScope::Project(id).cwd` → `role.working_dir`) used
+/// by worktree creation so WSL translation checks cover project-only launches
+/// before creating any worktree checkout (#988 SF-2).
+fn effective_direct_base_cwd(
+    state: &AppCore,
+    scope: &ProjectScope,
+    cwd: Option<&str>,
+    role_working_dir: Option<&str>,
+) -> Result<Option<String>> {
+    let explicit_cwd = cwd.map(str::trim).filter(|c| !c.is_empty());
+    if let Some(dir) = explicit_cwd {
+        return Ok(Some(dir.to_owned()));
+    }
+    if let ProjectScope::Project(project_id) = scope {
+        let conn = state.db.get()?;
+        if let Some(project_cwd) = repo::project::get(&conn, project_id)?
+            .and_then(|project| project.cwd)
+            .filter(|c| !c.trim().is_empty())
+        {
+            return Ok(Some(project_cwd));
+        }
+    }
+    Ok(role_working_dir
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned))
+}
+
+/// Verifies WSL2 cwd translation, interop, and bundled Windows sidecar once
+/// before creating worktrees or inserting project rows (#988 SF-2).
+fn verify_wsl_before_side_effects(
+    state: &AppCore,
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    cwd: Option<&str>,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } = target else {
+        return Ok(());
+    };
+    if let Some(host_cwd) = cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        state
+            .wsl
+            .host_to_linux_with_deadline(distro, host_cwd, deadline)?;
+    }
+    let sidecar_windows = state
+        .app_data_dir
+        .join("bin")
+        .join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
+    state
+        .wsl
+        .verify_interop_with_deadline(distro, user, &sidecar_windows, deadline)?;
+    Ok(())
+}
+
+fn preflight_scope_cwd_with_deadline(
+    state: &AppCore,
+    target: &runner_core::wsl_paths::ExecutionTarget,
+    scope: &ProjectScope,
+    cwd: Option<&str>,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    reject_cross_distro_cwd(target, cwd)?;
+    state
+        .wsl
+        .preflight_for_cwd_with_deadline(&state.db, cwd, deadline)?;
+    if let ProjectScope::Project(project_id) = scope {
+        let project_cwd = {
+            let conn = state.db.get()?;
+            repo::project::get(&conn, project_id)?.and_then(|project| project.cwd)
+        };
+        reject_cross_distro_cwd(target, project_cwd.as_deref())?;
+        state
+            .wsl
+            .preflight_for_cwd_with_deadline(&state.db, project_cwd.as_deref(), deadline)?;
+    }
+    Ok(())
+}
+
+/// Enforces the SF-2 direct-launch ordering boundary: resolves the effective
+/// base cwd, preflights any WSL scope cwd, and runs `verify_wsl` BEFORE calling
+/// `create_side_effects` (worktree creation, project creation, or session spawn).
+#[allow(clippy::too_many_arguments)]
+fn run_direct_launch_preflight_then_create<T>(
+    state: &AppCore,
+    target: runner_core::wsl_paths::ExecutionTarget,
+    scope: &ProjectScope,
+    cwd: Option<String>,
+    role_working_dir: Option<&str>,
+    deadline: std::time::Instant,
+    verify_wsl: impl FnOnce(
+        &AppCore,
+        &runner_core::wsl_paths::ExecutionTarget,
+        Option<&str>,
+        std::time::Instant,
+    ) -> Result<()>,
+    create_side_effects: impl FnOnce(
+        runner_core::wsl_paths::ExecutionTarget,
+        Option<String>,
+    ) -> Result<T>,
+) -> Result<T> {
+    let effective_base_cwd =
+        effective_direct_base_cwd(state, scope, cwd.as_deref(), role_working_dir)?;
+    preflight_scope_cwd_with_deadline(
+        state,
+        &target,
+        scope,
+        effective_base_cwd.as_deref(),
+        deadline,
+    )?;
+    verify_wsl(state, &target, effective_base_cwd.as_deref(), deadline)?;
+    create_side_effects(target, cwd)
 }
 
 pub fn session_start_direct(
@@ -1775,46 +2063,89 @@ pub fn session_start_direct(
         cols,
         rows,
         initial_prompt,
+        execution_target,
     } = launch;
     match (role_id, runtime) {
         (Some(role_id), runtime) => {
-            let reg_guard = state.files.worktree_gate().read();
-            let (role, project_id, cwd) =
-                resolve_direct_start_in_with_worktree(state, &role_id, &scope, cwd, worktree)?;
-            #[cfg(test)]
-            state.files.worktree_gate().fire_before_registration();
-            let first_turn =
-                crate::router::prompt::compose_direct_first_turn(role.system_prompt.as_deref());
-            let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
-            let session = state
-                .sessions
-                .spawn_direct_after_insert(
-                    &role,
-                    crate::session::manager::DirectLaunch {
-                        runtime_override: runtime,
-                        model_override: model,
-                        effort_override: effort,
-                        speed_override: speed,
-                        project_id: project_id.clone(),
-                        cwd: cwd.clone(),
-                        cols,
-                        rows,
-                        first_turn,
-                        initial_prompt,
-                        runtime_direct: false,
-                    },
-                    &state.app_data_dir,
-                    state.db.clone(),
-                    emitter,
-                    move || drop(reg_guard),
-                )
-                .map_err(|e| e.context("session_start_direct"))?;
-            crate::ops::onboarding::mark_completed_on_activity(state)?;
-            Ok(StartDirectSessionOutput {
-                session,
-                project_id,
+            let (effective_runtime, role_working_dir) = {
+                let conn = state.db.get()?;
+                let role = role::get(&conn, &role_id)?;
+                let rt_key = runtime
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&role.runtime)
+                    .to_owned();
+                (rt_key, role.working_dir)
+            };
+            let launch_deadline = std::time::Instant::now()
+                + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT;
+            let resolved_target = if let Some(rt) = Runtime::parse(&effective_runtime) {
+                state
+                    .wsl
+                    .resolve_launch_target_with_deadline(
+                        &state.db,
+                        rt,
+                        execution_target,
+                        launch_deadline,
+                    )?
+                    .0
+            } else {
+                runner_core::wsl_paths::ExecutionTarget::Native
+            };
+            run_direct_launch_preflight_then_create(
+                state,
+                resolved_target,
+                &scope,
                 cwd,
-            })
+                role_working_dir.as_deref(),
+                launch_deadline,
+                verify_wsl_before_side_effects,
+                |resolved_target, cwd| {
+                    let reg_guard = state.files.worktree_gate().read();
+                    let (role, project_id, cwd) = resolve_direct_start_in_with_worktree(
+                        state, &role_id, &scope, cwd, worktree,
+                    )?;
+                    #[cfg(test)]
+                    state.files.worktree_gate().fire_before_registration();
+                    let first_turn = crate::router::prompt::compose_direct_first_turn(
+                        role.system_prompt.as_deref(),
+                    );
+                    let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
+                    let wsl_deadline = resolved_target.is_wsl().then_some(launch_deadline);
+                    let session = state
+                        .sessions
+                        .spawn_direct_after_insert(
+                            &role,
+                            crate::session::manager::DirectLaunch {
+                                runtime_override: runtime,
+                                model_override: model,
+                                effort_override: effort,
+                                speed_override: speed,
+                                project_id: project_id.clone(),
+                                cwd: cwd.clone(),
+                                cols,
+                                rows,
+                                first_turn,
+                                initial_prompt,
+                                runtime_direct: false,
+                                execution_target: resolved_target,
+                                wsl_deadline,
+                            },
+                            &state.app_data_dir,
+                            state.db.clone(),
+                            emitter,
+                            move || drop(reg_guard),
+                        )
+                        .map_err(|e| e.context("session_start_direct"))?;
+                    crate::ops::onboarding::mark_completed_on_activity(state)?;
+                    Ok(StartDirectSessionOutput {
+                        session,
+                        project_id,
+                        cwd,
+                    })
+                },
+            )
         }
         (None, Some(runtime)) => {
             let mut role =
@@ -1825,43 +2156,73 @@ pub fn session_start_direct(
             {
                 role.codex_speed = speed;
             }
-            let reg_guard = state.files.worktree_gate().read();
-            let cwd = resolve_worktree_before_start(state, &scope, cwd, worktree)?;
-            let (project_id, cwd) = project::resolve_scope(&state.db, &state.files, &scope, cwd)?;
-            #[cfg(test)]
-            state.files.worktree_gate().fire_before_registration();
-            let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
-            let session = state
-                .sessions
-                .spawn_direct_after_insert(
-                    &role,
-                    crate::session::manager::DirectLaunch {
-                        project_id: project_id.clone(),
-                        cwd: cwd.clone(),
-                        cols,
-                        rows,
-                        initial_prompt,
-                        runtime_direct: true,
-                        ..Default::default()
-                    },
-                    &state.app_data_dir,
-                    state.db.clone(),
-                    emitter,
-                    move || drop(reg_guard),
-                )
-                .map_err(|e| e.context("session_start_runtime"))?;
-            if role.runtime != Runtime::Shell.key() {
-                crate::ops::onboarding::mark_completed_on_activity(state)?;
-            }
-            state.events.emit(
-                "session/updated",
-                &serde_json::json!({ "session_id": session.id }),
-            );
-            Ok(StartDirectSessionOutput {
-                session,
-                project_id,
+            let launch_deadline = std::time::Instant::now()
+                + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT;
+            let resolved_target = if let Some(rt) = Runtime::parse(&role.runtime) {
+                state
+                    .wsl
+                    .resolve_launch_target_with_deadline(
+                        &state.db,
+                        rt,
+                        execution_target,
+                        launch_deadline,
+                    )?
+                    .0
+            } else {
+                runner_core::wsl_paths::ExecutionTarget::Native
+            };
+            run_direct_launch_preflight_then_create(
+                state,
+                resolved_target,
+                &scope,
                 cwd,
-            })
+                None,
+                launch_deadline,
+                verify_wsl_before_side_effects,
+                |resolved_target, cwd| {
+                    let reg_guard = state.files.worktree_gate().read();
+                    let cwd = resolve_worktree_before_start(state, &scope, cwd, worktree)?;
+                    let (project_id, cwd) =
+                        project::resolve_scope(&state.db, &state.files, &scope, cwd)?;
+                    #[cfg(test)]
+                    state.files.worktree_gate().fire_before_registration();
+                    let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
+                    let wsl_deadline = resolved_target.is_wsl().then_some(launch_deadline);
+                    let session = state
+                        .sessions
+                        .spawn_direct_after_insert(
+                            &role,
+                            crate::session::manager::DirectLaunch {
+                                project_id: project_id.clone(),
+                                cwd: cwd.clone(),
+                                cols,
+                                rows,
+                                initial_prompt,
+                                runtime_direct: true,
+                                execution_target: resolved_target,
+                                wsl_deadline,
+                                ..Default::default()
+                            },
+                            &state.app_data_dir,
+                            state.db.clone(),
+                            emitter,
+                            move || drop(reg_guard),
+                        )
+                        .map_err(|e| e.context("session_start_runtime"))?;
+                    if role.runtime != Runtime::Shell.key() {
+                        crate::ops::onboarding::mark_completed_on_activity(state)?;
+                    }
+                    state.events.emit(
+                        "session/updated",
+                        &serde_json::json!({ "session_id": session.id }),
+                    );
+                    Ok(StartDirectSessionOutput {
+                        session,
+                        project_id,
+                        cwd,
+                    })
+                },
+            )
         }
         (None, None) => Err(Error::msg("one of role_id or runtime is required")),
     }
@@ -1959,6 +2320,13 @@ pub fn session_start_shell_in(
 ) -> Result<SpawnedSession> {
     let command = resolve_shell_command(std::env::var("SHELL").ok())?;
     let role = runtime_direct_role(Runtime::Shell.key(), Some(&command), None, None)?;
+    preflight_scope_cwd_with_deadline(
+        state,
+        &runner_core::wsl_paths::ExecutionTarget::Native,
+        &scope,
+        cwd.as_deref(),
+        std::time::Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT,
+    )?;
     let reg_guard = state.files.worktree_gate().read();
     let cwd = resolve_worktree_before_start(state, &scope, cwd, worktree)?;
     let (project_id, cwd) = project::resolve_scope(&state.db, &state.files, &scope, cwd)?;
@@ -1992,7 +2360,7 @@ pub fn session_start_shell_in(
 
 pub fn session_stop(state: &AppCore, session_id: &str) -> Result<()> {
     let conn = state.db.get()?;
-    if crate::repo::session::get_row(&conn, session_id)?.is_none() {
+    if crate::repo::session::get_row_tolerant(&conn, session_id)?.is_none() {
         return Err(Error::msg(format!("session not found: {session_id}")));
     }
     drop(conn);
@@ -2012,7 +2380,7 @@ pub fn session_archive_direct_with_missions(
         Some(direct) => direct,
         None => {
             let conn = state.db.get()?;
-            return match crate::repo::session::get_row(&conn, session_id)? {
+            return match crate::repo::session::get_row_tolerant(&conn, session_id)? {
                 Some(_) => Err(crate::error::Error::msg(format!(
                     "session {session_id} is mission-scoped; only direct chats can be archived"
                 ))),
@@ -2044,7 +2412,7 @@ pub fn session_archive_direct_with_missions(
             .any(|live| live == session_id)
         {
             let conn = state.db.get()?;
-            if crate::repo::session::get_row(&conn, session_id)?
+            if crate::repo::session::get_row_tolerant(&conn, session_id)?
                 .is_some_and(|row| row.status == crate::model::SessionStatus::Running)
             {
                 crate::repo::session::set_exit_status(
@@ -2103,6 +2471,7 @@ pub fn session_start_chat(
             cols: args.cols,
             rows: args.rows,
             initial_prompt: args.initial_prompt,
+            execution_target: args.execution_target,
         },
     )
 }
@@ -2137,3 +2506,177 @@ mod client_tests;
 
 #[cfg(test)]
 mod launch_definition_output_tests;
+
+#[cfg(test)]
+mod wsl_direct_preflight_tests {
+    use super::*;
+    use runner_core::wsl_paths::ExecutionTarget;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn direct_launch_ordering_verifies_project_cwd_before_side_effects_and_reuses_cache() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::test_core_in(data_dir.path().to_path_buf());
+
+        let conn = state.db.get().unwrap();
+        let smb_project =
+            repo::project::create(&conn, "SMB Share", Some(r"\\fileserver\share\repo")).unwrap();
+        let win_project =
+            repo::project::create(&conn, "Win Repo", Some(r"C:\Users\alice\repo")).unwrap();
+        drop(conn);
+
+        let target = ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+
+        // 1. Failing verification at the actual launch ordering boundary receives the
+        //    project-supplied cwd and prevents side effects (worktree/project creation)
+        //    from running at all — without touching git or host WSL (SF-2).
+        let created = AtomicBool::new(false);
+        let mut seen_cwd = None;
+        let err = run_direct_launch_preflight_then_create(
+            &state,
+            target.clone(),
+            &ProjectScope::Project(win_project.id.clone()),
+            None,
+            None,
+            deadline,
+            |_, _, cwd, _| {
+                seen_cwd = cwd.map(str::to_owned);
+                Err(Error::wsl("simulated interop failure"))
+            },
+            |_, _| {
+                created.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("simulated interop failure"), "{err}");
+        assert_eq!(seen_cwd.as_deref(), Some(r"C:\Users\alice\repo"));
+        assert!(
+            !created.load(Ordering::SeqCst),
+            "side effects must never run when WSL verification fails"
+        );
+
+        // 2. Passing verification executes strictly before side effects.
+        let order = std::cell::RefCell::new(Vec::new());
+        run_direct_launch_preflight_then_create(
+            &state,
+            target.clone(),
+            &ProjectScope::Project(win_project.id.clone()),
+            None,
+            None,
+            deadline,
+            |_, _, cwd, _| {
+                assert_eq!(cwd, Some(r"C:\Users\alice\repo"));
+                order.borrow_mut().push("verify");
+                Ok(())
+            },
+            |_, _| {
+                order.borrow_mut().push("create");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), vec!["verify", "create"]);
+
+        // 3. Real `verify_wsl_before_side_effects` on an isolated `WslService` rejects
+        //    an untranslatable SMB share before side effects without calling wsl.exe.
+        let created_smb = AtomicBool::new(false);
+        let err = run_direct_launch_preflight_then_create(
+            &state,
+            target,
+            &ProjectScope::Project(smb_project.id.clone()),
+            None,
+            None,
+            deadline,
+            verify_wsl_before_side_effects,
+            |_, _| {
+                created_smb.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("fileserver")
+                || err.contains("cannot be translated")
+                || err.contains("WSL"),
+            "expected untranslatable path error, got: {err}"
+        );
+        assert!(!created_smb.load(Ordering::SeqCst));
+
+        // 4. `translated_paths` cache hit returns a cached mapping for a path that
+        //    pure translation cannot resolve (and even with an expired deadline),
+        //    and fails again once `forget_distro_env` evicts the cache (SF-2).
+        let unresolvable = r"\\untranslatable\custom\repo";
+        assert!(state
+            .wsl
+            .host_to_linux_with_deadline("Ubuntu", unresolvable, deadline)
+            .is_err());
+        state
+            .wsl
+            .seed_translated_path_for_test("Ubuntu", unresolvable, "/mnt/custom/repo");
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        assert_eq!(
+            state
+                .wsl
+                .host_to_linux_with_deadline("Ubuntu", unresolvable, expired)
+                .unwrap(),
+            "/mnt/custom/repo"
+        );
+        state.wsl.forget_distro_env("Ubuntu");
+        assert!(state
+            .wsl
+            .host_to_linux_with_deadline("Ubuntu", unresolvable, deadline)
+            .is_err());
+    }
+
+    #[test]
+    fn session_resume_on_launch_preserves_permit_revocation_and_shared_deadline() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = crate::test_support::test_core_in(data_dir.path().to_path_buf());
+        let now = "2026-12-20T00:00:00Z";
+        let cmd = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+                 VALUES ('r-launch', 'shell', 'Shell', 'shell', ?1, ?2, ?2)",
+                rusqlite::params![cmd, now],
+            )
+            .unwrap();
+            let mut row =
+                crate::repo::session::SessionRowDb::new_running("sess-launch-permit".into());
+            row.role_id = Some("r-launch".into());
+            row.cwd = Some(workspace.path().to_string_lossy().into_owned());
+            row.status = SessionStatus::Stopped;
+            row.agent_runtime = Some("shell".into());
+            row.agent_command = Some(cmd.into());
+            row.launch_definition = Some(crate::test_support::session_definition("shell", cmd));
+            crate::repo::session::insert(&conn, &row).unwrap();
+        }
+
+        // Revoked permit still rejects immediately.
+        let permit = crate::session::manager::LaunchResumePermit::new();
+        assert!(permit.try_revoke());
+        let err = session_resume_on_launch_with_permit_and_deadline(
+            &state,
+            "sess-launch-permit",
+            Some(80),
+            Some(24),
+            Some(&permit),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("launch resume timed out"), "{err}");
+        assert!(!state.sessions.session_live("sess-launch-permit"));
+    }
+}

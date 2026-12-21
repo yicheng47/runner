@@ -621,8 +621,7 @@ impl MissionWorkspace {
         let mission = self.mission_view();
         let busy = self.lifecycle_busy();
         let secondary = self.secondary;
-        let all_live = self.all_sessions_live();
-        let any_stopped = !self.members().is_empty() && !all_live;
+        let any_stopped = self.any_resumable_stopped_session();
         let root = cx.entity();
         let resume_root = root.clone();
         let stop_root = root.clone();
@@ -1126,7 +1125,9 @@ impl MissionWorkspace {
                             )
                             .scrollable(scrollable)
                             .find(terminal_find.clone())
-                            .file_links(Some(self.file_link_route(cx)))
+                            .file_links(Some(
+                                self.file_link_route_for_session(Some(&session_id), cx),
+                            ))
                             .cached(),
                         )
                         .child(terminal_scrollbar),

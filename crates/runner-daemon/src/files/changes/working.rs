@@ -1,24 +1,82 @@
 use super::*;
 
+fn read_symlink_target_bytes(abs_path: &Path, meta: &std::fs::Metadata) -> Result<Option<Vec<u8>>> {
+    read_symlink_target_bytes_with(abs_path, meta, crate::wsl::read_wsl_symlink_target)
+}
+
+fn read_symlink_target_bytes_with(
+    abs_path: &Path,
+    meta: &std::fs::Metadata,
+    wsl_fallback: impl FnOnce(&Path, &std::fs::Metadata) -> Result<Option<Vec<u8>>>,
+) -> Result<Option<Vec<u8>>> {
+    read_symlink_target_bytes_with_readers(
+        meta.file_type().is_symlink(),
+        || {
+            std::fs::read_link(abs_path)
+                .map(|target| target.as_os_str().as_encoded_bytes().to_vec())
+                .map_err(|error| Error::msg(format!("{}: {error}", abs_path.display())))
+        },
+        || wsl_fallback(abs_path, meta),
+    )
+}
+
+fn read_symlink_target_bytes_with_readers(
+    is_native_symlink: bool,
+    native_read_link: impl FnOnce() -> Result<Vec<u8>>,
+    wsl_lx_read_link: impl FnOnce() -> Result<Option<Vec<u8>>>,
+) -> Result<Option<Vec<u8>>> {
+    // Route confirmed WSL `IO_REPARSE_TAG_LX_SYMLINK` targets BEFORE native
+    // `std::fs::read_link`: on Windows rustc 1.100+, `file_type().is_symlink()`
+    // is `true` for `0xA000001D` (name-surrogate bit set), yet `std::fs::read_link`
+    // fails over P9NP. Non-reparse and non-WSL paths return `Ok(None)` immediately.
+    if let Some(target_bytes) = wsl_lx_read_link()? {
+        return Ok(Some(target_bytes));
+    }
+    if is_native_symlink {
+        return native_read_link().map(Some);
+    }
+    Ok(None)
+}
+
+fn working_raw_for_symlink_bytes(bytes: Vec<u8>) -> WorkingRawInfo {
+    WorkingRawInfo {
+        mode: "120000",
+        symlink_blob_id: Some(git_blob_hash(&bytes)),
+        binary: is_binary_bytes(&bytes),
+        added_lines: count_lines(&bytes),
+        symlink_target_bytes: Some(bytes),
+    }
+}
+
 pub(super) fn working_path_size(abs_path: &Path) -> Result<u64> {
+    working_path_size_with(abs_path, crate::wsl::read_wsl_symlink_target)
+}
+
+fn working_path_size_with(
+    abs_path: &Path,
+    wsl_fallback: impl FnOnce(&Path, &std::fs::Metadata) -> Result<Option<Vec<u8>>>,
+) -> Result<u64> {
     let meta = std::fs::symlink_metadata(abs_path)
         .map_err(|error| Error::msg(format!("{}: {error}", abs_path.display())))?;
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(abs_path)
-            .map_err(|error| Error::msg(format!("{}: {error}", abs_path.display())))?;
-        Ok(target.as_os_str().as_encoded_bytes().len() as u64)
+    if let Some(target_bytes) = read_symlink_target_bytes_with(abs_path, &meta, wsl_fallback)? {
+        Ok(target_bytes.len() as u64)
     } else {
         Ok(meta.len())
     }
 }
 
 pub(super) fn read_working_bytes(abs_path: &Path) -> Result<Vec<u8>> {
+    read_working_bytes_with(abs_path, crate::wsl::read_wsl_symlink_target)
+}
+
+fn read_working_bytes_with(
+    abs_path: &Path,
+    wsl_fallback: impl FnOnce(&Path, &std::fs::Metadata) -> Result<Option<Vec<u8>>>,
+) -> Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(abs_path)
         .map_err(|error| Error::msg(format!("{}: {error}", abs_path.display())))?;
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(abs_path)
-            .map_err(|error| Error::msg(format!("{}: {error}", abs_path.display())))?;
-        return Ok(target.as_os_str().as_encoded_bytes().to_vec());
+    if let Some(target_bytes) = read_symlink_target_bytes_with(abs_path, &meta, wsl_fallback)? {
+        return Ok(target_bytes);
     }
     let file = std::fs::File::open(abs_path)
         .map_err(|error| Error::msg(format!("{}: {error}", abs_path.display())))?;
@@ -82,31 +140,47 @@ pub(super) struct WorkingRawInfo {
     pub(super) added_lines: u64,
 }
 
-pub(super) fn inspect_working_meta(abs_path: &Path) -> Option<(&'static str, Option<String>)> {
+pub(super) struct WorkingMetaInfo {
+    pub(super) mode: &'static str,
+    pub(super) symlink: Option<(String, Vec<u8>)>,
+}
+
+pub(super) fn inspect_working_meta(abs_path: &Path) -> Option<WorkingMetaInfo> {
+    inspect_working_meta_with(abs_path, crate::wsl::read_wsl_symlink_target)
+}
+
+fn inspect_working_meta_with(
+    abs_path: &Path,
+    wsl_fallback: impl FnOnce(&Path, &std::fs::Metadata) -> Result<Option<Vec<u8>>>,
+) -> Option<WorkingMetaInfo> {
     let meta = std::fs::symlink_metadata(abs_path).ok()?;
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(abs_path).ok()?;
-        let bytes = target.as_os_str().as_encoded_bytes();
-        return Some(("120000", Some(git_blob_hash(bytes))));
+    if let Some(bytes) = read_symlink_target_bytes_with(abs_path, &meta, wsl_fallback).ok()? {
+        let oid = git_blob_hash(&bytes);
+        return Some(WorkingMetaInfo {
+            mode: "120000",
+            symlink: Some((oid, bytes)),
+        });
     }
     if meta.is_file() {
-        return Some((file_mode_for_meta(&meta), None));
+        return Some(WorkingMetaInfo {
+            mode: file_mode_for_meta(&meta),
+            symlink: None,
+        });
     }
     None
 }
 
 pub(super) fn inspect_working_raw(abs_path: &Path) -> Option<WorkingRawInfo> {
+    inspect_working_raw_with(abs_path, crate::wsl::read_wsl_symlink_target)
+}
+
+fn inspect_working_raw_with(
+    abs_path: &Path,
+    wsl_fallback: impl FnOnce(&Path, &std::fs::Metadata) -> Result<Option<Vec<u8>>>,
+) -> Option<WorkingRawInfo> {
     let meta = std::fs::symlink_metadata(abs_path).ok()?;
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(abs_path).ok()?;
-        let bytes = target.as_os_str().as_encoded_bytes().to_vec();
-        return Some(WorkingRawInfo {
-            mode: "120000",
-            symlink_blob_id: Some(git_blob_hash(&bytes)),
-            binary: is_binary_bytes(&bytes),
-            added_lines: count_lines(&bytes),
-            symlink_target_bytes: Some(bytes),
-        });
+    if let Some(bytes) = read_symlink_target_bytes_with(abs_path, &meta, wsl_fallback).ok()? {
+        return Some(working_raw_for_symlink_bytes(bytes));
     }
     if !meta.is_file() {
         return None;
@@ -266,10 +340,8 @@ pub(super) fn hash_single_working_path(
     let Ok(meta) = std::fs::symlink_metadata(&abs_path) else {
         return Ok(None);
     };
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(&abs_path)
-            .map_err(|error| Error::msg(format!("{}: {error}", abs_path.display())))?;
-        return Ok(Some(git_blob_hash(target.as_os_str().as_encoded_bytes())));
+    if let Some(target_bytes) = read_symlink_target_bytes(&abs_path, &meta)? {
+        return Ok(Some(git_blob_hash(&target_bytes)));
     }
     if !meta.is_file() {
         return Ok(None);
@@ -300,6 +372,34 @@ pub(super) fn hash_single_working_path(
     Ok((!oid.is_empty()).then_some(oid))
 }
 
+/// Creates the neutral temp directory for `git diff --no-index`. For WSL2
+/// repos, ensures a per-user `0700` ext4 staging root inside `<distro>` (even
+/// when `linux_home` cache is cold) so contents never land in a shared `/tmp`
+/// folder or cross DrvFS/9P (#988 SF-12).
+fn create_neutral_diff_dir(git: &Git) -> Result<tempfile::TempDir> {
+    if let Some((distro, diff_tmp_unc, diff_tmp_linux, app_dir)) = git.wsl_diff_tmp_spec() {
+        let base = if cfg!(windows) {
+            crate::wsl::ensure_private_diff_dir_unc(distro, diff_tmp_linux, app_dir)?
+        } else if let Some(base) = diff_tmp_unc {
+            std::fs::create_dir_all(base).map_err(|error| {
+                Error::msg(format!(
+                    "create WSL neutral diff base {}: {error}",
+                    base.display()
+                ))
+            })?;
+            base.to_path_buf()
+        } else {
+            return tempfile::tempdir()
+                .map_err(|error| Error::msg(format!("create neutral diff dir: {error}")));
+        };
+        return tempfile::Builder::new()
+            .prefix("diff-")
+            .tempdir_in(&base)
+            .map_err(|error| Error::msg(format!("create WSL neutral diff dir: {error}")));
+    }
+    tempfile::tempdir().map_err(|error| Error::msg(format!("create neutral diff dir: {error}")))
+}
+
 fn run_git_neutral_no_index(
     git: &Git,
     neutral_dir: &Path,
@@ -310,9 +410,9 @@ fn run_git_neutral_no_index(
     let attrs_path = neutral_dir.join(".empty-attributes");
     std::fs::write(&attrs_path, b"")
         .map_err(|error| Error::msg(format!("write neutral attributes: {error}")))?;
-    let attrs_cfg = format!("core.attributesfile={}", attrs_path.display());
-    let old_s = old_path.to_string_lossy();
-    let new_s = new_path.to_string_lossy();
+    let attrs_cfg = format!("core.attributesfile={}", git.path_arg_for_git(&attrs_path));
+    let old_s = git.path_arg_for_git(old_path);
+    let new_s = git.path_arg_for_git(new_path);
     let mut args = vec![
         "-c",
         "core.autocrlf=false",
@@ -331,8 +431,8 @@ fn run_git_neutral_no_index(
         "--no-textconv",
         "--no-relative",
         "--",
-        old_s.as_ref(),
-        new_s.as_ref(),
+        old_s.as_str(),
+        new_s.as_str(),
     ]);
     run_git_diff_allow_changes(git, neutral_dir, &args)
 }
@@ -344,8 +444,7 @@ pub(super) fn no_index_numstat(
     abs_new: &Path,
     symlink_new_bytes: Option<&[u8]>,
 ) -> Result<DiffCounts> {
-    let neutral_dir = tempfile::tempdir()
-        .map_err(|error| Error::msg(format!("create neutral diff dir: {error}")))?;
+    let neutral_dir = create_neutral_diff_dir(git)?;
     let mut old_tmp = tempfile::NamedTempFile::new_in(neutral_dir.path())
         .map_err(|error| Error::msg(format!("create temp file: {error}")))?;
     if let Some(oid) = old_blob_id {
@@ -388,8 +487,7 @@ pub(super) fn diff_hunks_no_index(
     old_bytes: &[u8],
     new_bytes: &[u8],
 ) -> Result<Vec<DiffHunk>> {
-    let dir = tempfile::tempdir()
-        .map_err(|error| Error::msg(format!("create diff temp dir: {error}")))?;
+    let dir = create_neutral_diff_dir(git)?;
     let old_path = dir.path().join("old");
     let new_path = dir.path().join("new");
     std::fs::write(&old_path, old_bytes)
@@ -464,4 +562,120 @@ pub(super) fn working_file_matches_crlf_git_oid(abs_path: &Path, git_oid: &str) 
     }
     let normalized = normalize_crlf_to_lf(&bytes);
     git_blob_hash(&normalized).eq_ignore_ascii_case(git_oid)
+}
+
+#[cfg(test)]
+mod wsl_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn wsl_lx_symlink_wins_when_is_symlink_is_true_and_native_read_link_fails() {
+        let target = b"fixture.txt";
+        // Matches Windows rustc 1.100+ over P9NP: `is_symlink()` is true for
+        // `IO_REPARSE_TAG_LX_SYMLINK` (0xA000001D), while `std::fs::read_link`
+        // fails with ERROR_INVALID_FUNCTION.
+        let bytes = read_symlink_target_bytes_with_readers(
+            true,
+            || Err(Error::msg("os error 1: Incorrect function")),
+            || Ok(Some(target.to_vec())),
+        )
+        .unwrap()
+        .expect("WSL LX symlink bytes must win over unsupported native read_link");
+        assert_eq!(bytes, target);
+
+        let raw = working_raw_for_symlink_bytes(bytes);
+        assert_eq!(raw.mode, "120000");
+        assert_eq!(
+            raw.symlink_blob_id.as_deref(),
+            Some(git_blob_hash(target).as_str())
+        );
+        assert_eq!(raw.symlink_target_bytes.as_deref(), Some(target.as_slice()));
+        assert_eq!(raw.added_lines, 1);
+        assert_eq!(hunks_for_added_text(target)[0].header, "@@ -0,0 +1 @@");
+
+        // On non-WSL / non-LX paths (`wsl_lx_read_link` returns `Ok(None)`),
+        // native `read_link` errors are still preserved.
+        let native_err = read_symlink_target_bytes_with_readers(
+            true,
+            || Err(Error::msg("native read_link permission denied")),
+            || Ok(None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(native_err.contains("native read_link permission denied"));
+
+        // When WSL LX readlink or tag query fails (`Err`), it fails closed
+        // without calling native `read_link`.
+        let wsl_err = read_symlink_target_bytes_with_readers(
+            true,
+            || unreachable!("native read_link must not run after WSL LX error"),
+            || Err(Error::wsl("readlink failed (exit Some(1))")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(wsl_err.contains("readlink failed"));
+    }
+
+    #[test]
+    fn wsl_reparse_symlink_fallback_populates_raw_meta_size_and_never_reads_referent_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Use a real readable file holding secret referent content so any
+        // accidental fallthrough to `File::open` on readlink failure would
+        // leak `SECRET-REFERENT-CONTENT` instead of failing closed.
+        let path_with_referent = dir.path().join("symlink-fixture");
+        std::fs::write(&path_with_referent, b"SECRET-REFERENT-CONTENT\n").unwrap();
+        let target = b"fixture.txt";
+        let expected_oid = git_blob_hash(target);
+
+        let raw = inspect_working_raw_with(&path_with_referent, |_, _| Ok(Some(target.to_vec())))
+            .expect("WSL symlink fallback must yield WorkingRawInfo");
+        assert_eq!(raw.mode, "120000");
+        assert_eq!(raw.symlink_blob_id.as_deref(), Some(expected_oid.as_str()));
+        assert_eq!(raw.symlink_target_bytes.as_deref(), Some(target.as_slice()));
+        assert!(!raw.binary);
+        assert_eq!(raw.added_lines, 1);
+
+        let meta = inspect_working_meta_with(&path_with_referent, |_, _| Ok(Some(target.to_vec())))
+            .expect("WSL symlink fallback must yield mode 120000 and blob oid");
+        assert_eq!(meta.mode, "120000");
+        assert_eq!(meta.symlink, Some((expected_oid, target.to_vec())));
+
+        assert_eq!(
+            working_path_size_with(&path_with_referent, |_, _| Ok(Some(target.to_vec()))).unwrap(),
+            target.len() as u64
+        );
+        assert_eq!(
+            read_working_bytes_with(&path_with_referent, |_, _| Ok(Some(target.to_vec()))).unwrap(),
+            target
+        );
+
+        // Silent readlink failure (exit 1 empty stderr), empty output, or
+        // indeterminate reparse tag query ALL surface as `Err` from the WSL
+        // probe and MUST fail closed — never opening the file on disk.
+        for failure in [
+            crate::wsl::classify_lx_readlink_result("Ubuntu", "/r/s", Some(1), false, b"", b"")
+                .unwrap_err(),
+            crate::wsl::classify_lx_readlink_result("Ubuntu", "/r/s", Some(0), true, b"", b"")
+                .unwrap_err(),
+            Error::wsl("cannot query WSL2 reparse tag"),
+        ] {
+            let msg = failure.to_string();
+            assert!(
+                working_path_size_with(&path_with_referent, |_, _| Err(Error::wsl(msg.clone())))
+                    .is_err()
+            );
+            assert!(
+                read_working_bytes_with(&path_with_referent, |_, _| Err(Error::wsl(msg.clone())))
+                    .is_err()
+            );
+            assert!(
+                inspect_working_meta_with(&path_with_referent, |_, _| Err(Error::wsl(msg.clone())))
+                    .is_none()
+            );
+            assert!(
+                inspect_working_raw_with(&path_with_referent, |_, _| Err(Error::wsl(msg)))
+                    .is_none()
+            );
+        }
+    }
 }

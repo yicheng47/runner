@@ -291,12 +291,16 @@ impl MissionWorkspace {
             }
         };
         let work = cx.background_spawn(async move {
-            let outcome = client.files_root(&files_subject).ok().map(|outcome| {
-                matches!(
-                    outcome,
-                    runner_core::protocol::files::FilesRootOutcome::Root(root) if root.git.is_some()
-                )
-            });
+            let outcome = client
+                .files_root(&files_subject)
+                .ok()
+                .map(|outcome| match outcome {
+                    runner_core::protocol::files::FilesRootOutcome::Root(root) => {
+                        root.git.is_some()
+                    }
+                    runner_core::protocol::files::FilesRootOutcome::WslStopped { .. } => true,
+                    _ => false,
+                });
             #[cfg(test)]
             let ack = match gate {
                 Some(gate) => Some(gate.wait().await),
@@ -504,8 +508,18 @@ impl MissionWorkspace {
 
     /// Where a ⌘-clicked file link in a member's or the drawer's terminal
     /// opens: the rail's preview.
+    #[cfg(test)]
     pub(super) fn file_link_route(&self, cx: &Context<Self>) -> FileLinkRoute {
+        self.file_link_route_for_session(None, cx)
+    }
+
+    pub(super) fn file_link_route_for_session(
+        &self,
+        session_id: Option<&str>,
+        cx: &Context<Self>,
+    ) -> FileLinkRoute {
         let mission = self.mission_id.clone();
+        let state_session = session_id.map(str::to_owned);
         FileLinkRoute::new(
             cx.weak_entity(),
             Self::link_files_view,
@@ -520,9 +534,24 @@ impl MissionWorkspace {
                     cx.notify();
                 }
             },
-            |this: &Self, cx| crate::file_links::FileLinkRouteState {
+            move |this: &Self, cx| crate::file_links::FileLinkRouteState {
                 local: !this.presentation.is_remote(),
                 panel_open: this.rail_is_open(cx),
+                wsl: state_session.as_deref().and_then(|id| {
+                    this.members()
+                        .iter()
+                        .find(|row| row.session.id == id)
+                        .and_then(|row| match &row.session.execution_target {
+                            runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } => {
+                                Some(crate::file_links::FileLinkWslTarget {
+                                    distro: distro.clone(),
+                                    user: user.clone(),
+                                    session_running: row.session.status == SessionStatus::Running,
+                                })
+                            }
+                            runner_core::wsl_paths::ExecutionTarget::Native => None,
+                        })
+                }),
             },
         )
     }
@@ -898,8 +927,16 @@ impl MissionWorkspace {
                 || self.archiving
                 || self.slot_actions.contains(&session_id)
                 || self.transitions.contains_key(&session_id);
+            let unavailable = session.unsupported_launch_definition_version.is_some();
             let available_controls = slot_controls(session.session.status)
                 .into_iter()
+                .filter(|action| {
+                    !(unavailable
+                        && matches!(
+                            action,
+                            SessionControlKind::Resume | SessionControlKind::Restart
+                        ))
+                })
                 .filter(|action| {
                     self.remote_supports(&[match action {
                         SessionControlKind::Stop => "stop",

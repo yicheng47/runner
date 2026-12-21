@@ -106,9 +106,13 @@ impl NativeRoot {
         pane: &str,
         session: &str,
         runtime: Runtime,
+        execution_target: &runner_core::wsl_paths::ExecutionTarget,
         owner: WeakEntity<Self>,
         cx: &App,
     ) -> Option<SessionOverlay> {
+        if execution_target.is_wsl() {
+            return None;
+        }
         let client = self.front_page_client(cx);
         let key = (client.target.clone(), session.to_owned());
         let gate = self

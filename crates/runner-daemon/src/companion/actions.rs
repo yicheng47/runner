@@ -1118,6 +1118,7 @@ impl DaemonCore {
                         effort,
                         speed,
                         task,
+                        execution_target: None,
                     },
                     Some(size),
                 )
@@ -1876,19 +1877,14 @@ fn usage(core: &AppCore) -> Result<runner_core::companion::Usage> {
     let snapshot = core.usage.snapshot();
     let enabled = core.usage.enabled();
     let statuses = crate::ops::runtime::runtime_status_list(core).map_err(failed)?;
+    let claude_wsl = statuses.uses_wsl(runner_core::Runtime::ClaudeCode);
     let agents: Vec<_> = statuses
         .runtimes
         .into_iter()
         .filter(|status| {
             enabled.contains(&status.name)
                 && crate::runtimes::adapter(status.name).usage().is_some()
-                && matches!(
-                    status.effective_source,
-                    Some(
-                        crate::runtime_status::RuntimeCommandSource::Detected
-                            | crate::runtime_status::RuntimeCommandSource::Override
-                    )
-                )
+                && status.installed_for_usage()
         })
         .map(|status| UsageAgent {
             name: status.name.key().into(),
@@ -1899,7 +1895,7 @@ fn usage(core: &AppCore) -> Result<runner_core::companion::Usage> {
         .collect();
     let active_claude_account = agents
         .iter()
-        .any(|agent| agent.name == "claude-code")
+        .any(|agent| !claude_wsl && agent.name == "claude-code")
         .then(|| {
             let accounts = crate::runtimes::claude_code::accounts::load(&core.db).ok()?;
             if accounts.accounts.len() <= 1 {
@@ -2246,7 +2242,7 @@ mod tests {
             },
         )
         .unwrap();
-        core.usage.restore(&core.db);
+        core.usage.restore(&core.db, &core.wsl);
         core.usage.set_polling_enabled(false);
         let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
         let request = || ActionRequest::Usage {

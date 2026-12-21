@@ -216,9 +216,76 @@ pub fn path_contains_parent_dir(path: &Path) -> bool {
         .any(|component| matches!(component, Component::ParentDir))
 }
 
+/// Parses a WSL UNC path (`\\wsl.localhost\<distro>\…`, `\\wsl$\<distro>\…`,
+/// `\\?\UNC\wsl.localhost\<distro>\…`, or `//wsl.localhost/<distro>/…`) into
+/// `(lowercase_distro, linux_segments)` without touching the filesystem.
+///
+/// Folded ASCII case applies strictly to the UNC server and distro name so
+/// case-sensitive Linux ext4 suffixes (such as `.worktrees/Foo` vs
+/// `.worktrees/foo`) never collide on Windows (#988).
+pub(crate) fn split_wsl_unc_lexical(
+    raw: &str,
+    collapse_parent: bool,
+) -> Option<(String, Vec<&str>)> {
+    let after_slashes = if let Some(after) = raw.strip_prefix(r"\\?\") {
+        if after
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            &after[4..]
+        } else {
+            return None;
+        }
+    } else {
+        raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//"))?
+    };
+    let mut parts = after_slashes.split(['/', '\\']).filter(|p| !p.is_empty());
+    let server = parts.next()?;
+    if !(server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$")) {
+        return None;
+    }
+    let distro = parts.next()?.to_ascii_lowercase();
+    let mut segs: Vec<&str> = Vec::new();
+    for part in parts {
+        match part {
+            "." => {}
+            ".." => {
+                if collapse_parent {
+                    segs.pop();
+                } else {
+                    segs.push("..");
+                }
+            }
+            other => segs.push(other),
+        }
+    }
+    Some((distro, segs))
+}
+
+/// Returns true when `path` is a WSL UNC path (`\\wsl.localhost\...`,
+/// `\\wsl$\...`, `\\?\UNC\wsl.localhost\...`, or forward-slash variants),
+/// determined purely lexically without touching the filesystem.
+pub fn is_wsl_unc_lexical(path: &str) -> bool {
+    split_wsl_unc_lexical(path, true).is_some()
+}
+
+fn format_wsl_unc_key(distro_lower: &str, segs: &[&str]) -> String {
+    if segs.is_empty() {
+        format!(r"\\wsl.localhost\{distro_lower}")
+    } else {
+        format!(r"\\wsl.localhost\{distro_lower}\{}", segs.join(r"\"))
+    }
+}
+
 /// Returns a pure lexical lookup key matching [`same_normalized_checkout_path`]
-/// comparison semantics (ASCII case-folded on Windows), without filesystem syscalls.
+/// comparison semantics (ASCII case-folded on Windows, except WSL UNC Linux
+/// suffixes which stay case-sensitive), without filesystem syscalls.
 pub fn checkout_path_lookup_key(path: &Path) -> PathBuf {
+    if let Some(raw) = path.to_str()
+        && let Some((distro, segs)) = split_wsl_unc_lexical(raw, true)
+    {
+        return PathBuf::from(format_wsl_unc_key(&distro, &segs));
+    }
     let lexical = normalize_checkout_path_lexical(path);
     #[cfg(windows)]
     {
@@ -234,9 +301,15 @@ pub fn checkout_path_lookup_key(path: &Path) -> PathBuf {
 }
 
 /// Returns a lookup key for uncanonicalized alias paths that preserves `..`
-/// components (ASCII case-folded on Windows), preventing distinct symlink-parent
-/// paths such as `a/link/../wt` and `a/wt` from colliding in canonical caches.
+/// components (ASCII case-folded on Windows, except WSL UNC Linux suffixes
+/// which stay case-sensitive), preventing distinct symlink-parent paths such
+/// as `a/link/../wt` and `a/wt` from colliding in canonical caches.
 pub fn checkout_alias_lookup_key(path: &Path) -> PathBuf {
+    if let Some(raw) = path.to_str()
+        && let Some((distro, segs)) = split_wsl_unc_lexical(raw, false)
+    {
+        return PathBuf::from(format_wsl_unc_key(&distro, &segs));
+    }
     let lexical = normalize_checkout_path_preserve_parents(path);
     #[cfg(windows)]
     {
@@ -265,6 +338,9 @@ pub fn same_lexical_checkout_path(a: &Path, b: &Path) -> bool {
 /// `git`, `std::fs::canonicalize`, and session/settings strings share one
 /// identity on every platform.
 pub fn normalize_checkout_path(path: &Path) -> PathBuf {
+    if crate::wsl_paths::parse_wsl_unc(&path.to_string_lossy()).is_some() {
+        return normalize_checkout_path_lexical(path);
+    }
     #[cfg(any(test, feature = "test-support"))]
     test_hooks::record_fs_syscall("normalize_checkout_path", path);
     if let Ok(canon) = path.canonicalize() {
@@ -293,6 +369,11 @@ pub fn normalize_checkout_path(path: &Path) -> PathBuf {
 }
 
 pub fn same_checkout_path(a: &Path, b: &Path) -> bool {
+    if crate::wsl_paths::parse_wsl_unc(&a.to_string_lossy()).is_some()
+        || crate::wsl_paths::parse_wsl_unc(&b.to_string_lossy()).is_some()
+    {
+        return same_lexical_checkout_path(a, b);
+    }
     #[cfg(any(test, feature = "test-support"))]
     test_hooks::record_fs_syscall("same_checkout_path", a);
     if a == b {
@@ -302,6 +383,16 @@ pub fn same_checkout_path(a: &Path, b: &Path) -> bool {
 }
 
 pub fn same_normalized_checkout_path(a: &Path, b: &Path) -> bool {
+    if let (Some(sa), Some(sb)) = (a.to_str(), b.to_str()) {
+        match (
+            split_wsl_unc_lexical(sa, true),
+            split_wsl_unc_lexical(sb, true),
+        ) {
+            (Some(wa), Some(wb)) => return wa == wb,
+            (Some(_), None) | (None, Some(_)) => return false,
+            (None, None) => {}
+        }
+    }
     #[cfg(windows)]
     {
         match (a.to_str(), b.to_str()) {
@@ -316,6 +407,18 @@ pub fn same_normalized_checkout_path(a: &Path, b: &Path) -> bool {
 }
 
 pub fn normalized_checkout_starts_with(path: &Path, base: &Path) -> bool {
+    if let (Some(sp), Some(sb)) = (path.to_str(), base.to_str()) {
+        match (
+            split_wsl_unc_lexical(sp, true),
+            split_wsl_unc_lexical(sb, true),
+        ) {
+            (Some((p_distro, p_segs)), Some((b_distro, b_segs))) => {
+                return p_distro == b_distro && p_segs.starts_with(&b_segs);
+            }
+            (Some(_), None) | (None, Some(_)) => return false,
+            (None, None) => {}
+        }
+    }
     #[cfg(windows)]
     {
         let mut path_components = path.components();
@@ -606,6 +709,16 @@ fn normalize_windows_lexical_inner(raw: &str, collapse_parent: bool) -> String {
         let Some(server) = parts.next() else {
             return r"\\".to_owned();
         };
+        // Canonicalize legacy `\\wsl$\<distro>\…` and mixed-case `\\WSL.LOCALHOST\…`
+        // to `\\wsl.localhost\…` so lexical prefix/equality checks match WSL git
+        // outputs and worktree listings (#988).
+        let server = if server.eq_ignore_ascii_case("wsl$")
+            || server.eq_ignore_ascii_case("wsl.localhost")
+        {
+            "wsl.localhost"
+        } else {
+            server
+        };
         let Some(share) = parts.next() else {
             return format!(r"\\{server}");
         };
@@ -846,6 +959,60 @@ mod tests {
             assert_eq!(
                 normalize_windows_lexical_inner(r"\\server\share\link\..\wt\", false),
                 r"\\server\share\link\..\wt"
+            );
+            // #988 SF-6: fold server + distro ASCII case only; keep Linux suffixes case-sensitive.
+            let upper_wt = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\Foo");
+            let lower_wt = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\foo");
+            let alias_upper = Path::new(r"\\wsl$\UBUNTU\home\alice\repo\.worktrees\Foo\");
+            let verbatim_upper =
+                Path::new(r"\\?\UNC\WSL.LOCALHOST\ubuntu\home\alice\repo\sub\..\.worktrees\Foo");
+            assert_eq!(
+                checkout_path_lookup_key(upper_wt),
+                checkout_path_lookup_key(alias_upper)
+            );
+            assert_eq!(
+                checkout_path_lookup_key(upper_wt),
+                checkout_path_lookup_key(verbatim_upper)
+            );
+            assert_ne!(
+                checkout_path_lookup_key(upper_wt),
+                checkout_path_lookup_key(lower_wt)
+            );
+            assert!(same_normalized_checkout_path(upper_wt, alias_upper));
+            assert!(!same_normalized_checkout_path(upper_wt, lower_wt));
+            assert!(same_lexical_checkout_path(upper_wt, verbatim_upper));
+            assert!(!same_lexical_checkout_path(upper_wt, lower_wt));
+            assert!(normalized_checkout_starts_with(
+                Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\Foo\src"),
+                alias_upper,
+            ));
+            assert!(!normalized_checkout_starts_with(
+                Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\Foo\src"),
+                lower_wt,
+            ));
+            assert!(!normalized_checkout_starts_with(
+                Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\FooBar"),
+                upper_wt,
+            ));
+            assert_ne!(
+                checkout_alias_lookup_key(Path::new(
+                    r"\\wsl.localhost\Ubuntu\home\alice\link\..\Foo"
+                )),
+                checkout_alias_lookup_key(Path::new(r"\\wsl.localhost\Ubuntu\home\alice\Foo"))
+            );
+            assert_ne!(
+                checkout_alias_lookup_key(Path::new(
+                    r"\\wsl.localhost\Ubuntu\home\alice\link\..\Foo"
+                )),
+                checkout_alias_lookup_key(Path::new(
+                    r"\\wsl.localhost\Ubuntu\home\alice\link\..\foo"
+                ))
+            );
+            assert_eq!(
+                checkout_alias_lookup_key(Path::new(r"\\wsl$\UBUNTU\home\alice\link\..\Foo")),
+                checkout_alias_lookup_key(Path::new(
+                    r"\\wsl.localhost\ubuntu\home\alice\link\..\Foo"
+                ))
             );
         });
     }

@@ -237,6 +237,45 @@ record!(CrewMembership {
     position,
     added_at
 });
+variant!(ExecutionTarget => Self::Wsl2 {
+    distro: "Ubuntu".into(),
+    user: "alice".into(),
+});
+variant!(ExecutionPreference => Self::Wsl2);
+variant!(TargetOverride => Self::Wsl2);
+variant!(WslDistroState => Self::Running);
+record!(WslRuntimeProbe {
+    runtime,
+    probed,
+    detected_path,
+    installed_version,
+    min_version,
+    below_minimum,
+    default_model,
+    default_effort,
+    error
+});
+record!(WslDistroMetadata {
+    distro,
+    user,
+    linux_home,
+    automount_root,
+    running
+});
+record!(WslStatusSnapshot {
+    available,
+    distro,
+    user,
+    linux_home,
+    shell,
+    automount_root,
+    state,
+    cached,
+    captured_at,
+    error,
+    runtimes,
+    known_distros
+});
 record!(DirectSessionEntry {
     claude_account,
     session_id,
@@ -252,6 +291,7 @@ record!(DirectSessionEntry {
     title,
     live_title,
     cwd,
+    execution_target,
     started_at,
     stopped_at,
     resumable,
@@ -572,13 +612,17 @@ record!(RuntimeExecutableStatus {
     available_version,
     min_version,
     below_minimum,
-    sign_in
+    sign_in,
+    execution_preference,
+    wsl_supported,
+    wsl
 });
 variant!(RuntimeRowState => Self::Detected);
 record!(RuntimeStatusResponse {
     shell,
     runtimes,
-    npm_available
+    npm_available,
+    wsl
 });
 record!(RuntimeUsage { value, error });
 record!(Session {
@@ -653,7 +697,9 @@ record!(SessionRow {
     agent_model,
     agent_effort,
     lead,
-    agent_session_key
+    agent_session_key,
+    execution_target,
+    unsupported_launch_definition_version
 });
 variant!(SessionStatus => Self::Running);
 record!(ShellDiscoveryStatus {
@@ -727,7 +773,8 @@ record!(StartDirectSessionArgs {
     scope,
     cols,
     rows,
-    initial_prompt
+    initial_prompt,
+    execution_target
 });
 record!(OnboardingStatus {
     completed,
@@ -928,6 +975,7 @@ impl Sample for MissionAddRoleInput {
             effort: Some("high".into()),
             speed: Some(CodexSpeed::Fast),
             task: Some("tiny task".into()),
+            execution_target: Some(TargetOverride::Wsl2),
         }
     }
 }
@@ -2051,4 +2099,73 @@ fn remote_import_computer_routes_serializes_only_fingerprint_and_endpoints_witho
     assert!(!json.contains("secret"));
     assert!(!json.contains("k="));
     assert!(!json.contains("runner://"));
+}
+
+#[test]
+fn execution_target_override_uses_distinct_wire_ops_rejected_by_legacy_daemons() {
+    // Mirrors the pre-#988 daemon Request decoder, which only knew the legacy
+    // variants without `execution_target` and ignored unknown JSON fields.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(non_camel_case_types, dead_code)]
+    enum LegacyLaunchRequest {
+        session_start_chat { args: serde_json::Value },
+        mission_add_role { input: serde_json::Value },
+    }
+
+    let chat_with_target = serde_json::to_string(&Request::session_start_chat_with_target {
+        args: StartDirectSessionArgs {
+            runtime: Some(Runtime::Codex),
+            execution_target: Some(crate::wsl_paths::TargetOverride::Wsl2),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert!(
+        serde_json::from_str::<LegacyLaunchRequest>(&chat_with_target).is_err(),
+        "an older runnerd must reject --target overrides instead of launching natively: {chat_with_target}"
+    );
+
+    let chat_legacy = serde_json::to_string(&Request::session_start_chat {
+        args: StartDirectSessionArgs {
+            runtime: Some(Runtime::Codex),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert!(serde_json::from_str::<LegacyLaunchRequest>(&chat_legacy).is_ok());
+
+    let add_role_with_target = serde_json::to_string(&Request::mission_add_role_with_target {
+        input: MissionAddRoleInput {
+            mission_id: "m1".into(),
+            role_id: "r1".into(),
+            handle: None,
+            runtime: None,
+            model: None,
+            effort: None,
+            speed: None,
+            task: None,
+            execution_target: Some(crate::wsl_paths::TargetOverride::Wsl2),
+        },
+    })
+    .unwrap();
+    assert!(
+        serde_json::from_str::<LegacyLaunchRequest>(&add_role_with_target).is_err(),
+        "an older runnerd must reject mission add-role --target overrides instead of launching natively: {add_role_with_target}"
+    );
+
+    let add_role_legacy = serde_json::to_string(&Request::mission_add_role {
+        input: MissionAddRoleInput {
+            mission_id: "m1".into(),
+            role_id: "r1".into(),
+            handle: None,
+            runtime: None,
+            model: None,
+            effort: None,
+            speed: None,
+            task: None,
+            execution_target: None,
+        },
+    })
+    .unwrap();
+    assert!(serde_json::from_str::<LegacyLaunchRequest>(&add_role_legacy).is_ok());
 }

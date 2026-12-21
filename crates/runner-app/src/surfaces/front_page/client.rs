@@ -468,6 +468,7 @@ impl FrontPageClient {
                         cols: Some(size.0),
                         rows: Some(size.1),
                         initial_prompt,
+                        execution_target: None,
                     },
                 )?;
                 return Ok(output.session.id);

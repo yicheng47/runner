@@ -13,10 +13,10 @@ pub mod worktree;
 pub(crate) use path_lookup::PathLookupGate;
 pub(crate) use worktree::{worktree_checkout, worktree_remove};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use runner_core::protocol::files::{
     DirEntry, FileContent, FileIndex, FileStamp, FilesRootOutcome, FilesSubject, GitStatus,
@@ -159,17 +159,82 @@ impl Drop for FinishRun<'_> {
     }
 }
 
+/// Maximum number of recently listed/read relative paths tracked per watched
+/// WSL2 root for bounded poll-driven live refresh (never walking the repo over
+/// 9P, #988).
+pub(crate) const WSL_WATCH_LRU_LIMIT: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WslPathStamp {
+    pub(crate) modified: Option<std::time::SystemTime>,
+    pub(crate) len: u64,
+    pub(crate) is_dir: bool,
+}
+
+pub(crate) fn wsl_path_stamp(path: &Path) -> Option<WslPathStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(WslPathStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        is_dir: meta.is_dir(),
+    })
+}
+
+pub(crate) type WslWatchedLru =
+    Arc<Mutex<HashMap<PathBuf, VecDeque<(String, Option<WslPathStamp>)>>>>;
+
+/// Canonical lexical key for `WslWatchedLru` so trailing slashes, distro casing,
+/// or legacy `\\wsl$\` vs `\\wsl.localhost\` variants all map to the same root
+/// across platforms while preserving case-sensitive Linux paths.
+///
+/// Returns `None` for non-WSL roots without touching the filesystem (#988 MF-1).
+pub(crate) fn wsl_lru_key(root: &Path) -> Option<PathBuf> {
+    let unc = runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy())?;
+    Some(PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(
+        &unc.distro.to_ascii_lowercase(),
+        &unc.linux_path,
+    )))
+}
+
+/// Records a relative path access against a watched WSL2 root along with its
+/// current stamp baseline, evicting the least-recently accessed entry once the
+/// root hits [`WSL_WATCH_LRU_LIMIT`].
+fn record_wsl_lru_entry(
+    lru: &WslWatchedLru,
+    root: &Path,
+    relative: &str,
+    baseline: Option<WslPathStamp>,
+) {
+    let Some(key) = wsl_lru_key(root) else {
+        return;
+    };
+    let trimmed = relative.trim_matches('/');
+    let mut map = lru.lock().unwrap();
+    let queue = map.entry(key).or_default();
+    if let Some(pos) = queue.iter().position(|(existing, _)| existing == trimmed) {
+        queue.remove(pos);
+    }
+    queue.push_back((trimmed.to_owned(), baseline));
+    while queue.len() > WSL_WATCH_LRU_LIMIT {
+        queue.pop_front();
+    }
+}
+
 /// What watching a root needs from the disk, read before any lock is taken.
 pub struct PreparedWatch {
     git: Option<Git>,
     root_canonical: PathBuf,
     checkout_top: Option<PathBuf>,
+    wsl_distro: Option<String>,
+    wsl_dormant: bool,
 }
 
 struct Watched {
     /// Subscriptions per client connection; one client can watch a root twice.
     subscribers: HashMap<u64, usize>,
-    checkout_top: Option<PathBuf>,
+    /// Shared with `RootWatch` so dormant WSL watches populate `checkout_top`
+    /// once the distro boots and `init_wsl_active` runs (#988).
+    checkout_top: Arc<Mutex<Option<PathBuf>>>,
     _watch: watch::RootWatch,
 }
 
@@ -179,6 +244,8 @@ type TestGate = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::
 #[derive(Clone)]
 pub(crate) struct GitLookup {
     shell_env: SharedShellEnv,
+    wsl: Arc<crate::wsl::WslService>,
+    app_data_dir: Option<PathBuf>,
     git_missing_logged: Arc<AtomicBool>,
     worktree_list_without_z: Arc<AtomicBool>,
     #[cfg(test)]
@@ -202,11 +269,50 @@ impl GitLookup {
         }
         git
     }
+
+    /// Target-aware git lookup: returns an in-distro Linux `git` handle when
+    /// `root` lies under `\\wsl.localhost\<distro>\…` (without requiring host
+    /// `git.exe`), and delegates to [`Self::find`] for host paths (#988).
+    ///
+    /// Strictly zero-subprocess so callers inside the 4 s `PathLookupGate`
+    /// never block on WSL login-shell probes; when `linux_home` is still cold,
+    /// `changes/working.rs` resolves a per-user `0700` Linux temp directory on
+    /// demand instead of falling back to a shared `/tmp` path (#988 SF-12).
+    pub(crate) fn find_for(&self, root: &Path) -> Option<Git> {
+        if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy()) {
+            let app_dir = self
+                .app_data_dir
+                .as_deref()
+                .map(crate::wsl::wsl_cache_app_dir_name)
+                .unwrap_or("runner");
+            let diff_tmp_linux = self
+                .wsl
+                .cached_linux_home_if_warm(&unc.distro)
+                .map(|home| format!("{}/.cache/{app_dir}/diff-tmp", home.trim_end_matches('/')));
+            let diff_tmp_unc = diff_tmp_linux.as_deref().map(|linux_tmp| {
+                PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(
+                    &unc.distro,
+                    linux_tmp,
+                ))
+            });
+            return Some(Git::for_wsl(
+                unc.distro,
+                diff_tmp_unc,
+                diff_tmp_linux,
+                app_dir,
+                self.worktree_list_without_z.clone(),
+            ));
+        }
+        self.find()
+    }
 }
 
 pub struct FilesService {
     shell_env: SharedShellEnv,
     events: EventChannel,
+    wsl: RwLock<Arc<crate::wsl::WslService>>,
+    app_data_dir: RwLock<Option<PathBuf>>,
+    wsl_watched_lru: WslWatchedLru,
     git_missing_logged: Arc<AtomicBool>,
     worktree_list_without_z: Arc<AtomicBool>,
     status_runs: Arc<StatusRuns>,
@@ -240,6 +346,9 @@ impl FilesService {
         Self {
             shell_env,
             events,
+            wsl: RwLock::new(Arc::new(crate::wsl::WslService::new())),
+            app_data_dir: RwLock::new(None),
+            wsl_watched_lru: Default::default(),
             git_missing_logged: Arc::new(AtomicBool::new(false)),
             worktree_list_without_z: Default::default(),
             status_runs: Default::default(),
@@ -261,9 +370,44 @@ impl FilesService {
         }
     }
 
+    pub fn set_wsl(&self, wsl: Arc<crate::wsl::WslService>) {
+        *self.wsl.write().unwrap() = wsl;
+    }
+
+    pub fn wsl(&self) -> Arc<crate::wsl::WslService> {
+        Arc::clone(&self.wsl.read().unwrap())
+    }
+
+    pub fn set_app_data_dir(&self, app_data_dir: PathBuf) {
+        *self.app_data_dir.write().unwrap() = Some(app_data_dir);
+    }
+
+    /// Non-waking check: returns `Some(distro)` iff `path` is a WSL2 UNC path
+    /// whose distro is currently `Stopped` (so callers avoid waking it via P9NP).
+    pub(crate) fn stopped_wsl_distro(&self, path: &Path) -> Option<String> {
+        let unc = runner_core::wsl_paths::parse_wsl_unc(&path.to_string_lossy())?;
+        if self.wsl().is_distro_running(&unc.distro) {
+            None
+        } else {
+            Some(unc.distro)
+        }
+    }
+
+    pub(crate) fn record_wsl_access(&self, root: &Path, relative: &str) {
+        if runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy()).is_some() {
+            let relative = relative.trim_matches('/');
+            if !relative.is_empty() {
+                let baseline = wsl_path_stamp(&root.join(relative));
+                record_wsl_lru_entry(&self.wsl_watched_lru, root, relative, baseline);
+            }
+        }
+    }
+
     pub(crate) fn git_lookup(&self) -> GitLookup {
         GitLookup {
             shell_env: self.shell_env.clone(),
+            wsl: self.wsl(),
+            app_data_dir: self.app_data_dir.read().unwrap().clone(),
             git_missing_logged: self.git_missing_logged.clone(),
             worktree_list_without_z: self.worktree_list_without_z.clone(),
             #[cfg(test)]
@@ -274,6 +418,12 @@ impl FilesService {
     /// `git` from the login-shell PATH. Without it every root is plain.
     pub fn git(&self) -> Option<Git> {
         self.git_lookup().find()
+    }
+
+    /// Target-aware `git`: in-distro Linux `git` for `\\wsl.localhost\<distro>\…`,
+    /// host `git` otherwise (#988).
+    pub fn git_for(&self, root: &Path) -> Option<Git> {
+        self.git_lookup().find_for(root)
     }
 
     #[cfg(test)]
@@ -309,8 +459,15 @@ impl FilesService {
 
     /// One `git status` of `root`; empty outside git.
     pub fn status(&self, root: &Path) -> Result<GitStatus> {
+        if self.stopped_wsl_distro(root).is_some() {
+            return Ok(self
+                .status_runs
+                .cached(root)
+                .map(|cached| (*cached).clone())
+                .unwrap_or_default());
+        }
         fs::check_root(root)?;
-        match (git::checkout_top(root), self.git()) {
+        match (git::checkout_top(root), self.git_for(root)) {
             (Some((_, prefix)), Some(git)) => {
                 self.status_runs
                     .run(root, StatusSince::Running, || git.status(root, &prefix))
@@ -326,13 +483,40 @@ impl FilesService {
     /// Lists a folder without running git: ignored entries are marked from
     /// the root's last status, and unmarked before its first.
     pub fn list(&self, root: &Path, folder: &str) -> Result<Vec<DirEntry>> {
+        if let Some(distro) = self.stopped_wsl_distro(root) {
+            return Err(Error::wsl(format!(
+                "WSL2 distribution `{distro}` is stopped. Click Wake WSL2 to browse files."
+            )));
+        }
         let cached = self.status_runs.cached(root);
-        fs::list(root, folder, cached.as_deref())
+        let entries = fs::list(root, folder, cached.as_deref())?;
+        self.record_wsl_access(root, folder);
+        Ok(entries)
+    }
+
+    pub fn read_if_changed(
+        &self,
+        root: &Path,
+        path: &str,
+        want_bytes: bool,
+        if_unchanged: Option<FileStamp>,
+    ) -> Result<FileContent> {
+        if let Some(distro) = self.stopped_wsl_distro(root) {
+            return Err(Error::wsl(format!(
+                "WSL2 distribution `{distro}` is stopped. Click Wake WSL2 to read files."
+            )));
+        }
+        let content = fs::read_if_changed(root, path, want_bytes, if_unchanged)?;
+        self.record_wsl_access(root, path);
+        Ok(content)
     }
 
     pub fn worktrees(&self, root: &Path) -> Result<Vec<WorktreeEntry>> {
+        if self.stopped_wsl_distro(root).is_some() {
+            return Ok(Vec::new());
+        }
         fs::check_root(root)?;
-        match (git::checkout_top(root), self.git()) {
+        match (git::checkout_top(root), self.git_for(root)) {
             (Some(_), Some(git)) => {
                 let mut entries = git.worktrees(root)?;
                 git.populate_worktree_uncommitted(&mut entries);
@@ -346,8 +530,13 @@ impl FilesService {
     /// one git ignores whole or cannot read, is walked, as its tree still
     /// shows everything in it.
     pub fn index(&self, root: &Path) -> Result<FileIndex> {
+        if let Some(distro) = self.stopped_wsl_distro(root) {
+            return Err(Error::wsl(format!(
+                "WSL2 distribution `{distro}` is stopped. Click Wake WSL2 to search files."
+            )));
+        }
         fs::check_root(root)?;
-        let listed = match (git::checkout_top(root), self.git()) {
+        let listed = match (git::checkout_top(root), self.git_for(root)) {
             (Some(_), Some(git)) if !git.try_ignores(root)? => {
                 match git.files(root, &mut IndexBudget::default()) {
                     Ok(listed) => Some(listed),
@@ -372,6 +561,23 @@ impl FilesService {
     pub fn prepare_watch(&self, root: &Path) -> Result<PreparedWatch> {
         #[cfg(test)]
         let gate = self.watch_gate.lock().unwrap().take();
+        let wsl_distro =
+            runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy()).map(|unc| unc.distro);
+        if let Some(ref distro) = wsl_distro {
+            if !self.wsl().is_distro_running(distro) {
+                // Pre-P9NP non-waking guard: never touch \\wsl.localhost while
+                // the distro is stopped; return a dormant watch that activates
+                // automatically once the distro boots (#988).
+                let git = self.git_for(root);
+                return Ok(PreparedWatch {
+                    git,
+                    root_canonical: root.to_path_buf(),
+                    checkout_top: None,
+                    wsl_distro: Some(distro.clone()),
+                    wsl_dormant: true,
+                });
+            }
+        }
         let git_lookup = self.git_lookup();
         let root_owned = root.to_path_buf();
         self.path_lookup.run(root, move |budget| {
@@ -385,7 +591,7 @@ impl FilesService {
             let root_canonical = root_owned
                 .canonicalize()
                 .unwrap_or_else(|_| root_owned.clone());
-            let git = git_lookup.find();
+            let git = git_lookup.find_for(&root_owned);
             let checkout_top = match git.as_ref() {
                 Some(git) => git
                     .with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()))
@@ -401,6 +607,8 @@ impl FilesService {
                 git,
                 root_canonical,
                 checkout_top,
+                wsl_distro,
+                wsl_dormant: false,
             })
         })
     }
@@ -414,12 +622,15 @@ impl FilesService {
             *watched.subscribers.entry(client).or_default() += 1;
             return Ok(());
         }
-        let checkout_top = prepared.checkout_top.clone();
+        let checkout_top = Arc::new(Mutex::new(prepared.checkout_top.clone()));
         let watch = watch::RootWatch::spawn(
             root.clone(),
             prepared,
+            Arc::clone(&checkout_top),
             self.events.clone(),
             self.status_runs.clone(),
+            self.wsl(),
+            Arc::clone(&self.wsl_watched_lru),
         )?;
         watches.insert(
             root,
@@ -445,15 +656,41 @@ impl FilesService {
         }
         if watched.subscribers.is_empty() {
             watches.remove(root);
+            if let Some(key) = wsl_lru_key(root)
+                && !watches
+                    .keys()
+                    .any(|other| wsl_lru_key(other).as_ref() == Some(&key))
+            {
+                self.wsl_watched_lru.lock().unwrap().remove(&key);
+            }
         }
     }
 
     /// Releases every watch a disconnected client held.
     pub fn client_gone(&self, client: u64) {
-        self.watches.lock().unwrap().retain(|_, watched| {
+        let mut removed = Vec::new();
+        let mut watches = self.watches.lock().unwrap();
+        watches.retain(|root, watched| {
             watched.subscribers.remove(&client);
-            !watched.subscribers.is_empty()
+            let keep = !watched.subscribers.is_empty();
+            if !keep && let Some(key) = wsl_lru_key(root) {
+                removed.push(key);
+            }
+            keep
         });
+        if !removed.is_empty() {
+            let active_keys: std::collections::HashSet<PathBuf> = watches
+                .keys()
+                .filter_map(|other| wsl_lru_key(other))
+                .collect();
+            drop(watches);
+            let mut lru = self.wsl_watched_lru.lock().unwrap();
+            for key in removed {
+                if !active_keys.contains(&key) {
+                    lru.remove(&key);
+                }
+            }
+        }
     }
 
     /// Whether `client` holds an active watch on any folder inside `checkout_top`.
@@ -462,9 +699,14 @@ impl FilesService {
     pub fn is_client_watching_checkout(&self, client: u64, checkout_top: &Path) -> bool {
         self.watches.lock().unwrap().values().any(|watched| {
             watched.subscribers.contains_key(&client)
-                && watched.checkout_top.as_deref().is_some_and(|top| {
-                    runner_core::app_paths::same_lexical_checkout_path(top, checkout_top)
-                })
+                && watched
+                    .checkout_top
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .is_some_and(|top| {
+                        runner_core::app_paths::same_lexical_checkout_path(top, checkout_top)
+                    })
         })
     }
 
@@ -570,30 +812,41 @@ fn resolve_root_bounded(
     let mut forget_saved = false;
     let mut forgotten_saved: Option<PathBuf> = None;
     if let Some(saved_dir) = saved {
+        if let Some(distro) = core.files.stopped_wsl_distro(&saved_dir) {
+            return Ok(root::Resolved {
+                outcome: FilesRootOutcome::WslStopped {
+                    path: saved_dir,
+                    distro,
+                },
+                forget_saved: false,
+            });
+        }
         let files = Arc::clone(&core.files);
         let saved_owned = saved_dir.clone();
         let resolved = core.files.path_lookup().run(&saved_dir, move |_| {
             if require_saved_root {
                 fs::check_root(&saved_owned)?;
             }
-            let git = files.git();
+            let git = files.git_for(&saved_owned);
             root::resolve(git.as_ref(), Some(&saved_owned), None)
         })?;
         if let FilesRootOutcome::Root(mut root) = resolved.outcome {
             if let Some(own_dir) = own {
-                let root_path = root.path.clone();
-                let worktrees = root.git.as_ref().map(|g| g.worktrees.clone());
-                let own_owned = own_dir.clone();
-                if let Ok((cwd, own_checkout_top)) =
-                    core.files.path_lookup().run(&own_dir, move |_| {
-                        Ok((
-                            root::relative_below(&root_path, &own_owned),
-                            root::own_checkout_top(worktrees.as_deref(), &own_owned),
-                        ))
-                    })
-                {
-                    root.cwd = cwd;
-                    root.own_checkout_top = own_checkout_top;
+                if core.files.stopped_wsl_distro(&own_dir).is_none() {
+                    let root_path = root.path.clone();
+                    let worktrees = root.git.as_ref().map(|g| g.worktrees.clone());
+                    let own_owned = own_dir.clone();
+                    if let Ok((cwd, own_checkout_top)) =
+                        core.files.path_lookup().run(&own_dir, move |_| {
+                            Ok((
+                                root::relative_below(&root_path, &own_owned),
+                                root::own_checkout_top(worktrees.as_deref(), &own_owned),
+                            ))
+                        })
+                    {
+                        root.cwd = cwd;
+                        root.own_checkout_top = own_checkout_top;
+                    }
                 }
             }
             return Ok(root::Resolved {
@@ -612,10 +865,19 @@ fn resolve_root_bounded(
             forget_saved,
         }),
         Some(own_dir) => {
+            if let Some(distro) = core.files.stopped_wsl_distro(&own_dir) {
+                return Ok(root::Resolved {
+                    outcome: FilesRootOutcome::WslStopped {
+                        path: own_dir,
+                        distro,
+                    },
+                    forget_saved,
+                });
+            }
             let files = Arc::clone(&core.files);
             let own_owned = own_dir.clone();
             core.files.path_lookup().run(&own_dir, move |_| {
-                let git = files.git();
+                let git = files.git_for(&own_owned);
                 root::resolve(git.as_ref(), forgotten_saved.as_deref(), Some(&own_owned))
             })
         }
@@ -629,6 +891,29 @@ pub fn root(core: &crate::AppCore, subject: &FilesSubject) -> Result<FilesRootOu
         save_root(&*core.db.get()?, subject, None)?;
     }
     Ok(resolved.outcome)
+}
+
+/// Explicitly wakes a stopped WSL2 distribution backing `subject`'s root and
+/// resolves it (#988).
+pub fn root_wake(core: &crate::AppCore, subject: &FilesSubject) -> Result<FilesRootOutcome> {
+    let (saved, own) = subject_dirs(&*core.db.get()?, subject)?;
+    let mut woke = false;
+    let mut already_notified = false;
+    for candidate in saved.iter().chain(own.iter()) {
+        if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&candidate.to_string_lossy()) {
+            let (_, notified) =
+                core.wsl
+                    .ensure_distro_ready_reporting(&unc.distro, None, Some(&core.db))?;
+            woke = true;
+            already_notified = notified;
+            break;
+        }
+    }
+    if woke && !already_notified {
+        core.wsl.invalidate_status_snapshot_cache();
+        core.events.emit("runtime/changed", &());
+    }
+    root(core, subject)
 }
 
 /// Saves `path` as the subject's root and adds it to the recent folders;
@@ -659,10 +944,17 @@ pub fn set_root(
     Ok(resolved.outcome)
 }
 
-/// The recent folders that still exist, newest first.
+/// The recent folders that still exist, newest first. Stopped WSL2 roots are
+/// preserved without touching `\\wsl.localhost` so opening the folder picker
+/// never cold-boots a stopped distribution (#988).
 pub fn recent_folders(core: &crate::AppCore) -> Result<Vec<PathBuf>> {
     let mut folders = crate::db::files_recent_folders(&core.db)?;
-    folders.retain(|folder| runner_core::app_paths::is_existing_dir(folder));
+    folders.retain(|folder| {
+        if core.files.stopped_wsl_distro(folder).is_some() {
+            return true;
+        }
+        runner_core::app_paths::is_existing_dir(folder)
+    });
     Ok(folders)
 }
 

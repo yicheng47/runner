@@ -26,7 +26,7 @@ Linux 本地安装包会注册应用菜单项和图标。从该菜单项启动 R
 2. 打开常用终端（或在引导页面点击 **打开终端（Open terminal）**）并运行智能体。完成登录或提供商配置，确认它能回答提示。
 3. Runner 会自动检查已安装的版本并重新检测智能体。手动安装后，在引导页点击 **重新检查**，或在 **设置 → 智能体** 中点击 **刷新**。确认智能体已启用。如果命令不在 `PATH` 中，点击 **浏览** 选择可执行文件。
 
-在 Windows 上，智能体原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows；通过 npm 安装的 CLI 还需要 Node.js。PowerShell 7 为可选项。
+在 Windows 上，智能体默认原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows；通过 npm 安装的 CLI 还需要 Node.js。PowerShell 7 为可选项。你也可以在默认 **WSL2** 发行版中运行四个一级智能体（**Codex**、**Claude Code**、**Antigravity CLI** 与 **pi**）：打开 **设置 → 智能体（Settings → Agents）**，查看 **WSL2** 卡片（若发行版已停止，点击 **唤醒并刷新（Wake & refresh）**），并在对应智能体的 **运行环境（Environment）** 中切换为 **WSL2**。WSL2 运行要求默认发行版为 WSL2（`wsl --set-version <distro> 2`）且已启用 Windows 互操作（`/etc/wsl.conf` 中的 `[interop] enabled=true`）。
 
 如果 **安装** 不可用，请查看智能体旁是否提示缺少工具。**复制** 可复制命令或指南链接，**指南** 会打开提供商的说明。各平台要求见[支持的智能体](../reference/supported-agents.md)。Runner 不提供智能体订阅。**更新** 会在后台运行智能体自带的更新程序。
 

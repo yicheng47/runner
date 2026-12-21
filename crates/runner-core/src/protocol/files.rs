@@ -112,6 +112,13 @@ pub enum FilesRootOutcome {
     Missing {
         path: PathBuf,
     },
+    /// A WSL2-hosted root whose distribution is currently stopped (#988).
+    /// Returned passively without waking the distro; an explicit wake call
+    /// boots the distro and resolves the root.
+    WslStopped {
+        path: PathBuf,
+        distro: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

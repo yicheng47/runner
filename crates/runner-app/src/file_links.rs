@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui::{App, AppContext as _, Context, Entity, SharedString, WeakEntity};
 use runner_core::protocol::files::{BINARY_SNIFF_BYTES, MAX_READ_BYTES};
 use runner_core::protocol::runtime_paths::find_executable;
-use runner_terminal::terminal::{FileLinkContext, LinkTarget};
+use runner_terminal::terminal::{FileLinkContext, LinkTarget, WslLinkContext};
 
 use crate::app_settings::{AppSettings, FileLinkEditor, FileLinkOpenIn};
 use crate::app_store::global_app_store;
@@ -518,10 +518,18 @@ pub(crate) fn is_unsafe_os_open(path: &Path, content: FileLinkContent) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FileLinkWslTarget {
+    pub(crate) distro: String,
+    pub(crate) user: String,
+    pub(crate) session_running: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FileLinkRouteState {
     pub(crate) local: bool,
     pub(crate) panel_open: bool,
+    pub(crate) wsl: Option<FileLinkWslTarget>,
 }
 
 type LinkView = Rc<dyn Fn(&mut App) -> Option<(Entity<FilesView>, ShowPreview)>>;
@@ -548,6 +556,7 @@ impl FileLinkRoute {
             state: Rc::new(|_| FileLinkRouteState {
                 local: false,
                 panel_open: false,
+                wsl: None,
             }),
         }
     }
@@ -587,6 +596,7 @@ impl FileLinkRoute {
                     .unwrap_or(FileLinkRouteState {
                         local: false,
                         panel_open: false,
+                        wsl: None,
                     })
             }),
         }
@@ -611,7 +621,21 @@ impl FileLinkRoute {
     pub(crate) fn link_context(&self, cx: &App) -> FileLinkContext {
         let extra_root = (self.existing_view)(cx)
             .and_then(|view| view.read(cx).root_path().map(Path::to_path_buf));
-        FileLinkContext { extra_root }
+        let wsl = (self.state)(cx).wsl.map(|target| {
+            let store = global_app_store(cx).read(cx);
+            let automount_root = store.wsl_automount_root(&target.distro);
+            let linux_home = store.wsl_linux_home(&target.distro, Some(&target.user));
+            // A live WSL2 session guarantees its pinned distro is running even
+            // before an asynchronous `runtime/changed` refresh arrives (#988 MF-3).
+            let running = target.session_running || store.wsl_distro_running(&target.distro);
+            WslLinkContext {
+                distro: target.distro,
+                automount_root,
+                linux_home,
+                running,
+            }
+        });
+        FileLinkContext { extra_root, wsl }
     }
 
     pub(crate) fn open(&self, target: FileLinkTarget, cx: &mut App) {
@@ -1781,6 +1805,7 @@ mod tests {
                         |_, _| FileLinkRouteState {
                             local: true,
                             panel_open: true,
+                            wsl: None,
                         },
                     )
                 });
@@ -1903,6 +1928,7 @@ mod tests {
             |_, _| FileLinkRouteState {
                 local: true,
                 panel_open: true,
+                wsl: None,
             },
         );
         let context = cx.read(|cx| route.link_context(cx));
@@ -1911,6 +1937,187 @@ mod tests {
             host.read_with(&cx, |host, _| host.asked),
             0,
             "link_context must stay synchronous and never invoke the lazy view fetcher"
+        );
+    }
+
+    #[test]
+    fn wsl_link_context_derives_from_pinned_target_known_distros_and_live_session() {
+        use gpui::TestAppContext;
+        use runner_core::protocol::runtime::{
+            WslDistroMetadata, WslDistroState, WslStatusSnapshot,
+        };
+
+        struct Host;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        cx.update(|cx| {
+            store.update(cx, |store, _| {
+                store.set_wsl_status(Some(WslStatusSnapshot {
+                    available: true,
+                    distro: Some("Ubuntu".into()),
+                    user: Some("alice".into()),
+                    linux_home: Some("/home/alice".into()),
+                    automount_root: "/mnt".into(),
+                    state: WslDistroState::Stopped,
+                    known_distros: vec![
+                        WslDistroMetadata {
+                            distro: "Ubuntu".into(),
+                            user: Some("alice".into()),
+                            linux_home: Some("/home/alice".into()),
+                            automount_root: "/mnt".into(),
+                            running: Some(false),
+                        },
+                        WslDistroMetadata {
+                            distro: "Debian".into(),
+                            user: Some("bob".into()),
+                            linux_home: Some("/home/bob".into()),
+                            automount_root: "/".into(),
+                            running: Some(true),
+                        },
+                        WslDistroMetadata {
+                            distro: "Fedora".into(),
+                            user: Some("carol".into()),
+                            linux_home: Some("/home/carol".into()),
+                            automount_root: "/drives".into(),
+                            running: None,
+                        },
+                    ],
+                    ..Default::default()
+                }));
+            });
+            cx.set_global(crate::app_store::GlobalAppStore(store.clone()));
+        });
+        let host = cx.new(|_| Host);
+
+        // 1. Live WSL session on default distro stays running=true even while snapshot says Stopped.
+        let live_default = FileLinkRoute::new(
+            host.downgrade(),
+            |_, _| None,
+            |_, _| None,
+            |_, _| {},
+            |_, _| FileLinkRouteState {
+                local: true,
+                panel_open: false,
+                wsl: Some(FileLinkWslTarget {
+                    distro: "Ubuntu".into(),
+                    user: "alice".into(),
+                    session_running: true,
+                }),
+            },
+        );
+        let ctx = cx.read(|cx| live_default.link_context(cx));
+        assert_eq!(
+            ctx.wsl,
+            Some(WslLinkContext {
+                distro: "Ubuntu".into(),
+                automount_root: "/mnt".into(),
+                linux_home: Some("/home/alice".into()),
+                running: true,
+            })
+        );
+
+        // 2. Stopped WSL session on confirmed-stopped default distro has running=false and known_stopped=true.
+        let stopped_default = FileLinkRoute::new(
+            host.downgrade(),
+            |_, _| None,
+            |_, _| None,
+            |_, _| {},
+            |_, _| FileLinkRouteState {
+                local: true,
+                panel_open: false,
+                wsl: Some(FileLinkWslTarget {
+                    distro: "Ubuntu".into(),
+                    user: "alice".into(),
+                    session_running: false,
+                }),
+            },
+        );
+        let ctx = cx.read(|cx| stopped_default.link_context(cx));
+        assert!(!ctx.wsl.unwrap().running);
+        assert!(cx.read(|cx| store.read(cx).wsl_distro_known_stopped("Ubuntu")));
+
+        // 3. Non-default pinned distro gets its own custom automount root, home, and running flag.
+        let non_default = FileLinkRoute::new(
+            host.downgrade(),
+            |_, _| None,
+            |_, _| None,
+            |_, _| {},
+            |_, _| FileLinkRouteState {
+                local: true,
+                panel_open: false,
+                wsl: Some(FileLinkWslTarget {
+                    distro: "Debian".into(),
+                    user: "bob".into(),
+                    session_running: false,
+                }),
+            },
+        );
+        let ctx = cx.read(|cx| non_default.link_context(cx));
+        assert_eq!(
+            ctx.wsl,
+            Some(WslLinkContext {
+                distro: "Debian".into(),
+                automount_root: "/".into(),
+                linux_home: Some("/home/bob".into()),
+                running: true,
+            })
+        );
+        assert!(!cx.read(|cx| store.read(cx).wsl_distro_known_stopped("Debian")));
+        // LKG-only non-default distro (`running: None`) is NOT treated as confirmed stopped (SF-8).
+        assert!(!cx.read(|cx| store.read(cx).wsl_distro_known_stopped("Fedora")));
+        assert!(!cx.read(|cx| store.read(cx).wsl_distro_known_stopped("UnknownDistro")));
+
+        // 4. Probe/login failure with `error: Some(...)` is NOT confirmed stopped (SF-8),
+        //    and an unsupported default still preserves known non-default distro metadata (MF-3).
+        cx.update(|cx| {
+            store.update(cx, |store, _| {
+                store.set_wsl_status(Some(WslStatusSnapshot {
+                    available: false,
+                    distro: Some("Ubuntu".into()),
+                    state: WslDistroState::Stopped,
+                    error: Some("Failed to query WSL2 status".into()),
+                    known_distros: vec![WslDistroMetadata {
+                        distro: "Fedora".into(),
+                        user: Some("carol".into()),
+                        linux_home: Some("/home/carol".into()),
+                        automount_root: "/drives".into(),
+                        running: Some(false),
+                    }],
+                    ..Default::default()
+                }));
+            });
+        });
+        assert!(!cx.read(|cx| store.read(cx).wsl_distro_known_stopped("Ubuntu")));
+        assert!(cx.read(|cx| store.read(cx).wsl_distro_known_stopped("Fedora")));
+
+        cx.update(|cx| {
+            store.update(cx, |store, _| {
+                store.set_wsl_status(Some(WslStatusSnapshot {
+                    available: false,
+                    distro: Some("Ubuntu".into()),
+                    state: WslDistroState::UnsupportedWsl1,
+                    error: Some("WSL1".into()),
+                    known_distros: vec![WslDistroMetadata {
+                        distro: "Debian".into(),
+                        user: Some("bob".into()),
+                        linux_home: Some("/home/bob".into()),
+                        automount_root: "/drives".into(),
+                        running: Some(true),
+                    }],
+                    ..Default::default()
+                }));
+            });
+        });
+        assert_eq!(
+            cx.read(|cx| store.read(cx).wsl_automount_root("Debian")),
+            "/drives"
+        );
+        assert_eq!(
+            cx.read(|cx| store.read(cx).wsl_linux_home("Debian", Some("bob")))
+                .as_deref(),
+            Some("/home/bob")
         );
     }
 

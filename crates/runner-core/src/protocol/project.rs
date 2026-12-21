@@ -126,8 +126,9 @@ pub fn deepest_folder_of<'a>(
     path: &str,
     resolve: bool,
 ) -> Option<usize> {
+    let target_wsl = crate::app_paths::split_wsl_unc_lexical(path, true);
     let target = Path::new(path);
-    let resolved_target = resolve
+    let resolved_target = (resolve && target_wsl.is_none())
         .then(|| {
             #[cfg(any(test, feature = "test-support"))]
             crate::app_paths::test_hooks::record_fs_syscall("deepest_folder_of", target);
@@ -138,25 +139,41 @@ pub fn deepest_folder_of<'a>(
         .into_iter()
         .enumerate()
         .filter_map(|(index, folder)| {
-            let depth = if resolve {
-                let folder = Path::new(folder);
-                #[cfg(any(test, feature = "test-support"))]
-                crate::app_paths::test_hooks::record_fs_syscall("deepest_folder_of", folder);
-                let resolved_folder = folder.canonicalize().ok();
-                match (resolved_target.as_deref(), resolved_folder.as_deref()) {
-                    (Some(target), Some(folder)) => target
-                        .starts_with(folder)
-                        .then(|| folder.components().count()),
-                    _ => target
-                        .starts_with(folder)
-                        .then(|| folder.components().count()),
+            let folder_wsl = crate::app_paths::split_wsl_unc_lexical(folder, true);
+            let depth = match (target_wsl.as_ref(), folder_wsl.as_ref()) {
+                (Some((target_distro, target_segs)), Some((folder_distro, folder_segs))) => {
+                    (target_distro == folder_distro
+                        && target_segs.len() >= folder_segs.len()
+                        && target_segs[..folder_segs.len()] == folder_segs[..])
+                        .then_some(1 + folder_segs.len())
                 }
-            } else {
-                let ignore_ascii_case =
-                    looks_like_windows_path(folder) || looks_like_windows_path(path);
-                let folder = lexical_components(folder);
-                let target = lexical_components(path);
-                components_match_prefix(&target, &folder, ignore_ascii_case).then_some(folder.len())
+                (Some(_), None) | (None, Some(_)) => None,
+                (None, None) => {
+                    if resolve {
+                        let folder = Path::new(folder);
+                        #[cfg(any(test, feature = "test-support"))]
+                        crate::app_paths::test_hooks::record_fs_syscall(
+                            "deepest_folder_of",
+                            folder,
+                        );
+                        let resolved_folder = folder.canonicalize().ok();
+                        match (resolved_target.as_deref(), resolved_folder.as_deref()) {
+                            (Some(target), Some(folder)) => target
+                                .starts_with(folder)
+                                .then(|| folder.components().count()),
+                            _ => target
+                                .starts_with(folder)
+                                .then(|| folder.components().count()),
+                        }
+                    } else {
+                        let ignore_ascii_case =
+                            looks_like_windows_path(folder) || looks_like_windows_path(path);
+                        let folder = lexical_components(folder);
+                        let target = lexical_components(path);
+                        components_match_prefix(&target, &folder, ignore_ascii_case)
+                            .then_some(folder.len())
+                    }
+                }
             }?;
             Some((depth, index))
         })
@@ -271,6 +288,69 @@ mod tests {
             let alias = temp.path().join("alias");
             std::os::unix::fs::symlink(&runner, &alias).unwrap();
             assert_eq!(find(&alias.join(".worktrees/feat-968")), Some(0));
+        }
+    }
+
+    #[test]
+    fn wsl_unc_folders_match_lexically_with_case_sensitive_suffix_and_zero_unc_probes() {
+        let temp = tempfile::tempdir().unwrap();
+        let native_root = temp.path().join("native-repo");
+        let native_sub = native_root.join("sub");
+        std::fs::create_dir_all(&native_sub).unwrap();
+        let native_root_str = native_root.to_string_lossy().into_owned();
+        let native_sub_str = native_sub.to_string_lossy().into_owned();
+
+        let folders = [
+            r"\\wsl.localhost\Ubuntu\home\alice\repo",
+            r"\\wsl.localhost\Ubuntu\home\alice\repo\.worktrees\Foo",
+            native_root_str.as_str(),
+        ];
+
+        // Picking an unrelated native folder with saved WSL projects must never
+        // probe the WSL UNC paths while keeping native symlink resolution intact.
+        for resolve in [true, false] {
+            let matched = crate::app_paths::test_hooks::assert_no_fs_syscalls_under(
+                std::path::Path::new(r"\\wsl.localhost\Ubuntu"),
+                || deepest_folder_of(folders, &native_sub_str, resolve),
+            );
+            assert_eq!(matched, Some(2), "resolve={resolve}");
+
+            // Server and distro fold ASCII case; Linux suffix stays case-sensitive.
+            let matched_lower = crate::app_paths::test_hooks::assert_no_fs_syscalls_under(
+                std::path::Path::new(r"\\wsl.localhost\Ubuntu"),
+                || {
+                    deepest_folder_of(
+                        folders,
+                        r"\\wsl$\UBUNTU\home\alice\repo\.worktrees\foo\src",
+                        resolve,
+                    )
+                },
+            );
+            assert_eq!(matched_lower, Some(0), "resolve={resolve}");
+
+            let matched_upper = crate::app_paths::test_hooks::assert_no_fs_syscalls_under(
+                std::path::Path::new(r"\\wsl.localhost\Ubuntu"),
+                || {
+                    deepest_folder_of(
+                        folders,
+                        r"\\wsl$\ubuntu\home\alice\repo\.worktrees\Foo\src",
+                        resolve,
+                    )
+                },
+            );
+            assert_eq!(matched_upper, Some(1), "resolve={resolve}");
+        }
+
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("native-alias");
+            std::os::unix::fs::symlink(&native_root, &alias).unwrap();
+            let alias_sub = alias.join("sub").to_string_lossy().into_owned();
+            let matched = crate::app_paths::test_hooks::assert_no_fs_syscalls_under(
+                std::path::Path::new(r"\\wsl.localhost\Ubuntu"),
+                || deepest_folder_of(folders, &alias_sub, true),
+            );
+            assert_eq!(matched, Some(2));
         }
     }
 }

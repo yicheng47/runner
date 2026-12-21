@@ -844,6 +844,8 @@ fn sidebar_and_mission_fills_follow_carbon_and_runner_light() {
         role_handle: String::new(),
         lead: false,
         agent_session_key: None,
+        execution_target: Default::default(),
+        unsupported_launch_definition_version: None,
     };
     {
         let conn = core.db.get().unwrap();
@@ -1367,6 +1369,8 @@ fn cached_mission_header_tabs_and_feed_span_the_content_column() {
                     agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
+                    execution_target: Default::default(),
+                    unsupported_launch_definition_version: None,
                 })
                 .collect();
             workspace.roster = vec![runner_core::protocol::model::SlotWithRole {
@@ -1516,6 +1520,8 @@ fn mission_rail_scrolls_long_roster_and_goal_above_corner_padding() {
                     agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
+                    execution_target: Default::default(),
+                    unsupported_launch_definition_version: None,
                 })
                 .collect();
             workspace
@@ -1608,6 +1614,8 @@ fn a_rail_widened_by_an_open_file_lays_the_roster_two_per_row() {
                     agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
+                    execution_target: Default::default(),
+                    unsupported_launch_definition_version: None,
                 })
                 .collect();
             workspace
@@ -2220,6 +2228,8 @@ fn mission_rail_long_values_truncate_without_overlapping_fixed_controls() {
                     agent_effort: (id != "short").then(|| "xhigh".into()),
                     live_title: None,
                     agent_session_key: (id != "short").then(|| session_key.into()),
+                    execution_target: Default::default(),
+                    unsupported_launch_definition_version: None,
                 })
                 .collect();
                 workspace.sync_mission_copy_entities(cx);
@@ -2671,6 +2681,7 @@ fn mission_paused_and_stopped_slot_copy_honestly_reflect_resume_support_and_loca
             id: format!("s-{handle}"),
             status: SessionStatus::Stopped,
             cwd: None,
+            execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
         },
         handle: handle.into(),
         runtime: runtime.into(),
@@ -2683,6 +2694,7 @@ fn mission_paused_and_stopped_slot_copy_honestly_reflect_resume_support_and_loca
         } else {
             SlotResumability::Fresh
         },
+        unsupported_launch_definition_version: None,
     };
 
     let mut non_resumable_catalog =
@@ -2705,6 +2717,74 @@ fn mission_paused_and_stopped_slot_copy_honestly_reflect_resume_support_and_loca
     assert_eq!(
         slot_resumability(&unsupported_runtime, &catalog),
         SlotResumability::Fresh
+    );
+
+    // Unsupported future launch-definition version stays Unavailable even when a saved key is present (#988 SF-19).
+    let future_row = SessionRow {
+        session: runner_core::protocol::model::Session {
+            id: "s-future".into(),
+            mission_id: Some("m".into()),
+            role_id: "r".into(),
+            slot_id: None,
+            cwd: None,
+            status: SessionStatus::Stopped,
+            pid: None,
+            started_at: None,
+            stopped_at: None,
+        },
+        live_title: None,
+        handle: "future".into(),
+        role_handle: "coder".into(),
+        runtime: "codex".into(),
+        agent_model: None,
+        agent_effort: None,
+        lead: false,
+        agent_session_key: Some("saved-key-99".into()),
+        execution_target: Default::default(),
+        unsupported_launch_definition_version: Some(99),
+    };
+    let future_member = MissionMemberDisplay::from(&future_row);
+    assert_eq!(
+        future_member.unsupported_launch_definition_version,
+        Some(99)
+    );
+    assert_eq!(future_member.resumability, SlotResumability::Unavailable);
+    assert_eq!(
+        slot_resumability(&future_member, &catalog),
+        SlotResumability::Unavailable
+    );
+    let unavailable_slot = stopped_slot_description("future", 1, SlotResumability::Unavailable);
+    assert!(
+        unavailable_slot.contains("newer launch format")
+            && !unavailable_slot.contains("continues its conversation"),
+        "{unavailable_slot}"
+    );
+    let all_unavailable =
+        mission_paused_description(std::slice::from_ref(&future_member), &catalog);
+    assert!(
+        all_unavailable.contains("newer launch format"),
+        "{all_unavailable}"
+    );
+    assert!(
+        resumable_stopped_session_ids(std::slice::from_ref(&future_member)).is_empty(),
+        "all-unsupported mission must not offer header Resume All"
+    );
+    let mut running_codex = saved_codex.clone();
+    running_codex.session.status = SessionStatus::Running;
+    assert!(
+        resumable_stopped_session_ids(&[running_codex, future_member.clone()]).is_empty(),
+        "mission whose only stopped slot is unsupported must not offer header Resume All"
+    );
+    let mixed_unavailable =
+        mission_paused_description(&[saved_codex.clone(), future_member.clone()], &catalog);
+    assert!(
+        mixed_unavailable.contains("Some slots use a newer launch format"),
+        "{mixed_unavailable}"
+    );
+    assert_eq!(
+        resumable_stopped_session_ids(&[saved_codex.clone(), future_member]),
+        vec![saved_codex.session.id.clone()],
+        "mixed mission Resume All must target only supported stopped slots"
     );
 
     // Remote Companion members: carry known resumability when the host sends it,
@@ -2742,6 +2822,7 @@ fn mission_paused_and_stopped_slot_copy_honestly_reflect_resume_support_and_loca
                     resumable,
                     title_pinned: None,
                     default_title: None,
+                    execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
                 },
             );
         }
@@ -5374,6 +5455,8 @@ fn osc52_visibility_follows_the_mission_terminals_a_window_draws() {
                 agent_effort: None,
                 live_title: None,
                 agent_session_key: None,
+                execution_target: Default::default(),
+                unsupported_launch_definition_version: None,
             }];
             workspace.active_tab = MissionTab::Session("member".into());
             workspace.layout.drawer.add("shell".into());
@@ -9223,6 +9306,7 @@ fn mission_card_runtime_line_formats_values_and_omits_unknown_and_shell() {
                 id: "s".into(),
                 status: SessionStatus::Running,
                 cwd: None,
+                execution_target: Default::default(),
             },
             handle: "coder".into(),
             runtime: runtime.into(),
@@ -9231,6 +9315,7 @@ fn mission_card_runtime_line_formats_values_and_omits_unknown_and_shell() {
             live_title: None,
             agent_session_key: None,
             resumability: crate::surfaces::front_page::model::SlotResumability::Unknown,
+            unsupported_launch_definition_version: None,
         }
     };
     assert_eq!(
@@ -9356,6 +9441,8 @@ fn mission_rail_cards_show_runtime_line_omit_shell_and_fit_two_up() {
                 agent_effort: effort.map(str::to_owned),
                 live_title: None,
                 agent_session_key: key.map(str::to_owned),
+                execution_target: Default::default(),
+                unsupported_launch_definition_version: None,
             })
             .collect();
             workspace.sync_mission_copy_entities(cx);

@@ -445,6 +445,9 @@ pub fn changes_diff(
 ) -> Result<ChangesDiff> {
     let (git, repo) = resolve_checkout(core, root)?;
     let (norm_rel, abs_path) = validate_relative_path(root, path)?;
+    // Track open Changes diff files in the WSL watch LRU so subsequent edits
+    // to an already-modified file still refresh open diff tabs (#988).
+    core.files.record_wsl_access(root, &norm_rel);
     let (ctx, entries) = collect_changed_entries(&git, &repo, root, target, base, Some(&norm_rel))?;
     let entry = entries
         .into_iter()
@@ -475,7 +478,11 @@ pub fn changes_diff(
     let new_size = if entry.new_blob_id.is_none() {
         None
     } else if matches!(target, ChangesTarget::Uncommitted) {
-        Some(working_path_size(&abs_path)?)
+        if let Some(bytes) = entry.symlink_target_bytes.as_deref() {
+            Some(bytes.len() as u64)
+        } else {
+            Some(working_path_size(&abs_path)?)
+        }
     } else if let Some(oid) = entry.new_blob_id.as_deref() {
         Some(git_blob_size(&git, &repo.top, oid)?)
     } else {
@@ -503,7 +510,11 @@ pub fn changes_diff(
     let new_bytes = if entry.new_blob_id.is_none() {
         Vec::new()
     } else if matches!(target, ChangesTarget::Uncommitted) {
-        read_working_bytes(&abs_path)?
+        if let Some(bytes) = entry.symlink_target_bytes {
+            bytes
+        } else {
+            read_working_bytes(&abs_path)?
+        }
     } else if let Some(oid) = entry.new_blob_id.as_deref() {
         git_cat_blob(&git, &repo.top, oid)?
     } else {
@@ -712,10 +723,15 @@ pub fn changes_set_viewed(
 }
 
 fn resolve_checkout(core: &AppCore, root: &Path) -> Result<(Git, RepoPaths)> {
+    if let Some(distro) = core.files.stopped_wsl_distro(root) {
+        return Err(Error::wsl(format!(
+            "WSL2 distribution `{distro}` is stopped. Click Wake WSL2 to inspect changes."
+        )));
+    }
     fs::check_root(root)?;
     let git = core
         .files
-        .git()
+        .git_for(root)
         .ok_or_else(|| Error::msg("git is not on PATH"))?;
     let repo = git
         .try_rev_parse(root)?

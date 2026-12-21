@@ -102,3 +102,10 @@ Runner 仅支持 **OpenCode v2（2.1.0 或更新版本）** 并以 `opencode --s
 ## 智能体在 macOS 上无法使用麦克风
 
 Runner 不会在启动时或普通文本聊天期间请求麦克风权限。当运行在 Runner 内的本地编程智能体或终端程序在 macOS 上启动语音功能时，系统会弹出 **Runner** 的麦克风权限提示。允许后即可将本地语音输入传给该智能体；若此前拒绝过，请在 **系统设置 → 隐私与安全性 → 麦克风** 中重新开启 **Runner**，然后重新启动智能体的语音会话。
+
+## Windows WSL2 智能体无法启动或未找到
+
+1. **检测到 WSL1：** Runner 需要 WSL2。请运行 `wsl --set-version <distro> 2` 升级默认发行版，然后在 **设置 → 智能体** 的 **WSL2** 卡片中点击 **唤醒并刷新（Wake & refresh）**。
+2. **Windows 互操作已禁用：** Runner 通过 WSL 互操作将 WSL2 内的 `runner` CLI 调用与钩子桥接到 Windows 侧 `runnerd`。请确认 `/etc/wsl.conf` 中启用了 `[interop] enabled=true`，运行 `wsl --shutdown` 重启 WSL 后点击 **唤醒并刷新**。
+3. **登录 `PATH` 中未找到智能体 CLI（例如使用 `nvm`、`fnm`、`mise`、`volta`）：** Runner 会探测默认 WSL 用户的登录 Shell（`~/.profile`、`~/.bash_profile` 或 `~/.zprofile` 中的 `PATH`）。请确保版本管理器在登录 Shell 配置中初始化，在 WSL 登录 Shell 中确认 `command -v <agent>` 可找到对应命令，然后点击 **唤醒并刷新**。
+4. **“文件”或“变更”面板中的 WSL2 目录处于已停止状态：** 打开侧边面板时 Runner 不会自动唤醒已停止的 WSL2 发行版。点击面板中的 **唤醒 WSL2（Wake WSL2）** 按钮（或启动任意 WSL2 会话）即可浏览 `\\wsl.localhost\<distro>\…` 目录。

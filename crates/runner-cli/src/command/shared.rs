@@ -580,6 +580,8 @@ pub(super) fn parse_runtime_mappings(
 
 pub(super) fn write_file_atomic(path: &Path, content: &str) -> Result<String, CliError> {
     use std::io::Write as _;
+    let resolved = resolve_host_path(path)?;
+    let path = resolved.as_path();
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -666,16 +668,17 @@ pub(super) fn read_template_file(path: &Path) -> Result<String, CliError> {
             }
         })
     } else {
-        let file = std::fs::File::open(path).map_err(|error| {
+        let resolved = resolve_host_path(path)?;
+        let file = std::fs::File::open(&resolved).map_err(|error| {
             CliError::usage(format!(
                 "failed to read template file {}: {error}",
-                path.display()
+                resolved.display()
             ))
         })?;
         if file.metadata().is_ok_and(|meta| meta.is_dir()) {
             return Err(CliError::usage(format!(
                 "template path {} is a directory",
-                path.display()
+                resolved.display()
             )));
         }
         runner_core::template::read_template_bounded(file).map_err(|error| CliError {
@@ -693,16 +696,148 @@ pub(super) fn read_file(path: &Path, label: &str) -> Result<String, CliError> {
         })?;
         Ok(text)
     } else {
-        std::fs::read_to_string(path).map_err(|error| {
+        let resolved = resolve_host_path(path)?;
+        std::fs::read_to_string(&resolved).map_err(|error| {
             CliError::usage(format!(
                 "failed to read {label} file {}: {error}",
-                path.display()
+                resolved.display()
             ))
         })
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WslCliContext {
+    pub(super) distro: String,
+    pub(super) pwd: String,
+    pub(super) automount_root: String,
+    pub(super) linux_home: Option<String>,
+}
+
+/// Returns WSL2 invocation context when invoked via the Linux `bin/runner`
+/// wrapper (`RUNNER_WSL_DISTRO` forwarded over `WSLENV`, #988).
+pub(super) fn wsl_context() -> Option<WslCliContext> {
+    let distro = std::env::var(runner_core::wsl_paths::RUNNER_WSL_DISTRO_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let pwd = std::env::var(runner_core::wsl_paths::RUNNER_WSL_PWD_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/".to_owned());
+    let automount_root = std::env::var(runner_core::wsl_paths::RUNNER_WSL_AUTOMOUNT_ROOT_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned());
+    let linux_home = std::env::var(runner_core::wsl_paths::RUNNER_WSL_HOME_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.starts_with('/'));
+    Some(WslCliContext {
+        distro,
+        pwd,
+        automount_root,
+        linux_home,
+    })
+}
+
+/// Translates a CLI path argument from WSL2 Linux semantics into the host
+/// Windows path (`\\wsl.localhost\<distro>\…` or `C:\…`) when `RUNNER_WSL_DISTRO`
+/// is set; leaves host paths unchanged otherwise.
+pub(super) fn resolve_host_path(path: &Path) -> Result<PathBuf, CliError> {
+    resolve_host_path_with_context(path, wsl_context().as_ref())
+}
+
+pub(super) fn resolve_host_path_with_context(
+    path: &Path,
+    wsl_ctx: Option<&WslCliContext>,
+) -> Result<PathBuf, CliError> {
+    let Some(ctx) = wsl_ctx else {
+        return Ok(path.to_path_buf());
+    };
+    let raw = path.to_string_lossy();
+    runner_core::wsl_paths::resolve_wsl_cli_path_with_home(
+        &ctx.distro,
+        &ctx.pwd,
+        ctx.linux_home.as_deref(),
+        &raw,
+        &ctx.automount_root,
+    )
+    .map(PathBuf::from)
+    .map_err(CliError::usage)
+}
+
+/// Resolves a `--file` / `--image` attachment path: translates Linux paths via
+/// WSL context when `RUNNER_WSL_DISTRO` is set (#988 SF-15), and absolutizes
+/// native paths via `std::path::absolute` otherwise.
+pub(super) fn resolve_attachment_path(path: &Path) -> Result<PathBuf, CliError> {
+    resolve_attachment_path_with_context(path, wsl_context().as_ref())
+}
+
+pub(super) fn resolve_attachment_path_with_context(
+    path: &Path,
+    wsl_ctx: Option<&WslCliContext>,
+) -> Result<PathBuf, CliError> {
+    if wsl_ctx.is_some() {
+        resolve_host_path_with_context(path, wsl_ctx)
+    } else {
+        std::path::absolute(path).map_err(|error| CliError {
+            code: 1,
+            message: error.to_string(),
+        })
+    }
+}
+
+/// Translates a `String`-typed argument that may be either a branch name or a
+/// filesystem path (e.g. `worktree remove <target>`, `role --cwd`) when running
+/// from inside WSL2.
+pub(super) fn translate_wsl_path_like_arg(raw: &str, force_path: bool) -> Result<String, CliError> {
+    translate_wsl_path_like_arg_with_context(raw, force_path, wsl_context())
+}
+
+pub(super) fn translate_wsl_path_like_arg_with_context(
+    raw: &str,
+    force_path: bool,
+    wsl_ctx: Option<WslCliContext>,
+) -> Result<String, CliError> {
+    let Some(ctx) = wsl_ctx else {
+        return Ok(raw.to_owned());
+    };
+    let looks_like_path = force_path
+        || raw == "."
+        || raw == ".."
+        || raw == "~"
+        || raw.starts_with('/')
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with("~/")
+        || runner_core::wsl_paths::parse_wsl_unc(raw).is_some();
+    if !looks_like_path {
+        return Ok(raw.to_owned());
+    }
+    runner_core::wsl_paths::resolve_wsl_cli_path_with_home(
+        &ctx.distro,
+        &ctx.pwd,
+        ctx.linux_home.as_deref(),
+        raw,
+        &ctx.automount_root,
+    )
+    .map_err(CliError::usage)
+}
+
 pub(super) fn absolute_path(path: &Path) -> Result<String, CliError> {
+    if let Some(ctx) = wsl_context() {
+        return runner_core::wsl_paths::resolve_wsl_cli_path_with_home(
+            &ctx.distro,
+            &ctx.pwd,
+            ctx.linux_home.as_deref(),
+            &path.to_string_lossy(),
+            &ctx.automount_root,
+        )
+        .map_err(CliError::usage);
+    }
     let path = if path.is_absolute() {
         path.to_owned()
     } else {
@@ -775,6 +910,21 @@ pub(super) fn insert_speed(target: &mut Value, key: &str, speed: Option<SpeedArg
     }
 }
 
+pub(super) fn validate_target(target: Option<TargetArg>) -> Result<(), CliError> {
+    if target.is_some() && !cfg!(windows) {
+        return Err(CliError::usage("--target is only supported on Windows."));
+    }
+    Ok(())
+}
+
+pub(super) fn insert_target(args: &mut Value, target: Option<TargetArg>) -> Result<(), CliError> {
+    validate_target(target)?;
+    if let Some(target) = target {
+        insert_value(args, "execution_target", json!(target.protocol_value()));
+    }
+    Ok(())
+}
+
 pub(super) fn insert_clearable(target: &mut Value, key: &str, value: Option<&str>, clear: bool) {
     if let Some(value) = value {
         insert_value(
@@ -790,5 +940,42 @@ pub(super) fn nullable(value: &str) -> Value {
         Value::Null
     } else {
         json!(value)
+    }
+}
+
+#[cfg(test)]
+mod attachment_path_tests {
+    use super::*;
+
+    #[test]
+    fn attachment_paths_translate_linux_paths_in_wsl_context() {
+        let ctx = WslCliContext {
+            distro: "Ubuntu".into(),
+            pwd: "/mnt/c/work/repo".into(),
+            automount_root: "/mnt".into(),
+            linux_home: Some("/home/alice".into()),
+        };
+
+        assert_eq!(
+            resolve_attachment_path_with_context(Path::new("/tmp/report.md"), Some(&ctx)).unwrap(),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\tmp\report.md")
+        );
+        assert_eq!(
+            resolve_attachment_path_with_context(Path::new("./shot.png"), Some(&ctx)).unwrap(),
+            PathBuf::from(r"C:\work\repo\shot.png")
+        );
+        assert_eq!(
+            resolve_attachment_path_with_context(Path::new("~/notes/pic.png"), Some(&ctx)).unwrap(),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\notes\pic.png")
+        );
+        assert_eq!(
+            resolve_attachment_path_with_context(Path::new("/mnt/d/assets/log.txt"), Some(&ctx))
+                .unwrap(),
+            PathBuf::from(r"D:\assets\log.txt")
+        );
+
+        let native = resolve_attachment_path_with_context(Path::new("relative.txt"), None).unwrap();
+        assert!(native.is_absolute());
+        assert!(native.ends_with("relative.txt"));
     }
 }

@@ -8,7 +8,9 @@ Runner 将智能体分为三级支持。**一级支持**的智能体是 Claude C
 
 **设置 → 智能体** 将智能体分为已安装与未安装两组。点击某行打开详情页，点击 **智能体** 面包屑返回。Tab 与 Shift-Tab 在行和控件间移动，Enter 或 Space 打开焦点行。点击 **打开引导** 可在当前窗口重新打开引导页。已安装行显示版本、可执行文件、默认标记、启用开关与可用更新。
 
-智能体页面提供启用开关、 **设为默认（Set as default）** 、检测和更新状态、带浏览及重置的 **可执行文件（Executable）** 字段，以及模型与推理强度的只读 **默认设置（Defaults）** 。Executable 保留 Auto 时自动发现。所选路径应用于使用该智能体默认命令的新会话；自定义命令的角色不变。未安装智能体页面提供安装说明与浏览。
+智能体页面提供启用开关、 **设为默认（Set as default）** 、检测和更新状态、带浏览及重置的 **可执行文件（Executable）** 字段，以及模型与推理强度的只读 **默认设置（Defaults）** 。Executable 保留 Auto 时自动发现。所选路径应用于使用该智能体默认命令的新会话；自定义命令的角色不变。未安装智能体页面提供安装说明与浏览。在 Windows 上，**智能体** 列表的 **已安装** 下方还会显示不主动唤醒发行版的 **WSL2** 卡片，展示默认发行版、缓存状态、各智能体就绪状态以及独立的 **唤醒并刷新（Wake & refresh）** 按钮（确保页面 **刷新** 不会冷启动已停止的发行版）；四个一级智能体（**Codex**、**Claude Code**、**Antigravity CLI** 与 **pi**）的常规页面提供 **运行环境（Environment）** 切换（**Windows** 或 **WSL2**），选择 WSL2 后会从发行版的登录 `PATH` 解析 Linux 可执行文件并应用于新会话。
+
+在 Windows 上，Codex、Claude Code 和 Antigravity CLI 的用量跟随 **设置 → 智能体** 中选择的运行环境。选择 WSL2 后，Runner 查询默认发行版中 Linux 用户的用量。如果 Codex 仅返回 30 天额度，侧边栏就显示该额度的用量百分比。单次启动的 `--target` 不会改变侧边栏显示的账户。发行版停止时保留上次读取的有效用量，后台刷新不会唤醒它。要立即更新，请在 **设置 → 智能体** 中选择 **唤醒并刷新**。
 
 ### 启动选项
 
@@ -57,6 +59,8 @@ Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 
 Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的必需会话标识与任务协调钩子为只读展示、不提供关闭开关：终端 OSC 7501 已原生负责会话状态，其余钩子用于聊天恢复、`/clear` 换键、对话记录错误/中断检查，以及任务投递确认或草稿暂缓。在 Copilot CLI 中，关闭 **聊天中的状态钩子** 后聊天将回退为根据终端活动判断状态，同时仍保留 `SessionStart` 以支持恢复；任务始终加载完整的 13 事件插件。如需在不加载任何 Runner 钩子或插件的情况下运行智能体 CLI，请打开普通终端标签页（macOS 为 `⌘T`，Windows 与 Linux 为 `Ctrl+Shift+T`）并直接运行 CLI；在 macOS 和 Linux 上运行 Grok Build 时，`GROK_HOME/hooks/runner-status.json` 会留在磁盘上，但由于未设置 `RUNNER_HOOK_EXECUTABLE`，钩子命令不生效并绕过 Runner 上报。
 
 ## 安装与登录
+
+点击 **在 Windows 上安装** 会把 CLI 安装到 Windows 主机。若要在 WSL2 中使用支持的智能体，请打开该智能体的 **通用** 页面，在 **运行环境** 中选择 **WSL2**。如果未检测到 CLI，**在 WSL2 中安装** 按钮会显示为禁用。请打开 **安装指南**，在页面显示的发行版中按照 Linux 步骤手动安装，然后点击 **唤醒并刷新**。设置向导也会按所选环境检查智能体。选择 WSL2 后，向导只提供手动安装指南，不会启动 Windows 安装程序。
 
 按各提供商说明设置，再在普通终端运行 CLI 完成认证，之后才在 Runner 启动。
 
@@ -114,7 +118,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 ## 平台与恢复说明
 
 - Runner 提供 macOS（Apple Silicon 与 Intel）与 Windows x64 构建。上文 Linux 引用描述的是运行时适配器行为，不表示 Runner 的 Linux 构建能力；Linux 测试版安装与验证范围见[安装 Runner](../getting-started/install.md)。
-- Windows 智能体原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows。npm 安装的智能体需要 Node.js；Copilot 的 npm 安装需要 Node.js 22。PowerShell 7 可选。
+- Windows 智能体默认原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows。npm 安装的智能体需要 Node.js；Copilot 的 npm 安装需要 Node.js 22。PowerShell 7 可选。在 Windows 上，**Codex**、**Claude Code**、**Antigravity CLI** 与 **pi** 还可在 **设置 → 智能体** 中按智能体切换至默认 **WSL2** 发行版（或在 CLI 中使用 `runner chat start --target <native|wsl>`、`runner mission add-role --target <native|wsl>` 按次覆盖）。WSL2 会话使用 Linux 发行版的登录 `PATH`、凭据、钩子与 OSC 7501 状态，并对 `\\wsl.localhost\<distro>\…` 项目在发行版内执行 Git；处于 WSL2 模式时，Windows 本地路径覆盖与自动更新不适用。
 - Antigravity CLI 与 pi 有 Windows 实现路径，但没有完成原生 Windows 冒烟检查。Cursor、Grok、OpenCode v2、TRAE CLI 2.0 和 oh-my-pi 也存在 Windows 验证缺口。
 - Grok 聊天、任务与停止/恢复已在 macOS 检查；完整应用重启持久化仍未验证。在已加载 Grok 仪表盘切换对话，会在下次提示时更新恢复标识，而非空闲时切换就更新。
 - 恢复标识用于识别运行时对话，运行时仍须保有该历史。工作中/空闲与需要输入标记依赖运行时报告，不能证明任务完成。

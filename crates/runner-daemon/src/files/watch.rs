@@ -22,7 +22,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -53,17 +53,22 @@ pub struct RootWatch {
 }
 
 impl RootWatch {
-    pub fn spawn(
+    pub(crate) fn spawn(
         root: PathBuf,
         prepared: PreparedWatch,
+        checkout_top: Arc<Mutex<Option<PathBuf>>>,
         events: EventChannel,
         runs: Arc<StatusRuns>,
+        wsl: Arc<crate::wsl::WslService>,
+        wsl_lru: super::WslWatchedLru,
     ) -> Result<Self> {
         let (tx, rx) = channel();
         let status_runs = Arc::new(AtomicUsize::new(0));
+        let is_wsl = prepared.wsl_distro.is_some();
         let watch = Watch {
             root,
             root_canonical: prepared.root_canonical,
+            checkout_top,
             git: prepared.git,
             repo: None,
             git_dir_canonical: None,
@@ -77,8 +82,14 @@ impl RootWatch {
             worktree_dirs: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             watched: BTreeSet::new(),
-            polling: cfg!(windows),
+            polling: cfg!(windows) || is_wsl,
             root_missing: false,
+            wsl,
+            wsl_distro: prepared.wsl_distro,
+            wsl_dormant: prepared.wsl_dormant,
+            wsl_active_initialized: false,
+            wsl_lru,
+            wsl_stamps: BTreeMap::new(),
         };
         let notify_tx = tx.clone();
         std::thread::Builder::new()
@@ -155,6 +166,7 @@ fn entry_stamp(path: &Path, include_modified: bool) -> Option<EntryStamp> {
 struct Watch {
     root: PathBuf,
     root_canonical: PathBuf,
+    checkout_top: Arc<Mutex<Option<PathBuf>>>,
     git: Option<Git>,
     repo: Option<RepoPaths>,
     git_dir_canonical: Option<PathBuf>,
@@ -172,10 +184,32 @@ struct Watch {
     /// when it differs.
     polling: bool,
     root_missing: bool,
+    wsl: Arc<crate::wsl::WslService>,
+    wsl_distro: Option<String>,
+    wsl_dormant: bool,
+    wsl_active_initialized: bool,
+    wsl_lru: super::WslWatchedLru,
+    wsl_stamps: BTreeMap<String, Option<super::WslPathStamp>>,
+}
+
+fn wsl_head_ref(head: &str) -> Option<&str> {
+    let reference = head.trim().strip_prefix("ref:")?.trim();
+    // Never let a malformed HEAD redirect polling to a different UNC share.
+    (reference.starts_with("refs/")
+        && !reference.contains(['\\', ':'])
+        && reference
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..")))
+    .then_some(reference)
 }
 
 impl Watch {
     fn run(mut self, notify_tx: Sender<Message>, rx: Receiver<Message>) {
+        if self.wsl_distro.is_some() {
+            drop(notify_tx);
+            self.run_wsl_poll_loop(rx);
+            return;
+        }
         let mut watcher = match notify::recommended_watcher(move |event| {
             let _ = notify_tx.send(Message::Fs(event));
         }) {
@@ -255,6 +289,249 @@ impl Watch {
                 }
             }
         }
+    }
+
+    /// Bounded poll-driven watch loop for `\\wsl.localhost\<distro>\…` roots
+    /// (#988): skips `RecommendedWatcher`, never wakes a stopped distro, lifts
+    /// the `repo.is_some()` gate for non-git folders, and checks `(mtime, size)`
+    /// strictly on `.git/{HEAD,index,packed-refs}`, root, and the bounded
+    /// 128-path daemon LRU set (never walking the repo over 9P).
+    fn run_wsl_poll_loop(mut self, rx: Receiver<Message>) {
+        let Some(distro) = self.wsl_distro.clone() else {
+            return;
+        };
+        if !self.wsl_dormant && self.wsl.is_distro_running(&distro) {
+            self.wsl_active_initialized = self.init_wsl_active(true);
+        } else {
+            self.wsl_dormant = true;
+            self.wsl_active_initialized = false;
+        }
+        let mut next_poll = Instant::now() + POLL;
+        loop {
+            let now = Instant::now();
+            match rx.recv_timeout(next_poll.saturating_duration_since(now)) {
+                Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Message::Fs(_)) | Err(RecvTimeoutError::Timeout) => {}
+            }
+            if next_poll > Instant::now() {
+                continue;
+            }
+            next_poll = Instant::now() + POLL;
+            if !self.wsl.is_distro_running(&distro) {
+                if !self.wsl_dormant {
+                    self.wsl_dormant = true;
+                    self.reset_wsl_active_state();
+                    // Notify open views so Files/Changes can re-check root state cleanly.
+                    self.emit_changed(vec![String::new()], Vec::new(), false);
+                }
+                continue;
+            }
+            if self.wsl_dormant || !self.wsl_active_initialized {
+                let was_dormant = self.wsl_dormant;
+                self.wsl_dormant = false;
+                let initialized = self.init_wsl_active(true);
+                self.wsl_active_initialized = initialized;
+                if initialized || was_dormant {
+                    self.emit_changed(vec![String::new()], Vec::new(), false);
+                }
+                continue;
+            }
+            if !runner_core::app_paths::is_existing_dir(&self.root) {
+                if !self.root_missing {
+                    self.root_missing = true;
+                    self.reset_wsl_active_state();
+                    self.emit_changed(vec![String::new()], Vec::new(), true);
+                }
+                continue;
+            }
+            self.root_missing = false;
+            let status_changed = self.repo.is_some() && self.refresh_wsl_status(false);
+            let (changed_folders, changed_paths, git_meta_changed) = self.poll_wsl_stamps();
+            if status_changed {
+                // Pass empty `paths` on status changes so `FilesView` rescans
+                // all expanded folders and `UnifiedViewer` reloads open tabs,
+                // matching host polling (`watch.rs:288`).
+                self.emit_changed(vec![String::new()], Vec::new(), false);
+            } else if !changed_folders.is_empty() || !changed_paths.is_empty() {
+                self.emit_changed(changed_folders, changed_paths, false);
+            }
+            if git_meta_changed && !status_changed && self.repo.is_some() {
+                self.events.emit(
+                    FILES_STATUS_EVENT,
+                    &FilesStatusChanged {
+                        root: self.root.clone(),
+                        status: self.status.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn reset_wsl_active_state(&mut self) {
+        self.wsl_active_initialized = false;
+        self.repo = None;
+        if let Ok(mut top) = self.checkout_top.lock() {
+            *top = None;
+        }
+        self.status = GitStatus::default();
+        self.wsl_stamps.clear();
+    }
+
+    fn init_wsl_active(&mut self, emit_first_status: bool) -> bool {
+        if !runner_core::app_paths::is_existing_dir(&self.root) {
+            return false;
+        }
+        self.root_missing = false;
+        self.root_canonical = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        self.repo = self.git.as_ref().and_then(|git| git.rev_parse(&self.root));
+        if let Ok(mut top) = self.checkout_top.lock() {
+            *top = self.repo.as_ref().map(|repo| repo.top.clone());
+        }
+        if self.repo.is_some() {
+            self.refresh_wsl_status(emit_first_status);
+        }
+        self.wsl_stamps = self.snapshot_wsl_stamps().0;
+        true
+    }
+
+    fn refresh_wsl_status(&mut self, first: bool) -> bool {
+        let Some(status) = self.run_status(StatusSince::Now) else {
+            return false;
+        };
+        let changed = status != self.status;
+        self.status = status;
+        if first || changed {
+            self.events.emit(
+                FILES_STATUS_EVENT,
+                &FilesStatusChanged {
+                    root: self.root.clone(),
+                    status: self.status.clone(),
+                },
+            );
+        }
+        changed
+    }
+
+    fn snapshot_wsl_stamps(
+        &self,
+    ) -> (
+        BTreeMap<String, Option<super::WslPathStamp>>,
+        BTreeMap<String, Option<super::WslPathStamp>>,
+    ) {
+        self.snapshot_wsl_stamps_with_lru_key(super::wsl_lru_key(&self.root).as_deref())
+    }
+
+    fn snapshot_wsl_stamps_with_lru_key(
+        &self,
+        lru_key: Option<&Path>,
+    ) -> (
+        BTreeMap<String, Option<super::WslPathStamp>>,
+        BTreeMap<String, Option<super::WslPathStamp>>,
+    ) {
+        let mut stamps = BTreeMap::new();
+        let mut lru_baselines = BTreeMap::new();
+        stamps.insert(String::new(), super::wsl_path_stamp(&self.root));
+        if let Some(repo) = &self.repo {
+            // Watched paths are relative, so a leading slash reserves metadata keys.
+            let head_path = repo.git_dir.join("HEAD");
+            stamps.insert("/git/head".into(), super::wsl_path_stamp(&head_path));
+            // Stamp the active symref target (e.g. `refs/heads/feat/foo`) so
+            // commits on slashed branch names trigger refreshes even though
+            // `refs/heads` top-level mtime does not change (#988).
+            if let Ok(head_text) = std::fs::read_to_string(&head_path) {
+                if let Some(symref) = wsl_head_ref(&head_text) {
+                    stamps.insert(
+                        "/git/head_ref".into(),
+                        super::wsl_path_stamp(&repo.common_dir.join(symref)),
+                    );
+                }
+            }
+            stamps.insert(
+                "/git/index".into(),
+                super::wsl_path_stamp(&repo.git_dir.join("index")),
+            );
+            stamps.insert(
+                "/git/packed_refs".into(),
+                super::wsl_path_stamp(&repo.common_dir.join("packed-refs")),
+            );
+            stamps.insert(
+                "/git/refs".into(),
+                super::wsl_path_stamp(&repo.common_dir.join("refs/heads")),
+            );
+            stamps.insert(
+                "/git/fetch_head".into(),
+                super::wsl_path_stamp(&repo.git_dir.join("FETCH_HEAD")),
+            );
+            stamps.insert(
+                "/git/worktrees".into(),
+                super::wsl_path_stamp(&repo.common_dir.join("worktrees")),
+            );
+            stamps.insert(
+                "/git/reftable".into(),
+                super::wsl_path_stamp(&repo.common_dir.join("reftable/tables.list")),
+            );
+        }
+        let lru_entries: Vec<(String, Option<super::WslPathStamp>)> = lru_key
+            .and_then(|lru_key| {
+                self.wsl_lru
+                    .lock()
+                    .unwrap()
+                    .get(lru_key)
+                    .map(|queue| queue.iter().cloned().collect())
+            })
+            .unwrap_or_default();
+        for (rel, baseline) in lru_entries {
+            if rel.is_empty() {
+                continue;
+            }
+            stamps.insert(rel.clone(), super::wsl_path_stamp(&self.root.join(&rel)));
+            lru_baselines.insert(rel, baseline);
+        }
+        (stamps, lru_baselines)
+    }
+
+    fn poll_wsl_stamps(&mut self) -> (Vec<String>, Vec<String>, bool) {
+        self.poll_wsl_stamps_with_lru_key(super::wsl_lru_key(&self.root).as_deref())
+    }
+
+    fn poll_wsl_stamps_with_lru_key(
+        &mut self,
+        lru_key: Option<&Path>,
+    ) -> (Vec<String>, Vec<String>, bool) {
+        let (next, lru_baselines) = self.snapshot_wsl_stamps_with_lru_key(lru_key);
+        let mut folders = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        let mut git_meta_changed = false;
+        for (key, stamp) in &next {
+            let prev = self.wsl_stamps.get(key).or_else(|| lru_baselines.get(key));
+            if prev == Some(stamp) || prev.is_none() {
+                continue;
+            }
+            if key.starts_with("/git/") {
+                if key != "/git/index" {
+                    git_meta_changed = true;
+                }
+            } else if key.is_empty() {
+                folders.insert(String::new());
+            } else {
+                let parent = key.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+                folders.insert(parent);
+                if stamp.as_ref().is_some_and(|s| s.is_dir) {
+                    folders.insert(key.clone());
+                } else {
+                    paths.insert(key.clone());
+                }
+            }
+        }
+        self.wsl_stamps = next;
+        (
+            folders.into_iter().collect(),
+            paths.into_iter().collect(),
+            git_meta_changed,
+        )
     }
 
     fn relative(&self, path: &Path) -> Option<String> {
@@ -665,25 +942,15 @@ impl Watch {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::CreateKind;
-    use notify::EventKind;
 
-    #[test]
-    fn a_new_link_to_a_folder_is_not_followed_out_of_the_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(root.join("real/nested")).unwrap();
-        std::fs::create_dir_all(outside.join("dataset/deep")).unwrap();
-        let link = root.join("data");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-
-        let mut watch = Watch {
-            root_canonical: root.clone(),
-            root: root.clone(),
+    fn test_watch(root: &Path) -> Watch {
+        Watch {
+            root_canonical: root.to_owned(),
+            root: root.to_owned(),
+            checkout_top: Default::default(),
             git: None,
             repo: None,
             git_dir_canonical: None,
@@ -695,10 +962,69 @@ mod tests {
             pending: Pending::default(),
             watching_worktrees: false,
             worktree_dirs: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
             watched: BTreeSet::new(),
             polling: false,
             root_missing: false,
-        };
+            wsl: Default::default(),
+            wsl_distro: None,
+            wsl_dormant: false,
+            wsl_active_initialized: false,
+            wsl_lru: Default::default(),
+            wsl_stamps: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn wsl_head_ref_requires_a_relative_git_ref() {
+        assert_eq!(
+            wsl_head_ref("ref: refs/heads/feat/wsl\n"),
+            Some("refs/heads/feat/wsl")
+        );
+        for invalid in [
+            "deadbeef",
+            "ref: refs/../../other",
+            r"ref: \\wsl$\Other\HEAD",
+            r"ref: refs/heads/..\other",
+        ] {
+            assert_eq!(wsl_head_ref(invalid), None);
+        }
+    }
+
+    #[test]
+    fn wsl_git_metadata_keys_cannot_hide_real_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = test_watch(dir.path());
+        let name = "__git_index";
+        // Native roots never populate the WSL LRU (MF-1).
+        super::super::record_wsl_lru_entry(&watch.wsl_lru, dir.path(), name, None);
+        assert!(watch.wsl_lru.lock().unwrap().is_empty());
+
+        // Supply a WSL lexical key for the LRU while stamping the tempdir on disk.
+        let wsl_root = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+        super::super::record_wsl_lru_entry(&watch.wsl_lru, wsl_root, name, None);
+        let lru_key = super::super::wsl_lru_key(wsl_root).expect("WSL UNC root yields LRU key");
+        std::fs::write(dir.path().join(name), "content").unwrap();
+        let (folders, paths, git_changed) = watch.poll_wsl_stamps_with_lru_key(Some(&lru_key));
+        assert_eq!(folders, [""]);
+        assert_eq!(paths, [name]);
+        assert!(!git_changed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_link_to_a_folder_is_not_followed_out_of_the_root() {
+        use notify::{event::CreateKind, EventKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("real/nested")).unwrap();
+        std::fs::create_dir_all(outside.join("dataset/deep")).unwrap();
+        let link = root.join("data");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let mut watch = test_watch(&root);
         let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
         let created = |path: &Path| {
             Event::new(EventKind::Create(CreateKind::Folder)).add_path(path.to_path_buf())

@@ -587,6 +587,11 @@ fn count_running_sessions(
         let Some(session) = crate::repo::session::get_row(conn, session_id)? else {
             continue;
         };
+        // WSL2 Claude Code sessions use the Linux distro's own `~/.claude`,
+        // never host Windows `AccountService` accounts (#988).
+        if session.execution_target().is_wsl() {
+            continue;
+        }
         let definition = session.launch_definition.as_ref();
         let pin = definition.and_then(|definition| {
             definition
@@ -1884,6 +1889,7 @@ esac
                 system_prompt: None,
                 prompt_delivery: crate::model::PromptDelivery::Legacy,
                 native_member_instructions: None,
+                execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
             });
             crate::test_support::insert_session_row(&conn, &row).unwrap();
             if live {

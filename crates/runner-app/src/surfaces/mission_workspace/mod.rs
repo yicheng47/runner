@@ -173,6 +173,11 @@ fn slot_resumability(
     catalog: &[runner_core::protocol::runtime::RuntimeCatalogEntry],
 ) -> crate::surfaces::front_page::model::SlotResumability {
     use crate::surfaces::front_page::model::SlotResumability;
+    if member.unsupported_launch_definition_version.is_some()
+        || member.resumability == SlotResumability::Unavailable
+    {
+        return SlotResumability::Unavailable;
+    }
     if !crate::runtime_ui::catalog_capabilities(catalog, &member.runtime).supports_resume {
         return SlotResumability::Fresh;
     }
@@ -203,6 +208,7 @@ fn stopped_slot_description(
         SlotResumability::Unknown => {
             "format.s_pty_is_closed_still_running_resume_continues_or_starts_fresh_with_brief"
         }
+        SlotResumability::Unavailable => "format.s_slot_uses_newer_launch_format_update_runner",
     };
     crate::i18n::tf(
         key,
@@ -226,14 +232,20 @@ fn mission_paused_description(
     let mut saved = 0usize;
     let mut fresh = 0usize;
     let mut unknown = 0usize;
+    let mut unavailable = 0usize;
     for member in members {
         match slot_resumability(member, catalog) {
             SlotResumability::Saved => saved += 1,
             SlotResumability::Fresh => fresh += 1,
             SlotResumability::Unknown => unknown += 1,
+            SlotResumability::Unavailable => unavailable += 1,
         }
     }
-    let key = if unknown > 0 {
+    let key = if unavailable == members.len() {
+        "ui.all_slots_use_newer_launch_format_update_runner"
+    } else if unavailable > 0 {
+        "ui.some_slots_use_newer_launch_format_update_runner"
+    } else if unknown > 0 {
         "ui.all_slots_are_paused_resume_respawns_every_slot_the_event_log_is_preserved"
     } else if saved == members.len() {
         "ui.all_slots_are_paused_resume_to_respawn_every_slot_and_pick_up_the_conversation_the_event_l"
@@ -243,6 +255,19 @@ fn mission_paused_description(
         "ui.all_slots_are_paused_resume_continues_saved_slots_and_starts_fresh_for_the_rest"
     };
     crate::i18n::text(key)
+}
+
+fn resumable_stopped_session_ids(
+    members: &[crate::surfaces::front_page::model::MissionMemberDisplay],
+) -> Vec<String> {
+    members
+        .iter()
+        .filter(|session| {
+            session.session.status != SessionStatus::Running
+                && session.unsupported_launch_definition_version.is_none()
+        })
+        .map(|session| session.session.id.clone())
+        .collect()
 }
 
 fn slot_controls(status: SessionStatus) -> [SessionControlKind; 2] {

@@ -53,6 +53,7 @@ fn sample_chat(id: &str, runtime: &str, title: Option<&str>) -> DirectSessionEnt
         title: title.map(str::to_owned),
         live_title: None,
         cwd: Some("/Users/jason/repos/runner".into()),
+        execution_target: Default::default(),
         started_at: None,
         stopped_at: None,
         resumable: true,

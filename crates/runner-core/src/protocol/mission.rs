@@ -269,6 +269,18 @@ impl DaemonClient {
             self.mission_post_with_attachments(input)
         }
     }
+
+    pub fn add_mission_role(
+        &self,
+        input: MissionAddRoleInput,
+    ) -> Result<MissionRoleChange, ClientError> {
+        // An older daemon would silently ignore `execution_target` on the legacy request.
+        if input.execution_target.is_none() {
+            self.mission_add_role(input)
+        } else {
+            self.mission_add_role_with_target(input)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
@@ -380,6 +392,9 @@ pub struct MissionAddRoleInput {
     pub effort: Option<String>,
     pub speed: Option<CodexSpeed>,
     pub task: Option<String>,
+    /// Optional explicit execution target override (`--target native|wsl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_target: Option<TargetOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -20,6 +20,7 @@ pub(crate) struct SessionDisplay {
     pub(crate) local: Option<DirectSessionEntry>,
     pub(crate) archived_at: Option<runner_core::protocol::model::Timestamp>,
     pub(crate) project_id: Option<String>,
+    pub(crate) execution_target: runner_core::wsl_paths::ExecutionTarget,
 }
 
 impl SessionDisplay {
@@ -41,6 +42,7 @@ impl SessionDisplay {
             local: Some(entry.clone()),
             archived_at: entry.archived_at,
             project_id: entry.project_id.clone(),
+            execution_target: entry.execution_target.clone(),
         }
     }
 
@@ -77,6 +79,7 @@ impl SessionDisplay {
             local: None,
             archived_at: None,
             project_id: None,
+            execution_target: session.execution_target.clone(),
         }
     }
 
@@ -410,6 +413,7 @@ pub(crate) struct RuntimeChoice {
     pub(crate) efforts: Vec<runner_core::protocol::runtime::RuntimeCatalogOption>,
     pub(crate) speed: bool,
     pub(crate) effort_needs_launch_model: bool,
+    pub(crate) wsl_distro: Option<String>,
 }
 impl From<runner_core::protocol::runtime::RuntimeCatalogEntry> for RuntimeChoice {
     fn from(runtime: runner_core::protocol::runtime::RuntimeCatalogEntry) -> Self {
@@ -429,6 +433,7 @@ impl From<runner_core::protocol::runtime::RuntimeCatalogEntry> for RuntimeChoice
             efforts: runtime.efforts,
             speed: runtime.capabilities.codex_speed,
             effort_needs_launch_model: runtime.capabilities.effort_needs_launch_model,
+            wsl_distro: runtime.wsl_distro,
         }
     }
 }
@@ -459,6 +464,7 @@ impl RuntimeChoice {
             efforts: runtime.efforts.iter().map(option).collect(),
             speed: runtime.speeds.iter().any(|s| s == "fast"),
             effort_needs_launch_model: runtime.name == "antigravity",
+            wsl_distro: None,
         })
     }
 
@@ -632,6 +638,9 @@ pub(crate) enum SlotResumability {
     Saved,
     Fresh,
     Unknown,
+    /// Row was persisted by a newer Runner version (`launch_definition_json.version > 2`)
+    /// and cannot be resumed or restarted by this build (#988 SF-19).
+    Unavailable,
 }
 
 #[derive(Clone)]
@@ -644,6 +653,7 @@ pub(crate) struct MissionMemberDisplay {
     pub(crate) live_title: Option<String>,
     pub(crate) agent_session_key: Option<String>,
     pub(crate) resumability: SlotResumability,
+    pub(crate) unsupported_launch_definition_version: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -651,6 +661,7 @@ pub(crate) struct MissionMemberSession {
     pub(crate) id: String,
     pub(crate) status: runner_core::protocol::model::SessionStatus,
     pub(crate) cwd: Option<String>,
+    pub(crate) execution_target: runner_core::wsl_paths::ExecutionTarget,
 }
 
 impl From<&runner_core::protocol::session::SessionRow> for MissionMemberDisplay {
@@ -660,6 +671,7 @@ impl From<&runner_core::protocol::session::SessionRow> for MissionMemberDisplay 
                 id: row.session.id.clone(),
                 status: row.session.status,
                 cwd: row.session.cwd.clone(),
+                execution_target: row.execution_target.clone(),
             },
             handle: row.handle.clone(),
             runtime: row.runtime.clone(),
@@ -667,11 +679,14 @@ impl From<&runner_core::protocol::session::SessionRow> for MissionMemberDisplay 
             agent_effort: row.agent_effort.clone(),
             live_title: row.live_title.clone(),
             agent_session_key: row.agent_session_key.clone(),
-            resumability: if row.agent_session_key.is_some() {
+            resumability: if row.unsupported_launch_definition_version.is_some() {
+                SlotResumability::Unavailable
+            } else if row.agent_session_key.is_some() {
                 SlotResumability::Saved
             } else {
                 SlotResumability::Fresh
             },
+            unsupported_launch_definition_version: row.unsupported_launch_definition_version,
         }
     }
 }

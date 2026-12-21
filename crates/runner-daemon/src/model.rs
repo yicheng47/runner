@@ -27,4 +27,5 @@ pub struct LaunchDefinition {
     pub system_prompt: Option<String>,
     pub prompt_delivery: PromptDelivery,
     pub native_member_instructions: Option<String>,
+    pub execution_target: runner_core::wsl_paths::ExecutionTarget,
 }

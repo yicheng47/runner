@@ -301,6 +301,7 @@ fn spec(session_id: &str, command: &str, args: &[&str]) -> SpawnSpec {
         shell_path: None,
         initial_size: Some((80, 24)),
         initial_cell_size: None,
+        ..Default::default()
     }
 }
 
@@ -2947,6 +2948,7 @@ fn hook_status_argv_survives_a_batch_shim_launch_windows() {
                 first_turn: None,
                 mission: false,
                 windows_batch_shim: false,
+                target: None,
             },
         ));
         args.extend([
@@ -3066,7 +3068,7 @@ fn apply_command_env_strips_inherited_and_case_aliased_env_removals() {
     win_cmd.env("agy_cli_disable_auto_update", "true");
     win_cmd.env("Agy_Cli_Disable_Auto_Update", "true");
     win_cmd.env("KEEP_INHERITED", "1");
-    apply_command_env(&mut win_cmd, &agy_spec, "/bin", 80, 24, true).unwrap();
+    apply_command_env(&mut win_cmd, &agy_spec, Some("/bin"), 80, 24, true).unwrap();
     assert!(!win_cmd
         .iter_full_env_as_str()
         .any(|(k, _)| k.eq_ignore_ascii_case("AGY_CLI_DISABLE_AUTO_UPDATE")));
@@ -3080,14 +3082,22 @@ fn apply_command_env_strips_inherited_and_case_aliased_env_removals() {
     let mut unix_cmd = CommandBuilder::new("agy");
     unix_cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     unix_cmd.env("KEEP_INHERITED", "1");
-    apply_command_env(&mut unix_cmd, &unix_spec, "/bin", 80, 24, false).unwrap();
+    apply_command_env(&mut unix_cmd, &unix_spec, Some("/bin"), 80, 24, false).unwrap();
     assert!(unix_cmd.get_env("AGY_CLI_DISABLE_AUTO_UPDATE").is_none());
     assert_eq!(unix_cmd.get_env("KEEP_INHERITED"), Some("1".as_ref()));
 
     let other_spec = spec("codex-update", "codex", &["update"]);
     let mut other_cmd = CommandBuilder::new("codex");
     other_cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-    apply_command_env(&mut other_cmd, &other_spec, "/bin", 80, 24, cfg!(windows)).unwrap();
+    apply_command_env(
+        &mut other_cmd,
+        &other_spec,
+        Some("/bin"),
+        80,
+        24,
+        cfg!(windows),
+    )
+    .unwrap();
     assert_eq!(
         other_cmd.get_env("AGY_CLI_DISABLE_AUTO_UPDATE"),
         Some("true".as_ref())
@@ -3167,4 +3177,39 @@ fn spawn_with_base_command_omits_inherited_disable_auto_update_for_agy_update() 
         "expected other update commands to keep inherited env untouched, got: {codex_output:?}"
     );
     rt.drain_workers();
+}
+
+#[test]
+fn windows_job_wait_timeout_keeps_native_2s_and_bounds_wsl_to_remaining_deadline() {
+    let start = Instant::now();
+    let stop_deadline = start + Duration::from_secs(8);
+
+    // Native Windows teardown keeps its full 2 s grace window after TerminateJobObject.
+    assert_eq!(
+        windows_job_wait_timeout(None, start),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        windows_job_wait_timeout(None, start + Duration::from_secs(20)),
+        Duration::from_secs(2)
+    );
+
+    // WSL teardown caps wait at 2 s when plenty of time remains, shrinks once
+    // TerminateJobObject or PGID stop consumes time, and returns 0 past deadline.
+    assert_eq!(
+        windows_job_wait_timeout(Some(stop_deadline), start + Duration::from_secs(5)),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        windows_job_wait_timeout(Some(stop_deadline), start + Duration::from_millis(7400),),
+        Duration::from_millis(600)
+    );
+    assert_eq!(
+        windows_job_wait_timeout(Some(stop_deadline), stop_deadline),
+        Duration::ZERO
+    );
+    assert_eq!(
+        windows_job_wait_timeout(Some(stop_deadline), stop_deadline + Duration::from_secs(1)),
+        Duration::ZERO
+    );
 }

@@ -3707,6 +3707,7 @@ fn link_probe_budget_caps_lookups_and_extra_root_resolves_via_link_at_with() {
             Point::new(Line(0), Column(4)),
             &FileLinkContext {
                 extra_root: Some(extra_dir),
+                wsl: None,
             },
         )
         .expect("resolved under extra_root");
@@ -10973,4 +10974,129 @@ fn composition_clear_retry_serializes_with_set_composing_without_blocking_actor_
         !mirror.shared.composition_clear.0.lock().unwrap().pending,
         "set_composing(true) must leave composition clear non-pending"
     );
+}
+
+#[test]
+fn wsl_file_link_context_maps_linux_paths_and_mounts_to_host_paths() {
+    let wsl = WslLinkContext {
+        distro: "Ubuntu".into(),
+        automount_root: "/mnt".into(),
+        linux_home: Some("/home/alice".into()),
+        running: true,
+    };
+    assert_eq!(
+        candidate_paths_with_wsl("/home/alice/repo/src/main.rs", &[], None, true, Some(&wsl)),
+        vec![PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\alice\repo\src\main.rs"
+        )]
+    );
+    assert_eq!(
+        candidate_paths_with_wsl("/mnt/d/work/README.md", &[], None, true, Some(&wsl)),
+        vec![PathBuf::from(r"D:\work\README.md")]
+    );
+    assert_eq!(
+        candidate_paths_with_wsl("~/.codex/config.toml", &[], None, true, Some(&wsl)),
+        vec![PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\alice\.codex\config.toml"
+        )]
+    );
+    assert_eq!(
+        candidate_paths_with_wsl(
+            r"\\wsl$\Ubuntu\home\alice\repo\lib.rs",
+            &[],
+            None,
+            true,
+            Some(&wsl),
+        ),
+        vec![PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\alice\repo\lib.rs"
+        )]
+    );
+    assert_eq!(
+        candidate_paths_with_wsl(
+            r"\\wsl$\Debian\home\alice\repo\lib.rs",
+            &[],
+            None,
+            true,
+            Some(&wsl),
+        ),
+        Vec::<PathBuf>::new()
+    );
+    let custom_wsl = WslLinkContext {
+        distro: "Ubuntu".into(),
+        automount_root: "/".into(),
+        linux_home: Some("/home/alice".into()),
+        running: true,
+    };
+    assert_eq!(
+        candidate_paths_with_wsl("/c/work/main.rs", &[], None, true, Some(&custom_wsl)),
+        vec![PathBuf::from(r"C:\work\main.rs")]
+    );
+    assert_eq!(
+        parse_cwd_report(b"file://localhost/home/alice/sub", &|h| h == "localhost"),
+        Some(PathBuf::from("/home/alice/sub"))
+    );
+    let term = link_term(80, b"open /home/alice/repo/src/main.rs:42:7 now");
+    let mut probed = Vec::new();
+    let link = terminal_link_at_with_prober_and_wsl(
+        &term.screen(),
+        Point::new(Line(0), Column(10)),
+        &[],
+        Some(&wsl),
+        &mut |path| {
+            probed.push(path.to_path_buf());
+            path == Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo\src\main.rs")
+        },
+    )
+    .expect("WSL Linux file path resolves to UNC target");
+    assert_eq!(
+        link.target,
+        LinkTarget::File {
+            path: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\src\main.rs"),
+            line: Some(42),
+            column: Some(7),
+        }
+    );
+    assert!(!probed.is_empty());
+
+    // Stopped WSL distro must never probe `\\wsl.localhost\…` via `std::fs::metadata` (MF-3).
+    let stopped_wsl = WslLinkContext {
+        running: false,
+        ..wsl.clone()
+    };
+    let stopped_link = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+        Path::new(r"\\wsl.localhost\Ubuntu"),
+        || {
+            super::links::terminal_link_at_with_wsl(
+                &term.screen(),
+                Point::new(Line(0), Column(10)),
+                &[],
+                Some(&stopped_wsl),
+            )
+        },
+    );
+    assert!(stopped_link.is_none());
+
+    // Published foreground hover lookup defers all WSL link probing off the GPUI thread (MF-3).
+    let (mirror, _tx, _) = scripted_mirror(false);
+    mirror.resize_local(80, 24);
+    mirror.test_feed(1, b"open /home/alice/repo/src/main.rs:42:7 now");
+    let snap = mirror.viewport_snapshot();
+    let lookup = runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(
+        Path::new(r"\\wsl.localhost\Ubuntu"),
+        || {
+            mirror.try_link_at_published(
+                &snap,
+                Point::new(Line(0), Column(10)),
+                &FileLinkContext {
+                    extra_root: None,
+                    wsl: Some(wsl),
+                },
+            )
+        },
+    );
+    assert!(matches!(
+        lookup,
+        crate::terminal::LinkLookup::NeedsOffscreen
+    ));
 }
