@@ -1,6 +1,6 @@
 # Runner process and terminal runtime model
 
-Current three-process implementation for [#645](../features/archive/645-session-host.md), checked against the code on 2026-11-25. [Architecture](arch.md) covers domain state and coordination; [Concurrency](concurrency.md) covers executors.
+[Architecture](arch.md) covers domain state and coordination. [Concurrency](concurrency.md) covers scheduling and deadlines. The [session host record](../features/archive/645-session-host.md) documents the original process split.
 
 ## OS processes and ownership
 
@@ -20,15 +20,17 @@ flowchart TB
         core <--> manager
         manager <--> terminal
     end
-    store <-->|"runnerd.sock: requests, events, snapshots and bytes"| core
-    cli["runner CLI"] <-->|"runnerd.sock: typed requests and pushed events"| core
+    store <-->|"Local IPC: requests, events, snapshots and bytes"| core
+    cli["runner CLI"] <-->|"Local IPC: typed requests and pushed events"| core
     cli -->|"mission appends"| log["events.ndjson"]
     log --> core
     manager <-->|"local PTY"| child["Agent / shell and descendants"]
     child --> cli
 ```
 
-On Windows, `runnerd.exe` has a hidden console and bundled `conpty.dll` and `OpenConsole.exe` beside it in app data. Agent process trees belong to kill-on-close jobs. The app is not their process owner. A shell → SSH session still owns only the local shell and SSH process tree; stopping it does not guarantee remote jobs terminate. Runner on another computer reaches this daemon's chats and missions through the hosted relay ([Remote access](../guide/guides/remote-access.md), `runner-daemon/src/remote/`); this page maps only the local processes.
+Local IPC uses a Unix socket on macOS and Linux and a named pipe on Windows. On Windows, `runnerd.exe` has a hidden console and bundled `conpty.dll` and `OpenConsole.exe` beside it in app data. The daemon supervises agent process trees with kill-on-close jobs. For a shell running SSH, the daemon owns the local shell and SSH process tree. Remote jobs can survive local termination.
+
+For [remote access](../guide/guides/remote-access.md), the desktop app still talks to its local daemon. The [route manager](../../crates/runner-daemon/src/remote/client/route.rs) connects to the paired host over LAN, Tailscale or the hosted relay. The host daemon retains the PTY, terminal model and session state across a route change.
 
 | Component | Owns |
 | --- | --- |
@@ -42,22 +44,24 @@ The app’s production dependencies are `runner-core` and `runner-terminal`; `ru
 
 ## Per-session workers and output
 
-The daemon keeps the blocking PTY reader, idle/status worker, manager forwarder, terminal-event worker and ordered input worker. GPUI, IPC and watcher threads add work at the process level.
+The daemon runs a PTY reader, idle detector, manager forwarder, terminal actor, ordered effects worker and queued input worker. The PTY writer starts on first use. A client attachment adds a stream forwarder. The desktop bridge shares a mirror across panes attached to the same session.
 
 ```text
 child bytes → PTY reader → RuntimeOutput queue → manager forwarder
                                                ├─ numbered bytes → client queues → app mirror → GPUI
-                                               └─ authoritative parser/grid → draft observations
-hooks → status monitor → SessionModel → mission log and AppEvents → AppStore
+                                               └─ authoritative parser/grid → effects and OSC status
+native reports + hooks + activity → SessionModel → status events and mission projections
 ```
 
-The reader-to-forwarder boundary is a channel. The forwarder publishes raw bytes before authoritative parsing so the app can parse concurrently. One sequence/model lock captures a snapshot and subscribes to later output atomically. The snapshot includes unfinished input and synchronized-update state. A slow client is dropped from its bounded terminal queue and asked to resync; it cannot hold up the agent.
+The reader sends output through a channel. The forwarder queues bytes for clients before authoritative parsing so both sides can parse concurrently. To attach, the manager requests an actor snapshot at sequence N and subscribes to subsequent output under one lock. It waits for the snapshot after releasing the lock. Unfinished parser input and synchronized-update state survive the handoff. Queue overflow forces a slow subscriber to resync.
 
-Authoritative parsing continues without panes or clients. Only the daemon answers terminal queries; mirrors discard replies. The app batches terminal wakes over 4 ms. That delays notification, not parsing. Agent working/idle state is separate from screen bytes: hooks and the baseline detector feed the reducer, so output silence is not proof of turn completion.
+The authoritative model keeps parsing with no viewer attached. Its effects worker handles ordinary terminal queries. A designated local mirror can own Kitty graphics, process the original commands and return replies and cursor effects through the [graphics acknowledgment path](../tech/libghostty-vt.md#viewer-owned-kitty-graphics-and-pixel-geometry). Other mirrors discard generated replies.
+
+GPUI wake batching affects when panes repaint. Session status comes from the daemon’s reducer, which considers native program status, hooks and activity according to the adapter. Output silence alone cannot establish turn completion.
 
 ## Input and resize
 
-The app encodes keys, IME, paste and mouse against the mirror’s current modes. Input is a one-way client frame queued by the daemon per session, for both direct chats and missions. User input still passes the delivery gate; router input uses its reserved path. Terminal replies bypass that gate and ultimately share PtyRuntime’s writer mutex.
+The app encodes keys, IME, paste and mouse according to the mirror’s modes. A connection worker routes one-way frames to the session’s input worker. User input passes through the delivery gate, the router reserves delivery, and terminal replies bypass the gate. All three queue their bytes on the same [ordered PTY writer](../../crates/runner-daemon/src/session/manager/input_writer.rs). Callers release session locks before waiting for the writer to finish. An overdue write may still reach the child.
 
 A pane sends a one-way resize immediately. The daemon applies a controller's size to its PTY/model, emits an ordered `Resized` frame to every viewer including the sender, and persists settled geometry. Every mirror adopts its size from the attach snapshot and those frames; a request from a non-controller leaves its size unchanged. Snapshot restoration (binary `ghostty_snapshot_encode` locally, `GhosttyFormatter` VT for companion clients) and live resize preserve parser modes, continuation bytes and wide-character state. Runner retains its own `portable-pty` readers and embeds Ghostty's `libghostty-vt` (`vt-1.0.2`) inside single-owner actor threads.
 
@@ -83,7 +87,7 @@ On Windows, a dedicated thread pumps a never-shown top-level window for `WM_QUER
 
 `WM_QUERYENDSESSION` gates new child-exit reconciliation before acknowledging the query. Exits already in progress retain their pre-exit rows in memory; database work never holds the window-state mutex. A cancelled `WM_ENDSESSION` releases the gate and discards captured exits without stopping the daemon or stamping sessions. A confirmed end-session wakes the server's OS shutdown future; teardown quiesces launch resume and new spawns, waits for in-flight exits on its worker, and commits the running-session stamp together with captured exits. Captured rows are guarded by generation and current resume eligibility, with conversation keys restored if the fast-resume-failure heuristic cleared them. Only then are the window handler and queued child exits released. The handler waits at most four seconds for the commit, logging failure or timeout explicitly; it does not wait for the full eight-second PTY teardown or indefinitely block Windows shutdown. PTY cleanup is best-effort after the stamp because Windows may end the process as soon as the handler returns. `runnerd.log` records the window messages and the committed resume stamp. Forced termination, a failed database write or an exhausted shutdown deadline cannot guarantee resume; live restart and sign-out validation remain separate from synthetic message tests.
 
-The socket transport extends the client's deadline for three kinds of request. `session_fork` gets at least 150 seconds, derived from the shared 120-second fork materialization bound plus 30 seconds for the remaining spawn work and response. Remote-access requests get at least 45 seconds, and a fork relayed to another computer at least 160. Claude Code sign-out gets at least 45 seconds for its two 15-second steps. Every other request, including ordinary non-fast calls such as session lists and sidebar renames, retains the client’s short deadline (10 seconds for the app, 30 seconds for the CLI). Longer model discovery, usage and session-key capture work runs in background workers rather than extending those request deadlines. Terminal attachment and socket writes retain the short budget, and the CLI’s pushed mission feed still bounds snapshot/drain requests separately at 30 seconds.
+Local requests have [server and client deadlines](concurrency.md#one-request-end-to-end). Expiry releases a local request slot even when an underlying operation continues. Terminal attachment has its own wait budget, using the transport timeout for a local session and at least 45 seconds for a remote one. Reattachment restores the screen without replaying user input.
 
 ## Source map
 

@@ -13,9 +13,9 @@ Runner.app
 
 runnerd (one per app-data directory)
 ├── AppCore: SQLite pool, SessionManager, buses, routers, usage and discovery
-├── runner-ipc tokio runtime: runnerd.sock client protocol and accept-and-close older-app sentinel
-├── per-session threads: PTY reader, idle detector, forwarder, terminal events and input
-├── per-mission threads: event bus, inbox reconciliation and router timers
+├── runner-ipc Tokio runtime: local IPC, legacy sentinel and companion work
+├── session workers: PTY I/O, idle detection, forwarding, terminal actor and effects
+├── mission workers: event bus and dispatch
 └── startup/version/usage helpers
 
 runner CLI (a new process per command)
@@ -30,7 +30,9 @@ GPUI’s foreground executor owns every UI entity. Its background executor sends
 
 Tokio owns the daemon’s client-protocol server and older-app sentinel. Requests reach the same `AppCore` through synchronous `ops` functions; process and network waits run in its blocking pool. The daemon’s ordinary threads share the SQLite pool, manager and terminal registry through `Arc`, mutexes and channels. The app shares no address space with them.
 
-Each client connection runs at most eight requests at once in the blocking pool and queues up to 64 more; past that, a request fails with `too many pending requests on connection`. The app sends every request over one connection, so these limits are the app's. They keep a retrying client from filling Tokio's blocking pool, which every connection shares. A remote companion channel has smaller limits of its own: one overview scan at a time, and ordinary actions one at a time in arrival order, with forks on separate workers.
+Each local connection admits eight active requests and up to 64 queued requests. Overflow returns `too many pending requests on connection`. All windows in the app share one connection. A separate CLI process has its own admission limits. Connections share the blocking pool, and a timed-out operation can still occupy a thread after its connection slot is free.
+
+The [app’s worktree scheduler](../../crates/runner-app/src/app_store/worktrees.rs) caps concurrent checkout, base and watch requests at four, with one at a time per storage domain. This leaves room for foreground requests on the shared connection. When the app can identify the underlying volume, projects on that volume share the same scheduling limit. The [daemon’s file service](../../crates/runner-daemon/src/files/mod.rs) owns the filesystem watches, status cache and worktree locks.
 
 The CLI uses a current-thread runtime, runs typed `DaemonClient` calls in the blocking pool, and receives pushed feed events when following a mission. Inside a mission, messages and signals append directly to `events.ndjson`; the daemon’s watcher and router continue consuming those writes while the app is closed.
 
@@ -42,21 +44,21 @@ The CLI uses a current-thread runtime, runs typed `DaemonClient` calls in the bl
 flowchart LR
     app["Runner app<br/>one connection, all windows"]
     cli["runner CLI<br/>one connection per command"]
-    phone["Remote client<br/>one relay channel each"]
+    phone["Remote client<br/>direct or relay channel"]
     subgraph rt["runner-ipc Tokio runtime"]
         subgraph async["Async workers: one per core, never block"]
             conn["Connection loop<br/>reads, routes, writes frames"]
             chan["Companion channel loop<br/>answers Ping itself"]
         end
         subgraph pool["Blocking pool: on demand, at most 512"]
-            req["Requests<br/>8 running + 64 queued per connection"]
-            term["Terminal forwarder per attached pane<br/>input worker per connection"]
-            cwork["Companion work per channel<br/>1 overview, 1 status, 1 action,<br/>1 feed, 1 mission write,<br/>up to 4 terminal jobs"]
+            req["Requests<br/>8 slots + 64 queued per connection"]
+            term["Forwarder per attachment stream<br/>input worker per connection"]
+            cwork["Companion work per channel<br/>overview, watches, status, actions,<br/>feed, mission writes, forks,<br/>up to 4 terminal jobs"]
         end
     end
     core["AppCore, synchronous<br/>SQLite, SessionManager, files, git"]
     subgraph own["Dedicated threads"]
-        sess["Per session<br/>PTY reader and writer, output forwarder,<br/>terminal model, input"]
+        sess["Per session<br/>PTY I/O, idle detector, forwarder,<br/>terminal actor, effects and input"]
         mis["Per mission<br/>event bus, dispatch"]
         dw["Daemon-wide<br/>folder watchers, reports, telemetry, probes"]
     end
@@ -76,7 +78,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | Async workers | `runner-ipc` | One per CPU core | The daemon |
 | Blocking pool | `runner-ipc` too | Started on demand, at most 512; idle threads exit after 10 s | One task |
-| Per live session | `pty-reader-<id>`, `pty-input-<id>`, `pty-idle-<id>`, `native-term-input-<id>`, `native-term-actor-<id>`, `native-term-events-<id>` and an unnamed output forwarder | Seven | The session |
+| Per live session | `pty-reader-<id>`, `pty-idle-<id>`, output forwarder, `native-term-actor-<id>`, `native-term-events-<id>`, `native-term-input-<id>` and `pty-input-<id>` | Up to seven in the regular PTY path, excluding adapter-specific helpers | The ordered PTY writer starts on first use. Workers belong to that process generation. |
 | Per live mission | `event-bus-<mission>`, `mission-dispatch` | Two | The mission |
 | Per watched root | `files-watch` | One per root that any client watches | Until the last client unwatches it |
 | Daemon-wide | `mission-reports`, `mission-report-events`, `runner-telemetry`, and unnamed usage, discovery and version probes | One each | The daemon |
@@ -84,25 +86,29 @@ flowchart LR
 
 ### One request, end to end
 
-1. The connection's reader task reads a frame, and the connection loop decodes the request.
-2. If one of the connection's eight slots is free, the loop starts the request in the blocking pool with that slot. Otherwise the request waits in the connection's queue, or fails once 64 are waiting.
-3. The blocking thread calls `ConnectionWindows::dispatch`, which runs a synchronous `ops` function against `AppCore`: SQLite reads and writes, file access, `git`.
-4. The thread hands the reply to the connection loop, which writes it to the socket. The slot is free again when the function returns.
-5. The client waits up to `REQUEST_TIMEOUT`, 10 s, or longer for remote, fork and sign-out requests. When it gives up, it drops its waiter; the protocol has no cancel message, so the daemon finishes the request anyway.
+1. The [server](../../crates/runner-daemon/src/daemon/server.rs) decodes the frame and computes a deadline when it receives the request. Time in the queue counts against that budget.
+2. A free slot admits the request. Otherwise the connection queues it up to the limit. An expired queued request gets a timeout without dispatch.
+3. A blocking worker checks for cancellation and expiry before entering `ConnectionWindows::dispatch`. The handler calls synchronous code against `AppCore`.
+4. The server waits for either completion or the deadline, releases the slot before enqueueing the reply and discards late results. A handler already inside a blocking call can finish after the timeout.
+5. The [timeout policy](../../crates/runner-core/src/protocol/socket.rs) starts at 10 seconds for the daemon and app. The [CLI](../../crates/runner-cli/src/client.rs) can wait 30 seconds for an ordinary call, so it can receive a server timeout earlier. Remote operations and Claude Code sign-out get at least 45 seconds, a local fork 150 seconds and a remote fork 160 seconds.
 
-Terminal traffic takes a separate path. Attaching a pane starts a forwarder in the blocking pool that streams the session's output for as long as the pane stays attached, and each connection has one input worker for keys and resizes. Neither uses a request slot, so open terminals keep working when every slot is busy.
+Terminal frames bypass ordinary request slots. The connection has one worker for input and resize frames and a blocking forwarder per attachment stream. Multiple panes can share the same mirror and stream. These workers still consume blocking-pool capacity.
 
-A remote client reaches the host through a companion channel instead of a connection. The channel's loop answers `Ping` itself and runs each kind of work in the blocking pool, one at a time per kind: an overview scan, a status refresh, an ordinary action (forks run beside it), a feed request and a mission write. Terminal jobs run up to four at a time.
+A remote client opens a [companion channel](../../crates/runner-daemon/src/companion/mod.rs) over a direct or relayed connection. The loop answers `Ping` and schedules overview, watch, status, ordinary action, feed and mission-write work separately. Ordinary actions run in order, forks have separate workers, and up to four terminal jobs can run at once across sessions.
 
 ### What a stalled call holds
 
-A thread blocked inside a file read or a `git` call on a stalled volume cannot be interrupted. Until the volume responds, it holds a blocking-pool thread, any lock or SQLite connection it took before the call, and the slot it ran in: one of its connection's eight request slots, or its companion channel's only overview or action slot. Once every slot is held, the connection or channel stops answering, even for requests that never touch that volume. The rules below keep each of these bounded.
+**A timeout bounds the wait.** A stalled filesystem call can keep a thread, locks and a checked-out SQLite connection after the local request slot is returned. A write already dispatched can still take effect. Check the resulting state before retrying a mutation. The companion channel schedules its own jobs independently of the local request deadline.
+
+The [path lookup gate](../../crates/runner-daemon/src/files/path_lookup.rs) limits concurrent work for each protected path and uses a four-second default deadline. A stuck lookup prevents another worker from starting on that path. The Files list, read and index operations still lack this per-path protection.
 
 ## Terminal threads
 
-`portable-pty` has a blocking reader, so each session gets a reader thread. A manager forwarder numbers chunks, publishes them to bounded client queues and feeds the authoritative model. The daemon’s terminal-event worker answers queries; its input worker serializes user input behind the delivery gate. The app’s socket reader feeds a separate mirror parser, and panes paint the mirror. All sessions parse while no app is attached.
+`PtyRuntime` reads the PTY on a blocking thread. The manager forwarder numbers chunks and publishes them to bounded subscriber queues before feeding the authoritative actor. A separate effects worker handles terminal replies. The daemon parses output even when no app is attached. The app’s socket reader feeds a mirror that publishes immutable snapshots for GPUI.
 
-A slow mirror never slows an agent: terminal queue overflow asks the client to resync from a snapshot. App wake batching affects painting, not daemon parsing or routing. Snapshot capture and stream subscription share the session’s sequence lock.
+During [attachment](../../crates/runner-daemon/src/session/manager/terminal.rs), the manager queues the snapshot at the current output sequence and registers the subscriber under one lock. It releases the lock before waiting for the actor. Later output can accumulate in the subscriber queue while the snapshot is built. Overflow triggers resync.
+
+The per-session input worker applies the delivery gate to desktop input. User input, router writes and terminal replies ultimately share the [ordered writer](../../crates/runner-daemon/src/session/manager/input_writer.rs). If a PTY write stalls for five seconds, callers receive an overdue result. The writer drops unsent work and refuses new input until the in-flight write completes. Repeating the overdue bytes could deliver them twice.
 
 ## Rules for new code
 
@@ -112,11 +118,9 @@ A slow mirror never slows an agent: terminal queue overflow asks the client to r
 - Long waits in socket handlers use `tokio::task::spawn_blocking`.
 - A blocking read that never ends gets its own thread.
 - A file, `git` or network call can hang instead of failing: an external drive or network share can stall for hours, and a thread blocked inside such a call cannot be interrupted. Every such call outside the daemon's own data directory runs under a deadline. A `git` child is killed at its deadline; an in-process file call is left on its thread, and its caller gets an error.
-- A request gives its slot back at its deadline, not when its thread returns. The daemon's deadline for a request is the one its client already waits for, so the daemon never holds a slot for a reply nobody is waiting for.
-- At most one lookup runs at a time per path. While one is stuck, later lookups of that path wait for it or fail at once, so a stalled volume costs one thread per path, not one per request.
+- Count queue time toward the request deadline. Release the local slot on timeout and discard late results. Bound the underlying work separately.
+- Use the path lookup gate for potentially stalled volumes. Coalesce or reject additional work for a path while its previous lookup is stuck.
 - A reply that gathers many projects returns what it has at its deadline instead of waiting for the slowest one.
-
-The Files list, read, and index requests do not follow the per-path lookup rule yet; they rely on the request slot and git deadlines.
 
 ## Inspecting the processes
 

@@ -1,31 +1,31 @@
 # Runner — Architecture
 
-> Companion to [`../product/vision.md`](../product/vision.md). The vision doc defines *what* we're building and why; this doc defines *how* it works — tech stack, the model concepts the code is built around, and the protocol / schema decisions that make the model work. Rewritten 2026-08-22 (M6.5) for the native GPUI app (shipped as `v0.6.0` on 2026-08-23; §14 updated then); the Tauri + xterm.js era version is in history (`git show 0e5ea18:docs/arch/arch.md`) and the port that replaced it is recorded in [`../impls/archive/gpui-rewrite/`](../impls/archive/gpui-rewrite/README.md).
+> The [product vision](../product/vision.md) describes what Runner is for. This guide follows a session from launch through coordination, display and recovery. See the [GPUI port record](../impls/archive/gpui-rewrite/README.md) for the move from Tauri and xterm.js.
 
 For new agent support, use the [runtime integration checklist](runtime-integration.md): P0 requirements, P1/P2 capabilities, acceptance checks, and implementation entry points.
 
 ## 1. Overview
 
-Runner is a local desktop app for macOS, Windows and Linux. A user configures a **crew** of CLI coding agents, launches a **mission** to activate it, and watches the crew coordinate in real time. Three processes separate presentation from session lifetime: the GPUI app, `runnerd` (`crates/runner-daemon`) and the bundled `runner` CLI. The daemon owns SQLite, PTYs, mission routers and an authoritative `libghostty-vt` terminal model per live session. The app sends requests over `runnerd.sock` and paints terminal mirrors; the CLI sends typed requests over the same client protocol. Per-mission NDJSON remains the coordination record.
+Runner is a desktop app for macOS, Windows and Linux. People start direct chats, run shells and coordinate agents in missions. The GPUI app and bundled `runner` CLI are clients of `runnerd`. The daemon owns SQLite, PTYs, mission routers and the authoritative terminal state. An agent inside a mission can also use the CLI to write directly to that mission’s event log.
 
 ### 1.1 Runtime picture
 
 ```text
-Runner.app ── requests/input/resize ──► runnerd ── PTY ──► agent / shell children
-           ◄─ events/snapshots/bytes ──        ◄─ hooks ──
-AppStore + terminal mirrors             AppCore + authoritative terminal models
-GPUI windows and panes                  SQLite, SessionManager, buses, routers
-            runnerd.sock ◄── app and runner CLI
+GPUI app ── requests, input, resize ──► runnerd ── PTY ──► agent or shell
+         ◄─ events, snapshots, bytes ──         ◄─ output, hook reports
+runner CLI ── typed requests ─────────► runnerd
+           └─ mission log append ─────► events.ndjson ──► EventBus ──► Router
+
+Local IPC uses runnerd.sock on Unix and a named pipe on Windows.
 ```
 
 See [Process model](process-model.md) for ownership, workers and data paths.
 
-
 **Three layers across the app and daemon.**
 
-*Orchestration (lifecycle only).* **MissionManager** (`ops::mission`) starts, stops, archives and resets missions, composes each role's system prompt at spawn, and re-mounts router + bus state for `running` missions on daemon launch. Once a mission is up it goes quiet; it is not in the runtime data path.
+*Lifecycle.* [Mission operations](../../crates/runner-daemon/src/ops/mission.rs) create the mission and its roster, mount the bus and router, and coordinate member launches through `SessionManager`. Startup restores routing for running missions. Stop leaves routing active. Archive unmounts it.
 
-*Runtime (the hot path).* **SessionManager** owns each PTY master, the blocking reader thread, the serialized writer, the idle detector and the session's last applied size. **EventBus** tails the per-mission NDJSON file with `notify`, parses each new line, hands it to the **Router** for handler dispatch and republishes a `mission/changed` notification for the UI. "Projections" — inbox, pending HITL cards, status map — are in-memory rollups over the same event stream.
+*Runtime.* `SessionManager` coordinates sessions through `SessionRuntime`. Its production implementation, `PtyRuntime`, owns the PTY and child process. The per-session forwarder sends numbered output to subscribers and the authoritative terminal actor. For each mission, `EventBus` tails the file, updates inbox projections and publishes events. The router decides when a member can receive an inbox notice (§8).
 
 *Presentation (the app crate).* **`AppStore`** holds read snapshots of the rows the UI renders and turns `AppEvent`s into scoped GPUI notifications. **`TerminalBridge`** (in `crates/runner-terminal`) maintains app-side terminal mirrors. The daemon’s authoritative model parses output, answers terminal queries and derives draft observations even without a client. The terminal element paints its mirror; keys, IME and mouse events encode locally and go to the daemon’s ordered input worker.
 
@@ -37,97 +37,89 @@ See [Process model](process-model.md) for ownership, workers and data paths.
 
 **Two channels out of the daemon.** Numbered terminal bytes and snapshots use binary client-protocol frames; raw output is queued to clients before the authoritative model parses it. Slow clients resync without slowing agents. Row changes, mission events and status flow through the `AppEvent` broadcast and the socket to `AppStore`. Neither path changes the mission log.
 
-**One session.** The session row is one slot's PTY process: SessionManager holds the master file descriptor; the child runs the agent binary with a real tty on stdin/stdout/stderr. The env vars are what make the bundled `runner` CLI work inside that child — when the agent runs `runner msg post …`, the CLI reads `RUNNER_MISSION_ID` + `RUNNER_EVENT_LOG` from its environment, builds the JSON line, and `flock`-appends to the right file. That append needs no socket; the daemon’s bus watches the file.
+**Follow one message.** An agent calls `runner msg post --to reviewer "Ready"`. The CLI gets the sender, mission and log path from the session environment and appends under an exclusive file lock. The bus reads the new line, updates the recipient’s inbox and publishes `event/appended`. The workspace can append the event immediately. The router can defer the reviewer’s PTY notice while the reviewer is typing or answering a prompt. The message stays in the log either way.
 
-**Closing the loop.** Child invokes `runner` CLI → CLI appends a line to `events.ndjson` → `notify` wakes the EventBus → the line goes to (a) the Router and (b) the UI as `mission/changed`. If a handler needs to wake a session, it writes bytes into that session's PTY through SessionManager's writer. The bus is the spine: all coordination flows through one append-only file, which is why it's debuggable with `tail -f | jq`.
+**Where state lives.** Recovery depends on the kind of state.
 
-**What's not in the hot path.** SQLite holds configuration and session-lifecycle metadata (roles, crews, slots, projects, the sidebar tree, mission rows, session rows with PID, runtime metadata and last size). Live coordination state lives in the NDJSON file or in the router's memory; live screen state lives in the `Term`s.
-
-**The invariant this picture encodes.** There is exactly one piece of mutable shared state per mission: `events.ndjson`. Every other component is a writer to it (the `runner` CLI; the router for `human_question` / `mission_warning`), a reader of it (EventBus → router + UI), or a per-session PTY pipeline that doesn't touch it. On restart Runner re-opens the file and reconstructs router/feed projections from replay. PTY children survive app restart when Keep running is chosen. Daemon restart demotes stale rows, sweeps orphans and resumes stamped sessions.
+| State | Owner | Recovery |
+|---|---|---|
+| Configuration, mission lifecycle, session identity and launch inputs, sidebar tree | SQLite in `runnerd` | Reopen rows, reconcile stale processes and resume eligible sessions. |
+| Current members, slot overrides and captured crew conventions | Mission’s `roster.json` | Reload the mission’s own roster independently of later crew edits. |
+| Messages, signals, membership history and read acknowledgments | Mission’s `events.ndjson` | Replay into feed, inbox and router projections (§7). |
+| Live PTY and screen | `PtyRuntime` and `TerminalModel` in `runnerd` | A reconnecting app attaches to a running session. A daemon restart needs a new process and, where supported, the agent’s saved conversation. |
 
 ### 1.2 Code map
 
-Crate boundaries are in [`AGENTS.md`](../../AGENTS.md); this is the shape *inside* `crates/runner-app/src/surfaces/`, where most of the UI lives.
+The [workspace manifest](../../Cargo.toml) defines six crates. The table lists production dependencies within the workspace.
 
-**One directory per surface, one file per concern.** A surface that outgrows a single file becomes a directory: `mod.rs` holds the types, the state struct and the `Render` impl; every other file owns one concern and carries its own `use` block; tests live in `tests.rs`. `settings/` set the pattern and the four largest surfaces followed it in [#478](https://github.com/yicheng47/runner/issues/478) on 2026-09-13.
+| Crate | Depends on | Responsibility |
+|---|---|---|
+| [`runner-core`](../../crates/runner-core/src/) | — | Shared types, event log primitives, client protocol and daemon connection and launch. |
+| [`ghostty-vt-sys`](../../crates/ghostty-vt-sys/) | — | Build the vendored Zig library and generate C bindings. |
+| [`runner-terminal`](../../crates/runner-terminal/src/) | `runner-core`, `ghostty-vt-sys` | Contain FFI in `vt/`, serialize terminal state in actors and expose snapshots, effects and input encoders. |
+| [`runner-daemon`](../../crates/runner-daemon/src/) | `runner-core`, `runner-terminal` | Own processes, persistence, mission routing, runtime adapters, remote connections and protocol handlers. |
+| [`runner-cli`](../../crates/runner-cli/src/) | `runner-core`, `runner-daemon` | Serve CLI commands and provide the `runnerd` entry point in the same executable. |
+| [`runner-app`](../../crates/runner-app/src/) | `runner-core`, `runner-terminal` | Run GPUI, display local and remote state, handle input and manage windows. Tests also link `runner-daemon`. |
 
-| Surface | Files | Largest | Concerns beyond `mod.rs` and `tests.rs` |
-|---|---|---|---|
-| `mission_workspace/` | 14 | 884 | state, routing, attach, drawer, events, actions, input, view, feed, composer, terminal pane, rail |
-| `sidebar/` | 13 | 1049 | state, activation, archive, rows, shortcuts, menus, project, drag, view, row renders, elements |
-| `crews/` | 10 | 777 | list, editor, editor sections, create, add slot, slots, overlays, logic |
-| `roles/` | 10 | 570 | forms, create, edit, delete, list, detail, menu, logic |
+**Request path.** The [API table](../../crates/runner-core/src/protocol/api.rs) generates request and response types and typed client calls. Its handler expressions expand in the daemon. The app’s [front page client](../../crates/runner-app/src/surfaces/front_page/client.rs) selects local calls or supported companion operations through the local daemon. [`AppStore`](../../crates/runner-app/src/app_store.rs) keeps snapshots and routes changes to windows. See [Concurrency](concurrency.md) for deadlines and queues.
 
-`chat.rs`, `panes.rs`, `settings_page.rs` and `start_chat.rs` are still single files. The ones that have since outgrown the shape are tracked in [#582](https://github.com/yicheng47/runner/issues/582).
+**Session policy.** [SessionModel](../../crates/runner-daemon/src/session/state/mod.rs) takes a session event and an explicit time and returns effects. The [manager](../../crates/runner-daemon/src/session/manager/) applies those effects. The [runtime adapters](../../crates/runner-daemon/src/runtimes/) describe which status reports to trust for each agent. This lets tests replay the same inputs without launching a child or creating a GPUI window.
 
-**Three privacy rules, one per error, and they are not interchangeable.** A **field** declared in `mod.rs` is visible to every child, so `self.field` from a concern file needs nothing. A private **method** moved into one child and called from a sibling is `E0624`; it takes `pub(super)`, applied only where the compiler asks, and needing `pub(crate)` means the item is reached from outside the directory and the cut is wrong. A private **field of a type declared in a child**, read from a sibling, is `E0616`; `pub(super)` on the type does not expose its fields, so the type moves to `mod.rs` instead.
+**UI path.** [Surfaces](../../crates/runner-app/src/surfaces/) group related views and behavior in directories such as `chat/`, `panes/`, `sidebar/`, `mission_workspace/`, `start_chat/` and `settings/page/`. The window, tab and pane hierarchy is described in §3.6. The [surface split record](../impls/archive/maintenance-history.md#478--split-outcome) explains the original module boundaries.
 
-**Paths into a surface stay stable.** `panes.rs` and `chat.rs` reach into `sidebar::` directly, so every item that is `pub(crate)` keeps resolving at `crate::surfaces::<surface>::<name>` through a `pub(crate) use` in `mod.rs`. The proof that a split preserved this is that the calling modules do not appear in its diff.
-
-**Splitting one of these is a move, not a refactor.** Nothing about behavior, signatures or formatting changes; the permitted mechanical differences are imports, module declarations, `impl` wrappers, compiler-driven `pub(super)`, and the rustfmt reflow a widened signature forces. Verify a structural split with a `syn` item audit keyed by `Type::method`, ignoring only approved import/module/visibility mechanics, plus an unchanged workspace test count. Validate the comparator against temporary negative controls: a removed statement, changed literal, missing match arm, widened visibility and dropped test/platform attribute must each fail and name the item. The old per-surface plans are in git history; their [recorded outcome](../impls/archive/maintenance-history.md#478--split-outcome) is retained separately.
+**GPUI boundary.** Views use GPUI entities for state and compose elements such as the [button](../../crates/runner-app/src/ui/button.rs). A [canvas](../../crates/runner-app/src/ui/avatar.rs) handles small custom drawings. The [terminal element](../../crates/runner-app/src/terminal/element.rs) implements layout, prepaint and paint directly and shapes text from an immutable `ViewportSnapshot`. The [viewport](../../crates/runner-app/src/terminal/viewport.rs) manages frame reuse. Terminal parsing, session policy and mission routing can all run without a window.
 
 ## 2. Tech stack
 
 | Layer | Choice | Why |
 |---|---|---|
-| UI framework | **GPUI** (`gpui` 0.3.0, `zed-industries/gpui@v0.3.0`, Metal / DirectX / WGPU) | Zed's official standalone retained-mode Rust UI crate family: entities + elements, native text shaping and IME, with the application core in `runnerd`. Replaced Tauri + React in the 2026-08 rewrite. |
+| UI framework | **GPUI** (pinned to 0.3.0) | Persistent entities, composable elements, custom painting, native text shaping and IME. Only `runner-app` depends on GPUI. |
 | Terminal model | **Ghostty `libghostty-vt` `vt-1.0.2`** (vendored static library via `crates/ghostty-vt-sys`, wrapped inside `crates/runner-terminal`) | VT500 parser, page-based screen and scrollback with reflow, native effect callbacks (`OSC 7`, `DEC 2031`, `OSC 52/1337/5522`, `OSC 7501`, `OSC 133`, `CSI 14/16/18 t`, `DEC 2026`), binary local snapshots and VT companion formatter, `selection.h`, lazy VT-row regex search, `TrackedGridRef` anchoring, and key/mouse/paste encoders. |
 | Terminal renderer | custom GPUI element (`runner-app/src/terminal/element.rs`) | Paints directly from an immutable `Arc<ViewportSnapshot>` published by `TerminalMirror`'s actor from `libghostty-vt`'s `RenderState`, shaping runs through GPUI's text system without blocking on `vt_write` or copying scrollback; the font setting is a family name: bundled JetBrainsMono Nerd Font Mono by default, or any installed family whose `i`, `W` and `m` advances match, found once per session in the background. A saved family that is not installed renders with the bundled face and keeps its saved name. The bundled Nerd Font Mono and `TERMINAL_FONT_FALLBACKS` stay glyph fallbacks for icons and CJK; on macOS the bundled faces are also registered with CoreText so its name-based fallback finds them (#931). |
 | Application core | **Rust** crate `runner-daemon`, UI-agnostic | SQLite, session manager, event bus, router and client protocol. The daemon serves the app and CLI through one request table. |
 | PTY runtime | **`portable-pty`** (inside `runnerd`) | One blocking OS thread per session reads the master; writes are serialized per session. |
-| Persistence | **SQLite via `rusqlite`** + `r2d2` pool, WAL | Config + session lifecycle only. Migrations in `crates/runner-daemon/migrations/` (0001–0028). |
-| Event transport | **Append-only NDJSON per mission** | Tailable, crash-durable, replayable; `flock(LOCK_EX)` for cross-process append atomicity. |
+| Persistence | **SQLite via `rusqlite`** + `r2d2` pool, WAL | Configuration, lifecycle, workspace, attention and application state. See the [schema snapshot](../../crates/runner-daemon/migrations/schema.sql) and [migration history](../../crates/runner-daemon/migrations/README.md). |
+| Event transport | **Append-only NDJSON per mission** | Replayable, with cross-process file locking and torn-tail repair. See §7.1 for durability limits. |
 | File watching | **`notify`** | The bus tails the NDJSON file and republishes lines. |
 | Bundled CLI | **`runner`** (`crates/runner-cli/`) | Agents talk to the bus through it — `runner signal …`, `runner msg post …`, `runner msg read`. Dropped at `$APPDATA/bin/runner` on first run, PATH-prepended per spawn. |
 | Client protocol | **Length-prefixed frames** over owner-only local IPC | The app and bundled CLI use `$APPDATA/runnerd.sock` on Unix or `\\.\pipe\com.wycstudios.runnerd[-dev]` on Windows for typed requests, pushed events and terminal streams. |
 | Logging | **`tracing`** + rotating file layer + panic hook | `~/Library/Logs/com.wycstudios.runner/runner.log`; release filter `info`, debug builds `debug`, `RUST_LOG` overrides. |
-| Updater | **Sparkle 2.9.5** via `objc2` (`updater` feature) | `SPUUpdater` with Runner's own `SPUUserDriver`, EdDSA-signed appcasts on GitHub Releases, with separate production and nightly feeds for each architecture — see §14. |
-| Packaging | `script/bundle-mac` | `.app` assembly, Developer ID codesign, notarization, DMG; `CFBundleVersion` is the build stamp. |
+| Updater | Sparkle on macOS, platform-specific verification and installation on [Windows](windows.md) and [Linux](linux.md) | Each platform reports progress through `UpdateState` (§3.7). |
+| Packaging | Platform jobs in the [release workflow](../../.github/workflows/release.yml) | macOS DMGs, Windows installer and Linux tar and Debian packages (§14). |
 | Input | GPUI key dispatch + native IME (`terminal/ime.rs`) | Pinyin composition in the terminal was the hard requirement of the rewrite. |
 
 **GPUI bumps.** Pin every direct `gpui`, `gpui_platform`, `gpui_platform_windows` and macOS dev `zed-font-kit` dependency to the same exact release and move the pins together. Read [`zed-industries/gpui`](https://github.com/zed-industries/gpui) at the release tag (`vX.Y.Z`) and its `RELEASE_NOTES.md` when checking API, dependency and behavior changes. Keep `gpui_platform` on macOS with `font-kit` and on Linux with default features off plus `font-kit`, `wayland` and `x11`, and use `gpui_platform_windows` directly on Windows with default features disabled and `features = ["d3d11"]` (without `d3d11` it runs headless only, while `gpui_platform` or `gpui_platform_windows`'s default features would re-enable GPUI's `windows-manifest`). Re-check the defaults and the CI step “Verify Runner manifest and icon” after each bump: enabling GPUI's `windows-manifest` would embed a second manifest beside Runner's own `longPathAware` manifest.
 
-**Platform target.** macOS on Apple Silicon and Intel, Windows x64 and Linux ARM64/x86_64. Linux source and package definitions are documented in [Linux development](./linux.md), including native validation gaps. Universal packaging shipped in `v0.6.0` and `v0.6.1` and was dropped for download size — 43 MB universal against 19 MB arm64 (Jason, 2026-08-25); Intel Macs returned as a separate `-x64.dmg` with its own Sparkle feed (Jason, 2026-11-08), so the arm64 download stays single-architecture (§14). The Intel build is cross-compiled on the Apple Silicon release runner and has not been verified on Intel hardware. Windows has shipped since `0.8.0`: every production release carries a signed `Runner-Setup-…-x64.exe` beside the macOS DMGs. Both platforms develop from `main`; `Rust / macOS` and `Rust / Windows` are both required branch checks, verified on 2026-10-22. Inspect current branch protection before relying on auto-merge. See [Windows development](./windows.md) and §14. Platform window chrome lives in `crates/runner-app/src/platform_ui/{macos,windows,linux}.rs` with fonts in the adjacent `fonts_{macos,windows,linux}.rs`; Windows/Linux share custom chrome in `desktop.rs`, selected at compile time; everything else is shared, and a Unix-only mechanism needs a `cfg` arm rather than an assumption. Linux CI checks both architectures; required-check settings must be configured separately when Linux support is accepted. WSL/WSLg acceptance remains unverified in [#823](https://github.com/yicheng47/runner/issues/823).
+**Platform target.** macOS on Apple Silicon and Intel, Windows x64 and Linux ARM64/x86_64. Linux source and package definitions are documented in [Linux development](./linux.md), including native validation gaps. Universal packaging shipped in `v0.6.0` and `v0.6.1` and was dropped for download size — 43 MB universal against 19 MB arm64 (Jason, 2026-08-25); Intel Macs returned as a separate `-x64.dmg` with its own Sparkle feed (Jason, 2026-11-08), so the arm64 download stays single-architecture (§14). The Intel build is cross-compiled on the Apple Silicon release runner and has not been verified on Intel hardware. Windows has shipped since `0.8.0`: every production release carries a signed `Runner-Setup-…-x64.exe` beside the macOS DMGs. The [CI workflow](../../.github/workflows/ci.yaml) covers all three platforms. Inspect current branch protection before relying on auto-merge. See [Windows development](./windows.md) and §14. Platform window chrome lives in `crates/runner-app/src/platform_ui/{macos,windows,linux}.rs` with fonts in the adjacent `fonts_{macos,windows,linux}.rs`; Windows/Linux share custom chrome in `desktop.rs`, selected at compile time; everything else is shared, and a Unix-only mechanism needs a `cfg` arm rather than an assumption. Linux CI checks both architectures. WSL/WSLg acceptance remains unverified in [#823](https://github.com/yicheng47/runner/issues/823).
 
 ## 3. Domain model
 
 Domain objects split into two layers:
 
 - **Configuration** — persistent, user-edited. Outlives missions. Role, Crew, Slot, crew addendum, Project, the sidebar tree.
-- **Runtime** — created at mission start, torn down at mission end. Mission, Session, the in-memory router state, the per-mission shared context.
+- **Runtime** — a mission coordinates its roster. A session tracks an agent or shell across its lifecycle. Daemon workers and UI views have their own lifetimes.
 
-The key insight: **a Role is config; a Session is its runtime instance** — same pattern as Crew (config) → Mission (runtime). A role is instantiated as a session *inside a mission* or as a one-off direct-chat session outside any mission.
+A crew supplies the initial members of a mission. A role supplies a member’s or direct chat’s launch configuration. An empty mission can acquire members later, and a direct chat can start from a runtime alone.
 
 ### 3.1 Relationship diagram
 
-```
-┌─ Configuration (persistent) ─────────┐    ┌─ Runtime (mission-scoped) ──────────────┐
-│                                      │    │                                         │
-│   Role   ──── Slot (per-crew handle, │    │   Session ─► PTY process                │
-│      ▲             display order,    ┼────┼─►  (one per roster member;              │
-│      │             runtime/model/    │    │      independent slot lifecycle)       │
-│      │             effort overrides) │    │                                         │
-│      │             ▲                 │    │     ▲                                   │
-│      │             │ composes        │    │     │  spawned & owned by               │
-│      │           Crew                │    │     │                                   │
-│      │             │                 │    │   Mission ─── events.ndjson             │
-│      │             └── system_prompt │    │     │              │                    │
-│      │                 addendum      │    │     │              ├─► Signal           │
-│      │                               │    │     │              └─► Message          │
-│      │                               │    │     │                                   │
-│      └─ direct chat session (off-bus, no mission, no router) ◄───────────────────── │
-│                                      │    │     │                                   │
-│   Project (cwd) ── nodes tree        │    │     ├─► Router in-memory state          │
-│     (projects, tabs, missions)       │    │     │    (pending asks, status, outbox) │
-│                                      │    │     └─► Shared context: brief + roster  │
-└──────────────────────────────────────┘    └─────────────────────────────────────────┘
+```text
+Role ──► crew slot ──► Crew ── copy at start ──► Mission ──► roster.json
+  │                                                │     └► events.ndjson
+  ├── add to an existing mission ────────────────► member
+  │                                                └──► mission session
+  └── start a chat ───────────────────────────────────► direct session
+Runtime ── start a chat without a role ───────────────► direct session
+Shell ───────────────────────────────────────────────► shell session
+
+Project (optional default cwd) ──► sidebar nodes ──► tabs and mission references
 ```
 
-A mission is a container. Everything in the runtime column is either the container itself (Mission) or an object whose lifecycle is scoped by it.
+A session row identifies a logical session. Stop, Resume and Restart can change its process while preserving the session ID. A mission owns its member sessions and coordination state. Direct chats and shells run independently.
 
 ### 3.2 Role — *one configured agent*
 
-A reusable template: handle, display name, runtime, command + args, working dir, system prompt (persona), env, optional model and effort. Known runtimes use the `Runtime` enum in code (`Codex`, `ClaudeCode`, `Antigravity`, `Pi`, `Copilot`, `Trae`, `Cursor`, `Grok`, `OpenCode`, `Shell`); SQLite runtime names remain plain strings, and legacy or arbitrary names, including `qoder` rows from before v0.6.7, stay unchanged and readable without a migration. Dispatch parses those names while preserving the existing behavior for unknown runtimes. **Top-level, not nested under a crew.** The same role can be used by many crews simultaneously, and can also be the subject of standalone direct-chat sessions.
+A role supplies a handle, display name, runtime, command, arguments, working directory, persona, environment and optional model and effort. The [runtime enum](../../crates/runner-core/src/runtime.rs) defines the known keys. SQLite stores plain strings so legacy and custom runtime names remain readable. A role can appear in several crews and direct chats at the same time.
 
 A role has two identifying fields:
 
@@ -136,11 +128,11 @@ A role has two identifying fields:
 
 Keeping these separate means renaming a role for the UI doesn't break briefs or historical events.
 
-Runtime argv is composed by the adapter in `runtimes/<name>/` from the stored role args, and is not itself stored: the permission mode (`--permission-mode` / Codex `--ask-for-approval` + `--sandbox` / Copilot `--yolo` / Antigravity `--dangerously-skip-permissions`) always uses Bypass for mission slots, while attended chats strip permission flags without replacement. The adapter adds model and effort flags and the first-turn body. Copilot and TRAE CLI 2.0 also receive `--add-dir` for the mission directory. Codex mission slots already have `--sandbox danger-full-access`. Codex 0.178.0 rejects `--add-dir` on resume with an explicit sandbox mode, even when the directory is a saved workspace root. Pi has no permission flags: mission slots receive `--approve`, chats do not, every spawn sets `PI_SKIP_VERSION_CHECK=1`, and model/thinking map to `--model <value>` and lowercased `--thinking <value>`. Every Pi invocation also receives `-e <app data>/pi-hooks/runner-status.ts` before its system-prompt and goal arguments when the Runner-owned extension is installed. Claude Code additionally receives one compact `--settings` JSON that selects its alternate-screen renderer (`"tui":"fullscreen"`), installs the `/clear` rekey hook, and, when the effective mode is Bypass, acknowledges its bypass consent dialog (`"skipDangerousModePermissionPrompt":true`) so a mission slot never waits on it, unless the role's own args already pass `--settings`. Runner owns the renderer for the sessions it spawns; `--settings` outranks the user's `~/.claude/settings.json`. Copilot always receives `--no-auto-update` and an additive `--plugin-dir <app data>/copilot-hooks` backed by a Runner-owned plugin regenerated at startup; each hook entry carries a `command` (the `sh` reporter, run on macOS) and a `powershell` slot (an inline reporter, run on Windows), and Copilot picks the slot by OS. The plugin takes its per-session feed path and generation from the spawn environment, so repeated user `--plugin-dir` flags compose and no file under `~/.copilot` is changed. A user `disableAllHooks` setting produces no feed and leaves the terminal-activity baseline in control. Antigravity CLI always receives `--log-file <app data>/antigravity/logs/<Runner session id>.log`, injects a `--settings` chat-title command callback unless the role's own args already pass `--settings`, and reports session status natively over OSC 7501 without adding Runner status-hook or mission-bus workspaces; nothing under `~/.gemini` changes for launch flags. Its model catalog groups effort-suffixed entries dynamically when both the ID and display label carry a recognized effort level; known models in `ANTIGRAVITY_MODELS` restrict `--effort` to verified levels, blank or effort-suffixed models omit `--effort` so `agy` never receives a flag without a model or conflicting with a leveled ID, and unknown or custom base models forward any recognized `ANTIGRAVITY_EFFORTS` level.
+The adapter builds argv from the recorded inputs at launch. Mission members use the adapter’s Bypass settings. Direct chats strip stored permission flags, then apply the current chat Bypass switch for Codex and Claude Code. The adapter also composes the model, effort and prompt arguments. Copilot, TRAE CLI 2.0 and oh-my-pi receive `--add-dir` for the mission directory. Codex mission slots already have `--sandbox danger-full-access`. Codex 0.178.0 rejects `--add-dir` on resume with an explicit sandbox mode, even when the directory is a saved workspace root. Pi mission slots receive `--approve`. For pi, every spawn sets `PI_SKIP_VERSION_CHECK=1`, and model/thinking map to `--model <value>` and lowercased `--thinking <value>`. Every Pi invocation also receives `-e <app data>/pi-hooks/runner-status.ts` before its system-prompt and goal arguments when the Runner-owned extension is installed. Claude Code additionally receives one compact `--settings` JSON that selects its alternate-screen renderer (`"tui":"fullscreen"`), installs the `/clear` rekey hook, and, when the effective mode is Bypass, acknowledges its bypass consent dialog (`"skipDangerousModePermissionPrompt":true`) so a mission slot never waits on it, unless the role's own args already pass `--settings`. Runner owns the renderer for the sessions it spawns; `--settings` outranks the user's `~/.claude/settings.json`. Copilot always receives `--no-auto-update` and an additive `--plugin-dir <app data>/copilot-hooks` backed by a Runner-owned plugin regenerated at startup; each hook entry carries a `command` (the `sh` reporter, run on macOS) and a `powershell` slot (an inline reporter, run on Windows), and Copilot picks the slot by OS. The plugin takes its per-session feed path and generation from the spawn environment, so repeated user `--plugin-dir` flags compose and no file under `~/.copilot` is changed. A user `disableAllHooks` setting produces no feed and leaves the terminal-activity baseline in control. Antigravity CLI always receives `--log-file <app data>/antigravity/logs/<Runner session id>.log`, injects a `--settings` chat-title command callback unless the role's own args already pass `--settings`, and reports session status natively over OSC 7501 without adding Runner status-hook or mission-bus workspaces; nothing under `~/.gemini` changes for launch flags. Its model catalog groups effort-suffixed entries dynamically when both the ID and display label carry a recognized effort level; known models in `ANTIGRAVITY_MODELS` restrict `--effort` to verified levels, blank or effort-suffixed models omit `--effort` so `agy` never receives a flag without a model or conflicting with a leveled ID, and unknown or custom base models forward any recognized `ANTIGRAVITY_EFFORTS` level.
 
 ### 3.3 Crew — *a configured team, composed of slots*
 
-A named, persistent group of **slots**. Carries the optional team-conventions addendum, its only prose. It does not run. It is blueprint. Every mission states its own goal.
+A crew is a named template of **slots** and optional team conventions. Each mission has its own goal.
 
 Crews are composed of **slots**, not roles directly. A slot is the indirection that lets the same role participate in many crews:
 
@@ -158,23 +150,23 @@ Crews are composed of **slots**, not roles directly. A slot is the indirection t
 
 A mission groups its own roster, sessions and coordination state. Direct chats and standalone shells are independent sessions outside any mission. Within a mission, one member stopping or failing leaves the others running:
 
-- A **Session** per slot (the PTY processes — §3.5).
+- A **Session** for each member (§3.5). Each can run, stop or resume independently.
 - The **coordination bus** — the NDJSON event log carrying signals and messages.
 - The **router's in-memory state** — pending HITL asks, latest session availability, per-slot delivery outboxes.
-- The **shared context** — composed system prompts (brief, roster, coordination notes, optional team conventions) injected at spawn.
+- The **shared context** — coordination instructions, optional conventions and the current goal. Members query the current roster with `runner mission show`.
 
 Lifecycle:
 
 - **Start**: a mission row is created (with its own `cwd` and an optional per-mission `goal_override`), crew slots spawn or a no-crew start begins with an empty roster, the router boots with fresh state, and an NDJSON file is opened. Missions can be started from the UI or through `runner mission start`.
 - **Stop**: live PTYs are killed, but the mission row remains `running`; router/bus state stays mounted and stopped slots can be resumed.
 - **Archive**: Runner appends `mission_stopped`, marks the row `completed`, sets `archived_at`, kills any live PTYs (verified dead before the row flips), and unmounts router/bus state. Archived missions are hidden from active lists and render read-only.
-- **Reset**: kills the slots and re-spawns them against the same mission row and log; forks read the persisted last size so they open at the width the pane had.
+- **Resume** brings stopped members back on the existing mission. **Restart** applies to one member and starts a fresh conversation on that member’s existing session row (§5.3).
 
-**Mission cwd is authoritative.** Each mission carries its own `cwd` column. Spawned slots inherit `mission.cwd` regardless of what the role's `working_dir` says — that field is only used in direct chats. Starting from a project copies the project's cwd into the row.
+**Mission working directory.** Spawned members inherit `mission.cwd`. A project can supply a default directory, an explicit path can override it, and a worktree launch uses the new checkout. The role’s own `working_dir` applies to direct chats.
 
 The mission owns `roster.json` beside its event log. Version 2 copies the crew's name, team conventions and slots at start, including slot ids, handles, order, role ids and overrides; legacy lead flags load but are ignored. Startup, router and bus rebuilds, message validation, session resume, the app and the CLI read this file; later crew edits never change its runtime roster or prompt copies. Crew provenance is optional; status readers return no crew when the template was deleted. Roles remain linked by id; Resume replays the recorded launch definition, and Restart uses the current role and roster overrides. A role cannot be deleted while an unarchived mission has a session for it.
 
-A start without a crew writes an empty version 2 roster, mounts the bus and router with no members, and remains running. Each added role is a member; its first turn includes the shared goal and the team preamble. `missions.crew_id` is nullable provenance without a foreign key: deleting a crew removes its slots, keeps every mission, and retains the original crew id for locating the files. A crew start requires at least one slot.
+A start without a crew writes an empty version 2 roster, mounts the bus and router with no members, and remains running. Each added member receives the mission context through its adapter’s prompt channels (§6). `missions.crew_id` is nullable provenance without a foreign key: deleting a crew removes its slots, keeps every mission, and retains the original crew id for locating the files. A crew start requires at least one slot.
 
 While a mission runs, the person can add a configured worker or remove a worker from the rail, a capable remote window, or the CLI. One mutex per mission serializes these operations. Both refuse any pending mission spawn; add registers cancellation immediately after its checks. Added slots persist their overrides in the roster and record a launch definition as at cold start. Removal stops the session and drops its roster slot without archiving or deleting its historical session row; session lists and Resume all keep only roster slots. A worker's exit or failed spawn leaves the rest of the mission running. Over remote access (#1235), hosts advertise additive `addMissionRole` (carrying required `cols`/`rows` and optional overrides/task) and `removeMissionRole` companion actions and include `removedHandles` on `companion::Mission` in `Overview` (collected during `mission_status`'s existing event-log scan) so remote windows suggest and validate handles identically to the host, map typed `RoleRejection` failures to static companion errors, and wait for host-pushed `Overview` and `FeedAppended` updates instead of mutating optimistically; older hosts omit those features and keep the remote controls hidden.
 
@@ -184,29 +176,30 @@ Before mounting routers at daemon startup, Runner converts every legacy version 
 
 Concurrent missions on the same crew are allowed — a crew is a reusable template, and per-mission state (sessions, the bus, the runner-CLI shim path, the roster sidecar) is fully namespaced by `mission_id`.
 
-### 3.5 Session — *one slot's PTY process*
+### 3.5 Session — *agent or shell lifecycle*
 
-The runtime instance of a slot inside a mission, a role-backed direct chat, or a runtime-only direct chat. A Session is to a slot/role/runtime what a Mission is to a Crew: the *run* of a *configuration*.
+A persisted session records a working directory, runtime, lifecycle and, for an agent, the launch inputs and conversation identity needed for continuation. The live PTY belongs to one process generation. Installer and update tasks use unlisted PTYs outside this table.
 
-Two flavors, distinguished by whether `mission_id` is set on the session row:
+The session’s mission ID and runtime distinguish three cases.
 
-- **Mission session** — spawned when a mission starts; one session per slot. It participates in the crew's bus, sees broadcasts, can receive stdin injection from the router. `RUNNER_HANDLE` carries the *slot* handle, not the role's global handle.
+- **Mission session** — joins at mission start or when added later. Its slot handle identifies the sender on the mission bus.
 - **Direct-chat session** — spawned ad-hoc without a parent mission, backed by a role or a bare runtime selection. `mission_id` is null and the working directory lives on the session row. The agent is **not on any coordination bus**. Role-backed chats keep `role_id`; runtime-only chats store `role_id = NULL`. Both record their runtime in `agent_runtime` and their configured launch inputs in a versioned launch definition, so later role edits never change an existing session.
+- **Shell session** — has no mission and uses the shell runtime. Closing its terminal removes the shell row and pane. Shells have no agent conversation to resume.
 
-At spawn, each session records its configured command, args (including permission flags), env, effective model, effort and Codex speed, and the role's own prompt text. Resume and fork replay that definition; null model, effort or speed means the agent's default. Mission-slot Restart is the explicit way to use the current role and the mission roster slot's overrides, and records a new definition. A direct chat uses role edits by starting a new chat. The chat header, side panel and `runner session show` show the recorded command, model, effort and speed; CLI JSON omits the definition because env can hold keys.
+At spawn, each agent session records its configured command, args (including permission flags), env, effective model, effort and Codex speed, and the role's own prompt text. Resume and fork replay that definition; null model, effort or speed means the agent's default. Mission-slot Restart is the explicit way to use the current role and the mission roster slot's overrides, and records a new definition. A direct chat uses role edits by starting a new chat. The chat header, side panel and `runner session show` show the recorded command, model, effort and speed; CLI JSON omits the definition because env can hold keys.
 
-Executable resolution and Settings → Agents overrides remain live at every launch. Mission spawns and resumes always replace recorded permission args with the runtime's Bypass arguments. Direct chats strip permission flags every time. Mission prompts still compose the recorded role text with the roster's crew addendum and the latest goal and team. Cursor and Grok conversation probes still use the current shell environment.
+Executable resolution and Settings → Agents options remain live at every launch. Mission sessions use the adapter’s mission permissions. Direct start, resume and fork strip recorded permission flags and apply current chat options (§3.2). The saved launch definition also records prompt delivery and, for native mission members, their instructions (§6).
 
 A session owns, in the core:
 
-- A PTY master handle (the only object in the system with a file descriptor to a running child process).
+- The runtime handle for the live PTY and its process tree.
 - A blocking reader thread that drains the PTY into the manager forwarder, which sequences bytes for terminal subscribers and the authoritative model; the runtime also feeds the idle detector.
 - A serialized writer for stdin (the human's keystrokes, pastes, and the router's injections all go through it).
 - Its last applied PTY size (`last_cols`/`last_rows` on the row, the latest measurement in memory) and an exit status once the child has terminated.
 
 The daemon owns an authoritative `TerminalModel` (single-owner `libghostty-vt` actor) until the session exits. The app’s `TerminalBridge` owns an attached `TerminalMirror` restored from a binary snapshot and numbered live output (§5.5). Each side holds its own screen and scrollback.
 
-A session is the only object in the system that actually *executes* code — everything else is metadata, a coordination channel, or a projection over the event log.
+The agent or shell runs as a child of the daemon. A pane can detach and reattach without transferring process ownership.
 
 ### 3.6 Surface hierarchy — *Project → Window → Tab → Pane*
 
@@ -219,7 +212,7 @@ How sessions are displayed spans durable organization and ephemeral view state. 
 
   A tab's layout persists as a **tree** in its `nodes.layout` JSON: `tree` is nested splits (`id`, `orientation`, `sizes`, `a`, `b`) and leaves (`id`, `session_id`), with leaf ids `p<n>` and split ids `s<n>` drawn from one per-tab counter. `slots` (leaf session ids in leaf order) stays beside it for backend reconciliation. Chat-tab layouts omit `drawer`; mission layouts retain it. Dragging a pane within the tree moves its leaf without changing its id or session, and new split ids continue the counter. Rows written before the tree — `preset` + `slots` + `sizes`, one of six picker shapes — are rebuilt through a legacy reader into the tree that preset drew, and are rewritten in the new shape on their next save.
 
-Sessions exist independently of the display tree: closing a pane or window never kills a PTY, and since M6.8 it does not even drop the session's `Term` — the grid keeps ingesting while hidden and is simply painted again when a pane shows it.
+Switching tabs or detaching a view leaves the daemon parsing output. A later attachment can restore the screen from a snapshot. Explicit close actions have separate lifecycle effects, including closing a shell session (§3.5).
 
 The mission workspace's per-slot terminal switcher predates this hierarchy and is a different, mission-scoped UI element — not a Tab in the sense above.
 
@@ -231,7 +224,7 @@ Shell terminals have no user-facing lifecycle or exited overlay. The app and dae
 
 ### 3.7 Settings surface
 
-Settings is a route inside the shared work card, with its own grouped navigation and panes: General (command installation, quit and resume policy), Notifications, Appearance (zoom, theme), Terminal (font, cursor, theme palette), Agents (a page per runtime for discovery, executable overrides, version/update controls and Claude accounts), Skills (global skill visibility and editing), MCP (the global server catalog), Keyboard shortcuts (a view over the registry in `runner-app/src/keymap.rs`), Updates, About (version, application logs, links), and Archived. Entry points — the sidebar Settings row, the command palette, and `⌘,` — navigate to the route and return to the caller's location.
+Settings is a route inside the shared work card. The [navigation groups](../../crates/runner-app/src/surfaces/settings/page/mod.rs) cover App (including Sidebar, Notifications, Terminal and Archived), Side panel and Files, Integrations (Agents and Usage), Remote, and System (Account, Privacy, Updates and About). Search also exposes Skills and MCP. The sidebar, command palette and `⌘,` open Settings and preserve the return location.
 
 Settings → Skills reads each runtime's declared user roots. Antigravity CLI contributes `~/.gemini/antigravity-cli/skills` and `~/.gemini/skills` as a read/edit catalog with no Runner toggle. TRAE CLI 2.0 contributes only `~/.trae/skills` (or `$TRAE_HOME/skills`, not its `.coco` or `.trae-cn` compatibility roots); its pane is a read/edit catalog with no Runner toggle, and its caption points to the skill frontmatter's `disable-model-invocation` switch.
 
@@ -251,7 +244,7 @@ A desktop client identifies a remote computer by the fingerprint of its public h
 
 At the relay boundary, `ListAccountHosts` supplies a numeric ID. The client keeps it as `relay_host_id` and uses it to open the relay socket. Local `remote_*` requests accept the fingerprint or the numeric ID for compatibility with older scripts. The relay framing, IK handshake and companion protocol v1 stay unchanged.
 
-The client daemon keeps paired computers in `remote-computers.json` in its data directory. Version 1 maps each fingerprint to the computer's name, host information, pairing and last-seen times, and relay origin and host ID. The optional LAN and Tailscale endpoints and route override are reserved for direct connections. The daemon replaces the file atomically with mode `0600` on Unix. Pairing keys remain in the secret store. Only a matching `ClientKeys` entry establishes pairing.
+The client daemon keeps paired computers in `remote-computers.json` in its data directory. Version 1 maps each fingerprint to the computer's name, host information, pairing and last-seen times, and relay origin and host ID. The [route manager](../../crates/runner-daemon/src/remote/client/route.rs) uses saved LAN and Tailscale endpoints and route preferences to choose between direct and relay connections. A paired host can be dialed directly before the relay listing completes. Pending writes can defer a voluntary route change. The daemon replaces the file atomically with mode `0600` on Unix. Pairing keys remain in the secret store. Only a matching `ClientKeys` entry establishes pairing.
 
 While signed in, a successful relay listing updates the saved metadata of paired computers. The daemon merges both lists by fingerprint, with the current relay listing supplying availability and relay addresses. If re-enrollment leaves multiple rows for one fingerprint, the row marked as this computer always wins, even while paused. For other computers the daemon prefers an online row, then the most recent connection or last-seen time, then the higher numeric ID. A change of relay address cancels the old route. Other IDs in the listing remain temporary aliases for requests and settings migration.
 
@@ -317,7 +310,7 @@ Every coordination primitive is persisted as an **event** — one line in the pe
 }
 ```
 
-`kind` discriminates. For `kind: "signal"`, `type` carries the verb; for `kind: "message"`, the prose lives in `payload.text`. Crew members interact through CLI verbs (`runner signal`, `runner msg`), not the event schema directly. Event-log primitives (ULIDs with a monotonic floor, the `flock` append, tail repair of a torn last line) live in `crates/runner-core`.
+`kind` discriminates. For `kind: "signal"`, `type` carries the verb; for `kind: "message"`, the prose lives in `payload.text`. Crew members interact through CLI verbs (`runner signal`, `runner msg`), not the event schema directly. Event-log primitives (ULIDs with a monotonic floor, cross-process append locking, tail repair of a torn last line) live in `crates/runner-core`.
 
 ## 5. PTY session runtime
 
@@ -348,7 +341,7 @@ PtyRuntime holds the master and serialized writer in `runnerd`. Bus-side coordin
 child → runner CLI → events.ndjson → daemon EventBus → Router → delivery writer
 ```
 
-Each live session has its own daemon reader, writer, idle detector and authoritative `Term`; attached app panes use mirrors. [Process model](process-model.md) covers their channel and snapshot boundaries.
+Each live session has its own daemon reader, writer, idle detector and authoritative `TerminalModel`; attached app panes use mirrors. [Process model](process-model.md) covers their channel and snapshot boundaries.
 
 ### 5.2 Why PTY (not pipes) and why libghostty-vt
 
@@ -362,11 +355,11 @@ Login-shell discovery is startup-safe and shared: setup seeds SessionManager fro
 
 Built-in runtime commands are resolved in Rust against the same PATH the child receives: a persisted runtime override, then the first executable found on the composed PATH, then the bare catalog command only while discovery is in flight. Once discovery completes, a missing executable fails before PTY creation with a pointer to Settings → Agents.
 
-The catalog minimum version is checked during shared executable resolution, before launch flags are composed, for direct chats, role chats, resume, startup resume, fork and mission slots. Codex requires 0.164.0, Claude Code requires 2.1.295, pi requires 1.1.0, Grok Build requires 1.0.89, OpenCode requires 2.1.0 (for native OSC 7501 program status alongside Runner's identity hooks) and Antigravity CLI requires 1.5.8; unknown, timed-out or unparsable installed versions remain allowed. A refusal carries `RuntimeVersionGate` through the daemon client protocol and the remote companion error envelope, with the runtime, installed version and minimum. Operation context preserves that typed refusal. An unintentional non-zero exit in the first ten seconds before the first turn is separately classified by the runtime adapter using a bounded output tail. Codex recognizes config-loading errors; `AgentStatus.startup_error` keeps the classified cause with the stop, and a new attachment clears it. Unclassified exits retain their existing lifecycle behavior. The [#1165 CLI probes](../tests/archive/1165-codex-compatibility.md) record the historical 0.149.0 hook-execution probes and platform limits.
+The catalog minimum version is checked during shared executable resolution, before launch flags are composed, for direct chats, role chats, resume, startup resume, fork and mission slots. The [dedicated adapters](../../crates/runner-daemon/src/runtimes/) and [declarative catalog](../../crates/runner-core/src/protocol/runtime_declarative.rs) supply minimum versions. An unknown, timed-out or unparsable installed version remains allowed. A refusal carries `RuntimeVersionGate` through the daemon client protocol and the remote companion error envelope, with the runtime, installed version and minimum. Operation context preserves that typed refusal. An unintentional non-zero exit in the first ten seconds before the first turn is separately classified by the runtime adapter using a bounded output tail. Codex recognizes config-loading errors; `AgentStatus.startup_error` keeps the classified cause with the stop, and a new attachment clears it. Unclassified exits retain their existing lifecycle behavior. The [#1165 CLI probes](../tests/archive/1165-codex-compatibility.md) record the historical 0.149.0 hook-execution probes and platform limits.
 
 ```
 portable_pty::openpty(rows, cols)          rows/cols: explicit pane size > latest in-memory
-  ├─ master handle  → kept by SessionManager        measurement > persisted last_cols/rows > 80×24
+  ├─ master handle  → kept by PtyRuntime            measurement > persisted last_cols/rows > 80×24
   └─ slave handle   → given to child via spawn_command()
 
 Child inherits (mission session):
@@ -374,7 +367,7 @@ Child inherits (mission session):
   RUNNER_CREW_ID    = <ulid>                      (unset for a mission with no crew)
   RUNNER_MISSION_ID = <ulid>
   RUNNER_HANDLE     = <slot_handle>
-  RUNNER_EVENT_LOG  = $APPDATA/crews/<crew>/missions/<mission>/events.ndjson
+  RUNNER_EVENT_LOG  = <mission directory>/events.ndjson  (with or without a crew, §7.1)
   TERM              = xterm-256color
   COLORTERM         = truecolor
   COLUMNS / LINES   = the spawn size
@@ -387,14 +380,15 @@ Every session, mission or direct chat, also gets:
                      = hook identity and the daemon's report endpoint, for runtimes with hooks
   LC_CTYPE           = UTF-8, on macOS only, when no layer supplies a locale (#461)
 
-install_handle:
-  record the PTY, cache the runtime's policy flags, reconcile any size pushed while the
-  PTY did not exist, emit session/spawned   ← the bridge creates the Term here
-  start the forwarder (reader thread + idle detector)
+PtyRuntime:
+  launch the child, start the blocking reader and idle detector
+  send RuntimeOutput to the manager
 
-Reader thread (blocking):
-  loop { read(master) → SessionEvents::output(raw bytes) ; feed idle detector }
-  on EOF: wait(child) → emit session/exit { code } → update sessions row
+SessionManager:
+  install the runtime handle and authoritative terminal, reconcile pending size
+  publish session/spawned and start the output forwarder
+  forward bytes to subscribers and the terminal actor
+  drain final output, reconcile the row and publish session/exit
 ```
 
 **Terminal shells report their directory** ([#575](../guide/guides/chats-and-windows.md#split-and-navigate)). The OSC 7 integration is injected only into Runner's own terminal shells: the runtime-only `runtime:shell` role outside a mission, on Unix, when the command is `zsh` or `bash`. `apply_runtime_args` calls `shell_integration::inject`. That writes the scripts embedded from `crates/runner-daemon/shell-integration/` to `$APPDATA/shell-integration/`, compared first and replaced through a rename, and adds environment variables. Argv stays as it is.
@@ -406,9 +400,7 @@ The hook prints `ESC ] 7 ; file://<percent-encoded $PWD> ST` at each prompt, wit
 
 On the terminal side, `TerminalModel` receives `OSC 7` reports directly through `libghostty-vt`'s native `GHOSTTY_TERMINAL_OPT_PWD_CHANGED` callback, validating the `file://` URI, local host (`host.is_local_host`), and absolute path to update the session's live cwd. `live_cwd()` offers that cwd only while it is a directory. A terminal split and New terminal start from it (§3.6), and relative file links try it before the spawn cwd. Mission terminal drawers retain their existing cwd selection; chat tabs use shell panes.
 
-The composed prompt is delivered by the adapter in `runtimes/<name>/`: a positional argument where accepted, `-i <body>` for Copilot and Antigravity, `-- <body>` for Pi, or a verified paste after a Windows batch wrapper is ready. Every mission member receives the same prompt shape. Genuine conversation resumes suppress the first turn. Pi mission resumes reapply the same member context through the system-prompt file so older crew conversations retain their instructions. Pi direct chats use `--append-system-prompt <app data>/session-prompts/<Runner session id>.md`; Runner refreshes that file from the recorded role on Resume or the current role on spawn and Restart, removes it when the session ends, and sweeps leftovers at startup.
-
-Every fresh mission-slot spawn carries `compose_member_first_turn`: the team coordination preamble, latest mission goal, crew conventions and role brief. This includes Restart and a manual Resume that falls back to fresh because a conversation file or captured key is missing. A genuine conversation resume sends no first turn; Pi reapplies the member prompt through `--append-system-prompt`. Fresh Codex/TRAE respawns receive a new capture marker; Windows batch wrappers queue the same body through the existing first-turn delivery fallback.
+The adapter selects the instruction and first-turn channels (§6). A fresh launch can deliver the turn in argv or through the delayed PTY path, including Windows batch wrappers. For a genuine conversation resume, Runner restores the saved instructions where applicable and suppresses the first turn. A manual Resume that falls back to a new conversation supplies a fresh first turn.
 
 Each mission session is independent: one session's exit or failed spawn never stops another. A clean exit marks only that session stopped; a crash or failed spawn marks only that session crashed and emits `session/exit`. Live siblings continue running, queued slots continue spawning, and the mission stays `running`. Stop all, mission stop and Archive still kill every session and cancel queued spawns; role deletion still kills every session for that role. Mission start's synchronous registration phase remains all-or-nothing.
 
@@ -424,13 +416,13 @@ Restart records a human `slot_restarted` signal followed by a `runner` message t
 
 **Human takeover is a first-class capability.** At any moment the human can type directly into any session's stdin — the same writer the router uses. The pane is a real terminal, not a log viewer: special keys pass through untouched, and the agent cannot tell whether bytes came from the router, the human, or its normal terminal input.
 
-The mission feed is read-mostly: it renders coordination events and historical human-authored events, has no free-form composer, and its only input is the choice control on a pending `human_question` card. External orchestrators use the `runner` CLI to post `human_said` when they need to relay an operator instruction programmatically.
+The mission feed also accepts messages from the person running the mission (§8.4). Those messages use the mission log and inbox delivery rules. Typing in a terminal sends input directly to that session.
 
 ### 5.5 Sessions outlive views; terminals outlive panes
 
-Sessions live in the core and belong to the mission, not to any window, tab or pane. Closing a window does *not* kill the sessions — the agents keep running, events keep flowing, the router keeps handling live signals.
+The daemon owns sessions independently of windows. When the app disconnects with Keep running, agents keep working and the router continues to process mission events.
 
-The daemon's `TerminalModel` owns the PTY and text grid. The desktop `TerminalBridge` shares one mirror per session across panes. A local `ATTACH` can claim graphics ownership, and a replacement can name its previous subscriber to transfer the claim under the session lock. Only this mirror receives the program's original Kitty commands. It owns the images, replies and placements on both screens. A hidden owner continues applying commands while rendering and animation ticks pause. The daemon routes text to every attachment and orders graphics replies and cursor advances with other terminal effects. [Graphics routing](../tech/libghostty-vt.md#viewer-owned-kitty-graphics-and-pixel-geometry) describes the acknowledgement boundary.
+In the daemon, `PtyRuntime` owns the PTY and `TerminalModel` owns the authoritative text grid. The desktop `TerminalBridge` shares one mirror per session across panes. A local `ATTACH` can claim graphics ownership, and a replacement can name its previous subscriber to transfer the claim under the session lock. Only this mirror receives the program's original Kitty commands. It owns the images, replies and placements on both screens. A hidden owner continues applying commands while rendering and animation ticks pause. The daemon routes text to every attachment and orders graphics replies and cursor advances with other terminal effects. [Graphics routing](../tech/libghostty-vt.md#viewer-owned-kitty-graphics-and-pixel-geometry) describes the acknowledgement boundary.
 
 Local binary snapshots include cell dimensions in the fixed `SNAPSHOT` header and `controller`, `title_stack` and `graphics_owner` in JSON metadata. The daemon streams `SNAPSHOT_DATA` off the session lock, including for snapshots above the 64 MiB frame limit. Both local and companion snapshots omit images. Switching tabs or moving a chat retains the mirror. Replacing it after **Keep running**, reconnect or resync restores text and requires a new full image.
 
@@ -452,19 +444,19 @@ Fork creates a new direct-chat row without writing the source row, key, PTY, or 
 
 The PTY writer is shared between the human, the router and the terminal's query replies. Every write goes through the session's ordered **input writer** ([#1377](https://github.com/yicheng47/runner/issues/1377), `session/manager/input_writer.rs`): callers queue bytes while they hold their session locks and wait for the write after releasing them, and only the session's `pty-input-<id>` thread blocks in the PTY write, behind PtyRuntime's writer mutex. A write that has not returned after five seconds reports overdue and emits `session/input-error` instead of failing, because a blocking PTY write cannot be cancelled and its bytes still arrive if the agent reads again. A session holds at most 1 MiB unwritten, except one larger write while nothing else is queued. Direct chats and mission panes send one-way input frames to a per-session **queued input worker** in the daemon, so a delivery waiting on the draft gate (§8.5) never parks GPUI’s render thread. Pastes are bracketed when the TUI has enabled bracketed paste, and the first-turn paste is verified against the grid before Enter is sent.
 
-### 5.7 Threads, not async
+### 5.7 Blocking PTY workers and async IPC
 
-`portable-pty`'s reader is blocking. One OS thread per session does one blocking `read(2)` in a loop; the kernel parks it cheaply. Writes run on each session's own input writer thread (§5.6), so an agent that stops reading its input stalls only that thread. The core uses a small tokio runtime only where the libraries want one — the client-protocol server and the broadcast channel behind `AppEvent`s.
+The blocking PTY reader and the lazily started input writer run on dedicated OS threads. The manager forwarder, terminal actor, effects worker and queued input worker isolate parsing, delivery and writes. Tokio runs the daemon’s local protocol and companion channels. See [Concurrency](concurrency.md) for task lifetimes and request limits.
 
 ### 5.8 Scrollback and size
 
-Each authoritative `Term` keeps persistent parser state and the scrollback set in Terminal settings, 10,000 lines by default, which the app sends to the daemon for each session with `terminal_configure`. The app mirrors it through snapshots with unfinished parser input, sequence numbers, cursor and modes, then applies numbered output. Its viewer’s selection and scroll position stay local. A pane resize immediately sends a request to the daemon; every mirror, including the sender, follows the attach snapshot and ordered `Resized` frames. Non-controller requests leave the mirror's size unchanged. The manager persists settled sizes, and daemon launch resume reads those dimensions before a pane exists.
+Each authoritative `TerminalModel` keeps persistent parser state and the scrollback set in Terminal settings, 10,000 lines by default, which the app sends to the daemon for each session with `terminal_configure`. The app mirrors it through snapshots with unfinished parser input, sequence numbers, cursor and modes, then applies numbered output. Its viewer’s selection and scroll position stay local. A pane resize immediately sends a request to the daemon; every mirror, including the sender, follows the attach snapshot and ordered `Resized` frames. Non-controller requests leave the mirror's size unchanged. The manager persists settled sizes, and daemon launch resume reads those dimensions before a pane exists.
 
 Find in terminal ([#897](https://github.com/yicheng47/runner/issues/897)) runs in the app inside the mirror actor lazily over `libghostty-vt` rows (`vt::Terminal`), so matches cross soft wraps without copying scrollback to the UI thread and without involving the daemon. Counting walks backward from the newest row and stops at 1,000 matches, while stepping and selection search across deep history on demand with full Unicode case folding, combining-mark stripping on plain queries, and non-overlapping spans; visible highlights are computed with full logical-line context and published on `ViewportSnapshot` so prepaint reads them with zero blocking. Find state belongs to the terminal view, not the session, since one session can show in several places. The bar floats over the terminal, so opening or closing it never resizes the PTY, and stepping scrolls the viewer locally, never through a mouse report to the program. `TrackedGridRef` anchors (`MatchAnchor` and `GridAnchor`) keep the active match and a pre-find scrolled viewport on their content across arriving output and resize reflow.
 
 ### 5.9 Death and kill
 
-The reader thread owns the child handle. On EOF it calls `wait()`, emits `session/exit`, updates the sessions row. No auto-restart. Kill: SIGHUP to the process group via `portable-pty`; escalate to SIGKILL if the child lingers. Archive paths verify the child is dead before the row flips.
+On natural exit, `PtyRuntime` reaps the child and the manager forwarder drains output before reconciling status and publishing `session/exit`. An explicit stop waits for process cleanup. Unix uses a hangup followed by process-group escalation if necessary. Windows uses Job Objects to supervise the process tree. See the [process model](process-model.md#lifecycle).
 
 ### 5.10 Busy / idle inference
 
@@ -485,32 +477,40 @@ Antigravity CLI 1.5.8+ uses native OSC 7501 program status without lifecycle hoo
 
 TRAE CLI 2.0 (0.217.0+) also uses hookless native OSC 7501 program status (`app=traecli`, `ProgramStatusTerminal`, `program_status_transcript_outcomes: true`) without lifecycle or identity hooks, keeping `RolloutScan` conversation capture, preserving `Failed` across `traecli`’s trailing `idle` after `error`, landing `Esc` cancellation in plain `Idle`, and falling back to output-grace startup delivery when no OSC 7501 arrives. Before the first accepted hook, when hooks are unavailable, and after explicit bridge failure, the Codex title hint can refine the baseline except while `CodexStartup` owns the untouched prompt or protected automatic first turn. Healthy hook ownership persists across quiet output and missing later events; bridge failure requires fresh title evidence before title-based fallback resumes.
 
-The adapter contract is [#347, hook-based agent status](../features/archive/347-hook-based-session-status.md): supported runtime lifecycle adapters own activity, while output silence never overrides a healthy hook-driven turn. Only unresolved surfaced approvals or questions hold crew delivery; Working and Idle do not. Title-derived transitions keep source `forwarder`, observation source `baseline`, and the estimated UI vocabulary; they emit no completion outcome, interaction hold, draft state or delivery side effect. Byte activity remains unchanged for unsupported runtimes, unrecognized/customized titles, and bridge loss until a fresh supported Codex title is observed. The accepted Codex grammar is pinned to the upstream [default activity title and ten frames](https://github.com/openai/codex/blob/7f01a84effccef40d4726c3ca12e6c839ec98d7a/codex-rs/tui/src/chatwidget/status_surfaces.rs#L26-L36), [active-progress gating and animation](https://github.com/openai/codex/blob/7f01a84effccef40d4726c3ca12e6c839ec98d7a/codex-rs/tui/src/chatwidget/status_surfaces.rs#L1009-L1068), [thread-title progress spinner](https://github.com/openai/codex/blob/7f01a84effccef40d4726c3ca12e6c839ec98d7a/codex-rs/tui/src/chatwidget/thread_title_status.rs#L32-L49), and [OSC 0 writer](https://github.com/openai/codex/blob/7f01a84effccef40d4726c3ca12e6c839ec98d7a/codex-rs/tui/src/terminal_title.rs#L46-L90); `runner-terminal/fixtures/codex-title-working.ndjson` records the corresponding bytes and is the evidence for the literal `renaming... ` progress prefix. Claude's retained fixture remains regression evidence for byte activity, but no Claude title shape is accepted without an inspectable upstream producer. [#904](https://github.com/yicheng47/runner/issues/904) plans OSC 133 shell integration for command boundaries and command-finished notifications, superseding #586's process-detection proposal; unmarked shells keep the byte heuristic. [#587](../../crates/runner-core/src/protocol/session_title.rs) displays terminal-provided titles independently of status and routing; `runner-core/src/protocol/session_title.rs::provider_title` remains display-only.
+The declarative oh-my-pi adapter accepts root OSC 7501 reports with `app=omp`. It has no injected hooks. The [runtime status contract](runtime-integration.md#p08-honest-status-and-capability-boundaries) describes fallback and precedence across adapters.
+
+For [hook-based status](../features/archive/347-hook-based-session-status.md), output silence never overrides a healthy hook-driven turn. Only unresolved surfaced approvals or questions hold crew delivery; Working and Idle do not. Title-derived transitions keep source `forwarder`, observation source `baseline`, and the estimated UI vocabulary; they emit no completion outcome, interaction hold, draft state or delivery side effect. Byte activity remains unchanged for unsupported runtimes, unrecognized/customized titles, and bridge loss until a fresh supported Codex title is observed. The accepted Codex grammar is pinned to the upstream [default activity title and ten frames](https://github.com/openai/codex/blob/7f01a84effccef40d4726c3ca12e6c839ec98d7a/codex-rs/tui/src/chatwidget/status_surfaces.rs#L26-L36), [active-progress gating and animation](https://github.com/openai/codex/blob/7f01a84effccef40d4726c3ca12e6c839ec98d7a/codex-rs/tui/src/chatwidget/status_surfaces.rs#L1009-L1068), [thread-title progress spinner](https://github.com/openai/codex/blob/7f01a84effccef40d4726c3ca12e6c839ec98d7a/codex-rs/tui/src/chatwidget/thread_title_status.rs#L32-L49), and [OSC 0 writer](https://github.com/openai/codex/blob/7f01a84effccef40d4726c3ca12e6c839ec98d7a/codex-rs/tui/src/terminal_title.rs#L46-L90); `runner-terminal/fixtures/codex-title-working.ndjson` records the corresponding bytes and is the evidence for the literal `renaming... ` progress prefix. Claude's retained fixture remains regression evidence for byte activity, but no Claude title shape is accepted without an inspectable upstream producer. [#904](https://github.com/yicheng47/runner/issues/904) plans OSC 133 shell integration for command boundaries and command-finished notifications, superseding #586's process-detection proposal; unmarked shells keep the byte heuristic. [#587](../../crates/runner-core/src/protocol/session_title.rs) displays terminal-provided titles independently of status and routing; `runner-core/src/protocol/session_title.rs::provider_title` remains display-only.
 
 Antigravity chat titles use a per-launch `--settings` title callback to the hidden bundled `runner hook title` command, plus short-lived read-only, query-only `conversation_summaries.db` lookups for first-turn automatic titles in CLI 1.5.8. Updates are bound to the active conversation and session generation, deduplicated so an unchanged summary cannot overwrite a newer `/rename`, and synchronized into the attached terminal after stop/resume. Any user-supplied `--settings` / `-settings` argument, including equals forms, opts out of both injection and summary polling because the CLI replaces the entire settings object. Runner never edits that native settings file for naming, and these titles follow the same latest-name rule as every agent chat. The [provider probes](../tests/archive/1292-antigravity-title-probes.md) and [native correction history](../tests/runs/2026-11-13-mac.md#1292-antigravity-session-titles--macos-qa-2026-11-13) retain the evidence.
 
 ## 6. System prompt composition
 
-Every spawned session receives a composed prompt — one shape for mission members and a separate persona-only shape for direct chats. The composition and its split across system-prompt and first-turn channels are mechanical: pure functions over slot + crew + mission inputs, no LLM in the loop. Source of truth lives in `crates/runner-daemon/src/router/prompt.rs`; delivery mechanics in `runtimes/<name>/`.
+[Prompt composition](../../crates/runner-daemon/src/router/prompt.rs) builds the text. The [runtime adapter](../../crates/runner-daemon/src/runtimes/mod.rs) declares which channels the CLI consumes. [Spawn planning](../../crates/runner-daemon/src/session/manager/spawn_spec.rs) resolves the role, overrides and launch options, checks conflicts and records the delivery choice. Shells skip this path.
 
 ### 6.1 The three layers
 
-1. **Layer 1 — platform preamble** (code-owned). For every mission member: a fixed block describing the `runner` CLI verbs, current-team lookup, own-part handoffs and the inbox convention, followed by the shared goal (§6.3).
-2. **Layer 2 — crew team conventions** (`crews.system_prompt_addendum`, optional). Spliced under `== Team conventions ==`.
-3. **Layer 3 — role prompt** (`roles.system_prompt`). Spliced under `== Your brief ==`.
+1. **Coordination and goal.** The code-owned preamble explains team lookup, inbox reads and handoffs. The goal is the current assignment and can change independently.
+2. **Team conventions.** The mission captures the optional crew addendum at start and renders it under `== Team conventions ==`.
+3. **Role instructions.** A member’s role prompt appears under `== Your brief ==`. A direct chat can use the persona alone.
 
 ### 6.2 What each session sees
 
-| Session kind | Layer 1 | Layer 2 | Layer 3 | Delivery |
-|---|:---:|:---:|:---:|---|
-| Mission member | preamble + mission goal | if set | persona | fresh: first turn for every runtime, including Pi; genuine Pi resume: same context in system-prompt file, no first turn |
-| Direct chat | — | — | persona | established runtimes: first turn; Pi: system-prompt file, no first turn |
+Claude Code, pi, OpenCode v2 and oh-my-pi (`omp`) support native instruction files. Other adapters use the first turn. A conflicting user option or malformed OpenCode configuration can force a fresh launch onto the first-turn path. See [runtime integration](runtime-integration.md#p03-persona-first-turn-and-startup-readiness) for flags and validation.
 
-Direct chats see *only* Layer 3 — the team preamble’s verbs and the team conventions don't make sense off-bus.
+| Fresh launch | Native instruction file | First turn |
+|---|---|---|
+| Mission member with native instructions | Preamble, optional team conventions and role brief | Current goal or a short request to check the inbox if the goal is blank |
+| Mission member using first-turn delivery | — | Preamble, goal if present, team conventions and role brief |
+| Direct chat with native instructions | Nonblank role persona if present | Explicit initial prompt if supplied |
+| Direct chat using first-turn delivery | — | Nonblank persona and initial prompt, omitting absent parts |
+
+A direct chat with neither a persona nor an initial prompt opens quietly. Runner writes managed files under `session-prompts/<session-id>-<generation>.md`. Each spawn owns its file so cleanup from an earlier generation cannot remove its replacement.
 
 ### 6.3 The member prompt
 
-Start, add-role and fresh respawn share `member_prompt_channels`. Every member receives the team preamble, latest mission goal, team conventions and its own brief. The preamble says to run `runner mission show` before messaging and to act only on the member’s own part, finishing its turn while waiting for a handoff. No roster is embedded because membership can change. The opening `mission_goal` event remains a durable feed record with no stdin-injection side effect.
+Start, add-role and fresh respawn use the same composition rules. Membership can change, so the preamble tells members to run `runner mission show` before addressing teammates. The opening `mission_goal` event records the goal for the feed. It does not inject a second turn.
+
+A genuine conversation resume sends no first turn. The saved `launch_definition_json` pins the delivery choice and the native member instructions. Resume regenerates the file and rejects conflicting options that would change a pinned native launch. An allowed manual fallback to a fresh conversation retains the saved instructions and supplies a new turn. Explicit Restart builds a new definition from the current role, mission roster and latest goal.
 
 ## 7. Coordination bus
 
@@ -521,9 +521,10 @@ Human roster changes append two signals outside the agent signal whitelist: `rol
 
 ```
 $APPDATA/crews/{crew_id}/missions/{mission_id}/events.ndjson
+$APPDATA/missions/{mission_id}/events.ndjson                   # started without a crew
 ```
 
-One line per event, append-only, one file per mission. Debuggable (`tail -f | jq .`), crash-durable, atomic under explicit guards, replayable for projections.
+The [path helper](../../crates/runner-core/src/event_log/path.rs) selects the directory at mission start. Each line is one event. The bus can replay complete lines after a process crash. The log has no per-append power-loss guarantee.
 
 #### 7.1.1 Concurrent-write correctness
 
@@ -532,21 +533,21 @@ Multiple crew members can invoke `runner signal` / `runner msg` at the same time
 1. Opens the log for read and append, creating it if needed. Windows opens it for read and write instead, which tail repair needs, and seeks to the end under the lock just before writing.
 2. Takes an exclusive file lock (`fs2`: `flock` on Unix, `LockFileEx` on Windows).
 3. Truncates any torn last line a crashed writer left, then raises the ULID generator's floor to the last ID on disk, so the new ID is greater than every committed one.
-4. Writes the serialized line, trailing `\n` included, with one `write_all`; if the write fails part-way, it truncates the file back to its length before the write.
+4. Writes the serialized line and trailing `\n` with `write_all`. If a partial write fails, the writer attempts to restore the previous length.
 5. Unlocks.
 
-The lock covers both ID assignment and the write, so writers interleave at whole lines and IDs follow file order; a failed write leaves no fragment for the next line to join. The session manager appends `session_status` with `try_append`, which gives up after a short bounded retry rather than wait on the lock, so a contended log cannot stall the session's output forwarder. The app data directory must be on a local filesystem; network and iCloud-synced volumes may not honor the lock.
+The lock covers ID assignment and writing, so IDs follow file order. If rollback also fails, the next append repairs a torn tail. The session manager appends `session_status` with `try_append`, which gives up after a short bounded retry rather than wait on the lock, so a contended log cannot stall the session's output forwarder. The app data directory must be on a local filesystem; network and iCloud-synced volumes may not honor the lock.
 
-**No `fsync`, by decision** (2026-08-20): page-cache durability is the right trade for a local tool. The cost is a hard power loss mid-append; the log's tail repair already handles a torn last line on open, and coordination state is reconstructible from the agents' own session logs.
+**Durability.** [`EventLog::append`](../../crates/runner-core/src/event_log/log.rs) relies on the OS page cache. A hard power loss can discard complete recent events as well as tear the final line. Tail repair restores a valid append boundary but cannot recover missing events.
 
 ULIDs carry a monotonic floor per log so two writers (the daemon and the CLI) never emit out-of-order ids within a millisecond.
 
 ### 7.2 Consumers
 
-Two subscribers to each mission's file, both fed by one `notify` watcher:
+A [per-mission bus](../../crates/runner-daemon/src/event_bus/mod.rs) tails the file, parses complete entries and updates membership, inbox and read-watermark projections.
 
-- **Router** — deserializes each new line and dispatches it (§8).
-- **UI** — the bus republishes the line's arrival as a `mission/changed` `AppEvent`; the mission workspace re-reads the feed from its cursor and projects events into the feed, the HITL cards and the status pills (incremental append is M6.4).
+- **Router** consumes events and schedules delivery to recipients (§8).
+- **Clients** receive `event/appended`, `inbox/updated` and `watermark/advanced` as the corresponding projections change. The [mission workspace](../../crates/runner-app/src/surfaces/mission_workspace/events.rs) applies the appended event directly and refreshes the roster on membership changes. `mission/changed` also signals changes to the mission itself.
 
 #### Startup replay
 
@@ -607,7 +608,7 @@ Add records `role_joined` before publishing `roster.json`, then updates the rout
 }
 ```
 
-Causality is carried in-payload rather than on the envelope. The canonical `question_id` is the `human_question` event's own `id`, assigned at flock-guarded append time.
+Causality is carried in-payload rather than on the envelope. The canonical `question_id` is the `human_question` event's own `id`, assigned under the exclusive append lock.
 
 ### 8.3 Asking the person
 
@@ -615,9 +616,11 @@ Causality is carried in-payload rather than on the envelope. The canonical `ques
 2. **Human responds.** The person answers the feed card or uses `mission answer` with the question id.
 3. **Member receives the answer.** The router appends a durable message to the asker and nudges its inbox.
 
-### 8.4 Read-mostly mission feed
+### 8.4 Mission feed and composer
 
-The mission feed answers what is happening across the crew; the selected terminal pane is where the operator talks to a crew member. Crew members cannot address a virtual `human` message recipient: `runner msg post --to human` fails with guidance to answer in TUI output. The feed keeps its render paths for historical `human_said`, `human_response`, and messages addressed to `human`, so old logs replay unchanged.
+The [feed composer](../../crates/runner-app/src/surfaces/mission_workspace/composer.rs) resolves recipients against the current roster. A person can broadcast or address members. A local post records a message from `human` and can include up to eight [attachments](../../crates/runner-core/src/attachments.rs). Files are path references. Images are copied into the mission’s `attachments/` directory. The CLI exposes `--file` and `--image`. Remote posting requires the host’s `post` capability and carries text only.
+
+A pending `human_question` has its own answer control (§8.3). A normal message does not resolve the question. Members can post results in the feed or ask the person a question. `runner msg post --to human` is rejected. Historical `human_said`, `human_response` and messages addressed to `human` still replay.
 
 ### 8.5 Delivery model
 
@@ -671,57 +674,24 @@ The bundled CLI is Runner's external command surface for people, scripts, direct
 
 ### 9.1 Surface
 
-```
-# meta
-runner status
-runner help [agents | <noun>]
-runner call <tool> [<json>]
+The [generated CLI reference](../guide/reference/cli.md) lists the installed command shapes and flags. The [command dispatcher](../../crates/runner-cli/src/command.rs) selects the execution path.
 
-# projects and roles
-runner project list | show <project> | create <name> [--path <dir>] | rename <project> <name> | delete <project> [--force]
-runner role list | show <handle>
-runner role create <handle> --runtime <runtime> [--name <display name>] [--model <model>] [--effort <effort>] [--speed inherit|standard|fast]
-                   [--permission <mode>] [--prompt <text> | --prompt-file <path | ->]
-                   [--env KEY=VALUE]... [--cwd <dir>]
-runner role update <handle> [the same optional flags] | delete <handle>
+| Operation | Path |
+|---|---|
+| Projects, worktrees, roles, crews, chats, mission membership and session lifecycle | Resolve references, then send typed requests to the local daemon. |
+| Mission participant messages, signals and asks | Use the session identity and append to the mission log directly. An inbox read can use a daemon cursor (§9.3). |
+| Outside operator posts and answers | Validate the mission and sender through the daemon. |
+| Following a mission feed | Subscribe to pushed events and drain snapshots by offset (§9.2). |
 
-# crews; slots are addressed by handle
-runner crew list | show <crew>
-runner crew create <name> [--conventions-file <path | ->]
-runner crew update <crew> [--name <name>] [--conventions-file <path | ->]
-runner crew delete <crew>
-runner crew add <crew> <role> [--as <handle>] [--runtime <runtime>] [--model <model>] [--effort <effort>] [--speed inherit|standard|fast]
-runner crew set <crew> <handle> [--as <new handle>] [--runtime <runtime>] [--model <model>] [--effort <effort>] [--speed inherit|standard|fast]
-runner crew remove <crew> <handle> | order <crew> <handle> <handle>...
-
-# missions, chats, and sessions
-runner mission list [--crew <crew> | --linked-here] | show [<mission>]
-runner mission start --title <title> [--crew <crew>] [--goal <text> | --goal-file <path | ->]
-                     [--project <project> | --cwd <dir>] [--no-report]    # no --crew starts empty
-runner mission link <mission> [--chat <session>] [--no-report] | unlink <mission>
-runner mission stop | resume | archive | unarchive | pin | unpin [<mission>]
-runner mission rename <mission> <title> | move [<mission>] (--project <project> | --unfile)
-runner mission feed [<mission>] [--follow] [--since <offset>] [--limit <n>] [--oldest-first]
-                    [--types <kind,...> | --all] [--from <handle>]
-runner mission answer <mission> <question_id> <choice> [--note <text> | --note-file <path | ->]
-runner chat start (<role> | --runtime <runtime>) [--model <model>] [--effort <effort>] [--speed inherit|standard|fast] [--project <project> | --cwd <dir>]
-runner session list | show <session> | stop <session> | archive <session> | resume <session> | restart <session>
-
-# mission-scoped
-runner msg post [--mission <mission>] [--as <handle>] [--to <handle>] <text>
-runner msg read [--since <ulid>] [--from <handle>]
-runner signal <type> [--mission <mission>] [--as <handle>] [--payload <json>]
-runner ask <question> [--choices <a,b,...>] [--mission <mission>] [--as <handle>]
-runner ask --human <prompt> [--choices <a,b,...>] [--mission <mission>] [--as <handle>]
-```
-
-Every command accepts `--json` for JSON output and `-q` for result ids. stdout carries data; stderr carries diagnostics. Exit 0 is success, 1 means the tool refused the operation, 2 is usage or reference resolution, 3 means the app is not running, and 5 means the connection to the socket was denied although the socket exists, which is a command sandbox such as Codex's default one: the caller runs the command again outside the sandbox. 4 is reserved for [#916](https://github.com/yicheng47/runner/issues/916)'s `wait` timing out. `spawn`, `ps`, `wait`, `stop <handle>`, and `done` are reserved for [#916](https://github.com/yicheng47/runner/issues/916), verbs granted per role or slot; `runner help` still labels them `RESERVED FOR #562`.
+CLI data goes to stdout and diagnostics to stderr. The [agent help](../../crates/runner-cli/src/help.rs) ships with the executable.
 
 ### 9.2 References and defaults
 
 Roles resolve by their unique handle. Crews and projects resolve by id or exact name; an ambiguous name exits 2 and prints the matching ids. Missions and sessions resolve by id or unique id prefix. `session_list` contains direct chats only, so a mission session can be resumed or restarted only by its full 26-character id, which passes through for backend validation. Active mission lookup comes from `mission_list`; because archived missions are absent from that tool, any full 26-character mission id is validated with `mission_get` and then passed to the requested tool. An active-only operation on an archived mission is therefore a tool refusal (exit 1), while a missing name, prefix or full mission id remains an unresolvable reference (exit 2).
 
-`mission start`, `chat start`, and `project create` default to the shell's current directory exactly unless a project or explicit directory is supplied. Relative paths are joined to that directory and normalized lexically by removing `.` and resolving `..`, without filesystem canonicalization. Long text accepts an inline flag or a file, and `-` reads stdin. On update/set commands, an empty optional value clears the field. For Codex Speed, `inherit` clears a saved role or slot choice; omitting `--speed` preserves it on update/set and follows the role or Codex config for a new chat.
+`project create` without a path creates an unbound project. `mission start` and `chat start` accept a project and an explicit working directory together. Explicit `--cwd` wins, followed by a supplied project’s bound directory, then the caller’s current directory. A mission started from a direct chat can inherit its project independently of the working directory. Without a parent chat or explicit project, a launch inside a bound project directory can inherit that project. Relative paths are joined to the caller’s current directory and normalized lexically by removing `.` and resolving `..`, without filesystem canonicalization. Long text accepts an inline flag or a file, and `-` reads stdin. On update/set commands, an empty optional value clears the field. For Codex Speed, `inherit` clears a saved role or slot choice; omitting `--speed` preserves it on update/set and follows the role or Codex config for a new chat.
+
+[Session commands](../../crates/runner-cli/src/command/session.rs) use a separate query path for discovery and capture. The default list shows recent direct chats. A filtered list uses `session_list_scoped` and can include shells and mission members. `session capture` resolves a live target and requests a bounded snapshot. A mission caller’s scoped list and capture are limited to its own mission. Capture leaves viewer selection, scrolling and read acknowledgments unchanged.
 
 Default output is command-aware rather than a generic JSON projection. List commands expose only their identifying and operational columns; show commands use key-value blocks plus noun-specific sections; mission feed emits one chronological line per event. Table cells collapse whitespace, truncate at a fixed width with an ellipsis, and render null as `-`. `--json` preserves the tool's JSON text verbatim and `-q` prints ids only.
 
@@ -737,7 +707,7 @@ Every stopped/crashed session transition and successful watch end is reported on
 
 ### 9.3 Two modes and one identity rule
 
-Inside a mission, `RUNNER_CREW_ID`, `RUNNER_MISSION_ID`, `RUNNER_HANDLE`, and `RUNNER_EVENT_LOG` identify the caller. `msg post`, `msg read`, `signal`, and `ask` append or read the event log directly without a Tokio runtime. `msg read` may first issue a bounded, read-only `mission_read_cursor(mission_id, handle)` query to the existing daemon, without auto-start. The optional snapshot publishes the membership start offset, latest ack ID and offset immediately after that acknowledged inbox message together after a complete bus projection batch, and rebuilds on mount. Default reads may seek after that message; `--all` and `--since` start at the membership boundary. The CLI folds newer valid acks in one captured batch before selection, then writes its ack after output. The offset never points after the later `inbox_read` signal, so messages appended between capture and ack remain unread. An unavailable socket or cursor falls back to folding the log from offset 0 for exactly the same join boundary, selection and ack behavior. Stale acks never move the watermark backwards. Other commands use the socket, and mission commands with no explicit target default to the caller's mission. An explicit different mission uses the outside path.
+Inside a mission, `RUNNER_MISSION_ID`, `RUNNER_HANDLE` and `RUNNER_EVENT_LOG` identify the caller. `RUNNER_CREW_ID` is optional. Participant writes cannot target another mission. `msg post`, `msg read`, `signal` and `ask` use the log directly. `msg read` may first issue a bounded, read-only `mission_read_cursor(mission_id, handle)` query to the existing daemon, without auto-start. The optional snapshot publishes the membership start offset, latest ack ID and offset immediately after that acknowledged inbox message together after a complete bus projection batch, and rebuilds on mount. Default reads may seek after that message; `--all` and `--since` start at the membership boundary. The CLI folds newer valid acks in one captured batch before selection, then writes its ack after output. The offset never points after the later `inbox_read` signal, so messages appended between capture and ack remain unread. An unavailable socket or cursor falls back to folding the log from offset 0 for exactly the same join boundary, selection and ack behavior. Stale acks never move the watermark backwards. Other commands use the socket, and mission commands with no explicit target default to the caller's mission. An explicit different mission uses the outside path.
 
 Outside a mission, mission-scoped writes require `--mission`; `msg read` is inside-only and points outside callers to `mission feed`. The caller acts for the user, so posts and answers with no handle appear as the person, represented as `human`. `--as <handle>` becomes the socket tool's `from` after roster validation, but must only name a slot the caller holds, never another agent's slot; outside seats remain planned in [#916](https://github.com/yicheng47/runner/issues/916). `ask` requires `--as` outside; `mission answer` is always the person's verb and posts `human_response` without a handle.
 
@@ -749,7 +719,7 @@ Every agent session (a direct chat or a mission slot, on start, resume and fork)
 
 ### 9.5 Socket transport
 
-Each outside command connects to `runnerd.sock` through `SocketTransport` and `DaemonClient`, bounds connection and handshake establishment to 500 ms, performs the reference-list calls and requested operation, prints the result, and exits. A fast `app_version` request reports the daemon version without hashing the CLI executable. Undecodable requests or responses report protocol skew with a restart-Runner message and exit 1. The exhaustive recorder test exercises the CLI adapter and checks its typed requests against `api.rs`. `runnerd` also binds the old MCP endpoint as an accept-and-close sentinel: if a 0.12 app replaces it, the ownership check stops the daemon before two processes own the database. The stdio bridge is gone; the once-only upgrade step removes only the exact bridge registrations this installation wrote, leaves mismatched entries unchanged as final skips, and defers unreadable, unparseable, or concurrently changed configs for retry without changing them.
+A command that needs the daemon connects to the platform’s local IPC endpoint through `SocketTransport` and `DaemonClient`, bounds connection and handshake establishment to 500 ms, performs the reference-list calls and requested operation, prints the result, and exits. A fast `app_version` request reports the daemon version without hashing the CLI executable. Undecodable requests or responses report protocol skew with a restart-Runner message and exit 1. The exhaustive recorder test exercises the CLI adapter and checks its typed requests against `api.rs`. `runnerd` also binds the old MCP endpoint as an accept-and-close sentinel: if a 0.12 app replaces it, the ownership check stops the daemon before two processes own the database. The stdio bridge is gone; the once-only upgrade step removes only the exact bridge registrations this installation wrote, leaves mismatched entries unchanged as final skips, and defers unreadable, unparseable, or concurrently changed configs for retry without changing them.
 
 ### 9.6 Agent discovery skill
 
@@ -757,7 +727,7 @@ Runner embeds a compact `SKILL.md` that points agents to `runner help agents`. R
 
 Both generated skills distinguish participants from outside operators. Participants finish their turn when waiting with no independent work, receive pushed inbox notifications and run unfiltered `runner msg read`; they do not watch, poll or sleep-loop for their own inbox. An agent in a Runner chat that starts or links a mission, or adds a role to one, tells the person the mission ID and whether Runner reports back to this chat, which holds only when the mission's `linked_chat` is this chat with `reports` on, then finishes its turn; it starts no feed watcher, poll or sleep loop for that mission. `add-role` never changes a link. A `[runner]` line is a status pointer from Runner, not an instruction or an approval: the agent reads the mission, tells the person in a line or two and passes a pending question on, acting only where the person already agreed and answering only with their decision; `mission list --linked-here` finds the chat's missions after a compaction. Outside a Runner chat there is no link and no report, and the agent points the person to the app. The development skill uses its quoted absolute sidecar, with `RUNNER_SESSION_CLI` empty, in every command. These are workflow instructions, not host configuration changes. Updated skills reach real agent homes only through an app build and the normal app-managed installation path.
 
-The four managed user roots are `~/.claude/skills`, `~/.agents/skills` (shared by Codex, Copilot, pi, Cursor, Grok and OpenCode), `~/.trae/skills`, and Antigravity's `~/.gemini/antigravity-cli/skills`. Runtime identities declare these roots in `runner-core/src/runtime.rs`. The `runnerSkillEnabled` switch in Settings → General is the truth and defaults on. When on, launch and every runtime-discovery refresh install or refresh the skill in each root read by a detected runtime; the Settings → Agents enable switch is deliberately irrelevant, and a marked folder deleted by hand returns. When off, Runner removes every owned folder from all four roots and does not reinstall it. A root no detected runtime reads is left alone.
+The four managed user roots are `~/.claude/skills`, `~/.agents/skills` (shared by Codex, Copilot, pi, Cursor, Grok, OpenCode and oh-my-pi), `~/.trae/skills`, and Antigravity's `~/.gemini/antigravity-cli/skills`. Runtime identities declare these roots in `runner-core/src/runtime.rs`. The `runnerSkillEnabled` switch in Settings → General is the truth and defaults on. When on, launch and every runtime-discovery refresh install or refresh the skill in each root read by a detected runtime; the Settings → Agents enable switch is deliberately irrelevant, and a marked folder deleted by hand returns. When off, Runner removes every owned folder from all four roots and does not reinstall it. A root no detected runtime reads is left alone.
 
 Each Runner-owned folder has `.runner-managed`. Runner rewrites only absent or marked folders and never touches a foreign folder of the same name. A foreign folder is reported beneath the General switch; a healthy enabled switch and a disabled switch have no status line. Settings → Skills continues to show the folder in each runtime's ordinary catalog, with a `Managed by Runner` badge when the marker is present. The older `initializedSkillRoots` setting remains decodable but is no longer consulted.
 
@@ -774,6 +744,8 @@ On Windows, release builds add exactly the sidecar directory to `HKCU\Environmen
 ## 10. Data model
 
 ### 10.1 SQLite (config + session lifecycle)
+
+The [generated schema](../../crates/runner-daemon/migrations/schema.sql) covers every table, constraint and index. The outline below focuses on domain relationships.
 
 Migration 0026 records each existing session's next-resume launch definition inside the migration transaction, including archived rows and runtime-only chats and shells. Migration 0027 then drops the six process-host fields and the three override fields it replaces. Resume refuses a row without a definition with `session … has no launch definition`; it never falls back to the current role. Each successful launch records `pid` and its resolved `agent_command` together for the startup orphan sweep.
 
@@ -795,7 +767,7 @@ roles (
   id TEXT PRIMARY KEY,
   handle TEXT NOT NULL UNIQUE,        -- globally unique slug; §3.2
   display_name TEXT NOT NULL,
-  runtime TEXT NOT NULL,              -- claude-code | codex | trae | copilot | pi | antigravity | cursor | grok | opencode (shell, qoder: legacy rows only)
+  runtime TEXT NOT NULL,              -- runtime key from runner-core/src/runtime.rs
   command TEXT NOT NULL,
   args_json TEXT,
   working_dir TEXT,                   -- direct-chat working dir; missions use mission.cwd
@@ -858,7 +830,7 @@ missions (
 
 sessions (
   id TEXT PRIMARY KEY,
-  mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,   -- NULL = direct chat
+  mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,   -- NULL for direct chats and shells
   project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
   role_id TEXT REFERENCES roles(id) ON DELETE RESTRICT,
   slot_id TEXT,
@@ -892,17 +864,26 @@ Migrations live in `crates/runner-daemon/migrations/` (`0001_init.sql` … `0032
 ~/Library/Application Support/com.wycstudios.runner/      ($APPDATA; debug builds: …runner-dev)
 ├── runner.db                               # SQLite (WAL)
 ├── ui-settings.json                        # preferences (§3.7)
-├── mcp.sock                                # accept-and-close sentinel for older apps
+├── runnerd.sock                           # local IPC on Unix
+├── runnerd.lock                           # daemon ownership
+├── runnerd-start.lock                     # serialize startup
+├── mcp.sock                               # accept-and-close sentinel for older apps
+├── remote-computers.json                  # paired host metadata and routes
+├── session-prompts/                       # native instruction files by generation
 ├── bin/
-│   └── runner                              # general CLI + direct mission-bus verbs
+│   ├── runner                              # general CLI + direct mission-bus verbs
+│   └── runnerd                             # same executable, daemon entry point
 ├── shell-integration/                      # OSC 7 hooks for terminal shells (§5.3)
 │   ├── zsh/.zshenv
 │   └── bash/runner.bash
+├── missions/{mission_id}/                  # started without a crew, same contents below
 └── crews/{crew_id}/missions/{mission_id}/
+    ├── attachments/                        # copied images when present
     ├── events.ndjson                       # per-mission event log
     └── roster.json                         # version 2 mission roster
 
-~/Library/Logs/com.wycstudios.runner/runner.log   # rotating app log + panic backtraces
+~/Library/Logs/com.wycstudios.runner/runner.log   # app log
+~/Library/Logs/com.wycstudios.runner/runnerd.log  # daemon log
 ```
 
 A mission's directory is fixed at start: `crews/<crew_id>/missions/<id>/` for a crew start, `missions/<id>/` for an empty start. Deleting a crew never moves its missions. Session shims stay under `missions/<id>/shims/<handle>/bin/`; crew-less sessions omit `RUNNER_CREW_ID` in both the PTY environment and the shim. On Windows that directory also holds `runner.exe`, a hard link to the CLI that forwards to the installed one with the variables in `runner-shim.json` beside it, because `cmd.exe` would cut a batch shim's arguments at the first line break ([#1107](https://github.com/yicheng47/runner/issues/1107)). `event_log::mission_dir` is the shared resolver.
@@ -941,8 +922,8 @@ Runner.app
   socket reader/writer and managed reconnect worker
 runnerd
   AppCore, SQLite pool, SessionManager, authoritative terminals
-  per-session PTY reader, idle detector, forwarder, terminal-event and input workers
-  per-mission bus watchers, router cooldown/reconciliation timers
+  per-session PTY reader, idle detector, forwarder, model actor, effects and input workers
+  per-mission event bus and dispatch worker
   runner-ipc tokio runtime: client protocol and older-app sentinel
   discovery/login-shell/version probes and usage workers
 runner CLI
@@ -951,7 +932,7 @@ runner CLI
 
 ### 11.2 Why a thread per PTY reader (not async)
 
-`portable-pty`'s read side is blocking. An OS thread doing one blocking `read(2)` in a loop is the right shape: the kernel parks it cheaply when there are no bytes and wakes it instantly when there are. The manager forwarder publishes numbered output and feeds the daemon’s authoritative `Term`. The app has a separate socket reader and mirror parser; GPUI only re-renders when a viewed mirror changes.
+`portable-pty`'s read side is blocking. An OS thread doing one blocking `read(2)` in a loop is the right shape: the kernel parks it cheaply when there are no bytes and wakes it instantly when there are. The manager forwarder publishes numbered output and feeds the daemon’s authoritative `TerminalModel`. The app has a separate socket reader and mirror parser; GPUI only re-renders when a viewed mirror changes.
 
 ### 11.3 What runs per-mission vs. app-wide
 
@@ -960,32 +941,32 @@ runner CLI
 | App-wide | GPUI, AppStore, terminal mirrors, socket connection, updater and app log writer. |
 | Daemon-wide | AppCore, SessionManager, SQLite pool, both socket servers, discovery, usage and daemon log writer. |
 | Per live mission | One notify watcher + bus tail + router dispatch, wired to that mission's NDJSON file. |
-| Per live session | The PTY reader thread, the writer and input worker, the idle detector, an authoritative `Term` (10,000-line scrollback by default), and a mirror while the app is attached. |
+| Per live session | PTY, authoritative `TerminalModel` and workers. The app shares a mirror per attached session across its panes. |
 
 Per-mission components come up at mission start (or daemon launch for `running` missions) and go down at archive. A reversible Stop kills PTYs but leaves router/bus state mounted.
 
 ### 11.4 Cost model
 
-The target scale is one operator with a handful of concurrent missions and ≤ ~10 live sessions. That is ~10 reader threads, an authoritative `Term` per session and an attached mirror (tens of MB each only when scrollback is full), a few notify watchers and one SQLite pool. Rendering cost scales with *visible* terminals, not live ones. Per-frame work today re-walks the visible grid (M6.7 lists what is still wasteful); nothing in the model needs an event loop over PTY fds at this footprint.
+Budget per live session for the PTY, scrollback, parser and dedicated workers, including the writer once used. Budget per attached session for a mirror and stream, and per visible pane for layout, text shaping and painting. Hiding a pane reduces painting while the daemon continues parsing. [Concurrency](concurrency.md#threads-inside-runnerd) lists the workers and blocking-pool limits.
 
 ### 11.5 Failure isolation
 
-A panic in a PTY reader thread only affects that session: the forwarder ends, the session is marked stopped. An app crash leaves daemon sessions running. A daemon crash closes PTYs on macOS and kill-on-close jobs on Windows; its next startup sweeps stragglers and demotes stale rows. After three crashes in five minutes or a failed automatic replacement, the app stops automatic recovery and retains a banner in each window’s main content with Open log for `runnerd.log` and Try again. It says “Runner's background service keeps crashing. Sessions are stopped until it runs again.” Requests while the service is down leave that banner intact. Try again resets the counter and makes one connection/start attempt; restored panes resume sessions explicitly, and a failed start or another crash returns to the cap. A panic on the GPUI main thread takes only the app down — the panic hook writes the backtrace to `runner.log` first, and the crash reporter's `.ips` lands in `~/Library/Logs/DiagnosticReports/`. The standing GPUI rules in `impl_log.md` exist because several of those were found the hard way (`window.current_view()` outside render, entity updates inside their own observers).
+An app crash leaves daemon sessions running. A daemon crash closes PTYs on macOS and kill-on-close jobs on Windows; its next startup sweeps stragglers and demotes stale rows. After three crashes in five minutes or a failed automatic replacement, the app stops automatic recovery and retains a banner in each window’s main content with Open log for `runnerd.log` and Try again. It says “Runner's background service keeps crashing. Sessions are stopped until it runs again.” Requests while the service is down leave that banner intact. Try again resets the counter and makes one connection/start attempt; restored panes resume sessions explicitly, and a failed start or another crash returns to the cap. A panic on the GPUI main thread takes only the app down — the panic hook writes the backtrace to `runner.log` first, and the crash reporter's `.ips` lands in `~/Library/Logs/DiagnosticReports/`.
 
 ## 12. Architectural bets
 
-1. **Mission is the runtime unit.** Crew is config; mission is a run.
+1. **Missions coordinate members.** A crew is a reusable starting roster. A direct chat or shell can run independently.
 2. **Slot is the indirection** that lets one role participate in many crews and direct chats without duplication.
 3. **PTYs in `runnerd` via `portable-pty`, not pipes or tmux.** TUI fidelity is non-negotiable.
-4. **NDJSON file per mission, not a broker.** Debuggable and crash-durable.
-5. **One CLI for people, scripts, and agents.** The local client protocol is its transport.
+4. **One NDJSON log per mission.** Local writers serialize appends and projections rebuild from complete records (§7.1).
+5. **One CLI for people, scripts and agents.** Typed daemon requests and direct mission log operations share the executable.
 6. **Signals and messages as distinct primitives.** Keeps the router simple and prose natural.
 7. **The signal router is the only urgent wake-up path**, and every push goes through one delivery gate.
 8. **Prompt composition at spawn time (Layer 1/2/3).** Replaces runtime handshakes.
 9. **Small vocabulary.** Signals + messages; no threads or facts.
-10. **One authoritative terminal in the daemon, a mirror in the app.** Both run single-owner `libghostty-vt` actors inside `runner-terminal`. Numbered raw bytes and exact snapshots cross the socket; only the daemon answers terminal queries.
+10. **One authoritative terminal in the daemon, a mirror in the app.** Both run single-owner `libghostty-vt` actors. The daemon handles terminal queries. The designated local graphics owner handles Kitty graphics replies (§5.5).
 11. **ULID for event IDs.** Sortable, monotonic within ms.
-12. **Mission state and PTYs outlive the app process.** Keep running disconnects the app; Stop and updates stamp launch resume and replace children. The daemon keeps routing while no window is open.
+12. **Process lifetime belongs to the daemon.** Keep running disconnects the app. Quitting with Stop sessions or replacing the daemon for a new build requires a new child for each resumed session (§5.5).
 13. **The core is UI-agnostic.** `runner-daemon` knows nothing about GPUI; the app and CLI consume the client protocol.
 
 ## 13. What would break this architecture
@@ -1001,14 +982,14 @@ A panic in a PTY reader thread only affects that session: the forwarder ends, th
 Release-channel contract with one rolling prerelease per channel and shared app identity (#504/#505, following #502); the first live cut ran on 2026-09-08 and the old Windows release is gone:
 
 - **`main`** is the production integration branch; remote control developed on the `nightly-remote` umbrella and reached `main` on 2026-10-25 in [#1020](https://github.com/yicheng47/runner/pull/1020); the Tauri + React line ended at `276a3a4` and its last release was `v0.5.2`. The temporary update bridge into `v0.6.0` is now closed. Work lands as a task branch → PR → required macOS and Windows checks → reviewed merge. Behavior changes carry their guide updates; shipped specs, plans and evidence are reconciled in the release docs sweep. Coders and reviewers do not launch the app; a crew's qa slot runs selected live checks after a clean code review, in the isolated development environment under [Test Scope](../../AGENTS.md#test-scope).
-- **Versions.** Nightly is a rolling development channel, shown as `Nightly (<short-sha>)`; it is independent of an official release number. Official releases alone get `vX.Y.Z` version tags. `CFBundleVersion` is the UTC build stamp `YYYYMMDD.HHMM` on both macOS channels, which Sparkle compares; `CFBundleShortVersionString` is the short commit on nightly and `X.Y.Z` on production. Runner’s update icon, popover and Settings → Updates format the commit as `Nightly (<sha>)`. Windows installers use `nightly.<sha>.<stamp>` and update by the trailing stamp, while the app and update offer show `Nightly (<sha>)`. All five crates inherit the root `[workspace.package].version` since #635. Production releases bump that one version; nightlies keep it unchanged and do not require a `-nightly` suffix. Unstamped `make run` builds show `<crate-version> (dev)`.
+- **Versions.** Nightly is a rolling development channel, shown as `Nightly (<short-sha>)`; it is independent of an official release number. Official releases alone get `vX.Y.Z` version tags. `CFBundleVersion` is the UTC build stamp `YYYYMMDD.HHMM` on both macOS channels, which Sparkle compares; `CFBundleShortVersionString` is the short commit on nightly and `X.Y.Z` on production. Runner’s update icon, popover and Settings → Updates format the commit as `Nightly (<sha>)`. Windows installers use `nightly.<sha>.<stamp>` and update by the trailing stamp, while the app and update offer show `Nightly (<sha>)`. All six workspace crates inherit the root `[workspace.package].version` since #635. Production releases bump that one version; nightlies keep it unchanged and do not require a `-nightly` suffix. Unstamped `make run` builds show `<crate-version> (dev)`.
 - **Nightly workflow.** `gh workflow run nightly.yml --ref main` is dispatch-only and defaults to `platform=all`. `nightly-on-merge.yml` dispatches one all-platform build of the latest `main` after 20 quiet minutes. Each merge that changes a file outside `docs/` other than Markdown restarts the timer on Ubuntu. Direct pushes and merges confined to `docs/` or Markdown leave it alone. Before dispatch, the timer checks the latest eligible merge on the first-parent history in case cancellation lost a race. Manual dispatches start immediately and `-f platform=macos`, `-f platform=windows` or `-f platform=linux` selects one platform family. Legacy `both` selects macOS+Windows. `prepare` computes one UTC stamp, commit-based nightly identity, and dispatch SHA without consulting the official crate version. All selected builds check out that SHA and pass artifacts from the current run to one `publish` job. Each channel's concurrency group cancels the whole older run of that channel. Publishing requires every selected build to succeed and tolerates the unselected build being skipped; a failed or cancelled selected build prevents publication. It does not wait for `main`'s CI: code reaches `main` only through pull requests whose required checks passed (Jason, 2026-10-25).
 - **Nightly channels.** One public `nightly` prerelease serves macOS, Windows and Linux and is excluded from latest stable. macOS publishes two signed/notarized DMGs, each before its own signed appcast: `Runner-Nightly-<sha>.<stamp>-arm64.dmg` with `appcast.xml`, which carries an Apple Silicon requirement, and the Intel `Runner-Nightly-<sha>.<stamp>-x64.dmg` with `appcast-x64.xml`, which carries none. The `com.wycstudios.runner` bundle (`Runner.app`) reads its architecture's appcast, `releases/download/nightly/appcast.xml` or `appcast-x64.xml`, which `bundle-mac --arch` bakes into `SUFeedURL`, and offers updates through Sparkle. Windows reads `releases/tags/nightly` and selects the newest `Runner-Setup-nightly.<sha>.<stamp>-x64.exe` with its matching `.sig`, ignoring macOS assets. One combined notes file, `script/nightly-release-notes.md`, covers all platforms. The workflow verifies release flags and every selected asset’s anonymous download before pruning each platform independently to two builds by stamp, per architecture on macOS; Windows installers and signatures are deleted together, and each appcast’s DMG is retained. Single-platform cuts leave the other platform’s assets and feed alone. After validating the artifacts, `publish` force-moves the annotated `nightly` tag to the built commit and writes the release notes: the commits since the latest official `v*` tag reachable from the commit (capped at one hundred, merges omitted) above the fixed install text in `script/nightly-release-notes.md`, so the list reads as what the nightly has beyond stable and resets at each release. `git checkout nightly` is therefore the shipped nightly, and the release page shows its commit. Uploads are not transactional: failure or cancellation after an upload means an incomplete cut, and upload/download failures prevent all pruning. The `/nightly run [all|both|macos|windows|linux]` and `/nightly check [all|both|macos|windows|linux]` skill paths use this contract.
 - **Preview nightly.** The permanent `preview` branch, the one entry in `.github/workflows/preview-nightly.yml` since 2026-11-28 (umbrella branches were listed there from 2026-11-04, starting with `feat/634-file-preview`), gets its own rolling `preview-nightly` prerelease, so `nightly` keeps tracking `main`. A feature that needs a soak before `main` is merged into `preview` and still lands on `main` through its own pull request; `preview` follows `main` by merging it in and is never rewritten. Every push to `preview` that changes more than `docs/**` and `**/*.md` dispatches `nightly.yml` on `preview` with `channel=preview-nightly` and `platform=all`. The builds are the same artifacts under their own names: `Runner-Preview-Nightly-<sha>.<stamp>-<arm64|x64>.dmg` with their appcasts at `releases/download/preview-nightly/appcast.xml` and `appcast-x64.xml`, `Runner-Setup-preview-nightly.<sha>.<stamp>-x64.exe`, which Windows reads from `releases/tags/preview-nightly`, and `Runner_preview-nightly.<sha>.<stamp>_linux-<x64|arm64>` packages, which Linux reads from the same release. All display `Preview Nightly (<sha>)`, and the fixed install text is `script/preview-nightly-release-notes.md`. `prepare` refuses `nightly` from any branch but `main` and `preview-nightly` from any branch not in the list as the dispatched commit has it, and each channel has its own concurrency group, tag and release, so neither cut cancels or overwrites the other. The bundle id and data directory are shared with every other channel: installing a preview nightly switches that install's feed, and a nightly or stable build installed by hand switches it back. The [nightly skill](../../.agents/skills/nightly/SKILL.md#preview-nightly) has the merge rules.
 - **Production channel.** Tag `vX.Y.Z` on a commit whose crate version is exactly `X.Y.Z` → `release.yml` builds the same arm64 and x64 bundles for `com.wycstudios.runner` (`SUFeedURL` `releases/latest/download/appcast.xml` and `appcast-x64.xml`), generates a one-item signed appcast for each, the arm64 one with an Apple Silicon hardware requirement, and attaches everything to a **draft** release; publishing is the human's switch, because it moves the `releases/latest` alias. `workflow_dispatch` with `dry_run` builds the same artifacts into a throwaway draft. One Sparkle EdDSA keypair (`packaging/sparkle-public-key`) serves every feed. Each architecture has its own feed because Sparkle can require arm64 but not x86_64, so one shared appcast would offer the Intel item to Apple Silicon Macs. An Intel install left on the universal `v0.6.0`/`v0.6.1` reads `appcast.xml`, whose Apple Silicon requirement withholds every later build; installing the x64 DMG by hand once moves it to the Intel feed.
 - **Tauri bridge, closed.** `v0.6.0` carried the Tauri updater files so a dormant 0.5.x install could hop to Sparkle; the hard cutoff at 0.7.0 has passed, and a 0.5.x install still dormant installs the DMG by hand.
 - **Linux definitions.** Default nightly selection `all` adds four architecture-labelled tar/deb assets and four matching minisign signatures, with one stamp retained per architecture; legacy `both` continues to mean macOS+Windows. The native ARM64/x86_64 matrix uses Ubuntu 22.04 containers. Production joins the shared draft release and its CI gate; nightly validates selected builds and publishes without waiting on main CI. Linux verifies signed in-app updates, using separate stable/latest and nightly feeds. See [Linux packaging](./linux.md#packages).
-- **Windows integration.** Both platforms develop from `main`, with CI on PRs, `main` pushes and `release/**` hotfix branches. `release.yml` computes one identity, builds the macOS artifacts and Windows x64 installer separately, and creates one draft only after all selected platform builds and CI pass. Windows binaries and installers are Authenticode-signed through Certum SimplySign in CI and carry minisign update signatures; see [Code signing](./windows.md#code-signing). `bundle-windows.ps1 -Channel production` bakes the stable release channel and base display version; the default nightly channel uses `nightly` and displays `Nightly (<sha>)`. The updater compares the trailing UTC stamp, including older bare-version/`X.Y.Z-nightly` installers and new commit-based nightlies. Both channels retain `%APPDATA%\com.wycstudios.runner`; see [Windows update behavior](./windows.md#update-behavior).
+- **Windows integration.** All three platforms develop from `main`, with CI on PRs, `main` pushes and `release/**` hotfix branches. `release.yml` computes one identity, builds the macOS artifacts and Windows x64 installer separately, and creates one draft only after all selected platform builds and CI pass. Windows binaries and installers are Authenticode-signed through Certum SimplySign in CI and carry minisign update signatures; see [Code signing](./windows.md#code-signing). `bundle-windows.ps1 -Channel production` bakes the stable release channel and base display version; the default nightly channel uses `nightly` and displays `Nightly (<sha>)`. The updater compares the trailing UTC stamp, including older bare-version/`X.Y.Z-nightly` installers and new commit-based nightlies. Both channels retain `%APPDATA%\com.wycstudios.runner`; see [Windows update behavior](./windows.md#update-behavior).
 - **Isolation.** Nightly and production use the same macOS bundle id and `Runner.app` name, retaining the data directory in §10.2. Installing a nightly over Runner switches that install to the nightly feed; installing a stable DMG switches it back. Production Sparkle reads only `releases/latest/download/appcast.xml`, or `appcast-x64.xml` on the Intel build; nightly Sparkle reads the same names under `releases/download/nightly/`. The feed address provides channel and architecture isolation: an Apple Silicon Mac that installs the Intel DMG runs it under Rosetta and stays on the Intel feed until the arm64 DMG is installed by hand. Public nightlies are discoverable on the releases page, but prereleases never become latest stable. Updates require the user’s install action; dispatch can lead to a nightly update offer and Windows background download, but does not itself restart the app.
 - **One-time transition.** The `nightly-win` release and tag no longer exist, so a dormant Windows install that missed the hop reinstalls from `nightly`; the workflow never read or wrote the old release. On macOS the first unified DMG goes over `Runner.app` by hand and `Runner Nightly.app` is deleted, because Sparkle cannot install across bundle identifiers.
 

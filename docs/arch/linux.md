@@ -6,7 +6,7 @@ Linux support for ARM64 (`aarch64`) and x86_64 ([#823](https://github.com/yichen
 
 Linux kernel 5.3 or later is required for retained pidfds during descendant cleanup. The app uses GPUI 0.3.0 with X11 and Wayland enabled, fontconfig, an EGL/Vulkan-capable graphics stack and a desktop notification service. Noto Sans CJK provides Chinese/Japanese/Korean fallback. A working Vulkan cube alone does not establish terminal/IME or app acceptance. Software Vulkan rendering (Mesa llvmpipe) may work but is not a performance guarantee. The CLI/daemon do not need a display or prior GUI launch.
 
-CI and release definitions build natively on x86_64 and ARM64 runners inside Ubuntu 22.04 containers, targeting glibc 2.35 or later. The current-main compatibility checks use this baseline on ARM64; see `docs/impls/archive/982-linux-remote-compat.md` for automated results and remaining acceptance gaps. This automated coverage does not establish native desktop, installation or x86_64 acceptance. The bundler extracts the highest required GLIBC symbol from both executables and raises package dependency floors accordingly. Locally built Ubuntu 26 binaries can therefore require newer glibc. `lib/runner/build-platform.txt` records the actual floor and build distro. Debian C++ dependencies conservatively require the build host's installed libstdc++ package. Other distros need the equivalent runtime libraries and graphics drivers; package metadata is not a substitute for native validation.
+CI and release definitions build natively on x86_64 and ARM64 runners inside Ubuntu 22.04 containers, targeting glibc 2.35 or later. The [Linux compatibility record](../impls/archive/982-linux-remote-compat.md) covers the ARM64 baseline and remaining acceptance gaps. This automated coverage does not establish native desktop, installation or x86_64 acceptance. The bundler extracts the highest required GLIBC symbol from both executables and raises package dependency floors accordingly. Locally built Ubuntu 26 binaries can therefore require newer glibc. `lib/runner/build-platform.txt` records the actual floor and build distro. Debian C++ dependencies conservatively require the build host's installed libstdc++ package. Other distros need the equivalent runtime libraries and graphics drivers; package metadata is not a substitute for native validation.
 
 ## Local development
 
@@ -42,11 +42,7 @@ The contract follows the locked [GPUI 0.3.0 source](https://static.crates.io/cra
 
 Linux uses the existing custom desktop titlebar and Ctrl shortcuts. Text copy/paste uses GPUI; clipboard file paths are currently unsupported. Window material is solid. Hide/Hide Others and the macOS wake observer do not apply. Signed application updates are described below. Notifications are submitted to GPUI's desktop backend; Runner cannot query a universal Linux permission status or open a universal notification-settings URL, so Settings describes desktop-managed delivery without claiming permission is granted. Agent CLI Update remains separate from app updates.
 
-Linux windows use the desktop application ID `runner`, matching `runner.desktop`
-and its `StartupWMClass`. GPUI forwards this window option to Wayland's app ID
-and X11's WM_CLASS so the desktop can associate running windows with the installed
-Runner name and icon. This desktop identity does not change the production or
-development data identifiers.
+Linux windows use the desktop application ID `runner`, matching `runner.desktop` and its `StartupWMClass`. GPUI forwards this window option to Wayland's app ID and X11's WM_CLASS so the desktop can associate running windows with the installed Runner name and icon. This desktop identity does not change the production or development data identifiers.
 
 Linux process discovery reads `/proc`: descendant PPIDs are parsed after the command name's final parenthesis, disappeared processes are skipped, and zombie/exited states are not treated as live executable descendants. Cleanup retains pidfds after verifying each proc start-time token and signals through those handles, so PID reuse cannot target a replacement process. Unavailable pidfds fail closed with a logged identity-capture error. PID-assisted Codex capture uses exact open rollout paths beneath the canonical sessions root; existing metadata/marker, unique-claim, ownership and timeout guards still apply. It never guesses the newest session.
 
@@ -116,47 +112,27 @@ The app additionally needs WSLg, current Windows GPU drivers and a working Vulka
 
 ## Validation gaps
 
-Consult the feature record for exact candidate/commands and outcomes. ARM64 native app/package/service results, x86_64 execution, older-distro compatibility, WSLg, real agent hooks and Chinese IME must each be established independently. Synthetic shell/PTY/IPC tests do not establish a real Claude/Codex chat or crew round trip. No release or nightly has been dispatched by this implementation task.
+Track native desktop, package and service checks separately for each architecture. Older distributions, WSLg, real agent hooks and Chinese IME each need their own evidence. A synthetic shell or PTY test cannot establish a real Claude Code or Codex chat or crew round trip.
 
 ## In-app updates
 
 Linux owns its scheduling, transport and verification in `updater/linux.rs` and installation in `updater/linux/install.rs`, and reports into the `UpdateState` that all platforms share. The sidebar icon, popover and Settings → Updates are shared code; Windows keeps its own engine and macOS retains Sparkle. The application-facing updater entry points select the implementation at compile time.
+
 A download asked for during a check shows as downloading at once and starts if the check succeeds, because the check can replace the candidate; a failed check reports its error instead, and Cancel holds off an automatic download for that check. Stable updates compare semantic versions; nightlies compare UTC build stamps. A nightly build reads `releases/tags/nightly` and a preview nightly reads `releases/tags/preview-nightly`, and each selects only packages labelled with its own channel. The retired remote-nightly channel is not produced or selected. Each architecture/format needs its own signature; unsigned older releases cannot be installed by the updater.
 
 Before update selection and installation (including the privileged installer), the executable path must name the running `/proc/self/exe` inode and be a regular file. If an external tar installer or APT replaces or removes it, the old process reports an explicit restart requirement before selecting a package or scheduling relaunch. It does not strip Linux's ` (deleted)` suffix or trust a replacement pathname. Restart Runner to resume updates; ordinary updater-managed replacement retains the validated path captured before installation for relaunch.
 
+A user tar installation is recognized by its managed `lib/runner` directory. The verified archive is copied to private staging, safely unpacked with bounded sizes and no links/special paths, checked against signed release identity and ELF architecture, then the entire app/CLI/daemon directory is swapped with `renameat2(RENAME_EXCHANGE)` on the same filesystem. No unsafe fallback to per-file replacement is attempted if atomic exchange is unavailable. Failure before the exchange preserves the old installation. User data stays outside it; this does not promise database rollback after future schema migrations.
 
-A user tar installation is recognized by its managed `lib/runner` directory.
-The verified archive is copied to private staging, safely unpacked with bounded
-sizes and no links/special paths, checked against signed release identity and
-ELF architecture, then the entire app/CLI/daemon directory is swapped with
-`renameat2(RENAME_EXCHANGE)` on the same filesystem. No unsafe fallback to
-per-file replacement is attempted if atomic exchange is unavailable. Failure
-before the exchange preserves the old installation. User data stays outside it;
-this does not promise database rollback after future schema migrations.
+System package ownership is queried for `/usr/lib/runner/Runner`. The GUI starts that root-owned, non-writable executable through `pkexec` in its narrow `--runner-install-update` mode. It starts no GUI, daemon, agents or user database as root. The authorized process copies package/signature inputs into root-owned staging and rechecks the compiled-in trust key, version, channel, architecture and runner package metadata before invoking APT. Neither shell command text nor arbitrary executable paths come from a feed. APT refuses a transaction requiring removals.
 
-System package ownership is queried for `/usr/lib/runner/Runner`. The GUI starts
-that root-owned, non-writable executable through `pkexec` in its narrow
-`--runner-install-update` mode. It starts no GUI, daemon, agents or user database
-as root. The authorized process copies package/signature inputs into root-owned
-staging and rechecks the compiled-in trust key, version, channel, architecture
-and runner package metadata before invoking APT. Neither shell command text
-nor arbitrary executable paths come from a feed. APT refuses a transaction
-requiring removals.
+Polkit/pkexec and an interactive desktop authentication agent are required for system packages. A failed or cancelled authorization/transaction keeps the current GUI running, with log and retry access. Successful install marks the existing update-quit lifecycle and relaunches the installed application as the original user after the old GUI exits; new-build daemon replacement/resume follows existing policy. An attempt marker survives interrupted installation so the next check can report it.
 
-Polkit/pkexec and an interactive desktop authentication agent are required for
-system packages. A failed or
-cancelled authorization/transaction keeps the current GUI running, with log and
-retry access. Successful install marks the existing update-quit lifecycle and
-relaunches the installed application as the original user after the old GUI
-exits; new-build daemon replacement/resume follows existing policy. An attempt
-marker survives interrupted installation so the next check can report it.
-PR CI never signs or builds release packages; publishing signatures requires the
-maintainer's existing signing secret, and no release is dispatched by local tests.
+PR CI never signs or builds release packages; publishing signatures requires the maintainer's existing signing secret, and no release is dispatched by local tests.
 
 ## Remote control on current main
 
-The Linux integration follows Runner 0.18.0's remote host and client contracts. A headless `runnerd` serves encrypted Runner clients through the hosted relay; the browser handles enrollment and account management, not terminals. The Linux app can open another computer through the picker, and `runner remote` uses the same daemon connection. Real Linux hosted-service acceptance has not been verified by the compatibility work; see `docs/impls/archive/982-linux-remote-compat.md` for exact automated coverage.
+A headless Linux `runnerd` serves encrypted companion connections over the hosted relay or enabled direct LAN and Tailscale routes. The browser handles enrollment and account management. The desktop picker and `runner remote` use the local daemon, which selects routes for paired hosts by fingerprint. See [remote computer identity](arch.md#38-remote-computer-identity), the [route manager](../../crates/runner-daemon/src/remote/client/route.rs) and the [Linux compatibility record](../impls/archive/982-linux-remote-compat.md) for the scope of automated validation.
 
 Release and development remote identity, PIN, enrollment credentials and outgoing pairing keys use plaintext files with mode 0600 under `${XDG_DATA_HOME:-~/.local/share}/com.wycstudios.runner` and `com.wycstudios.runner-dev` respectively. When the secret store creates a missing data root, it uses mode 0700; a root already created by the daemon or user can retain its existing safe permissions. An existing data root must be a real directory owned by the current user. Before using secrets, the file store removes group write permission from that directory through an opened, non-symlink directory handle, including when daemon boot created it as 0775 under umask 002. World-writable, foreign-owned and symlinked roots remain refused; secret files must be regular, user-owned files with no group or other permissions. Existing secret paths and identities are preserved. Keep its parent directories under the user's control as well. This backend needs no desktop keyring or session-bus unlock; a future Secret Service backend would require a migration policy. Do not copy these files between computers or publish them with logs.
 
