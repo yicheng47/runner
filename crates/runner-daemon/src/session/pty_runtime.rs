@@ -57,14 +57,8 @@ const HUP_GRACE: Duration = Duration::from_secs(6);
 const HUP_GRACE: Duration = Duration::from_millis(250);
 #[cfg(unix)]
 const KILL_GRACE: Duration = Duration::from_millis(250);
-#[cfg(windows)]
-const WINDOWS_KILL_GRACE: Duration = Duration::from_secs(1);
-/// Graceful SIGHUP→SIGKILL budget inside WSL2 before Win32 Job termination.
-/// With `is_distro_running` (≤ 2 s), `signal_process_group` (≤ 5 s: 3 s grace
-/// plus 2 s headroom), and `WINDOWS_KILL_GRACE` (1 s), worst-case teardown
-/// stays within 8 s (#988).
-#[cfg(windows)]
-const WSL_PGID_GRACE: Duration = Duration::from_secs(3);
+#[cfg(any(windows, test))]
+const WINDOWS_KILL_GRACE: Duration = Duration::from_secs(2);
 pub(super) const STOP_POLL: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 const ORPHAN_SWEEP_CONFIRM: Duration = Duration::from_secs(1);
@@ -558,11 +552,17 @@ impl SessionRuntime for PtyRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(meta) = wsl_meta.as_ref() {
+        // Bound the entire WSL teardown under one 8 s deadline while keeping
+        // native Windows sessions on their full 2 s `WINDOWS_KILL_GRACE` (#988 MF-2).
+        let wsl_deadline = wsl_meta
+            .as_ref()
+            .map(|_| Instant::now() + crate::wsl::WSL_STOP_BUDGET);
+        if let (Some(meta), Some(stop_deadline)) = (wsl_meta.as_ref(), wsl_deadline) {
+            let pgid_deadline = crate::wsl::wsl_pgid_deadline(stop_deadline, Instant::now());
             if let Err(error) = crate::wsl::WslService::stop_session_pgid_static(
                 &meta.target,
-                &meta.pgid_unc_path,
-                WSL_PGID_GRACE,
+                &meta.pgid_linux_path,
+                pgid_deadline,
             ) {
                 log::warn!(
                     "WSL2 PGID teardown warning for session {}: {error}",
@@ -577,6 +577,7 @@ impl SessionRuntime for PtyRuntime {
                     &session.session_id,
                     handle.process_tree.as_ref(),
                     child.as_mut(),
+                    wsl_deadline,
                 ) {
                     Ok(status) => {
                         record_exit_status(&handle, status);
@@ -592,10 +593,11 @@ impl SessionRuntime for PtyRuntime {
                     }
                 }
             }
-            None => stop_child_owned_by_reader(&session.session_id, &handle),
+            None => stop_child_owned_by_reader(&session.session_id, &handle, wsl_deadline),
         };
         if result.is_ok() {
-            cleanup_wsl_session_dir(&handle);
+            // Move UNC directory cleanup off the teardown critical path after reap.
+            cleanup_wsl_session_dir_async(&handle);
         }
         result
     }
@@ -852,14 +854,24 @@ fn terminate_session_job<'a>(
     Ok(tree)
 }
 
+#[cfg(any(windows, test))]
+fn windows_job_wait_timeout(stop_deadline: Option<Instant>, now: Instant) -> Duration {
+    match stop_deadline {
+        Some(deadline) => crate::wsl::wsl_job_wait_budget(deadline, now, WINDOWS_KILL_GRACE),
+        None => WINDOWS_KILL_GRACE,
+    }
+}
+
 #[cfg(windows)]
 fn stop_and_reap_child(
     session_id: &str,
     process_tree: Option<&ProcessTree>,
     child: &mut dyn Child,
+    stop_deadline: Option<Instant>,
 ) -> RuntimeResult<ExitStatus> {
     let tree = terminate_session_job(session_id, process_tree)?;
-    poll_until(STOP_POLL, WINDOWS_KILL_GRACE, || {
+    let kill_grace = windows_job_wait_timeout(stop_deadline, Instant::now());
+    poll_until(STOP_POLL, kill_grace, || {
         if !tree
             .root_has_exited()
             .map_err(|e| RuntimeError::Msg(format!("wait {session_id}: {e}")))?
@@ -874,9 +886,14 @@ fn stop_and_reap_child(
 }
 
 #[cfg(windows)]
-fn stop_child_owned_by_reader(session_id: &str, handle: &SessionHandle) -> RuntimeResult<()> {
+fn stop_child_owned_by_reader(
+    session_id: &str,
+    handle: &SessionHandle,
+    stop_deadline: Option<Instant>,
+) -> RuntimeResult<()> {
     let tree = terminate_session_job(session_id, handle.process_tree.as_ref())?;
-    poll_until(STOP_POLL, WINDOWS_KILL_GRACE, || {
+    let kill_grace = windows_job_wait_timeout(stop_deadline, Instant::now());
+    poll_until(STOP_POLL, kill_grace, || {
         tree.root_has_exited()
             .map(|exited| exited.then_some(()))
             .map_err(|e| RuntimeError::Msg(format!("wait {session_id}: {e}")))
@@ -1363,11 +1380,12 @@ fn reader_thread(
 
     handle.alive.store(false, Ordering::Release);
 
-    // Reap the child to capture its exit code. Take the value out so
-    // the std::process::Child equivalent is consumed and not double-
-    // waited later.
-    let mut child_slot = handle.child.lock().expect("child slot poisoned");
-    if let Some(mut child) = child_slot.take() {
+    // Reap the child to capture its exit code. Take the value out and release
+    // `handle.child` BEFORE blocking on `child.wait()` so a concurrent Windows
+    // `stop()` never stalls on the mutex before terminating the Job (#988 MF-2),
+    // while retaining single-owner reap.
+    let child = handle.child.lock().expect("child slot poisoned").take();
+    if let Some(mut child) = child {
         match child.wait() {
             Ok(status) => record_exit_status(&handle, status),
             Err(error) => {
@@ -1378,9 +1396,8 @@ fn reader_thread(
             }
         }
     }
-    drop(child_slot);
-    cleanup_wsl_session_dir(&handle);
     release_pty(&handle);
+    cleanup_wsl_session_dir_async(&handle);
     drop(entry);
     // tx dropped on scope exit → OutputStream::recv_timeout sees
     // Disconnected on the manager side, which is how the existing
@@ -1418,14 +1435,18 @@ pub(crate) fn remove_wsl_staged_dir(
     }
 }
 
-fn cleanup_wsl_session_dir(handle: &SessionHandle) {
+fn cleanup_wsl_session_dir_async(handle: &SessionHandle) {
     let meta = handle
         .wsl_stop_meta
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
     if let Some(meta) = meta {
-        remove_wsl_staged_dir(&meta.target, &meta.session_dir_unc);
+        let _ = thread::Builder::new()
+            .name("wsl-stage-cleanup".into())
+            .spawn(move || {
+                remove_wsl_staged_dir(&meta.target, &meta.session_dir_unc);
+            });
     }
 }
 

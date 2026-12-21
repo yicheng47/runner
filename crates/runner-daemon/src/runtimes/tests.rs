@@ -589,7 +589,8 @@ fn wsl_claude_antigravity_and_pi_launch_args_use_linux_paths_and_posix_quoting()
         "{agy_settings}"
     );
 
-    // pi: stages runner-status.ts with persistent `hook serve --jsonl` bridge inside session dir
+    // pi: launch_args() stays pure (no disk writes before ensure_private_staging_dir),
+    // while stage_wsl_extension writes runner-status.ts with persistent `hook serve --jsonl` bridge.
     let pi_args = adapter(Runtime::Pi).launch_args(&make_ctx());
     assert!(
         pi_args
@@ -598,6 +599,11 @@ fn wsl_claude_antigravity_and_pi_launch_args_use_linux_paths_and_posix_quoting()
                 && w[1] == "/home/alice/.cache/runner/sessions/s1/runner-status.ts"),
         "{pi_args:?}"
     );
+    assert!(
+        !host_session.join("runner-status.ts").exists(),
+        "Pi::launch_args must remain pure and not write over 9P before ensure_private_staging_dir"
+    );
+    crate::runtimes::pi::pi_status::stage_wsl_extension(&host_session).unwrap();
     let staged_ts = std::fs::read_to_string(host_session.join("runner-status.ts")).unwrap();
     assert!(staged_ts.contains("hook\", \"serve\", \"--jsonl\""));
     assert!(staged_ts.contains("event.reason !== \"reload\""));

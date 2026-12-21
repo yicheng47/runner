@@ -24,12 +24,8 @@ pub(crate) fn pi_status_args_for_target(
         let Some(linux_dir) = wsl.target_session_dir.as_deref() else {
             return Vec::new();
         };
-        if let Some(host_dir) = wsl.host_session_dir.as_deref() {
-            if let Err(error) = crate::runtimes::pi::pi_status::stage_wsl_extension(host_dir) {
-                log::warn!("stage WSL2 pi status extension: {error}");
-                return Vec::new();
-            }
-        }
+        // Keep `launch_args()` pure; `prepare_wsl_spawn_spec` stages
+        // `runner-status.ts` after `ensure_private_staging_dir` (#988 SF-12).
         return vec!["-e".into(), format!("{linux_dir}/runner-status.ts")];
     }
     if !Pi

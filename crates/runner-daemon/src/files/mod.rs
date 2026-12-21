@@ -275,9 +275,9 @@ impl GitLookup {
     /// `git.exe`), and delegates to [`Self::find`] for host paths (#988).
     ///
     /// Strictly zero-subprocess so callers inside the 4 s `PathLookupGate`
-    /// never block on WSL login-shell probes; falls back to `/tmp/<app>-diff`
-    /// inside `<distro>` when `session_envs` is still cold so `git diff
-    /// --no-index` always gets a valid ext4 directory.
+    /// never block on WSL login-shell probes; when `linux_home` is still cold,
+    /// `changes/working.rs` resolves a per-user `0700` Linux temp directory on
+    /// demand instead of falling back to a shared `/tmp` path (#988 SF-12).
     pub(crate) fn find_for(&self, root: &Path) -> Option<Git> {
         if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy()) {
             let app_dir = self
@@ -285,17 +285,21 @@ impl GitLookup {
                 .as_deref()
                 .map(crate::wsl::wsl_cache_app_dir_name)
                 .unwrap_or("runner");
-            let linux_tmp = match self.wsl.cached_linux_home_if_warm(&unc.distro) {
-                Some(home) => format!("{}/.cache/{app_dir}/diff-tmp", home.trim_end_matches('/')),
-                None => format!("/tmp/{app_dir}-diff-tmp"),
-            };
-            let diff_tmp_unc = Some(PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(
-                &unc.distro,
-                &linux_tmp,
-            )));
+            let diff_tmp_linux = self
+                .wsl
+                .cached_linux_home_if_warm(&unc.distro)
+                .map(|home| format!("{}/.cache/{app_dir}/diff-tmp", home.trim_end_matches('/')));
+            let diff_tmp_unc = diff_tmp_linux.as_deref().map(|linux_tmp| {
+                PathBuf::from(runner_core::wsl_paths::linux_to_wsl_unc(
+                    &unc.distro,
+                    linux_tmp,
+                ))
+            });
             return Some(Git::for_wsl(
                 unc.distro,
                 diff_tmp_unc,
+                diff_tmp_linux,
+                app_dir,
                 self.worktree_list_without_z.clone(),
             ));
         }

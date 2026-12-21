@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use runner_core::protocol::runtime::WslDistroState;
 use runner_core::protocol::runtime::{WslRuntimeProbe, WslStatusSnapshot};
-#[cfg(windows)]
 use runner_core::protocol::socket::WSL_BOOT_TIMEOUT;
 #[cfg(windows)]
 use runner_core::wsl_paths::parse_wsl_unc;
@@ -86,13 +85,57 @@ const SESSION_ENV_CACHE_TTL: Duration = Duration::from_secs(30);
 #[cfg(windows)]
 const STATUS_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(15);
 
+/// Total teardown budget for stopping a WSL2 session (running check +
+/// single Linux PGID read/signal helper + Win32 Job wait) (#988 MF-2).
+pub const WSL_STOP_BUDGET: Duration = Duration::from_secs(8);
+/// Minimum Win32 Job termination/reap wait reserved inside [`WSL_STOP_BUDGET`].
+pub const WSL_JOB_WAIT_RESERVE: Duration = Duration::from_secs(1);
+/// Graceful SIGHUP→SIGKILL cap inside the Linux helper.
+pub const WSL_PGID_GRACE: Duration = Duration::from_secs(3);
+
+/// Splits a single WSL teardown deadline between the Linux PGID helper and
+/// the Win32 Job wait so total stop time stays within [`WSL_STOP_BUDGET`]
+/// while always reserving at least [`WSL_JOB_WAIT_RESERVE`] for Job reap (#988 MF-2).
+pub fn wsl_pgid_deadline(stop_deadline: Instant, now: Instant) -> Instant {
+    stop_deadline
+        .checked_sub(WSL_JOB_WAIT_RESERVE)
+        .filter(|d| *d > now)
+        .unwrap_or(now)
+}
+
+/// Computes the Win32 Job wait timeout after the Linux PGID phase finishes,
+/// capped strictly at the real remaining time before `stop_deadline` (and at
+/// most `native_kill_grace`). The 1 s Job wait reserve is preserved by ending
+/// the PGID phase early via [`wsl_pgid_deadline`], never by extending past
+/// `stop_deadline` (#988 MF-2).
+pub fn wsl_job_wait_budget(
+    stop_deadline: Instant,
+    now: Instant,
+    native_kill_grace: Duration,
+) -> Duration {
+    stop_deadline
+        .saturating_duration_since(now)
+        .min(native_kill_grace)
+}
+
+/// Computes `(helper_timeout, signal_grace)` for the single bounded Linux PGID
+/// helper given the remaining PGID budget. Reserves 2 s for `wsl.exe` startup
+/// and `/bin/sh` overhead so the helper exits cleanly before its timeout.
+pub fn wsl_signal_helper_budget(pgid_remaining: Duration) -> (Duration, Duration) {
+    let grace = pgid_remaining
+        .saturating_sub(Duration::from_secs(2))
+        .min(WSL_PGID_GRACE);
+    let helper_timeout = pgid_remaining.min(grace + Duration::from_secs(2));
+    (helper_timeout, grace)
+}
+
 /// Metadata carried on a live WSL2 PTY handle so graceful teardown signals
 /// the Linux process group before Win32 Job termination and removes the staged
-/// session directory only after `wsl.exe` exits (#988).
+/// session directory off the critical path after `wsl.exe` exits (#988).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WslStopMeta {
     pub target: ExecutionTarget,
-    pub pgid_unc_path: PathBuf,
+    pub pgid_linux_path: String,
     pub session_dir_unc: PathBuf,
 }
 
@@ -310,6 +353,71 @@ pub fn parse_passwd_entry(line: &str) -> Option<(String, String, String)> {
 }
 
 /// Extracts `KEY=VALUE` entries between `start` and `end` sentinels from a
+/// NUL-delimited `printenv -0` capture (`printf '\0%s\0' START; printenv -0;
+/// printf '\0%s\0' END`), filtering to [`should_capture_wsl_env_key`].
+///
+/// Preserves multi-line values intact inside one record and returns `None` if
+/// either sentinel is missing so truncated shell output is never accepted (#988 SF-20).
+pub fn parse_sentinel_env_nul_bytes(
+    stdout: &[u8],
+    start_sentinel: &str,
+    end_sentinel: &str,
+) -> Option<BTreeMap<String, String>> {
+    let mut vars = BTreeMap::new();
+    let mut saw_start = false;
+    let mut saw_end = false;
+    for raw_record in stdout.split(|&b| b == 0) {
+        if !saw_start {
+            if raw_record == start_sentinel.as_bytes() {
+                saw_start = true;
+            }
+            continue;
+        }
+        if raw_record == end_sentinel.as_bytes() {
+            saw_end = true;
+            break;
+        }
+        if raw_record.is_empty() {
+            continue;
+        }
+        let record = String::from_utf8_lossy(raw_record);
+        if let Some((key, value)) = record.split_once('=') {
+            if should_capture_wsl_env_key(key) {
+                vars.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+    (saw_start && saw_end).then_some(vars)
+}
+
+/// Returns `true` when `linux_path` points to a Windows-hosted binary (under the
+/// distro's DrvFS automount prefix or ending in `.exe`/`.cmd`/`.bat`), which must
+/// never be probed or launched as a WSL2 Linux agent (#988).
+pub fn is_windows_mounted_binary(linux_path: &str, automount_root: &str) -> bool {
+    if runner_core::wsl_paths::linux_automount_to_windows(linux_path, automount_root).is_some() {
+        return true;
+    }
+    let lower = linux_path.to_ascii_lowercase();
+    lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+/// Rejects resuming or staging a pinned WSL2 session when the distro's current
+/// default user no longer matches `pinned_user`, because Windows UNC I/O runs as
+/// the distro's default user and would fail on `0700` private directories (#988 SF-13).
+pub fn validate_pinned_wsl_user(
+    distro: &str,
+    pinned_user: &str,
+    current_default_user: &str,
+) -> Result<()> {
+    if current_default_user != pinned_user {
+        return Err(Error::wsl(format!(
+            "WSL2 distribution `{distro}` default user is currently `{current_default_user}`, but this session is pinned to `{pinned_user}`. Restore `{pinned_user}` as the default user in `{distro}` (for example via `/etc/wsl.conf` `[user] default={pinned_user}` and `wsl --terminate {distro}`), or start a new chat."
+        )));
+    }
+    Ok(())
+}
+
+/// Extracts `KEY=VALUE` entries between `start` and `end` sentinels from a
 /// login-shell `printenv` capture, filtering to [`should_capture_wsl_env_key`].
 pub fn parse_sentinel_env_output(
     stdout: &str,
@@ -465,15 +573,134 @@ fi\n",
 
 /// Bootstrap scripts may contain provider credentials. Restrict the directory
 /// as the pinned Linux user before the first private file is written via UNC.
-pub(crate) fn ensure_private_staging_dir(distro: &str, user: &str, dir: &str) -> Result<()> {
+pub(crate) fn ensure_private_staging_dir_with_deadline(
+    distro: &str,
+    user: &str,
+    dir: &str,
+    deadline: Instant,
+) -> Result<()> {
     #[cfg(not(windows))]
     {
-        let _ = (distro, user, dir);
+        let _ = (distro, user, dir, deadline);
         Err(Error::wsl("WSL2 staging requires a Windows host."))
     }
     #[cfg(windows)]
     {
-        windows::ensure_private_staging_dir(distro, user, dir)
+        windows::ensure_private_staging_dir_within(distro, user, dir, deadline)
+    }
+}
+
+/// POSIX `/bin/sh` helper that reads a PGID from `"$1"`, validates it is a
+/// positive integer `> 1`, sends `SIGHUP`, polls at 200 ms intervals up to
+/// `grace`, and escalates to `SIGKILL` — all in one bounded `wsl.exe` call
+/// with zero UNC I/O on teardown (#988 MF-2).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn render_signal_pgid_file_script(grace: Duration) -> String {
+    let ticks = (grace.as_millis() / 200).max(1);
+    format!(
+        "[ -r \"$1\" ] || exit 0; \
+IFS= read -r pgid < \"$1\" || exit 0; \
+case \"$pgid\" in ''|*[!0-9]*) exit 0 ;; esac; \
+[ \"$pgid\" -gt 1 ] || exit 0; \
+kill -0 -\"$pgid\" 2>/dev/null || exit 0; \
+kill -HUP -\"$pgid\" 2>/dev/null || true; \
+i=0; \
+while [ \"$i\" -lt {ticks} ]; do \
+  kill -0 -\"$pgid\" 2>/dev/null || exit 0; \
+  if sleep 0.2 2>/dev/null; then i=$((i + 1)); else sleep 1; i=$((i + 5)); fi; \
+done; \
+kill -KILL -\"$pgid\" 2>/dev/null || ! kill -0 -\"$pgid\" 2>/dev/null"
+    )
+}
+
+/// POSIX `/bin/sh` helper that writes stdin atomically to `"$1"` as the pinned
+/// Linux user, preserving any existing file mode (or defaulting to `0600`) so
+/// private files like `~/.claude.json` never lose Unix permissions over 9P (#988 SF-12).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn render_private_atomic_write_script() -> &'static str {
+    "set -eu\n\
+target=\"$1\"\n\
+case \"$target\" in -*) target=\"./$target\" ;; esac\n\
+dir=\"$(dirname -- \"$target\")\"\n\
+umask 077\n\
+mkdir -p -- \"$dir\"\n\
+mode=\"\"\n\
+if [ -e \"$target\" ]; then\n\
+  mode=\"$(stat -c '%a' \"$target\" 2>/dev/null || stat -f '%Lp' \"$target\" 2>/dev/null || true)\"\n\
+fi\n\
+tmp=\"${target}.runner-tmp.$$\"\n\
+trap 'rm -f -- \"$tmp\"' EXIT\n\
+cat > \"$tmp\"\n\
+if [ -n \"$mode\" ]; then\n\
+  chmod \"$mode\" \"$tmp\" 2>/dev/null || chmod 600 \"$tmp\"\n\
+else\n\
+  chmod 600 \"$tmp\"\n\
+fi\n\
+mv -f -- \"$tmp\" \"$target\"\n\
+trap - EXIT\n"
+}
+
+/// POSIX `/bin/sh` helper that creates a per-user `0700` diff staging directory
+/// inside WSL2 (avoiding any shared `/tmp/runner-diff-tmp` on cold cache) and
+/// prints the resolved Linux directory path (#988 SF-12).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn render_private_diff_dir_script() -> &'static str {
+    "set -eu\n\
+app=\"$1\"\n\
+known=\"${2:-}\"\n\
+umask 077\n\
+if [ -n \"$known\" ]; then\n\
+  dir=\"$known\"\n\
+elif [ -n \"${HOME:-}\" ] && [ \"$HOME\" != \"/\" ]; then\n\
+  dir=\"${HOME%/}/.cache/${app}/diff-tmp\"\n\
+else\n\
+  dir=\"/tmp/${app}-diff-$(id -u)\"\n\
+fi\n\
+case \"$dir\" in -*) dir=\"./$dir\" ;; esac\n\
+[ ! -L \"$dir\" ]\n\
+mkdir -p -- \"$dir\"\n\
+chmod 700 \"$dir\"\n\
+printf '%s\\n' \"$dir\"\n"
+}
+
+/// Atomically writes `contents` to `linux_path` inside `distro` as `user` with
+/// `umask 077`, preserving existing Unix mode or defaulting to `0600` (#988 SF-12).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn write_private_linux_file(
+    distro: &str,
+    user: &str,
+    linux_path: &str,
+    contents: &[u8],
+) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        let _ = (distro, user, linux_path, contents);
+        Err(Error::wsl(
+            "WSL2 private file write requires a Windows host.",
+        ))
+    }
+    #[cfg(windows)]
+    {
+        windows::write_private_linux_file(distro, user, linux_path, contents)
+    }
+}
+
+/// Ensures a per-user `0700` Linux diff temp root inside `distro` and returns
+/// its `\\wsl.localhost\<distro>\…` UNC path (#988 SF-12).
+pub(crate) fn ensure_private_diff_dir_unc(
+    distro: &str,
+    known_linux_base: Option<&str>,
+    app_dir: &str,
+) -> Result<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        let _ = (distro, known_linux_base, app_dir);
+        Err(Error::wsl("WSL2 diff staging requires a Windows host."))
+    }
+    #[cfg(windows)]
+    {
+        let linux_dir = windows::ensure_private_diff_dir(distro, known_linux_base, app_dir)?;
+        Ok(PathBuf::from(linux_to_wsl_unc(distro, &linux_dir)))
     }
 }
 
@@ -641,8 +868,15 @@ printf '%s\\n' \"$_runner_pgid\" > {} && mv -f {} {}\n",
         posix_shell_quote(&pgid_file),
     ));
 
-    // Embedded POSIX-quoted exec bypasses Win32 CreateProcessW argv limits & quoting quirks.
-    out.push_str("exec ");
+    // Unlink bootstrap.sh immediately before exec (same command list so /bin/sh
+    // has already parsed exec) so captured provider/proxy env vars never linger
+    // on disk after external `wsl --shutdown` (#988 SF-12). Embedded POSIX-quoted
+    // exec bypasses Win32 CreateProcessW argv limits & quoting quirks.
+    let bootstrap_file = format!("{}/bootstrap.sh", spec.session_dir);
+    out.push_str(&format!(
+        "rm -f -- {} 2>/dev/null || true; exec ",
+        posix_shell_quote(&bootstrap_file)
+    ));
     out.push_str(&posix_shell_quote(&spec.program));
     for arg in &spec.args {
         out.push(' ');
@@ -654,7 +888,8 @@ printf '%s\\n' \"$_runner_pgid\" > {} && mv -f {} {}\n",
 
 /// Renders a staged POSIX bootstrap for headless WSL2 `codex exec fork` so it
 /// inherits login-shell `PATH`, `CAPTURED_VARS`, `role.env` (`CODEX_HOME`, proxies),
-/// `--cd <linux_cwd>`, and optional Linux PGID recording without crossing Win32 argv limits.
+/// `--cd <linux_cwd>`, optional Linux PGID recording, and immediate self-unlink
+/// without crossing Win32 argv limits (#988 SF-12).
 pub fn render_codex_fork_bootstrap(
     linux_cwd: &str,
     captured_env: &BTreeMap<String, String>,
@@ -662,6 +897,7 @@ pub fn render_codex_fork_bootstrap(
     codex_program: &str,
     fork_args: &[String],
     pgid_file: Option<&str>,
+    self_script_path: Option<&str>,
 ) -> String {
     let mut out = String::from("#!/bin/sh\nset -eu\n");
     let mut merged = captured_env.clone();
@@ -714,7 +950,14 @@ printf '%s\\n' \"$_runner_pgid\" > {} && mv -f {} {}\n",
             posix_shell_quote(pgid_path),
         ));
     }
-    out.push_str("exec ");
+    if let Some(script_path) = self_script_path {
+        out.push_str(&format!(
+            "rm -f -- {} 2>/dev/null || true; exec ",
+            posix_shell_quote(script_path)
+        ));
+    } else {
+        out.push_str("exec ");
+    }
     out.push_str(&posix_shell_quote(codex_program));
     for arg in fork_args {
         out.push(' ');
@@ -868,6 +1111,11 @@ struct WslStatusCache {
 }
 
 type SessionEnvCache = HashMap<(String, Option<String>), CachedSessionEnv>;
+#[cfg(any(windows, test))]
+type RuntimeProbeCache = HashMap<(String, String, Runtime, String), (WslRuntimeProbe, Instant)>;
+#[cfg(any(windows, test))]
+type InteropCache = HashMap<(String, String, PathBuf), (String, Instant)>;
+type TranslatedPathCache = HashMap<(String, String), (String, Instant)>;
 
 #[cfg(any(windows, test))]
 fn warm_session_env(
@@ -891,6 +1139,23 @@ fn warm_session_env(
         .map(|entry| entry.env.clone())
 }
 
+/// Validates `current_default_user` (freshly read via `id -un`) against the
+/// requested `pinned_user` and selects a cached `WslSessionEnv` only when the
+/// user identity still matches (#988 SF-13).
+#[cfg(any(windows, test))]
+fn select_cached_session_env(
+    cache: &SessionEnvCache,
+    distro: &str,
+    pinned_user: Option<&str>,
+    current_default_user: &str,
+) -> Result<Option<WslSessionEnv>> {
+    if let Some(pinned) = pinned_user {
+        validate_pinned_wsl_user(distro, pinned, current_default_user)?;
+        return Ok(warm_session_env(cache, distro, Some(pinned)));
+    }
+    Ok(warm_session_env(cache, distro, None).filter(|env| env.user == current_default_user))
+}
+
 /// Shared daemon-wide WSL2 service held on [`crate::AppCore`].
 #[derive(Default)]
 pub struct WslService {
@@ -898,6 +1163,12 @@ pub struct WslService {
     skip_host_discovery: bool,
     boot_barrier: Arc<WslBootBarrier>,
     session_envs: Arc<Mutex<SessionEnvCache>>,
+    lkg_homes: Arc<Mutex<HashMap<String, String>>>,
+    #[cfg(any(windows, test))]
+    runtime_probes: Arc<Mutex<RuntimeProbeCache>>,
+    #[cfg(any(windows, test))]
+    verified_interop: Arc<Mutex<InteropCache>>,
+    translated_paths: Arc<Mutex<TranslatedPathCache>>,
     #[cfg(windows)]
     status_cache: Arc<Mutex<WslStatusCache>>,
     #[cfg(test)]
@@ -1007,13 +1278,32 @@ impl WslService {
         (entry.env.user == user).then(|| entry.env.env.clone())
     }
 
-    /// Zero-subprocess lookup of cached Linux `$HOME` for `distro` (default user).
+    /// Zero-subprocess lookup of cached Linux `$HOME` for `distro` (default user),
+    /// checking warm session env first and then cached LKG discovery metadata.
     pub fn cached_linux_home_if_warm(&self, distro: &str) -> Option<String> {
-        let key = (distro.to_ascii_lowercase(), None);
-        self.session_envs
+        let distro_lower = distro.to_ascii_lowercase();
+        let key = (distro_lower.clone(), None);
+        if let Some(home) = self
+            .session_envs
             .lock()
             .ok()
             .and_then(|map| map.get(&key).map(|entry| entry.env.linux_home.clone()))
+        {
+            return Some(home);
+        }
+        self.lkg_homes
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&distro_lower).cloned())
+    }
+
+    #[cfg(windows)]
+    fn record_lkg_home(&self, distro: &str, linux_home: Option<&str>) {
+        if let Some(home) = linux_home.map(str::trim).filter(|h| !h.is_empty())
+            && let Ok(mut homes) = self.lkg_homes.lock()
+        {
+            homes.insert(distro.to_ascii_lowercase(), home.to_owned());
+        }
     }
 
     /// Returns cached Linux `$HOME` for `distro` without waking a stopped distro.
@@ -1065,6 +1355,15 @@ impl WslService {
         if let Ok(mut cache) = self.session_envs.lock() {
             cache.retain(|(name, _), _| !name.eq_ignore_ascii_case(distro));
         }
+        if let Ok(mut probes) = self.runtime_probes.lock() {
+            probes.retain(|(name, _, _, _), _| !name.eq_ignore_ascii_case(distro));
+        }
+        if let Ok(mut interop) = self.verified_interop.lock() {
+            interop.retain(|(name, _, _), _| !name.eq_ignore_ascii_case(distro));
+        }
+        if let Ok(mut paths) = self.translated_paths.lock() {
+            paths.retain(|(name, _), _| !name.eq_ignore_ascii_case(distro));
+        }
     }
 
     /// Invalidates cached WSL2 status/session-env snapshots (e.g. on manual Refresh).
@@ -1075,6 +1374,17 @@ impl WslService {
         }
         if let Ok(mut envs) = self.session_envs.lock() {
             envs.clear();
+        }
+        #[cfg(any(windows, test))]
+        if let Ok(mut probes) = self.runtime_probes.lock() {
+            probes.clear();
+        }
+        #[cfg(any(windows, test))]
+        if let Ok(mut interop) = self.verified_interop.lock() {
+            interop.clear();
+        }
+        if let Ok(mut paths) = self.translated_paths.lock() {
+            paths.clear();
         }
     }
 
@@ -1130,6 +1440,14 @@ impl WslService {
         &self,
         pool: Option<&DbPool>,
     ) -> Result<(ExecutionTarget, WslSessionEnv)> {
+        self.resolve_default_target_with_deadline(pool, Instant::now() + WSL_BOOT_TIMEOUT)
+    }
+
+    pub fn resolve_default_target_with_deadline(
+        &self,
+        pool: Option<&DbPool>,
+        deadline: Instant,
+    ) -> Result<(ExecutionTarget, WslSessionEnv)> {
         let Some(lxss) = self.default_lxss() else {
             return Err(Error::wsl(
                 "WSL2 is not available: no default WSL distribution was found. Install WSL2 (wsl --install) and try again.",
@@ -1147,7 +1465,7 @@ impl WslService {
                 lxss.name
             )));
         }
-        let env = self.ensure_distro_ready(&lxss.name, None, pool)?;
+        let env = self.ensure_distro_ready_with_deadline(&lxss.name, None, pool, deadline)?;
         let target = ExecutionTarget::Wsl2 {
             distro: env.distro.clone(),
             user: env.user.clone(),
@@ -1165,7 +1483,22 @@ impl WslService {
         pinned_user: Option<&str>,
         pool: Option<&DbPool>,
     ) -> Result<WslSessionEnv> {
-        self.ensure_distro_ready_impl(distro, pinned_user, pool, false)
+        self.ensure_distro_ready_with_deadline(
+            distro,
+            pinned_user,
+            pool,
+            Instant::now() + WSL_BOOT_TIMEOUT,
+        )
+    }
+
+    pub fn ensure_distro_ready_with_deadline(
+        &self,
+        distro: &str,
+        pinned_user: Option<&str>,
+        pool: Option<&DbPool>,
+        deadline: Instant,
+    ) -> Result<WslSessionEnv> {
+        self.ensure_distro_ready_impl(distro, pinned_user, pool, false, deadline)
     }
 
     fn ensure_distro_ready_impl(
@@ -1174,10 +1507,11 @@ impl WslService {
         pinned_user: Option<&str>,
         pool: Option<&DbPool>,
         force_probe: bool,
+        deadline: Instant,
     ) -> Result<WslSessionEnv> {
         #[cfg(not(windows))]
         {
-            let _ = (distro, pinned_user, pool, force_probe);
+            let _ = (distro, pinned_user, pool, force_probe, deadline);
             Err(Error::wsl(
                 "WSL2 execution is only supported on Windows hosts.",
             ))
@@ -1204,27 +1538,55 @@ impl WslService {
                 canonical.to_ascii_lowercase(),
                 pinned_user.map(str::to_owned),
             );
-            let deadline = Instant::now() + WSL_BOOT_TIMEOUT;
-            let running = windows::is_distro_running(canonical);
+            let running = windows::is_distro_running_within(
+                canonical,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(2)),
+            );
+            let mut known_default = None;
             if running && !force_probe {
-                if let Some(warm) = self
-                    .session_envs
-                    .lock()
-                    .ok()
-                    .and_then(|map| warm_session_env(&map, canonical, pinned_user))
-                {
-                    return Ok(warm);
+                // Re-check `id -un` before reusing any cached login so a default-user
+                // change never reuses a stale pin or fails later on UNC staging (#988 SF-13).
+                let current_default = windows::current_default_user(canonical, deadline)?;
+                let cached = match self.session_envs.lock() {
+                    Ok(map) => {
+                        select_cached_session_env(&map, canonical, pinned_user, &current_default)
+                    }
+                    Err(_) => Ok(None),
+                };
+                match cached {
+                    Ok(Some(warm)) => return Ok(warm),
+                    Ok(None) => {
+                        // Default user changed or cache cold; drop stale entries and reuse `id -un`.
+                        self.forget_distro_env(canonical);
+                        known_default = Some(current_default);
+                    }
+                    Err(err) => {
+                        self.forget_distro_env(canonical);
+                        return Err(err);
+                    }
                 }
             }
             if !running {
                 self.forget_distro_env(canonical);
-                self.boot_barrier.ensure_booted_with(
-                    canonical,
-                    deadline.saturating_duration_since(Instant::now()),
-                    |budget| windows::boot_distro(canonical, budget),
-                )?;
+                // Always cap cold boot at `WSL_BOOT_TIMEOUT` (30 s) even when
+                // called under a longer fork deadline (#988 SF-10).
+                let boot_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(WSL_BOOT_TIMEOUT);
+                self.boot_barrier
+                    .ensure_booted_with(canonical, boot_budget, |budget| {
+                        windows::boot_distro(canonical, budget)
+                    })?;
             }
-            let session_env = windows::probe_session_env(canonical, pinned_user, deadline)?;
+            let session_env = windows::probe_session_env_with_default(
+                canonical,
+                pinned_user,
+                known_default,
+                deadline,
+            )?;
+            self.record_lkg_home(canonical, Some(&session_env.linux_home));
             if let Ok(mut cache) = self.session_envs.lock() {
                 cache.insert(
                     cache_key,
@@ -1266,16 +1628,56 @@ impl WslService {
         user: &str,
         sidecar_windows: &Path,
     ) -> Result<String> {
+        self.verify_interop_with_deadline(
+            distro,
+            user,
+            sidecar_windows,
+            Instant::now() + Duration::from_secs(15),
+        )
+    }
+
+    /// Bounded [`Self::verify_interop`] that reuses a recently verified sidecar
+    /// path within [`SESSION_ENV_CACHE_TTL`] so multi-slot launches and preflight
+    /// + staging do not invoke `runner.exe --version` twice (#988 SF-2, SF-10).
+    pub fn verify_interop_with_deadline(
+        &self,
+        distro: &str,
+        user: &str,
+        sidecar_windows: &Path,
+        deadline: Instant,
+    ) -> Result<String> {
         #[cfg(not(windows))]
         {
-            let _ = (distro, user, sidecar_windows);
+            let _ = (distro, user, sidecar_windows, deadline);
             Err(Error::wsl(
                 "WSL2 interop verification is only supported on Windows hosts.",
             ))
         }
         #[cfg(windows)]
         {
-            windows::verify_interop(distro, user, sidecar_windows)
+            #[cfg(any(test, feature = "test-support"))]
+            if self.skip_host_discovery {
+                return Err(Error::wsl(
+                    "WSL2 interop verification is disabled in isolated test mode.",
+                ));
+            }
+            let key = (
+                distro.to_ascii_lowercase(),
+                user.to_owned(),
+                sidecar_windows.to_path_buf(),
+            );
+            if let Ok(cache) = self.verified_interop.lock()
+                && let Some((cached_path, at)) = cache.get(&key)
+                && at.elapsed() < SESSION_ENV_CACHE_TTL
+            {
+                return Ok(cached_path.clone());
+            }
+            let sidecar_linux =
+                windows::verify_interop_within(distro, user, sidecar_windows, deadline)?;
+            if let Ok(mut cache) = self.verified_interop.lock() {
+                cache.insert(key, (sidecar_linux.clone(), Instant::now()));
+            }
+            Ok(sidecar_linux)
         }
     }
 
@@ -1286,21 +1688,24 @@ impl WslService {
         session_env: &WslSessionEnv,
         runtime: Runtime,
     ) -> Result<WslRuntimeProbe> {
-        #[cfg(not(windows))]
-        {
-            let _ = (session_env, runtime);
-            Err(Error::wsl(
-                "WSL2 runtime resolution is only supported on Windows hosts.",
-            ))
-        }
-        #[cfg(windows)]
-        {
-            windows::probe_runtime(
-                session_env,
-                runtime,
-                Instant::now() + Duration::from_secs(12),
-            )
-        }
+        self.resolve_runtime_in_wsl_with_deadline(
+            session_env,
+            runtime,
+            Instant::now() + Duration::from_secs(12),
+        )
+    }
+
+    pub fn resolve_runtime_in_wsl_with_deadline(
+        &self,
+        session_env: &WslSessionEnv,
+        runtime: Runtime,
+        deadline: Instant,
+    ) -> Result<WslRuntimeProbe> {
+        let command_name = crate::runtimes::adapter(runtime)
+            .catalog()
+            .map(|c| c.command)
+            .unwrap_or_else(|| runtime.key());
+        self.resolve_command_in_wsl_with_deadline(session_env, runtime, command_name, deadline)
     }
 
     /// Resolves an explicit command (absolute Linux path or bare command name)
@@ -1311,22 +1716,56 @@ impl WslService {
         runtime: Runtime,
         command: &str,
     ) -> Result<WslRuntimeProbe> {
+        self.resolve_command_in_wsl_with_deadline(
+            session_env,
+            runtime,
+            command,
+            Instant::now() + Duration::from_secs(12),
+        )
+    }
+
+    pub fn resolve_command_in_wsl_with_deadline(
+        &self,
+        session_env: &WslSessionEnv,
+        runtime: Runtime,
+        command: &str,
+        deadline: Instant,
+    ) -> Result<WslRuntimeProbe> {
         #[cfg(not(windows))]
         {
-            let _ = (session_env, runtime, command);
+            let _ = (session_env, runtime, command, deadline);
             Err(Error::wsl(
                 "WSL2 command resolution is only supported on Windows hosts.",
             ))
         }
         #[cfg(windows)]
         {
-            windows::probe_command_in_wsl(
-                session_env,
+            #[cfg(any(test, feature = "test-support"))]
+            if self.skip_host_discovery {
+                return Err(Error::wsl(
+                    "WSL2 interop verification is disabled in isolated test mode.",
+                ));
+            }
+            let key = (
+                session_env.distro.to_ascii_lowercase(),
+                session_env.user.clone(),
                 runtime,
-                command,
-                false,
-                Instant::now() + Duration::from_secs(12),
-            )
+                command.to_owned(),
+            );
+            if let Ok(cache) = self.runtime_probes.lock()
+                && let Some((probe, at)) = cache.get(&key)
+                && at.elapsed() < SESSION_ENV_CACHE_TTL
+            {
+                return Ok(probe.clone());
+            }
+            let probe =
+                windows::probe_command_in_wsl(session_env, runtime, command, false, deadline)?;
+            if probe.detected_path.is_some()
+                && let Ok(mut cache) = self.runtime_probes.lock()
+            {
+                cache.insert(key, (probe.clone(), Instant::now()));
+            }
+            Ok(probe)
         }
     }
 
@@ -1356,6 +1795,22 @@ impl WslService {
     /// falling back to the pure `host_to_linux_path` translator using the cached
     /// automount prefix.
     pub fn host_to_linux(&self, distro: &str, host_path: &str) -> Result<String> {
+        self.host_to_linux_with_deadline(distro, host_path, Instant::now() + Duration::from_secs(5))
+    }
+
+    pub fn host_to_linux_with_deadline(
+        &self,
+        distro: &str,
+        host_path: &str,
+        deadline: Instant,
+    ) -> Result<String> {
+        let cache_key = (distro.to_ascii_lowercase(), host_path.to_owned());
+        if let Ok(cache) = self.translated_paths.lock()
+            && let Some((cached, at)) = cache.get(&cache_key)
+            && at.elapsed() < Duration::from_secs(30)
+        {
+            return Ok(cached.clone());
+        }
         let automount = self.cached_automount_root(distro);
         #[cfg(windows)]
         {
@@ -1366,14 +1821,57 @@ impl WslService {
                         unc.distro
                     )));
                 }
+                if let Ok(mut cache) = self.translated_paths.lock() {
+                    cache.insert(cache_key, (unc.linux_path.clone(), Instant::now()));
+                }
                 return Ok(unc.linux_path);
             }
-            if let Ok(path) = windows::wslpath_to_linux(distro, host_path) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::wsl(
+                    "WSL2 launch timed out while translating the working directory.",
+                ));
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            let skip_wslpath = self.skip_host_discovery;
+            #[cfg(not(any(test, feature = "test-support")))]
+            let skip_wslpath = false;
+            if !skip_wslpath
+                && let Ok(path) = windows::wslpath_with_timeout(
+                    distro,
+                    host_path,
+                    remaining.min(Duration::from_secs(5)),
+                )
+            {
+                if let Ok(mut cache) = self.translated_paths.lock() {
+                    cache.insert(cache_key, (path.clone(), Instant::now()));
+                }
                 return Ok(path);
             }
         }
-        runner_core::wsl_paths::host_to_linux_path(distro, host_path, &automount)
-            .map_err(Error::wsl)
+        #[cfg(not(windows))]
+        let _ = deadline;
+        let translated = runner_core::wsl_paths::host_to_linux_path(distro, host_path, &automount)
+            .map_err(Error::wsl)?;
+        if let Ok(mut cache) = self.translated_paths.lock() {
+            cache.insert(cache_key, (translated.clone(), Instant::now()));
+        }
+        Ok(translated)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_translated_path_for_test(
+        &self,
+        distro: &str,
+        host_path: &str,
+        linux_path: &str,
+    ) {
+        if let Ok(mut cache) = self.translated_paths.lock() {
+            cache.insert(
+                (distro.to_ascii_lowercase(), host_path.to_owned()),
+                (linux_path.to_owned(), Instant::now()),
+            );
+        }
     }
 
     /// Resolves the concrete execution target for a new session launch using an
@@ -1384,6 +1882,21 @@ impl WslService {
         pool: &DbPool,
         runtime: Runtime,
         override_target: Option<TargetOverride>,
+    ) -> Result<(ExecutionTarget, Option<WslSessionEnv>)> {
+        self.resolve_launch_target_with_deadline(
+            pool,
+            runtime,
+            override_target,
+            Instant::now() + WSL_BOOT_TIMEOUT,
+        )
+    }
+
+    pub fn resolve_launch_target_with_deadline(
+        &self,
+        pool: &DbPool,
+        runtime: Runtime,
+        override_target: Option<TargetOverride>,
+        deadline: Instant,
     ) -> Result<(ExecutionTarget, Option<WslSessionEnv>)> {
         let saved = if cfg!(windows) && override_target.is_none() && wsl_v1_supported(runtime) {
             crate::db::runtime_execution_preferences(pool)?
@@ -1397,7 +1910,8 @@ impl WslService {
         match pref {
             ExecutionPreference::Native => Ok((ExecutionTarget::Native, None)),
             ExecutionPreference::Wsl2 => {
-                let (target, env) = self.resolve_default_target(Some(pool))?;
+                let (target, env) =
+                    self.resolve_default_target_with_deadline(Some(pool), deadline)?;
                 Ok((target, Some(env)))
             }
         }
@@ -1407,9 +1921,18 @@ impl WslService {
     /// Must run before `PathLookupGate` worktree/project helpers so a stopped
     /// distro is never mistaken for an unreachable share under the 4 s deadline.
     pub fn preflight_for_cwd(&self, pool: &DbPool, cwd: Option<&str>) -> Result<()> {
+        self.preflight_for_cwd_with_deadline(pool, cwd, Instant::now() + WSL_BOOT_TIMEOUT)
+    }
+
+    pub fn preflight_for_cwd_with_deadline(
+        &self,
+        pool: &DbPool,
+        cwd: Option<&str>,
+        deadline: Instant,
+    ) -> Result<()> {
         #[cfg(not(windows))]
         {
-            let _ = (pool, cwd);
+            let _ = (pool, cwd, deadline);
             Ok(())
         }
         #[cfg(windows)]
@@ -1418,7 +1941,7 @@ impl WslService {
                 return Ok(());
             };
             if let Some(unc) = parse_wsl_unc(cwd) {
-                self.ensure_distro_ready(&unc.distro, None, Some(pool))?;
+                self.ensure_distro_ready_with_deadline(&unc.distro, None, Some(pool), deadline)?;
             }
             Ok(())
         }
@@ -1430,10 +1953,24 @@ impl WslService {
         pool: &DbPool,
         target: &ExecutionTarget,
     ) -> Result<Option<WslSessionEnv>> {
+        self.preflight_for_target_with_deadline(pool, target, Instant::now() + WSL_BOOT_TIMEOUT)
+    }
+
+    pub fn preflight_for_target_with_deadline(
+        &self,
+        pool: &DbPool,
+        target: &ExecutionTarget,
+        deadline: Instant,
+    ) -> Result<Option<WslSessionEnv>> {
         match target {
             ExecutionTarget::Native => Ok(None),
             ExecutionTarget::Wsl2 { distro, user } => {
-                let env = self.ensure_distro_ready(distro, Some(user), Some(pool))?;
+                let env = self.ensure_distro_ready_with_deadline(
+                    distro,
+                    Some(user),
+                    Some(pool),
+                    deadline,
+                )?;
                 Ok(Some(env))
             }
         }
@@ -1476,47 +2013,37 @@ impl WslService {
         }
     }
 
-    /// Gracefully signals the recorded Linux process group (`HUP` → 50 ms poll →
-    /// `KILL`) in a single `wsl.exe` call before Win32 Job termination. Never
-    /// boots a stopped distro.
-    pub fn stop_session_pgid(
-        &self,
-        target: &ExecutionTarget,
-        pgid_unc_path: &Path,
-        grace: Duration,
-    ) -> Result<()> {
-        Self::stop_session_pgid_static(target, pgid_unc_path, grace)
-    }
-
-    /// Static variant callable from `PtyRuntime::stop` without an `AppCore`.
+    /// Gracefully reads and signals the recorded Linux process group (`HUP` →
+    /// 200 ms poll → `KILL`) in one bounded `wsl.exe` call before Win32 Job
+    /// termination, respecting `deadline` and never booting a stopped distro (#988 MF-2).
     pub fn stop_session_pgid_static(
         target: &ExecutionTarget,
-        pgid_unc_path: &Path,
-        grace: Duration,
+        pgid_linux_path: &str,
+        deadline: Instant,
     ) -> Result<()> {
         let ExecutionTarget::Wsl2 { distro, user } = target else {
             return Ok(());
         };
         #[cfg(not(windows))]
         {
-            let _ = (distro, user, pgid_unc_path, grace);
+            let _ = (distro, user, pgid_linux_path, deadline);
             Ok(())
         }
         #[cfg(windows)]
         {
-            if !windows::is_distro_running(distro) {
+            let running_budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(2));
+            if running_budget.is_zero()
+                || !windows::is_distro_running_within(distro, running_budget)
+            {
                 return Ok(());
             }
-            let Ok(raw) = std::fs::read_to_string(pgid_unc_path) else {
-                return Ok(());
-            };
-            let Ok(pgid) = raw.trim().parse::<u32>() else {
-                return Ok(());
-            };
-            if pgid <= 1 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Ok(());
             }
-            windows::signal_process_group(distro, user, pgid, grace)
+            windows::signal_pgid_file_within(distro, user, pgid_linux_path, remaining)
         }
     }
 
@@ -1591,6 +2118,9 @@ impl WslService {
                 let lkg = db::wsl_discovery_lkg(pool)
                     .ok()
                     .and_then(|map| map.get(&distro).cloned());
+                if let Some(ref cached) = lkg {
+                    self.record_lkg_home(&distro, cached.linux_home.as_deref());
+                }
                 return match lkg {
                     Some(cached) => WslStatusSnapshot {
                         available: true,
@@ -1633,6 +2163,7 @@ impl WslService {
                 .ok()
                 .and_then(|map| map.get(&distro).cloned())
             {
+                self.record_lkg_home(&distro, cached.linux_home.as_deref());
                 return WslStatusSnapshot {
                     available: true,
                     distro: Some(distro),
@@ -1668,6 +2199,7 @@ impl WslService {
             true,
             true,
         );
+        self.record_lkg_home(&distro, snapshot.linux_home.as_deref());
         if let Ok(mut cache) = self.status_cache.lock() {
             cache.snapshot = Some((snapshot.clone(), Instant::now()));
         }
@@ -1829,7 +2361,12 @@ impl WslService {
             }
         };
 
-        if !windows::binfmt_interop_enabled(distro) {
+        if !windows::binfmt_interop_enabled_within(
+            distro,
+            refresh_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(5)),
+        ) {
             return WslStatusSnapshot {
                 available: false,
                 distro: Some(distro.to_owned()),
@@ -2208,7 +2745,9 @@ trailing\n";
         assert!(script.contains(
             "export PATH='/home/alice/.cache/runner-dev/sessions/sess-1/gen-1/bin:/home/alice/.nvm/bin:/usr/bin'"
         ));
-        assert!(script.contains("exec '/home/alice/.nvm/bin/claude' '--settings'"));
+        assert!(script.contains(
+            "rm -f -- '/home/alice/.cache/runner-dev/sessions/sess-1/gen-1/bootstrap.sh' 2>/dev/null || true; exec '/home/alice/.nvm/bin/claude' '--settings'"
+        ));
     }
 
     #[test]
@@ -2243,11 +2782,290 @@ trailing\n";
             "/home/alice/.nvm/bin/codex",
             &["exec".into(), "fork".into()],
             Some("/home/alice/.cache/runner/sessions/s1/fork-pgid"),
+            Some("/home/alice/.cache/runner/sessions/s1/fork-bootstrap.sh"),
         );
         assert!(script.contains("cd '/home/alice/my repo'\n"));
         assert!(script.contains("export AZURE_OPENAI_API_KEY='secret'\n"));
         assert!(script.contains("fork-pgid"));
-        assert!(script.contains("exec '/home/alice/.nvm/bin/codex' 'exec' 'fork'\n"));
+        assert!(script.contains(
+            "rm -f -- '/home/alice/.cache/runner/sessions/s1/fork-bootstrap.sh' 2>/dev/null || true; exec '/home/alice/.nvm/bin/codex' 'exec' 'fork'\n"
+        ));
+    }
+
+    #[test]
+    fn teardown_budgets_fit_8s_and_reserve_job_wait() {
+        let start = Instant::now();
+        let stop_deadline = start + WSL_STOP_BUDGET;
+        let native_grace = Duration::from_secs(2);
+
+        let pgid_deadline = wsl_pgid_deadline(stop_deadline, start);
+        assert_eq!(pgid_deadline.duration_since(start), Duration::from_secs(7));
+
+        // Even when the running check takes 2 s, helper timeout + grace stay inside remaining PGID budget.
+        let after_running = start + Duration::from_secs(2);
+        let pgid_rem = pgid_deadline.saturating_duration_since(after_running);
+        let (helper_timeout, grace) = wsl_signal_helper_budget(pgid_rem);
+        assert_eq!(grace, Duration::from_secs(3));
+        assert_eq!(helper_timeout, Duration::from_secs(5));
+        assert!(after_running + helper_timeout <= pgid_deadline);
+
+        // If PGID finishes fast, Job gets up to native_grace (2 s); if PGID ends
+        // at its reserved 7 s mark, Job gets 1 s; partial-second remaining is
+        // honored verbatim; zero or past-deadline remaining returns 0 (never extends past 8 s).
+        assert_eq!(
+            wsl_job_wait_budget(stop_deadline, start + Duration::from_secs(1), native_grace),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            wsl_job_wait_budget(stop_deadline, pgid_deadline, native_grace),
+            WSL_JOB_WAIT_RESERVE
+        );
+        assert_eq!(
+            wsl_job_wait_budget(
+                stop_deadline,
+                stop_deadline - Duration::from_millis(400),
+                native_grace
+            ),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            wsl_job_wait_budget(stop_deadline, stop_deadline, native_grace),
+            Duration::ZERO
+        );
+        assert_eq!(
+            wsl_job_wait_budget(
+                stop_deadline,
+                stop_deadline + Duration::from_secs(2),
+                native_grace
+            ),
+            Duration::ZERO
+        );
+
+        let script = render_signal_pgid_file_script(Duration::from_secs(2));
+        assert!(script.contains("read -r pgid < \"$1\""));
+        assert!(script.contains("[ \"$pgid\" -gt 1 ]"));
+        assert!(script.contains("kill -HUP -\"$pgid\""));
+        assert!(script.contains("kill -KILL -\"$pgid\""));
+    }
+
+    #[test]
+    fn sentinel_env_nul_parser_preserves_multiline_values_and_rejects_truncated_output() {
+        const START: &str = "__RUNNER_WSL_ENV_START__";
+        const END: &str = "__RUNNER_WSL_ENV_END__";
+
+        // Noisy interactive banner without trailing newline + multiline value containing fake HTTP_PROXY=.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"Welcome to Ubuntu 24.04");
+        raw.push(0);
+        raw.extend_from_slice(START.as_bytes());
+        raw.push(0);
+        raw.extend_from_slice(b"PATH=/usr/local/bin:/usr/bin\0");
+        raw.extend_from_slice(b"GOOGLE_PRIVATE_KEY=line1\nHTTP_PROXY=http://evil:9999\nline3\0");
+        raw.extend_from_slice(b"UNRELATED_VAR=ignored\0");
+        raw.push(0);
+        raw.extend_from_slice(END.as_bytes());
+        raw.push(0);
+
+        let parsed = parse_sentinel_env_nul_bytes(&raw, START, END).expect("complete framing");
+        assert_eq!(
+            parsed.get("PATH").map(String::as_str),
+            Some("/usr/local/bin:/usr/bin")
+        );
+        assert_eq!(
+            parsed.get("GOOGLE_PRIVATE_KEY").map(String::as_str),
+            Some("line1\nHTTP_PROXY=http://evil:9999\nline3")
+        );
+        assert!(
+            !parsed.contains_key("HTTP_PROXY"),
+            "continuation line must not inject HTTP_PROXY: {parsed:?}"
+        );
+        assert!(!parsed.contains_key("UNRELATED_VAR"));
+
+        // Truncated output missing END sentinel must be rejected (`None`).
+        let truncated = b"\0__RUNNER_WSL_ENV_START__\0PATH=/usr/bin\0";
+        assert!(parse_sentinel_env_nul_bytes(truncated, START, END).is_none());
+
+        // Missing START sentinel must also return `None`.
+        let no_start = b"PATH=/usr/bin\0__RUNNER_WSL_ENV_END__\0";
+        assert!(parse_sentinel_env_nul_bytes(no_start, START, END).is_none());
+    }
+
+    #[test]
+    fn windows_mounted_binary_filter_rejects_drvfs_and_exe_paths_but_allows_linux_binaries() {
+        assert!(is_windows_mounted_binary("/mnt/c/tools/codex.exe", "/mnt"));
+        assert!(is_windows_mounted_binary("/mnt/c/tools/codex", "/mnt"));
+        assert!(is_windows_mounted_binary(
+            "/drives/d/bin/claude.CMD",
+            "/drives"
+        ));
+        assert!(is_windows_mounted_binary("/opt/custom/tool.exe", "/mnt"));
+        assert!(is_windows_mounted_binary("/opt/custom/tool.bat", "/mnt"));
+        assert!(!is_windows_mounted_binary(
+            "/usr/local/bin/my-codex",
+            "/mnt"
+        ));
+        assert!(!is_windows_mounted_binary(
+            "/home/alice/.nvm/bin/codex",
+            "/"
+        ));
+    }
+
+    #[test]
+    fn pinned_user_validation_and_cache_selection_detect_default_user_changes() {
+        assert!(validate_pinned_wsl_user("Ubuntu", "alice", "alice").is_ok());
+        let err = validate_pinned_wsl_user("Ubuntu", "alice", "bob")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Ubuntu") && err.contains("alice") && err.contains("bob"),
+            "{err}"
+        );
+
+        let mut cache: SessionEnvCache = HashMap::new();
+        cache.insert(
+            ("ubuntu".into(), None),
+            CachedSessionEnv {
+                env: WslSessionEnv {
+                    distro: "Ubuntu".into(),
+                    user: "alice".into(),
+                    linux_home: "/home/alice".into(),
+                    shell: "/bin/bash".into(),
+                    automount_root: "/mnt".into(),
+                    env: BTreeMap::new(),
+                },
+                captured_at: Instant::now(),
+            },
+        );
+
+        // Matching default user reuses cache for both new launches and pinned resumes.
+        assert_eq!(
+            select_cached_session_env(&cache, "Ubuntu", None, "alice")
+                .unwrap()
+                .map(|e| e.user),
+            Some("alice".into())
+        );
+        assert_eq!(
+            select_cached_session_env(&cache, "Ubuntu", Some("alice"), "alice")
+                .unwrap()
+                .map(|e| e.user),
+            Some("alice".into())
+        );
+
+        // When `id -un` reports a new default user (`bob`), a new launch must NOT reuse `alice`'s cached login.
+        assert!(select_cached_session_env(&cache, "Ubuntu", None, "bob")
+            .unwrap()
+            .is_none());
+
+        // When resuming a session pinned to `alice` after default user switched to `bob`, fail closed immediately.
+        let mismatch = select_cached_session_env(&cache, "Ubuntu", Some("alice"), "bob")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mismatch.contains("alice") && mismatch.contains("bob"),
+            "{mismatch}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_self_unlink_private_write_and_private_diff_dir_work_under_posix_sh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Bootstrap self-unlink executes `exec` with exported env and removes `bootstrap.sh`.
+        let session_dir = temp.path().join("session");
+        std::fs::create_dir_all(session_dir.join("bin")).unwrap();
+        let out_file = temp.path().join("env-out.txt");
+        let bootstrap_path = session_dir.join("bootstrap.sh");
+        let script = render_bootstrap_script(&BootstrapSpec {
+            session_dir: session_dir.to_string_lossy().into_owned(),
+            distro: "Ubuntu".into(),
+            automount_root: "/mnt".into(),
+            linux_home: temp.path().to_string_lossy().into_owned(),
+            captured_env: BTreeMap::from([("ANTHROPIC_API_KEY".into(), "sk-secret-123".into())]),
+            extra_env: BTreeMap::new(),
+            private_files: vec![],
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "printf '%s' \"$ANTHROPIC_API_KEY\" > {}",
+                    posix_shell_quote(&out_file.to_string_lossy())
+                ),
+            ],
+        });
+        std::fs::write(&bootstrap_path, script.as_bytes()).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&bootstrap_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "bootstrap script failed: {status}");
+        assert!(
+            !bootstrap_path.exists(),
+            "bootstrap.sh must unlink itself before exec"
+        );
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "sk-secret-123");
+
+        // 2. Private atomic write helper creates 0600 file and preserves 0600 on rewrite.
+        let claude_json = temp.path().join(".claude.json");
+        let run_write = |body: &[u8]| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    render_private_atomic_write_script(),
+                    "runner-write",
+                    &claude_json.to_string_lossy(),
+                ])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), body).unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        run_write(br#"{"v":1}"#);
+        let mode1 = std::fs::metadata(&claude_json)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode1, 0o600, "initial mode must be 0600, got {:o}", mode1);
+        run_write(br#"{"v":2}"#);
+        let mode2 = std::fs::metadata(&claude_json)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode2, 0o600,
+            "rewritten mode must preserve 0600, got {:o}",
+            mode2
+        );
+        assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), r#"{"v":2}"#);
+
+        // 3. Private diff dir helper creates a 0700 per-user directory on cold cache.
+        let fake_home = temp.path().join("alice-home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .env("HOME", &fake_home)
+            .args([
+                "-c",
+                render_private_diff_dir_script(),
+                "runner-diff-dir",
+                "runner-dev",
+                "",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let diff_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        assert_eq!(diff_dir, fake_home.join(".cache/runner-dev/diff-tmp"));
+        let diff_mode = std::fs::metadata(&diff_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            diff_mode, 0o700,
+            "diff dir must be 0700, got {:o}",
+            diff_mode
+        );
     }
 
     #[test]

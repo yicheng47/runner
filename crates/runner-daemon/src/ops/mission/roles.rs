@@ -187,11 +187,18 @@ fn add_checked(
         },
         role,
     };
+    let launch_deadline =
+        std::time::Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT;
     let effective_runtime = runtime.or_else(|| crate::model::Runtime::parse(&member.role.runtime));
     let execution_target = if let Some(rt) = effective_runtime {
         state
             .wsl
-            .resolve_launch_target(&state.db, rt, input.execution_target)?
+            .resolve_launch_target_with_deadline(
+                &state.db,
+                rt,
+                input.execution_target,
+                launch_deadline,
+            )?
             .0
     } else {
         runner_core::wsl_paths::ExecutionTarget::Native
@@ -206,7 +213,9 @@ fn add_checked(
             .app_data_dir
             .join("bin")
             .join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
-        state.wsl.verify_interop(distro, user, &sidecar_windows)?;
+        state
+            .wsl
+            .verify_interop_with_deadline(distro, user, &sidecar_windows, launch_deadline)?;
     }
     let mission_goal = crate::router::LaunchInputs::latest_mission_goal_text(&log);
     let mut prompt_plan = state
@@ -225,10 +234,13 @@ fn add_checked(
                 error
             }
         })?;
+    prompt_plan.wsl_deadline = execution_target.is_wsl().then_some(launch_deadline);
     prompt_plan.execution_target = execution_target.clone();
-    state
-        .wsl
-        .preflight_for_cwd(&state.db, mission.cwd.as_deref())?;
+    state.wsl.preflight_for_cwd_with_deadline(
+        &state.db,
+        mission.cwd.as_deref(),
+        launch_deadline,
+    )?;
     crate::ops::session::restore_missing_worktree_for_cwd(
         state,
         mission.cwd.as_deref(),

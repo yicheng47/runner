@@ -786,6 +786,8 @@ pub async fn mission_start_impl_with_size(
     let (initial_size, size_source) =
         mission_fork_size(initial_size, *state.mission_grid_hint.lock().unwrap());
 
+    let launch_deadline =
+        std::time::Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT;
     let was_completed = crate::db::is_onboarding_completed(&state.db).unwrap_or(false);
     let sidecar_windows = state
         .app_data_dir
@@ -808,7 +810,12 @@ pub async fn mission_start_impl_with_size(
                 continue;
             }
             let target = match crate::model::Runtime::parse(rt_key) {
-                Some(rt) => state.wsl.resolve_launch_target(&state.db, rt, None)?.0,
+                Some(rt) => {
+                    state
+                        .wsl
+                        .resolve_launch_target_with_deadline(&state.db, rt, None, launch_deadline)?
+                        .0
+                }
                 None => runner_core::wsl_paths::ExecutionTarget::Native,
             };
             crate::ops::session::reject_cross_distro_cwd(&target, input.cwd.as_deref())?;
@@ -823,18 +830,27 @@ pub async fn mission_start_impl_with_size(
             {
                 let key = (distro.to_ascii_lowercase(), user.clone());
                 if verified_interop.insert(key) {
-                    state.wsl.verify_interop(distro, user, &sidecar_windows)?;
+                    state.wsl.verify_interop_with_deadline(
+                        distro,
+                        user,
+                        &sidecar_windows,
+                        launch_deadline,
+                    )?;
                 }
             }
             pre_resolved_targets.insert(rt_key.clone(), target);
         }
         // Pre-flight WSL2 cwd before holding `worktree_gate` (#988).
-        state
-            .wsl
-            .preflight_for_cwd(&state.db, input.cwd.as_deref())?;
-        state
-            .wsl
-            .preflight_for_cwd(&state.db, prepared.explicit_project_cwd.as_deref())?;
+        state.wsl.preflight_for_cwd_with_deadline(
+            &state.db,
+            input.cwd.as_deref(),
+            launch_deadline,
+        )?;
+        state.wsl.preflight_for_cwd_with_deadline(
+            &state.db,
+            prepared.explicit_project_cwd.as_deref(),
+            launch_deadline,
+        )?;
         let _reg_guard = state.files.worktree_gate().read();
         let (project_id, cwd) = prepare_mission_fs(&state.files, &mut input, &prepared)?;
         let mut conn = state.db.get()?;
@@ -897,7 +913,12 @@ pub async fn mission_start_impl_with_size(
             cached.clone()
         } else {
             match crate::model::Runtime::parse(effective_runtime) {
-                Some(rt) => match state.wsl.resolve_launch_target(&state.db, rt, None) {
+                Some(rt) => match state.wsl.resolve_launch_target_with_deadline(
+                    &state.db,
+                    rt,
+                    None,
+                    launch_deadline,
+                ) {
                     Ok((target, _)) => {
                         pre_resolved_targets.insert(effective_runtime.to_owned(), target.clone());
                         target
@@ -919,7 +940,12 @@ pub async fn mission_start_impl_with_size(
         {
             let key = (distro.to_ascii_lowercase(), user.clone());
             if verified_interop.insert(key) {
-                if let Err(e) = state.wsl.verify_interop(distro, user, &sidecar_windows) {
+                if let Err(e) = state.wsl.verify_interop_with_deadline(
+                    distro,
+                    user,
+                    &sidecar_windows,
+                    launch_deadline,
+                ) {
                     if let Ok(conn) = state.db.get() {
                         let _ = repo::mission::abort(&conn, &out.mission.id, Utc::now());
                     }
@@ -944,6 +970,7 @@ pub async fn mission_start_impl_with_size(
             Some(&mission_goal),
         ) {
             Ok(mut plan) => {
+                plan.wsl_deadline = slot_target.is_wsl().then_some(launch_deadline);
                 plan.execution_target = slot_target;
                 prompt_plans.push(plan);
             }
@@ -1311,6 +1338,18 @@ pub fn mission_resume_with_size_and_options(
     size: Option<(u16, u16)>,
     restore_in_main: bool,
 ) -> Result<ResumeMissionOutput> {
+    let launch_deadline =
+        std::time::Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT;
+    mission_resume_with_size_options_and_deadline(state, id, size, restore_in_main, launch_deadline)
+}
+
+pub(crate) fn mission_resume_with_size_options_and_deadline(
+    state: &AppCore,
+    id: &str,
+    size: Option<(u16, u16)>,
+    restore_in_main: bool,
+    launch_deadline: std::time::Instant,
+) -> Result<ResumeMissionOutput> {
     if restore_in_main {
         {
             let _write_guard = state.files.worktree_gate().write();
@@ -1403,12 +1442,13 @@ pub fn mission_resume_with_size_and_options(
             }
         }
         return mission_resume_with(state, id, |state, session_id| {
-            crate::ops::session::session_resume(
+            crate::ops::session::session_resume_with_deadline(
                 state,
                 session_id,
                 size.map(|s| s.0),
                 size.map(|s| s.1),
                 false,
+                launch_deadline,
             )
             .map(|_| ())
         });
@@ -1427,25 +1467,22 @@ pub fn mission_resume_with_size_and_options(
                 repo::mission::get(&conn, id)?
             } {
                 if mission.archived_at.is_none() {
-                    let pinned = candidates.iter().filter(|candidate| {
-                        !matches!(candidate.session.status, SessionStatus::Running)
-                            && candidate.execution_target.is_wsl()
-                    });
                     let cwd = mission.cwd.as_deref();
-                    for candidate in pinned.clone() {
-                        crate::ops::session::reject_cross_distro_cwd(
-                            &candidate.execution_target,
+                    // Only pre-boot the shared distro backing `mission.cwd` (never
+                    // validating any slot's pinned user here); keep per-slot pin and
+                    // target preflight inside `mission_resume_with` so one broken or
+                    // default-user-mismatched WSL slot never blocks other slots (#988 SF-1).
+                    if cwd
+                        .and_then(runner_core::wsl_paths::parse_wsl_unc)
+                        .is_some()
+                    {
+                        if let Err(error) = state.wsl.preflight_for_cwd_with_deadline(
+                            &state.db,
                             cwd,
-                        )?;
-                    }
-                    // A pinned slot already boots the UNC share under its saved user.
-                    if pinned.clone().next().is_none() {
-                        state.wsl.preflight_for_cwd(&state.db, cwd)?;
-                    }
-                    for candidate in pinned {
-                        state
-                            .wsl
-                            .preflight_for_target(&state.db, &candidate.execution_target)?;
+                            launch_deadline,
+                        ) {
+                            log::warn!("mission {id} shared WSL cwd preflight failed: {error}");
+                        }
                     }
                     crate::ops::session::restore_missing_worktree_for_cwd(
                         state,
@@ -1457,12 +1494,13 @@ pub fn mission_resume_with_size_and_options(
         }
     }
     mission_resume_with(state, id, |state, session_id| {
-        crate::ops::session::session_resume(
+        crate::ops::session::session_resume_with_deadline(
             state,
             session_id,
             size.map(|s| s.0),
             size.map(|s| s.1),
             false,
+            launch_deadline,
         )
         .map(|_| ())
     })
@@ -2062,3 +2100,419 @@ mod tests;
 
 #[cfg(test)]
 mod project_tests;
+
+#[cfg(test)]
+mod wsl_mission_review_tests {
+    use std::collections::HashMap;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    use super::*;
+    use crate::session::runtime::{
+        OutputStream, RuntimeOutput, RuntimeResult, RuntimeSession, SessionRuntime,
+        SessionStatus as PtyStatus, SpawnSpec,
+    };
+    use runner_core::wsl_paths::ExecutionTarget;
+
+    #[derive(Default)]
+    struct MockRuntime {
+        outputs: Mutex<HashMap<String, mpsc::Sender<RuntimeOutput>>>,
+    }
+
+    impl SessionRuntime for MockRuntime {
+        fn spawn(&self, spec: SpawnSpec) -> RuntimeResult<(RuntimeSession, OutputStream)> {
+            let (tx, rx) = mpsc::channel();
+            self.outputs
+                .lock()
+                .unwrap()
+                .insert(spec.session_id.clone(), tx);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            Ok((
+                RuntimeSession {
+                    runtime: "mock".into(),
+                    session_id: spec.session_id,
+                },
+                OutputStream::new(rx, stop),
+            ))
+        }
+
+        fn stop(&self, session: &RuntimeSession) -> RuntimeResult<()> {
+            self.outputs.lock().unwrap().remove(&session.session_id);
+            Ok(())
+        }
+
+        fn send_bytes(&self, _session: &RuntimeSession, _bytes: &[u8]) -> RuntimeResult<()> {
+            Ok(())
+        }
+
+        fn send_key(&self, _session: &RuntimeSession, _key: &str) -> RuntimeResult<()> {
+            Ok(())
+        }
+
+        fn resize(
+            &self,
+            _session: &RuntimeSession,
+            _cols: u16,
+            _rows: u16,
+            _pixel_width: u16,
+            _pixel_height: u16,
+        ) -> RuntimeResult<()> {
+            Ok(())
+        }
+
+        fn status(&self, _session: &RuntimeSession) -> RuntimeResult<Option<PtyStatus>> {
+            Ok(Some(PtyStatus {
+                alive: true,
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[test]
+    fn mixed_mission_resume_resumes_healthy_native_slot_when_wsl_slot_fails_preflight() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::test_core_in_with_runtime(
+            data_dir.path().to_path_buf(),
+            Arc::new(MockRuntime::default()),
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_string_lossy().into_owned();
+        let now = "2026-12-20T00:00:00Z";
+
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+                 VALUES ('r-native', 'native', 'Native', 'shell', '/bin/sh', ?1, ?1),
+                        ('r-wsl', 'wsl-coder', 'WSL Coder', 'codex', 'codex', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO crews (id, name, created_at, updated_at) VALUES ('c-mix', 'Mixed', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            // Place the broken WSL slot first to prove preflight failure stays per-slot
+            // and never prevents later healthy native slots from resuming (SF-1).
+            conn.execute(
+                "INSERT INTO slots (id, crew_id, role_id, slot_handle, lead, position, added_at)
+                 VALUES ('sl-wsl', 'c-mix', 'r-wsl', 'wsl-coder', 0, 0, ?1),
+                        ('sl-native', 'c-mix', 'r-native', 'native', 0, 1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO missions (id, crew_id, title, cwd, status, started_at)
+                 VALUES ('m-mix', 'c-mix', 'Mixed Mission', ?1, 'running', ?2)",
+                rusqlite::params![cwd, now],
+            )
+            .unwrap();
+
+            let mut native_row =
+                crate::repo::session::SessionRowDb::new_running("sess-native".into());
+            native_row.mission_id = Some("m-mix".into());
+            native_row.role_id = Some("r-native".into());
+            native_row.slot_id = Some("sl-native".into());
+            native_row.cwd = Some(cwd.clone());
+            native_row.status = SessionStatus::Stopped;
+            native_row.agent_runtime = Some("shell".into());
+            native_row.agent_command = Some("/bin/sh".into());
+            native_row.launch_definition = Some(crate::test_support::session_definition(
+                "shell",
+                if cfg!(windows) { "cmd.exe" } else { "/bin/sh" },
+            ));
+            crate::repo::session::insert(&conn, &native_row).unwrap();
+
+            let mut wsl_def = crate::test_support::session_definition("codex", "codex");
+            wsl_def.execution_target = ExecutionTarget::Wsl2 {
+                distro: "MissingDistro988".into(),
+                user: "alice".into(),
+            };
+            let mut wsl_row = crate::repo::session::SessionRowDb::new_running("sess-wsl".into());
+            wsl_row.mission_id = Some("m-mix".into());
+            wsl_row.role_id = Some("r-wsl".into());
+            wsl_row.slot_id = Some("sl-wsl".into());
+            wsl_row.cwd = Some(cwd.clone());
+            wsl_row.status = SessionStatus::Stopped;
+            wsl_row.agent_runtime = Some("codex".into());
+            wsl_row.agent_command = Some("codex".into());
+            wsl_row.agent_session_key = Some("saved-wsl-key".into());
+            wsl_row.launch_definition = Some(wsl_def);
+            crate::repo::session::insert(&conn, &wsl_row).unwrap();
+        }
+
+        let err = mission_resume(&state, "m-mix").unwrap_err().to_string();
+        assert!(
+            err.contains("@wsl-coder") && err.contains("resumed session ids: [sess-native]"),
+            "expected partial-success error reporting resumed native slot, got: {err}"
+        );
+        // Clean up the resumed native session.
+        let _ = crate::ops::session::session_kill(&state, "sess-native");
+    }
+
+    #[test]
+    fn wsl_unc_mission_cwd_resume_keeps_pin_validation_per_slot_and_resumes_healthy_native_slot() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::test_core_in_with_runtime(
+            data_dir.path().to_path_buf(),
+            Arc::new(MockRuntime::default()),
+        );
+        let native_workspace = tempfile::tempdir().unwrap();
+        let native_cwd = native_workspace.path().to_string_lossy().into_owned();
+        let wsl_mission_cwd = r"\\wsl.localhost\MissingDistro988\home\alice\repo";
+        let now = "2026-12-20T00:00:00Z";
+        state.wsl.set_test_running_distros(Some(&[]));
+
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+                 VALUES ('r-native', 'native', 'Native', 'shell', '/bin/sh', ?1, ?1),
+                        ('r-wsl', 'wsl-coder', 'WSL Coder', 'codex', 'codex', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO crews (id, name, created_at, updated_at) VALUES ('c-wsl-cwd', 'Mixed', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO slots (id, crew_id, role_id, slot_handle, lead, position, added_at)
+                 VALUES ('sl-wsl', 'c-wsl-cwd', 'r-wsl', 'wsl-coder', 0, 0, ?1),
+                        ('sl-native', 'c-wsl-cwd', 'r-native', 'native', 0, 1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO missions (id, crew_id, title, cwd, status, started_at)
+                 VALUES ('m-wsl-cwd', 'c-wsl-cwd', 'WSL CWD Mission', ?1, 'running', ?2)",
+                rusqlite::params![wsl_mission_cwd, now],
+            )
+            .unwrap();
+
+            let mut wsl_def = crate::test_support::session_definition("codex", "codex");
+            wsl_def.execution_target = ExecutionTarget::Wsl2 {
+                distro: "MissingDistro988".into(),
+                user: "alice".into(),
+            };
+            let mut wsl_row = crate::repo::session::SessionRowDb::new_running("sess-wsl".into());
+            wsl_row.mission_id = Some("m-wsl-cwd".into());
+            wsl_row.role_id = Some("r-wsl".into());
+            wsl_row.slot_id = Some("sl-wsl".into());
+            wsl_row.cwd = Some(wsl_mission_cwd.to_owned());
+            wsl_row.status = SessionStatus::Stopped;
+            wsl_row.agent_runtime = Some("codex".into());
+            wsl_row.agent_command = Some("codex".into());
+            wsl_row.launch_definition = Some(wsl_def);
+            crate::repo::session::insert(&conn, &wsl_row).unwrap();
+
+            let mut native_row =
+                crate::repo::session::SessionRowDb::new_running("sess-native".into());
+            native_row.mission_id = Some("m-wsl-cwd".into());
+            native_row.role_id = Some("r-native".into());
+            native_row.slot_id = Some("sl-native".into());
+            native_row.cwd = Some(native_cwd);
+            native_row.status = SessionStatus::Stopped;
+            native_row.agent_runtime = Some("shell".into());
+            native_row.agent_command = Some("/bin/sh".into());
+            native_row.launch_definition = Some(crate::test_support::session_definition(
+                "shell",
+                if cfg!(windows) { "cmd.exe" } else { "/bin/sh" },
+            ));
+            crate::repo::session::insert(&conn, &native_row).unwrap();
+        }
+
+        // Even when `mission.cwd` is a WSL UNC path and slot 0's pinned WSL
+        // target fails preflight, `mission_resume` must not abort ahead of the
+        // per-slot loop: healthy native slot 1 resumes and is reported (SF-1).
+        let err = mission_resume(&state, "m-wsl-cwd").unwrap_err().to_string();
+        assert!(
+            err.contains("@wsl-coder") && err.contains("resumed session ids: [sess-native]"),
+            "expected partial-success error reporting resumed native slot, got: {err}"
+        );
+        let _ = crate::ops::session::session_kill(&state, "sess-native");
+    }
+
+    #[test]
+    fn restart_rejects_community_runtime_edited_onto_wsl_pinned_slot_without_losing_key() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::test_core_in(data_dir.path().to_path_buf());
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_string_lossy().into_owned();
+        let now = "2026-12-20T00:00:00Z";
+
+        {
+            let conn = state.db.get().unwrap();
+            // Role has been edited mid-mission to a community runtime (`opencode`).
+            conn.execute(
+                "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+                 VALUES ('r-edited', 'coder', 'Coder', 'opencode', 'opencode', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO crews (id, name, created_at, updated_at) VALUES ('c-sf4', 'Crew', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO slots (id, crew_id, role_id, slot_handle, lead, position, added_at)
+                 VALUES ('sl-sf4', 'c-sf4', 'r-edited', 'coder', 0, 0, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO missions (id, crew_id, title, cwd, status, started_at)
+                 VALUES ('m-sf4', 'c-sf4', 'SF4 Mission', ?1, 'running', ?2)",
+                rusqlite::params![cwd, now],
+            )
+            .unwrap();
+
+            let mut wsl_def = crate::test_support::session_definition("codex", "codex");
+            wsl_def.execution_target = ExecutionTarget::Wsl2 {
+                distro: "Ubuntu".into(),
+                user: "alice".into(),
+            };
+            let mut row = crate::repo::session::SessionRowDb::new_running("sess-sf4".into());
+            row.mission_id = Some("m-sf4".into());
+            row.role_id = Some("r-edited".into());
+            row.slot_id = Some("sl-sf4".into());
+            row.cwd = Some(cwd.clone());
+            row.status = SessionStatus::Stopped;
+            row.agent_runtime = Some("codex".into());
+            row.agent_command = Some("codex".into());
+            row.agent_session_key = Some("saved-codex-key".into());
+            row.launch_definition = Some(wsl_def);
+            crate::repo::session::insert(&conn, &row).unwrap();
+        }
+
+        let emitter: Arc<dyn crate::session::manager::SessionEvents> =
+            Arc::new(state.session_events());
+        let err = state
+            .sessions
+            .restart(
+                "sess-sf4",
+                Some(80),
+                Some(24),
+                &state.app_data_dir,
+                state.db.clone(),
+                emitter,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("opencode") && err.contains("does not support WSL2"),
+            "expected v1 allowlist rejection, got: {err}"
+        );
+
+        // Original launch definition, WSL target, and saved conversation key stay intact.
+        let conn = state.db.get().unwrap();
+        let after = crate::repo::session::get_row(&conn, "sess-sf4")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.agent_runtime.as_deref(), Some("codex"));
+        assert_eq!(after.agent_session_key.as_deref(), Some("saved-codex-key"));
+        assert_eq!(
+            after.execution_target(),
+            ExecutionTarget::Wsl2 {
+                distro: "Ubuntu".into(),
+                user: "alice".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn mission_resume_threads_single_deadline_across_slots_without_blocking_native_slot() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::test_core_in_with_runtime(
+            data_dir.path().to_path_buf(),
+            Arc::new(MockRuntime::default()),
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_string_lossy().into_owned();
+        let now = "2026-12-20T00:00:00Z";
+        let cmd = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+                 VALUES ('r-wsl-dl', 'wsl-slot', 'WSL Slot', 'codex', 'codex', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+                 VALUES ('r-nat-dl', 'nat-slot', 'Native Slot', 'shell', ?1, ?2, ?2)",
+                rusqlite::params![cmd, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO crews (id, name, created_at, updated_at) VALUES ('c-dl', 'Crew', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO slots (id, crew_id, role_id, slot_handle, lead, position, added_at)
+                 VALUES ('sl-wsl-dl', 'c-dl', 'r-wsl-dl', 'wsl-slot', 0, 0, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO slots (id, crew_id, role_id, slot_handle, lead, position, added_at)
+                 VALUES ('sl-nat-dl', 'c-dl', 'r-nat-dl', 'nat-slot', 0, 1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO missions (id, crew_id, title, cwd, status, started_at)
+                 VALUES ('m-dl', 'c-dl', 'Deadline Mission', ?1, 'running', ?2)",
+                rusqlite::params![cwd, now],
+            )
+            .unwrap();
+
+            let mut wsl_def = crate::test_support::session_definition("codex", "codex");
+            wsl_def.execution_target = ExecutionTarget::Wsl2 {
+                distro: "Ubuntu".into(),
+                user: "alice".into(),
+            };
+            let mut wsl_row = crate::repo::session::SessionRowDb::new_running("sess-wsl-dl".into());
+            wsl_row.mission_id = Some("m-dl".into());
+            wsl_row.role_id = Some("r-wsl-dl".into());
+            wsl_row.slot_id = Some("sl-wsl-dl".into());
+            wsl_row.cwd = Some(cwd.clone());
+            wsl_row.status = SessionStatus::Stopped;
+            wsl_row.agent_runtime = Some("codex".into());
+            wsl_row.agent_command = Some("codex".into());
+            wsl_row.launch_definition = Some(wsl_def);
+            crate::repo::session::insert(&conn, &wsl_row).unwrap();
+
+            let mut nat_row = crate::repo::session::SessionRowDb::new_running("sess-nat-dl".into());
+            nat_row.mission_id = Some("m-dl".into());
+            nat_row.role_id = Some("r-nat-dl".into());
+            nat_row.slot_id = Some("sl-nat-dl".into());
+            nat_row.cwd = Some(cwd.clone());
+            nat_row.status = SessionStatus::Stopped;
+            nat_row.agent_runtime = Some("shell".into());
+            nat_row.agent_command = Some(cmd.into());
+            nat_row.launch_definition = Some(crate::test_support::session_definition("shell", cmd));
+            crate::repo::session::insert(&conn, &nat_row).unwrap();
+        }
+
+        // An already-expired shared mission deadline fails the WSL slot without
+        // blocking the healthy native slot in a mixed mission (SF-1, SF-10).
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let err =
+            mission_resume_with_size_options_and_deadline(&state, "m-dl", None, false, expired)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("@wsl-slot") && err.contains("resumed session ids: [sess-nat-dl]"),
+            "expected mixed-mission partial success with WSL error and native resume, got: {err}"
+        );
+        let _ = crate::ops::session::session_kill(&state, "sess-nat-dl");
+    }
+}

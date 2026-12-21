@@ -301,19 +301,28 @@ pub(super) fn hash_single_working_path(
 }
 
 /// Creates the neutral temp directory for `git diff --no-index`. For WSL2
-/// repos, stages the entire directory under `<wsl_home>/.cache/runner[-dev]/diff-tmp/`
-/// so in-distro `git` reads local ext4 files rather than crossing DrvFS/9P (#988).
+/// repos, ensures a per-user `0700` ext4 staging root inside `<distro>` (even
+/// when `linux_home` cache is cold) so contents never land in a shared `/tmp`
+/// folder or cross DrvFS/9P (#988 SF-12).
 fn create_neutral_diff_dir(git: &Git) -> Result<tempfile::TempDir> {
-    if let Some(base) = git.wsl_diff_tmp_unc() {
-        std::fs::create_dir_all(base).map_err(|error| {
-            Error::msg(format!(
-                "create WSL neutral diff base {}: {error}",
-                base.display()
-            ))
-        })?;
+    if let Some((distro, diff_tmp_unc, diff_tmp_linux, app_dir)) = git.wsl_diff_tmp_spec() {
+        let base = if cfg!(windows) {
+            crate::wsl::ensure_private_diff_dir_unc(distro, diff_tmp_linux, app_dir)?
+        } else if let Some(base) = diff_tmp_unc {
+            std::fs::create_dir_all(base).map_err(|error| {
+                Error::msg(format!(
+                    "create WSL neutral diff base {}: {error}",
+                    base.display()
+                ))
+            })?;
+            base.to_path_buf()
+        } else {
+            return tempfile::tempdir()
+                .map_err(|error| Error::msg(format!("create neutral diff dir: {error}")));
+        };
         return tempfile::Builder::new()
             .prefix("diff-")
-            .tempdir_in(base)
+            .tempdir_in(&base)
             .map_err(|error| Error::msg(format!("create WSL neutral diff dir: {error}")));
     }
     tempfile::tempdir().map_err(|error| Error::msg(format!("create neutral diff dir: {error}")))

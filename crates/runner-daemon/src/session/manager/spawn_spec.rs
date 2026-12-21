@@ -160,6 +160,7 @@ pub(crate) struct MemberPromptPlan {
     pub(crate) launch_options: Option<runner_core::protocol::runtime::RuntimeLaunchOptions>,
     pub(crate) shell_env: Option<crate::shell_path::LoginShellEnv>,
     pub(crate) execution_target: runner_core::wsl_paths::ExecutionTarget,
+    pub(crate) wsl_deadline: Option<std::time::Instant>,
 }
 
 /// RAII guard for a staged WSL2 incarnation directory. Drops without disarming
@@ -311,6 +312,7 @@ impl SessionManager {
             launch_options: None,
             shell_env: None,
             execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
+            wsl_deadline: None,
         })
     }
 }
@@ -385,16 +387,36 @@ impl SessionManager {
         Ok(resolved)
     }
 
+    /// Validates that `role.runtime` is allowed on `target` before probing,
+    /// booting, or mutating any session row (prevents community runtimes edited
+    /// mid-mission from restarting inside WSL2, #988 SF-4).
+    pub(super) fn validate_wsl_runtime_allowlist(
+        runtime_key: &str,
+        target: &runner_core::wsl_paths::ExecutionTarget,
+    ) -> Result<()> {
+        let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } = target else {
+            return Ok(());
+        };
+        if !Runtime::parse(runtime_key).is_some_and(runner_core::wsl_paths::wsl_v1_supported) {
+            return Err(Error::wsl(format!(
+                "{runtime_key} does not support WSL2 execution yet (session is pinned to WSL2 distribution `{distro}`)."
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn resolve_role_executable_for_target(
         &self,
         role: &Role,
         pool: &DbPool,
         target: &runner_core::wsl_paths::ExecutionTarget,
         wsl_env: Option<&crate::wsl::WslSessionEnv>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Role> {
         let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } = target else {
             return self.resolve_role_executable(role, pool);
         };
+        Self::validate_wsl_runtime_allowlist(&role.runtime, target)?;
         let Some(definition) = crate::runtimes::for_key(&role.runtime).catalog() else {
             return Ok(role.clone());
         };
@@ -403,16 +425,25 @@ impl SessionManager {
                 "WSL2 distribution `{distro}` environment was not initialized before launch."
             )));
         };
+        let probe_deadline =
+            deadline.unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(12));
         // WSL2 bypasses Windows executable overrides and resolves inside the distro.
         // Validate BOTH default commands and explicit custom role commands (whether
         // bare names or `/…` paths) and enforce `min_version` on all of them.
         let mut resolved = role.clone();
         let probe = if role.command == definition.command {
-            self.wsl()
-                .resolve_runtime_in_wsl(wsl_env, definition.name)?
+            self.wsl().resolve_runtime_in_wsl_with_deadline(
+                wsl_env,
+                definition.name,
+                probe_deadline,
+            )?
         } else {
-            self.wsl()
-                .resolve_command_in_wsl(wsl_env, definition.name, &role.command)?
+            self.wsl().resolve_command_in_wsl_with_deadline(
+                wsl_env,
+                definition.name,
+                &role.command,
+                probe_deadline,
+            )?
         };
         if probe.below_minimum {
             if let (Some(installed), Some(min_version)) =
@@ -428,6 +459,9 @@ impl SessionManager {
             }
         }
         let Some(detected_path) = probe.detected_path else {
+            if let Some(reason) = probe.error {
+                return Err(Error::wsl(reason));
+            }
             return Err(Error::wsl(format!(
                 "{} ({}) was not found inside WSL2 distribution `{distro}`. Install it inside WSL2 and click Wake & refresh in Settings → Agents.",
                 definition.display_name, role.command
@@ -435,6 +469,31 @@ impl SessionManager {
         };
         resolved.command = detected_path;
         Ok(resolved)
+    }
+
+    /// Verifies WSL2 interop, bundled sidecar, and working-directory translation
+    /// once before side effects (row mutation, old PTY stop, trust seeding, or
+    /// headless fork materialization) (#988 SF-2).
+    pub(super) fn verify_wsl_launch_prereqs(
+        &self,
+        target: &runner_core::wsl_paths::ExecutionTarget,
+        app_data_dir: &Path,
+        host_cwd: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Option<(String, String)>> {
+        let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } = target else {
+            return Ok(None);
+        };
+        let sidecar_windows = app_data_dir
+            .join("bin")
+            .join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
+        let sidecar_linux =
+            self.wsl()
+                .verify_interop_with_deadline(distro, user, &sidecar_windows, deadline)?;
+        let linux_cwd = self
+            .wsl()
+            .host_to_linux_with_deadline(distro, host_cwd, deadline)?;
+        Ok(Some((sidecar_linux, linux_cwd)))
     }
 
     /// Rewrites `spec` to spawn the agent inside WSL2 via ConPTY `wsl.exe` and
@@ -450,11 +509,21 @@ impl SessionManager {
         app_data_dir: &Path,
         host_cwd: &str,
         role_env: &HashMap<String, String>,
-        private_files: Vec<String>,
+        mut private_files: Vec<String>,
+        verified: Option<(String, String)>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<String> {
         let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } = target else {
             return Ok(host_cwd.to_owned());
         };
+        let stage_deadline = deadline.unwrap_or_else(|| {
+            std::time::Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT
+        });
+        if std::time::Instant::now() >= stage_deadline {
+            return Err(Error::wsl(
+                "WSL2 launch timed out before staging the session.",
+            ));
+        }
         if spec
             .env
             .contains_key(runner_core::protocol::hook::GENERATION_ENV)
@@ -466,11 +535,24 @@ impl SessionManager {
                 );
             }
         }
-        let sidecar_windows = app_data_dir
-            .join("bin")
-            .join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
-        let sidecar_linux = self.wsl().verify_interop(distro, user, &sidecar_windows)?;
-        let linux_cwd = self.wsl().host_to_linux(distro, host_cwd)?;
+        let (sidecar_linux, linux_cwd) = match verified {
+            Some(pair) => pair,
+            None => {
+                let sidecar_windows = app_data_dir
+                    .join("bin")
+                    .join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
+                let sidecar = self.wsl().verify_interop_with_deadline(
+                    distro,
+                    user,
+                    &sidecar_windows,
+                    stage_deadline,
+                )?;
+                let cwd =
+                    self.wsl()
+                        .host_to_linux_with_deadline(distro, host_cwd, stage_deadline)?;
+                (sidecar, cwd)
+            }
+        };
 
         // Reuse the per-launch incarnation staging dir from `spec.wsl_target`
         // (matching `system-prompt.md` and `pi`'s `runner-status.ts`), or
@@ -500,7 +582,20 @@ impl SessionManager {
                 )
             }
         };
-        crate::wsl::ensure_private_staging_dir(distro, user, &session_dir_linux)?;
+        crate::wsl::ensure_private_staging_dir_with_deadline(
+            distro,
+            user,
+            &session_dir_linux,
+            stage_deadline,
+        )?;
+        // Stage pi's `runner-status.ts` here (keeping `Pi::launch_args()` pure)
+        // only after `ensure_private_staging_dir` has secured the directory (#988 SF-12).
+        if spec.agent_runtime == Some(Runtime::Pi)
+            && crate::runtimes::status_hooks_enabled(&spec.env)
+        {
+            crate::runtimes::pi::pi_status::stage_wsl_extension(&session_dir_unc)?;
+            private_files.push(format!("{session_dir_linux}/runner-status.ts"));
+        }
         let bin_dir_unc = session_dir_unc.join("bin");
         std::fs::create_dir_all(&bin_dir_unc)?;
 
@@ -511,7 +606,7 @@ impl SessionManager {
             if let Some(val) = spec.env.get(*key) {
                 let value = if *key == runner_core::wsl_paths::MISSION_CWD_ENV {
                     self.wsl()
-                        .host_to_linux(distro, val)
+                        .host_to_linux_with_deadline(distro, val, stage_deadline)
                         .unwrap_or_else(|_| val.clone())
                 } else {
                     val.clone()
@@ -594,7 +689,7 @@ impl SessionManager {
         spec.execution_target = target.clone();
         spec.wsl_stop_meta = Some(crate::wsl::WslStopMeta {
             target: target.clone(),
-            pgid_unc_path: session_dir_unc.join("pgid"),
+            pgid_linux_path: format!("{session_dir_linux}/pgid"),
             session_dir_unc,
         });
         Ok(linux_cwd)
@@ -640,6 +735,7 @@ impl SessionManager {
         session_id: &str,
         generation: &str,
         body: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<String> {
         let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } = target else {
             return Err(Error::msg("stage_wsl_system_prompt requires Wsl2 target"));
@@ -657,7 +753,14 @@ impl SessionManager {
             session_id,
             generation,
         );
-        crate::wsl::ensure_private_staging_dir(distro, user, &session_dir_linux)?;
+        let stage_deadline =
+            deadline.unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(5));
+        crate::wsl::ensure_private_staging_dir_with_deadline(
+            distro,
+            user,
+            &session_dir_linux,
+            stage_deadline,
+        )?;
         let normalized = body.replace("\r\n", "\n");
         std::fs::write(
             session_dir_unc.join("system-prompt.md"),
@@ -674,6 +777,7 @@ impl SessionManager {
         wsl_env: Option<&crate::wsl::WslSessionEnv>,
         session_staging: Option<(&Path, &str, Option<&str>)>,
         host_cwd: Option<&Path>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Option<crate::runtimes::RuntimeTargetContext>> {
         let (runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. }, Some(wsl_env)) =
             (execution_target, wsl_env)
@@ -681,7 +785,15 @@ impl SessionManager {
             return Ok(None);
         };
         let target_cwd = match host_cwd {
-            Some(cwd) => Some(self.wsl().host_to_linux(distro, &cwd.to_string_lossy())?),
+            Some(cwd) => {
+                let translate_deadline =
+                    deadline.unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(5));
+                Some(self.wsl().host_to_linux_with_deadline(
+                    distro,
+                    &cwd.to_string_lossy(),
+                    translate_deadline,
+                )?)
+            }
             None => None,
         };
         Ok(crate::runtimes::RuntimeTargetContext::for_wsl_incarnation(

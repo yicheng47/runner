@@ -868,9 +868,14 @@ fn wsl_preflight_rejects_a_mismatched_cwd_before_boot() {
         distro: "Ubuntu".into(),
         user: "alice".into(),
     };
-    let error = preflight_session(&state, &target, Some(r"\\wsl$\Debian\home\bob"))
-        .unwrap_err()
-        .to_string();
+    let error = preflight_session_with_deadline(
+        &state,
+        &target,
+        Some(r"\\wsl$\Debian\home\bob"),
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         error.contains("Debian") && error.contains("Ubuntu"),
         "{error}"

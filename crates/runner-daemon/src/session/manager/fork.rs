@@ -59,7 +59,35 @@ impl SessionManager {
         before_row_insert: impl FnOnce(),
         after_row_insert: impl FnOnce(),
     ) -> Result<SpawnedSession> {
-        let fork_started_at = Instant::now();
+        self.spawn_fork_with_hooks_and_start(
+            source_session_id,
+            title,
+            cols,
+            rows,
+            app_data_dir,
+            pool,
+            events,
+            Instant::now(),
+            before_row_insert,
+            after_row_insert,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_fork_with_hooks_and_start(
+        self: &Arc<Self>,
+        source_session_id: &str,
+        title: Option<String>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        app_data_dir: &Path,
+        pool: Arc<DbPool>,
+        events: Arc<dyn SessionEvents>,
+        fork_started_at: Instant,
+        before_row_insert: impl FnOnce(),
+        after_row_insert: impl FnOnce(),
+    ) -> Result<SpawnedSession> {
+        let fork_deadline = fork_started_at + FORK_REQUEST_TIMEOUT;
         let source = {
             let conn = pool.get()?;
             crate::repo::session::get_row(&conn, source_session_id)?
@@ -106,7 +134,12 @@ impl SessionManager {
             None => runtime_direct_role(effective_runtime, Some(&definition.command), None, None)?,
         };
         let execution_target = source.execution_target();
-        let wsl_env = self.wsl().preflight_for_target(&pool, &execution_target)?;
+        Self::validate_wsl_runtime_allowlist(effective_runtime, &execution_target)?;
+        let wsl_env = self.wsl().preflight_for_target_with_deadline(
+            &pool,
+            &execution_target,
+            fork_deadline,
+        )?;
         let role =
             crate::session::launch_definition::to_role(definition, effective_runtime, identity);
         let mut role = self.resolve_role_executable_for_target(
@@ -114,6 +147,7 @@ impl SessionManager {
             &pool,
             &execution_target,
             wsl_env.as_ref(),
+            Some(fork_deadline),
         )?;
 
         role.args = crate::runtimes::for_key(&role.runtime)
@@ -136,6 +170,18 @@ impl SessionManager {
                 "working directory does not exist: {chat_cwd}"
             )));
         }
+        // Verify WSL2 interop, sidecar, and cwd translation once BEFORE inserting
+        // the forked row, seeding trust, or running headless `codex exec fork` (#988 SF-2).
+        let wsl_verified = if execution_target.is_wsl() {
+            self.verify_wsl_launch_prereqs(
+                &execution_target,
+                app_data_dir,
+                chat_cwd,
+                fork_deadline,
+            )?
+        } else {
+            None
+        };
         let source_label = source
             .title
             .as_deref()
@@ -214,6 +260,7 @@ impl SessionManager {
             wsl_env.as_ref(),
             Some((app_data_dir, &session_id, Some(&wsl_generation))),
             Some(Path::new(chat_cwd)),
+            wsl_env.is_some().then_some(fork_deadline),
         )?;
         spec.execution_target = execution_target.clone();
         spec.wsl_target = wsl_target.clone();
@@ -329,6 +376,7 @@ impl SessionManager {
                                 &session_id,
                                 &wsl_generation,
                                 body,
+                                Some(fork_deadline),
                             )
                         })
                         .transpose()
@@ -428,6 +476,8 @@ impl SessionManager {
                         chat_cwd,
                         &role.env,
                         wsl_private_files,
+                        wsl_verified,
+                        Some(fork_deadline),
                     ) {
                         let _ = delete_failed_fork(&pool, &session_id);
                         events.updated(&SessionUpdatedEvent {
@@ -435,6 +485,14 @@ impl SessionManager {
                             mission_id: None,
                         });
                         return Err(error);
+                    }
+                    if self.wsl_deadline_expired(Some(fork_deadline)) {
+                        let _ = delete_failed_fork(&pool, &session_id);
+                        events.updated(&SessionUpdatedEvent {
+                            session_id: session_id.clone(),
+                            mission_id: None,
+                        });
+                        return Err(Error::wsl("WSL2 fork timed out before spawning."));
                     }
                 }
                 let spawning = self.shutdown.read().unwrap();
@@ -477,11 +535,17 @@ impl SessionManager {
                 };
 
                 if !Self::session_row_exists(&pool, &session_id) {
-                    if let Err(error) = self.runtime.stop(&rt_session) {
-                        log::warn!(
-                            "failed to stop just-spawned fork PTY for vanished session {session_id}: {error}"
-                        );
-                    }
+                    drop(spawning);
+                    self.reject_late_spawn(
+                        &session_id,
+                        None,
+                        source.role_id.clone(),
+                        rt_session,
+                        output,
+                        None,
+                        prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
+                        "vanished-fork",
+                    );
                     let _ = delete_failed_fork(&pool, &session_id);
                     events.updated(&SessionUpdatedEvent {
                         session_id: session_id.clone(),
@@ -490,6 +554,25 @@ impl SessionManager {
                     return Err(Error::msg(format!(
                         "forked session {session_id} row vanished mid-spawn — role deleted?"
                     )));
+                }
+                if wsl_env.is_some() && self.wsl_deadline_expired(Some(fork_deadline)) {
+                    drop(spawning);
+                    self.reject_late_spawn(
+                        &session_id,
+                        None,
+                        source.role_id.clone(),
+                        rt_session,
+                        output,
+                        None,
+                        prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
+                        "wsl-deadline",
+                    );
+                    let _ = delete_failed_fork(&pool, &session_id);
+                    events.updated(&SessionUpdatedEvent {
+                        session_id: session_id.clone(),
+                        mission_id: None,
+                    });
+                    return Err(Error::wsl("WSL2 fork timed out while spawning."));
                 }
 
                 let spawn_pid = self.runtime_pid(&rt_session);
@@ -624,11 +707,23 @@ impl SessionManager {
                     return Err(error);
                 }
                 let materialize_started_at = Instant::now();
-                // Keep WSL2 pre-flight boot + headless fork materialization
-                // inside `FORK_REQUEST_TIMEOUT` (150 s) with a safe minimum.
+                // Reserve a 15 s spawn margin inside `FORK_REQUEST_TIMEOUT` (150 s)
+                // so boot + materialization + visible resume fit cleanly (#988 SF-10).
                 let materialize_timeout = if wsl_env.is_some() {
-                    let remaining = FORK_REQUEST_TIMEOUT.saturating_sub(fork_started_at.elapsed());
-                    FORK_MATERIALIZE_TIMEOUT.min(remaining.max(Duration::from_secs(15)))
+                    let remaining = fork_deadline.saturating_duration_since(Instant::now());
+                    match wsl_fork_materialize_budget(remaining) {
+                        Some(budget) => budget,
+                        None => {
+                            let _ = delete_failed_fork(&pool, &session_id);
+                            events.updated(&SessionUpdatedEvent {
+                                session_id: session_id.clone(),
+                                mission_id: None,
+                            });
+                            return Err(Error::wsl(
+                                "WSL2 fork timed out before materialization; not enough budget remained to spawn.",
+                            ));
+                        }
+                    }
                 } else {
                     FORK_MATERIALIZE_TIMEOUT
                 };
@@ -701,14 +796,26 @@ impl SessionManager {
                     }
                 }
 
+                if wsl_env.is_some() && Instant::now() >= fork_deadline {
+                    let _ = delete_failed_fork(&pool, &session_id);
+                    events.updated(&SessionUpdatedEvent {
+                        session_id: session_id.clone(),
+                        mission_id: None,
+                    });
+                    return Err(Error::wsl(
+                        "WSL2 fork timed out after materialization before spawning.",
+                    ));
+                }
+
                 let resume_started_at = Instant::now();
-                let resume_result = self.resume_on_launch(
+                let resume_result = self.resume_on_launch_with_deadline(
                     &session_id,
                     cols,
                     rows,
                     app_data_dir,
                     Arc::clone(&pool),
                     Arc::clone(&events),
+                    wsl_env.is_some().then_some(fork_deadline),
                 );
                 log::info!(
                     "fork timing: session={session_id} runtime={} gate_ms={} materialize_ms={} resume_spawn_ms={} total_ms={} outcome={}",
@@ -736,5 +843,432 @@ impl SessionManager {
                 }
             }
         }
+    }
+}
+
+/// Margin reserved for visible resume/spawn after headless WSL2 fork materialization
+/// completes inside [`FORK_REQUEST_TIMEOUT`] (150 s) (#988 SF-10).
+const FORK_SPAWN_MARGIN: Duration = Duration::from_secs(15);
+
+/// Computes the headless fork materialization timeout from the remaining end-to-end
+/// fork deadline, reserving [`FORK_SPAWN_MARGIN`] for spawning the visible session.
+/// Returns `None` once the remaining budget cannot cover the spawn margin.
+fn wsl_fork_materialize_budget(remaining: Duration) -> Option<Duration> {
+    let available = remaining.checked_sub(FORK_SPAWN_MARGIN)?;
+    if available.is_zero() {
+        return None;
+    }
+    Some(FORK_MATERIALIZE_TIMEOUT.min(available))
+}
+
+#[cfg(test)]
+mod wsl_fork_budget_tests {
+    use super::*;
+
+    #[test]
+    fn wsl_fork_materialize_budget_reserves_15s_spawn_margin() {
+        // After a 29 s WSL cold boot (121 s remaining of 150 s), materialization gets
+        // 106 s — leaving a full 15 s for visible resume/spawn instead of 1-2 s.
+        assert_eq!(
+            wsl_fork_materialize_budget(Duration::from_secs(121)),
+            Some(Duration::from_secs(106))
+        );
+        // Full 150 s budget caps at FORK_MATERIALIZE_TIMEOUT (120 s).
+        assert_eq!(
+            wsl_fork_materialize_budget(Duration::from_secs(150)),
+            Some(FORK_MATERIALIZE_TIMEOUT)
+        );
+        // Remaining budget at or below the 15 s spawn margin aborts cleanly before materializing.
+        assert_eq!(wsl_fork_materialize_budget(Duration::from_secs(15)), None);
+        assert_eq!(wsl_fork_materialize_budget(Duration::from_secs(10)), None);
+        assert_eq!(wsl_fork_materialize_budget(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn expired_wsl_deadline_during_spawn_rolls_back_direct_and_resume_without_publishing() {
+        use std::collections::HashMap;
+        use std::sync::mpsc;
+
+        use crate::session::runtime::{
+            OutputStream, RuntimeOutput, RuntimeResult, RuntimeSession, SessionRuntime,
+            SessionStatus as PtyStatus, SpawnSpec,
+        };
+
+        type OnSpawnHook = Box<dyn Fn(&str) + Send>;
+
+        struct HookedSpawnRuntime {
+            on_spawn: Mutex<Option<OnSpawnHook>>,
+            fail_next_stop: AtomicBool,
+            spawned: Mutex<Vec<String>>,
+            stopped: Mutex<Vec<String>>,
+            outputs: Mutex<HashMap<String, mpsc::Sender<RuntimeOutput>>>,
+        }
+
+        impl SessionRuntime for HookedSpawnRuntime {
+            fn spawn(&self, spec: SpawnSpec) -> RuntimeResult<(RuntimeSession, OutputStream)> {
+                if let Some(hook) = self.on_spawn.lock().unwrap().as_ref() {
+                    hook(&spec.session_id);
+                }
+                self.spawned.lock().unwrap().push(spec.session_id.clone());
+                let (tx, rx) = mpsc::channel();
+                self.outputs
+                    .lock()
+                    .unwrap()
+                    .insert(spec.session_id.clone(), tx);
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                Ok((
+                    RuntimeSession {
+                        runtime: "hooked".into(),
+                        session_id: spec.session_id,
+                    },
+                    OutputStream::new(rx, stop),
+                ))
+            }
+
+            fn stop(&self, session: &RuntimeSession) -> RuntimeResult<()> {
+                if self.fail_next_stop.swap(false, Ordering::AcqRel) {
+                    return Err(crate::session::runtime::RuntimeError::Msg(
+                        "simulated stop failure".into(),
+                    ));
+                }
+                self.stopped
+                    .lock()
+                    .unwrap()
+                    .push(session.session_id.clone());
+                self.outputs.lock().unwrap().remove(&session.session_id);
+                Ok(())
+            }
+
+            fn send_bytes(&self, _: &RuntimeSession, _: &[u8]) -> RuntimeResult<()> {
+                Ok(())
+            }
+            fn send_key(&self, _: &RuntimeSession, _: &str) -> RuntimeResult<()> {
+                Ok(())
+            }
+            fn resize(
+                &self,
+                _: &RuntimeSession,
+                _: u16,
+                _: u16,
+                _: u16,
+                _: u16,
+            ) -> RuntimeResult<()> {
+                Ok(())
+            }
+            fn status(&self, _: &RuntimeSession) -> RuntimeResult<Option<PtyStatus>> {
+                Ok(Some(PtyStatus {
+                    alive: true,
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(HookedSpawnRuntime {
+            on_spawn: Mutex::new(None),
+            fail_next_stop: AtomicBool::new(false),
+            spawned: Mutex::new(Vec::new()),
+            stopped: Mutex::new(Vec::new()),
+            outputs: Mutex::new(HashMap::new()),
+        });
+        let core = crate::test_support::test_core_in_with_runtime(
+            data_dir.path().to_path_buf(),
+            runtime.clone(),
+        );
+        // Advance the manager's deterministic deadline clock right inside
+        // `runtime.spawn()` so pre-spawn setup has a full 60 s margin (zero sleeps,
+        // no wall-clock setup race) and post-spawn deadline checks always trigger.
+        let sessions_for_hook = Arc::clone(&core.sessions);
+        *runtime.on_spawn.lock().unwrap() = Some(Box::new(move |_| {
+            sessions_for_hook.advance_test_deadline_offset(Duration::from_secs(120));
+        }));
+
+        let now = "2026-12-20T00:00:00Z";
+        let cmd = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+                 VALUES ('r-slow', 'shell', 'Shell', 'shell', ?1, ?2, ?2)",
+                rusqlite::params![cmd, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO crews (id, name, created_at, updated_at) VALUES ('c-slow', 'Crew', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO slots (id, crew_id, role_id, slot_handle, lead, position, added_at)
+                 VALUES ('sl-slow', 'c-slow', 'r-slow', 'shell', 0, 0, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO missions (id, crew_id, title, cwd, status, started_at)
+                 VALUES ('m-slow', 'c-slow', 'Slow Mission', ?1, 'running', ?2)",
+                rusqlite::params![workspace.path().to_string_lossy().as_ref(), now],
+            )
+            .unwrap();
+        }
+        let role = crate::repo::role::get(&core.db.get().unwrap(), "r-slow")
+            .unwrap()
+            .unwrap();
+        let mission = crate::repo::mission::get(&core.db.get().unwrap(), "m-slow")
+            .unwrap()
+            .unwrap();
+        let slot = crate::repo::slot::list_for_crew(&core.db.get().unwrap(), "c-slow")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let emitter: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+
+        // 1. Direct spawn whose deadline expires mid-spawn tears down the late PTY
+        //    and deletes the DB row without publishing a handle (SF-10).
+        core.sessions.set_test_deadline_offset(Duration::ZERO);
+        let err = core
+            .sessions
+            .spawn_direct(
+                &role,
+                DirectLaunch {
+                    cwd: Some(workspace.path().to_string_lossy().into_owned()),
+                    wsl_deadline: Some(Instant::now() + Duration::from_secs(60)),
+                    ..Default::default()
+                },
+                &core.app_data_dir,
+                core.db.clone(),
+                Arc::clone(&emitter),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out while spawning"), "{err}");
+        let spawned_ids = runtime.spawned.lock().unwrap().clone();
+        let stopped_ids = runtime.stopped.lock().unwrap().clone();
+        assert_eq!(spawned_ids.len(), 1);
+        assert_eq!(stopped_ids, spawned_ids);
+        let remaining_rows: i64 = core
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_rows, 0);
+        assert!(core.sessions.status_snapshot().is_empty());
+
+        // 2. Mission slot `complete_mission_session_spawn` whose deadline expires
+        //    mid-spawn retains the registered DB row (so callers can mark it Crashed
+        //    and keep the roster intact for retry), AND retains an unstopped late
+        //    handle if `runtime.stop` fails so retry/teardown reaps it (SF-10).
+        core.sessions.set_test_deadline_offset(Duration::ZERO);
+        let events_log = workspace.path().join("events.ndjson");
+        let pending = core
+            .sessions
+            .register_mission_session(
+                &mission,
+                &role,
+                &slot,
+                &core.app_data_dir,
+                events_log,
+                core.db.clone(),
+                None,
+                None,
+                None,
+                "DEFAULT_PTY_SIZE",
+            )
+            .unwrap()
+            .with_wsl_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        let mission_sid = pending.session_id.clone();
+        runtime.fail_next_stop.store(true, Ordering::Release);
+        let err = core
+            .sessions
+            .complete_mission_session_spawn(
+                pending,
+                Arc::clone(&emitter),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out while spawning"), "{err}");
+        // Row stays in SQLite so `ops/mission.rs` / `ops/mission/roles.rs` can mark
+        // it Crashed without breaking roster references.
+        assert!(
+            crate::repo::session::get_row(&core.db.get().unwrap(), &mission_sid)
+                .unwrap()
+                .is_some(),
+            "mission slot row must remain for caller Crashed transition"
+        );
+        assert!(!core.sessions.session_live(&mission_sid));
+        // Failed stop was retained instead of dropped, and retry stops & clears it.
+        assert_eq!(
+            core.sessions.retained_late_handle_ids(),
+            vec![mission_sid.clone()]
+        );
+        core.sessions
+            .stop_retained_late_handles_for_session(&mission_sid)
+            .unwrap();
+        assert!(core.sessions.retained_late_handle_ids().is_empty());
+        assert!(runtime
+            .stopped
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == &mission_sid));
+
+        // 3. Direct spawn whose late stop fails retains the handle for retry while
+        //    keeping direct DB row cleanup separate.
+        core.sessions.set_test_deadline_offset(Duration::ZERO);
+        runtime.fail_next_stop.store(true, Ordering::Release);
+        let err = core
+            .sessions
+            .spawn_direct(
+                &role,
+                DirectLaunch {
+                    cwd: Some(workspace.path().to_string_lossy().into_owned()),
+                    wsl_deadline: Some(Instant::now() + Duration::from_secs(60)),
+                    ..Default::default()
+                },
+                &core.app_data_dir,
+                core.db.clone(),
+                Arc::clone(&emitter),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out while spawning"), "{err}");
+        let retained_direct = core.sessions.retained_late_handle_ids();
+        assert_eq!(retained_direct.len(), 1);
+        assert!(
+            crate::repo::session::get_row(&core.db.get().unwrap(), &retained_direct[0])
+                .unwrap()
+                .is_none(),
+            "direct session row should still be removed on failed spawn"
+        );
+        core.sessions.stop_retained_late_handles().unwrap();
+        assert!(core.sessions.retained_late_handle_ids().is_empty());
+
+        // 4. Resume with active permit whose WSL deadline expires mid-spawn triggers
+        //    `reject_late_spawn`, does NOT mark the permit published, retains failed
+        //    stops for retry, and leaves the row Stopped without publishing a handle.
+        core.sessions.set_test_deadline_offset(Duration::ZERO);
+        let mut row = crate::repo::session::SessionRowDb::new_running("sess-late-resume".into());
+        row.role_id = Some("r-slow".into());
+        row.cwd = Some(workspace.path().to_string_lossy().into_owned());
+        row.status = crate::model::SessionStatus::Stopped;
+        row.agent_runtime = Some("shell".into());
+        row.agent_command = Some(cmd.into());
+        row.launch_definition = Some(crate::test_support::session_definition("shell", cmd));
+        crate::repo::session::insert(&core.db.get().unwrap(), &row).unwrap();
+
+        let active_permit = LaunchResumePermit::new();
+        runtime.fail_next_stop.store(true, Ordering::Release);
+        let err = core
+            .sessions
+            .resume_on_launch_with_permit(
+                "sess-late-resume",
+                Some(80),
+                Some(24),
+                &core.app_data_dir,
+                core.db.clone(),
+                emitter,
+                Some(&active_permit),
+                Some(Instant::now() + Duration::from_secs(60)),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out while spawning"), "{err}");
+        assert!(
+            !active_permit.is_published(),
+            "expired WSL deadline must not mark launch-resume permit published"
+        );
+        assert_eq!(
+            core.sessions.retained_late_handle_ids(),
+            vec!["sess-late-resume".to_owned()]
+        );
+        core.sessions
+            .stop_retained_late_handles_for_session("sess-late-resume")
+            .unwrap();
+        assert!(core.sessions.retained_late_handle_ids().is_empty());
+        assert!(runtime
+            .stopped
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "sess-late-resume"));
+        let after = crate::repo::session::get_row(&core.db.get().unwrap(), "sess-late-resume")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, crate::model::SessionStatus::Stopped);
+        assert!(!core.sessions.session_live("sess-late-resume"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_codex_fork_rejects_expired_deadline_before_spawning_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("child-ran");
+        let fake_codex = temp.path().join("fake-codex");
+        std::fs::write(
+            &fake_codex,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = SpawnSpec {
+            command: fake_codex.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let plan = crate::router::runtime::ForkPlan::Headless {
+            args: vec!["exec".into(), "fork".into()],
+            source_key: "src-key".into(),
+        };
+        let err = crate::runtimes::codex::fork::materialize_in(
+            &spec,
+            &plan,
+            temp.path().to_path_buf(),
+            Duration::ZERO,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out before spawning"), "{err}");
+        assert!(
+            !marker.exists(),
+            "expired materialization deadline must abort before launching headless Codex"
+        );
+
+        // WSL fork target also aborts before staging when deadline is already expired.
+        let mut wsl_spec = spec;
+        wsl_spec.execution_target = runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+        };
+        wsl_spec.wsl_target = Some(crate::runtimes::RuntimeTargetContext {
+            target_os: crate::runtimes::TargetOs::Linux,
+            execution_target: wsl_spec.execution_target.clone(),
+            automount_root: "/mnt".into(),
+            target_home: Some("/home/alice".into()),
+            host_home: None,
+            target_cwd: Some("/home/alice/repo".into()),
+            host_cwd: None,
+            target_session_dir: Some("/home/alice/.cache/runner/sessions/f1".into()),
+            host_session_dir: Some(temp.path().to_path_buf()),
+            target_runner_exe: None,
+            captured_env: Default::default(),
+        });
+        let err = crate::runtimes::codex::fork::materialize_in(
+            &wsl_spec,
+            &plan,
+            temp.path().to_path_buf(),
+            Duration::ZERO,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("timed out before staging materialization"),
+            "{err}"
+        );
     }
 }

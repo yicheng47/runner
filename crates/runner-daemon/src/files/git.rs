@@ -87,6 +87,8 @@ enum GitBackend {
         /// Host UNC directory (`\\wsl.localhost\<distro>\<wsl_home>\.cache\runner[-dev]\diff-tmp`)
         /// used by `changes/working.rs` to stage `--no-index` diff files locally inside ext4.
         diff_tmp_unc: Option<PathBuf>,
+        diff_tmp_linux: Option<String>,
+        app_dir: &'static str,
     },
 }
 
@@ -148,12 +150,16 @@ impl Git {
     pub(crate) fn for_wsl(
         distro: String,
         diff_tmp_unc: Option<PathBuf>,
+        diff_tmp_linux: Option<String>,
+        app_dir: &'static str,
         worktree_list_without_z: Arc<AtomicBool>,
     ) -> Self {
         Self {
             backend: GitBackend::Wsl {
                 distro,
                 diff_tmp_unc,
+                diff_tmp_linux,
+                app_dir,
             },
             timeout: GIT_COMMAND_DEADLINE,
             worktree_list_without_z,
@@ -167,9 +173,21 @@ impl Git {
         }
     }
 
-    pub(crate) fn wsl_diff_tmp_unc(&self) -> Option<&Path> {
+    pub(crate) fn wsl_diff_tmp_spec(
+        &self,
+    ) -> Option<(&str, Option<&Path>, Option<&str>, &'static str)> {
         match &self.backend {
-            GitBackend::Wsl { diff_tmp_unc, .. } => diff_tmp_unc.as_deref(),
+            GitBackend::Wsl {
+                distro,
+                diff_tmp_unc,
+                diff_tmp_linux,
+                app_dir,
+            } => Some((
+                distro.as_str(),
+                diff_tmp_unc.as_deref(),
+                diff_tmp_linux.as_deref(),
+                *app_dir,
+            )),
             GitBackend::Host { .. } => None,
         }
     }
@@ -928,7 +946,7 @@ mod tests {
 
     #[test]
     fn wsl_git_passes_paths_literally_after_exec() {
-        let git = Git::for_wsl("Ubuntu".into(), None, Default::default());
+        let git = Git::for_wsl("Ubuntu".into(), None, None, "runner", Default::default());
         let mut cmd = git.command(Path::new(r"\\wsl.localhost\Ubuntu\home\alice"));
         cmd.args(["diff", "--", "src/O'Brien $HOME.txt"]);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();

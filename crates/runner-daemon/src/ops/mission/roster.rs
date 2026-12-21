@@ -79,7 +79,24 @@ pub fn load(conn: &Connection, app_data_dir: &Path, mission: &Mission) -> Result
                 mission.id
             );
             let slots = slot::list(conn, &crew.id)?;
-            let file = snapshot(Some(&crew), &slots);
+            let mut file = snapshot(Some(&crew), &slots);
+            // Restore pinned `ExecutionTarget` values from existing session rows
+            // so rebuilding a missing/corrupted `roster.json` never redirects WSL2
+            // slots back to native Windows on fresh restart (#988 SF-5).
+            let mut slot_targets = std::collections::HashMap::new();
+            for session in repo::session::roster_rows_for_mission(conn, &mission.id)? {
+                if let Some(slot_id) = session.slot_id.as_deref() {
+                    let target = session.execution_target();
+                    if target.is_wsl() {
+                        slot_targets.insert(slot_id.to_owned(), target);
+                    }
+                }
+            }
+            for entry in &mut file.slots {
+                if let Some(target) = slot_targets.get(&entry.id) {
+                    entry.execution_target = target.clone();
+                }
+            }
             write(&dir, &file)?;
             file
         }
@@ -1012,5 +1029,56 @@ mod tests {
             .unwrap();
         crate::ops::role::delete(&mut conn, "s1").unwrap();
         assert!(repo::role::get(&conn, "s1").unwrap().is_none());
+    }
+
+    #[test]
+    fn rebuilding_missing_roster_restores_pinned_wsl_targets_from_session_rows() {
+        let pool = crate::db::open_in_memory().unwrap();
+        let conn = pool.get().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mission = seed(&conn, false);
+
+        let wsl_target = runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+        };
+        let mut def = crate::test_support::session_definition("codex", "codex");
+        def.execution_target = wsl_target.clone();
+        let mut wsl_row = crate::repo::session::SessionRowDb::new_running("session-s1".into());
+        wsl_row.mission_id = Some(mission.id.clone());
+        wsl_row.role_id = Some("s1".into());
+        wsl_row.slot_id = Some("s1".into());
+        wsl_row.status = crate::model::SessionStatus::Stopped;
+        wsl_row.agent_runtime = Some("codex".into());
+        wsl_row.agent_command = Some("codex".into());
+        wsl_row.agent_session_key = Some("saved-key".into());
+        wsl_row.launch_definition = Some(def);
+        crate::repo::session::insert(&conn, &wsl_row).unwrap();
+
+        // Simulate missing `roster.json` (never written / removed) while host preference is Native.
+        let loaded = load(&conn, data.path(), &mission).unwrap();
+        let rebuilt_slot = loaded
+            .file
+            .slots
+            .iter()
+            .find(|slot| slot.id == "s1")
+            .expect("slot s1 present in rebuilt roster");
+        assert_eq!(rebuilt_slot.execution_target, wsl_target);
+
+        // Simulate truncated/corrupted `roster.json` as well.
+        let dir = runner_core::event_log::mission_dir(
+            data.path(),
+            mission.crew_id.as_deref(),
+            &mission.id,
+        );
+        std::fs::write(dir.join("roster.json"), b"{corrupt").unwrap();
+        let reloaded = load(&conn, data.path(), &mission).unwrap();
+        let reloaded_slot = reloaded
+            .file
+            .slots
+            .iter()
+            .find(|slot| slot.id == "s1")
+            .expect("slot s1 present after corrupt rebuild");
+        assert_eq!(reloaded_slot.execution_target, wsl_target);
     }
 }

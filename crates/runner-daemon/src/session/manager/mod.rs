@@ -563,6 +563,8 @@ pub struct SessionManager {
     test_generic_adapter: RwLock<Option<&'static crate::runtimes::generic::GenericAdapter>>,
     #[cfg(test)]
     windows_argv_test_mode: Mutex<Option<WindowsArgvTestMode>>,
+    #[cfg(test)]
+    test_deadline_offset: Mutex<Duration>,
 }
 
 struct KeyedLockSlot {
@@ -808,6 +810,16 @@ pub struct PendingMissionSpawn {
     wsl_env: Option<crate::wsl::WslSessionEnv>,
     wsl_private_files: Vec<String>,
     wsl_staging_guard: Option<spawn_spec::WslStagingGuard>,
+    wsl_deadline: Option<std::time::Instant>,
+    wsl_verified: Option<(String, String)>,
+}
+
+#[cfg(test)]
+impl PendingMissionSpawn {
+    pub(crate) fn with_wsl_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.wsl_deadline = deadline;
+        self
+    }
 }
 
 /// RAII count of desktop `wire::INPUT` frames accepted by runnerd's connection
@@ -956,7 +968,31 @@ impl SessionManager {
             test_generic_adapter: RwLock::new(None),
             #[cfg(test)]
             windows_argv_test_mode: Mutex::new(None),
+            #[cfg(test)]
+            test_deadline_offset: Mutex::new(Duration::ZERO),
         })
+    }
+
+    pub(super) fn wsl_deadline_expired(&self, deadline: Option<Instant>) -> bool {
+        let Some(deadline) = deadline else {
+            return false;
+        };
+        #[cfg(test)]
+        let now = Instant::now() + *self.test_deadline_offset.lock().unwrap();
+        #[cfg(not(test))]
+        let now = Instant::now();
+        now >= deadline
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_deadline_offset(&self, offset: Duration) {
+        *self.test_deadline_offset.lock().unwrap() = offset;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_test_deadline_offset(&self, delta: Duration) {
+        let mut guard = self.test_deadline_offset.lock().unwrap();
+        *guard += delta;
     }
 
     pub(crate) fn runtime_adapter(

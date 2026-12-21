@@ -59,6 +59,7 @@ impl SessionManager {
                 launch_options: None,
                 shell_env: None,
                 execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
+                wsl_deadline: None,
             },
             initial_size,
             size_source,
@@ -87,6 +88,7 @@ impl SessionManager {
             launch_options,
             shell_env,
             execution_target,
+            wsl_deadline: caller_wsl_deadline,
         } = prompt_plan;
 
         // Slot-level runtime override (feature 41): the effective
@@ -105,7 +107,19 @@ impl SessionManager {
         if adapter.capabilities().codex_speed {
             role.codex_speed = slot.codex_speed_override.or(role.codex_speed);
         }
-        let wsl_env = self.wsl().preflight_for_target(&pool, &execution_target)?;
+        let wsl_deadline = caller_wsl_deadline.or_else(|| {
+            execution_target
+                .is_wsl()
+                .then(|| Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT)
+        });
+        Self::validate_wsl_runtime_allowlist(&role.runtime, &execution_target)?;
+        let wsl_env = match wsl_deadline {
+            Some(deadline) => {
+                self.wsl()
+                    .preflight_for_target_with_deadline(&pool, &execution_target, deadline)?
+            }
+            None => None,
+        };
         let mut launch_definition = crate::session::launch_definition::from_effective(&role);
         launch_definition.execution_target = execution_target.clone();
         launch_definition.prompt_delivery = delivery;
@@ -119,6 +133,7 @@ impl SessionManager {
             &pool,
             &execution_target,
             wsl_env.as_ref(),
+            wsl_deadline,
         )?;
         let launch_options =
             launch_options.unwrap_or_else(|| Self::runtime_launch_options(&pool, &role.runtime));
@@ -155,6 +170,12 @@ impl SessionManager {
             role.working_dir.as_deref(),
             wsl_env.as_ref().map(|e| e.linux_home.as_str()),
         );
+        let wsl_verified = match (wsl_deadline, resolved_cwd.as_deref()) {
+            (Some(deadline), Some(host_cwd)) => {
+                self.verify_wsl_launch_prereqs(&execution_target, app_data_dir, host_cwd, deadline)?
+            }
+            _ => None,
+        };
 
         let shim_dir = (!execution_target.is_wsl())
             .then(|| {
@@ -228,6 +249,7 @@ impl SessionManager {
                         &session_id,
                         &wsl_generation,
                         body,
+                        wsl_deadline,
                     )
                 })
                 .transpose()?;
@@ -260,6 +282,7 @@ impl SessionManager {
             wsl_env.as_ref(),
             Some((app_data_dir, &session_id, Some(&wsl_generation))),
             resolved_cwd.as_deref().map(Path::new),
+            wsl_deadline,
         )?;
         spec.execution_target = execution_target.clone();
         spec.wsl_target = wsl_target;
@@ -364,6 +387,8 @@ impl SessionManager {
             wsl_env,
             wsl_private_files,
             wsl_staging_guard,
+            wsl_deadline,
+            wsl_verified,
         })
     }
 
@@ -418,6 +443,8 @@ impl SessionManager {
             wsl_env,
             wsl_private_files,
             mut wsl_staging_guard,
+            wsl_deadline,
+            wsl_verified,
         } = pending;
 
         // Pre-gate cancellation: a user who clicked Stop/Archive
@@ -512,7 +539,19 @@ impl SessionManager {
                 host_cwd,
                 &role.env,
                 wsl_private_files,
+                wsl_verified,
+                wsl_deadline,
             )?;
+        }
+        // Recheck mission cancellation, row existence, and WSL deadline after
+        // potentially slow WSL staging before acquiring shutdown lock or spawning (#988 SF-10).
+        if cancel.load(Ordering::Acquire) || !Self::session_row_exists(&pool, &session_id) {
+            return Ok(CompleteSpawnOutcome::Cancelled);
+        }
+        if self.wsl_deadline_expired(wsl_deadline) {
+            return Err(Error::wsl(
+                "WSL2 mission slot launch timed out before spawning.",
+            ));
         }
         let spawning = self.shutdown.read().unwrap();
         if *spawning {
@@ -548,12 +587,38 @@ impl SessionManager {
                 session_id,
                 slot_handle,
             );
-            if let Err(e) = self.runtime.stop(&rt_session) {
-                log::warn!(
-                    "failed to stop just-spawned PTY for cancelled session {session_id}: {e}"
-                );
-            }
+            drop(spawning);
+            self.reject_late_spawn(
+                &session_id,
+                Some(mission.id.clone()),
+                Some(role.id.clone()),
+                rt_session,
+                output,
+                None,
+                system_prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
+                "cancelled",
+            );
             return Ok(CompleteSpawnOutcome::Cancelled);
+        }
+        if self.wsl_deadline_expired(wsl_deadline) {
+            // Release `shutdown.read()` before tearing down the late PTY and retain
+            // the handle if `runtime.stop` fails. Leave the already-registered DB row
+            // intact for the caller (`ops/mission.rs` / `ops/mission/roles.rs` mark it
+            // Crashed; sync `SessionManager::spawn` deletes it) (#988 SF-10).
+            drop(spawning);
+            self.reject_late_spawn(
+                &session_id,
+                Some(mission.id.clone()),
+                Some(role.id.clone()),
+                rt_session,
+                output,
+                None,
+                system_prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
+                "wsl-deadline",
+            );
+            return Err(Error::wsl(
+                "WSL2 mission slot launch timed out while spawning.",
+            ));
         }
 
         // The PTY exists and survived both cancellation windows — this

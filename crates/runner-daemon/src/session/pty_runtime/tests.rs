@@ -3178,3 +3178,38 @@ fn spawn_with_base_command_omits_inherited_disable_auto_update_for_agy_update() 
     );
     rt.drain_workers();
 }
+
+#[test]
+fn windows_job_wait_timeout_keeps_native_2s_and_bounds_wsl_to_remaining_deadline() {
+    let start = Instant::now();
+    let stop_deadline = start + Duration::from_secs(8);
+
+    // Native Windows teardown keeps its full 2 s grace window after TerminateJobObject.
+    assert_eq!(
+        windows_job_wait_timeout(None, start),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        windows_job_wait_timeout(None, start + Duration::from_secs(20)),
+        Duration::from_secs(2)
+    );
+
+    // WSL teardown caps wait at 2 s when plenty of time remains, shrinks once
+    // TerminateJobObject or PGID stop consumes time, and returns 0 past deadline.
+    assert_eq!(
+        windows_job_wait_timeout(Some(stop_deadline), start + Duration::from_secs(5)),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        windows_job_wait_timeout(Some(stop_deadline), start + Duration::from_millis(7400),),
+        Duration::from_millis(600)
+    );
+    assert_eq!(
+        windows_job_wait_timeout(Some(stop_deadline), stop_deadline),
+        Duration::ZERO
+    );
+    assert_eq!(
+        windows_job_wait_timeout(Some(stop_deadline), stop_deadline + Duration::from_secs(1)),
+        Duration::ZERO
+    );
+}

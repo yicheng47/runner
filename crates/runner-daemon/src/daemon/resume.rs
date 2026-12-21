@@ -296,24 +296,30 @@ pub(crate) fn consume_resume_on_launch_with_config(
             .collect()
     };
     #[cfg(windows)]
-    if enabled && !consumer.is_stopped() {
-        // Warm the pinned login outside the individual worker's 10 s deadline.
-        let targets = {
-            let conn = core.db.get()?;
-            repo::session::pending_wsl_resumes(&conn, &drawer_session_ids)?
-        };
-        for (distro, user) in targets {
-            if consumer.is_stopped() {
-                break;
-            }
-            if let Err(error) =
-                core.wsl
-                    .ensure_distro_ready(&distro, user.as_deref(), Some(&core.db))
-            {
-                log::warn!("launch-resume WSL2 pre-boot failed for `{distro}`: {error}");
+    let failed_wsl_preboots: Arc<std::collections::HashMap<(String, Option<String>), String>> = {
+        let mut failed = std::collections::HashMap::new();
+        if enabled && !consumer.is_stopped() {
+            // Warm the pinned login outside the individual worker's 10 s deadline.
+            let targets = {
+                let conn = core.db.get()?;
+                repo::session::pending_wsl_resumes(&conn, &drawer_session_ids)?
+            };
+            for (distro, user) in targets {
+                if consumer.is_stopped() {
+                    break;
+                }
+                if let Err(error) =
+                    core.wsl
+                        .ensure_distro_ready(&distro, user.as_deref(), Some(&core.db))
+                {
+                    let msg = error.to_string();
+                    log::warn!("launch-resume WSL2 pre-boot failed for `{distro}`: {msg}");
+                    failed.insert((distro.to_ascii_lowercase(), user), msg);
+                }
             }
         }
-    }
+        Arc::new(failed)
+    };
     let resume_core = core.clone();
     let settle_core = core.clone();
     consume_launch_claims_concurrent_until(
@@ -337,6 +343,18 @@ pub(crate) fn consume_resume_on_launch_with_config(
         },
         dims_for,
         Arc::new(move |session_id, dims, permit| {
+            #[cfg(windows)]
+            if !failed_wsl_preboots.is_empty()
+                && let Ok(conn) = resume_core.db.get()
+                && let Ok(Some(row)) = repo::session::get_row(&conn, &session_id)
+                && let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } =
+                    row.execution_target()
+            {
+                let key = (distro.to_ascii_lowercase(), Some(user));
+                if let Some(reason) = failed_wsl_preboots.get(&key) {
+                    return Err(reason.clone());
+                }
+            }
             ops::session::session_resume_on_launch_with_permit(
                 &resume_core,
                 &session_id,

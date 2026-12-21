@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use runner_core::protocol::runtime::WslRuntimeProbe;
 use runner_core::wsl_paths::{
-    linux_automount_to_windows, linux_to_wsl_unc, parse_wslpath_automount_root, posix_shell_quote,
-    windows_path_for_wslpath, DEFAULT_AUTOMOUNT_ROOT,
+    linux_to_wsl_unc, parse_wslpath_automount_root, posix_shell_quote, windows_path_for_wslpath,
+    DEFAULT_AUTOMOUNT_ROOT,
 };
 use runner_core::Runtime;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
@@ -22,8 +22,10 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use super::{
-    filter_wsl_linux_path, parse_passwd_entry, parse_running_distros_bytes,
-    parse_sentinel_env_output, LxssDistroInfo, WslSessionEnv, DEFAULT_LINUX_PATH,
+    filter_wsl_linux_path, is_windows_mounted_binary, parse_passwd_entry,
+    parse_running_distros_bytes, parse_sentinel_env_nul_bytes, render_private_atomic_write_script,
+    render_private_diff_dir_script, render_signal_pgid_file_script, validate_pinned_wsl_user,
+    wsl_signal_helper_budget, LxssDistroInfo, WslSessionEnv, DEFAULT_LINUX_PATH,
 };
 use crate::error::{Error, Result};
 
@@ -207,9 +209,16 @@ fn run_with_timeout(cmd: Command, timeout: Duration) -> Result<Output> {
 
 /// Non-waking check via `WSL_UTF8=1 wsl.exe --list --running --quiet`.
 pub(super) fn is_distro_running(distro: &str) -> bool {
+    is_distro_running_within(distro, Duration::from_secs(2))
+}
+
+pub(super) fn is_distro_running_within(distro: &str, timeout: Duration) -> bool {
+    if timeout.is_zero() {
+        return false;
+    }
     let mut cmd = wsl_command();
     cmd.args(["--list", "--running", "--quiet"]);
-    let Ok(output) = run_with_timeout(cmd, Duration::from_secs(2)) else {
+    let Ok(output) = run_with_timeout(cmd, timeout) else {
         return false;
     };
     if !output.status.success() {
@@ -238,7 +247,10 @@ pub(super) fn boot_distro(distro: &str, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn binfmt_interop_enabled(distro: &str) -> bool {
+pub(super) fn binfmt_interop_enabled_within(distro: &str, timeout: Duration) -> bool {
+    if timeout.is_zero() {
+        return false;
+    }
     let mut cmd = wsl_command();
     cmd.args([
         "-d",
@@ -248,12 +260,18 @@ pub(super) fn binfmt_interop_enabled(distro: &str) -> bool {
         "-c",
         "grep -q '^enabled$' /proc/sys/fs/binfmt_misc/WSLInterop /proc/sys/fs/binfmt_misc/WSLInterop-late 2>/dev/null",
     ]);
-    run_with_timeout(cmd, Duration::from_secs(5))
+    run_with_timeout(cmd, timeout)
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
-pub(super) fn ensure_private_staging_dir(distro: &str, user: &str, dir: &str) -> Result<()> {
+pub(super) fn ensure_private_staging_dir_within(
+    distro: &str,
+    user: &str,
+    dir: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let budget = probe_remaining(deadline)?.min(Duration::from_secs(5));
     let mut cmd = wsl_command();
     cmd.args([
         "-d",
@@ -267,10 +285,7 @@ pub(super) fn ensure_private_staging_dir(distro: &str, user: &str, dir: &str) ->
         "runner-stage",
         dir,
     ]);
-    if !run_with_timeout(cmd, Duration::from_secs(5))?
-        .status
-        .success()
-    {
+    if !run_with_timeout(cmd, budget)?.status.success() {
         return Err(Error::wsl(format!(
             "Cannot secure WSL2 staging directory in `{distro}` for `{user}`."
         )));
@@ -278,11 +293,78 @@ pub(super) fn ensure_private_staging_dir(distro: &str, user: &str, dir: &str) ->
     Ok(())
 }
 
-pub(super) fn wslpath_to_linux(distro: &str, windows_path: &str) -> Result<String> {
-    wslpath_with_timeout(distro, windows_path, Duration::from_secs(5))
+pub(super) fn write_private_linux_file(
+    distro: &str,
+    user: &str,
+    linux_path: &str,
+    contents: &[u8],
+) -> Result<()> {
+    let mut cmd = wsl_command();
+    cmd.stdin(Stdio::piped()).args([
+        "-d",
+        distro,
+        "-u",
+        user,
+        "--exec",
+        "/bin/sh",
+        "-c",
+        render_private_atomic_write_script(),
+        "runner-write",
+        linux_path,
+    ]);
+    let out = crate::session::process::run_command_with_stdin_timeout(
+        cmd,
+        Some(contents.to_vec()),
+        Duration::from_secs(6),
+    )
+    .map_err(|error| Error::wsl(format!("wsl.exe private write: {error}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(Error::wsl(format!(
+            "Failed to write `{linux_path}` inside WSL2 `{distro}` as `{user}`: {stderr}"
+        )));
+    }
+    Ok(())
 }
 
-fn wslpath_with_timeout(distro: &str, windows_path: &str, timeout: Duration) -> Result<String> {
+pub(super) fn ensure_private_diff_dir(
+    distro: &str,
+    known_linux_base: Option<&str>,
+    app_dir: &str,
+) -> Result<String> {
+    let mut cmd = wsl_command();
+    cmd.args([
+        "-d",
+        distro,
+        "--exec",
+        "/bin/sh",
+        "-c",
+        render_private_diff_dir_script(),
+        "runner-diff-dir",
+        app_dir,
+        known_linux_base.unwrap_or(""),
+    ]);
+    let out = run_with_timeout(cmd, Duration::from_secs(5))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(Error::wsl(format!(
+            "Cannot create private WSL2 diff staging directory in `{distro}`: {stderr}"
+        )));
+    }
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if dir.is_empty() || !dir.starts_with('/') {
+        return Err(Error::wsl(format!(
+            "WSL2 private diff helper returned invalid directory `{dir}`"
+        )));
+    }
+    Ok(dir)
+}
+
+pub(super) fn wslpath_with_timeout(
+    distro: &str,
+    windows_path: &str,
+    timeout: Duration,
+) -> Result<String> {
     let mut cmd = wsl_command();
     let argv_path = windows_path_for_wslpath(windows_path);
     cmd.args(["-d", distro, "--exec", "wslpath", "-u", argv_path.as_str()]);
@@ -302,13 +384,22 @@ fn wslpath_with_timeout(distro: &str, windows_path: &str, timeout: Duration) -> 
     Ok(converted)
 }
 
-pub(super) fn verify_interop(distro: &str, user: &str, sidecar_windows: &Path) -> Result<String> {
-    if !binfmt_interop_enabled(distro) {
+pub(super) fn verify_interop_within(
+    distro: &str,
+    user: &str,
+    sidecar_windows: &Path,
+    deadline: Instant,
+) -> Result<String> {
+    let binfmt_budget = probe_remaining(deadline)?.min(Duration::from_secs(5));
+    if !binfmt_interop_enabled_within(distro, binfmt_budget) {
         return Err(Error::wsl(format!(
             "Windows interop is disabled in `{distro}`. Enable [interop] enabled=true in /etc/wsl.conf and restart WSL."
         )));
     }
-    let sidecar_linux = wslpath_to_linux(distro, &sidecar_windows.to_string_lossy())?;
+    let wslpath_budget = probe_remaining(deadline)?.min(Duration::from_secs(5));
+    let sidecar_linux =
+        wslpath_with_timeout(distro, &sidecar_windows.to_string_lossy(), wslpath_budget)?;
+    let exec_budget = probe_remaining(deadline)?.min(Duration::from_secs(8));
     let mut cmd = wsl_command();
     cmd.args([
         "-d",
@@ -319,7 +410,7 @@ pub(super) fn verify_interop(distro: &str, user: &str, sidecar_windows: &Path) -
         &sidecar_linux,
         "--version",
     ]);
-    let out = run_with_timeout(cmd, Duration::from_secs(8))?;
+    let out = run_with_timeout(cmd, exec_budget)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(Error::wsl(format!(
@@ -371,31 +462,53 @@ fn probe_remaining(deadline: Instant) -> Result<Duration> {
     Ok(remaining)
 }
 
+/// Resolves the distro's current effective default Linux user via `id -un`
+/// without forcing `-u` (honors `/etc/wsl.conf` `[user] default=`).
+pub(super) fn current_default_user(distro: &str, deadline: Instant) -> Result<String> {
+    let mut cmd = wsl_command();
+    cmd.args(["-d", distro, "--exec", "id", "-un"]);
+    let out = run_with_timeout(cmd, probe_remaining(deadline)?.min(Duration::from_secs(6)))?;
+    if !out.status.success() {
+        return Err(Error::wsl(format!(
+            "Failed to resolve default Linux user in `{distro}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if resolved.is_empty() {
+        return Err(Error::wsl(format!(
+            "Resolved empty default Linux user in `{distro}`"
+        )));
+    }
+    Ok(resolved)
+}
+
 pub(super) fn probe_session_env(
     distro: &str,
     pinned_user: Option<&str>,
     deadline: Instant,
 ) -> Result<WslSessionEnv> {
-    // Resolve effective user without forcing Lxss DefaultUid (honors /etc/wsl.conf [user] default=).
+    probe_session_env_with_default(distro, pinned_user, None, deadline)
+}
+
+pub(super) fn probe_session_env_with_default(
+    distro: &str,
+    pinned_user: Option<&str>,
+    known_default: Option<String>,
+    deadline: Instant,
+) -> Result<WslSessionEnv> {
+    // Resolve effective default user without forcing Lxss DefaultUid. When a
+    // session is pinned, verify the distro default user still matches before
+    // any UNC staging or session mutation runs (#988 SF-13).
+    let current_default = match known_default {
+        Some(user) => user,
+        None => current_default_user(distro, deadline)?,
+    };
     let user = if let Some(pinned) = pinned_user {
+        validate_pinned_wsl_user(distro, pinned, &current_default)?;
         pinned.to_owned()
     } else {
-        let mut cmd = wsl_command();
-        cmd.args(["-d", distro, "--exec", "id", "-un"]);
-        let out = run_with_timeout(cmd, probe_remaining(deadline)?.min(Duration::from_secs(6)))?;
-        if !out.status.success() {
-            return Err(Error::wsl(format!(
-                "Failed to resolve default Linux user in `{distro}`: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        let resolved = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if resolved.is_empty() {
-            return Err(Error::wsl(format!(
-                "Resolved empty default Linux user in `{distro}`"
-            )));
-        }
-        resolved
+        current_default
     };
 
     let mut passwd_cmd = wsl_command();
@@ -470,7 +583,9 @@ fn capture_login_shell_env(
 ) -> Result<BTreeMap<String, String>> {
     const START: &str = "__RUNNER_WSL_ENV_START__";
     const END: &str = "__RUNNER_WSL_ENV_END__";
-    let body = format!("printf '%s\\n' {START}; printenv; printf '%s\\n' {END}");
+    // NUL-delimited framing preserves multi-line env values and lets us reject
+    // truncated shell output missing the end sentinel (#988 SF-20).
+    let body = format!("printf '\\0%s\\0' {START}; printenv -0; printf '\\0%s\\0' {END}");
     let is_fish = Path::new(shell)
         .file_name()
         .and_then(|s| s.to_str())
@@ -483,14 +598,14 @@ fn capture_login_shell_env(
     } else {
         cmd.args(["-lic", &body]);
     }
-    if let Ok(out) = run_with_timeout(cmd, probe_remaining(deadline)?.min(Duration::from_secs(8))) {
-        let vars = parse_sentinel_env_output(&String::from_utf8_lossy(&out.stdout), START, END);
-        if !vars.is_empty() {
-            return Ok(vars);
-        }
+    if let Ok(out) = run_with_timeout(cmd, probe_remaining(deadline)?.min(Duration::from_secs(8)))
+        && let Some(vars) = parse_sentinel_env_nul_bytes(&out.stdout, START, END)
+        && !vars.is_empty()
+    {
+        return Ok(vars);
     }
 
-    // Retry non-interactive login shell if interactive rc stalled, timed out, or exited early.
+    // Retry non-interactive login shell if interactive rc stalled, timed out, or truncated.
     let mut fallback = wsl_command();
     fallback.args(["-d", distro, "-u", user, "--exec", shell]);
     if is_fish {
@@ -502,19 +617,8 @@ fn capture_login_shell_env(
         fallback,
         probe_remaining(deadline)?.min(Duration::from_secs(6)),
     )?;
-    Ok(parse_sentinel_env_output(
-        &String::from_utf8_lossy(&out2.stdout),
-        START,
-        END,
-    ))
-}
-
-fn is_windows_mounted_binary(linux_path: &str, automount_root: &str) -> bool {
-    if linux_automount_to_windows(linux_path, automount_root).is_some() {
-        return true;
-    }
-    let lower = linux_path.to_ascii_lowercase();
-    lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat")
+    parse_sentinel_env_nul_bytes(&out2.stdout, START, END)
+        .ok_or_else(|| Error::wsl("WSL2 login environment output was truncated before end marker."))
 }
 
 pub(super) fn probe_runtime(
@@ -547,29 +651,43 @@ pub(super) fn probe_command_in_wsl(
     // npm shims under `/mnt/c/.../npm` are never mistaken for Linux CLIs.
     let linux_only_path = filter_wsl_linux_path(session_env.path(), &session_env.automount_root);
 
-    let detected = if command_name.starts_with('/') {
-        let check = format!(
-            "if [ -f {bin} ] && [ -x {bin} ]; then printf '%s\\n' {bin}; fi",
-            bin = posix_shell_quote(command_name),
-        );
-        let mut cmd = wsl_command();
-        cmd.args([
-            "-d",
-            &session_env.distro,
-            "-u",
-            &session_env.user,
-            "--exec",
-            "/bin/sh",
-            "-c",
-            &check,
-        ]);
-        let out = run_with_timeout(cmd, probe_remaining(deadline)?.min(Duration::from_secs(5)))?;
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+    let (detected, rejected_windows_binary) = if command_name.starts_with('/') {
+        // Apply the Windows-exe / DrvFS filter to absolute role commands too so
+        // `/mnt/c/tools/codex.exe` is rejected before executing `--version` (#988).
+        if is_windows_mounted_binary(command_name, &session_env.automount_root) {
+            (
+                None,
+                Some(format!(
+                    "Command `{command_name}` points to a Windows executable or mounted Windows drive and cannot be run as a WSL2 Linux agent."
+                )),
+            )
+        } else {
+            let check = format!(
+                "if [ -f {bin} ] && [ -x {bin} ]; then printf '%s\\n' {bin}; fi",
+                bin = posix_shell_quote(command_name),
+            );
+            let mut cmd = wsl_command();
+            cmd.args([
+                "-d",
+                &session_env.distro,
+                "-u",
+                &session_env.user,
+                "--exec",
+                "/bin/sh",
+                "-c",
+                &check,
+            ]);
+            let out =
+                run_with_timeout(cmd, probe_remaining(deadline)?.min(Duration::from_secs(5)))?;
+            let found = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|s| !is_windows_mounted_binary(s, &session_env.automount_root))
+                .map(str::to_owned);
+            (found, None)
+        }
     } else {
         let script = format!(
             "export PATH={path}; command -v {cmd} 2>/dev/null || true",
@@ -588,13 +706,14 @@ pub(super) fn probe_command_in_wsl(
             &script,
         ]);
         let out = run_with_timeout(cmd, probe_remaining(deadline)?.min(Duration::from_secs(5)))?;
-        String::from_utf8_lossy(&out.stdout)
+        let found = String::from_utf8_lossy(&out.stdout)
             .lines()
             .next()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .filter(|s| !is_windows_mounted_binary(s, &session_env.automount_root))
-            .map(str::to_owned)
+            .map(str::to_owned);
+        (found, None)
     };
 
     let (default_model, default_effort) = if read_defaults {
@@ -619,7 +738,7 @@ pub(super) fn probe_command_in_wsl(
             below_minimum: false,
             default_model,
             default_effort,
-            error: None,
+            error: rejected_windows_binary,
         });
     };
 
@@ -665,52 +784,63 @@ pub(super) fn probe_command_in_wsl(
     })
 }
 
-pub(super) fn signal_process_group(
+pub(super) fn signal_pgid_file_within(
     distro: &str,
     user: &str,
-    pgid: u32,
-    grace: Duration,
+    pgid_linux_path: &str,
+    budget: Duration,
 ) -> Result<()> {
-    let cmd = signal_command(distro, user, pgid, grace);
-    let output = run_with_timeout(cmd, grace + Duration::from_secs(2))?;
+    let (helper_timeout, grace) = wsl_signal_helper_budget(budget);
+    if helper_timeout.is_zero() {
+        return Ok(());
+    }
+    let cmd = signal_pgid_file_command(distro, user, pgid_linux_path, grace);
+    let output = run_with_timeout(cmd, helper_timeout)?;
     if !output.status.success() {
         return Err(Error::wsl(format!(
-            "Failed to stop WSL2 process group {pgid}: {}",
+            "Failed to stop WSL2 process group from `{pgid_linux_path}`: {}",
             output.status
         )));
     }
     Ok(())
 }
 
-fn signal_command(distro: &str, user: &str, pgid: u32, grace: Duration) -> Command {
-    // Use 200 ms ticks so fork overhead stays small and BusyBox fallback
-    // (`sleep 1` advancing 5 ticks) still hits `kill -KILL` within the timeout.
-    let ticks = (grace.as_millis() / 200).max(1);
-    // Portable POSIX `kill -HUP -"$pgid"` (no `--` after `-SIG`, which Ubuntu/
-    // Debian `dash` rejects with `Illegal number: --`). Check `kill -0` first so
-    // an already-gone group exits cleanly without masking syntax failures.
-    let script = format!(
-        "pgid={pgid}; \
-kill -0 -\"$pgid\" 2>/dev/null || exit 0; \
-kill -HUP -\"$pgid\" 2>/dev/null || true; \
-i=0; \
-while [ \"$i\" -lt {ticks} ]; do \
-  kill -0 -\"$pgid\" 2>/dev/null || exit 0; \
-  if sleep 0.2 2>/dev/null; then i=$((i + 1)); else sleep 1; i=$((i + 5)); fi; \
-done; \
-kill -KILL -\"$pgid\" 2>/dev/null || ! kill -0 -\"$pgid\" 2>/dev/null"
-    );
+fn signal_pgid_file_command(
+    distro: &str,
+    user: &str,
+    pgid_linux_path: &str,
+    grace: Duration,
+) -> Command {
+    let script = render_signal_pgid_file_script(grace);
     let mut cmd = wsl_command();
-    cmd.args(["-d", distro, "-u", user, "--exec", "/bin/sh", "-c", &script]);
+    cmd.args([
+        "-d",
+        distro,
+        "-u",
+        user,
+        "--exec",
+        "/bin/sh",
+        "-c",
+        &script,
+        "runner-stop",
+        pgid_linux_path,
+    ]);
     cmd
 }
 
 #[test]
-fn wsl_signal_script_reaches_sh_without_a_second_shell() {
-    let cmd = signal_command("Ubuntu", "alice", 12345, Duration::from_secs(1));
+fn wsl_signal_script_reads_and_validates_pgid_in_one_shell() {
+    let cmd = signal_pgid_file_command(
+        "Ubuntu",
+        "alice",
+        "/home/alice/.cache/runner/sessions/s1/pgid",
+        Duration::from_secs(1),
+    );
     let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
     assert_eq!(&args[4..7], &["--exec", "/bin/sh", "-c"]);
-    assert!(args[7].contains("pgid=12345;"));
-    assert!(args[7].contains("$pgid"));
+    assert!(args[7].contains("read -r pgid < \"$1\""));
+    assert!(args[7].contains("[ \"$pgid\" -gt 1 ]"));
     assert!(args[7].contains("$((i + 1))"));
+    assert_eq!(args[8], "runner-stop");
+    assert_eq!(args[9], "/home/alice/.cache/runner/sessions/s1/pgid");
 }

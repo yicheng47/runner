@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,6 +45,9 @@ fn materialize_with_extra_args(
     extra_args: &[&str],
     timeout: Duration,
 ) -> Result<String> {
+    // Anchor the single materialization deadline BEFORE staging and spawn so
+    // slow WSL staging never resets the fork budget (#988 SF-10).
+    let deadline = Instant::now() + timeout;
     let router::runtime::ForkPlan::Headless { args, source_key } = plan else {
         return Err(Error::msg(
             "direct fork plan cannot run as a headless materializer",
@@ -64,11 +67,16 @@ fn materialize_with_extra_args(
     }
 
     let mut _staged_fork_dir_guard: Option<ForkStagingDirGuard> = None;
-    let mut staged_fork_pgid: Option<(runner_core::wsl_paths::ExecutionTarget, PathBuf)> = None;
+    let mut staged_fork_pgid: Option<(runner_core::wsl_paths::ExecutionTarget, String)> = None;
     let mut command =
         if let (runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user }, Some(wsl)) =
             (&spec.execution_target, spec.wsl_target.as_ref())
         {
+            if Instant::now() >= deadline {
+                return Err(Error::wsl(
+                    "WSL2 fork timed out before staging materialization.",
+                ));
+            }
             let linux_cwd = wsl
                 .target_cwd
                 .as_deref()
@@ -80,7 +88,12 @@ fn materialize_with_extra_args(
                 .ok_or_else(|| {
                     Error::msg("fork materialization missing WSL2 session staging dir")
                 })?;
-            crate::wsl::ensure_private_staging_dir(distro, user, linux_session_dir)?;
+            crate::wsl::ensure_private_staging_dir_with_deadline(
+                distro,
+                user,
+                linux_session_dir,
+                deadline,
+            )?;
             _staged_fork_dir_guard = Some(ForkStagingDirGuard {
                 target: spec.execution_target.clone(),
                 dir: unc_session_dir.to_path_buf(),
@@ -107,8 +120,9 @@ fn materialize_with_extra_args(
             for removed in &spec.env_remove {
                 linux_extra_env.remove(removed);
             }
-            let pgid_unc = unc_session_dir.join("fork-pgid");
             let pgid_linux = format!("{linux_session_dir}/fork-pgid");
+            let script_unc = unc_session_dir.join("fork-bootstrap.sh");
+            let script_linux = format!("{linux_session_dir}/fork-bootstrap.sh");
             let script = crate::wsl::render_codex_fork_bootstrap(
                 linux_cwd,
                 &wsl.captured_env,
@@ -116,13 +130,12 @@ fn materialize_with_extra_args(
                 &spec.command,
                 &args,
                 Some(&pgid_linux),
+                Some(&script_linux),
             );
-            let script_unc = unc_session_dir.join("fork-bootstrap.sh");
-            let script_linux = format!("{linux_session_dir}/fork-bootstrap.sh");
             std::fs::write(&script_unc, script.as_bytes()).map_err(|error| {
                 Error::msg(format!("fork materialization write WSL bootstrap: {error}"))
             })?;
-            staged_fork_pgid = Some((spec.execution_target.clone(), pgid_unc));
+            staged_fork_pgid = Some((spec.execution_target.clone(), pgid_linux));
             let mut cmd = Command::new("wsl.exe");
             cmd.env("WSL_UTF8", "1")
                 .args([
@@ -181,6 +194,13 @@ fn materialize_with_extra_args(
             command
         };
     crate::session::process::prepare_headless_fork(&mut command);
+    if Instant::now() >= deadline {
+        return Err(if spec.execution_target.is_wsl() {
+            Error::wsl("WSL2 fork timed out before launching headless Codex.")
+        } else {
+            Error::msg("fork materialization timed out before spawning")
+        });
+    }
 
     let mut child = command
         .spawn()
@@ -188,11 +208,11 @@ fn materialize_with_extra_args(
     #[cfg(windows)]
     let process_tree =
         crate::session::process::ProcessTree::adopt(child.id()).map_err(|error| {
-            if let Some((target, pgid_path)) = staged_fork_pgid.as_ref() {
+            if let Some((target, pgid_linux)) = staged_fork_pgid.as_ref() {
                 let _ = crate::wsl::WslService::stop_session_pgid_static(
                     target,
-                    pgid_path,
-                    Duration::from_secs(1),
+                    pgid_linux,
+                    Instant::now() + Duration::from_secs(2),
                 );
             }
             let _ = child.kill();
@@ -215,7 +235,8 @@ fn materialize_with_extra_args(
         sessions_root,
         source_key,
         timeout,
-        staged_fork_pgid.as_ref().map(|(t, p)| (t, p.as_path())),
+        deadline,
+        staged_fork_pgid.as_ref().map(|(t, p)| (t, p.as_str())),
         #[cfg(windows)]
         process_tree,
     )
@@ -229,7 +250,8 @@ fn run_thread_started_headless_fork(
     sessions_root: PathBuf,
     source_key: &str,
     timeout: Duration,
-    wsl_fork_pgid: Option<(&runner_core::wsl_paths::ExecutionTarget, &Path)>,
+    deadline: Instant,
+    wsl_fork_pgid: Option<(&runner_core::wsl_paths::ExecutionTarget, &str)>,
     #[cfg(windows)] process_tree: crate::session::process::ProcessTree,
 ) -> Result<String> {
     let (key_tx, key_rx) = std::sync::mpsc::sync_channel(1);
@@ -245,7 +267,6 @@ fn run_thread_started_headless_fork(
         bytes
     });
 
-    let deadline = Instant::now() + timeout;
     let mut key = None;
     let mut rollout_deadline = None;
     let mut child_status = None;
@@ -320,11 +341,11 @@ fn run_thread_started_headless_fork(
     };
 
     if terminate {
-        if let Some((target, pgid_unc)) = wsl_fork_pgid {
+        if let Some((target, pgid_linux)) = wsl_fork_pgid {
             let _ = crate::wsl::WslService::stop_session_pgid_static(
                 target,
-                pgid_unc,
-                Duration::from_secs(2),
+                pgid_linux,
+                Instant::now() + Duration::from_secs(3),
             );
         }
         #[cfg(unix)]

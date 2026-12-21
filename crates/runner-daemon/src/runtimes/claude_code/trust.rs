@@ -74,6 +74,21 @@ pub(super) fn seed_project_trust_for_wsl(
         Err(error) => return Err(error.into()),
     };
     if let Some(contents) = with_project_trust(&raw, &key)? {
+        // On Windows over 9P UNC, write through a Linux-side helper as the pinned
+        // user so `~/.claude.json` preserves its `0600` Unix mode (#988 SF-12).
+        #[cfg(windows)]
+        if let runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } =
+            &wsl.execution_target
+            && let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&path.to_string_lossy())
+        {
+            crate::wsl::write_private_linux_file(
+                distro,
+                user,
+                &unc.linux_path,
+                contents.as_bytes(),
+            )?;
+            return Ok(());
+        }
         write_config_atomically(&path, contents.as_bytes())?;
     }
     Ok(())
