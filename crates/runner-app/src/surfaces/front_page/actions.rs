@@ -651,28 +651,24 @@ impl NativeRoot {
         input: ShellStart,
         window: &mut Window,
         cx: &mut Context<Self>,
-        finish_local: impl FnOnce(&mut Self, Result<String>, &mut Window, &mut Context<Self>),
     ) {
+        if self.remote_client.is_local() {
+            self.launch_local_shell(input, None, window, cx);
+            return;
+        }
         let Some((action, operation)) = WorkspaceAction::shell(self, input, Some(window), cx)
         else {
             return;
         };
-        if action.client.is_remote() {
-            let task = cx.background_spawn(async move { operation() });
-            cx.spawn(async move |weak, cx| {
-                let result = task.await;
-                let _ = weak.update(cx, |root, cx| {
-                    WorkspaceAction::complete(root, action, result, |done| done, cx);
-                });
-            })
-            .detach();
-            cx.notify();
-        } else {
-            let result = operation()
-                .map(|done| done.session.unwrap())
-                .map_err(anyhow::Error::msg);
-            finish_local(self, result, window, cx);
-        }
+        let task = cx.background_spawn(async move { operation() });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |root, cx| {
+                WorkspaceAction::complete(root, action, result, |done| done, cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     #[cfg(test)]

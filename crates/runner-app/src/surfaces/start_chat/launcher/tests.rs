@@ -151,7 +151,7 @@ fn required_updates_mark_only_agents_and_defer_agent_and_role_launch_intents() {
                 );
                 let target = root.front_page_client(cx).target;
                 assert!(!root.launchers.start_pending(&target, root.front_page_layout(), cx));
-                assert!(launcher.read(cx).pane.is_some());
+                assert!(launcher.read(cx).pane.is_none());
                 assert!(root.agent_update.is_none());
                 let retry = launcher.read(cx).update_retry.as_ref().unwrap();
                 assert_eq!(retry.runtime, Runtime::Codex);
@@ -160,6 +160,19 @@ fn required_updates_mark_only_agents_and_defer_agent_and_role_launch_intents() {
                 assert_eq!(retry.gate.as_ref().unwrap().min_version, "0.149.0");
                 assert!(root.core(cx).session_list_recent_direct().unwrap().is_empty());
             });
+        harness.wait(
+            |h| {
+                h.read_root(|root, cx| {
+                    let view = launcher.read(cx);
+                    let Some(pane) = &view.pane else { return false };
+                    matches!(view.update_retry.as_ref().map(|retry| &retry.action),
+                    Some(UpdateAction::Chat(request)) if request.pane.as_ref() == Some(pane))
+                        && root.tabs.tabs().iter().any(|tab| tab.id == pane.tab_id)
+                        && starts.load(std::sync::atomic::Ordering::Relaxed) == 1
+                })
+            },
+            "version-gated launcher bound to its reserved pane",
+        );
         assert_eq!(starts.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }
@@ -361,12 +374,21 @@ fn a_gated_pane_launches_after_success_without_replacing_new_work_or_focus() {
             window,
             cx,
         );
-        waiting = launcher.read(cx).pane.as_ref().unwrap().tab_id.clone();
+        let view = launcher.read(cx);
+        assert!(view.pane.is_none());
+        let UpdateAction::Chat(request) = &view.update_retry.as_ref().unwrap().action else {
+            panic!("expected a chat reservation");
+        };
+        waiting = request.pane.as_ref().unwrap().tab_id.clone();
         let target = root.front_page_client(cx).target;
         assert!(!root
             .launchers
             .start_pending(&target, root.front_page_layout(), cx));
         root.open_new_tab_modal(&NewTab, window, cx);
+        assert!(root
+            .launchers
+            .page(&target)
+            .is_some_and(|page| page != &launcher));
         assert!(launcher.read(cx).update_retry.is_some());
     });
     let mut focus = None;
@@ -392,6 +414,17 @@ fn a_gated_pane_launches_after_success_without_replacing_new_work_or_focus() {
             cx,
         );
     });
+    harness.wait(
+        |h| {
+            h.read_root(|root, _| {
+                root.tabs
+                    .tabs()
+                    .iter()
+                    .any(|tab| tab.id == waiting && tab.contains_session("updated-chat"))
+            })
+        },
+        "reserved chat launched in its own tab",
+    );
     harness.act(|root, window, cx| {
         assert!(root.launcher_page_visible());
         assert_eq!(window.focused(cx), focus);

@@ -114,48 +114,33 @@ impl MissionWorkspace {
         } else if self.layout.drawer.shells().is_empty() {
             self.add_terminal_drawer_shell(window, cx);
         } else {
-            let original = self.layout.clone();
             self.layout.drawer.set_open(true);
-            self.finish_terminal_drawer_update(original, window, cx);
+            self.finish_terminal_drawer_update(window, cx);
         }
     }
 
     pub(crate) fn hide_terminal_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.drawer_was_focused = false;
-        let original = self.layout.clone();
         self.layout.drawer.set_open(false);
-        self.finish_terminal_drawer_update(original, window, cx);
+        self.finish_terminal_drawer_update(window, cx);
     }
 
-    fn finish_terminal_drawer_update(
-        &mut self,
-        original: MissionLayout,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_terminal_drawer_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.presentation.is_remote() {
             self.remote_navigation_changed(cx);
         }
-        match self.persist_mission_layout(cx) {
-            Ok(()) => {
-                let layout = self.layout.clone();
-                if let Err(error) = self.resume_visible_drawer_shell_on_launch(&layout, window, cx)
-                {
-                    self.report_error(error.to_string(), cx);
-                }
-                if self.layout.drawer.open() {
-                    if let Some(session_id) = self.layout.drawer.active_shell() {
-                        self.drawer_was_focused = true;
-                        self.focus_mission_drawer_terminal(session_id, window, cx);
-                    }
-                } else {
-                    self.focus_active_mission_terminal(window, cx);
-                }
+        self.persist_mission_layout(false, cx);
+        let layout = self.layout.clone();
+        if let Err(error) = self.resume_visible_drawer_shell_on_launch(&layout, window, cx) {
+            self.report_error(error.to_string(), cx);
+        }
+        if self.layout.drawer.open() {
+            if let Some(session_id) = self.layout.drawer.active_shell() {
+                self.drawer_was_focused = true;
+                self.focus_mission_drawer_terminal(session_id, window, cx);
             }
-            Err(error) => {
-                self.layout = original;
-                self.report_error(error.to_string(), cx);
-            }
+        } else {
+            self.focus_active_mission_terminal(window, cx);
         }
         cx.notify();
     }
@@ -166,29 +151,9 @@ impl MissionWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let original = self.layout.clone();
-        if !self.layout.drawer.activate(session_id) {
-            return;
+        if self.layout.drawer.activate(session_id) {
+            self.finish_terminal_drawer_update(window, cx);
         }
-        if self.presentation.is_remote() {
-            self.remote_navigation_changed(cx);
-        }
-        match self.persist_mission_layout(cx) {
-            Ok(()) => {
-                let layout = self.layout.clone();
-                if let Err(error) = self.resume_visible_drawer_shell_on_launch(&layout, window, cx)
-                {
-                    self.report_error(error.to_string(), cx);
-                }
-                self.drawer_was_focused = true;
-                self.focus_mission_drawer_terminal(session_id, window, cx);
-            }
-            Err(error) => {
-                self.layout = original;
-                self.report_error(error.to_string(), cx);
-            }
-        }
-        cx.notify();
     }
 
     pub(crate) fn add_terminal_drawer_shell(
@@ -205,7 +170,6 @@ impl MissionWorkspace {
         let Some(mission) = self.mission_view() else {
             return;
         };
-        let original = self.layout.clone();
         let project_cwd = mission.project_id.as_deref().and_then(|project| {
             self.app_store
                 .read(cx)
@@ -313,47 +277,102 @@ impl MissionWorkspace {
             .detach();
             cx.notify();
         } else {
-            let result = operation().map(|(id, _)| id).map_err(anyhow::Error::from);
-            let spawned_id = result.as_ref().ok().cloned();
-            let this = self;
-            let result = result.and_then(|spawned| {
-                this.app_store
-                    .update(cx, |store, store_cx| store.refresh_sessions(store_cx));
-                this.layout.drawer.add(spawned.clone());
-                this.persist_mission_layout(cx)?;
-                this.app_store
-                    .update(cx, |store, store_cx| store.refresh_nodes(store_cx))?;
-                this.ensure_mission_terminal_attached(
-                    &spawned,
-                    SessionStatus::Running,
-                    window,
-                    cx,
-                )?;
-                Ok(spawned)
-            });
-
-            match result {
-                Ok(session_id) => {
-                    this.drawer_exit_codes.remove(&session_id);
-                    this.begin_mission_transition(
-                        &session_id,
-                        MissionTransitionKind::Starting,
-                        Some(0),
-                        window,
-                        cx,
-                    );
-                    this.focus_mission_drawer_terminal(&session_id, window, cx);
-                }
-                Err(error) => {
-                    if let Some(session_id) = spawned_id {
-                        let _ = this.client.close(&session_id);
-                    }
-                    this.layout = original;
-                    let _ = this.persist_mission_layout(cx);
-                    this.refresh_store(StoreRefreshKind::All, cx);
-                    this.report_error(error.to_string(), cx);
+            let mission_id = mission_id_for_dismiss;
+            if self.mission_node_id.is_none() {
+                if let Err(error) = self.load_mission_layout(cx) {
+                    self.report_error(error.to_string(), cx);
+                    return;
                 }
             }
+            let Some(node) = self.mission_node_id.clone() else {
+                self.report_error("mission node is missing", cx);
+                return;
+            };
+            if !self.starting_drawer_shells.insert(mission_id.clone()) {
+                return;
+            }
+            let mut original = self.layout.clone();
+            for closing in &self.closing_drawer_shells {
+                original.drawer.remove(closing);
+            }
+            let store = self.app_store.clone();
+            let connection =
+                crate::surfaces::front_page::client::LocalPlacement::capture(store.read(cx), None);
+            let epoch = connection.clone();
+            let selection = self.drawer_selection_seq;
+            let focus = window.focused(cx);
+            let active_tab = self.active_tab.clone();
+            let task = self.queue_drawer_write(cx, move || {
+                connection.check_connection()?;
+                let (id, _) = operation()?;
+                let mut layout = guard.mission_presentation(Some(&node))?;
+                let selected = layout == original;
+                let active = layout.drawer.active_shell().map(str::to_owned);
+                let open = layout.drawer.open();
+                layout.drawer.add(id.clone());
+                if !selected {
+                    if let Some(active) = active {
+                        layout.drawer.activate(&active);
+                    }
+                    layout.drawer.set_open(open);
+                }
+                connection.check_connection()?;
+                guard.save_mission_presentation(Some(&node), &layout)?;
+                Ok::<_, runner_core::protocol::ClientError>((id, selected))
+            });
+            let pending = mission_id;
+            cx.spawn_in(window, async move |weak, cx| {
+                let result = task.await;
+                let refresh = AppStore::refresh_after_launch(&store, cx).await;
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    this.starting_drawer_shells.remove(&pending);
+                    if this.generation != generation
+                        || this.mission_id.as_ref() != Some(&pending)
+                        || epoch.check_connection().is_err()
+                        || store.read(cx).daemon_disconnected
+                        || this.client.is_remote()
+                        || this.archived()
+                    {
+                        return;
+                    }
+                    let finish = (|| -> Result<()> {
+                        let (id, selected) = result?;
+                        refresh?;
+                        this.load_mission_layout(cx)?;
+                        if !this.is_active(cx) || !this.layout.drawer.shells().contains(&id) {
+                            return Ok(());
+                        }
+                        this.drawer_exit_codes.remove(&id);
+                        this.ensure_mission_terminal_attached(
+                            &id,
+                            SessionStatus::Running,
+                            window,
+                            cx,
+                        )?;
+                        if selected
+                            && this.drawer_selection_seq == selection
+                            && this.active_tab == active_tab
+                            && (window.focused(cx) == focus || window.focused(cx).is_none())
+                            && drawer_session_should_take_focus(&this.layout, &id)
+                        {
+                            this.begin_mission_transition(
+                                &id,
+                                MissionTransitionKind::Starting,
+                                Some(0),
+                                window,
+                                cx,
+                            );
+                            this.focus_mission_drawer_terminal(&id, window, cx);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = finish {
+                        this.report_error(error.to_string(), cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             cx.notify();
         }
     }
@@ -605,9 +624,12 @@ impl MissionWorkspace {
         let core = self.client.clone();
         let target = session_id.to_owned();
         let close_target = target.clone();
-        let close = cx.background_spawn(async move {
-            core.close(&close_target).map_err(|error| error.to_string())
-        });
+        let close = move || core.close(&close_target).map_err(|error| error.to_string());
+        let close = if remote {
+            cx.background_spawn(async move { close() })
+        } else {
+            self.queue_drawer_write(cx, close)
+        };
         #[cfg(test)]
         let test_gate = self.drawer_close_gates.pop_front();
         cx.spawn_in(window, async move |weak, cx| {
@@ -660,6 +682,9 @@ impl MissionWorkspace {
                             .is_some_and(|shell| shell.read(cx).route == AppRoute::Settings);
                         let focused = window.focused(cx);
                         let restore_focus = origin_in_drawer
+                            && !this.mission_id.as_ref().is_some_and(|mission| {
+                                this.starting_drawer_shells.contains(mission)
+                            })
                             && this.is_active(cx)
                             && !in_settings
                             && (focused == origin_focus
@@ -717,9 +742,7 @@ impl MissionWorkspace {
             return;
         }
         self.drawer_resizing = false;
-        if let Err(error) = self.persist_mission_layout(cx) {
-            self.report_error(error.to_string(), cx);
-        }
+        self.persist_mission_layout(true, cx);
         cx.notify();
     }
 

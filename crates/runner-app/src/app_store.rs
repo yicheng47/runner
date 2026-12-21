@@ -395,6 +395,7 @@ pub(crate) struct AppStore {
     pub(crate) error: Option<runner_app::i18n::Text>,
     collecting_startup_errors: bool,
     pub(crate) daemon_disconnected: bool,
+    pub(crate) launch_epoch: Arc<AtomicU64>,
     pub(crate) daemon_notice: Option<runner_app::lifecycle::DaemonNotice>,
     pub(crate) stopped_session_count: usize,
     pub(crate) restarted_sessions: Option<usize>,
@@ -1078,6 +1079,7 @@ impl AppStore {
             error: None,
             collecting_startup_errors: true,
             daemon_disconnected: false,
+            launch_epoch: Arc::default(),
             daemon_notice: None,
             stopped_session_count: 0,
             restarted_sessions: None,
@@ -1594,6 +1596,84 @@ impl AppStore {
         self.file_link_environment = fetched.render.file_link_environment;
     }
 
+    pub(crate) async fn refresh_after_launch(
+        store: &Entity<Self>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> runner_core::protocol::ClientResult<()> {
+        Self::refresh_after_write(store, true, cx).await
+    }
+
+    pub(crate) async fn refresh_after_write(
+        store: &Entity<Self>,
+        include_sessions: bool,
+        cx: &mut gpui::AsyncApp,
+    ) -> runner_core::protocol::ClientResult<()> {
+        loop {
+            let (client, before, epoch) = store
+                .read_with(cx, |store, _| {
+                    (!store.daemon_disconnected).then(|| {
+                        (
+                            store.client.clone(),
+                            store.revisions,
+                            store.launch_epoch.load(Ordering::Acquire),
+                        )
+                    })
+                })
+                .ok_or_else(|| {
+                    runner_core::protocol::ClientError::msg("Daemon connection changed")
+                })?;
+            let fetched = cx
+                .background_spawn(async move {
+                    let sessions = include_sessions.then(|| fetch_sessions(&client));
+                    (sessions, client.node_list())
+                })
+                .await;
+            let applied = store.update(cx, |store, cx| {
+                if store.daemon_disconnected || store.launch_epoch.load(Ordering::Acquire) != epoch
+                {
+                    return Err(runner_core::protocol::ClientError::msg(
+                        "Daemon connection changed",
+                    ));
+                }
+                let (sessions, nodes) = fetched;
+                let nodes = match nodes {
+                    Ok(nodes) => nodes,
+                    Err(error) => {
+                        store.refresh(StoreRefreshKind::All, cx);
+                        return Err(error);
+                    }
+                };
+                // Another window or daemon event won the race. Only repeat the reads.
+                if before.nodes != store.revisions.nodes
+                    || (include_sessions && before.sessions != store.revisions.sessions)
+                {
+                    return Ok(false);
+                }
+                if let Some(sessions) = sessions {
+                    let (sessions, details) = match sessions {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            // A successful placement must still retire its empty launcher.
+                            store.replace_nodes(nodes, cx);
+                            store.refresh(StoreRefreshKind::All, cx);
+                            return Err(error);
+                        }
+                    };
+                    store.sessions = sessions;
+                    store.sessions_loaded = true;
+                    store.session_details = details;
+                    store.revisions.sessions = store.revisions.sessions.wrapping_add(1);
+                    store.prune_local_chat_view_history(cx);
+                }
+                store.replace_nodes(nodes, cx);
+                Ok(true)
+            })?;
+            if applied {
+                return Ok(());
+            }
+        }
+    }
+
     pub(crate) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
         self.refresh_sessions_inner();
         self.prune_local_chat_view_history(cx);
@@ -1605,19 +1685,9 @@ impl AppStore {
         &mut self,
         cx: &mut Context<Self>,
     ) -> std::result::Result<(), runner_core::protocol::ClientError> {
-        match self.client.node_list() {
-            Ok(nodes) => {
-                self.revisions.nodes = self.revisions.nodes.wrapping_add(1);
-                self.full_nodes_replaced_revision = self.revisions.nodes;
-                self.node_row_revisions.clear();
-                self.nodes = nodes;
-                self.revisions.tab_rows = self.revisions.tab_rows.wrapping_add(1);
-                self.sync_worktree_checkouts(cx);
-                cx.notify();
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        let nodes = self.client.node_list()?;
+        self.replace_nodes(nodes, cx);
+        Ok(())
     }
 
     pub(crate) fn replace_roles(&mut self, roles: Vec<Role>, cx: &mut Context<Self>) {
@@ -1963,11 +2033,11 @@ impl AppStore {
     }
 
     fn refresh_sessions_inner(&mut self) {
-        match self.client.session_list_recent_direct() {
-            Ok(sessions) => {
+        match fetch_sessions(&self.client) {
+            Ok((sessions, details)) => {
                 self.sessions = sessions;
                 self.sessions_loaded = true;
-                self.session_details = self.client.session_details().unwrap_or_default();
+                self.session_details = details;
                 self.revisions.sessions = self.revisions.sessions.wrapping_add(1);
             }
             Err(error) => self.record_error(error.to_string()),
@@ -2185,6 +2255,12 @@ type SessionsRefreshResult = runner_core::protocol::ClientResult<(
     BTreeMap<String, DirectSessionEntry>,
 )>;
 
+fn fetch_sessions(client: &DaemonClient) -> SessionsRefreshResult {
+    client
+        .session_list_recent_direct()
+        .map(|sessions| (sessions, client.session_details().unwrap_or_default()))
+}
+
 type MissionsRefreshResult = runner_core::protocol::ClientResult<(
     Vec<MissionSummary>,
     runner_core::protocol::ClientResult<MissionSessionIndex>,
@@ -2229,11 +2305,7 @@ fn fetch_store_refresh(
 
     let roles = (entity_refresh == EntityRefreshKind::All).then(|| client.role_list());
     let crews = entity_refresh.crews().then(|| client.crew_list_all());
-    let sessions = (refresh == StoreRefreshKind::All).then(|| {
-        client
-            .session_list_recent_direct()
-            .map(|sessions| (sessions, client.session_details().unwrap_or_default()))
-    });
+    let sessions = (refresh == StoreRefreshKind::All).then(|| fetch_sessions(&client));
     let nodes = matches!(refresh, StoreRefreshKind::Nodes | StoreRefreshKind::All)
         .then(|| client.node_list());
     let activity = matches!(

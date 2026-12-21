@@ -174,52 +174,28 @@ impl NativeRoot {
             }
             _ => [50., 50.],
         };
-        if !remote {
-            *self.tabs.active_mut().unwrap() = draft.clone();
-        }
         if let Some((scope, cwd)) = terminal_location {
-            self.spawn_terminal_in_pane(
-                next.clone(),
-                if remote { draft } else { original },
-                scope,
-                cwd,
-                window,
-                cx,
-            );
+            // Publishing the empty split before the shell arrives would mount a
+            // launcher, steal focus and fetch the runtime catalog.
+            self.spawn_terminal_in_pane(next, draft, scope, cwd, window, cx);
             if let Some(kind) = split_kind {
-                if remote {
-                    if self.remote_client.layout_pending(&tab_id) {
-                        self.panes.arm_pending_transition(
-                            crate::surfaces::panes::PendingPaneTransition::Split {
-                                tab_id,
-                                source_pane_id: pane_id.to_owned(),
-                                source_session_id,
-                                orientation,
-                                kind,
-                            },
-                            crate::platform_ui::reduce_motion(cx),
-                        );
-                    }
-                } else {
-                    crate::surfaces::panes::project_split_pane_bounds(
-                        self.front_page_pane_bounds_mut(),
-                        &tab_id,
-                        pane_id,
-                        &next,
-                        orientation,
-                        target_sizes,
-                        zoom,
-                        hairline,
+                if !remote || self.remote_client.layout_pending(&tab_id) {
+                    self.panes.arm_pending_transition(
+                        crate::surfaces::panes::PendingPaneTransition::Split {
+                            tab_id,
+                            source_pane_id: pane_id.to_owned(),
+                            source_session_id,
+                            orientation,
+                            kind,
+                        },
+                        crate::platform_ui::reduce_motion(cx),
                     );
-                    if self.tabs.active().is_some_and(|layout| {
-                        layout.id == tab_id && kind.is_valid_for(&layout.root)
-                    }) {
-                        self.start_pane_transition(tab_id, kind, cx);
-                        cx.notify();
-                    }
                 }
             }
             return;
+        }
+        if !remote {
+            *self.tabs.active_mut().unwrap() = draft.clone();
         }
         let saved = self.save_workspace_layout(draft, false, cx);
         if remote {
