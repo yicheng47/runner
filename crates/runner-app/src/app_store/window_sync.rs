@@ -252,6 +252,7 @@ impl AppStore {
         self.window_entries
             .retain(|existing| existing.label != label);
         if self.window_entries.len() != before {
+            self.revisions.window_ownership = self.revisions.window_ownership.wrapping_add(1);
             self.revisions.activity = self.revisions.activity.wrapping_add(1);
             cx.notify();
             cx.defer(|cx| sync_open_windows_after_snapshot(Vec::new(), cx));

@@ -139,7 +139,6 @@ impl RemoteClient {
         self.sync_computer_pair(cx);
         let clients = state(&self.app_store, cx);
         let Some(remote) = self.workspace.as_mut() else {
-            cx.notify();
             return SyncRemoteOutcome {
                 disconnected: false,
                 shell_titles_only: None,

@@ -919,6 +919,25 @@ impl NativeRoot {
         Some(copy)
     }
 
+    pub(crate) fn refresh_info_checkouts(&mut self, cx: &mut Context<Self>) {
+        self.panes.info_checkouts.retain(|menu, (key, rendered)| {
+            let Some(menu) = menu.upgrade().filter(|menu| menu.read(cx).is_open()) else {
+                return false;
+            };
+            let current = ensure_info_branch_row(
+                &self.app_store,
+                Some(&key.cwd),
+                key.project_id.as_deref(),
+                false,
+                cx,
+            );
+            if current != *rendered {
+                menu.update(cx, |_, cx| cx.notify());
+            }
+            true
+        });
+    }
+
     pub(super) fn render_pane_info_card_for_session(
         &mut self,
         session_id: &str,
@@ -994,6 +1013,22 @@ impl NativeRoot {
             cx,
         );
         let location = resolve_info_location_rows(branch_cwd.as_deref(), branch.as_ref());
+        // A menu notification also invalidates the pane that contains it.
+        self.panes.info_checkouts.retain(|other, _| {
+            other != &menu
+                && other
+                    .upgrade()
+                    .is_some_and(|other| other.read(cx).is_open())
+        });
+        if let Some(cwd) = branch_cwd {
+            let key = crate::app_store::WorktreeQueryKey {
+                cwd,
+                project_id: detail.project_id.clone(),
+            };
+            self.panes
+                .info_checkouts
+                .insert(menu.clone(), (key, branch.clone()));
+        }
         let session_key_copy =
             self.session_key_copy_for(&detail.session_id, detail.agent_session_key.clone(), cx);
         let worktree_copy = location
@@ -1084,8 +1119,7 @@ impl NativeRoot {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_chat_side_panel(
-        &self,
-        detail: Option<&DirectSessionEntry>,
+        &mut self,
         surface: PanelSurface,
         panel_layout: side_panel::PanelLayout,
         animated_width: f32,
@@ -1098,7 +1132,7 @@ impl NativeRoot {
         #[cfg(test)]
         crate::render_counts::count_render("side-panel", cx);
         let remote = self.remote_client.is_active();
-        let detail = detail.filter(|_| !remote);
+
         let width = if panel_layout.is_sheet() {
             panel_layout.width
         } else {
@@ -1172,23 +1206,10 @@ impl NativeRoot {
                 });
             });
 
-        let panel_context = if remote {
-            let focused = self
-                .front_page_layout()
-                .and_then(PaneLayout::focused_session_id);
-            self.panel_session_for(focused, cx)
-                .map(|(id, _)| PanelContext {
-                    following: self.split_following_badge(&id, cx),
-                    subject: PanelSubject::Session(id),
-                    surface,
-                    cwd: None,
-                    project: None,
-                    remote: true,
-                })
-        } else {
-            detail.map(|detail| self.chat_panel_context(detail, surface, cx))
-        };
-
+        let panel_context = self.active_chat_panel_context(cx);
+        self.side_panel.rendered_following = panel_context
+            .as_ref()
+            .and_then(|context| context.following.clone());
         let chat_card = !self.showing_archived_chat() && self.front_page_is_chat();
         let macos_titlebar_inset = (maximized
             && self.front_page_sidebar_collapsed()

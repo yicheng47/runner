@@ -8254,6 +8254,33 @@ fn mission_rail_info_shows_branch_row_only_for_linked_worktree() {
                 .is_some()
     });
 
+    wait(&mut visual, "mission checkout settled", &|v| {
+        host.read_with(v, |root, cx| root.app_store.read(cx).refresh_idle())
+            .unwrap()
+    });
+    host.update(&mut visual, |root, _, cx| {
+        root.app_store.update(cx, |store, cx| {
+            use runner_core::app_paths::same_checkout_path;
+            use runner_core::protocol::worktree::WorktreeCheckout;
+            let mut replaced = false;
+            for checkout in store.worktree_checkouts.values_mut() {
+                if let WorktreeCheckout::Git { top, .. } = checkout
+                    && same_checkout_path(top, &wt_canon)
+                {
+                    *checkout = WorktreeCheckout::Plain { missing: false };
+                    replaced = true;
+                }
+            }
+            assert!(replaced, "no cached Git checkout for {wt_canon:?}");
+            store.revisions.worktrees += 1;
+            cx.notify();
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("MISSION_META_ID").is_some());
+    assert!(visual.debug_bounds("MISSION_META_BRANCH").is_none());
+
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
@@ -10420,6 +10447,41 @@ fn async_bridge_attach_transitions_chat_and_mission_panes_from_attaching_1626() 
         "mission slot pane must remain unattached while bridge attach is gated"
     );
 
+    let counts = crate::render_counts::RenderCounts::default();
+    cx.update(|cx| cx.set_global(counts.clone()));
+    let start = Instant::now();
+    store.update(&mut cx, |store, cx| {
+        store.set_test_session_status("unrelated", Default::default(), cx);
+    });
+    counts.report("gated_mission_status", start);
+    counts.assert_budget("gated_mission_status", "wake:mission-store", 1, 1);
+    counts.assert_zero("gated_mission_status", "scan:mission");
+    counts.assert_zero("gated_mission_status", "visit:mission");
+    counts.clear();
+    store.update(&mut cx, |store, cx| {
+        store.set_test_session_status(
+            "mission-agent",
+            runner_core::protocol::AgentStatus {
+                lifecycle: runner_core::protocol::Lifecycle::Running,
+                unread_since: Some(123),
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    counts.assert_no_attachment_scans("slot_unread");
+    host.read_with(&cx, |root, cx| {
+        let workspace = root.mission_workspace.read(cx);
+        assert_eq!(
+            workspace.rendered_slot_statuses.borrow()["mission-agent"]
+                .as_ref()
+                .unwrap()
+                .unread_since,
+            Some(123)
+        );
+    })
+    .unwrap();
+    counts.clear();
     slot_release.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while host
@@ -10448,6 +10510,8 @@ fn async_bridge_attach_transitions_chat_and_mission_panes_from_attaching_1626() 
         "background-ready pane wake in MissionWorkspace must not issue session_take_resume_on_launch RPCs"
     );
 
+    assert!(counts.get("scan:mission") > 0);
+    assert!(counts.get("visit:mission") >= 3);
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }

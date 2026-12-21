@@ -261,6 +261,10 @@ impl Sidebar {
             .flatten();
         let leaf_icon = sidebar_tab_icon(pane_count, single_identity, false);
         let location = self.tab_location_in(&node, &members, index, cx);
+        #[cfg(test)]
+        if let Some(line) = &location.projects_line {
+            crate::render_counts::count_render(&format!("sidebar-branch:{line}"), cx);
+        }
         let menu_node = node.clone();
         let menu_layout = layout.clone();
         let menu_members = members.clone();

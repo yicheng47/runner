@@ -200,6 +200,17 @@ impl NativeRoot {
         let connection = self.remote_client.connection_marker();
         let previous_remote_active = self.remote_client.layout().cloned();
         let was_empty = self.launcher_is_empty_state();
+        if self.remote_client.is_local() {
+            if self.route == AppRoute::Chat {
+                // The computer picker and shell overlays can change on host pushes.
+                self.composition.update(cx, |_, cx| cx.notify());
+                if let Some(region) = self.render_regions.get("sidebar") {
+                    region.update(cx, |_, cx| cx.notify());
+                }
+            } else {
+                cx.notify();
+            }
+        }
         let outcome = self.remote_client.sync_remote_state(cx);
         if outcome.disconnected {
             self.clear_remote_transients_inner(true);

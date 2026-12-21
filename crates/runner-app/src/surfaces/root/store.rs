@@ -190,45 +190,68 @@ impl NativeRoot {
             HashSet::new()
         };
 
+        let activity = revisions.activity != previous.activity;
+        let worktrees = revisions.worktrees != previous.worktrees;
         if reactions.notify_shell()
-            || (reactions.terminal_structure && self.route.terminal_visible())
+            || (reactions.terminal_structure
+                && self.route.terminal_visible()
+                && self.remote_client.is_local())
+            || (self.route == AppRoute::Settings
+                && (activity || worktrees || revisions.settings != previous.settings))
         {
             cx.notify();
-        } else if !changed_title_sessions.is_empty()
-            && self.route.terminal_visible()
-            && self.remote_client.is_local()
+            return;
+        }
+        // Crews and Roles render the sidebar menus without mounting the session list.
+        if (activity && self.update_popover.open)
+            || (revisions.settings != previous.settings && self.sidebar_switcher.open)
         {
-            let mut regions_to_notify = Vec::new();
-            if let Some(layout) = self.tabs.active() {
-                for leaf in layout.root.leaves() {
-                    if leaf
-                        .session_id
-                        .as_deref()
-                        .is_some_and(|id| changed_title_sessions.contains(id))
-                    {
-                        let key = format!("pane:{}:{}", layout.id, leaf.id);
-                        if let Some(region) = self.render_regions.get(&key) {
-                            regions_to_notify.push(region.clone());
-                        }
-                    }
-                }
+            if let Some(region) = self.render_regions.get("sidebar") {
+                region.update(cx, |_, cx| cx.notify());
+            } else {
+                cx.notify();
+                return;
             }
-            if self.chat_panel_is_open(cx)
-                && self
-                    .active_chat_detail
-                    .as_ref()
-                    .map(|detail| detail.session_id.as_str())
-                    .is_some_and(|followed| {
-                        changed_title_sessions.contains(followed)
-                            && self.split_following_badge(followed, cx).is_some()
-                    })
-                && let Some(region) = self.render_regions.get("side-panel")
-            {
-                regions_to_notify.push(region.clone());
+        }
+        if !self.remote_client.is_local() {
+            return;
+        }
+        if worktrees {
+            self.refresh_info_checkouts(cx);
+        }
+        if !self.route.terminal_visible() {
+            return;
+        }
+        if (activity || !changed_title_sessions.is_empty())
+            && let Some(layout) = self.tabs.active()
+        {
+            let store = self.app_store.read(cx);
+            let mut regions_to_notify = Vec::new();
+            for leaf in layout.root.leaves() {
+                let Some(id) = &leaf.session_id else { continue };
+                let status_changed = activity
+                    && self.panes.rendered_statuses.get(&leaf.id) != store.session_statuses.get(id);
+                if (status_changed || changed_title_sessions.contains(id))
+                    && let Some(region) = self
+                        .render_regions
+                        .get(&format!("pane:{}:{}", layout.id, leaf.id))
+                {
+                    regions_to_notify.push(region.clone());
+                }
             }
             for region in regions_to_notify {
                 region.update(cx, |_, cx| cx.notify());
             }
+        }
+        if (worktrees || !changed_title_sessions.is_empty())
+            && self.chat_panel_is_open(cx)
+            && let Some(detail) = &self.active_chat_detail
+            && (worktrees || changed_title_sessions.contains(&detail.session_id))
+            && self.split_following_badge(&detail.session_id, cx)
+                != self.side_panel.rendered_following
+            && let Some(region) = self.render_regions.get("side-panel")
+        {
+            region.update(cx, |_, cx| cx.notify());
         }
     }
 }

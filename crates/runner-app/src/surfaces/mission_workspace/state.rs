@@ -281,6 +281,7 @@ impl MissionWorkspace {
             app_store: app_store.clone(),
             store_revisions,
             drawer_title_revisions: app_store.read(cx).terminal_title_revisions.clone(),
+            rendered_slot_statuses: RefCell::default(),
             attached: HashMap::new(),
             mission_node_id: None,
             layout: MissionLayout::default(),
@@ -397,8 +398,17 @@ impl MissionWorkspace {
             pending_mark_viewed_session: None,
             mark_viewed_task: None,
             _store_subscription: cx.observe_in(&app_store, window, |this, _, window, cx| {
+                #[cfg(test)]
+                crate::render_counts::count_render("wake:mission-store", cx);
+                let revisions = this.app_store.read(cx).revisions;
+                let check_attachments = revisions.attachment_inputs_changed(this.store_revisions)
+                    || revisions.missions != this.store_revisions.missions;
                 this.handle_app_store_update(cx);
-                if this.is_active(cx) && !this.presentation.is_remote() && !this.archived() {
+                if check_attachments
+                    && this.is_active(cx)
+                    && !this.presentation.is_remote()
+                    && !this.archived()
+                {
                     let ready_ids = this.unattached_ready_mission_session_ids(cx);
                     if !ready_ids.is_empty() {
                         if let Err(error) =
@@ -460,6 +470,7 @@ impl MissionWorkspace {
         self.drawer_exit_codes.clear();
         self.mission = None;
         self.sessions.clear();
+        self.rendered_slot_statuses.get_mut().clear();
         self.events.clear();
         self.event_ids.clear();
         self.session_statuses.clear();
@@ -748,9 +759,12 @@ impl MissionWorkspace {
         else {
             return AgentStatus::default();
         };
-        let snapshot = &self.app_store.read(cx).session_statuses;
+        let snapshot = self.app_store.read(cx).session_statuses.get(session_id);
+        let mut rendered = self.rendered_slot_statuses.borrow_mut();
+        if rendered.get(session_id).map(Option::as_ref) != Some(snapshot) {
+            rendered.insert(session_id.to_owned(), snapshot.cloned());
+        }
         let mut status = snapshot
-            .get(session_id)
             .cloned()
             .or_else(|| self.session_observations.get(&session.handle).cloned())
             .unwrap_or_else(|| AgentStatus {
@@ -1112,14 +1126,36 @@ impl MissionWorkspace {
             self.mission_pinned(&mission, cx) != self.menu_pinned
                 || self.mission_pin_blocked(&mission, cx) != self.menu_pin_blocked
         });
+        let slot_status_changed = revisions.activity != previous.activity
+            && self.is_active(cx)
+            && !self.presentation.is_remote()
+            && self
+                .rendered_slot_statuses
+                .borrow()
+                .iter()
+                .any(|(id, last)| {
+                    self.app_store.read(cx).session_statuses.get(id) != last.as_ref()
+                });
         if revisions.locale != previous.locale
             || revisions.settings != previous.settings
-            || revisions.worktrees != previous.worktrees
-            || (reactions.terminal_structure && self.is_active(cx))
+            || slot_status_changed
+            || (reactions.terminal_structure
+                && self.is_active(cx)
+                && !self.presentation.is_remote())
             || pin_moved
         {
+            self.rendered_slot_statuses.get_mut().clear();
             cx.notify();
-        } else if drawer_title_changed && self.is_active(cx) {
+            return;
+        }
+        if revisions.worktrees != previous.worktrees
+            && !self.presentation.is_remote()
+            && self.is_active(cx)
+            && self.action_menu.read(cx).is_open()
+        {
+            self.action_menu.update(cx, |_, cx| cx.notify());
+        }
+        if drawer_title_changed && self.is_active(cx) {
             if let Some(region) = self.render_regions.get("mission-drawer-strip").cloned() {
                 region.update(cx, |_, cx| cx.notify());
             } else {

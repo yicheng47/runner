@@ -463,7 +463,9 @@ impl PopoverMenu {
         if self.items.is_empty() && !has {
             self.state.close();
         }
-        if self.state.open || had != has {
+        // Parents install the header while rendering. Replacing the same open
+        // header must not invalidate its parent again on the next frame.
+        if had != has {
             cx.notify();
         }
     }

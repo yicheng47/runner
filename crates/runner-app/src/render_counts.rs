@@ -17,6 +17,16 @@ pub(crate) struct RenderCounts(
 impl gpui::Global for RenderCounts {}
 
 impl RenderCounts {
+    pub(crate) fn report(&self, action: &str, start: std::time::Instant) {
+        eprintln!("{action} {:?} {:?}", start.elapsed(), self.snapshot());
+    }
+
+    pub(crate) fn assert_no_attachment_scans(&self, action: &str) {
+        for key in ["scan:chat", "visit:chat", "scan:mission", "visit:mission"] {
+            self.assert_zero(action, key);
+        }
+    }
+
     pub(crate) fn clear(&self) {
         self.0.borrow_mut().clear();
         self.1.borrow_mut().clear();

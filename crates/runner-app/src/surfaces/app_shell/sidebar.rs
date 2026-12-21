@@ -168,6 +168,12 @@ impl NativeRoot {
     ) -> Div {
         let zoom = self.settings(cx).app_zoom;
         let selection = self.front_page_sidebar().read(cx).sidebar_selection(cx);
+        #[cfg(test)]
+        if self.remote_client.is_active()
+            && let crate::app_settings::SidebarSelection::View(preset) = selection
+        {
+            crate::render_counts::count_render(&format!("remote-header:{}", preset.key()), cx);
+        }
         let switcher_open = self.sidebar_switcher.open;
         let update_hint = update
             .filter(|_| self.remote_client.is_local())

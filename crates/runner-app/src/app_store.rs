@@ -43,6 +43,7 @@ impl Global for GlobalAppStore {}
 pub(crate) enum StoreRefreshKind {
     Windows,
     Activity,
+    Usage,
     Nodes,
     Missions,
     Runtimes,
@@ -58,7 +59,8 @@ impl StoreRefreshKind {
             "runtime/changed" => Some(Self::Runtimes),
             "onboarding/changed" => Some(Self::Onboarding),
             "telemetry/changed" => Some(Self::Telemetry),
-            "claude_accounts/changed" | "usage/updated" | "session/status" => Some(Self::Activity),
+            "session/status" => Some(Self::Activity),
+            "claude_accounts/changed" | "usage/updated" => Some(Self::Usage),
             "chat/tab-attention-changed" | "chat/layout-changed" => Some(Self::Nodes),
             "event/appended"
                 if event
@@ -103,6 +105,12 @@ impl StoreRefreshKind {
         if self == other {
             return self;
         }
+        if matches!(
+            (self, other),
+            (Self::Usage, Self::Activity) | (Self::Activity, Self::Usage)
+        ) {
+            return Self::Usage;
+        }
         Self::All
     }
 }
@@ -122,6 +130,8 @@ pub(crate) struct StoreRevisions {
     pub(crate) projects: u64,
     pub(crate) missions: u64,
     pub(crate) activity: u64,
+    pub(crate) window_ownership: u64,
+    pub(crate) usage: u64,
     pub(crate) settings: u64,
     pub(crate) locale: u64,
     pub(crate) terminal_settings: u64,
@@ -159,14 +169,26 @@ impl StoreReactions {
 }
 
 impl StoreRevisions {
+    pub(crate) fn attachment_inputs_changed(self, previous: Self) -> bool {
+        self.terminal_structure != previous.terminal_structure
+            || self.sessions != previous.sessions
+            || self.tab_rows != previous.tab_rows
+            || self.window_ownership != previous.window_ownership
+            || self.full_refresh != previous.full_refresh
+            || self.restart != previous.restart
+            || self.error != previous.error
+    }
+
     pub(crate) fn reactions_since(self, previous: Self) -> StoreReactions {
         let mut data_revisions = self;
         data_revisions.terminal_wake = previous.terminal_wake;
         data_revisions.terminal_structure = previous.terminal_structure;
-        let mut non_settings_revisions = data_revisions;
-        non_settings_revisions.settings = previous.settings;
-        non_settings_revisions.mission_settings = previous.mission_settings;
-        non_settings_revisions.shell_settings = previous.shell_settings;
+        let mut shell_data = data_revisions;
+        shell_data.activity = previous.activity;
+        shell_data.worktrees = previous.worktrees;
+        shell_data.settings = previous.settings;
+        shell_data.mission_settings = previous.mission_settings;
+        shell_data.shell_settings = previous.shell_settings;
         StoreReactions {
             sync_error: self.error != previous.error,
             reload_tabs: self.tab_rows != previous.tab_rows,
@@ -178,7 +200,7 @@ impl StoreRevisions {
             mission_settings: self.mission_settings != previous.mission_settings,
             shell_settings: self.shell_settings != previous.shell_settings,
             notify: data_revisions != previous,
-            notify_without_settings: non_settings_revisions != previous,
+            notify_without_settings: shell_data != previous,
             terminal_wake: self.terminal_wake != previous.terminal_wake,
             terminal_structure: self.terminal_structure != previous.terminal_structure,
         }
@@ -262,7 +284,8 @@ impl From<&AppSettings> for ShellSettingsSnapshot {
         settings.terminal_font_size.hash(&mut hasher);
         std::mem::discriminant(&settings.terminal_cursor_style).hash(&mut hasher);
         settings.sidebar_width.to_bits().hash(&mut hasher);
-        settings.sidebar.hash(&mut hasher);
+        settings.sidebar.current.hash(&mut hasher);
+        settings.sidebar.last_view.hash(&mut hasher);
         settings.sidebar_roles_open.hash(&mut hasher);
         settings.sidebar_projects_open.hash(&mut hasher);
         settings.sidebar_chats_open.hash(&mut hasher);
@@ -1257,6 +1280,19 @@ impl AppStore {
         self.schedule_refresh(refresh, EntityRefreshKind::None, cx);
     }
 
+    fn replace_window_entries(&mut self, entries: Vec<runner_core::protocol::WindowEntry>) {
+        // An activity refresh also fetches the window registry. Only the inputs
+        // of is_secondary_for can change which window may attach a terminal.
+        if self.window_entries.len() != entries.len()
+            || self.window_entries.iter().zip(&entries).any(|(a, b)| {
+                a.label != b.label || a.subjects != b.subjects || a.focused_at != b.focused_at
+            })
+        {
+            self.revisions.window_ownership = self.revisions.window_ownership.wrapping_add(1);
+        }
+        self.window_entries = entries;
+    }
+
     pub(crate) fn set_window_entries(
         &mut self,
         mut entries: Vec<runner_core::protocol::WindowEntry>,
@@ -1268,7 +1304,7 @@ impl AppStore {
                 .should_exclude_from_snapshot(&entry.label)
         });
         self.window_entries_epoch = self.window_entries_epoch.wrapping_add(1);
-        self.window_entries = entries;
+        self.replace_window_entries(entries);
         self.revisions.activity = self.revisions.activity.wrapping_add(1);
         cx.notify();
     }
@@ -1360,7 +1396,7 @@ impl AppStore {
                                 .window_coordinator
                                 .should_exclude_from_snapshot(&entry.label)
                         });
-                        this.window_entries = entries;
+                        this.replace_window_entries(entries);
                     }
                     this.revisions.activity = this.revisions.activity.wrapping_add(1);
                     cx.notify();
@@ -1588,7 +1624,10 @@ impl AppStore {
                     .window_coordinator
                     .should_exclude_from_snapshot(&entry.label)
             });
-            self.window_entries = entries;
+            self.replace_window_entries(entries);
+        }
+        if refresh == StoreRefreshKind::Usage {
+            self.revisions.usage = self.revisions.usage.wrapping_add(1);
         }
         self.usage = fetched.render.usage;
         self.claude_accounts = fetched.render.claude_accounts;
@@ -2310,7 +2349,10 @@ fn fetch_store_refresh(
         .then(|| client.node_list());
     let activity = matches!(
         refresh,
-        StoreRefreshKind::Activity | StoreRefreshKind::Nodes | StoreRefreshKind::All
+        StoreRefreshKind::Activity
+            | StoreRefreshKind::Usage
+            | StoreRefreshKind::Nodes
+            | StoreRefreshKind::All
     )
     .then(|| ActivityRefreshSnapshot {
         counts: client.live_session_counts(),

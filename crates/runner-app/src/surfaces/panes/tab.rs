@@ -252,7 +252,6 @@ impl NativeRoot {
             self.side_panel.files.hide(cx);
         }
         let side_panel = self.render_chat_side_panel(
-            self.archived_chat_detail.as_ref(),
             PanelSurface::Chat,
             panel_layout,
             animated_width,
@@ -638,7 +637,6 @@ impl NativeRoot {
             panel_region_style,
             move |root, window, cx| {
                 root.render_chat_side_panel(
-                    root.active_chat_detail.as_ref(),
                     surface,
                     panel_layout,
                     animated_width,

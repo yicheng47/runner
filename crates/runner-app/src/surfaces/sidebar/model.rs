@@ -289,6 +289,8 @@ impl Sidebar {
     }
 
     pub(super) fn remote_rows(&self, cx: &App) -> Vec<SidebarRow> {
+        #[cfg(test)]
+        crate::render_counts::count_render("project:remote", cx);
         let Some(overview) = self.remote_overview_ref(cx) else {
             return Vec::new();
         };

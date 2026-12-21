@@ -270,8 +270,8 @@ impl AppStore {
                                         Some((r, changed)) => {
                                             this.usage_sync.confirmed_enabled = Some(r);
                                             if changed {
-                                                this.revisions.activity =
-                                                    this.revisions.activity.wrapping_add(1);
+                                                this.revisions.usage =
+                                                    this.revisions.usage.wrapping_add(1);
                                                 cx.notify();
                                             }
                                         }

@@ -212,7 +212,7 @@ impl AccountsSection {
                     Ok(accounts) => {
                         this.store.update(cx, |store, cx| {
                             store.claude_accounts = accounts;
-                            store.refresh(crate::app_store::StoreRefreshKind::Activity, cx);
+                            store.refresh(crate::app_store::StoreRefreshKind::Usage, cx);
                         });
                         this.share_confirmation = None;
                         this.sign_out_confirmation = None;

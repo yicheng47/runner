@@ -528,6 +528,7 @@ pub(crate) struct PanelAnimationFrame {
 
 /// Chat and archived-chat right side-panel state owned by `NativeRoot`.
 pub(crate) struct SidePanelState {
+    pub(crate) rendered_following: Option<String>,
     pub(crate) resizing: bool,
     pub(crate) visibility: SidebarVisibilityTransition,
     pub(crate) width_anim: SidebarVisibilityTransition,
@@ -551,6 +552,7 @@ pub(crate) struct SidePanelState {
 impl SidePanelState {
     pub(crate) fn new(initial_width: f32, cx: &mut App) -> Self {
         Self {
+            rendered_following: None,
             resizing: false,
             visibility: SidebarVisibilityTransition::new(false),
             width_anim: SidebarVisibilityTransition::at(initial_width),

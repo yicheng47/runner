@@ -177,6 +177,8 @@ impl Sidebar {
         if self.front_page.is_remote() {
             return self.remote_rows(cx);
         }
+        #[cfg(test)]
+        crate::render_counts::count_render("project:local", cx);
         let layouts = tabs
             .tabs()
             .iter()
