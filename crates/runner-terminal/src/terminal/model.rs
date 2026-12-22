@@ -15,9 +15,6 @@ pub trait TerminalHost: Send + Sync + 'static {
     fn write_reply(&self, session_id: &str, bytes: &[u8]) -> Result<()>;
     fn report_input_state(&self, session_id: &str, observation: InputObservation);
     fn set_live_title(&self, session_id: &str, title: &str) -> Result<()>;
-    /// Called on every accepted OSC title before cache deduplication so a runtime can track
-    /// title freshness even when the title text matches the cached value or persistence fails.
-    fn observe_live_title(&self, _session_id: &str, _title: &str) {}
     fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<()>;
     fn is_local_host(&self, host: &str) -> bool;
     /// A clipboard write (OSC 52, OSC 1337 Copy, or OSC 5522) from the program
@@ -146,10 +143,6 @@ enum HostEffect {
     SyncSessionTitle {
         initial_title: String,
         apply: Box<dyn FnOnce() + Send>,
-    },
-    ApplySessionTitle {
-        title: String,
-        persist: PersistSessionTitle,
     },
     ReportInputState,
     #[cfg(any(test, feature = "test-support"))]
@@ -530,7 +523,6 @@ impl TerminalModel {
                                 }
                                 _ => sanitize_title(raw.trim()),
                             };
-                            fx_host.observe_live_title(&fx_session, &cleaned);
                             let changed = {
                                 let mut held = fx_shared.title.lock().unwrap();
                                 let changed = *held != cleaned;
@@ -554,18 +546,6 @@ impl TerminalModel {
                         } => {
                             *fx_shared.title.lock().unwrap() = initial_title;
                             apply();
-                        }
-                        HostEffect::ApplySessionTitle {
-                            title: next_title,
-                            persist,
-                        } => {
-                            let cache_changed = *fx_shared.title.lock().unwrap() != next_title;
-                            if let Some(after_cache_update) = persist(&next_title, cache_changed) {
-                                if cache_changed {
-                                    *fx_shared.title.lock().unwrap() = next_title;
-                                }
-                                after_cache_update();
-                            }
                         }
                         HostEffect::ReportInputState => {
                             let _order = fx_shared.publish_order.lock().unwrap();
@@ -937,22 +917,6 @@ impl TerminalModel {
                 self.publish_input(observation);
             }
         }
-    }
-
-    pub fn apply_session_title(
-        &self,
-        title: String,
-        persist: impl FnOnce(&str, bool) -> Option<Box<dyn FnOnce() + Send>> + Send + 'static,
-    ) -> bool {
-        if self.shared.stopped.load(Ordering::Acquire) {
-            return false;
-        }
-        self.effects_tx
-            .send(HostEffect::ApplySessionTitle {
-                title,
-                persist: Box::new(persist),
-            })
-            .is_ok()
     }
 
     pub fn live_cwd(&self) -> Option<PathBuf> {
@@ -2401,12 +2365,11 @@ mod delivery_tests {
     }
 
     #[test]
-    fn observe_live_title_fires_on_repeated_accepted_osc_titles_without_duplicate_persists() {
-        struct ObservingHost {
-            observed: Mutex<Vec<String>>,
+    fn antigravity_osc_titles_ignore_chrome_and_deduplicate_unchanged_repeats() {
+        struct RecordingHost {
             persisted: Mutex<Vec<String>>,
         }
-        impl TerminalHost for ObservingHost {
+        impl TerminalHost for RecordingHost {
             fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
                 Ok(())
             }
@@ -2414,9 +2377,6 @@ mod delivery_tests {
                 Ok(())
             }
             fn report_input_state(&self, _: &str, _: InputObservation) {}
-            fn observe_live_title(&self, _: &str, title: &str) {
-                self.observed.lock().unwrap().push(title.to_owned());
-            }
             fn set_live_title(&self, _: &str, title: &str) -> Result<()> {
                 self.persisted.lock().unwrap().push(title.to_owned());
                 Ok(())
@@ -2430,13 +2390,12 @@ mod delivery_tests {
             fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
         }
 
-        let host = Arc::new(ObservingHost {
-            observed: Mutex::default(),
+        let host = Arc::new(RecordingHost {
             persisted: Mutex::default(),
         });
         let model = TerminalModel::new(
             host.clone(),
-            "agy-observe".into(),
+            "agy-osc-dedup".into(),
             80,
             4,
             ModelOptions {
@@ -2453,10 +2412,7 @@ mod delivery_tests {
         model.feed_output(4, b"\x1b]2;Title C\x07");
         model.flush_events();
 
-        assert_eq!(
-            *host.observed.lock().unwrap(),
-            vec!["Title B", "Title B", "Title C"]
-        );
+        assert_eq!(model.title(), "Title C");
         assert_eq!(*host.persisted.lock().unwrap(), vec!["Title C"]);
 
         for worker in model.stop_workers() {

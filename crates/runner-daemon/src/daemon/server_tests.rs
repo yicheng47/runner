@@ -3447,8 +3447,7 @@ async fn failed_late_stop_retains_handle_for_retry_and_teardown_1512() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn antigravity_capture_setup_barrier_allows_report_and_teardown_and_stalled_summary_db_does_not_block_1512(
-) {
+async fn antigravity_capture_setup_barrier_allows_report_and_teardown_1512() {
     use runner_core::protocol::Transport;
 
     fn seed_titled_antigravity_chat(
@@ -3460,26 +3459,9 @@ async fn antigravity_capture_setup_barrier_allows_report_and_teardown_and_stalle
         started_at: &str,
         key: &str,
     ) {
-        let agy_cli_dir = agy_home.join(".gemini/antigravity-cli");
-        let conv_dir = agy_cli_dir.join("conversations");
+        let conv_dir = agy_home.join(".gemini/antigravity-cli/conversations");
         std::fs::create_dir_all(&conv_dir).unwrap();
         std::fs::write(conv_dir.join(format!("{key}.db")), "").unwrap();
-        let summaries_db = agy_cli_dir.join("conversation_summaries.db");
-        let writer = rusqlite::Connection::open(&summaries_db).unwrap();
-        writer
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS conversation_summaries (
-                    conversation_id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL DEFAULT ''
-                );",
-            )
-            .unwrap();
-        writer
-            .execute(
-                "INSERT OR REPLACE INTO conversation_summaries (conversation_id, title) VALUES (?1, ?2)",
-                [key, "Old Summary"],
-            )
-            .unwrap();
 
         let mut def = crate::test_support::session_definition("antigravity", "agy");
         def.env.insert(
@@ -3500,264 +3482,117 @@ async fn antigravity_capture_setup_barrier_allows_report_and_teardown_and_stalle
         crate::test_support::insert_session_row(conn, &row).unwrap();
     }
 
-    // Sub-case A: barrier after `spawn_runtime` returns and before Antigravity
-    // capture polling completes must NOT block `daemon/launch-resumed` or
-    // clean teardown of the accepted PTY.
+    // A barrier after `spawn_runtime` returns and before Antigravity capture
+    // polling starts must NOT block `daemon/launch-resumed` or clean teardown
+    // of the accepted PTY.
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("agy-cwd");
+    let agy_home = root.path().join("agy-home");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&agy_home).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
     {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("agy-cwd");
-        let agy_home = root.path().join("agy-home");
-        std::fs::create_dir(&cwd).unwrap();
-        std::fs::create_dir(&agy_home).unwrap();
-
-        let runtime = RecordingLaunchRuntime::new();
-        let core =
-            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
-        {
-            let conn = core.db.get().unwrap();
-            crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
-            seed_titled_antigravity_chat(
-                &conn,
-                "agy-capture",
-                "r-agy",
-                &cwd,
-                &agy_home,
-                "2026-01-01T00:00:00Z",
-                "00000000-0000-0000-0000-000000000801",
-            );
-        }
-
-        let (capture_entered_tx, capture_entered_rx) = std::sync::mpsc::channel();
-        let (capture_release_tx, capture_release_rx) = std::sync::mpsc::channel();
-        core.sessions
-            .set_agy_capture_start_hook("agy-capture", move || {
-                let _ = capture_entered_tx.send(());
-                let _ = capture_release_rx.recv();
-            });
-
-        let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "agy-capture-1512");
-        let config = Config {
-            paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
-            endpoint: endpoint.clone(),
-            mcp_endpoint,
-            isolated: true,
-        };
-        let server = tokio::spawn(serve_with_listener(
-            config,
-            core.clone(),
-            "hash".into(),
-            Settings {
-                resume_on_launch: true,
-                ..Settings::default()
-            },
-            IpcListener::bind(&endpoint).unwrap(),
-            #[cfg(windows)]
-            Err(std::io::Error::other("no shutdown window in tests")),
-        ));
-
-        tokio::task::spawn_blocking(move || {
-            capture_entered_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-        })
-        .await
-        .unwrap();
-
-        let client = tokio::task::spawn_blocking(move || {
-            runner_core::protocol::socket::SocketTransport::connect(
-                &endpoint,
-                wire::Hello {
-                    exe_sha256: "hash".into(),
-                    client: "test".into(),
-                },
-            )
-            .unwrap()
-        })
-        .await
-        .unwrap();
-
-        let mut sub = client.subscribe();
-        let report: runner_core::protocol::AutoResumeReport =
-            tokio::time::timeout(Duration::from_secs(5), async {
-                if let Some(report) = client.launch_resume_report() {
-                    return report;
-                }
-                loop {
-                    let event = sub.recv().await.unwrap();
-                    if event.name == "daemon/launch-resumed" {
-                        return serde_json::from_value(event.payload).unwrap();
-                    }
-                }
-            })
-            .await
-            .expect("daemon/launch-resumed must report progress while capture setup is gated");
-        assert_eq!(report.resumed, vec!["agy-capture"]);
-        assert!(report.errors.is_empty());
-
-        drop(sub);
-        client.shutdown(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(4), server)
-            .await
-            .expect("teardown must stop accepted PTY and complete while capture setup is gated")
-            .unwrap()
-            .unwrap();
-        assert_eq!(runtime.stopped(), vec!["agy-capture"]);
-        assert_eq!(
-            raw_resume_on_launch(&core.db.get().unwrap(), "agy-capture"),
-            1
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+        seed_titled_antigravity_chat(
+            &conn,
+            "agy-capture",
+            "r-agy",
+            &cwd,
+            &agy_home,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000000801",
         );
-
-        let exits_before = core.sessions.agy_capture_exit_count();
-        capture_release_tx.send(()).unwrap();
-        assert!(wait_until_cond(Duration::from_secs(5), || {
-            core.sessions.agy_capture_exit_count() > exits_before
-        }));
     }
 
-    // Sub-case B: a stalled summaries DB baseline read on a titled Antigravity
-    // session happens outside the publication gate and before `spawn_runtime`,
-    // so healthy siblings resume, timeout reports cleanly, and shutdown finishes.
-    {
-        let root = tempfile::tempdir().unwrap();
-        let agy_cwd = root.path().join("agy-stalled-cwd");
-        let agy_home = root.path().join("agy-stalled-home");
-        let healthy_cwd = root.path().join("agy-healthy-cwd");
-        std::fs::create_dir(&agy_cwd).unwrap();
-        std::fs::create_dir(&agy_home).unwrap();
-        std::fs::create_dir(&healthy_cwd).unwrap();
+    let (capture_entered_tx, capture_entered_rx) = std::sync::mpsc::channel();
+    let (capture_release_tx, capture_release_rx) = std::sync::mpsc::channel();
+    core.sessions
+        .set_agy_capture_start_hook("agy-capture", move || {
+            let _ = capture_entered_tx.send(());
+            let _ = capture_release_rx.recv();
+        });
 
-        let runtime = RecordingLaunchRuntime::new();
-        let core =
-            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
-        {
-            let conn = core.db.get().unwrap();
-            crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
-            crate::test_support::insert_test_role(&conn, "r-codex", "codex", "codex", "codex");
-            seed_titled_antigravity_chat(
-                &conn,
-                "agy-stalled-summary",
-                "r-agy",
-                &agy_cwd,
-                &agy_home,
-                "2026-01-01T00:00:00Z",
-                "00000000-0000-0000-0000-000000000802",
-            );
-            seed_resumable_codex_chat(
-                &conn,
-                "healthy",
-                "r-codex",
-                &healthy_cwd,
-                "2026-01-01T00:00:01Z",
-                "00000000-0000-0000-0000-000000000803",
-            );
-        }
+    let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "agy-capture-1512");
+    let config = Config {
+        paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
+        endpoint: endpoint.clone(),
+        mcp_endpoint,
+        isolated: true,
+    };
+    let server = tokio::spawn(serve_with_listener(
+        config,
+        core.clone(),
+        "hash".into(),
+        Settings {
+            resume_on_launch: true,
+            ..Settings::default()
+        },
+        IpcListener::bind(&endpoint).unwrap(),
+        #[cfg(windows)]
+        Err(std::io::Error::other("no shutdown window in tests")),
+    ));
 
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        core.sessions
-            .set_agy_summary_baseline_hook("agy-stalled-summary", move || {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
-            });
-
-        let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::with_manual_expiry());
-        let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "agy-summary-1512");
-        let config = Config {
-            paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
-            endpoint: endpoint.clone(),
-            mcp_endpoint,
-            isolated: true,
-        };
-        let server = tokio::spawn(serve_with_listener_and_resume(
-            config,
-            core.clone(),
-            "hash".into(),
-            Settings {
-                resume_on_launch: true,
-                ..Settings::default()
-            },
-            IpcListener::bind(&endpoint).unwrap(),
-            Arc::clone(&consumer),
-            crate::daemon::resume::LaunchResumeConfig {
-                max_concurrency: 4,
-                max_detached: 4,
-                stagger: Duration::ZERO,
-                stall_timeout: Duration::from_secs(30),
-            },
-            SHUTDOWN_TIMEOUT,
-            #[cfg(windows)]
-            Err(std::io::Error::other("no shutdown window in tests")),
-        ));
-
-        tokio::task::spawn_blocking(move || {
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()
-        })
-        .await
-        .unwrap();
-        assert!(wait_until_cond(Duration::from_secs(5), || {
-            core.sessions
-                .live_session_ids()
-                .iter()
-                .any(|id| id == "healthy")
-        }));
-
-        let client = tokio::task::spawn_blocking(move || {
-            runner_core::protocol::socket::SocketTransport::connect(
-                &endpoint,
-                wire::Hello {
-                    exe_sha256: "hash".into(),
-                    client: "test".into(),
-                },
-            )
+    tokio::task::spawn_blocking(move || {
+        capture_entered_rx
+            .recv_timeout(Duration::from_secs(5))
             .unwrap()
-        })
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
 
-        let mut sub = client.subscribe();
-        consumer.expire_session("agy-stalled-summary");
-        let report: runner_core::protocol::AutoResumeReport =
-            tokio::time::timeout(Duration::from_secs(5), async {
-                if let Some(report) = client.launch_resume_report() {
-                    return report;
-                }
-                loop {
-                    let event = sub.recv().await.unwrap();
-                    if event.name == "daemon/launch-resumed" {
-                        return serde_json::from_value(event.payload).unwrap();
-                    }
-                }
-            })
-            .await
-            .unwrap();
-        assert_eq!(report.resumed, vec!["healthy"]);
-        assert_eq!(report.errors.len(), 1);
-        assert!(report.errors[0].contains("agy-stalled-summary"));
-        {
-            let conn = core.db.get().unwrap();
-            let row = crate::repo::session::get_row(&conn, "agy-stalled-summary")
-                .unwrap()
-                .unwrap();
-            assert_eq!(row.status, crate::model::SessionStatus::Stopped);
-            assert_eq!(raw_resume_on_launch(&conn, "agy-stalled-summary"), 0);
-        }
-
-        drop(sub);
-        client.shutdown(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(4), server)
-            .await
-            .expect("teardown must finish promptly while summary baseline read is stalled")
-            .unwrap()
-            .unwrap();
-
-        release_tx.send(()).unwrap();
-        assert!(tokio::task::spawn_blocking(
-            move || consumer.wait_for_workers(Duration::from_secs(5))
+    let client = tokio::task::spawn_blocking(move || {
+        runner_core::protocol::socket::SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
         )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let mut sub = client.subscribe();
+    let report: runner_core::protocol::AutoResumeReport =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if let Some(report) = client.launch_resume_report() {
+                return report;
+            }
+            loop {
+                let event = sub.recv().await.unwrap();
+                if event.name == "daemon/launch-resumed" {
+                    return serde_json::from_value(event.payload).unwrap();
+                }
+            }
+        })
         .await
-        .unwrap());
-        assert_eq!(runtime.spawned(), vec!["healthy"]);
-    }
+        .expect("daemon/launch-resumed must report progress while capture setup is gated");
+    assert_eq!(report.resumed, vec!["agy-capture"]);
+    assert!(report.errors.is_empty());
+
+    drop(sub);
+    client.shutdown(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .expect("teardown must stop accepted PTY and complete while capture setup is gated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime.stopped(), vec!["agy-capture"]);
+    assert_eq!(
+        raw_resume_on_launch(&core.db.get().unwrap(), "agy-capture"),
+        1
+    );
+
+    let exits_before = core.sessions.agy_capture_exit_count();
+    capture_release_tx.send(()).unwrap();
+    assert!(wait_until_cond(Duration::from_secs(5), || {
+        core.sessions.agy_capture_exit_count() > exits_before
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

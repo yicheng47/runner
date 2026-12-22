@@ -259,7 +259,7 @@ fn non_updatable_gated_launch_offers_open_settings_and_never_starts_target_updat
 #[test]
 fn antigravity_grok_and_opencode_v2_below_minimum_show_update_needed_and_start_update_on_launch() {
     for (runtime, display_name, installed, min_version) in [
-        (Runtime::Antigravity, "Antigravity CLI", "1.4.7", "1.5.8"),
+        (Runtime::Antigravity, "Antigravity CLI", "1.5.27", "1.5.28"),
         (Runtime::Grok, "Grok", "1.0.88", "1.0.89"),
         (Runtime::OpenCode, "OpenCode v2", "2.0.29", "2.1.0"),
     ] {
@@ -793,8 +793,8 @@ fn optional_updates_only_tag_the_agent_row_and_keep_the_launcher_available() {
             Runtime::Antigravity,
             "Antigravity CLI",
             "agy",
-            "1.5.8",
-            "1.5.17",
+            "1.5.28",
+            "1.6.1",
         ),
     ] {
         let mut catalog = RuntimeCatalogEntry::for_runtime(runtime).unwrap();

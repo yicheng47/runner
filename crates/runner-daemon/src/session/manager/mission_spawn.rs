@@ -678,17 +678,14 @@ impl SessionManager {
             );
         let stop = output.stop_flag();
         self.start_runtime_capture(
-            &role,
+            &role.runtime,
             &session_id,
             Some(mission.id.clone()),
-            resolved_cwd.clone(),
-            plan.assigned_key.clone(),
             &app_data_dir,
             &row_started_at,
             Arc::clone(&stop),
             &pool,
             &events,
-            wsl_target_for_capture,
         );
         let runtime_session_for_log = rt_session.session_id.clone();
         let pending_first_turn = self.build_pending_first_turn(

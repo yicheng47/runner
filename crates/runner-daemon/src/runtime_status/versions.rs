@@ -1937,7 +1937,7 @@ mod tests {
                 Runtime::Antigravity,
                 generation,
                 "/a/agy".into(),
-                Some("1.5.8".into()),
+                Some("1.5.28".into()),
             );
         }
 
@@ -1951,11 +1951,11 @@ mod tests {
             start,
             || {
                 fetches.set(fetches.get() + 1);
-                Some("1.5.17".into())
+                Some("1.6.1".into())
             }
         ));
-        assert_eq!(available("1.5.8").as_deref(), Some("1.5.17"));
-        assert_eq!(available("1.5.17"), None);
+        assert_eq!(available("1.5.28").as_deref(), Some("1.6.1"));
+        assert_eq!(available("1.6.1"), None);
 
         // Cached within 6 hours without force.
         let later = start + Duration::from_secs(5 * 60 * 60);
@@ -1968,7 +1968,7 @@ mod tests {
             later,
             || {
                 fetches.set(fetches.get() + 1);
-                Some("1.5.18".into())
+                Some("1.6.2".into())
             }
         ));
         assert_eq!(fetches.get(), 1);
@@ -1983,11 +1983,11 @@ mod tests {
             later,
             || {
                 fetches.set(fetches.get() + 1);
-                Some("1.5.18".into())
+                Some("1.6.2".into())
             }
         ));
         assert_eq!(fetches.get(), 2);
-        assert_eq!(available("1.5.8").as_deref(), Some("1.5.18"));
+        assert_eq!(available("1.5.28").as_deref(), Some("1.6.2"));
 
         // Failure degrades silently: clears available_version and keeps installed_version.
         assert!(check_latest(
@@ -1999,14 +1999,14 @@ mod tests {
             later,
             || None
         ));
-        assert_eq!(available("1.5.8"), None);
+        assert_eq!(available("1.5.28"), None);
         assert_eq!(
             discovery
                 .read()
                 .unwrap()
                 .versions
                 .installed(Runtime::Antigravity, "/a/agy"),
-            Some("1.5.8")
+            Some("1.5.28")
         );
     }
 
@@ -2019,7 +2019,7 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         for (name, version) in [
             ("codex", "codex-cli 0.164.0"),
-            ("agy", "1.5.8"),
+            ("agy", "1.5.28"),
             ("grok", "1.0.89"),
             ("opencode", "2.1.0"),
         ] {
@@ -2051,7 +2051,7 @@ mod tests {
                         ..
                     } => Some("0.165.0".into()),
                     LatestSource::ManifestUrl(url) if url == expected_manifest => {
-                        Some("1.5.17".into())
+                        Some("1.6.1".into())
                     }
                     _ => None,
                 }
@@ -2067,12 +2067,12 @@ mod tests {
             let ready = {
                 let state = discovery.read().unwrap();
                 state.versions.installed(Runtime::Codex, &codex_path) == Some("0.164.0")
-                    && state.versions.installed(Runtime::Antigravity, &agy_path) == Some("1.5.8")
+                    && state.versions.installed(Runtime::Antigravity, &agy_path) == Some("1.5.28")
                     && state.versions.available(Runtime::Codex, Some("0.164.0")) == Some("0.165.0")
                     && state
                         .versions
-                        .available(Runtime::Antigravity, Some("1.5.8"))
-                        == Some("1.5.17")
+                        .available(Runtime::Antigravity, Some("1.5.28"))
+                        == Some("1.6.1")
             };
             if ready {
                 break;
@@ -2098,9 +2098,9 @@ mod tests {
             .iter()
             .find(|row| row.name == Runtime::Antigravity)
             .unwrap();
-        assert_eq!(agy.installed_version.as_deref(), Some("1.5.8"));
-        assert_eq!(agy.available_version.as_deref(), Some("1.5.17"));
-        assert_eq!(agy.min_version.as_deref(), Some("1.5.8"));
+        assert_eq!(agy.installed_version.as_deref(), Some("1.5.28"));
+        assert_eq!(agy.available_version.as_deref(), Some("1.6.1"));
+        assert_eq!(agy.min_version.as_deref(), Some("1.5.28"));
         assert!(!agy.below_minimum);
 
         let codex = status

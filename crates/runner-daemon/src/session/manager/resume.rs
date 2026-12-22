@@ -977,15 +977,6 @@ impl SessionManager {
             self.kill(session_id)?;
         }
 
-        let mut prepared_capture = self.prepare_runtime_capture_baseline(
-            &role,
-            session_id,
-            resolved_cwd.as_deref(),
-            plan.assigned_key.as_deref(),
-            fresh,
-            &pool,
-            spec.wsl_target.as_ref(),
-        );
         let resume_emit_ctx = mission_ctx.as_ref().and_then(|ctx| {
             open_mission_event_log(app_data_dir, ctx.crew_id.as_deref(), &ctx.mission_id).map(
                 |event_log| ForwarderEmitCtx {
@@ -1268,14 +1259,6 @@ impl SessionManager {
         };
 
         let capture_stop = output.stop_flag();
-        self.bind_prepared_runtime_capture(
-            &role,
-            &mut prepared_capture,
-            session_id,
-            app_data_dir,
-            &started_at,
-            plan.assigned_key.clone(),
-        );
         let pending_first_turn = self.build_pending_first_turn(
             &role,
             &plan,
@@ -1385,19 +1368,15 @@ impl SessionManager {
         drop(session_publish_guard);
         drop(mission_publish_guard);
 
-        self.start_prepared_runtime_capture(
-            &role,
-            prepared_capture,
+        self.start_runtime_capture(
+            &role.runtime,
             session_id,
             snap.mission_id.clone(),
-            resolved_cwd.clone(),
-            plan.assigned_key.clone(),
             app_data_dir,
             &started_at,
             capture_stop,
             &pool,
             &events,
-            wsl_target,
         );
 
         if let Some(ctx) = rollout_capture.as_ref() {

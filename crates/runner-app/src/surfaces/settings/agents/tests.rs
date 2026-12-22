@@ -333,11 +333,11 @@ fn update_button_shows_only_with_a_newer_version_and_allows_running_sessions() {
         })
     );
 
-    // Non-npm self-updatable runtimes below minimum (Antigravity 1.4.7, Grok 1.0.88,
+    // Non-npm self-updatable runtimes below minimum (Antigravity 1.5.27, Grok 1.0.88,
     // OpenCode 2.0.29, TRAE CLI 2.0 0.200.19) still offer Update in Settings -> Agents,
     // while withheld OpenCode v1 (1.19.5) does not.
     for (runtime, display_name, installed) in [
-        (Runtime::Antigravity, "Antigravity CLI", "1.4.7"),
+        (Runtime::Antigravity, "Antigravity CLI", "1.5.27"),
         (Runtime::Grok, "Grok", "1.0.88"),
         (Runtime::OpenCode, "OpenCode v2", "2.0.29"),
         (Runtime::Trae, "TRAE CLI 2.0", "0.200.19"),
@@ -348,10 +348,10 @@ fn update_button_shows_only_with_a_newer_version_and_allows_running_sessions() {
         old.below_minimum = true;
         assert_eq!(update_action(&old, 0), Some(UpdateAction { caption: None }));
     }
-    let mut agy_optional = versioned(RuntimeRowState::Detected, Some("1.5.8"), Some("1.5.17"));
+    let mut agy_optional = versioned(RuntimeRowState::Detected, Some("1.5.28"), Some("1.6.1"));
     agy_optional.name = Runtime::Antigravity;
     agy_optional.display_name = "Antigravity CLI".into();
-    agy_optional.min_version = Some("1.5.8".into());
+    agy_optional.min_version = Some("1.5.28".into());
     agy_optional.below_minimum = false;
     assert_eq!(
         update_action(&agy_optional, 0),
@@ -359,7 +359,7 @@ fn update_button_shows_only_with_a_newer_version_and_allows_running_sessions() {
     );
     assert_eq!(
         version_caption(&agy_optional).as_deref(),
-        Some("1.5.8 → 1.5.17")
+        Some("1.5.28 → 1.6.1")
     );
     for withheld in ["1.19.5", "2.0.0-rc.1"] {
         let mut opencode_v1 = versioned(RuntimeRowState::Detected, Some(withheld), None);
@@ -401,17 +401,17 @@ fn update_button_sits_before_the_toggle_only_while_an_update_exists() {
     assert!(window.debug_bounds("AGENT_TOGGLE_codex").is_some());
     assert!(window.debug_bounds("AGENT_UPDATE_codex").is_none());
 
-    // Antigravity shows Update both when below 1.5.8 (even without available_version)
+    // Antigravity shows Update both when below 1.5.28 (even without available_version)
     // and when a newer manifest version is available.
     for (installed, available, below_minimum) in
-        [("1.4.7", None, true), ("1.5.8", Some("1.5.17"), false)]
+        [("1.5.27", None, true), ("1.5.28", Some("1.6.1"), false)]
     {
         let mut cx = gpui::TestAppContext::single();
         let mut agy = versioned(RuntimeRowState::Detected, Some(installed), available);
         agy.name = Runtime::Antigravity;
         agy.display_name = "Antigravity CLI".into();
         agy.command = "agy".into();
-        agy.min_version = Some("1.5.8".into());
+        agy.min_version = Some("1.5.28".into());
         agy.below_minimum = below_minimum;
         agy.effective_source = Some(RuntimeCommandSource::Detected);
         let (_temp, pane) = test_pane(vec![agy], false, &mut cx);
@@ -2264,7 +2264,7 @@ fn settings_agents_renders_open_setup_and_not_installed_install_states() {
     agy_missing.install_command =
         Some("irm https://antigravity.google/cli/install.ps1 | iex".into());
     agy_missing.can_install = true;
-    agy_missing.min_version = Some("1.5.8".into());
+    agy_missing.min_version = Some("1.5.28".into());
     let mut trae_missing = runtime(RuntimeRowState::NotFound);
     trae_missing.name = Runtime::Trae;
     trae_missing.display_name = "TRAE CLI 2.0".into();

@@ -169,7 +169,7 @@
     ]
   },
   {
-    "min_version": "1.5.8",
+    "min_version": "1.5.28",
     "name": "antigravity",
     "display_name": "Antigravity CLI",
     "command": "agy",

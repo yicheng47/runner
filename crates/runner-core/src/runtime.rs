@@ -220,7 +220,7 @@ mod tests {
             )
         );
         let agy = crate::protocol::runtime_metadata::antigravity::catalog().unwrap();
-        assert_eq!(agy.min_version, Some("1.5.8"));
+        assert_eq!(agy.min_version, Some("1.5.28"));
         assert_eq!(agy.update_args, &["update"]);
         assert_eq!(agy.npm_package, None);
         assert_eq!(
@@ -230,13 +230,13 @@ mod tests {
         assert!(
             crate::protocol::runtime_metadata::runtime_updatable_for_version(
                 Runtime::Antigravity,
-                Some("1.4.7")
+                Some("1.5.27")
             )
         );
         assert!(
             crate::protocol::runtime_metadata::runtime_updatable_for_version(
                 Runtime::Antigravity,
-                Some("1.5.8")
+                Some("1.5.28")
             )
         );
         assert!(agy.installer.is_some());

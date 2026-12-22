@@ -786,7 +786,7 @@ mod tests {
         );
         assert_eq!(
             run_case(
-                r#"{"cwd":"/tmp","conversation_title":"  修复会话标题 🚀 \t\r\n","product":"antigravity"}"#
+                r#"{"cwd":"/tmp","conversation_id":"27499127-777f-4aad-9e04-7c9208bfd9b6","session_id":"s","transcript_path":"/tmp/t.json","conversation_title":"  修复会话标题 🚀 \t\r\n","product":"antigravity"}"#
                     .as_bytes()
             ),
             "修复会话标题 🚀\n"
