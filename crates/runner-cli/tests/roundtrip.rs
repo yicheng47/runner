@@ -141,15 +141,28 @@ fn ask_shortcuts_append_directly_inside_a_mission() {
     assert!(f.read_log().is_empty());
     let shorthand = f.cmd("impl", &["ask", "Ship?"]).output().unwrap();
     assert!(shorthand.status.success());
-    assert!(shorthand.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(shorthand.stdout).unwrap(),
+        format!("Posted question {}\n", f.read_log()[0].id)
+    );
     let human = f
-        .cmd("impl", &["ask", "--human", "Ship?", "--choices", "yes,no"])
+        .cmd(
+            "impl",
+            &["ask", "--human", "Ship?", "--choices", "yes,no", "--json"],
+        )
         .output()
         .unwrap();
     assert!(human.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&human.stdout).unwrap();
+    assert_eq!(json["id"], f.read_log()[1].id);
+    let quiet = f.cmd("impl", &["ask", "Ship?", "-q"]).output().unwrap();
+    assert_eq!(
+        String::from_utf8(quiet.stdout).unwrap().trim(),
+        f.read_log()[2].id
+    );
 
     let events = f.read_log();
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 3);
     for event in &events {
         assert_eq!(event.signal_type.as_ref().unwrap().as_str(), "ask");
         assert_eq!(event.payload["prompt"], "Ship?");

@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use runner_core::event_log::{EventLog, LogEntry};
-use runner_core::model::{ActiveAskers, Event, EventDraft, EventKind, SignalKind, SignalType};
+use runner_core::model::{Event, EventDraft, EventKind, Questions, SignalKind, SignalType};
 use runner_core::protocol::terminal::{DeliveryHold, DeliveryReason};
 
 use crate::error::Result;
@@ -369,8 +369,7 @@ struct Backlog {
 #[derive(Default)]
 struct RouterState {
     session_by_handle: HashMap<String, String>,
-    active_askers: ActiveAskers,
-    pending_asks: HashMap<String, PendingAsk>,
+    questions: Questions,
     interrupted: Interruptions,
     cursor: u64,
     backlogs: HashMap<String, Backlog>,
@@ -378,12 +377,6 @@ struct RouterState {
     projecting_backlogs: HashMap<String, Backlog>,
     changed_backlogs: HashSet<String>,
     backlogs_initialized: bool,
-}
-
-#[derive(Clone)]
-pub(crate) struct PendingAsk {
-    pub asker: String,
-    pub prompt: String,
 }
 
 /// The mission's interrupted members, by handle, with when runnerd stopped. A
@@ -463,46 +456,15 @@ pub(crate) fn starts_turn(event: &Event) -> bool {
         )
 }
 
-impl PendingAsk {
-    fn new(event: &Event) -> Self {
-        Self {
-            asker: event.from.clone(),
-            prompt: event.payload["prompt"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        }
-    }
-}
-
-pub(crate) fn pending_asks(
+pub(crate) fn questions_from_log(
     entries: &[LogEntry],
     roster: impl IntoIterator<Item = String>,
-) -> HashMap<String, PendingAsk> {
-    let mut active = ActiveAskers::at_start(entries.iter().map(|row| &row.event), roster);
-    let mut pending = HashMap::new();
+) -> Questions {
+    let mut questions = Questions::at_start(entries.iter().map(|row| &row.event), roster);
     for row in entries {
-        replay_question(&mut active, &mut pending, &row.event);
+        questions.apply(&row.event);
     }
-    pending
-}
-
-fn replay_question(
-    active: &mut ActiveAskers,
-    pending: &mut HashMap<String, PendingAsk>,
-    event: &Event,
-) -> Option<PendingAsk> {
-    active.apply(event);
-    match event.signal_kind() {
-        Some(SignalKind::Ask) if active.accepts(&event.from) => {
-            pending.insert(event.id.clone(), PendingAsk::new(event));
-        }
-        Some(SignalKind::Respond) if event.from == "human" => {
-            return pending.remove(event.payload["question_id"].as_str()?);
-        }
-        _ => {}
-    }
-    None
+    questions
 }
 
 /// One mission's router. Mounted by `mission_start` after sessions spawn,
@@ -544,7 +506,7 @@ impl Router {
             injector,
             launch,
             state: Mutex::new(RouterState {
-                active_askers: ActiveAskers::at_start(
+                questions: Questions::at_start(
                     [],
                     roster.iter().map(|member| member.slot.slot_handle.clone()),
                 ),
@@ -638,26 +600,25 @@ impl Router {
             .filter(|entry| entry.event.kind == EventKind::Message)
             .filter_map(|entry| entry.event.payload["source_event"].as_str())
             .collect();
-        let mut active = ActiveAskers::at_start(
+        let mut questions = Questions::at_start(
             entries.iter().map(|row| &row.event),
             self.launch.roster().into_iter().map(|row| row.handle),
         );
-        let mut pending = HashMap::new();
         let mut interrupted = Interruptions::default();
         for row in &entries {
             let event = &row.event;
             interrupted.apply(event);
-            if let Some(ask) = replay_question(&mut active, &mut pending, event) {
-                if event.payload["delivery"].as_str() == Some("inbox")
+            if let Some(question) = questions.apply(event) {
+                if event.signal_kind() == Some(SignalKind::Respond)
+                    && event.payload["delivery"].as_str() == Some("inbox")
                     && !delivered.contains(event.id.as_str())
                 {
-                    handlers::append_answer(self, event, &ask)?;
+                    handlers::append_answer(self, event, &question.ask)?;
                 }
             }
         }
         let mut state = self.state.lock().unwrap();
-        state.active_askers = active;
-        state.pending_asks = pending;
+        state.questions = questions;
         state.interrupted = interrupted;
         state.cursor = cursor;
         Ok(())
@@ -672,24 +633,46 @@ impl Router {
     /// the inbox projection per arch §5.5.0; the router just wakes the
     /// recipient with a one-line stdin notification.
     pub fn handle_event(&self, event: &Event, next_offset: u64) {
-        {
+        let answer = {
             let mut state = self.state.lock().unwrap();
             if next_offset <= state.cursor {
                 return;
             }
             state.cursor = next_offset;
             state.interrupted.apply(event);
-            state.active_askers.apply(event);
-        }
-        match event.kind {
-            EventKind::Message => handlers::message_nudge(self, event),
-            EventKind::Signal => match event.signal_kind() {
-                Some(SignalKind::Ask) => handlers::ask(self, event),
+            let question = state.questions.apply(event);
+            match event.signal_kind() {
                 Some(SignalKind::Respond) if event.from == "human" => {
-                    handlers::respond(self, event)
+                    let Some(q) = question else {
+                        drop(state);
+                        self.warn(match event.payload["question_id"].as_str() {
+                            Some(id) => format!("respond references unknown question_id {id}"),
+                            None => "respond missing payload.question_id".into(),
+                        });
+                        return;
+                    };
+                    Some(q.ask.clone())
                 }
-                _ => {}
-            },
+                Some(kind)
+                    if kind.is_question() && kind != SignalKind::Respond && question.is_none() =>
+                {
+                    drop(state);
+                    self.warn(format!(
+                        "ignoring invalid {} from @{}",
+                        kind.as_str(),
+                        event.from
+                    ));
+                    return;
+                }
+                _ => None,
+            }
+        };
+        if let Some(ask) = answer {
+            if let Err(error) = handlers::append_answer(self, event, &ask) {
+                self.warn(format!("respond message append failed: {error}"));
+            }
+        } else if event.kind == EventKind::Message {
+            handlers::message_nudge(self, event);
         }
     }
 
@@ -833,12 +816,8 @@ impl Router {
         Ok(())
     }
 
-    pub(crate) fn take_pending_ask(&self, question_id: &str) -> Option<PendingAsk> {
-        self.state.lock().unwrap().pending_asks.remove(question_id)
-    }
-
     pub fn pending_ask_count(&self) -> usize {
-        self.state.lock().unwrap().pending_asks.len()
+        self.state.lock().unwrap().questions.pending_ids().count()
     }
 
     /// A person stopped members: each interrupted member whose session is in

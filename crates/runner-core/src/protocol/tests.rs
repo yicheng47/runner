@@ -425,6 +425,7 @@ record!(MissionStatusSnapshot {
     sessions,
     latest_session_status_by_handle,
     pending_asks,
+    dismissed_asks,
     pending_ask_count,
     live_session_count,
     stopped_session_count,

@@ -16,11 +16,13 @@ USAGE
   runner project list|show|create|update|rename|delete
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer
+  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
   runner chat start
   runner session list|capture|send|send-key|show|stop|archive|resume|restart
   runner msg post|read
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
+  runner ask --withdraw <id> --reason <text>
+  runner ask <question> --replaces <id> --reason <text>
   runner call <tool> [<json>]
 
 OUTPUT
@@ -186,7 +188,12 @@ IDENTITY
   Inside a mission, mission commands carry the caller's own handle.
   Inside a mission, msg post and ask apply only to your own mission; passing --mission
   for another mission is refused — ask the person instead.
-  Only callers outside a mission can use runner mission answer. Use the ask event ID.
+  Only callers outside a mission can use runner mission answer, dismiss-question or
+  reopen-question. Use the ask event ID from mission show. Dismiss and reopen only at
+  the person's request. Neither sends a reply.
+  Keep the ID printed by runner ask. Withdraw an obsolete question with
+  runner ask --withdraw <id> --reason <text> or replace it with
+  runner ask <question> --replaces <id> --reason <text>.
   Outside a mission, --as <handle> names a roster slot and is refused if that handle is not in the roster.
   Outside a mission with no --as, the caller is the person at the app.
   Do not use --as to speak as another agent's slot; it exists for a slot you hold.

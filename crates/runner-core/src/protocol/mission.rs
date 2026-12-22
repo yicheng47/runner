@@ -339,6 +339,8 @@ pub struct MissionStatusSnapshot {
     pub sessions: Vec<SessionRow>,
     pub latest_session_status_by_handle: BTreeMap<String, SessionStatusSnapshot>,
     pub pending_asks: Vec<PendingAskSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_asks: Vec<PendingAskSnapshot>,
     pub pending_ask_count: usize,
     pub live_session_count: usize,
     pub stopped_session_count: usize,

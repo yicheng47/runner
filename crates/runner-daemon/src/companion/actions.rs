@@ -1042,6 +1042,33 @@ impl DaemonCore {
                 mission_changed(core, None);
                 Ok(json!({"mission":output.mission.id}))
             }
+            DismissQuestion {
+                ref mission,
+                ref question,
+                ..
+            }
+            | ReopenQuestion {
+                ref mission,
+                ref question,
+                ..
+            } => {
+                let kind = if matches!(request, DismissQuestion { .. }) {
+                    runner_core::SignalKind::DismissQuestion
+                } else {
+                    runner_core::SignalKind::ReopenQuestion
+                };
+                crate::daemon::block_on(ops::mission::mission_signal_impl(
+                    core,
+                    p::PostSignalInput {
+                        mission_id: mission.clone(),
+                        from: None,
+                        signal_type: kind.as_str().into(),
+                        payload: json!({"question_id":question}),
+                    },
+                ))
+                .map_err(failed)?;
+                Ok(Value::Null)
+            }
             StopMission { mission, .. } => {
                 crate::daemon::block_on(ops::mission::mission_stop_impl(core, mission))
                     .map_err(launch_failed)?;

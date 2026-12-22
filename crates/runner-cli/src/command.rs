@@ -272,8 +272,20 @@ fn run_local(cli: &Cli, context: &BusContext) -> Option<i32> {
                 eprintln!("runner ask: --as is only valid outside the caller's mission");
                 return Some(2);
             }
+            if args.withdraw.is_some() || args.replaces.is_some() {
+                return None;
+            }
             match ask_payload(args) {
-                Ok(payload) => Some(signal::append(mission, payload)),
+                Ok(payload) => Some(match signal::append(mission, payload) {
+                    Ok(event) => emit_output(
+                        cli,
+                        response(json!(event)).unwrap(),
+                        0,
+                        &mut std::io::stdout(),
+                        &mut std::io::stderr(),
+                    ),
+                    Err(code) => code,
+                }),
                 Err(error) => {
                     eprintln!("{}", error.message);
                     Some(error.code)
@@ -357,6 +369,11 @@ fn validate_remote_with(
         ));
     }
     match &cli.command {
+        Command::Mission {
+            command: MissionCommand::DismissQuestion { .. } | MissionCommand::ReopenQuestion { .. },
+        } if matches!(context, BusContext::Mission(_)) => Err(CliError::usage(
+            "runner mission dismiss-question and reopen-question are for the person",
+        )),
         Command::Mission {
             command: MissionCommand::Answer { .. },
         } if matches!(context, BusContext::Mission(_)) => Err(CliError::usage(
@@ -456,6 +473,15 @@ fn validate_remote_with(
         )),
         Command::Ask(args) => {
             ask_payload(args)?;
+            if matches!(context, BusContext::Mission(_)) {
+                return if args.from.is_some() {
+                    Err(CliError::usage(
+                        "runner ask: --as is only valid outside the caller's mission",
+                    ))
+                } else {
+                    Ok(())
+                };
+            }
             if args.mission.is_none() && matches!(context, BusContext::OffBus) {
                 return Err(CliError::usage(
                     "runner ask: --mission is required outside a mission",
@@ -468,8 +494,17 @@ fn validate_remote_with(
             }
             Ok(())
         }
-        Command::Call { arguments, .. } => {
-            parse_json_object(arguments.as_deref().unwrap_or("{}"))?;
+        Command::Call { tool, arguments } => {
+            let args = parse_json_object(arguments.as_deref().unwrap_or("{}"))?;
+            if let BusContext::Mission(env) = context {
+                if tool == "mission_signal"
+                    && (args["mission_id"] != env.mission_id || args["from"] != env.handle)
+                {
+                    return Err(CliError::usage(
+                        "runner call mission_signal: use your own mission ID and handle",
+                    ));
+                }
+            }
             Ok(())
         }
         Command::Chat {

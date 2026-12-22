@@ -456,6 +456,7 @@ fn restart_notification_failure_warns_without_failing_the_completed_restart() {
         buses: crate::event_bus::BusRegistry::new(),
         routers: crate::router::RouterRegistry::new(),
         mission_roster_locks: Default::default(),
+        mission_question_locks: Default::default(),
         mission_grid_hint: Arc::new(Mutex::new(None)),
         windows: Arc::new(crate::windows::WindowRegistry::new()),
         events: crate::events::EventChannel::new(),

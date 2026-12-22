@@ -1044,6 +1044,40 @@ $ runner ask --human 'Ship?' --choices 'yes,no' --mission mission-running --as c
 exit 0
 {"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"coder","to":null,"type":"ask","payload":{"prompt":"Ship?","choices":["yes","no"]}}
 
+$ runner mission dismiss-question mission-running 01K5ZCJNP00000000000000002
+exit 0
+Dismissed question <ULID_1>
+
+$ runner mission dismiss-question mission-running 01K5ZCJNP00000000000000002 --json
+exit 0
+{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"human","to":null,"type":"dismiss_question","payload":{"question_id":"01K5ZCJNP00000000000000002"}}
+
+$ runner mission reopen-question mission-running 01K5ZCJNP00000000000000002
+exit 1
+[stderr]
+reopen_question: question is not dismissed
+
+$ runner mission reopen-question mission-running 01K5ZCJNP00000000000000002 --json
+exit 1
+[stderr]
+reopen_question: question is not dismissed
+
+$ runner ask --mission mission-running --as coder --withdraw 01K5ZCJNP00000000000000002 --reason Done
+exit 0
+Withdrew question <ULID_1>
+
+$ runner ask --mission mission-running --as coder --withdraw 01K5ZCJNP00000000000000002 --reason Done --json
+exit 0
+{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"coder","to":null,"type":"withdraw_question","payload":{"question_id":"01K5ZCJNP00000000000000002","reason":"Done"}}
+
+$ runner ask 'Which build?' --mission mission-running --as coder --replaces 01K5ZCJNP00000000000000002 --reason Revised
+exit 0
+Posted question <ULID_1>
+
+$ runner ask 'Which build?' --mission mission-running --as coder --replaces 01K5ZCJNP00000000000000002 --reason Revised --json
+exit 0
+{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-running","kind":"signal","from":"coder","to":null,"type":"ask","payload":{"prompt":"Which build?","choices":[],"replaces":"01K5ZCJNP00000000000000002","reason":"Revised"}}
+
 $ runner mission answer mission-running 01K5ZCJNP00000000000000002 yes
 exit 0
 Answered question <ULID_1>
@@ -1240,18 +1274,22 @@ exit 0
 # context: inside mission
 $ runner ask 'Review?'
 exit 0
+Posted question <ULID_1>
 
 # context: inside mission
 $ runner ask 'Review?' --json
 exit 0
+{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"ask","payload":{"prompt":"Review?","choices":[]}}
 
 # context: inside mission
 $ runner ask --human 'Ship?' --choices 'yes,no'
 exit 0
+Posted question <ULID_1>
 
 # context: inside mission
 $ runner ask --human 'Ship?' --choices 'yes,no' --json
 exit 0
+{"id":"<ULID_1>","ts":"<TIMESTAMP>","crew_id":"crew-fixture","mission_id":"mission-fixture","kind":"signal","from":"coder","to":null,"type":"ask","payload":{"prompt":"Ship?","choices":["yes","no"]}}
 
 # context: not running
 $ runner status
@@ -1328,11 +1366,13 @@ USAGE
   runner project list|show|create|update|rename|delete
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer
+  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
   runner chat start
   runner session list|capture|send|send-key|show|stop|archive|resume|restart
   runner msg post|read
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
+  runner ask --withdraw <id> --reason <text>
+  runner ask <question> --replaces <id> --reason <text>
   runner call <tool> [<json>]
 
 OUTPUT
@@ -1493,7 +1533,12 @@ IDENTITY
   Inside a mission, mission commands carry the caller's own handle.
   Inside a mission, msg post and ask apply only to your own mission; passing --mission
   for another mission is refused — ask the person instead.
-  Only callers outside a mission can use runner mission answer. Use the ask event ID.
+  Only callers outside a mission can use runner mission answer, dismiss-question or
+  reopen-question. Use the ask event ID from mission show. Dismiss and reopen only at
+  the person's request. Neither sends a reply.
+  Keep the ID printed by runner ask. Withdraw an obsolete question with
+  runner ask --withdraw <id> --reason <text> or replace it with
+  runner ask <question> --replaces <id> --reason <text>.
   Outside a mission, --as <handle> names a roster slot and is refused if that handle is not in the roster.
   Outside a mission with no --as, the caller is the person at the app.
   Do not use --as to speak as another agent's slot; it exists for a slot you hold.
@@ -1878,24 +1923,26 @@ Manage crew missions
 Usage: runner mission [OPTIONS] <COMMAND>
 
 Commands:
-  list         List active missions
-  show         Show an operational mission snapshot
-  start        Start a mission
-  add-role     Add a configured worker role to a running mission (person only)
-  remove-role  Remove a worker from a running mission (person only)
-  stop         Stop a running mission
-  resume       Resume every stopped session in a mission
-  archive      Archive a mission
-  unarchive    Restore an archived mission to active lists
-  rename       Rename a mission
-  pin          Pin a mission
-  unpin        Unpin a mission
-  move         Move a mission into a project or unfile it
-  link         Link a mission to a chat, which Runner then tells when it needs you, fails or settles
-  unlink       Remove a mission's link to its chat
-  feed         Print a window from the mission event feed
-  wait         Block until a mission settles, needs you, fails, is interrupted, or ends
-  answer       Answer a pending person question
+  list              List active missions
+  show              Show an operational mission snapshot
+  start             Start a mission
+  add-role          Add a configured worker role to a running mission (person only)
+  remove-role       Remove a worker from a running mission (person only)
+  stop              Stop a running mission
+  resume            Resume every stopped session in a mission
+  archive           Archive a mission
+  unarchive         Restore an archived mission to active lists
+  rename            Rename a mission
+  pin               Pin a mission
+  unpin             Unpin a mission
+  move              Move a mission into a project or unfile it
+  link              Link a mission to a chat, which Runner then tells when it needs you, fails or settles
+  unlink            Remove a mission's link to its chat
+  feed              Print a window from the mission event feed
+  wait              Block until a mission settles, needs you, fails, is interrupted, or ends
+  dismiss-question  Dismiss a pending question without replying (person only)
+  reopen-question   Restore a dismissed question (person only)
+  answer            Answer a pending person question
 
 Options:
       --json  Print the tool result as exact JSON
@@ -2731,6 +2778,38 @@ Options:
   -h, --help                Print help
 
 # context: not running
+$ runner mission dismiss-question --help
+exit 0
+Dismiss a pending question without replying (person only)
+
+Usage: runner mission dismiss-question [OPTIONS] <MISSION> <QUESTION_ID>
+
+Arguments:
+  <MISSION>      
+  <QUESTION_ID>  
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+
+# context: not running
+$ runner mission reopen-question --help
+exit 0
+Restore a dismissed question (person only)
+
+Usage: runner mission reopen-question [OPTIONS] <MISSION> <QUESTION_ID>
+
+Arguments:
+  <MISSION>      
+  <QUESTION_ID>  
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+
+# context: not running
 $ runner mission answer --help
 exit 0
 Answer a pending person question
@@ -3022,6 +3101,9 @@ Options:
       --choices <CHOICES>  Comma-separated choices for the person
   -q                       Print only result IDs
       --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
+      --withdraw <ID>      Withdraw your own pending question
+      --replaces <ID>      Replace your own pending question with this one
+      --reason <REASON>    Why the earlier question no longer applies
       --as <FROM>          Attribute the question to this roster handle
   -h, --help               Print help
 

@@ -263,6 +263,27 @@ pub(super) async fn run_mission(
             .await
         }
         MissionCommand::Wait { .. } => unreachable!("handled in run_remote"),
+        MissionCommand::DismissQuestion {
+            mission,
+            question_id,
+        }
+        | MissionCommand::ReopenQuestion {
+            mission,
+            question_id,
+        } => {
+            let kind = if matches!(command, MissionCommand::DismissQuestion { .. }) {
+                SignalKind::DismissQuestion
+            } else {
+                SignalKind::ReopenQuestion
+            };
+            let mission_id = resolve_mission(client, mission).await?;
+            call(
+                client,
+                "mission_signal",
+                mission_signal_args(&mission_id, kind, json!({"question_id":question_id}), None),
+            )
+            .await
+        }
         MissionCommand::Answer {
             mission,
             question_id,

@@ -73,6 +73,8 @@
 - [runner mission unlink](#runner-mission-unlink)
 - [runner mission feed](#runner-mission-feed)
 - [runner mission wait](#runner-mission-wait)
+- [runner mission dismiss-question](#runner-mission-dismiss-question)
+- [runner mission reopen-question](#runner-mission-reopen-question)
 - [runner mission answer](#runner-mission-answer)
 - [runner chat](#runner-chat)
 - [runner chat start](#runner-chat-start)
@@ -104,11 +106,13 @@ USAGE
   runner project list|show|create|update|rename|delete
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer
+  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
   runner chat start
   runner session list|capture|send|send-key|show|stop|archive|resume|restart
   runner msg post|read
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
+  runner ask --withdraw <id> --reason <text>
+  runner ask <question> --replaces <id> --reason <text>
   runner call <tool> [<json>]
 
 OUTPUT
@@ -269,7 +273,12 @@ IDENTITY
   Inside a mission, mission commands carry the caller's own handle.
   Inside a mission, msg post and ask apply only to your own mission; passing --mission
   for another mission is refused — ask the person instead.
-  Only callers outside a mission can use runner mission answer. Use the ask event ID.
+  Only callers outside a mission can use runner mission answer, dismiss-question or
+  reopen-question. Use the ask event ID from mission show. Dismiss and reopen only at
+  the person's request. Neither sends a reply.
+  Keep the ID printed by runner ask. Withdraw an obsolete question with
+  runner ask --withdraw <id> --reason <text> or replace it with
+  runner ask <question> --replaces <id> --reason <text>.
   Outside a mission, --as <handle> names a roster slot and is refused if that handle is not in the roster.
   Outside a mission with no --as, the caller is the person at the app.
   Do not use --as to speak as another agent's slot; it exists for a slot you hold.
@@ -1113,24 +1122,26 @@ Manage crew missions
 Usage: runner mission [OPTIONS] <COMMAND>
 
 Commands:
-  list         List active missions
-  show         Show an operational mission snapshot
-  start        Start a mission
-  add-role     Add a configured worker role to a running mission (person only)
-  remove-role  Remove a worker from a running mission (person only)
-  stop         Stop a running mission
-  resume       Resume every stopped session in a mission
-  archive      Archive a mission
-  unarchive    Restore an archived mission to active lists
-  rename       Rename a mission
-  pin          Pin a mission
-  unpin        Unpin a mission
-  move         Move a mission into a project or unfile it
-  link         Link a mission to a chat, which Runner then tells when it needs you, fails or settles
-  unlink       Remove a mission's link to its chat
-  feed         Print a window from the mission event feed
-  wait         Block until a mission settles, needs you, fails, is interrupted, or ends
-  answer       Answer a pending person question
+  list              List active missions
+  show              Show an operational mission snapshot
+  start             Start a mission
+  add-role          Add a configured worker role to a running mission (person only)
+  remove-role       Remove a worker from a running mission (person only)
+  stop              Stop a running mission
+  resume            Resume every stopped session in a mission
+  archive           Archive a mission
+  unarchive         Restore an archived mission to active lists
+  rename            Rename a mission
+  pin               Pin a mission
+  unpin             Unpin a mission
+  move              Move a mission into a project or unfile it
+  link              Link a mission to a chat, which Runner then tells when it needs you, fails or settles
+  unlink            Remove a mission's link to its chat
+  feed              Print a window from the mission event feed
+  wait              Block until a mission settles, needs you, fails, is interrupted, or ends
+  dismiss-question  Dismiss a pending question without replying (person only)
+  reopen-question   Restore a dismissed question (person only)
+  answer            Answer a pending person question
 
 Options:
       --json  Print the tool result as exact JSON
@@ -1486,6 +1497,40 @@ Options:
       --timeout <DURATION>  Maximum duration to wait (for example 30s, 5m, 1h30m, 500ms)
   -q                        Print only result IDs
   -h, --help                Print help
+```
+
+## runner mission dismiss-question
+
+```text
+Dismiss a pending question without replying (person only)
+
+Usage: runner mission dismiss-question [OPTIONS] <MISSION> <QUESTION_ID>
+
+Arguments:
+  <MISSION>
+  <QUESTION_ID>
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+```
+
+## runner mission reopen-question
+
+```text
+Restore a dismissed question (person only)
+
+Usage: runner mission reopen-question [OPTIONS] <MISSION> <QUESTION_ID>
+
+Arguments:
+  <MISSION>
+  <QUESTION_ID>
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
 ```
 
 ## runner mission answer
@@ -1850,6 +1895,9 @@ Options:
       --choices <CHOICES>  Comma-separated choices for the person
   -q                       Print only result IDs
       --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
+      --withdraw <ID>      Withdraw your own pending question
+      --replaces <ID>      Replace your own pending question with this one
+      --reason <REASON>    Why the earlier question no longer applies
       --as <FROM>          Attribute the question to this roster handle
   -h, --help               Print help
 ```

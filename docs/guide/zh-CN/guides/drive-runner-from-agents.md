@@ -80,6 +80,22 @@ runner mission archive <mission-id>
 
 成员在自己的任务内使用 `runner msg post --to reviewer "Ready for review"`、`runner msg read` 和 `runner ask "Proceed?" --choices "yes,no"`。跨任务写入会被拒绝。上下文压缩后，用 `runner mission show` 查看任务目标。如果恢复的会话早于改用 `ask` 事件的版本，请用 `runner ask` 重新提出尚未回答的问题。在任务外，`runner msg post --mission <mission-id>` 默认以操作者身份发言，除非指定了 `--as`。`runner ask --mission <mission-id> --as <handle> "Proceed?"` 会返回问题 ID。只使用自己持有的代号。
 
+只有在你明确要求时，关联聊天才应在任务外忽略或重新打开问题。两种操作都不会发送回复。在任务内运行会以退出码 2 退出。用 `mission show` 的 `DISMISSED QUESTIONS` 部分或 JSON 中的 `dismissed_asks` 找回已忽略问题的 ID。
+
+```sh
+runner mission dismiss-question <mission-id> <ask-id>
+runner mission reopen-question <mission-id> <ask-id>
+```
+
+`runner ask` 输出已发布的问题 ID。`-q` 只输出 ID，`--json` 输出完整事件。只有提问者可以撤回或替换自己的待回答问题。以下两条命令任选其一，都需要填写原因。替代问题有自己的 ID。
+
+```sh
+runner ask --withdraw <ask-id> --reason "The test finished."
+runner ask "Which build?" --choices "Debug,Release" --replaces <ask-id> --reason "Both builds are ready."
+```
+
+任务内使用当前成员身份，不能指定 `--as` 或其他任务。任务外还需指定 `--mission <mission-id> --as <handle>`。只有明确回答才能传达决定。
+
 纯文本消息流和 `--watch` 默认隐藏常规状态事件、已读回执和回答的收件箱副本，即使指定了 `--from` 也一样。用 `--all` 查看这些事件，或用 `--types message` 查看全部消息。未指定筛选条件的单次 `--json` 查询返回原始事件。`--watch --json` 保留默认筛选规则，并分别输出 `payload.choice`、`payload.note` 和 `next_offset` 字段。
 
 向本机任务分享证据时，可按所需顺序重复使用 `--image` 和 `--file`。以下命令在任务内运行。

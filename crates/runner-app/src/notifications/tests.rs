@@ -737,6 +737,82 @@ fn controller_handles_slots_and_live_question_events() {
         cx.delivered_system_notifications()[0].tag.as_ref(),
         format!("question:{id}")
     );
+    let dir =
+        runner_core::event_log::mission_dir(&core.app_data_dir, Some("test-crew"), "test-mission");
+    let log = runner_core::EventLog::open(&dir).unwrap();
+    let signal = |from: &str, kind: &str, payload| {
+        log.append(runner_core::EventDraft::signal(
+            Some("test-crew"),
+            "test-mission",
+            from,
+            kind,
+            payload,
+        ))
+        .unwrap()
+    };
+    emit(
+        &cx,
+        signal(
+            "human",
+            "dismiss_question",
+            serde_json::json!({"question_id":id}),
+        ),
+    );
+    assert!(cx.delivered_system_notifications().is_empty());
+    let reopened = signal(
+        "human",
+        "reopen_question",
+        serde_json::json!({"question_id":id}),
+    );
+    let shown = cx.shown_system_notifications().len();
+    emit(&cx, reopened.clone());
+    emit(&cx, reopened);
+    assert_eq!(cx.shown_system_notifications().len(), shown + 1);
+    assert_eq!(
+        cx.delivered_system_notifications()[0].title.as_ref(),
+        "@agent asked you · Test"
+    );
+    let mut other = event(
+        "foreign",
+        "dismiss_question",
+        serde_json::json!({"question_id":id}),
+    );
+    other.mission_id = "another-mission".into();
+    other.from = "human".into();
+    emit(&cx, other);
+    emit(
+        &cx,
+        signal(
+            "stale",
+            "withdraw_question",
+            serde_json::json!({"question_id":id,"reason":"obsolete"}),
+        ),
+    );
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    let replacement = signal(
+        "agent",
+        "ask",
+        serde_json::json!({"replaces":id,"reason":"changed","prompt":"Now?"}),
+    );
+    let id = replacement.id.clone();
+    emit(&cx, replacement);
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    assert_eq!(
+        cx.delivered_system_notifications()[0].tag.as_ref(),
+        format!("question:{id}")
+    );
+    emit(
+        &cx,
+        signal(
+            "agent",
+            "withdraw_question",
+            serde_json::json!({"question_id":id,"reason":"done"}),
+        ),
+    );
+    assert!(cx.delivered_system_notifications().is_empty());
+    let ask = logged_question(&core, "agent");
+    let id = ask.id.clone();
+    emit(&cx, ask);
     let mut response = event("answer", "respond", serde_json::json!({"question_id":id}));
     emit(&cx, response.clone());
     assert_eq!(cx.delivered_system_notifications().len(), 1);
@@ -760,6 +836,89 @@ fn controller_handles_slots_and_live_question_events() {
         event("off", "ask", serde_json::json!({"prompt":"Muted?"})),
     );
     assert!(cx.delivered_system_notifications().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_chat_clears_retired_questions_without_posting_replacements() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.settings.notifications.missions.question = true;
+        store.test_core.clone()
+    });
+    let controller = cx.update(|cx| {
+        cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
+        install(cx);
+        cx.global::<GlobalNotifications>().0.clone()
+    });
+    let first = logged_question(&core, "agent");
+    let second = logged_question(&core, "agent");
+    controller.update(&mut cx, |this, cx| {
+        this.event(first.clone(), cx);
+        this.event(second.clone(), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.delivered_system_notifications().len(), 2);
+    let shown = cx.shown_system_notifications().len();
+    let window = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "main".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.route = AppRoute::Chat;
+        root
+    });
+    window
+        .update(&mut cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    let active = cx.update(visible);
+    assert!(active.app_active && active.mission.is_none());
+    assert_eq!(cx.delivered_system_notifications().len(), 2);
+    let dir =
+        runner_core::event_log::mission_dir(&core.app_data_dir, Some("test-crew"), "test-mission");
+    let log = runner_core::EventLog::open(&dir).unwrap();
+    for (kind, payload, remaining) in [
+        (
+            "withdraw_question",
+            serde_json::json!({"question_id":first.id,"reason":"done"}),
+            1,
+        ),
+        (
+            "ask",
+            serde_json::json!({"replaces":second.id,"prompt":"Instead?","reason":"changed"}),
+            0,
+        ),
+    ] {
+        let event = log
+            .append(runner_core::EventDraft::signal(
+                Some("test-crew"),
+                "test-mission",
+                "agent",
+                kind,
+                payload,
+            ))
+            .unwrap();
+        controller.update(&mut cx, |this, cx| {
+            this.event(event, cx);
+            assert!(this.checking_questions.is_empty());
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), remaining);
+        assert_eq!(cx.shown_system_notifications().len(), shown);
+    }
+    window
+        .update(&mut cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 #[cfg(unix)]
@@ -803,7 +962,13 @@ fn questions_wait_for_mission_metadata_and_responses_cancel_pending_posts() {
                 signal_type: Some(SignalType::new("respond")),
                 payload: serde_json::json!({"question_id":id}),
             };
+            let mut reopen = respond(&cancelled.id);
+            reopen.id = "reopen".into();
+            reopen.signal_type = Some(SignalType::new("reopen_question"));
+            this.event(reopen, cx);
+            assert!(this.pending_questions.contains_key("reopen"));
             this.event(respond(&cancelled.id), cx);
+            assert!(this.pending_questions.is_empty());
             this.event(pending.clone(), cx);
             store.update(cx, |store, _| store.missions = missions.clone());
             this.event(checking.clone(), cx);

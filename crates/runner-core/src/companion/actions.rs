@@ -238,6 +238,16 @@ pub enum ActionRequest {
         cols: u16,
         rows: u16,
     },
+    DismissQuestion {
+        id: u64,
+        mission: String,
+        question: String,
+    },
+    ReopenQuestion {
+        id: u64,
+        mission: String,
+        question: String,
+    },
     StopMission {
         id: u64,
         mission: String,
@@ -491,6 +501,7 @@ impl ActionRequest {
                             .flatten()
                     })
             }
+            "dismissQuestion" | "reopenQuestion" => fields!(mission: String => "a string", question: String => "a string"),
             "stopMission" | "unlinkMission" => fields!(mission: String => "a string"),
             "linkMission" => {
                 fields!(mission: String => "a string", session: String => "a string")
@@ -590,6 +601,8 @@ impl ActionRequest {
         "updateProject",
         "deleteProject",
         "startMission",
+        "dismissQuestion",
+        "reopenQuestion",
         "stopMission",
         "resumeMission",
         "linkMission",
@@ -639,7 +652,9 @@ impl ActionRequest {
             Self::UpdateProject { id, .. } => *id,
             Self::DeleteProject { id, .. } => *id,
             Self::StartMission { id, .. } => *id,
-            Self::StopMission { id, .. } => *id,
+            Self::DismissQuestion { id, .. }
+            | Self::ReopenQuestion { id, .. }
+            | Self::StopMission { id, .. } => *id,
             Self::ResumeMission { id, .. } => *id,
             Self::LinkMission { id, .. } => *id,
             Self::UnlinkMission { id, .. } => *id,
@@ -689,7 +704,9 @@ impl ActionRequest {
             Self::UpdateProject { id, .. } => *id = value,
             Self::DeleteProject { id, .. } => *id = value,
             Self::StartMission { id, .. } => *id = value,
-            Self::StopMission { id, .. } => *id = value,
+            Self::DismissQuestion { id, .. }
+            | Self::ReopenQuestion { id, .. }
+            | Self::StopMission { id, .. } => *id = value,
             Self::ResumeMission { id, .. } => *id = value,
             Self::LinkMission { id, .. } => *id = value,
             Self::UnlinkMission { id, .. } => *id = value,

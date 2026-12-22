@@ -224,10 +224,13 @@ pub(super) fn output_view(command: &Command) -> output::View {
         Command::Mission { command } => match command {
             MissionCommand::List { .. } => View::MissionList,
             MissionCommand::Show { .. } | MissionCommand::Wait { .. } => View::MissionShow,
+            MissionCommand::Feed { all: true, .. } => View::AllMissionFeed,
             MissionCommand::Feed { .. } => View::MissionFeed,
             MissionCommand::Resume { .. } => View::Mission,
             MissionCommand::AddRole { .. } => View::RoleChange("Added role"),
             MissionCommand::RemoveRole { .. } => View::RoleChange("Removed role"),
+            MissionCommand::DismissQuestion { .. } => View::Confirmation("Dismissed question"),
+            MissionCommand::ReopenQuestion { .. } => View::Confirmation("Reopened question"),
             MissionCommand::Answer { .. } => View::Confirmation("Answered question"),
             MissionCommand::Link { .. } | MissionCommand::Unlink { .. } => View::MissionLink,
             MissionCommand::Start { .. }
@@ -257,6 +260,7 @@ pub(super) fn output_view(command: &Command) -> output::View {
             SessionCommand::Restart { .. } => View::Confirmation("Restarted session"),
         },
         Command::Msg { .. } => View::Confirmation("Posted message"),
+        Command::Ask(args) if args.withdraw.is_some() => View::Confirmation("Withdrew question"),
         Command::Ask(_) => View::Confirmation("Posted question"),
         Command::Call { .. } => View::Generic,
         Command::Help { .. } => unreachable!(),

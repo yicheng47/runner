@@ -422,7 +422,8 @@ async fn mission_signal_only_accepts_member_asks_and_person_responses() {
         ]) {
             if matches!(
                 (from, signal_type),
-                (None, "respond") | (Some("reviewer"), "ask")
+                (None, "respond" | "dismiss_question" | "reopen_question")
+                    | (Some("reviewer"), "ask" | "withdraw_question")
             ) {
                 continue;
             }
@@ -440,6 +441,53 @@ async fn mission_signal_only_accepts_member_asks_and_person_responses() {
         }
     }
     assert_eq!(log.size().unwrap(), size);
+}
+
+#[test]
+fn competing_question_actions_commit_only_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = crate::test_support::test_core_in(temp.path().into());
+    let (_, mission_id) =
+        start_message_test_mission(&mut state.db.get().unwrap(), &state.app_data_dir);
+    let post = |kind: &str, from: Option<&str>, payload| {
+        crate::daemon::block_on(mission_signal_impl(
+            &state,
+            PostSignalInput {
+                mission_id: mission_id.clone(),
+                from: from.map(str::to_owned),
+                signal_type: kind.into(),
+                payload,
+            },
+        ))
+    };
+    for (kind, from) in [
+        ("dismiss_question", None),
+        ("withdraw_question", Some("reviewer")),
+        ("respond", None),
+    ] {
+        let q = post("ask", Some("reviewer"), serde_json::json!({"prompt":"OK?"})).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let compete = |kind: &str, from| {
+            gate.wait();
+            post(
+                kind,
+                from,
+                serde_json::json!({"question_id":q.id,"choice":"yes","reason":"done"}),
+            )
+            .is_ok()
+        };
+        std::thread::scope(|s| {
+            let answer = s.spawn(|| compete("respond", None));
+            let other = compete(kind, from);
+            assert_ne!(answer.join().unwrap(), other);
+        });
+        assert_eq!(
+            feed::mission_status(&state, &mission_id)
+                .unwrap()
+                .pending_ask_count,
+            0
+        );
+    }
 }
 
 #[tokio::test]
@@ -463,6 +511,10 @@ async fn respond_must_name_a_pending_question() {
         )
     };
 
+    assert_eq!(
+        answer("").await.unwrap_err().to_string(),
+        "respond: missing question ID"
+    );
     let error = answer("missing").await.unwrap_err();
     assert_eq!(
         error.to_string(),

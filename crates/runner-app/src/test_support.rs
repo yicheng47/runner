@@ -34,6 +34,7 @@ pub(crate) fn core(
         buses: event_bus::BusRegistry::new(),
         routers: router::RouterRegistry::new(),
         mission_roster_locks: Default::default(),
+        mission_question_locks: Default::default(),
         mission_grid_hint: Arc::new(Mutex::new(None)),
         windows: Arc::new(windows::WindowRegistry::new()),
         events,

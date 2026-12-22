@@ -1612,6 +1612,49 @@ impl FrontPageClient {
         )
     }
 
+    pub(crate) fn set_question_dismissed(
+        &self,
+        mission: String,
+        question: String,
+        dismiss: bool,
+    ) -> ClientResult<()> {
+        if !self.is_remote() {
+            let kind = if dismiss {
+                runner_core::SignalKind::DismissQuestion
+            } else {
+                runner_core::SignalKind::ReopenQuestion
+            };
+            return self
+                .daemon
+                .mission_signal_impl(runner_core::protocol::mission::PostSignalInput {
+                    mission_id: mission,
+                    from: None,
+                    signal_type: kind.as_str().into(),
+                    payload: serde_json::json!({"question_id":question}),
+                })
+                .map(drop);
+        }
+        if dismiss {
+            self.action(
+                "dismissQuestion",
+                ActionRequest::DismissQuestion {
+                    id: 0,
+                    mission,
+                    question,
+                },
+            )
+        } else {
+            self.action(
+                "reopenQuestion",
+                ActionRequest::ReopenQuestion {
+                    id: 0,
+                    mission,
+                    question,
+                },
+            )
+        }
+    }
+
     pub(crate) fn answer(
         &self,
         mission: String,

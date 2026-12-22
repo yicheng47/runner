@@ -330,6 +330,19 @@ impl Reports {
             .map(|tracked| tracked.phase)
     }
 
+    // The log can move ahead of the throttled reports tick in either direction.
+    pub(super) fn snapshot_phase(
+        &self,
+        id: &str,
+        pending: usize,
+        input: impl FnOnce() -> PhaseInput,
+    ) -> MissionPhase {
+        match self.phase(id) {
+            Some(phase) if pending == 0 && phase != MissionPhase::NeedsYou => phase,
+            _ => derive(&input(), None),
+        }
+    }
+
     /// Someone other than the chat's own agent linked the mission: the chat
     /// gets one report of the mission's current state. The caller holds no
     /// database connection.
@@ -827,9 +840,21 @@ impl ReportSource for LineSource<'_> {
         if linked.is_none() {
             return Line::Drop(DropReason::Unlinked);
         }
-        let Some(phase) = self.phases.get(&mission.id).copied() else {
+        let Some(mut phase) = self.phases.get(&mission.id).copied() else {
             return Line::Wait;
         };
+        if phase == MissionPhase::NeedsYou && kind != ReportKind::Crashed {
+            drop(conn);
+            let Ok(status) = super::feed::mission_status(self.core, &mission.id) else {
+                return Line::Wait;
+            };
+            if let Some(current) = status.phase.filter(|p| *p != phase) {
+                if kind == ReportKind::State {
+                    return Line::Drop(DropReason::StateChanged(current));
+                }
+                phase = current;
+            }
+        }
         line(&mission, phase, kind).map_or(Line::Drop(DropReason::StateChanged(phase)), Line::Send)
     }
 

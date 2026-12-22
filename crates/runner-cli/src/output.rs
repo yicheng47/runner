@@ -27,6 +27,7 @@ pub enum View {
     MissionShow,
     MissionLink,
     MissionFeed,
+    AllMissionFeed,
     SessionList,
     FilteredSessionList,
     SessionCapture,
@@ -155,7 +156,9 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
         View::Mission => render_mission(value),
         View::MissionShow => render_mission_show(value),
         View::MissionLink => render_mission_link(value),
-        View::MissionFeed => render_mission_feed(value),
+        View::MissionFeed | View::AllMissionFeed => {
+            render_mission_feed(value, view == View::AllMissionFeed)
+        }
         View::SessionList => render_session_list(value),
         View::FilteredSessionList => render_filtered_session_list(value),
         View::SessionCapture => vec![text(value.get("content"))],
@@ -665,27 +668,31 @@ fn render_mission_show(value: &Value) -> Vec<String> {
         ));
     }
 
-    let asks = value
-        .get("pending_asks")
-        .and_then(Value::as_array)
-        .map(|asks| {
-            asks.iter()
-                .map(|ask| {
-                    vec![
-                        cell(ask.get("question_id")),
-                        cell(ask.get("asker")),
-                        cell(ask.get("prompt")),
-                        choices(ask.get("choices")),
-                    ]
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if !asks.is_empty() {
-        lines.push(String::new());
-        lines.extend(table(&["QUESTION ID", "ASKER", "PROMPT", "CHOICES"], asks));
+    for key in ["pending_asks", "dismissed_asks"] {
+        let asks = value
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|asks| {
+                asks.iter()
+                    .map(|ask| {
+                        vec![
+                            cell(ask.get("question_id")),
+                            cell(ask.get("asker")),
+                            cell(ask.get("prompt")),
+                            choices(ask.get("choices")),
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !asks.is_empty() {
+            lines.push(String::new());
+            if key == "dismissed_asks" {
+                lines.push("DISMISSED QUESTIONS".to_owned());
+            }
+            lines.extend(table(&["QUESTION ID", "ASKER", "PROMPT", "CHOICES"], asks));
+        }
     }
-
     let warnings = value
         .get("recent_warnings")
         .and_then(Value::as_array)
@@ -726,8 +733,8 @@ fn displayed_mission_status(
     }
 }
 
-fn render_mission_feed(value: &Value) -> Vec<String> {
-    let mut lines = feed_event_lines(value);
+fn render_mission_feed(value: &Value, all: bool) -> Vec<String> {
+    let mut lines = feed_event_lines(value, all);
     let skipped = value
         .get("skipped")
         .and_then(Value::as_array)
@@ -740,7 +747,7 @@ fn render_mission_feed(value: &Value) -> Vec<String> {
     lines
 }
 
-fn feed_event_lines(value: &Value) -> Vec<String> {
+fn feed_event_lines(value: &Value, all: bool) -> Vec<String> {
     let mut events = value
         .get("events")
         .and_then(Value::as_array)
@@ -777,7 +784,7 @@ fn feed_event_lines(value: &Value) -> Vec<String> {
                     })
                     .unwrap_or_else(|| "all".to_owned()),
                 cell_width(kind, 24),
-                event_text(event),
+                event_text(event, all),
             )
         })
         .collect()
@@ -785,6 +792,7 @@ fn feed_event_lines(value: &Value) -> Vec<String> {
 
 pub fn write_feed_events(
     value: &Value,
+    all: bool,
     json: bool,
     quiet: bool,
     writer: &mut impl std::io::Write,
@@ -801,7 +809,7 @@ pub fn write_feed_events(
             .cmp(&text(right.get("ts")))
             .then_with(|| text(left.get("id")).cmp(&text(right.get("id"))))
     });
-    let human = feed_event_lines(value);
+    let human = feed_event_lines(value, all);
     for (index, entry) in events.into_iter().enumerate() {
         let event = entry.get("event").unwrap_or(entry);
         if json {
@@ -829,8 +837,51 @@ pub fn attachment_summary(payload: &Value) -> String {
     }
 }
 
-fn event_text(event: &Value) -> String {
+fn event_text(event: &Value, all: bool) -> String {
     let payload = event.get("payload").unwrap_or(&Value::Null);
+    if event["kind"] == "signal" {
+        use runner_core::SignalKind::*;
+        if all
+            && event["type"]
+                .as_str()
+                .and_then(runner_core::SignalKind::from_name)
+                .is_some_and(|kind| {
+                    matches!(kind, DismissQuestion | ReopenQuestion | WithdrawQuestion)
+                        || (kind == Ask && payload.get("replaces").is_some())
+                })
+        {
+            return payload.to_string();
+        }
+        let reason = payload["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match event["type"]
+            .as_str()
+            .and_then(runner_core::SignalKind::from_name)
+        {
+            Some(DismissQuestion | ReopenQuestion) if event["from"] == "human" => {
+                if let Some(id) = payload["question_id"].as_str() {
+                    return format!("question {id}");
+                }
+            }
+            Some(WithdrawQuestion) => {
+                if let (Some(id), Some(why)) = (payload["question_id"].as_str(), reason) {
+                    return format!("question {id} — {}", clean_and_truncate(why, 72));
+                }
+            }
+            Some(Ask) => {
+                if let (Some(id), Some(why)) = (payload["replaces"].as_str(), reason) {
+                    return format!(
+                        "{} (replaces {id} — {})",
+                        cell_width(payload.get("prompt"), 72),
+                        clean_and_truncate(why, 72)
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
     if event["kind"] == "message" && payload["attachments"].is_array() {
         let body = payload["text"]
             .as_str()
@@ -1255,6 +1306,42 @@ mod tests {
     }
 
     #[test]
+    fn question_feed_shows_target_and_reason_and_preserves_raw_payloads() {
+        for (kind, payload, expected) in [
+            (
+                "dismiss_question",
+                serde_json::json!({"question_id":"A"}),
+                "question A",
+            ),
+            (
+                "reopen_question",
+                serde_json::json!({"question_id":"A"}),
+                "question A",
+            ),
+            (
+                "withdraw_question",
+                serde_json::json!({"question_id":"A","reason":" done "}),
+                "question A — done",
+            ),
+            (
+                "ask",
+                serde_json::json!({"prompt":"B?","replaces":"A","reason":" new "}),
+                "B? (replaces A — new)",
+            ),
+        ] {
+            let event = serde_json::json!({
+                "kind": "signal", "type": kind, "payload": payload,
+                "from": if matches!(kind, "ask" | "withdraw_question") { "qa" } else { "human" },
+            });
+            assert_eq!(event_text(&event, false), expected);
+            assert_eq!(event_text(&event, true), payload.to_string());
+        }
+        let status = serde_json::json!({"dismissed_asks":[{"question_id":"ABC","asker":"qa","prompt":"Old?"}]});
+        let lines = render_default(View::MissionShow, &status).join("\n");
+        assert!(lines.contains("DISMISSED QUESTIONS") && lines.contains("ABC"));
+    }
+
+    #[test]
     fn quiet_ids_cover_nested_mission_lists_and_augmented_deletes() {
         assert_eq!(ids(&json!({"mission": {"id": "mission"}})), ["mission"]);
         assert_eq!(ids(&json!([{"id": "a"}, {"session_id": "b"}])), ["a", "b"]);
@@ -1612,12 +1699,12 @@ mod tests {
             ]
         );
         let mut output = Vec::new();
-        write_feed_events(&feed, false, false, &mut output).unwrap();
+        write_feed_events(&feed, false, false, false, &mut output).unwrap();
         assert!(String::from_utf8(output)
             .unwrap()
             .contains("yes — Only on Friday"));
         let mut output = Vec::new();
-        write_feed_events(&feed, true, false, &mut output).unwrap();
+        write_feed_events(&feed, false, true, false, &mut output).unwrap();
         let row: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(row["payload"]["choice"], "yes");
         assert_eq!(row["payload"]["note"], "Only on Friday");
@@ -1673,7 +1760,7 @@ mod tests {
                 [line.clone(), "next_offset  42".into()]
             );
             let mut output = Vec::new();
-            write_feed_events(&feed, false, false, &mut output).unwrap();
+            write_feed_events(&feed, false, false, false, &mut output).unwrap();
             assert_eq!(String::from_utf8(output).unwrap(), format!("{line}\n"));
         }
     }
@@ -1685,12 +1772,12 @@ mod tests {
             {"kind":"message","id":"1","payload":{"text":"","attachments":[file]}},
             {"kind":"message","id":"2","payload":{"text":"Screens","attachments":[file,file]}}
         ]});
-        let lines = feed_event_lines(&feed);
+        let lines = feed_event_lines(&feed, false);
         assert!(lines[0].ends_with("message  [1 attachment]"));
         assert!(lines[1].ends_with("message  Screens [2 attachments]"));
         assert!(!lines.join("").contains("report.log"));
         let mut output = Vec::new();
-        write_feed_events(&feed, true, false, &mut output).unwrap();
+        write_feed_events(&feed, false, true, false, &mut output).unwrap();
         let line = output.split(|b| *b == b'\n').next().unwrap();
         let parsed: Value = serde_json::from_slice(line).unwrap();
         assert_eq!(parsed["payload"]["attachments"][0], file);
@@ -1706,7 +1793,7 @@ mod tests {
             "next_offset": 20
         });
         let mut writer = FlushTrackingWriter::default();
-        write_feed_events(&feed, true, false, &mut writer).unwrap();
+        write_feed_events(&feed, false, true, false, &mut writer).unwrap();
         assert_eq!(writer.flushes, 2);
         let lines = String::from_utf8(writer.bytes).unwrap();
         let parsed = lines

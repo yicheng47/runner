@@ -599,6 +599,10 @@ cli_cases! {
         "--as",
         "coder"
     ],
+    mission_dismiss_running => vec!["mission", "dismiss-question", "mission-running", EVENTS[1]],
+    mission_reopen_pending => vec!["mission", "reopen-question", "mission-running", EVENTS[1]],
+    withdraw_running => vec!["ask", "--mission", "mission-running", "--as", "coder", "--withdraw", EVENTS[1], "--reason", "Done"],
+    replace_running => vec!["ask", "Which build?", "--mission", "mission-running", "--as", "coder", "--replaces", EVENTS[1], "--reason", "Revised"],
     mission_answer_running => vec!["mission", "answer", "mission-running", EVENTS[1], "yes"],
     mission_answer_running_note => vec![
         "mission",
@@ -858,6 +862,8 @@ offline_goldens! {
     mission_unlink => vec!["mission", "unlink", "--help"],
     mission_feed => vec!["mission", "feed", "--help"],
     mission_wait => vec!["mission", "wait", "--help"],
+    mission_dismiss => vec!["mission","dismiss-question","--help"],
+    mission_reopen => vec!["mission","reopen-question","--help"],
     mission_answer => vec!["mission", "answer", "--help"],
     chat_start => vec!["chat", "start", "--help"],
     session_list => vec!["session", "list", "--help"],

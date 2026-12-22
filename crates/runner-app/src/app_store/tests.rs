@@ -142,6 +142,24 @@ fn event(name: &'static str) -> AppEvent {
 }
 
 #[test]
+fn question_events_refresh_mission_attention() {
+    for kind in [
+        "ask",
+        "respond",
+        "dismiss_question",
+        "reopen_question",
+        "withdraw_question",
+    ] {
+        let mut update = event("event/appended");
+        update.payload = serde_json::json!({"event":{"type":kind}});
+        assert!(matches!(
+            StoreRefreshKind::for_event(&update),
+            Some(StoreRefreshKind::Missions)
+        ));
+    }
+}
+
+#[test]
 fn daemon_notice_survives_refresh_errors_and_clears_on_reconnect() {
     use gpui::{AppContext as _, TestAppContext};
     use runner_daemon::{db, session, shell_path};
