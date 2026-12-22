@@ -328,14 +328,10 @@ fn empty_mission_mounts_adds_workers_and_remounts_without_a_crew() {
     assert!(roster.crew_addendum.is_none());
     let log = runner_core::EventLog::open(&dir).unwrap();
     let events = log.read_from(0).unwrap();
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 1);
     assert_eq!(
-        events[0].event.signal_type.as_ref().unwrap().as_str(),
-        "mission_start"
-    );
-    assert_eq!(
-        events[1].event.signal_type.as_ref().unwrap().as_str(),
-        "mission_goal"
+        events[0].event.signal_kind(),
+        Some(runner_core::SignalKind::MissionStart)
     );
     assert!(events.iter().all(|entry| serde_json::to_value(&entry.event)
         .unwrap()

@@ -1,9 +1,4 @@
 // Crew CRUD — the top-level container for a team of roles.
-//
-// Signal-type validation is no longer crew-scoped: the CLI checks
-// incoming `runner signal <type>` against the closed
-// `runner_core::model::KnownSignalType` enum, so the per-crew column
-// + sidecar that used to feed it are gone (feature 20).
 
 use chrono::Utc;
 use rusqlite::Connection;

@@ -12,7 +12,7 @@ use runner_core::model::{EventDraft, EventKind, SignalType};
 
 use super::report::{Restart, SETTLE_WINDOW};
 use crate::model::{Mission, MissionStatus, Runtime};
-use crate::router::{Interruptions, SESSION_INTERRUPTED};
+use crate::router::Interruptions;
 use crate::{repo, AppCore};
 
 /// Mark the members a stopped runnerd interrupted, and say what the restart
@@ -74,7 +74,7 @@ pub(crate) fn mark_on_boot(core: &AppCore) -> crate::error::Result<HashMap<Strin
                 mission.crew_id.as_deref(),
                 &mission.id,
                 &row.handle,
-                SignalType::new(SESSION_INTERRUPTED),
+                runner_core::SignalKind::SessionInterrupted,
                 serde_json::json!({
                     "at": stopped_at(row).to_rfc3339(),
                     "session_id": row.session.id,

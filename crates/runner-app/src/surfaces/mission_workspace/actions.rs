@@ -409,12 +409,7 @@ impl MissionWorkspace {
             .events
             .iter()
             .filter(|event| {
-                event.from == "human"
-                    && event.kind == EventKind::Signal
-                    && event
-                        .signal_type
-                        .as_ref()
-                        .is_some_and(|kind| kind.as_str() == "role_removed")
+                event.from == "human" && event.signal_kind() == Some(SignalKind::RoleRemoved)
             })
             .filter_map(|event| event.payload["handle"].as_str().map(str::to_owned))
             .collect();

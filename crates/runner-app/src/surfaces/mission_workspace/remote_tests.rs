@@ -539,7 +539,7 @@ fn remote_answers_use_question_ids_and_posts_preserve_failed_drafts_without_synt
     });
     cx.run_until_parked();
     assert_eq!(fake.request_count("answer"), 1);
-    fake.emit("remote/feed",serde_json::json!({"computer":"host","feed":{"mission":"remote-mission","entries":[entry("response",serde_json::json!({"kind":"answer","question":"q2","text":"yes"}))]}}));
+    fake.emit("remote/feed",serde_json::json!({"computer":"host","feed":{"mission":"remote-mission","entries":[entry("response",serde_json::json!({"kind":"answer","from":"human","question":"q2","text":"yes","note":"Friday"}))]}}));
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, _| {
         assert_eq!(workspace.resolved_asks.get("q2").unwrap(), "yes")
@@ -4613,4 +4613,103 @@ fn mission_attachment_remote_count_and_local_input_rejection() {
     visual.run_until_parked();
     assert_rejected(&visual);
     assert!(remote_test::action_trace(&fake, "post").is_empty());
+}
+
+#[test]
+fn remote_feed_preserves_host_cards_and_refreshes_goal_across_pages() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_temp, mut cx, window, _, fake) = setup();
+    let workspace = workspace(window, &cx);
+    let feed = workspace.read_with(&cx, |ws, _| ws.presentation.feed().unwrap());
+    workspace.update(&mut cx, |ws, _| {
+        assert_eq!(ws.goal().as_deref(), Some(""));
+        ws.remote_feed_history_loaded = false;
+        assert_eq!(ws.goal(), None);
+    });
+    let rows = vec![
+        entry(
+            "answer",
+            serde_json::json!({"from":"human","kind":"answer","question":"old","text":"yes","note":"Friday"}),
+        ),
+        entry(
+            "bad",
+            serde_json::json!({"kind":"answer","question":"q1","text":"no"}),
+        ),
+        entry(
+            "raw",
+            serde_json::json!({"kind":"signal","signal":"respond","from":"human","payload":{"question_id":"q1","choice":"no"}}),
+        ),
+        entry(
+            "reject",
+            serde_json::json!({"kind":"signal","signal":"ask","payload":{"question_id":"q1"}}),
+        ),
+        entry(
+            "older-host",
+            serde_json::json!({"kind":"ask","question":"q1","from":"router","prompt":"Ready?"}),
+        ),
+        entry(
+            "resolved-old",
+            serde_json::json!({"kind":"ask","question":"closed","from":"router","prompt":"OK?"}),
+        ),
+    ];
+    for goal in ["First", "Updated"] {
+        fake.queue_result(
+            "feed",
+            Ok(serde_json::json!({"entries":rows,"before":"cursor","goal":goal})),
+        );
+        feed.update(&mut cx, |feed, cx| feed.refresh(cx));
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.goal().as_deref(), Some(goal));
+            assert_eq!(ws.resolved_asks.len(), 1);
+            assert_eq!(ws.resolved_asks["old"], "yes");
+            assert_eq!(ws.askers_by_question["q1"], "coder");
+            assert!(!ws.askers_by_question.contains_key("closed"));
+            assert!(ws.feed_blocks.iter().any(|block| {
+                matches!(block, FeedBlock::AskCard { question_id, event }
+                    if question_id == "q1" && event.id == "older-host")
+            }));
+            assert_eq!(
+                ws.feed_blocks
+                    .iter()
+                    .filter(|b| matches!(b, FeedBlock::Signal(_)))
+                    .count(),
+                3
+            );
+            let answer = ws.events.iter().find(|e| e.id == "answer").unwrap();
+            assert_eq!(
+                feed_model::message_target(answer, &ws.askers_by_question),
+                None
+            );
+            assert_eq!(feed_model::message_text(answer), "yes — Friday");
+            assert!(!ws
+                .feed_blocks
+                .iter()
+                .any(|b| matches!(b, FeedBlock::Goal { .. })));
+        });
+    }
+    fake.queue_result("feed",Ok(serde_json::json!({"entries":[
+        entry("question",serde_json::json!({"kind":"ask","from":"reviewer","question":"old","prompt":"Ship?"})),
+        entry("start",serde_json::json!({"kind":"signal","signal":"mission_start","from":"system","payload":{}}))
+    ],"before":null})));
+    feed.update(&mut cx, |feed, cx| feed.older(cx));
+    cx.run_until_parked();
+    workspace.read_with(&cx, |ws, _| {
+        assert_eq!(ws.goal().as_deref(), Some("Updated"));
+        assert!(matches!(
+            &ws.feed_blocks[..2],
+            [FeedBlock::Divider(_), FeedBlock::Goal { text, .. }] if text == "Updated"
+        ));
+        assert_eq!(
+            ws.feed_blocks
+                .iter()
+                .filter(|block| matches!(block, FeedBlock::Goal { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(ws.askers_by_question["old"], "reviewer");
+    });
+    window
+        .update(&mut cx, |_, window, _| window.remove_window())
+        .unwrap();
 }

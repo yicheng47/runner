@@ -84,36 +84,55 @@ impl Fixture {
 }
 
 #[test]
-fn i2_1_signal_appends_one_line_with_correct_envelope() {
+fn signal_and_in_mission_answer_fail_before_writing_or_connecting() {
     let f = Fixture::new("C", "M");
+    f.write_roster(&[("impl", false)]);
+    for args in [
+        &["signal", "ask"][..],
+        &["mission", "answer", "M", "Q", "yes"],
+    ] {
+        let out = f.cmd("impl", args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        if args[0] == "mission" {
+            assert!(String::from_utf8_lossy(&out.stderr)
+                .contains("runner mission answer is for the person; ask the person to answer"));
+        }
+    }
+    assert!(!f.events_log.exists());
+}
 
-    let out = f
-        .cmd(
-            "impl",
-            &["signal", "mission_goal", "--payload", r#"{"text":"go"}"#],
-        )
+#[test]
+fn ask_rejects_reserved_or_stale_senders_without_appending() {
+    let f = Fixture::new("C", "M");
+    assert!(!f
+        .cmd("impl", &["ask", "Ship?"])
         .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let events = f.read_log();
-    assert_eq!(events.len(), 1);
-    let ev = &events[0];
-    assert!(matches!(ev.kind, EventKind::Signal));
-    assert_eq!(ev.from, "impl");
-    assert!(ev.recipients().is_empty());
-    assert_eq!(ev.signal_type.as_ref().unwrap().as_str(), "mission_goal");
-    assert_eq!(ev.payload["text"], "go");
+        .unwrap()
+        .status
+        .success());
+    f.write_roster(&[
+        ("human", false),
+        ("system", false),
+        ("router", false),
+        ("runner", false),
+        ("", false),
+    ]);
+    for handle in ["human", "system", "router", "runner", "", "stale"] {
+        assert!(!f
+            .cmd(handle, &["ask", "Ship?"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    assert!(!f.events_log.exists());
 }
 
 #[test]
 fn ask_shortcuts_append_directly_inside_a_mission() {
     let f = Fixture::new("C", "M");
 
+    f.write_roster(&[("impl", false)]);
     let old_context = f
         .cmd("impl", &["ask", "Ship?", "--context", "Checks pass"])
         .output()
@@ -122,6 +141,7 @@ fn ask_shortcuts_append_directly_inside_a_mission() {
     assert!(f.read_log().is_empty());
     let shorthand = f.cmd("impl", &["ask", "Ship?"]).output().unwrap();
     assert!(shorthand.status.success());
+    assert!(shorthand.stdout.is_empty());
     let human = f
         .cmd("impl", &["ask", "--human", "Ship?", "--choices", "yes,no"])
         .output()
@@ -131,7 +151,7 @@ fn ask_shortcuts_append_directly_inside_a_mission() {
     let events = f.read_log();
     assert_eq!(events.len(), 2);
     for event in &events {
-        assert_eq!(event.signal_type.as_ref().unwrap().as_str(), "ask_human");
+        assert_eq!(event.signal_type.as_ref().unwrap().as_str(), "ask");
         assert_eq!(event.payload["prompt"], "Ship?");
     }
     assert_eq!(events[0].payload["choices"], serde_json::json!([]));
@@ -139,27 +159,6 @@ fn ask_shortcuts_append_directly_inside_a_mission() {
         events[1].payload["choices"],
         serde_json::json!(["yes", "no"])
     );
-    let removed = f.cmd("impl", &["signal", "ask_lead"]).output().unwrap();
-    assert_eq!(removed.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&removed.stderr)
-        .contains(runner_core::model::ASK_LEAD_REMOVED_HINT));
-}
-
-#[test]
-fn i2_2_signal_rejects_unknown_type_and_does_not_append() {
-    let f = Fixture::new("C", "M");
-
-    let out = f
-        .cmd("impl", &["signal", "not_a_real_type"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("unknown type") && stderr.contains("Known types"),
-        "stderr should name the unknown type and list known ones; got: {stderr}",
-    );
-    assert_eq!(f.line_count(), 0);
 }
 
 #[test]
@@ -546,6 +545,13 @@ fn i2_7_concurrent_writers_interleave_atomically() {
     // 10×100 because we're spawning real processes; 100 is enough to
     // exercise the flock contract without burning CI minutes on
     // process spawn overhead.
+    f.write_roster(&[
+        ("worker0", false),
+        ("worker1", false),
+        ("worker2", false),
+        ("worker3", false),
+        ("worker4", false),
+    ]);
     let workers = 5usize;
     let per_worker = 20usize;
     let bin = runner_bin();
@@ -557,7 +563,7 @@ fn i2_7_concurrent_writers_interleave_atomically() {
             std::thread::spawn(move || {
                 for _ in 0..per_worker {
                     let status = Command::new(&bin)
-                        .args(["signal", "human_said", "--payload", r#"{"text":"x"}"#])
+                        .args(["ask", "x"])
                         .env("RUNNER_CREW_ID", "C")
                         .env("RUNNER_MISSION_ID", "M")
                         .env("RUNNER_HANDLE", format!("worker{w}"))
@@ -605,7 +611,7 @@ fn i2_8_partial_env_fails_fast_with_pointer() {
     let f = Fixture::new("C", "M");
 
     let mut cmd = Command::new(runner_bin());
-    cmd.args(["signal", "mission_goal"]);
+    cmd.args(["ask", "Ship?"]);
     cmd.env("RUNNER_CREW_ID", "C");
     cmd.env("RUNNER_MISSION_ID", "M");
     cmd.env("RUNNER_HANDLE", "impl");

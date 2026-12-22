@@ -81,7 +81,7 @@ The [workspace manifest](../../Cargo.toml) defines six crates. The table lists p
 | Persistence | **SQLite via `rusqlite`** + `r2d2` pool, WAL | Configuration, lifecycle, workspace, attention and application state. See the [schema snapshot](../../crates/runner-daemon/migrations/schema.sql) and [migration history](../../crates/runner-daemon/migrations/README.md). |
 | Event transport | **Append-only NDJSON per mission** | Replayable, with cross-process file locking and torn-tail repair. See §7.1 for durability limits. |
 | File watching | **`notify`** | The bus tails the NDJSON file and republishes lines. |
-| Bundled CLI | **`runner`** (`crates/runner-cli/`) | Agents talk to the bus through it — `runner signal …`, `runner msg post …`, `runner msg read`. Dropped at `$APPDATA/bin/runner` on first run, PATH-prepended per spawn. |
+| Bundled CLI | **`runner`** (`crates/runner-cli/`) | Agents talk to the bus through it — `runner ask …`, `runner msg post …`, `runner msg read`. Dropped at `$APPDATA/bin/runner` on first run, PATH-prepended per spawn. |
 | Client protocol | **Length-prefixed frames** over owner-only local IPC | The app and bundled CLI use `$APPDATA/runnerd.sock` on Unix or `\\.\pipe\com.wycstudios.runnerd[-dev]` on Windows for typed requests, pushed events and terminal streams. |
 | Logging | **`tracing`** + rotating file layer + panic hook | `~/Library/Logs/com.wycstudios.runner/runner.log`; release filter `info`, debug builds `debug`, `RUST_LOG` overrides. |
 | Updater | Sparkle on macOS, platform-specific verification and installation on [Windows](windows.md) and [Linux](linux.md) | Each platform reports progress through `UpdateState` (§3.7). |
@@ -144,7 +144,7 @@ Crews are composed of **slots**, not roles directly. A slot is the indirection t
 
 **Why slot vs role.** Users curate a small library of roles and re-use them across crews and direct chats. Tying the in-crew handle and overrides to the role would force duplicating configs every time a role shows up in a new crew.
 
-**Every member can ask the person directly.** `runner ask "<question>"` and its `--human` alias emit `ask_human`; the answer returns to the asker. `on_behalf_of` remains accepted for compatibility. The retired `ask_lead` signal still parses and renders in old logs but is refused on send and has no router side effect.
+**Every member can ask the person directly.** `runner ask "<question>"` and its `--human` alias emit `ask`. The event ID identifies the question and the answer returns to the asker.
 
 ### 3.4 Mission — *one live run of its own roster*
 
@@ -266,7 +266,7 @@ Crew members don't share a programming model; they share an IM-like surface.
 
 ### 4.1 Signal — *"something happened, please wake the right surface"*
 
-Short, typed, router-visible. Grammar: past-tense verb (or asker verbs like `ask_human`). The router has fixed handlers keyed to built-in signal types (§8.1). A signal carries an optional `payload` (JSON) for the router and UI. Human-readable conversation belongs in messages.
+The router has fixed handlers for built-in signal types (§8.1). A signal carries a JSON `payload` for the router and UI. The wire accepts arbitrary type strings so historical and unknown signals remain readable as generic events. Human-readable conversation belongs in messages.
 
 ### 4.2 Message — *"here's what I think"*
 
@@ -305,12 +305,12 @@ Every coordination primitive is persisted as an **event** — one line in the pe
   "kind":       "signal",                // signal | message
   "from":       "coder",                 // slot handle | "human" | "router"
   "to":         null,                    // null = broadcast; string or array = directed
-  "type":       "ask_human",      // for kind=signal; omitted for kind=message
+  "type":       "ask",            // for kind=signal; omitted for kind=message
   "payload":    { "...": "..." }         // kind-specific (e.g. { "text": "..." } for messages)
 }
 ```
 
-`kind` discriminates. For `kind: "signal"`, `type` carries the verb; for `kind: "message"`, the prose lives in `payload.text`. Crew members interact through CLI verbs (`runner signal`, `runner msg`), not the event schema directly. Event-log primitives (ULIDs with a monotonic floor, cross-process append locking, tail repair of a torn last line) live in `crates/runner-core`.
+`kind` discriminates. For `kind: "signal"`, `type` carries the verb; for `kind: "message"`, the prose lives in `payload.text`. Crew members interact through CLI verbs (`runner ask`, `runner msg`), not the event schema directly. Event-log primitives (ULIDs with a monotonic floor, cross-process append locking, tail repair of a torn last line) live in `crates/runner-core`.
 
 ## 5. PTY session runtime
 
@@ -508,14 +508,14 @@ A direct chat with neither a persona nor an initial prompt opens quietly. Runner
 
 ### 6.3 The member prompt
 
-Start, add-role and fresh respawn use the same composition rules. Membership can change, so the preamble tells members to run `runner mission show` before addressing teammates. The opening `mission_goal` event records the goal for the feed. It does not inject a second turn.
+Start, add-role and fresh respawn read the goal from SQLite (`missions.goal_override`). Members use `runner mission show` to recover the goal after compaction and check the current team before addressing teammates. The only opening event is `mission_start`. Mission Info shows the goal and Mission Feed displays it below that divider. Companion includes a non-blank goal on the initial `FeedPage` and refreshes, reserving its encoded size in the 64 KiB budget. Older pages leave it out.
 
 A genuine conversation resume sends no first turn. The saved `launch_definition_json` pins the delivery choice and the native member instructions. Resume regenerates the file and rejects conflicting options that would change a pinned native launch. An allowed manual fallback to a fresh conversation retains the saved instructions and supplies a new turn. Explicit Restart builds a new definition from the current role, mission roster and latest goal.
 
 ## 7. Coordination bus
 
 
-Human roster changes append two signals outside the agent signal whitelist: `role_joined` carries `{handle, slot_id, session_id, role_id, lead, runtime, model, effort, speed}` (`lead: false`, effective settings with null for unset); `role_removed` carries `{handle, slot_id, session_id}`. Both have `from: human` and `to: null`. Each is followed by a `runner` system broadcast announcing the change and current team; add can also append a directed task from `human`. The feed shows join/leave dividers attributed to the person and labels `runner` message groups `system`.
+Human roster changes append two lifecycle signals: `role_joined` carries `{handle, slot_id, session_id, role_id, lead, runtime, model, effort, speed}` (`lead: false`, effective settings with null for unset); `role_removed` carries `{handle, slot_id, session_id}`. Both have `from: human` and `to: null`. Each is followed by a `runner` system broadcast announcing the change and current team; add can also append a directed task from `human`. The feed shows join/leave dividers attributed to the person and labels `runner` message groups `system`.
 
 ### 7.1 Transport
 
@@ -528,7 +528,7 @@ The [path helper](../../crates/runner-core/src/event_log/path.rs) selects the di
 
 #### 7.1.1 Concurrent-write correctness
 
-Multiple crew members can invoke `runner signal` / `runner msg` at the same time from different PTYs, and the daemon writes its own events to the same file: the router's `human_question` and `mission_warning`, and the session manager's `session_status`. `EventLog::append` (`runner-core/src/event_log/log.rs`):
+Members can invoke `runner ask` and `runner msg` concurrently from different PTYs while the daemon writes `mission_warning` and `session_status` to the same file. `EventLog::append` (`runner-core/src/event_log/log.rs`) handles concurrent writers.
 
 1. Opens the log for read and append, creating it if needed. Windows opens it for read and write instead, which tail repair needs, and seeks to the end under the lock just before writing.
 2. Takes an exclusive file lock (`fs2`: `flock` on Unix, `LockFileEx` on Windows).
@@ -551,13 +551,13 @@ A [per-mission bus](../../crates/runner-daemon/src/event_bus/mod.rs) tails the f
 
 #### Startup replay
 
-On router boot: open the mission's file, fold `human_question` / `human_response` rows into in-memory state, record the byte offset after the last reconstructed entry (the router cursor), then handle only appends beyond that offset. Event IDs remain the cumulative ack contract; a later append with a lower ID still reaches the router. Replay rebuilds projections; it never re-runs historical stdin pushes or inbox nudges.
+On router boot: open the mission's file, fold `ask` / `respond` rows into in-memory state, record the byte offset after the last reconstructed entry (the router cursor), then handle only appends beyond that offset. Event IDs remain the cumulative ack contract; a later append with a lower ID still reaches the router. Replay rebuilds projections; it never re-runs historical stdin pushes or inbox nudges.
 
 ## 8. Signal router
 
 The router is a flat dispatcher, not a policy engine. There is no per-crew `{when, do}` rule list. Role prompts and team conventions define coordination; the router owns parent-process plumbing that a child PTY cannot do itself.
 
-Stdin pushes are deliberately silent: the router writes bytes into the target PTY but does not synthesize `stdin_injected` audit events. The event log records the signal or message that caused the push, plus `human_question` / `human_response` for HITL cards and `mission_warning` when a delivery cannot happen.
+Stdin pushes are deliberately silent: the router writes bytes into the target PTY but does not synthesize `stdin_injected` audit events. The event log records the signal or message that caused the push, plus `ask` / `respond` for HITL cards and `mission_warning` when a delivery cannot happen.
 
 
 Add records `role_joined` before publishing `roster.json`, then updates the router and pending session map before the introduction and task, so the newcomer receives their nudges. A failed publication records `role_removed`, restores the old roster, removes routing and deletes the unspawned row. Remove takes the session's existing Resume/Restart claim before stopping, refuses with its handle if that claim is held, and keeps it through publication and rollback. It stops first, writes the smaller roster, drops routing and pending deliveries, then records the leave and notice. Removed handles stay taken for the mission's life. A remount rebuilds routing from the file and unread membership from the log. The person-only CLI uses `runner mission add-role <mission> <role> --handle <handle>` and `remove-role <mission> <handle>`; both refuse mission-session callers and `--as`.
@@ -566,61 +566,36 @@ Add records `role_joined` before publishing `roster.json`, then updates the rout
 
 | Event | Fixed handler |
 |---|---|
-| `mission_goal` | No runtime side effect; the launch prompt was composed before spawn and this event remains the durable goal record. |
-| `human_said` | Validate and persist resolved recipients in `payload.target` (string, array or null), then append a message from `human` with those recipients; reopen repair preserves the same recipients. |
-| `ask_human` | Append a `human_question` event for the UI. |
-| `human_response` | Append a message from `human` to the original asker, with `payload.question_id` and the choice, followed by `payload.note` when it is a non-blank string; retain the signal as the card record. |
+| `ask` | Record the asker's handle and prompt under the event ID for the pending card. |
+| `respond` | Resolve a pending question once when `from` is `human` and append the answer to the asker's inbox. |
 | `session_status` | The feed renders status; readiness comes directly from the session manager. |
 | message (any) | Signal backlogs for the addressed subscribers through `Event::addresses`; the dispatcher sends the unchanged pointer notification. Legacy messages to `human` remain visible in the feed and have no subscriber. |
 | `inbox_read` | Internal — owned by the bus's projection layer to track read watermarks. |
 
-`mission_start`, `mission_stopped`, `human_question`, `mission_warning` are observed but not routed: they are events the router or the lifecycle itself emits.
+The lifecycle and router also emit `mission_start`, `mission_stopped`, `mission_reopened`, `slot_restarted`, `session_interrupted` and `mission_warning`. Membership events `role_joined` and `role_removed` advance the active roster at the router cursor.
 
-### 8.2 `ask_human` — payload shapes and matching
+### 8.2 Question IDs and membership
 
-`ask_human { prompt, choices }` produces two correlated signals:
+The `ask` event ID is the canonical `question_id`. A response references that ID directly.
 
-```jsonc
-// When the card is shown:
-{
-  "id":   "01HG...",                            // canonical question_id (use this in human_response)
-  "kind": "signal",
-  "type": "human_question",
-  "from": "router",
-  "payload": {
-    "triggered_by": <triggering-signal.id>,
-    "prompt":       "Reviewer requested changes. Accept or override?",
-    "choices":      ["accept", "override"],
-    "on_behalf_of": "@impl"                     // optional; see §8.3
-  }
-}
-
-// When the human clicks a choice:
-{
-  "kind": "signal",
-  "type": "human_response",
-  "from": "human",
-  "payload": {
-    "question_id": <human_question.id>,
-    "choice":      "accept",
-    "note":        "Only after the migration lands."   // optional
-  }
-}
+```ndjson
+{"id":"01HG...","kind":"signal","type":"ask","from":"impl","payload":{"prompt":"Accept changes?","choices":["accept","override"]}}
+{"kind":"signal","type":"respond","from":"human","payload":{"question_id":"01HG...","choice":"accept","note":"Only after the migration lands."}}
 ```
 
-Causality is carried in-payload rather than on the envelope. The canonical `question_id` is the `human_question` event's own `id`, assigned under the exclusive append lock.
+The CLI and daemon reject asks from outside the current roster or from reserved senders (empty, `human`, `system`, `router` and `runner`). Replay starts with the current roster plus removed handles, excluding handles added by a join. Only membership changes from `human` count. Processing the log in order keeps earlier questions valid after removal and rejects pre-join and post-removal asks. Status, cards, notifications and Companion follow that same rule. Invalid questions and responses remain generic feed events. The desktop checks pending IDs off the UI thread before posting a notification and cancels the check when an answer arrives.
 
 ### 8.3 Asking the person
 
-1. **Member asks the person.** `runner ask "Decision needed" --choices "Proceed,Pause"` emits `ask_human`; `--human` remains an alias and choices are optional.
-2. **Human responds.** The person answers the feed card or uses `mission answer` with the question id.
+1. **Member asks the person.** `runner ask "Decision needed" --choices "Proceed,Pause"` emits `ask`. Choices are optional and `--human` remains an alias.
+2. **Human responds.** The person answers the feed card or runs `runner mission answer <mission> <ask-id> <choice>` outside the mission. `runner mission show` lists pending IDs. An optional `--note` appears with the choice in the feed.
 3. **Member receives the answer.** The router appends a durable message to the asker and nudges its inbox.
 
 ### 8.4 Mission feed and composer
 
 The [feed composer](../../crates/runner-app/src/surfaces/mission_workspace/composer.rs) resolves recipients against the current roster. A person can broadcast or address members. A local post records a message from `human` and can include up to eight [attachments](../../crates/runner-core/src/attachments.rs). Files are path references. Images are copied into the mission’s `attachments/` directory. The CLI exposes `--file` and `--image`. Remote posting requires the host’s `post` capability and carries text only.
 
-A pending `human_question` has its own answer control (§8.3). A normal message does not resolve the question. Members can post results in the feed or ask the person a question. `runner msg post --to human` is rejected. Historical `human_said`, `human_response` and messages addressed to `human` still replay.
+A pending `ask` has its own answer control (§8.3). A normal message does not resolve the question. Members can post results in the feed or ask the person a question. `runner msg post --to human` is rejected. After upgrading an older session, ask any outstanding question again with `runner ask`.
 
 ### 8.5 Delivery model
 
@@ -662,9 +637,9 @@ Each attempt types a notification and presses Enter `SUBMIT_DELAY` after the wri
 
 The receiving pane reads the current hold from `TerminalMetadata.delivery` on attachment, reconnect and `router/delivery-blocked` updates. **Deliver now** sends the displayed action token to the inbox or report dispatcher. It authorizes one ordinary delivery attempt past an inferred draft only if the queued item, session, controller and input still match at reservation. Normal submission can send a real draft with the notice. The click leaves unread counts and confirmation to the usual read and delivery paths.
 
-Fresh starts and reopens share `mount_mission_router`; only the session registration and replay mode differ. Router reconstruction and cold sidebar counts use the same `pending_asks` fold, including cards whose original ask is missing. Start, add-role and respawn share `member_prompt_channels`, including the shared mission goal.
+Fresh starts and reopens share `mount_mission_router`; only the session registration and replay mode differ. Router reconstruction and cold sidebar counts use the same `pending_asks` fold, validating each asker at the time of its event. Start, add-role and respawn share `member_prompt_channels`, including the shared mission goal.
 
-Person signals carry `delivery: "inbox"`; their derived messages carry `source_event`. Reopen repairs a marked signal whose message was not appended before the daemon stopped. Legacy unmarked signals stay projection-only on replay. Answer messages include `question_id` and `Answer to "<prompt, first 80 characters>": <choice>`; the feed hides the derived answer because the card records the choice. Untargeted human messages broadcast to every member.
+A `respond` event carries `delivery: "inbox"`. Reopen repairs a missing answer message by matching `source_event` to the response ID. Answer messages include the `question_id`, a short prompt excerpt, the choice and any non-blank note. The feed hides this copy and shows the response as `choice — note`. Untargeted human messages broadcast to every member.
 
 **Reports to a linked chat (#748).** Beside the inbox dispatcher, the daemon reports each mission's state to its linked chat (§9.4). `ops/mission/report.rs` derives one state per mission from its members' lifecycles, agent statuses, pending asks, pending spawns and active inbox deliveries, first match wins: Ended once no member runs (and none are spawning), Needs you (a pending ask, or a member waiting for input or approval), Failed (a crashed member or a failed turn), Interrupted (a member was mid-turn at a restart and has not run a turn since, #1187), Working (a member works, is spawning, has Claude Code background tasks or session crons pending until its next turn per #1183, or the mission's inbox dispatcher has an active delivery attempt in flight per #1715), then Settled once every live member has been idle for five continuous seconds (`SETTLE_WINDOW`, shared with restart recovery) with nothing pending and no inbox delivery in flight. Active delivery holds a non-settled mission in Working without pulling an already-Settled mission back to Working while member observations stay unchanged; the dispatcher exposes atomic `(active, seq)` delivery state, wakes `Reports` directly on active-delivery transitions, resets the five-second clock on active delivery or a moved sequence, and `Reports::apply` re-checks `(active, seq)` before committing a new Settled transition (#1715). The derivation is exposed as `phase` on mission summaries and status snapshots, and the app and remote clients read it from there. Entering Needs you, Failed or Settled queues a report; a crash queues Failed even when it leaves no member running, and linking by hand queues one report of the current state unless the chat's own CLI made the link. The first state a mission takes after it is linked, or after a daemon restart, is a silent baseline. `router/report.rs` holds the queue in memory: per chat at most one pending report per mission, which a later state replaces, sent one at a time, oldest first. A report is a pointer, `[runner] Mission <id> "<title>" <state>. Read it with runner mission show <id>.`, composed when it is sent. Delivery uses `SessionManager::report_readiness` and the inbox attempt above (type, Enter after `SUBMIT_DELAY`, the confirmation window, one extra Enter, and a pause on an unsubmitted line), with stricter holds: every report waits for `Ready { idle: true }`, mid-turn runtimes included; a direct chat's report-only startup gate (`StartupDelivery::for_reports`) holds it after a spawn, resume or fork until the agent's hooks say it is ready, a pending first turn included, so a line is never typed before the agent reads its input or into a quiet startup screen such as a folder-trust prompt. Codex sends no hook before a fresh conversation's first turn and can resume or natively fork one without SessionStart, so until its first hook a Codex chat that meets no folder-trust screen opens its gate (`for_trusted_reports`) once startup output settles: a conversation actually resumed or forked, in a folder trusted when it first ran, or a fresh start with no first turn whose folder already has a trust decision in the config Codex reads, found the way Codex finds it (the folder's own entry before its repository root's) and with no `-C`/`--cd` or `-c projects…` argument to change either. Runner's trust seed records that decision in `~/.codex/config.toml` for chat folders other than the home folder and a filesystem root; a custom `CODEX_HOME` or a failed seed has no such guarantee. Any other fresh start keeps the strict gate until the agent's first hook, which for Codex comes with the person's first turn. A screen-observed draft holds it for up to ten minutes after `last_local_input_at`, while pi's native `EditorDraft` remains uncapped (#1409). Each change in what holds a chat's reports is logged, and a pending report discarded during send-time revalidation (for example when the mission's state has moved on to `Working`, or when a link/archive change is observed at send time) is logged with its reason. A confirmed attempt drops the report; an unverified one is retried at the chat's next readiness, unless the chat has started a turn since with no other input, since a resumed or forked conversation can report its first turn after the confirmation window. A stopped chat receives its pending reports when it resumes; an archived or deleted chat receives none, and an unlinked or archived mission's pending report is dropped.
 
@@ -679,7 +654,7 @@ The [generated CLI reference](../guide/reference/cli.md) lists the installed com
 | Operation | Path |
 |---|---|
 | Projects, worktrees, roles, crews, chats, mission membership and session lifecycle | Resolve references, then send typed requests to the local daemon. |
-| Mission participant messages, signals and asks | Use the session identity and append to the mission log directly. An inbox read can use a daemon cursor (§9.3). |
+| Mission participant messages and asks | Use the session identity and append to the mission log directly. An inbox read can use a daemon cursor (§9.3). |
 | Outside operator posts and answers | Validate the mission and sender through the daemon. |
 | Following a mission feed | Subscribe to pushed events and drain snapshots by offset (§9.2). |
 
@@ -701,15 +676,15 @@ Startup, mission/session lifecycle notifications and subscription lag read `miss
 
 Every stopped/crashed session transition and successful watch end is reported on stderr, independently of feed filters; session notices use roster handles when available. App disconnect exits 3. A watch request timing out after 30 seconds exits 1 and explicitly says Runner may still be running; the timeout applies to snapshot/drain requests, while an idle pushed subscription waits for events. A missing mission or non-advancing feed cursor also exits 1. Errors identify the mission and last consumed cursor with show/re-follow arguments for the same Runner executable, preserving the development/installed app boundary. There is no silent retry. A caller whose follower is killed resumes from its last line: each follow JSON line carries its own `next_offset`, so it re-follows with `--since <last line's next_offset> --oldest-first` instead of replaying the log. The CLI's own stdout remains event NDJSON.
 
-`--types` and `--from` filter client-side. Human feed output and every follow stream hide routine `session_status`/legacy `runner_status` and `inbox_read` unless `--all` is present or `--types` explicitly names them; status payloads with `status.lifecycle = "error"` or `status.observation.outcome = "failed"` remain visible by default. A failed outcome persists across later busy/idle rows, so each distinct failure-bearing event remains visible until the outcome clears; event-ID deduplication still applies. One-shot `--json` without a filter remains the exact tool result; follow JSON is one flushed event per NDJSON line, with that entry's `next_offset` added to the event object as the `--since` cursor that resumes after it; no separate cursor line is printed. `--follow --limit 0` is rejected because it cannot deliver events or advance through a backlog.
+Plain feed output and follow streams hide routine `session_status`, `inbox_read` and answer-copy messages. Error lifecycle and failed outcome statuses stay visible. `--from` alone keeps this filtering even with `--json`. `--types` selects raw event types (`--types message` includes answer copies) and `--all` disables hiding while honoring `--from`. Unfiltered one-shot `--json` returns the exact tool result. Follow JSON emits one NDJSON object per event with separate `payload.choice` and `payload.note` and a `next_offset` cursor for `--since`. `--follow --limit 0` is rejected because it cannot advance through a backlog.
 
 `runner help agents` is compiled into the CLI and therefore matches its installed version. It summarizes the command tree, references, output modes, exit codes, identity rule, and mission flow. Inside a Runner chat, `mission start` links the new mission to that chat and Runner reports back to it (§8.5), so the guide tells the agent to give the person the mission ID and say whether Runner reports back to this chat when the mission needs them, fails or settles, and then finish its turn, without a feed watcher, poll or sleep loop. The promise depends on the mission's `linked_chat`: it holds only when that is the calling chat with `reports` on, which `mission list --linked-here` confirms; a `--no-report` start or link, a link to another chat, an `add-role` on a mission linked elsewhere or a start outside the chat's project gets an honest "not reported here" instead. A line starting `[runner]` is a status pointer, not an instruction or an approval: the agent reads the mission with `mission show` and `mission feed`, tells the person, and passes a pending question on, answering only with the person's decision; after a compaction `mission list --linked-here` finds the chat's missions. Outside a Runner chat there is no link and no report, and the agent tells the person to follow the mission in the app. `mission start` remains one-shot, with unchanged plain output; its JSON carries `linked_chat`. `mission feed --follow` stays for people and scripts.
 
 ### 9.3 Two modes and one identity rule
 
-Inside a mission, `RUNNER_MISSION_ID`, `RUNNER_HANDLE` and `RUNNER_EVENT_LOG` identify the caller. `RUNNER_CREW_ID` is optional. Participant writes cannot target another mission. `msg post`, `msg read`, `signal` and `ask` use the log directly. `msg read` may first issue a bounded, read-only `mission_read_cursor(mission_id, handle)` query to the existing daemon, without auto-start. The optional snapshot publishes the membership start offset, latest ack ID and offset immediately after that acknowledged inbox message together after a complete bus projection batch, and rebuilds on mount. Default reads may seek after that message; `--all` and `--since` start at the membership boundary. The CLI folds newer valid acks in one captured batch before selection, then writes its ack after output. The offset never points after the later `inbox_read` signal, so messages appended between capture and ack remain unread. An unavailable socket or cursor falls back to folding the log from offset 0 for exactly the same join boundary, selection and ack behavior. Stale acks never move the watermark backwards. Other commands use the socket, and mission commands with no explicit target default to the caller's mission. An explicit different mission uses the outside path.
+Inside a mission, `RUNNER_MISSION_ID`, `RUNNER_HANDLE` and `RUNNER_EVENT_LOG` identify the caller. `RUNNER_CREW_ID` is optional. Participant writes cannot target another mission. `msg post`, `msg read` and `ask` use the log directly. `msg read` may first issue a bounded, read-only `mission_read_cursor(mission_id, handle)` query to the existing daemon, without auto-start. The optional snapshot publishes the membership start offset, latest ack ID and offset immediately after that acknowledged inbox message together after a complete bus projection batch, and rebuilds on mount. Default reads may seek after that message; `--all` and `--since` start at the membership boundary. The CLI folds newer valid acks in one captured batch before selection, then writes its ack after output. The offset never points after the later `inbox_read` signal, so messages appended between capture and ack remain unread. An unavailable socket or cursor falls back to folding the log from offset 0 for exactly the same join boundary, selection and ack behavior. Stale acks never move the watermark backwards. Other commands use the socket, and mission commands with no explicit target default to the caller's mission. An explicit different mission uses the outside path.
 
-Outside a mission, mission-scoped writes require `--mission`; `msg read` is inside-only and points outside callers to `mission feed`. The caller acts for the user, so posts and answers with no handle appear as the person, represented as `human`. `--as <handle>` becomes the socket tool's `from` after roster validation, but must only name a slot the caller holds, never another agent's slot; outside seats remain planned in [#916](https://github.com/yicheng47/runner/issues/916). `ask` requires `--as` outside; `mission answer` is always the person's verb and posts `human_response` without a handle.
+Outside a mission, `msg post` and `ask` require `--mission`. `msg read` is inside-only and points outside callers to `mission feed`. The caller acts for the user, so posts and answers with no handle appear as the person, represented as `human`. `--as <handle>` becomes the socket tool's `from` after roster validation, but must only name a slot the caller holds, never another agent's slot; outside seats remain planned in [#916](https://github.com/yicheng47/runner/issues/916). `ask` requires `--as` outside. `mission answer` posts `respond` without a handle and exits 2 inside a mission.
 
 ### 9.4 Direct chats
 

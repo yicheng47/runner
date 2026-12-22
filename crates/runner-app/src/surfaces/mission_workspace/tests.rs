@@ -614,7 +614,12 @@ fn signal(signal_type: &str, payload: serde_json::Value) -> Event {
         crew_id: Some("crew".into()),
         mission_id: "mission".into(),
         kind: EventKind::Signal,
-        from: "system".into(),
+        from: match signal_type {
+            "ask" => "reviewer",
+            "respond" => "human",
+            _ => "system",
+        }
+        .into(),
         to: Default::default(),
         signal_type: Some(runner_daemon::model::SignalType::new(signal_type)),
         payload,
@@ -622,7 +627,7 @@ fn signal(signal_type: &str, payload: serde_json::Value) -> Event {
 }
 
 #[test]
-fn session_status_projection_reads_legacy_runner_status_rows() {
+fn session_status_projection_ignores_legacy_runner_status_rows() {
     let from = |handle: &str, event: Event| Event {
         from: handle.into(),
         ..event
@@ -652,10 +657,7 @@ fn session_status_projection_reads_legacy_runner_status_rows() {
         statuses.get("coder"),
         Some(&runner_daemon::session::manager::SessionActivityState::Idle)
     );
-    assert_eq!(
-        statuses.get("reviewer"),
-        Some(&runner_daemon::session::manager::SessionActivityState::Idle)
-    );
+    assert!(!statuses.contains_key("reviewer"));
     assert!(observations.is_empty());
 }
 
@@ -1404,10 +1406,8 @@ fn cached_mission_header_tabs_and_feed_span_the_content_column() {
                     updated_at: Utc::now(),
                 },
             }];
-            workspace.events = vec![signal(
-                "mission_goal",
-                serde_json::json!({"text": "Ship it"}),
-            )];
+            workspace.mission.as_mut().unwrap().goal_override = Some("Ship it".into());
+            workspace.events = vec![signal("mission_start", serde_json::json!({}))];
             workspace.rebuild_event_projection();
             workspace.open_tabs = handles
                 .iter()
@@ -1497,7 +1497,7 @@ fn mission_rail_scrolls_long_roster_and_goal_above_corner_padding() {
                 cx,
             );
             workspace.mission = Some(mission);
-            workspace.goal =
+            workspace.mission.as_mut().unwrap().goal_override =
                 Some("A long goal that must remain reachable in a short window.\n".repeat(40));
             workspace.sessions = (0..20)
                 .map(|index| SessionRow {
@@ -3006,6 +3006,9 @@ fn roster_changes_are_dividers_with_person_attribution() {
         let event = signal(kind, serde_json::json!({"handle":"worker-2"}));
         let blocks = crate::surfaces::mission_workspace::feed_model::group_feed_blocks(
             std::slice::from_ref(&event),
+            [],
+            None,
+            None,
         );
         assert!(matches!(blocks.as_slice(), [FeedBlock::Divider(_)]));
         assert!(mission_divider_label(&event)
@@ -3022,6 +3025,9 @@ fn an_interruption_is_a_feed_warning_that_names_the_member() {
     event.from = "coder".into();
     let blocks = crate::surfaces::mission_workspace::feed_model::group_feed_blocks(
         std::slice::from_ref(&event),
+        [],
+        None,
+        None,
     );
     assert!(matches!(blocks.as_slice(), [FeedBlock::Signal(_)]));
     assert_eq!(
@@ -3127,13 +3133,16 @@ fn notification_clicks_select_slot_and_feed_and_visible_slots_stay_silent() {
     visual.deactivate_window();
     cx.run_until_parked();
     let events = core.events.clone();
-    events.emit("event/appended", &serde_json::json!({"mission_id":"test-mission", "event": Event {
-        id: "q".into(), ts: chrono::Utc::now(), crew_id: Some("test-crew".into()), mission_id: "test-mission".into(), kind: EventKind::Signal, from: "app".into(), to: Default::default(), signal_type: Some(runner_core::model::SignalType::new("human_question")), payload: serde_json::json!({"prompt":"Ship?"}),
-    }, "next_offset":1}));
+    let ask = crate::notifications::logged_question(&core, "agent");
+    let tag = format!("question:{}", ask.id);
+    events.emit(
+        "event/appended",
+        &serde_json::json!({"mission_id":"test-mission", "event":ask, "next_offset":1}),
+    );
     cx.run_until_parked();
     assert_eq!(cx.delivered_system_notifications().len(), 1);
     cx.simulate_system_notification_response(SystemNotificationResponse {
-        tag: "question:q".into(),
+        tag: tag.into(),
         action_id: None,
     });
     cx.run_until_parked();
@@ -3255,9 +3264,12 @@ fn asynchronous_slot_removal_withdraws_a_question_when_it_reveals_the_feed() {
     cx.run_until_parked();
     visual.deactivate_window();
     cx.run_until_parked();
-    core.events.emit("event/appended", &serde_json::json!({"mission_id":"test-mission", "event": Event {
-        id: "removed-slot-question".into(), ts: chrono::Utc::now(), crew_id: Some("test-crew".into()), mission_id: "test-mission".into(), kind: EventKind::Signal, from: "app".into(), to: Default::default(), signal_type: Some(runner_core::model::SignalType::new("human_question")), payload: serde_json::json!({"prompt":"Ship?"}),
-    }, "next_offset":1}));
+    let ask = crate::notifications::logged_question(&core, "agent");
+    let tag = format!("question:{}", ask.id);
+    core.events.emit(
+        "event/appended",
+        &serde_json::json!({"mission_id":"test-mission", "event":ask, "next_offset":1}),
+    );
     cx.run_until_parked();
     assert_eq!(cx.delivered_system_notifications().len(), 1);
     visual.update(|window, _| window.activate_window());
@@ -3305,7 +3317,7 @@ fn asynchronous_slot_removal_withdraws_a_question_when_it_reveals_the_feed() {
     assert!(cx
         .dismissed_system_notifications()
         .iter()
-        .any(|tag| tag.as_ref() == "question:removed-slot-question"));
+        .any(|dismissed| dismissed.as_ref() == tag));
 }
 
 #[cfg(debug_assertions)]
@@ -3350,7 +3362,12 @@ fn assert_feed_projection(workspace: &MissionWorkspace) {
         format!("{:?}", workspace.feed_blocks),
         format!(
             "{:?}",
-            crate::surfaces::mission_workspace::feed_model::group_feed_blocks(&workspace.events)
+            crate::surfaces::mission_workspace::feed_model::group_feed_blocks(
+                &workspace.events,
+                workspace.roster.iter().map(|m| m.slot.slot_handle.clone()),
+                None,
+                workspace.goal().as_deref()
+            )
         ),
     );
     assert_eq!(
@@ -3376,7 +3393,7 @@ fn feed_appends_match_full_projection_and_deduplicate_sorted_insertion() {
     events[5] = Event {
         id: events[5].id.clone(),
         ..signal(
-            "human_question",
+            "ask",
             serde_json::json!({"prompt":"Continue?", "choices":["yes","no"]}),
         )
     };
@@ -3394,7 +3411,7 @@ fn feed_appends_match_full_projection_and_deduplicate_sorted_insertion() {
         id: events[9].id.clone(),
         from: "human".into(),
         ..signal(
-            "human_response",
+            "respond",
             serde_json::json!({"question_id":events[5].id, "choice":"yes"}),
         )
     };
@@ -3663,7 +3680,7 @@ fn feed_remeasures_growing_groups_ask_cards_and_text_settings() {
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
     workspace.update(&mut cx, |this, _| {
         let mut question = signal(
-            "human_question",
+            "ask",
             serde_json::json!({"prompt":"Continue?", "choices":["yes","no"]}),
         );
         question.id = "0000".into();
@@ -3713,7 +3730,7 @@ fn feed_remeasures_growing_groups_ask_cards_and_text_settings() {
     });
     workspace.update(&mut visual, |this, cx| {
         let mut answer = signal(
-            "human_response",
+            "respond",
             serde_json::json!({"question_id":"0000", "choice":"yes"}),
         );
         answer.id = "0003".into();
@@ -4221,7 +4238,7 @@ fn long_feed_multiline_paragraph_and_table_build_only_visible_lines_and_cells() 
         let ask_row = workspace.update(&mut visual, |this, cx| {
             let row = this.feed_rows.len();
             let mut question = signal(
-                "human_question",
+                "ask",
                 serde_json::json!({"prompt":"Continue?", "choices":["yes","no"]}),
             );
             question.id = "split-post-question".into();
@@ -4362,7 +4379,7 @@ fn feed_selection_across_paragraph_table_code_scroll_escape_and_link_drag() {
             }),
         });
         let mut question = signal(
-            "human_question",
+            "ask",
             serde_json::json!({
                 "prompt": "Approve **plan**?\nSecond line",
                 "choices": ["yes", "no"]
@@ -11616,4 +11633,92 @@ fn mission_attachment_viewer_reaches_hidden_images_and_returns_to_the_strip() {
     visual.run_until_parked();
     assert!(visual.debug_bounds("MISSION_ATTACHMENT_MORE").is_none());
     assert!(visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 4").is_some());
+}
+
+#[test]
+fn goal_code_wrap_remeasures_the_feed_row() {
+    use gpui::{Modifiers, VisualTestContext};
+
+    let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    workspace.update(&mut cx, |this, _| {
+        let mut mission = attachment_mission();
+        mission.goal_override = Some(format!("```sh\necho {}\n```", "word ".repeat(60)));
+        this.mission = Some(mission);
+        this.append_event(signal("mission_start", serde_json::json!({})));
+    });
+    host.update(&mut cx, |host, _, cx| {
+        host.show_feed = true;
+        cx.notify();
+    })
+    .unwrap();
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.run_until_parked();
+    let height = |cx: &VisualTestContext| {
+        workspace.read_with(cx, |this, _| {
+            this.feed_list.bounds_for_item(1).unwrap().size.height
+        })
+    };
+    let wrapped = height(&visual);
+    let line = visual
+        .debug_bounds("COMPACT_MD_TEXT mission_start:goal 1")
+        .unwrap();
+    visual.simulate_mouse_move(line.center(), None, Modifiers::default());
+    visual.run_until_parked();
+    let wrap = visual
+        .debug_bounds("COMPACT_MD_CODE_WRAP mission_start:goal 0")
+        .unwrap();
+    visual.simulate_click(wrap.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert!(height(&visual) < wrapped);
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn local_goal_uses_mission_text_and_keeps_only_current_markdown() {
+    use crate::ui::markdown::Position;
+    let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    workspace.update(&mut cx, |this, _| {
+        let mut mission = attachment_mission();
+        mission.goal_override = Some("  ".into());
+        this.mission = Some(mission);
+        assert_eq!(this.goal().as_deref(), Some(""));
+        this.append_event(signal(
+            "mission_goal",
+            serde_json::json!({"text":"obsolete"}),
+        ));
+        assert!(matches!(
+            this.feed_blocks.as_slice(),
+            [FeedBlock::Signal(_)]
+        ));
+        this.mission.as_mut().unwrap().goal_override = Some("  goal  ".into());
+        this.append_event(signal("mission_start", serde_json::json!({})));
+        assert_eq!(this.goal().as_deref(), Some("  goal  "));
+        let key = "mission_start:goal";
+        assert!(matches!(
+            &this.feed_blocks[2],
+            FeedBlock::Goal { id, text, .. } if id == key && text == "  goal  "
+        ));
+        let md = this.cached_feed_markdown(key, "  goal  ");
+        this.feed_selection = Some(FeedSelection {
+            event_id: key.into(),
+            anchor: Position { row: 0, offset: 0 },
+            head: Position { row: 0, offset: 3 },
+        });
+        this.rebuild_event_projection();
+        assert_eq!(this.feed_selection.as_ref().unwrap().event_id, key);
+        assert!(Rc::ptr_eq(&md, &this.feed_markdown.borrow()[key]));
+        this.mission.as_mut().unwrap().goal_override = Some("new".into());
+        this.rebuild_event_projection();
+        assert!(!this.feed_markdown.borrow().contains_key(key));
+        this.mission.as_mut().unwrap().goal_override = None;
+        this.rebuild_event_projection();
+        assert!(this.feed_selection.is_none());
+        assert!(matches!(
+            this.feed_blocks.as_slice(),
+            [FeedBlock::Signal(_), FeedBlock::Divider(_)]
+        ));
+    });
+    host.update(&mut cx, |_, window, _| window.remove_window())
+        .unwrap();
 }

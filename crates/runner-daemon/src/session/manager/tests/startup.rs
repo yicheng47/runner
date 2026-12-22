@@ -28,7 +28,6 @@ impl StartupFixture {
                 slot: slot_for(&role),
                 role,
             }],
-            vec![],
             None,
             log.clone(),
             manager.clone(),

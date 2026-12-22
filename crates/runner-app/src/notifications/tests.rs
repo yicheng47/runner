@@ -720,48 +720,31 @@ fn controller_handles_slots_and_live_question_events() {
         );
         cx.run_until_parked();
     };
-    emit(
-        &cx,
-        event("ask", "ask_human", serde_json::json!({"prompt":"Ship?"})),
-    );
-    emit(
-        &cx,
-        event(
-            "question",
-            "human_question",
-            serde_json::json!({"triggered_by":"ask", "prompt":"Ship?"}),
-        ),
-    );
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    for sender in ["router", "runner", "stale"] {
+        emit(&cx, logged_question(&core, sender));
+        assert!(cx.delivered_system_notifications().is_empty());
+    }
+    let ask = logged_question(&core, "agent");
+    let id = ask.id.clone();
+    emit(&cx, ask);
     assert_eq!(cx.delivered_system_notifications().len(), 1);
     assert_eq!(
         cx.delivered_system_notifications()[0].title.as_ref(),
-        "@lead asked you · Test"
+        "@agent asked you · Test"
     );
     assert_eq!(
         cx.delivered_system_notifications()[0].tag.as_ref(),
-        "question:question"
+        format!("question:{id}")
     );
-    emit(
-        &cx,
-        event(
-            "answer",
-            "human_response",
-            serde_json::json!({"question_id":"question"}),
-        ),
-    );
+    let mut response = event("answer", "respond", serde_json::json!({"question_id":id}));
+    emit(&cx, response.clone());
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    response.from = "human".into();
+    emit(&cx, response);
     assert!(cx.delivered_system_notifications().is_empty());
-    emit(
-        &cx,
-        event(
-            "fallback",
-            "human_question",
-            serde_json::json!({"triggered_by":"old-ask", "prompt":"Another?"}),
-        ),
-    );
-    assert_eq!(
-        cx.delivered_system_notifications()[0].title.as_ref(),
-        "A crew member asked you · Test"
-    );
+    emit(&cx, logged_question(&core, "agent"));
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
     let dismissals = cx.update(dismiss_all);
     cx.foreground_executor().block_test(dismissals);
     assert!(cx.delivered_system_notifications().is_empty());
@@ -774,11 +757,7 @@ fn controller_handles_slots_and_live_question_events() {
     });
     emit(
         &cx,
-        event(
-            "off",
-            "human_question",
-            serde_json::json!({"prompt":"Muted?"}),
-        ),
+        event("off", "ask", serde_json::json!({"prompt":"Muted?"})),
     );
     assert!(cx.delivered_system_notifications().is_empty());
 }
@@ -805,44 +784,31 @@ fn questions_wait_for_mission_metadata_and_responses_cancel_pending_posts() {
         cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
         install(cx);
     });
-    let event = |id: &str, kind: &str, payload| Event {
-        id: id.into(),
-        ts: chrono::Utc::now(),
-        crew_id: Some("test-crew".into()),
-        mission_id: "test-mission".into(),
-        kind: EventKind::Signal,
-        from: "lead".into(),
-        to: Default::default(),
-        signal_type: Some(SignalType::new(kind)),
-        payload,
-    };
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    let cancelled = logged_question(&core, "agent");
+    let pending = logged_question(&core, "agent");
+    let checking = logged_question(&core, "agent");
     cx.update(|cx| {
         let controller = cx.global::<GlobalNotifications>().0.clone();
         controller.update(cx, |this, cx| {
-            this.event(
-                event(
-                    "cancelled",
-                    "human_question",
-                    serde_json::json!({"prompt":"Cancelled?"}),
-                ),
-                cx,
-            );
-            this.event(
-                event(
-                    "response",
-                    "human_response",
-                    serde_json::json!({"question_id":"cancelled"}),
-                ),
-                cx,
-            );
-            this.event(
-                event(
-                    "pending",
-                    "human_question",
-                    serde_json::json!({"prompt":"Still open?"}),
-                ),
-                cx,
-            );
+            this.event(cancelled.clone(), cx);
+            let respond = |id: &str| Event {
+                id: format!("answer-{id}"),
+                ts: chrono::Utc::now(),
+                crew_id: Some("test-crew".into()),
+                mission_id: "test-mission".into(),
+                kind: EventKind::Signal,
+                from: "human".into(),
+                to: Default::default(),
+                signal_type: Some(SignalType::new("respond")),
+                payload: serde_json::json!({"question_id":id}),
+            };
+            this.event(respond(&cancelled.id), cx);
+            this.event(pending.clone(), cx);
+            store.update(cx, |store, _| store.missions = missions.clone());
+            this.event(checking.clone(), cx);
+            assert!(this.checking_questions.contains_key(&checking.id));
+            this.event(respond(&checking.id), cx);
         });
     });
     assert!(cx.delivered_system_notifications().is_empty());
@@ -853,10 +819,11 @@ fn questions_wait_for_mission_metadata_and_responses_cancel_pending_posts() {
             cx.notify();
         })
     });
+    cx.run_until_parked();
     assert_eq!(cx.delivered_system_notifications().len(), 1);
     assert_eq!(
         cx.delivered_system_notifications()[0].tag.as_ref(),
-        "question:pending"
+        format!("question:{}", pending.id)
     );
     cx.update(|cx| {
         store.update(cx, |store, cx| {
@@ -908,7 +875,6 @@ fn controller_accepts_an_empty_loaded_store_as_the_baseline() {
 #[test]
 fn foreground_routes_suppress_all_kinds_without_background_replay() {
     use gpui::VisualTestContext;
-    use runner_core::protocol::model::{EventKind, SignalType};
 
     let temp = tempfile::tempdir().unwrap();
     let mut cx = gpui::TestAppContext::single();
@@ -964,26 +930,15 @@ fn foreground_routes_suppress_all_kinds_without_background_replay() {
             })
         });
     };
-    let question = |cx: &mut gpui::TestAppContext, id: &str| {
+    let question = |cx: &mut gpui::TestAppContext| {
+        let ask = store.read_with(cx, |store, _| logged_question(&store.test_core, "agent"));
+        let tag = format!("question:{}", ask.id);
         cx.update(|cx| {
             let controller = cx.global::<GlobalNotifications>().0.clone();
-            controller.update(cx, |this, cx| {
-                this.event(
-                    Event {
-                        id: id.into(),
-                        ts: chrono::Utc::now(),
-                        crew_id: Some("test-crew".into()),
-                        mission_id: "test-mission".into(),
-                        kind: EventKind::Signal,
-                        from: "lead".into(),
-                        to: Default::default(),
-                        signal_type: Some(SignalType::new("human_question")),
-                        payload: serde_json::json!({"prompt":"Continue?"}),
-                    },
-                    cx,
-                )
-            });
+            controller.update(cx, |this, cx| this.event(ask, cx));
         });
+        cx.run_until_parked();
+        tag
     };
     for (index, route) in [
         AppRoute::Chat,
@@ -1002,7 +957,7 @@ fn foreground_routes_suppress_all_kinds_without_background_replay() {
             wait(WaitReason::Approval, &format!("foreground-{index}")),
             MissionActivityState::Idle,
         );
-        question(&mut cx, &format!("foreground-question-{index}"));
+        question(&mut cx);
         change(
             &mut cx,
             AgentStatus {
@@ -1045,7 +1000,7 @@ fn foreground_routes_suppress_all_kinds_without_background_replay() {
         wait(WaitReason::Answer, "fresh-background"),
         MissionActivityState::Idle,
     );
-    question(&mut cx, "fresh-background-question");
+    let tag = question(&mut cx);
     let tags = cx
         .delivered_system_notifications()
         .into_iter()
@@ -1057,7 +1012,7 @@ fn foreground_routes_suppress_all_kinds_without_background_replay() {
             "direct-agent".into(),
             "mission-agent".into(),
             "mission:test-mission:idle".into(),
-            "question:fresh-background-question".into(),
+            tag,
         ])
     );
 }
@@ -1132,7 +1087,6 @@ fn chat_finished_defaults_on_and_reenabling_does_not_replay() {
 #[test]
 fn mission_switches_are_independent_and_reenabling_never_replays() {
     use crate::app_settings::MissionNotifications;
-    use runner_core::protocol::model::{EventKind, SignalType};
 
     let temp = tempfile::tempdir().unwrap();
     let mut cx = gpui::TestAppContext::single();
@@ -1164,26 +1118,15 @@ fn mission_switches_are_independent_and_reenabling_never_replays() {
             })
         });
     };
-    let question = |cx: &mut gpui::TestAppContext, id: &str| {
+    let question = |cx: &mut gpui::TestAppContext| {
+        let ask = store.read_with(cx, |store, _| logged_question(&store.test_core, "agent"));
+        let tag = format!("question:{}", ask.id);
         cx.update(|cx| {
             let controller = cx.global::<GlobalNotifications>().0.clone();
-            controller.update(cx, |this, cx| {
-                this.event(
-                    Event {
-                        id: id.into(),
-                        ts: chrono::Utc::now(),
-                        crew_id: Some("test-crew".into()),
-                        mission_id: "test-mission".into(),
-                        kind: EventKind::Signal,
-                        from: "lead".into(),
-                        to: Default::default(),
-                        signal_type: Some(SignalType::new("human_question")),
-                        payload: serde_json::json!({"prompt":"Ship?"}),
-                    },
-                    cx,
-                )
-            });
+            controller.update(cx, |this, cx| this.event(ask, cx));
         });
+        cx.run_until_parked();
+        tag
     };
     change(
         &mut cx,
@@ -1195,7 +1138,7 @@ fn mission_switches_are_independent_and_reenabling_never_replays() {
         wait(WaitReason::Approval, "muted"),
         Some(MissionActivityState::Idle),
     );
-    question(&mut cx, "muted");
+    question(&mut cx);
     change(
         &mut cx,
         AgentStatus {
@@ -1236,18 +1179,18 @@ fn mission_switches_are_independent_and_reenabling_never_replays() {
             wait(WaitReason::Answer, kind)
         };
         change(&mut cx, state.clone(), Some(MissionActivityState::Idle));
-        question(&mut cx, kind);
+        let tag = question(&mut cx);
         assert_eq!(cx.shown_system_notifications().len(), before + 1);
         let notification = &cx.delivered_system_notifications()[0];
         let expected_tag = match kind {
-            "question" => "question:question",
+            "question" => &tag,
             "idle" => "mission:test-mission:idle",
             _ => "mission-agent",
         };
         assert_eq!(notification.tag.as_ref(), expected_tag);
         settings(&mut cx, MissionNotifications::default());
         assert!(cx.delivered_system_notifications().is_empty());
-        question(&mut cx, &format!("muted-{kind}"));
+        question(&mut cx);
         settings(&mut cx, choices);
         change(&mut cx, state, Some(MissionActivityState::Idle));
         assert_eq!(cx.shown_system_notifications().len(), before + 1);
@@ -1331,7 +1274,7 @@ fn mission_switches_are_independent_and_reenabling_never_replays() {
         wait(WaitReason::Approval, "three-kinds"),
         Some(MissionActivityState::Idle),
     );
-    question(&mut cx, "three-kinds");
+    question(&mut cx);
     assert_eq!(cx.delivered_system_notifications().len(), 3);
     settings(
         &mut cx,
@@ -2176,4 +2119,20 @@ fn minimized_active_window_defers_notification_withdrawal_until_visible() {
         cx.delivered_system_notifications().is_empty(),
         "restoring window visibility should withdraw notifications for the visible chat"
     );
+}
+
+#[cfg(unix)]
+pub(crate) fn logged_question(core: &runner_daemon::AppCore, sender: &str) -> Event {
+    let dir =
+        runner_core::event_log::mission_dir(&core.app_data_dir, Some("test-crew"), "test-mission");
+    runner_core::EventLog::open(&dir)
+        .unwrap()
+        .append(runner_core::EventDraft::signal(
+            Some("test-crew"),
+            "test-mission",
+            sender,
+            runner_core::SignalKind::Ask,
+            serde_json::json!({"prompt":"Ship?"}),
+        ))
+        .unwrap()
 }

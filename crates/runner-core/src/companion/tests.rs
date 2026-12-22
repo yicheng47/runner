@@ -2336,3 +2336,25 @@ fn worktree_actions_optional_fields_and_errors_round_trip_with_legacy_compatibil
         WorktreeErrorKind::Unrecognized("futureKind".into())
     );
 }
+
+#[test]
+fn optional_feed_goal_and_answer_note() {
+    for value in [None, Some("Only on Friday".to_string())] {
+        let page = FeedPage {
+            goal: value.clone(),
+            entries: vec![],
+            before: None,
+        };
+        let answer = FeedContent::Answer {
+            question: "q".into(),
+            text: "yes".into(),
+            note: value.clone(),
+        };
+        let wire = serde_json::to_value(&page).unwrap();
+        assert_eq!(wire.get("goal").is_some(), value.is_some());
+        assert_eq!(serde_json::from_value::<FeedPage>(wire).unwrap(), page);
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(wire.get("note").is_some(), value.is_some());
+        assert_eq!(serde_json::from_value::<FeedContent>(wire).unwrap(), answer);
+    }
+}

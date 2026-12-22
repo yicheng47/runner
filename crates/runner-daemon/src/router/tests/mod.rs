@@ -281,7 +281,6 @@ impl Fixture {
                 slot_with_role("lead", true),
                 slot_with_role("worker", false),
             ],
-            vec![],
             None,
             Arc::new(EventLog::open(dir.path()).unwrap()),
             port.clone(),
@@ -1383,7 +1382,7 @@ fn cursor_is_an_offset_not_an_event_id_and_reconstruction_skips_history() {
             None,
             "mission",
             "worker",
-            SignalType::new("ask_human"),
+            SignalType::new("ask"),
             serde_json::json!({"prompt":"first"}),
         ))
         .unwrap();
@@ -1430,7 +1429,6 @@ fn slot_restart_records_the_signal_before_notices_to_the_right_members() {
                 slot_with_role("worker", false),
                 slot_with_role("reviewer", false),
             ],
-            vec![],
             None,
             Arc::new(EventLog::open(dir.path()).unwrap()),
             port,
@@ -1476,7 +1474,7 @@ fn reconstruction_skips_malformed_lines_and_places_its_cursor_after_them() {
             None,
             "mission",
             "worker",
-            SignalType::new("ask_human"),
+            SignalType::new("ask"),
             serde_json::json!({"prompt":"continue?"}),
         ))
         .unwrap();
@@ -1485,17 +1483,17 @@ fn reconstruction_skips_malformed_lines_and_places_its_cursor_after_them() {
         .open(f.router.log.path())
         .unwrap();
     file.write_all(b"malformed middle line\n").unwrap();
-    let question = f
-        .router
+    f.router
         .log
         .append(EventDraft::signal(
             None,
             "mission",
-            "router",
-            SignalType::new("human_question"),
-            serde_json::json!({"triggered_by":ask.id,"prompt":"continue?"}),
+            "worker",
+            SignalKind::InboxRead,
+            serde_json::json!({}),
         ))
         .unwrap();
+    let question = ask;
     file.write_all(b"malformed trailing line\n").unwrap();
     let end = f.router.log.size().unwrap();
 
@@ -1515,7 +1513,7 @@ fn reconstruction_skips_malformed_lines_and_places_its_cursor_after_them() {
             None,
             "mission",
             "human",
-            SignalType::new("human_response"),
+            SignalType::new("respond"),
             serde_json::json!({"question_id":question.id,"choice":"yes"}),
         ))
         .unwrap();
@@ -1533,11 +1531,11 @@ fn reconstruction_skips_malformed_lines_and_places_its_cursor_after_them() {
 }
 
 #[test]
-fn an_unknown_human_response_warns_without_appending_a_message() {
+fn an_unknown_respond_warns_without_appending_a_message() {
     let f = Fixture::new();
     f.signal(
         "human",
-        "human_response",
+        "respond",
         serde_json::json!({"question_id":"unknown","choice":"yes"}),
     );
     let entries = f.router.log.read_from(0).unwrap();
@@ -1555,47 +1553,37 @@ fn an_unknown_human_response_warns_without_appending_a_message() {
     );
     assert_eq!(
         entries[1].event.payload["message"],
-        "human_response references unknown question_id unknown"
+        "respond references unknown question_id unknown"
     );
     assert!(f.writes().is_empty());
 }
 
 #[test]
-fn ask_human_creates_a_card_and_routes_its_response_to_the_recorded_asker() {
+fn ask_creates_a_card_and_routes_its_response_to_the_recorded_asker() {
     let f = Fixture::new();
     let ask = f.signal(
         "worker",
-        "ask_human",
+        "ask",
         serde_json::json!({"prompt":"continue?","choices":["yes","no"],"on_behalf_of":"lead"}),
     );
     let entries = f.router.log.read_from(0).unwrap();
-    assert_eq!(entries.len(), 2);
-    let card = &entries[1].event;
-    assert_eq!(card.kind, EventKind::Signal);
-    assert_eq!(card.from, "router");
-    assert_eq!(
-        card.signal_type.as_ref().map(SignalType::as_str),
-        Some("human_question")
-    );
-    assert_eq!(
-        card.payload,
-        serde_json::json!({"triggered_by":ask.id,"prompt":"continue?","choices":["yes","no"],"on_behalf_of":"lead"})
-    );
+    assert_eq!(entries.len(), 1);
+    let card = &entries[0].event;
+    assert_eq!(card.id, ask.id);
+    assert_eq!(card.signal_kind(), Some(SignalKind::Ask));
     assert_eq!(f.router.pending_ask_count(), 1);
     assert_eq!(
-        f.router.state.lock().unwrap().pending_asks[&card.id]
-            .asker
-            .as_deref(),
-        Some("worker")
+        f.router.state.lock().unwrap().pending_asks[&card.id].asker,
+        "worker"
     );
     let response = f.signal(
         "human",
-        "human_response",
+        "respond",
         serde_json::json!({"question_id":card.id,"choice":"yes"}),
     );
     let entries = f.router.log.read_from(0).unwrap();
-    assert_eq!(entries.len(), 4);
-    let answer = &entries[3].event;
+    assert_eq!(entries.len(), 3);
+    let answer = &entries[2].event;
     assert_eq!(answer.kind, EventKind::Message);
     assert_eq!(answer.from, "human");
     assert_eq!(
@@ -2153,28 +2141,67 @@ fn an_unknown_probe_or_local_input_is_unverified_and_never_gets_a_second_enter()
 }
 
 #[test]
-fn live_and_reconstructed_pending_counts_include_orphaned_cards() {
+fn live_and_reconstructed_asks_follow_membership_at_the_cursor() {
     let f = Fixture::new();
-    f.signal(
-        "worker",
-        "ask_human",
-        serde_json::json!({"prompt":"paired"}),
-    );
-    let orphan = f.signal(
-        "router",
-        "human_question",
-        serde_json::json!({"prompt":"orphan"}),
-    );
-    assert_eq!(f.router.pending_ask_count(), 2);
-    f.router.reconstruct_from_log().unwrap();
-    assert_eq!(f.router.pending_ask_count(), 2);
+    let ask = f
+        .router
+        .log
+        .append(EventDraft::signal(
+            None,
+            "mission",
+            "worker",
+            SignalKind::Ask,
+            serde_json::json!({"prompt":"before removal"}),
+        ))
+        .unwrap();
+    let cursor = f.router.log.size().unwrap();
+    f.router.remove_roster_member("worker");
+    f.router.handle_event(&ask, cursor);
     f.signal(
         "human",
-        "human_response",
-        serde_json::json!({"question_id":orphan.id,"choice":"yes"}),
+        "role_removed",
+        serde_json::json!({"handle":"worker"}),
     );
-    assert_eq!(f.router.pending_ask_count(), 1);
-    assert_eq!(pending_asks(&f.router.log.read_from(0).unwrap()).len(), 1);
+    f.signal("worker", "ask", serde_json::json!({}));
+    f.signal(
+        "worker",
+        "role_joined",
+        serde_json::json!({"handle":"unknown"}),
+    );
+    f.signal("unknown", "ask", serde_json::json!({}));
+    f.signal("new", "ask", serde_json::json!({}));
+    f.signal("human", "role_joined", serde_json::json!({"handle":"new"}));
+    let joined = f.signal("new", "ask", serde_json::json!({}));
+    for handle in ["router", "runner", "human", "system", ""] {
+        f.signal("human", "role_joined", serde_json::json!({"handle":handle}));
+        f.signal(handle, "ask", serde_json::json!({}));
+    }
+    f.signal(
+        "lead",
+        "respond",
+        serde_json::json!({"question_id":ask.id,"delivery":"inbox"}),
+    );
+    for replay in [false, true] {
+        if replay {
+            f.router.reconstruct_from_log().unwrap();
+        }
+        let state = f.router.state.lock().unwrap();
+        assert_eq!(state.pending_asks.len(), 2);
+        assert_eq!(state.pending_asks[&ask.id].asker, "worker");
+        assert_eq!(state.pending_asks[&joined.id].asker, "new");
+    }
+    let entries = f.router.log.read_from(0).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|row| row.event.signal_kind() == Some(SignalKind::MissionWarning))
+            .count(),
+        8
+    );
+    assert!(entries
+        .iter()
+        .all(|row| row.event.kind != EventKind::Message));
+    assert_eq!(pending_asks(&entries, []).len(), 2);
 }
 
 #[test]
@@ -2192,25 +2219,14 @@ fn a_replayed_ack_is_projected_before_any_notification_can_start() {
 #[test]
 fn answers_are_durable_messages_to_the_asker_with_a_unicode_safe_prompt_excerpt() {
     let f = Fixture::new();
-    f.signal(
+    let question = f.signal(
         "worker",
-        "ask_human",
+        "ask",
         serde_json::json!({"prompt":"中".repeat(90)}),
     );
-    let question = f
-        .router
-        .log
-        .read_from(0)
-        .unwrap()
-        .into_iter()
-        .find(|entry| {
-            entry.event.signal_type.as_ref().map(SignalType::as_str) == Some("human_question")
-        })
-        .unwrap()
-        .event;
     f.signal(
         "human",
-        "human_response",
+        "respond",
         serde_json::json!({"question_id":question.id,"choice":"yes","delivery":"inbox"}),
     );
     let messages = f
@@ -2246,51 +2262,11 @@ fn answers_are_durable_messages_to_the_asker_with_a_unicode_safe_prompt_excerpt(
     assert!(f.port.0.lock().unwrap().pushes.is_empty());
 }
 
-#[test]
-fn targeted_and_untargeted_human_said_use_the_stream_without_a_lead_fallback() {
-    let f = Fixture::new();
-    f.signal(
-        "human",
-        "human_said",
-        serde_json::json!({"text":"everyone"}),
-    );
-    f.signal(
-        "human",
-        "human_said",
-        serde_json::json!({"text":"only worker","target":"worker"}),
-    );
-    let entries = f.router.log.read_from(0).unwrap();
-    let messages = entries
-        .iter()
-        .filter(|entry| entry.event.kind == EventKind::Message)
-        .collect::<Vec<_>>();
-    assert_eq!(messages.len(), 2);
-    assert!(messages[0].event.recipients().is_empty());
-    assert_eq!(
-        messages[1].event.recipients().first().map(String::as_str),
-        Some("worker")
-    );
-    assert!(messages.iter().all(|entry| entry.event.from == "human"));
-    assert!(f.port.0.lock().unwrap().pushes.is_empty());
-}
-
 fn answered(payload: impl FnOnce(&str) -> serde_json::Value, recover: bool) -> String {
     let f = Fixture::new();
-    f.signal(
-        "worker",
-        "ask_human",
-        serde_json::json!({"prompt":"continue?"}),
-    );
     let question = f
-        .router
-        .log
-        .read_from(0)
-        .unwrap()
-        .last()
-        .unwrap()
-        .event
-        .id
-        .clone();
+        .signal("worker", "ask", serde_json::json!({"prompt":"continue?"}))
+        .id;
     let payload = payload(&question);
     if recover {
         f.router
@@ -2299,14 +2275,14 @@ fn answered(payload: impl FnOnce(&str) -> serde_json::Value, recover: bool) -> S
                 None,
                 "mission",
                 "human",
-                SignalType::new("human_response"),
+                SignalType::new("respond"),
                 payload,
             ))
             .unwrap();
         f.router.reconstruct_from_log().unwrap();
         f.router.reconstruct_from_log().unwrap();
     } else {
-        f.signal("human", "human_response", payload);
+        f.signal("human", "respond", payload);
     }
     let mut messages = f
         .router
@@ -2377,49 +2353,34 @@ fn an_answer_without_a_usable_note_keeps_todays_text() {
 #[test]
 fn restart_repairs_the_gap_between_a_person_signal_and_its_message_once() {
     let f = Fixture::new();
-    f.signal(
-        "worker",
-        "ask_human",
-        serde_json::json!({"prompt":"continue?"}),
-    );
-    let question = f
-        .router
-        .log
-        .read_from(0)
-        .unwrap()
-        .last()
-        .unwrap()
-        .event
-        .clone();
+    let question = f.signal("worker", "ask", serde_json::json!({"prompt":"continue?"}));
+    for choice in ["yes", "no"] {
+        f.router.log.append(EventDraft::signal(None, "mission", "human", SignalKind::Respond,
+            serde_json::json!({"question_id":question.id,"choice":choice,"note":" Friday ","delivery":"inbox"}))).unwrap();
+    }
     f.router
         .log
         .append(EventDraft::signal(
             None,
             "mission",
             "human",
-            SignalType::new("human_response"),
-            serde_json::json!({"question_id":question.id,"choice":"yes","delivery":"inbox"}),
+            SignalKind::RoleRemoved,
+            serde_json::json!({"handle":"worker"}),
         ))
         .unwrap();
-    f.router
-        .log
-        .append(EventDraft::signal(
-            None,
-            "mission",
-            "human",
-            SignalType::new("human_said"),
-            serde_json::json!({"text":"resume","delivery":"inbox"}),
-        ))
-        .unwrap();
+    f.router.remove_roster_member("worker");
     f.router.reconstruct_from_log().unwrap();
     f.router.reconstruct_from_log().unwrap();
     let entries = f.router.log.read_from(0).unwrap();
+    let messages: Vec<_> = entries
+        .iter()
+        .filter(|row| row.event.kind == EventKind::Message)
+        .collect();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].event.recipients(), &["worker"]);
     assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| entry.event.kind == EventKind::Message)
-            .count(),
-        2
+        messages[0].event.payload["text"],
+        "Answer to \"continue?\": yes — Friday"
     );
     assert_eq!(f.router.pending_ask_count(), 0);
 }
@@ -2580,7 +2541,6 @@ fn addressed_members_alone_receive_notifications_on_the_manual_clock() {
             None,
             "crew".into(),
             &handles.map(|handle| slot_with_role(handle, false)),
-            vec![],
             None,
             Arc::new(EventLog::open(dir.path()).unwrap()),
             port.clone(),
@@ -2620,38 +2580,6 @@ fn addressed_members_alone_receive_notifications_on_the_manual_clock() {
             .iter()
             .all(|(handle, bytes)| expected.contains(&handle.as_str())
                 && bytes == "[inbox] 1 new messages — run `runner msg read` to view.".as_bytes()));
-    }
-}
-
-#[test]
-fn multi_target_human_messages_keep_recipients_live_and_during_reopen_repair() {
-    let f = Fixture::new();
-    f.signal(
-        "human",
-        "human_said",
-        serde_json::json!({"text":"live","target":["lead","worker"]}),
-    );
-    f.router
-        .log
-        .append(EventDraft::signal(
-            None,
-            "mission",
-            "human",
-            "human_said",
-            serde_json::json!({"text":"repair","target":["lead","worker"],"delivery":"inbox"}),
-        ))
-        .unwrap();
-    f.router.reconstruct_from_log().unwrap();
-    f.router.reconstruct_from_log().unwrap();
-    let entries = f.router.log.read_from(0).unwrap();
-    let messages = entries
-        .iter()
-        .filter(|entry| entry.event.kind == EventKind::Message)
-        .collect::<Vec<_>>();
-    assert_eq!(messages.len(), 2);
-    for entry in messages {
-        assert_eq!(entry.event.recipients(), &["lead", "worker"]);
-        assert!(!entry.event.addresses("qa"));
     }
 }
 

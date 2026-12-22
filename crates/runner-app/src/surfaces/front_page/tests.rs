@@ -828,7 +828,7 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
             input: runner_core::protocol::mission::PostSignalInput {
                 mission_id: "mission".into(),
                 from: None,
-                signal_type: "human_response".into(),
+                signal_type: runner_core::SignalKind::Respond.as_str().into(),
                 payload: json!({"question_id":"question","choice":"yes"})
             },
         }

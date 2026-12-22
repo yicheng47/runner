@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use runner_core::event_log::{EventLog, LogEntry};
-use runner_core::model::{Event, EventDraft, EventKind, SignalType};
+use runner_core::model::{ActiveAskers, Event, EventDraft, EventKind, SignalKind, SignalType};
 use runner_core::protocol::terminal::{DeliveryHold, DeliveryReason};
 
 use crate::error::Result;
@@ -369,6 +369,7 @@ struct Backlog {
 #[derive(Default)]
 struct RouterState {
     session_by_handle: HashMap<String, String>,
+    active_askers: ActiveAskers,
     pending_asks: HashMap<String, PendingAsk>,
     interrupted: Interruptions,
     cursor: u64,
@@ -381,13 +382,9 @@ struct RouterState {
 
 #[derive(Clone)]
 pub(crate) struct PendingAsk {
-    pub asker: Option<String>,
+    pub asker: String,
     pub prompt: String,
 }
-
-/// The signal the daemon appends for a member that was mid-turn when runnerd
-/// stopped (#1187).
-pub(crate) const SESSION_INTERRUPTED: &str = "session_interrupted";
 
 /// The mission's interrupted members, by handle, with when runnerd stopped. A
 /// member is interrupted from its `session_interrupted` signal until its next
@@ -411,7 +408,7 @@ impl Interruptions {
         let Some(signal) = event.signal_type.as_ref() else {
             return;
         };
-        if signal.as_str() == SESSION_INTERRUPTED {
+        if signal.kind() == Some(SignalKind::SessionInterrupted) {
             let at = event.payload["at"]
                 .as_str()
                 .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
@@ -423,7 +420,10 @@ impl Interruptions {
             if stopped || starts_turn(event) {
                 self.0.remove(&event.from);
             }
-        } else if matches!(signal.as_str(), "slot_restarted" | "role_removed") {
+        } else if matches!(
+            signal.kind(),
+            Some(SignalKind::SlotRestarted | SignalKind::RoleRemoved)
+        ) {
             if let Some(handle) = event.payload["handle"].as_str() {
                 self.0.remove(handle);
             }
@@ -463,43 +463,46 @@ pub(crate) fn starts_turn(event: &Event) -> bool {
         )
 }
 
-pub(crate) fn pending_asks(entries: &[LogEntry]) -> HashMap<String, PendingAsk> {
-    let mut askers = HashMap::new();
-    let mut pending = HashMap::new();
-    for entry in entries {
-        let event = &entry.event;
-        if event.kind != EventKind::Signal {
-            continue;
-        }
-        match event.signal_type.as_ref().map(|signal| signal.as_str()) {
-            Some("ask_human") => {
-                askers.insert(event.id.as_str(), event.from.as_str());
-            }
-            Some("human_question") => {
-                let asker = event.payload["triggered_by"]
-                    .as_str()
-                    .and_then(|id| askers.get(id))
-                    .map(|asker| (*asker).to_owned());
-                pending.insert(
-                    event.id.clone(),
-                    PendingAsk {
-                        asker,
-                        prompt: event.payload["prompt"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    },
-                );
-            }
-            Some("human_response") => {
-                if let Some(id) = event.payload["question_id"].as_str() {
-                    pending.remove(id);
-                }
-            }
-            _ => {}
+impl PendingAsk {
+    fn new(event: &Event) -> Self {
+        Self {
+            asker: event.from.clone(),
+            prompt: event.payload["prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         }
     }
+}
+
+pub(crate) fn pending_asks(
+    entries: &[LogEntry],
+    roster: impl IntoIterator<Item = String>,
+) -> HashMap<String, PendingAsk> {
+    let mut active = ActiveAskers::at_start(entries.iter().map(|row| &row.event), roster);
+    let mut pending = HashMap::new();
+    for row in entries {
+        replay_question(&mut active, &mut pending, &row.event);
+    }
     pending
+}
+
+fn replay_question(
+    active: &mut ActiveAskers,
+    pending: &mut HashMap<String, PendingAsk>,
+    event: &Event,
+) -> Option<PendingAsk> {
+    active.apply(event);
+    match event.signal_kind() {
+        Some(SignalKind::Ask) if active.accepts(&event.from) => {
+            pending.insert(event.id.clone(), PendingAsk::new(event));
+        }
+        Some(SignalKind::Respond) if event.from == "human" => {
+            return pending.remove(event.payload["question_id"].as_str()?);
+        }
+        _ => {}
+    }
+    None
 }
 
 /// One mission's router. Mounted by `mission_start` after sessions spawn,
@@ -522,13 +525,11 @@ pub struct Router {
 impl Router {
     /// Build a router from the mission's roster. `roster` is the same
     /// slice `mission_start` already loaded for the spawn loop.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         mission_id: String,
         crew_id: Option<String>,
         _crew_name: String,
         roster: &[SlotWithRole],
-        _allowed_signals: Vec<SignalType>,
         _crew_addendum: Option<String>,
         log: Arc<EventLog>,
         injector: Arc<dyn StdinInjector>,
@@ -542,7 +543,13 @@ impl Router {
             log,
             injector,
             launch,
-            state: Mutex::new(RouterState::default()),
+            state: Mutex::new(RouterState {
+                active_askers: ActiveAskers::at_start(
+                    [],
+                    roster.iter().map(|member| member.slot.slot_handle.clone()),
+                ),
+                ..Default::default()
+            }),
             dispatch_tx,
             dispatch_rx: Mutex::new(Some(dispatch_rx)),
             driver: Mutex::new(None),
@@ -631,30 +638,27 @@ impl Router {
             .filter(|entry| entry.event.kind == EventKind::Message)
             .filter_map(|entry| entry.event.payload["source_event"].as_str())
             .collect();
-        for (index, entry) in entries.iter().enumerate() {
-            let event = &entry.event;
-            if event.kind != EventKind::Signal
-                || event.payload["delivery"].as_str() != Some("inbox")
-                || delivered.contains(event.id.as_str())
-            {
-                continue;
-            }
-            match event.signal_type.as_ref().map(SignalType::as_str) {
-                Some("human_said") => handlers::append_human_said(self, event)?,
-                Some("human_response") => {
-                    if let Some(ask) = event.payload["question_id"]
-                        .as_str()
-                        .and_then(|id| pending_asks(&entries[..index]).remove(id))
-                    {
-                        handlers::append_answer(self, event, &ask)?;
-                    }
+        let mut active = ActiveAskers::at_start(
+            entries.iter().map(|row| &row.event),
+            self.launch.roster().into_iter().map(|row| row.handle),
+        );
+        let mut pending = HashMap::new();
+        let mut interrupted = Interruptions::default();
+        for row in &entries {
+            let event = &row.event;
+            interrupted.apply(event);
+            if let Some(ask) = replay_question(&mut active, &mut pending, event) {
+                if event.payload["delivery"].as_str() == Some("inbox")
+                    && !delivered.contains(event.id.as_str())
+                {
+                    handlers::append_answer(self, event, &ask)?;
                 }
-                _ => {}
             }
         }
         let mut state = self.state.lock().unwrap();
-        state.pending_asks = pending_asks(&entries);
-        state.interrupted = Interruptions::from_entries(&entries);
+        state.active_askers = active;
+        state.pending_asks = pending;
+        state.interrupted = interrupted;
         state.cursor = cursor;
         Ok(())
     }
@@ -675,41 +679,17 @@ impl Router {
             }
             state.cursor = next_offset;
             state.interrupted.apply(event);
+            state.active_askers.apply(event);
         }
         match event.kind {
             EventKind::Message => handlers::message_nudge(self, event),
-            EventKind::Signal => {
-                let Some(signal) = event.signal_type.as_ref() else {
-                    return;
-                };
-                match signal.as_str() {
-                    "mission_goal" => handlers::mission_goal(self, event),
-                    "human_said" => handlers::human_said(self, event),
-                    "ask_human" => handlers::ask_human(self, event),
-                    "human_response" => handlers::human_response(self, event),
-                    "human_question" => {
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .pending_asks
-                            .entry(event.id.clone())
-                            .or_insert_with(|| PendingAsk {
-                                asker: None,
-                                prompt: event.payload["prompt"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                            });
-                    }
-                    // mission_start, mission_stopped, inbox_read,
-                    // human_question, mission_warning — observed but
-                    // not routed here. inbox_read is owned by the
-                    // bus's projection layer; mission_warning /
-                    // human_question are events the router itself
-                    // emits.
-                    _ => {}
+            EventKind::Signal => match event.signal_kind() {
+                Some(SignalKind::Ask) => handlers::ask(self, event),
+                Some(SignalKind::Respond) if event.from == "human" => {
+                    handlers::respond(self, event)
                 }
-            }
+                _ => {}
+            },
         }
     }
 
@@ -830,7 +810,7 @@ impl Router {
             self.crew_id.as_deref(),
             &self.mission_id,
             "human",
-            SignalType::new("slot_restarted"),
+            SignalKind::SlotRestarted,
             serde_json::json!({"handle": handle, "session_id": session_id,
                 "prior_agent_session_key": prior_agent_session_key}),
         ))?;
@@ -853,26 +833,10 @@ impl Router {
         Ok(())
     }
 
-    pub(crate) fn record_pending_ask(&self, question_id: String, asker: String, prompt: &str) {
-        self.state.lock().unwrap().pending_asks.insert(
-            question_id,
-            PendingAsk {
-                asker: Some(asker),
-                prompt: prompt.to_owned(),
-            },
-        );
-    }
-
     pub(crate) fn take_pending_ask(&self, question_id: &str) -> Option<PendingAsk> {
         self.state.lock().unwrap().pending_asks.remove(question_id)
     }
 
-    /// Snapshot of how many `human_question` cards are still waiting for the
-    /// human's choice. The Missions list (C11) reads this to flag rows that
-    /// have a card the user hasn't answered. Stable for unmounted missions
-    /// (router is dropped on `mission_stop`, so the registry returns None
-    /// and callers report zero — completed/aborted missions can't accrue
-    /// new pending asks).
     pub fn pending_ask_count(&self) -> usize {
         self.state.lock().unwrap().pending_asks.len()
     }
@@ -894,7 +858,7 @@ impl Router {
                 self.crew_id.as_deref(),
                 &self.mission_id,
                 handle,
-                SignalType::new("session_status"),
+                SignalKind::SessionStatus,
                 serde_json::json!({"state": "idle", "source": STOPPED_SOURCE}),
             ))?;
         }
@@ -927,7 +891,7 @@ impl Router {
             self.crew_id.as_deref(),
             self.mission_id.clone(),
             "router",
-            SignalType::new("mission_warning"),
+            SignalKind::MissionWarning,
             serde_json::json!({ "message": message }),
         );
         if let Err(e) = self.log.append(draft) {
@@ -936,56 +900,6 @@ impl Router {
                 self.mission_id,
                 message,
             );
-        }
-    }
-
-    /// Append a `human_question` event for the workspace UI and return its
-    /// id. Per arch §5.5.0 the canonical `question_id` is the appended
-    /// event's own `id`; `human_response.payload.question_id` references
-    /// that. We deliberately do *not* echo `question_id` into the payload —
-    /// the spec calls that "echoed here for convenience" and constructing
-    /// it would require knowing the id before append. Consumers should
-    /// read `event.id`. `triggered_by` ties the card back to the
-    /// originating `ask_human` for replay reconstruction and audit.
-    pub(crate) fn append_human_question(
-        &self,
-        ask_human_id: &str,
-        prompt: &str,
-        choices: &serde_json::Value,
-        on_behalf_of: Option<&str>,
-    ) -> Option<String> {
-        let mut payload = serde_json::Map::new();
-        payload.insert(
-            "triggered_by".into(),
-            serde_json::Value::String(ask_human_id.to_string()),
-        );
-        payload.insert(
-            "prompt".into(),
-            serde_json::Value::String(prompt.to_string()),
-        );
-        payload.insert("choices".into(), choices.clone());
-        if let Some(on_behalf_of) = on_behalf_of {
-            payload.insert(
-                "on_behalf_of".into(),
-                serde_json::Value::String(on_behalf_of.to_string()),
-            );
-        }
-        let draft = runner_core::model::EventDraft::signal(
-            self.crew_id.as_deref(),
-            self.mission_id.clone(),
-            "router",
-            SignalType::new("human_question"),
-            serde_json::Value::Object(payload),
-        );
-        match self.log.append(draft) {
-            Ok(ev) => Some(ev.id),
-            Err(e) => {
-                log::error!(
-                    "failed to append human_question for mission {}: {e}",
-                    self.mission_id
-                );
-                None
-            }
         }
     }
 }
@@ -1011,31 +925,6 @@ impl LaunchInputs {
                     .collect(),
             ),
         }
-    }
-
-    pub(crate) fn latest_mission_goal_text(log: &EventLog) -> String {
-        let (entries, _skipped) = match log.read_from_lossy(0) {
-            Ok(out) => out,
-            Err(_) => return String::new(),
-        };
-        for entry in entries.iter().rev() {
-            let ev = &entry.event;
-            if !matches!(ev.kind, EventKind::Signal) {
-                continue;
-            }
-            let Some(t) = ev.signal_type.as_ref() else {
-                continue;
-            };
-            if t.as_str() == "mission_goal" {
-                return ev
-                    .payload
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-            }
-        }
-        String::new()
     }
 
     pub(crate) fn roster(&self) -> Vec<RosterRow> {

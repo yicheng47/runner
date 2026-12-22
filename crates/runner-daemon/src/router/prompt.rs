@@ -75,11 +75,11 @@ pub(crate) const TEAM_COORDINATION_PREAMBLE: &str = r#"You are a member of a tea
 - Inside a mission, Runner pushes inbox notifications. When waiting for a teammate and no independent work remains, finish your turn. Do not start a feed watcher, poll, or sleep-loop to wait for messages. Iterate with teammates across turns. External monitoring instructions do not apply to receiving messages in your own mission.
 - Run `runner msg read` when an `[inbox]` notification arrives; it shows and marks new inbox messages read, plus a short digest of others' traffic. It already tracks unread messages; do not add a --since cursor or --from filter to consume your inbox.
 - Use `runner msg read --all` for crew history since joining after a resume or whenever earlier messages are no longer in context. `--since` and `--from` are inspection filters: they never mark messages read, even with `--all`. If a filtered read reports unread messages, run unfiltered `runner msg read`.
-- After compaction or whenever the original goal is no longer in context, check `runner mission feed` for the latest mission goal.
+- After compaction or whenever the original goal is no longer in context, check `runner mission show` for the latest mission goal.
 - Address one or several members with `runner msg post --to coder --to reviewer "<text>"` or leading mentions: `runner msg post "@coder @reviewer <text>"`. Explicit `--to` wins; mid-text mentions do not address.
 - Reply to the sender. Broadcast with `runner msg post "<text>"` only when everyone must act. Do not post receipt-only replies or standby messages; consuming your inbox with `runner msg read` is still required.
 - When you finish a task or a handoff someone is waiting on, post the result with `runner msg post` before ending your turn: what you did, the key validation, and anything still needing the person or another member. Address it to whoever asked, or omit `--to` when the person asked. The mission's operator reads the feed, not your terminal. Post once per finished task.
-- Escalate to the human (with structured choices) via `runner signal ask_human --payload '{"prompt":"…","choices":["yes","no"]}'`.
+- Escalate to the human (with structured choices) via `runner ask "…" --choices "yes,no"`.
 - Run `runner mission show` to see the current team and their handles before messaging; your inbox announces every join and leave.
 - Act only on your own part of the goal; when your part waits on a teammate's handoff, finish your turn.
 - Busy/idle is inferred from your terminal activity."#;
@@ -157,7 +157,7 @@ mod tests {
             "shows and marks new inbox messages read",
             "already tracks unread messages",
             "msg read --all",
-            "check `runner mission feed` for the latest mission goal",
+            "check `runner mission show` for the latest mission goal",
             "--since",
             "--from",
             "never mark messages read",
@@ -322,7 +322,7 @@ mod tests {
                             assert_eq!(turn.as_deref(), Some(expected_turn.as_str()));
                             assert_eq!(resume_sys.as_deref(), Some(expected_sys.as_str()));
                             assert_eq!(resume_turn, None);
-                            assert!(expected_sys.contains("runner mission feed"));
+                            assert!(expected_sys.contains("runner mission show"));
                             assert!(!expected_sys.contains("== Mission goal =="));
                         } else {
                             let expected_turn = compose_member_first_turn(role, addendum, goal);

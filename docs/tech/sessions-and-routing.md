@@ -219,7 +219,7 @@ sequenceDiagram
     participant Worker as Spawn worker
     participant PTY as PtyRuntime
     Client->>Ops: Start mission
-    Ops->>Ops: Persist mission, roster and opening events
+    Ops->>Ops: Persist mission, roster and opening event
     loop Each roster member
         Ops->>SM: Register session and prepare SpawnSpec
         SM-->>Ops: PendingMissionSpawn with session ID
@@ -236,7 +236,7 @@ sequenceDiagram
     end
 ```
 
-The first phase creates the mission, writes `roster.json`, and appends `mission_start` and `mission_goal`. A crew-based launch validates exactly one lead. A mission can also start without a crew, initially empty, and acquire members later.
+The first phase creates the mission, writes `roster.json`, and appends only `mission_start`. A crew-based launch validates exactly one lead. A mission can also start without a crew, initially empty, and acquire members later.
 
 The roster records mission-local slot identities, overrides, crew name and crew addendum. It protects a running mission from later edits to the crew's slot layout. It is not a complete copy of each role: loading it resolves referenced roles from SQLite. The session's recorded launch definition serves a different purpose, preserving effective launch inputs for ordinary resume.
 
@@ -246,7 +246,7 @@ Only after those registrations does the operation mount the bus/router and launc
 
 Failure semantics depend on the phase. Registration or bus-mount failure rolls back the registered session rows and aborts the start. Once the background launch batch is running, one failed PTY marks that session crashed; remaining members still get their launch attempts. A successful Start response therefore means registration and routing were established, not that every agent has already booted successfully.
 
-`mission_goal` is consumed when composing launch prompts through [`member_prompt_channels`](../../crates/runner-daemon/src/router/prompt.rs). The lead receives the goal; without a lead, each member's worker prompt can include it. `handlers::mission_goal` is currently a no-op: the router does not replay the goal into stdin. The adapter supplies the first-turn mechanism, normally argv, with platform/runtime fallbacks handled by the spawn layer.
+[`member_prompt_channels`](../../crates/runner-daemon/src/router/prompt.rs) composes the goal from SQLite (`missions.goal_override`) for every fresh launch, including add-role, Restart and fresh fallback on resume. Genuine conversation resumes skip Turn 1. Members use `runner mission show` to recover the goal after compaction. Historical log entries never supply the goal.
 
 ### Output and status take different paths
 
@@ -411,11 +411,11 @@ A due notice blocked by a draft or human interaction surfaces through `router/de
 
 ### Human messages and questions join the same path
 
-[`router/handlers.rs`](../../crates/runner-daemon/src/router/handlers.rs) converts coordination signals into log records:
+[`router/handlers.rs`](../../crates/runner-daemon/src/router/handlers.rs) routes questions and answers through the mission inbox.
 
-- `human_said` becomes an ordinary message from `human`, preserving resolved recipients. Untargeted text broadcasts; there is no implicit fallback to the lead.
-- `ask_human` creates a `human_question` card whose own event ID is the question ID. `triggered_by` links it to the original ask; the router records who asked.
-- `human_response` resolves that card and appends an ordinary message to the recorded asker, carrying `question_id`, `source_event`, and a short question excerpt. It then uses the same inbox/notification/ack path as any other message. `on_behalf_of` is card context; it does not replace the recorded asker as the return address.
+- Messages from `human` carry the resolved recipients. Untargeted text broadcasts.
+- `runner ask` creates one `ask` event. Its ID identifies the card and its sender must have been a member at that point in the log. Removing the member later leaves the question valid.
+- A `respond` from `human` references the `ask` ID in `question_id`. The first answer creates an inbox message for the original asker with a prompt excerpt, the choice and any non-blank note. The feed shows `choice — note` and hides that inbox copy. `on_behalf_of` does not change the return address.
 
 The lead's role is chiefly prompt and team policy here. It is not a separate transport hop through which every peer message or reply must pass. A mission without a lead uses the same addressed delivery machinery.
 
@@ -425,7 +425,7 @@ Fresh start and reopen both call `mount_mission_router`. Fresh start registers n
 
 Reconstruction folds pending human questions and sets the router's high-water byte cursor so historical signal handlers do not run again. The bus still replays the log to rebuild unread counts and read cursors. Thus old already-read traffic stays quiet, while genuinely unread messages remain eligible for a new notice when a session resumes.
 
-There is a specific repair for a daemon stopping between a person signal and its derived inbox message. New `human_said`/`human_response` signals carry `delivery: "inbox"`; their derived messages carry `source_event`. On reopen, the router finds marked signals without the matching message and appends the missing conversion. Legacy unmarked signals remain projection-only during replay. This is a targeted repair, not a promise that every handler side effect is transactionally replayed.
+On reopen the router reconstructs pending questions in log order. If a `respond` marked `delivery: "inbox"` resolved a question but the daemon stopped before appending its message, reconstruction appends the missing copy. A matching `source_event` equal to the response ID prevents a second delivery.
 
 | Boundary | Preserved | Recreated or retried |
 | --- | --- | --- |

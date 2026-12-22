@@ -11,7 +11,7 @@
 // Design notes:
 //
 //   - One bus per live mission. The watcher tails exactly one file. We mount
-//     in `mission_start` after the opening events are durable, and unmount in
+//     in `mission_start` after the opening event is durable, and unmount in
 //     `mission_stop`. Crashes during mount don't strand a watcher because the
 //     bus owns its watcher and is dropped on error.
 //
@@ -343,7 +343,7 @@ impl BusState {
         let new_offset = self.next_offset.max(max_skip_next).max(max_entry_next);
         if self.next_offset == 0 {
             for entry in &entries {
-                if membership_signal(&entry.event, "role_joined") {
+                if membership_signal(&entry.event, runner_core::SignalKind::RoleJoined) {
                     if let Some(handle) = entry.event.payload["handle"].as_str() {
                         self.handles.retain(|existing| existing != handle);
                         self.inbox.insert(
@@ -366,7 +366,7 @@ impl BusState {
                 event: event.clone(),
             });
 
-            if membership_signal(&event, "role_joined") {
+            if membership_signal(&event, runner_core::SignalKind::RoleJoined) {
                 if let Some(handle) = event.payload["handle"].as_str() {
                     if !self.handles.iter().any(|existing| existing == handle) {
                         self.handles.push(handle.to_owned());
@@ -379,14 +379,14 @@ impl BusState {
                         };
                     }
                 }
-            } else if membership_signal(&event, "role_removed") {
+            } else if membership_signal(&event, runner_core::SignalKind::RoleRemoved) {
                 if let Some(handle) = event.payload["handle"].as_str() {
                     self.handles.retain(|existing| existing != handle);
                 }
             }
 
             // inbox_read signals advance watermarks; handle them and move on.
-            // Other signals (mission_start, mission_goal, ask_lead, …) never
+            // Other signals (mission_start, ask, …) never
             // project into inboxes — per arch §2.7 the inbox is strictly
             // `kind = "message" AND from != h AND (to is empty OR contains h)`.
             if Self::is_inbox_read(&event) {
@@ -432,12 +432,7 @@ impl BusState {
     }
 
     fn is_inbox_read(event: &Event) -> bool {
-        matches!(event.kind, EventKind::Signal)
-            && event
-                .signal_type
-                .as_ref()
-                .map(|t| t.as_str() == "inbox_read")
-                .unwrap_or(false)
+        event.signal_kind() == Some(runner_core::SignalKind::InboxRead)
     }
 
     /// Process an `inbox_read` signal: bump `read_idx` for the runner that
@@ -511,13 +506,8 @@ impl BusState {
     }
 }
 
-fn membership_signal(event: &Event, signal: &str) -> bool {
-    event.kind == EventKind::Signal
-        && event.from == "human"
-        && event
-            .signal_type
-            .as_ref()
-            .is_some_and(|kind| kind.as_str() == signal)
+fn membership_signal(event: &Event, signal: runner_core::SignalKind) -> bool {
+    event.from == "human" && event.signal_kind() == Some(signal)
 }
 
 /// Process-wide registry of live buses, keyed by mission id. Mounted by
@@ -913,21 +903,17 @@ mod tests {
         // §2.7 (`kind = "message" AND (to = null OR to = h)`). Signals with
         // no `to` would otherwise show up as unread for every roster member,
         // so a brand-new mission would start with a bogus unread count from
-        // its own `mission_start` + `mission_goal` opening events.
+        // its own `mission_start` opening event.
         let dir = fresh_mission_dir();
         let log = EventLog::open(dir.path()).unwrap();
         log.append(signal("system", "mission_start", serde_json::json!({})))
             .unwrap();
+        log.append(signal("coder", "ask", serde_json::json!({ "prompt": "?" })))
+            .unwrap();
         log.append(signal(
             "human",
-            "mission_goal",
-            serde_json::json!({ "text": "ship it" }),
-        ))
-        .unwrap();
-        log.append(signal(
-            "coder",
-            "ask_lead",
-            serde_json::json!({ "question": "?" }),
+            "respond",
+            serde_json::json!({ "choice": "yes" }),
         ))
         .unwrap();
 

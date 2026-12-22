@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub type Timestamp = DateTime<Utc>;
 pub type Ulid = String;
@@ -22,9 +23,18 @@ impl SignalType {
         &self.0
     }
 
-    /// `session_status` under either its current or its pre-#632 name.
+    pub fn kind(&self) -> Option<SignalKind> {
+        SignalKind::from_name(&self.0)
+    }
+
     pub fn is_session_status(&self) -> bool {
-        KnownSignalType::from_name(&self.0) == Some(KnownSignalType::SessionStatus)
+        self.kind() == Some(SignalKind::SessionStatus)
+    }
+}
+
+impl From<SignalKind> for SignalType {
+    fn from(kind: SignalKind) -> Self {
+        Self::new(kind.as_str())
     }
 }
 
@@ -40,58 +50,107 @@ impl From<String> for SignalType {
     }
 }
 
-pub const ASK_LEAD_REMOVED_HINT: &str =
-    "message a member with `runner msg post --to <handle>`, or ask the person with `runner ask`";
-
-/// Closed set of signal types the CLI recognizes for `runner signal
-/// <type>`. The router still dispatches on `SignalType` (the open
-/// string newtype) so future user-defined types can pass through the
-/// wire envelope unchanged; this enum is just the CLI-input guardrail
-/// against typos and the source of truth for the launch-prompt's
-/// "Allowed signal types" line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum KnownSignalType {
-    MissionGoal,
-    HumanSaid,
-    AskHuman,
-    HumanQuestion,
-    HumanResponse,
+pub enum SignalKind {
+    MissionStart,
+    MissionStopped,
+    MissionReopened,
+    RoleJoined,
+    RoleRemoved,
+    SlotRestarted,
+    Ask,
+    Respond,
     SessionStatus,
+    SessionInterrupted,
     InboxRead,
+    MissionWarning,
 }
 
-impl KnownSignalType {
-    pub const ALL: &'static [KnownSignalType] = &[
-        KnownSignalType::MissionGoal,
-        KnownSignalType::HumanSaid,
-        KnownSignalType::AskHuman,
-        KnownSignalType::HumanQuestion,
-        KnownSignalType::HumanResponse,
-        KnownSignalType::SessionStatus,
-        KnownSignalType::InboxRead,
+impl SignalKind {
+    pub const ALL: &'static [Self] = &[
+        Self::MissionStart,
+        Self::MissionStopped,
+        Self::MissionReopened,
+        Self::RoleJoined,
+        Self::RoleRemoved,
+        Self::SlotRestarted,
+        Self::Ask,
+        Self::Respond,
+        Self::SessionStatus,
+        Self::SessionInterrupted,
+        Self::InboxRead,
+        Self::MissionWarning,
     ];
 
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
-            KnownSignalType::MissionGoal => "mission_goal",
-            KnownSignalType::HumanSaid => "human_said",
-            KnownSignalType::AskHuman => "ask_human",
-            KnownSignalType::HumanQuestion => "human_question",
-            KnownSignalType::HumanResponse => "human_response",
-            KnownSignalType::SessionStatus => "session_status",
-            KnownSignalType::InboxRead => "inbox_read",
+            Self::MissionStart => "mission_start",
+            Self::MissionStopped => "mission_stopped",
+            Self::MissionReopened => "mission_reopened",
+            Self::RoleJoined => "role_joined",
+            Self::RoleRemoved => "role_removed",
+            Self::SlotRestarted => "slot_restarted",
+            Self::Ask => "ask",
+            Self::Respond => "respond",
+            Self::SessionStatus => "session_status",
+            Self::SessionInterrupted => "session_interrupted",
+            Self::InboxRead => "inbox_read",
+            Self::MissionWarning => "mission_warning",
         }
     }
 
-    /// The pre-#632 name of `session_status`. Mission logs and briefs
-    /// written before the rename still carry it, so readers accept both.
-    pub const LEGACY_SESSION_STATUS: &'static str = "runner_status";
-
     pub fn from_name(s: &str) -> Option<Self> {
-        if s == Self::LEGACY_SESSION_STATUS {
-            return Some(Self::SessionStatus);
-        }
         Self::ALL.iter().copied().find(|k| k.as_str() == s)
+    }
+}
+
+pub fn is_reserved_signal_sender(handle: &str) -> bool {
+    matches!(handle, "" | "human" | "system" | "router" | "runner")
+}
+
+pub fn format_respond_text(choice: &str, note: Option<&str>) -> String {
+    match note.map(str::trim).filter(|note| !note.is_empty()) {
+        Some(note) => format!("{choice} — {note}"),
+        None => choice.to_owned(),
+    }
+}
+
+#[derive(Default)]
+pub struct ActiveAskers(HashSet<String>);
+
+impl ActiveAskers {
+    pub fn at_start<'a>(
+        events: impl IntoIterator<Item = &'a Event>,
+        roster: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut active: HashSet<_> = roster.into_iter().collect();
+        let mut joined = HashSet::new();
+        // Handles are never reused. Undo all removals before excluding later joins.
+        for event in events {
+            if let Some((kind, handle)) = event.membership_change() {
+                if kind == SignalKind::RoleJoined {
+                    joined.insert(handle);
+                } else {
+                    active.insert(handle.to_owned());
+                }
+            }
+        }
+        active.retain(|handle| !joined.contains(handle.as_str()));
+        Self(active)
+    }
+
+    pub fn apply(&mut self, event: &Event) {
+        if let Some((kind, handle)) = event.membership_change() {
+            if kind == SignalKind::RoleJoined {
+                self.0.insert(handle.to_owned());
+            } else {
+                self.0.remove(handle);
+            }
+        }
+    }
+
+    pub fn accepts(&self, handle: &str) -> bool {
+        !is_reserved_signal_sender(handle) && self.0.contains(handle)
     }
 }
 
@@ -178,6 +237,22 @@ pub struct Event {
 }
 
 impl Event {
+    pub fn signal_kind(&self) -> Option<SignalKind> {
+        if self.kind != EventKind::Signal {
+            return None;
+        }
+        self.signal_type.as_ref()?.kind()
+    }
+
+    fn membership_change(&self) -> Option<(SignalKind, &str)> {
+        match self.signal_kind()? {
+            kind @ (SignalKind::RoleJoined | SignalKind::RoleRemoved) if self.from == "human" => {
+                Some((kind, self.payload["handle"].as_str()?))
+            }
+            _ => None,
+        }
+    }
+
     pub fn recipients(&self) -> &[String] {
         self.to.as_slice()
     }
@@ -271,18 +346,43 @@ mod tests {
     }
 
     #[test]
-    fn known_signal_type_roundtrips_through_from_name() {
-        for kind in KnownSignalType::ALL {
-            assert_eq!(KnownSignalType::from_name(kind.as_str()), Some(*kind));
+    fn signal_kinds_and_unknown_envelopes() {
+        assert_eq!(SignalKind::ALL.len(), 12);
+        for &kind in SignalKind::ALL {
+            assert_eq!(SignalType::from(kind).kind(), Some(kind));
         }
-        assert_eq!(KnownSignalType::from_name("not_a_real_type"), None);
-        assert_eq!(
-            KnownSignalType::from_name("runner_status"),
-            Some(KnownSignalType::SessionStatus)
-        );
-        assert!(SignalType::new("runner_status").is_session_status());
+        for name in [
+            "mission_goal",
+            "human_said",
+            "ask_lead",
+            "runner_status",
+            "ask_human",
+            "human_question",
+            "human_response",
+            "future",
+        ] {
+            let event: Event = serde_json::from_value(serde_json::json!({
+                "id":"1", "ts": Utc::now(), "mission_id":"m", "kind":"signal", "from":"coder", "type":name
+            })).unwrap();
+            assert_eq!(event.signal_kind(), None);
+            assert_eq!(event.signal_type.unwrap().as_str(), name);
+        }
+        assert!(!SignalType::new("runner_status").is_session_status());
         assert!(SignalType::new("session_status").is_session_status());
-        assert!(!SignalType::new("ask_human").is_session_status());
+    }
+
+    #[test]
+    fn reserved_senders_and_answer_text() {
+        for handle in ["", "human", "system", "router", "runner"] {
+            assert!(is_reserved_signal_sender(handle));
+        }
+        assert!(!is_reserved_signal_sender("coder"));
+        assert_eq!(format_respond_text("yes", None), "yes");
+        assert_eq!(format_respond_text("yes", Some("  ")), "yes");
+        assert_eq!(
+            format_respond_text("yes", Some("  Friday  ")),
+            "yes — Friday"
+        );
     }
 
     #[test]

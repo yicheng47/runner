@@ -68,17 +68,19 @@ Use `mission show` to find the current handles, roles and pending questions. The
 ```sh
 runner mission show <mission-id> --json
 runner msg post --mission <mission-id> --to coder "Keep the change limited to the parser."
-runner mission answer <mission-id> <question-id> <choice>
-runner mission answer <mission-id> <question-id> <choice> --note "Only after the migration lands."
+runner mission answer <mission-id> <ask-id> <choice>
+runner mission answer <mission-id> <ask-id> <choice> --note "Only after the migration lands."
 runner mission stop <mission-id>
 runner mission archive <mission-id>
 ```
 
-`mission answer` takes a question ID that `mission show` lists as pending, or the ID of the member's `ask_human` event from the feed. Any other ID, including one for a question that has already been answered, is refused with the pending question IDs, so an answer is never dropped silently.
+Use the pending `ask` event ID from `runner mission show <mission-id>` or `runner mission feed <mission-id> --json`. Run `mission answer` outside the mission. Inside a member session it exits 2. An unknown or already answered ID is refused and Runner lists the pending IDs.
 
-Add `--note <text>`, or `--note-file <path>` (`-` reads stdin), when an answer needs a condition the choices don't carry. The member gets the choice and the note in one inbox message. A blank note is refused. The note goes to the member who asked: the app's mission feed shows only the choice.
+Add `--note <text>`, or `--note-file <path>` (`-` reads stdin), when an answer needs a condition the choices don't carry. The member gets the choice and the note in one inbox message. A blank note is refused. Everyone who can read the feed sees `choice — note`.
 
-Inside a mission, members can use `runner msg post --to reviewer "Ready for review"` and `runner msg read` without supplying a mission ID. Inside a mission, `msg post`, `signal`, and `ask` apply only to the caller's own mission; passing `--mission` for another mission is refused. Outside a mission, writes need `--mission`. An outside caller without `--as` speaks as the person; do not use `--as` to impersonate another member.
+Members use `runner msg post --to reviewer "Ready for review"`, `runner msg read` and `runner ask "Proceed?" --choices "yes,no"` in their own mission. Cross-mission writes are refused. After compaction, `runner mission show` recovers the goal. When resuming a session from before the switch to `ask` events, repeat outstanding questions with `runner ask`. Outside a mission, `runner msg post --mission <mission-id>` speaks as the person unless you supply `--as`. `runner ask --mission <mission-id> --as <handle> "Proceed?"` returns the question ID. Use only a handle you hold.
+
+Plain feed output and `--watch` hide routine status events, read receipts and inbox copies of answers, even with `--from`. Use `--all` to include them or `--types message` to see all messages. Unfiltered one-shot `--json` returns raw events. `--watch --json` keeps the default filtering and emits separate `payload.choice`, `payload.note` and `next_offset` fields.
 
 To share evidence with a local mission, repeat `--image` and `--file` in the order you want the items to appear. These examples run inside the mission.
 

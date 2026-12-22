@@ -24,6 +24,7 @@ struct FeedFollow {
 }
 
 pub(crate) struct MissionFeed {
+    pub(crate) goal: Option<String>,
     pub(crate) entries: Vec<FeedEntry>,
     pub(crate) before: Option<String>,
     pub(crate) error: Option<String>,
@@ -160,6 +161,7 @@ impl MissionFeed {
         });
         let follow_owner = follows.owner.fetch_add(1, Ordering::SeqCst) + 1;
         let mut feed = Self {
+            goal: None,
             entries: Vec::new(),
             before: None,
             error: None,
@@ -292,6 +294,7 @@ impl MissionFeed {
                         let initial = !feed.history_loaded || feed.entries.is_empty();
                         feed.catch_up_ids = None;
                         feed.history_loaded = true;
+                        feed.goal = page.goal;
                         merge_history(&mut feed.entries, page.entries, false);
                         if initial || !overlaps {
                             feed.before = page.before;
@@ -342,7 +345,9 @@ impl MissionFeed {
                 }
                 feed.older_loading = false;
                 match result {
-                    Ok(FeedPage { entries, before }) => {
+                    Ok(FeedPage {
+                        entries, before, ..
+                    }) => {
                         merge_history(&mut feed.entries, entries, true);
                         feed.before = before;
                     }

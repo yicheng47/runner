@@ -14776,10 +14776,7 @@ fn local_chat_notification_skips_remote_main_and_picks_most_recently_focused_loc
 fn mission_notifications_skip_active_remote_window_and_use_most_recently_focused_local_window() {
     use crate::surfaces::mission_workspace::MissionTab;
     use gpui::SystemNotificationResponse;
-    use runner_core::protocol::{
-        mission::MissionActivityState,
-        model::{Event, EventKind, SignalType},
-    };
+    use runner_core::protocol::mission::MissionActivityState;
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
@@ -14898,31 +14895,25 @@ fn mission_notifications_skip_active_remote_window_and_use_most_recently_focused
         "remote-active",
         Some(remote_ts),
     );
+    let ask = store.read_with(&cx, |store, _| {
+        crate::notifications::logged_question(&store.test_core, "agent")
+    });
+    let tag = format!("question:{}", ask.id);
     fake.emit(
         "event/appended",
         serde_json::json!({
             "mission_id": "test-mission",
-            "event": Event {
-                id: "q-remote".into(),
-                ts: chrono::Utc::now(),
-                crew_id: Some("test-crew".into()),
-                mission_id: "test-mission".into(),
-                kind: EventKind::Signal,
-                from: "app".into(),
-                to: Default::default(),
-                signal_type: Some(SignalType::new("human_question")),
-                payload: serde_json::json!({"prompt": "Ship?"}),
-            },
+            "event":ask,
             "next_offset": 1
         }),
     );
     wait_app(&mut cx, "question notification delivered", |cx| {
         cx.delivered_system_notifications()
             .iter()
-            .any(|notice| notice.tag == "question:q-remote")
+            .any(|notice| notice.tag.as_ref() == tag)
     });
     cx.simulate_system_notification_response(SystemNotificationResponse {
-        tag: "question:q-remote".into(),
+        tag: tag.into(),
         action_id: None,
     });
     wait_app(

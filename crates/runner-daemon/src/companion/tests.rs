@@ -184,6 +184,7 @@ impl Core for Fake {
             gate.recv().unwrap();
         }
         Ok(FeedPage {
+            goal: None,
             entries: vec![],
             before: Some(request.id.to_string()),
         })

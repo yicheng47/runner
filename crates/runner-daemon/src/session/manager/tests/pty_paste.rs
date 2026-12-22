@@ -406,7 +406,6 @@ fn pty_paste_holds_queued_mission_delivery_until_non_tui_fallback_finishes() {
         Some(crew.id.clone()),
         crew.name,
         &roster,
-        crate::ops::mission::all_known_signals(),
         crew.system_prompt_addendum,
         Arc::clone(&log),
         mgr.clone(),

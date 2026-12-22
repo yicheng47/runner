@@ -10,6 +10,7 @@ use crate::env::{BusContext, MissionEnv};
 use crate::msg as bus;
 use crate::{env, help, output, signal};
 use clap::Parser;
+use runner_core::SignalKind;
 #[cfg(test)]
 use std::path::PathBuf;
 
@@ -266,26 +267,13 @@ fn run_local(cli: &Cli, context: &BusContext) -> Option<i32> {
         } if same_mission(target.as_deref(), mission) => {
             Some(bus::read(mission, *all, since.as_deref(), from.as_deref()))
         }
-        Command::Signal {
-            r#type,
-            payload,
-            mission: target,
-            from,
-        } if same_mission(target.as_deref(), mission) => {
-            if from.is_some() {
-                eprintln!("runner signal: --as is only valid outside the caller's mission");
-                Some(2)
-            } else {
-                Some(signal::run(mission, r#type, payload.as_deref()))
-            }
-        }
         Command::Ask(args) if same_mission(args.mission.as_deref(), mission) => {
             if args.from.is_some() {
                 eprintln!("runner ask: --as is only valid outside the caller's mission");
                 return Some(2);
             }
-            match ask_signal(args) {
-                Ok((kind, payload)) => Some(signal::append(mission, kind, payload)),
+            match ask_payload(args) {
+                Ok(payload) => Some(signal::append(mission, payload)),
                 Err(error) => {
                     eprintln!("{}", error.message);
                     Some(error.code)
@@ -315,13 +303,6 @@ fn cross_mission_write<'a>(
         } => (
             "runner msg post",
             "posting to another mission isn't allowed",
-            target.as_deref(),
-        ),
-        Command::Signal {
-            mission: target, ..
-        } => (
-            "runner signal",
-            "signaling another mission isn't allowed",
             target.as_deref(),
         ),
         Command::Ask(args) => (
@@ -376,6 +357,11 @@ fn validate_remote_with(
         ));
     }
     match &cli.command {
+        Command::Mission {
+            command: MissionCommand::Answer { .. },
+        } if matches!(context, BusContext::Mission(_)) => Err(CliError::usage(
+            "runner mission answer is for the person; ask the person to answer",
+        )),
         Command::Mission {
             command: MissionCommand::AddRole { target, .. },
         } => {
@@ -463,36 +449,13 @@ fn validate_remote_with(
         } if mission.is_none() && matches!(context, BusContext::OffBus) => Err(CliError::usage(
             "runner: --mission is required outside a mission",
         )),
-        Command::Signal {
-            r#type,
-            payload,
-            mission,
-            ..
-        } => {
-            if r#type == "ask_lead" {
-                return Err(CliError::usage(runner_core::model::ASK_LEAD_REMOVED_HINT));
-            }
-            if runner_core::model::KnownSignalType::from_name(r#type).is_none() {
-                return Err(CliError::usage(format!(
-                    "runner signal: unknown type {:?}",
-                    r#type
-                )));
-            }
-            signal::parse_payload(payload.as_deref()).map_err(CliError::usage)?;
-            if mission.is_none() && matches!(context, BusContext::OffBus) {
-                return Err(CliError::usage(
-                    "runner: --mission is required outside a mission",
-                ));
-            }
-            Ok(())
-        }
         Command::Msg {
             command: MsgCommand::Read { .. },
         } => Err(CliError::usage(
             "runner msg read is available only inside a mission; use runner mission feed <mission>",
         )),
         Command::Ask(args) => {
-            ask_signal(args)?;
+            ask_payload(args)?;
             if args.mission.is_none() && matches!(context, BusContext::OffBus) {
                 return Err(CliError::usage(
                     "runner ask: --mission is required outside a mission",
@@ -661,21 +624,6 @@ async fn run_connected(
         Command::Chat { command } => run_chat(client, command).await,
         Command::Session { command } => run_session(client, command, context, session).await,
         Command::Msg { command } => run_msg(client, command, context).await,
-        Command::Signal {
-            r#type,
-            payload,
-            mission,
-            from,
-        } => {
-            let mission_id = resolve_scoped_mission(client, mission.as_deref(), context).await?;
-            let payload = signal::parse_payload(payload.as_deref()).map_err(CliError::usage)?;
-            call(
-                client,
-                "mission_signal",
-                mission_signal_args(&mission_id, r#type, payload, from.as_deref()),
-            )
-            .await
-        }
         Command::Ask(args) => run_ask(client, args, context).await,
         Command::Call { tool, arguments } => {
             call(

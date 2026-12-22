@@ -510,8 +510,8 @@ async fn missions_feed_pages_follows_answers_and_posts_cross_the_real_host_adapt
         .append(runner_core::model::EventDraft::signal(
             Some("crew"),
             &mission,
-            "human",
-            "human_question",
+            "coder",
+            "ask",
             json!({"prompt":"Proceed?","choices":["yes","no"],"on_behalf_of":"coder"}),
         ))
         .unwrap();
@@ -892,7 +892,7 @@ async fn feed_filters_noise_before_paging_and_advances_past_noise_only_tails() {
             .unwrap()
             .id,
         );
-        for signal in ["session_status", "runner_status", "inbox_read", "ask_human"] {
+        for signal in ["session_status", "inbox_read"] {
             log.append(runner_core::model::EventDraft::signal(
                 Some("crew"),
                 &mission,
@@ -920,7 +920,7 @@ async fn feed_filters_noise_before_paging_and_advances_past_noise_only_tails() {
     let cursor = backend.feed_cursor(&mission).unwrap();
     let mut events = host.fixture.client.0.events.subscribe();
     host.ok(json!({"type":"follow","mission":mission})).await;
-    for signal in ["session_status", "runner_status", "inbox_read", "ask_human"] {
+    for signal in ["session_status", "inbox_read"] {
         log.append(runner_core::model::EventDraft::signal(
             Some("crew"),
             &mission,

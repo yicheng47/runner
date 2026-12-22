@@ -25,9 +25,7 @@ pub struct StartMissionInput {
     #[serde(default)]
     pub project_id: Option<String>,
     pub title: String,
-    /// The mission's goal. When `None` the mission starts with an empty-goal
-    /// event (valid — the human may post a `human_said` signal later instead
-    /// of setting a goal up front).
+    /// Optional goal stored on the mission and included in fresh first turns.
     #[serde(default)]
     pub goal_override: Option<String>,
     /// Working directory exposed to every session as `$MISSION_CWD`.
@@ -191,8 +189,8 @@ pub enum MissionActivityState {
 /// One row in the Missions page list — the mission's own fields denormalized
 /// with the crew name and the pending-ask count. The count comes from the
 /// live `RouterRegistry` when the mission is mounted; otherwise it's
-/// reconstructed from the event log (unmatched `human_question` /
-/// `human_response` pairs) so post-restart and terminal-status missions
+/// reconstructed from the event log (unmatched `ask` /
+/// `respond` pairs) so post-restart and terminal-status missions
 /// still surface unanswered cards.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MissionSummary {
@@ -231,8 +229,7 @@ pub struct PostSignalInput {
     /// Omit for the person at the app; otherwise a mission roster handle.
     #[serde(default)]
     pub from: Option<String>,
-    /// Signal type. Human-originated calls keep the workspace whitelist;
-    /// roster handles may emit any known type except person/app-only types.
+    /// Roster members may ask, and the person may respond.
     pub signal_type: String,
     /// Free-form JSON object carried with the signal. Annotated so schemars
     /// emits a schema with an explicit `type`; a bare `serde_json::Value`

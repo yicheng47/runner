@@ -2,7 +2,7 @@ use crate::error::Result;
 use crate::model::SessionStatus;
 use crate::ops::{mission, session};
 use runner_core::event_log::{self, LogEntry, SkipReport};
-use runner_core::model::EventKind::Signal;
+use runner_core::model::{ActiveAskers, SignalKind};
 use runner_core::protocol::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,39 +20,19 @@ struct EventProjection {
 }
 
 impl EventProjection {
-    fn from_entries(entries: &[LogEntry]) -> Self {
+    fn from_entries(entries: &[LogEntry], handles: impl IntoIterator<Item = String>) -> Self {
         let mut projection = Self::default();
-        let mut ask_human_asker: HashMap<String, String> = HashMap::new();
-
+        let mut active = ActiveAskers::at_start(entries.iter().map(|row| &row.event), handles);
         for entry in entries {
             let event = &entry.event;
-            if !matches!(event.kind, Signal) {
-                continue;
-            }
-            let Some(signal_type) = event.signal_type.as_ref() else {
-                continue;
-            };
-            match signal_type.as_str() {
-                "ask_human" => {
-                    ask_human_asker.insert(event.id.clone(), event.from.clone());
-                }
-                "human_question" => {
-                    let triggered_by = event.payload.get("triggered_by").and_then(|v| v.as_str());
-                    let asker = triggered_by
-                        .and_then(|ask_id| ask_human_asker.remove(ask_id))
-                        .or_else(|| {
-                            event
-                                .payload
-                                .get("on_behalf_of")
-                                .and_then(|v| v.as_str())
-                                .map(ToOwned::to_owned)
-                        })
-                        .unwrap_or_else(|| event.from.clone());
+            active.apply(event);
+            match event.signal_kind() {
+                Some(SignalKind::Ask) if active.accepts(&event.from) => {
                     projection.pending_asks.insert(
                         event.id.clone(),
                         PendingAskSnapshot {
                             question_id: event.id.clone(),
-                            asker,
+                            asker: event.from.clone(),
                             prompt: event
                                 .payload
                                 .get("prompt")
@@ -70,14 +50,14 @@ impl EventProjection {
                         },
                     );
                 }
-                "human_response" => {
+                Some(SignalKind::Respond) if event.from == "human" => {
                     if let Some(question_id) =
                         event.payload.get("question_id").and_then(|v| v.as_str())
                     {
                         projection.pending_asks.remove(question_id);
                     }
                 }
-                "session_status" | "runner_status" => {
+                Some(SignalKind::SessionStatus) => {
                     if let Some(state) = event.payload.get("state").and_then(|v| v.as_str()) {
                         if matches!(state, "busy" | "idle") {
                             projection.latest_session_status_by_handle.insert(
@@ -96,7 +76,7 @@ impl EventProjection {
                         }
                     }
                 }
-                "mission_warning" => {
+                Some(SignalKind::MissionWarning) => {
                     projection.recent_warnings.push(MissionWarningSnapshot {
                         event_id: event.id.clone(),
                         ts: event.ts,
@@ -112,7 +92,7 @@ impl EventProjection {
                         projection.recent_warnings.remove(0);
                     }
                 }
-                "role_removed" if event.from == "human" => {
+                Some(SignalKind::RoleRemoved) if event.from == "human" => {
                     if let Some(handle) = event.payload.get("handle").and_then(|v| v.as_str()) {
                         projection.removed_handles.insert(handle.to_owned());
                     }
@@ -306,14 +286,19 @@ struct DerivedLogStatus {
 }
 
 impl DerivedLogStatus {
-    fn from_read(entries: &[LogEntry], skipped: &[SkipReport]) -> Self {
-        let projection = EventProjection::from_entries(entries);
+    fn from_read(
+        entries: &[LogEntry],
+        skipped: &[SkipReport],
+        roster: Vec<crate::model::SlotWithRole>,
+    ) -> Self {
+        let projection = EventProjection::from_entries(
+            entries,
+            roster.into_iter().map(|member| member.slot.slot_handle),
+        );
         let interruptions = crate::router::Interruptions::from_entries(entries);
         let mut latest_interrupted_id: HashMap<String, String> = HashMap::new();
         for entry in entries {
-            if entry.event.signal_type.as_ref().map(|ty| ty.as_str())
-                == Some(crate::router::SESSION_INTERRUPTED)
-            {
+            if entry.event.signal_kind() == Some(SignalKind::SessionInterrupted) {
                 latest_interrupted_id.insert(entry.event.from.clone(), entry.event.id.clone());
             }
         }
@@ -327,13 +312,7 @@ impl DerivedLogStatus {
         let last_event_offset = entries.last().map(|entry| entry.next_offset);
         let started_by = entries
             .iter()
-            .find(|entry| {
-                entry
-                    .event
-                    .signal_type
-                    .as_ref()
-                    .is_some_and(|ty| ty.as_str() == "mission_start")
-            })
+            .find(|entry| entry.event.signal_kind() == Some(SignalKind::MissionStart))
             .and_then(|entry| entry.event.payload.get("started_by"))
             .and_then(|starter| serde_json::from_value(starter.clone()).ok());
         Self {
@@ -350,7 +329,7 @@ impl DerivedLogStatus {
 #[derive(Clone)]
 struct CachedMissionLog {
     events_path: PathBuf,
-    stamp: LogStamp,
+    stamp: (LogStamp, LogStamp),
     generation: u64,
     data: Arc<DerivedLogStatus>,
 }
@@ -530,7 +509,8 @@ pub fn mission_status(state: &crate::AppCore, id: &str) -> Result<MissionStatusS
     let log = event_log::EventLog::open(&mission_dir)?;
     let (entries, skipped) = log.read_from_lossy(0)?;
     drop(log);
-    let derived = DerivedLogStatus::from_read(&entries, &skipped);
+    let derived =
+        DerivedLogStatus::from_read(&entries, &skipped, mission::mission_roster(state, id)?);
     Ok(build_mission_status(
         state, mission, crew, sessions, &derived,
     ))
@@ -564,7 +544,8 @@ fn mission_status_cached_inner(
     let mission_dir =
         event_log::mission_dir(&state.app_data_dir, mission.crew_id.as_deref(), &mission.id);
     let events_path = mission_dir.join(event_log::EVENTS_FILENAME);
-    let stamp_before = LogStamp::of(&events_path);
+    let stamp = || LogStamp::of(&events_path).zip(LogStamp::of(&mission_dir.join("roster.json")));
+    let stamp_before = stamp();
     if mission.archived_at.is_none() {
         if let Some(stamp) = &stamp_before {
             let cached = {
@@ -594,7 +575,11 @@ fn mission_status_cached_inner(
         drop(log);
         #[cfg(test)]
         cache.maybe_run_after_read_hook(&mission.id, &events_path);
-        Ok(DerivedLogStatus::from_read(&entries, &skipped))
+        Ok(DerivedLogStatus::from_read(
+            &entries,
+            &skipped,
+            mission::mission_roster(state, id)?,
+        ))
     })();
     let derived = match read_result {
         Ok(derived) => Arc::new(derived),
@@ -603,7 +588,7 @@ fn mission_status_cached_inner(
             return Err(err);
         }
     };
-    let stamp_after = LogStamp::of(&events_path);
+    let stamp_after = stamp();
     {
         let mut guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry_is_newer = guard
@@ -663,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn event_projection_reads_legacy_runner_status_rows() {
+    fn event_projection_ignores_legacy_runner_status_rows() {
         let dir = tempfile::tempdir().unwrap();
         let log = EventLog::open(dir.path()).unwrap();
         log.append(signal(
@@ -686,13 +671,13 @@ mod tests {
         .unwrap();
         let (entries, _) = log.read_from_lossy(0).unwrap();
 
-        let projection = EventProjection::from_entries(&entries);
+        let projection = EventProjection::from_entries(&entries, ["reviewer".into()]);
 
         let coder = &projection.latest_session_status_by_handle["coder"];
         assert_eq!(coder.state, "idle");
-        let reviewer = &projection.latest_session_status_by_handle["reviewer"];
-        assert_eq!(reviewer.state, "busy");
-        assert_eq!(reviewer.source.as_deref(), Some("forwarder"));
+        assert!(!projection
+            .latest_session_status_by_handle
+            .contains_key("reviewer"));
     }
 
     #[test]
@@ -711,19 +696,11 @@ mod tests {
             serde_json::json!({ "state": "idle" }),
         ))
         .unwrap();
-        let ask = log
-            .append(signal(
-                "reviewer",
-                "ask_human",
-                serde_json::json!({ "prompt": "ship?" }),
-            ))
-            .unwrap();
         let question = log
             .append(signal(
-                "router",
-                "human_question",
+                "reviewer",
+                "ask",
                 serde_json::json!({
-                    "triggered_by": ask.id,
                     "prompt": "ship?",
                     "choices": ["yes", "no"],
                     "on_behalf_of": "reviewer"
@@ -738,7 +715,7 @@ mod tests {
         .unwrap();
         let (entries, _) = log.read_from_lossy(0).unwrap();
 
-        let projection = EventProjection::from_entries(&entries);
+        let projection = EventProjection::from_entries(&entries, ["reviewer".into()]);
 
         assert_eq!(
             projection
@@ -763,25 +740,22 @@ mod tests {
     fn event_projection_removes_answered_pending_asks() {
         let dir = tempfile::tempdir().unwrap();
         let log = EventLog::open(dir.path()).unwrap();
-        let ask = log
-            .append(signal("reviewer", "ask_human", serde_json::json!({})))
-            .unwrap();
         let question = log
             .append(signal(
-                "router",
-                "human_question",
-                serde_json::json!({ "triggered_by": ask.id, "prompt": "ship?" }),
+                "reviewer",
+                "ask",
+                serde_json::json!({ "prompt": "ship?" }),
             ))
             .unwrap();
         log.append(signal(
             "human",
-            "human_response",
+            "respond",
             serde_json::json!({ "question_id": question.id, "choice": "yes" }),
         ))
         .unwrap();
         let (entries, _) = log.read_from_lossy(0).unwrap();
 
-        let projection = EventProjection::from_entries(&entries);
+        let projection = EventProjection::from_entries(&entries, ["reviewer".into()]);
 
         assert!(projection.pending_asks.is_empty());
     }
@@ -970,7 +944,7 @@ mod tests {
         .unwrap();
         let (entries, _) = log.read_from_lossy(0).unwrap();
 
-        let projection = EventProjection::from_entries(&entries);
+        let projection = EventProjection::from_entries(&entries, ["reviewer".into()]);
 
         assert_eq!(
             projection.removed_handles.into_iter().collect::<Vec<_>>(),

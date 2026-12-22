@@ -20,9 +20,7 @@ use crate::error::Result;
 // Layer 2 of the system-prompt stack (#54). Spliced between
 // platform preamble and role persona on mission spawns only.
 // No backfill; seeded Build squad rows stay NULL.
-// 0006: drops `crews.signal_types`. CLI validation is now enum-based
-// in runner-core (`KnownSignalType`); the per-crew column + sidecar
-// they used to feed no longer have a consumer. See feature 20.
+// 0006: drops `crews.signal_types`. Built-in signal kinds live in runner-core.
 // 0007: makes direct-chat `sessions.runner_id` nullable and adds
 // `agent_runtime` / `agent_command` so runtime-only chats can resume
 // without a persisted role template (#195).

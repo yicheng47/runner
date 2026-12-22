@@ -277,7 +277,7 @@ pub(super) async fn run_mission(
             call(
                 client,
                 "mission_signal",
-                mission_signal_args(&mission_id, "human_response", payload, None),
+                mission_signal_args(&mission_id, SignalKind::Respond, payload, None),
             )
             .await
         }

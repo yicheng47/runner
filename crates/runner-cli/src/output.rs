@@ -623,6 +623,14 @@ fn render_mission_show(value: &Value) -> Vec<String> {
         ("LINKED TO", Some(&linked)),
     ]);
 
+    if let Some(goal) = mission["goal_override"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+    {
+        lines.push(String::new());
+        lines.push("GOAL".to_owned());
+        lines.extend(goal.lines().map(str::to_owned));
+    }
     let latest = value
         .get("latest_session_status_by_handle")
         .and_then(Value::as_object);
@@ -832,6 +840,19 @@ fn event_text(event: &Value) -> String {
         return format!("{body}{}", attachment_summary(payload))
             .trim()
             .to_owned();
+    }
+    if event["kind"] == "signal"
+        && event["from"] == "human"
+        && event["type"]
+            .as_str()
+            .and_then(runner_core::SignalKind::from_name)
+            == Some(runner_core::SignalKind::Respond)
+    {
+        let text = runner_core::model::format_respond_text(
+            payload["choice"].as_str().unwrap_or_default(),
+            payload["note"].as_str(),
+        );
+        return clean_and_truncate(&text, 72);
     }
     for key in ["text", "message", "prompt", "question", "choice", "note"] {
         if let Some(value) = payload.get(key) {
@@ -1576,27 +1597,38 @@ mod tests {
     }
 
     #[test]
-    fn a_noted_answer_previews_its_choice_in_the_feed() {
+    fn a_noted_answer_shows_choice_and_note_in_plain_and_watch_feeds() {
         let feed = json!({
             "events": [
-                {"event": {"id": "1", "ts": "2026-09-18T10:20:30Z", "kind": "signal", "from": "human", "to": null, "type": "human_response", "payload": {"question_id": "q", "choice": "yes", "note": "Only on Friday"}}}
+                {"next_offset":42, "event": {"id": "1", "ts": "2026-09-18T10:20:30Z", "kind": "signal", "from": "human", "to": null, "type": "respond", "payload": {"question_id": "q", "choice": "yes", "note": "Only on Friday"}}}
             ],
             "skipped": [], "next_offset": 42
         });
         assert_eq!(
             render_default(View::MissionFeed, &feed),
             [
-                "10:20:30  human -> all  human_response  yes",
+                "10:20:30  human -> all  respond  yes — Only on Friday",
                 "next_offset  42",
             ]
         );
+        let mut output = Vec::new();
+        write_feed_events(&feed, false, false, &mut output).unwrap();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("yes — Only on Friday"));
+        let mut output = Vec::new();
+        write_feed_events(&feed, true, false, &mut output).unwrap();
+        let row: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(row["payload"]["choice"], "yes");
+        assert_eq!(row["payload"]["note"], "Only on Friday");
+        assert_eq!(row["next_offset"], 42);
     }
 
     #[test]
     fn feed_and_session_views_are_one_line_per_row() {
         let feed = json!({
             "events": [
-                {"event": {"id": "2", "ts": "2026-09-18T10:20:31Z", "kind": "signal", "from": "coder", "to": null, "type": "ask_lead", "payload": {"question": "Ship\nnow?"}}},
+                {"event": {"id": "2", "ts": "2026-09-18T10:20:31Z", "kind": "signal", "from": "coder", "to": null, "type": "ask", "payload": {"question": "Ship\nnow?"}}},
                 {"event": {"id": "1", "ts": "2026-09-18T10:20:30Z", "kind": "message", "from": "human", "to": "coder", "payload": {"text": "go\nnow"}}}
             ],
             "skipped": [], "next_offset": 42
@@ -1605,7 +1637,7 @@ mod tests {
             render_default(View::MissionFeed, &feed),
             [
                 "10:20:30  human -> coder  message  go now",
-                "10:20:31  coder -> all  ask_lead  Ship now?",
+                "10:20:31  coder -> all  ask  Ship now?",
                 "next_offset  42",
             ]
         );
@@ -1668,7 +1700,7 @@ mod tests {
     fn follow_json_lines_carry_their_own_resume_offset() {
         let feed = json!({
             "events": [
-                {"next_offset": 20, "event": {"id": "2", "ts": "2026-09-18T10:20:31Z", "kind": "signal", "from": "coder", "type": "ask_lead", "payload": {}}},
+                {"next_offset": 20, "event": {"id": "2", "ts": "2026-09-18T10:20:31Z", "kind": "signal", "from": "coder", "type": "ask", "payload": {}}},
                 {"next_offset": 10, "event": {"id": "1", "ts": "2026-09-18T10:20:30Z", "kind": "message", "from": "human", "payload": {"text": "go"}}}
             ],
             "next_offset": 20
@@ -2085,5 +2117,19 @@ mod role_change_tests {
                 "bytes_written": 12
             })
         );
+    }
+    #[test]
+    fn mission_show_and_wait_only_print_nonblank_goals() {
+        for goal in [None, Some(" \n "), Some("one\ntwo")] {
+            let lines = render_mission_show(&serde_json::json!({"mission":{"goal_override":goal}}));
+            assert_eq!(
+                lines.join("\n").contains("\nGOAL\none\ntwo"),
+                goal == Some("one\ntwo")
+            );
+            assert_eq!(
+                lines.iter().any(|line| line == "GOAL"),
+                goal == Some("one\ntwo")
+            );
+        }
     }
 }

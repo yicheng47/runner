@@ -4,7 +4,7 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use runner_core::model::{EventDraft, SignalType};
+use runner_core::model::{EventDraft, SignalKind};
 use runner_terminal::delivery_probe::{InputProbe, ProbeState};
 
 use super::{
@@ -494,7 +494,7 @@ impl Dispatcher {
                             router.crew_id.as_deref(),
                             &router.mission_id,
                             handle,
-                            SignalType::new("session_status"),
+                            SignalKind::SessionStatus,
                             serde_json::json!({"state":"busy"}),
                         );
                         if let Err(error) = router

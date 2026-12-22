@@ -37,6 +37,7 @@ use runner_core::protocol::model::{
     Event, EventKind, Mission, MissionStatus, SessionStatus, SlotWithRole,
 };
 use runner_core::protocol::session::SessionRow;
+use runner_core::SignalKind;
 
 use super::front_page::client::is_concurrent_resume_error;
 use super::*;
@@ -128,16 +129,12 @@ fn mission_slot_actions_available(
 }
 
 fn mission_divider_label(event: &Event) -> String {
-    let kind = event
-        .signal_type
-        .as_ref()
-        .map(|kind| kind.as_str())
-        .unwrap_or_default();
+    let kind = event.signal_kind();
     let time = format_event_time(event);
     match kind {
-        "role_joined" | "role_removed" => {
+        Some(SignalKind::RoleJoined | SignalKind::RoleRemoved) => {
             let handle = event.payload["handle"].as_str().unwrap_or_default();
-            let (verb, action) = if kind == "role_joined" {
+            let (verb, action) = if kind == Some(SignalKind::RoleJoined) {
                 (
                     crate::i18n::text("word.joined"),
                     crate::i18n::text("word.added"),
@@ -158,10 +155,10 @@ fn mission_divider_label(event: &Event) -> String {
                 ],
             )
         }
-        "mission_reopened" => {
+        Some(SignalKind::MissionReopened) => {
             crate::i18n::tf("format.mission_reopened", &[("time", time.to_string())])
         }
-        "mission_stopped" => {
+        Some(SignalKind::MissionStopped) => {
             crate::i18n::tf("format.mission_stopped", &[("time", (time).to_string())])
         }
         _ => crate::i18n::tf("format.mission_started", &[("time", (time).to_string())]),
@@ -346,9 +343,7 @@ fn mission_signal_body(event: &Event) -> String {
 fn mission_signal_author(event: &Event) -> (&str, String) {
     match event.from.as_str() {
         "router" | "runner" => ("system", "system".into()),
-        "human"
-            if event.signal_type.as_ref().map(|kind| kind.as_str()) == Some("slot_restarted") =>
-        {
+        "human" if event.signal_kind() == Some(SignalKind::SlotRestarted) => {
             ("human", "you".into())
         }
         author => (author, format!("@{author}")),
@@ -356,7 +351,7 @@ fn mission_signal_author(event: &Event) -> (&str, String) {
 }
 
 fn slot_restart_signal_summary(event: &Event) -> Option<String> {
-    (event.signal_type.as_ref().map(|kind| kind.as_str()) == Some("slot_restarted")).then(|| {
+    (event.signal_kind() == Some(SignalKind::SlotRestarted)).then(|| {
         crate::i18n::tf(
             "format.signal_slot_restarted_fresh_conversation_brief_re_sent",
             &[(
@@ -452,7 +447,6 @@ pub(crate) struct MissionWorkspace {
     event_ids: HashSet<String>,
     session_statuses: BTreeMap<String, SessionActivityState>,
     session_observations: BTreeMap<String, runner_core::protocol::status::AgentStatus>,
-    goal: Option<String>,
     feed_blocks: Vec<FeedBlock>,
     feed_rows: Vec<FeedRow>,
     feed_block_starts: Vec<usize>,
@@ -610,10 +604,7 @@ fn mission_tab(
 fn mission_permission_mode_label(events: &[Event]) -> Option<String> {
     events
         .iter()
-        .find(|event| {
-            event.kind == EventKind::Signal
-                && event.signal_type.as_ref().map(|kind| kind.as_str()) == Some("mission_start")
-        })
+        .find(|event| event.signal_kind() == Some(SignalKind::MissionStart))
         .and_then(|event| event.payload.get("permission_mode"))
         .and_then(serde_json::Value::as_str)
         .map(|mode| match mode {

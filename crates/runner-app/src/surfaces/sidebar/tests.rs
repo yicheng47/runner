@@ -1753,11 +1753,9 @@ fn mission_refresh_filters_appended_signals() {
         "mission_start",
         "mission_stopped",
         "mission_reopened",
-        "ask_human",
-        "human_question",
-        "human_response",
+        "ask",
+        "respond",
         "session_status",
-        "runner_status",
     ] {
         assert_eq!(
             StoreRefreshKind::for_event(&appended_event(signal)),

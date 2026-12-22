@@ -152,6 +152,26 @@ fn worker_restart_reuses_row_replaces_claude_key_and_delivers_first_turn_once() 
 }
 
 #[test]
+fn restart_ignores_historical_goal_when_database_goal_is_null() {
+    let (pool, app_data, id) = slot_respawn_fixture("claude-code", true);
+    pool.get()
+        .unwrap()
+        .execute("UPDATE missions SET goal_override = NULL", [])
+        .unwrap();
+    let fake = fake_runtime();
+    let mgr = mgr_with_fake(None, fake.clone());
+    mgr.restart(&id, None, None, app_data.path(), pool.clone(), capture())
+        .unwrap();
+    let spec = fake.last_spawn_spec().unwrap();
+    assert_eq!(
+        spec.args.last().unwrap(),
+        router::prompt::NATIVE_EMPTY_GOAL_KICKOFF
+    );
+    mgr.kill(&id).unwrap();
+    wait_for_session_exit(&mgr, &pool, &id);
+}
+
+#[test]
 fn legacy_slot_restart_and_missing_conversation_resume_deliver_member_prompt() {
     for fresh in [true, false] {
         let (pool, app_data, id) = slot_respawn_fixture("claude-code", true);
@@ -461,7 +481,6 @@ fn restart_notification_failure_warns_without_failing_the_completed_restart() {
         Some(crew.id),
         crew.name,
         &roster,
-        crate::ops::mission::all_known_signals(),
         crew.system_prompt_addendum,
         log.clone(),
         mgr.clone(),

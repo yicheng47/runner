@@ -1,7 +1,7 @@
 // Monotonic ULID generation, safe across processes when rebased from disk.
 //
 // The in-process mutex here gives thread-safe monotonicity. But arch §7.1.1 also
-// demands ordering-by-ID across *processes* — two concurrent `runner signal`
+// demands ordering-by-ID across *processes* — two concurrent `runner ask`
 // invocations, each with its own `UlidGen`, must not emit ULIDs out-of-order
 // relative to the file append order, or the cumulative `inbox_read` ack (§8.5)
 // silently drops events.

@@ -191,15 +191,15 @@ The daemon logs hold changes and warns once when a qualifying hold outlasts the 
 
 The daemon associates each desktop composition with the client connection that started it. Connection close or terminal-control handover clears the orphaned flag and emits `InputCleared`; it never commits the composition text. A late clear from a previous connection cannot clear another client’s composition. The app retries failed `Composing { composing: false }` requests while it retains control, cancelling the retry when a new composition starts.
 
-Human traffic joins the same inbox path through [`router/handlers.rs`](../../crates/runner-daemon/src/router/handlers.rs):
+[`router/handlers.rs`](../../crates/runner-daemon/src/router/handlers.rs) routes questions and answers through the mission inbox.
 
-- `human_said` becomes an ordinary message from `human` with its resolved recipients; untargeted text broadcasts.
-- `ask_human` creates a `human_question` card. The router records the original asker against the card ID.
-- `human_response` becomes a message to that recorded asker, with the question excerpt, `question_id` and `source_event`. The card's `on_behalf_of` context does not change the return address.
+- Messages from `human` carry the resolved recipients. Untargeted text broadcasts.
+- `runner ask` creates one `ask` event. Its ID identifies the card and its sender must have been a member at that point in the log. Removing the member later leaves the question valid.
+- A `respond` from `human` references the `ask` ID in `question_id`. The first answer creates an inbox message for the original asker with a prompt excerpt, the choice and any non-blank note. The feed shows `choice — note` and hides that inbox copy. `on_behalf_of` does not change the return address.
 
 Fresh start and reopen share [`mount_mission_router`](../../crates/runner-daemon/src/ops/mission.rs). Reopen restores the session mapping and pending questions, and sets the router's replay cursor before mounting the bus. The bus still replays the log to reconstruct inboxes and acknowledgments. Already-read history stays quiet. A replacement agent process starts with no confirmed notices and gets a fresh notice for remaining unread mail once ready.
 
-There is a targeted crash repair for person signals marked `delivery: "inbox"`: if no derived message with the matching `source_event` exists, reconstruction appends the missing message. Legacy unmarked signals do not replay their side effects. This is not a transaction covering every router handler.
+On reopen the router reconstructs pending questions in log order. If a `respond` marked `delivery: "inbox"` resolved a question but the daemon stopped before appending its message, reconstruction appends the missing copy. A matching `source_event` equal to the response ID prevents a second delivery.
 
 | Boundary | Retained | Recreated or retried |
 | --- | --- | --- |

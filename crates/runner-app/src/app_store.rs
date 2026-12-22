@@ -68,19 +68,19 @@ impl StoreRefreshKind {
                     .get("event")
                     .and_then(|event| event.get("type"))
                     .and_then(serde_json::Value::as_str)
+                    .and_then(runner_core::SignalKind::from_name)
                     .is_some_and(|signal| {
+                        use runner_core::SignalKind::*;
                         matches!(
                             signal,
-                            "mission_start"
-                                | "mission_stopped"
-                                | "mission_reopened"
-                                | "role_joined"
-                                | "role_removed"
-                                | "ask_human"
-                                | "human_question"
-                                | "human_response"
-                                | "session_status"
-                                | "runner_status"
+                            MissionStart
+                                | MissionStopped
+                                | MissionReopened
+                                | RoleJoined
+                                | RoleRemoved
+                                | Ask
+                                | Respond
+                                | SessionStatus
                         )
                     }) =>
             {

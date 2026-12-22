@@ -476,7 +476,7 @@ async fn native_mission_member_split_resume_restart_and_empty_goal_kickoff() {
         let fresh_spec = fake.last_spawn_spec().unwrap();
         let fresh_prompt_path = prompt_path_from_spec(runtime, &fresh_spec);
         let fresh_instructions = std::fs::read_to_string(&fresh_prompt_path).unwrap();
-        assert!(fresh_instructions.contains("runner mission feed"));
+        assert!(fresh_instructions.contains("runner mission show"));
         assert!(fresh_instructions.contains("ORIG_TEAM_RULES"));
         assert!(fresh_instructions.contains("ORIG_ROLE_BRIEF"));
         assert!(!fresh_instructions.contains("INITIAL_GOAL"));
@@ -621,6 +621,16 @@ async fn native_mission_member_split_resume_restart_and_empty_goal_kickoff() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    open_mission_event_log(data.path(), None, &empty.mission.id)
+        .unwrap()
+        .append(runner_core::EventDraft::signal(
+            None,
+            &empty.mission.id,
+            "human",
+            "mission_goal",
+            serde_json::json!({"text": "OBSOLETE_GOAL"}),
+        ))
+        .unwrap();
     let added = crate::ops::mission::roles::add_role(
         &core,
         MissionAddRoleInput {

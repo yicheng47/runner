@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::Shared;
 use futures::{FutureExt, StreamExt};
@@ -8,7 +8,7 @@ use runner_app::ui::agent_status::{StatusKind, StatusPresentation};
 use runner_core::protocol::mission::MissionActivityState;
 use runner_core::protocol::model::Event;
 use runner_core::protocol::status::{AgentStatus, Lifecycle, WaitReason};
-use runner_core::Runtime;
+use runner_core::{Runtime, SignalKind};
 
 use crate::surfaces::mission_workspace::MissionTab;
 
@@ -466,8 +466,7 @@ struct NotificationController {
     posted: BTreeMap<String, Posted>,
     next_dismissal: u64,
     pending_dismissals: BTreeMap<u64, Shared<Task<()>>>,
-    askers: BTreeMap<String, String>,
-    ask_order: VecDeque<String>,
+    checking_questions: BTreeMap<String, String>,
     pending_questions: BTreeMap<String, Event>,
     permission: Permission,
     permission_refresh_in_flight: bool,
@@ -742,6 +741,17 @@ impl NotificationController {
 
     fn withdraw(&mut self, visible: &Visible, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
+        if visible.app_active || !Reason::Question.enabled(&store.settings.notifications, true) {
+            self.pending_questions.clear();
+            self.checking_questions.clear();
+        } else {
+            self.checking_questions.retain(|_, mission| {
+                store
+                    .missions
+                    .iter()
+                    .any(|row| row.mission.id == *mission && row.mission.archived_at.is_none())
+            });
+        }
         let stale = stale_tags(
             &self.posted,
             &status_snapshot(store),
@@ -757,31 +767,20 @@ impl NotificationController {
     }
 
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
-        match event.signal_type.as_ref().map(|kind| kind.as_str()) {
-            Some("ask_human") => {
-                if !self.askers.contains_key(&event.id) {
-                    self.ask_order.push_back(event.id.clone());
-                }
-                self.askers.insert(event.id, event.from);
-                while self.ask_order.len() > 256 {
-                    if let Some(id) = self.ask_order.pop_front() {
-                        self.askers.remove(&id);
-                    }
-                }
-            }
-            Some("human_response") => {
+        match event.signal_kind() {
+            Some(SignalKind::Respond) if event.from == "human" => {
                 if let Some(id) = event.payload["question_id"].as_str() {
                     self.pending_questions.remove(id);
+                    self.checking_questions.remove(id);
                     let tag = format!("question:{id}");
                     if self.posted.remove(&tag).is_some() {
                         self.dismiss(&tag, cx);
                     }
                 }
             }
-            Some("human_question") => {
-                let target = Target::Question {
-                    mission: event.mission_id.clone(),
-                };
+            Some(SignalKind::Ask)
+                if !runner_core::model::is_reserved_signal_sender(&event.from) =>
+            {
                 if visible(cx).app_active {
                     return;
                 }
@@ -792,32 +791,66 @@ impl NotificationController {
                 let Some(mission) = store
                     .missions
                     .iter()
-                    .find(|summary| summary.mission.id == event.mission_id)
+                    .find(|row| row.mission.id == event.mission_id)
                 else {
                     self.pending_questions.insert(event.id.clone(), event);
                     return;
                 };
-                if mission.mission.archived_at.is_some() {
+                let tag = format!("question:{}", event.id);
+                if mission.mission.archived_at.is_some()
+                    || self.posted.contains_key(&tag)
+                    || self.checking_questions.contains_key(&event.id)
+                {
                     return;
                 }
-                let asker = event.payload["triggered_by"]
-                    .as_str()
-                    .and_then(|id| self.askers.get(id))
-                    .map(String::as_str);
-                let tag = format!("question:{}", event.id);
-                cx.show_system_notification(question_content(
-                    &tag,
-                    asker,
-                    &mission.mission.title,
-                    event.payload["prompt"].as_str().unwrap_or_default(),
-                ));
-                self.posted.insert(
-                    tag,
-                    Posted {
-                        target,
-                        reason: Reason::Question,
-                    },
-                );
+                self.checking_questions
+                    .insert(event.id.clone(), event.mission_id.clone());
+                let client = store.client.clone();
+                let mission_id = event.mission_id.clone();
+                let check = cx.background_spawn(async move { client.mission_status(&mission_id) });
+                cx.spawn(async move |weak, cx| {
+                    let status = check.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.checking_questions.remove(&event.id).is_none() {
+                            return;
+                        }
+                        let Ok(status) = status else {
+                            return;
+                        };
+                        if status.mission.archived_at.is_some()
+                            || !status
+                                .pending_asks
+                                .iter()
+                                .any(|ask| ask.question_id == event.id)
+                            || visible(cx).app_active
+                        {
+                            return;
+                        }
+                        let store = this.store.read(cx);
+                        let target = Target::Question {
+                            mission: event.mission_id,
+                        };
+                        if !target_exists(store, &target)
+                            || !Reason::Question.enabled(&store.settings.notifications, true)
+                        {
+                            return;
+                        }
+                        cx.show_system_notification(question_content(
+                            &tag,
+                            Some(&event.from),
+                            &status.mission.title,
+                            event.payload["prompt"].as_str().unwrap_or_default(),
+                        ));
+                        this.posted.insert(
+                            tag,
+                            Posted {
+                                target,
+                                reason: Reason::Question,
+                            },
+                        );
+                    });
+                })
+                .detach();
             }
             _ => {}
         }
@@ -839,8 +872,8 @@ pub(crate) fn install(cx: &mut App) {
                             continue;
                         };
                         if matches!(
-                            event.signal_type.as_ref().map(|kind| kind.as_str()),
-                            Some("ask_human" | "human_question" | "human_response")
+                            event.signal_kind(),
+                            Some(SignalKind::Ask | SignalKind::Respond)
                         ) && tx.unbounded_send(event).is_err()
                         {
                             break;
@@ -870,8 +903,7 @@ pub(crate) fn install(cx: &mut App) {
             posted: BTreeMap::new(),
             next_dismissal: 0,
             pending_dismissals: BTreeMap::new(),
-            askers: BTreeMap::new(),
-            ask_order: VecDeque::new(),
+            checking_questions: BTreeMap::new(),
             pending_questions: BTreeMap::new(),
             permission: Permission::Unknown,
             permission_refresh_in_flight: false,
@@ -943,6 +975,8 @@ pub(crate) fn dismiss_all(cx: &mut App) -> impl std::future::Future<Output = ()>
         .map(|global| global.0.clone())
     {
         controller.update(cx, |this, cx| {
+            this.pending_questions.clear();
+            this.checking_questions.clear();
             tasks.extend(std::mem::take(&mut this.pending_dismissals).into_values());
             for (tag, _) in std::mem::take(&mut this.posted) {
                 tasks.push(cx.dismiss_system_notification(&tag).shared());
@@ -1193,3 +1227,5 @@ pub(crate) fn open(tag: &str, cx: &mut App) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+pub(crate) use tests::logged_question;
