@@ -91,7 +91,7 @@ Yerel masaüstü uygulaması Rust, GPUI ve libghostty-vt ile geliştirildi. Otur
 
 - **Arka plan oturumları.** Çıkarken **Keep running** seçeneğini belirleyin. Arka plan hizmeti (`runnerd`) terminalleri açık tutar, böylece daha sonra yeniden bağlanabilirsiniz.
 - **Bildirimler.** İlgili sohbeti veya görevi açmak için masaüstü bildirimine tıklayın.
-- **Uzaktan erişim.** Kenar çubuğundan başka bir bilgisayara geçin veya [iPhone’unuzdan bağlanın](#mobil). Oturumlar uçtan uca şifrelenir.
+- **Uzaktan erişim.** Kenar çubuğundan başka bir bilgisayara geçin veya [telefonunuzdan bağlanın](#mobil). Oturumlar uçtan uca şifrelenir.
 
 ### Araçlar ve otomasyon
 
@@ -123,9 +123,12 @@ Yazılım geliştirme, yazı ve video üretimi için [örnek ekiplere göz atın
 
 ## Mobil
 
-**[TestFlight üzerinden iOS için Runner’ın herkese açık betasına katılın →](https://testflight.apple.com/join/CRdfZzmS)**
+Telefonunuzdan eşleştirdiğiniz Mac, Windows veya Linux bilgisayarındaki canlı terminalleri izleyin, sohbet ve görev başlatın ve ekibinize yanıt verin. Her iki mobil uygulama da açık kaynaklıdır.
 
-iPhone’unuzdan eşleştirdiğiniz Mac, Windows veya Linux bilgisayarındaki canlı terminalleri izleyin, sohbet ve görev başlatın ve ekibinize yanıt verin.
+| Platform | Aşama | Kurulum | Kaynak kodu |
+| --- | --- | --- | --- |
+| iOS | Herkese açık beta | [TestFlight üzerinden katılın](https://testflight.apple.com/join/CRdfZzmS) | [runner-ios](https://github.com/yicheng47/runner-ios) |
+| Android | Alfa | [APK dosyasını indirin](https://github.com/yicheng47/runner-android/releases/latest) | [runner-android](https://github.com/yicheng47/runner-android) |
 
 Tek kullanımlık QR kodu veya bağlantıyla [yerel ağınız ya da Tailscale üzerinden eşleştirin](./docs/guide/guides/remote-access.md). Doğrudan bağlantı için Runner hesabı veya davetiye gerekmez.
 
@@ -140,9 +143,9 @@ Tek kullanımlık QR kodu veya bağlantıyla [yerel ağınız ya da Tailscale ü
 - Sorular, iş akışları, hata bildirimleri ve katkı tartışmaları için [Runner Discord](https://discord.gg/6BrfZdHKNf) sunucusuna katılın.
 - Hatalar ve özellik istekleri: [GitHub Issues](https://github.com/yicheng47/runner/issues).
 - Açık kaynaklı projeleri tartışmak ve paylaşmak için bir topluluk sağladığı için [LINUX DO](https://linux.do) topluluğuna teşekkürler.
-- Kurulum yardımı, iş akışları ve geri bildirim için Runner WeChat grubuna katılmak üzere aşağıdaki QR kodunu tarayın. 2026-12-14 tarihinde güncellendi; grup QR kodlarının süresi 7 gün sonra dolar. Süresi dolmuşsa yenileyebilmem için [bir issue açın](https://github.com/yicheng47/runner/issues/new).
+- Kurulum yardımı, iş akışları ve geri bildirim için Runner WeChat grubuna katılmak üzere aşağıdaki QR kodunu tarayın. Kod 2026-12-22 tarihinde güncellendi ve 7 gün geçerlidir. Süresi dolmuşsa yenileyebilmem için [bir issue açın](https://github.com/yicheng47/runner/issues/new).
 
-<img src="assets/wechat_group_qr.png" alt="Runner 微信用户群二维码" width="200" />
+<img src="assets/wechat_group_qr.png" alt="Runner WeChat grubunun QR kodu" width="200" />
 
 ## Runner'ı Destekleyin
 

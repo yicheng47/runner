@@ -91,7 +91,7 @@ https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 
 - **后台会话**。退出时选择 **保持运行**，后台服务 `runnerd` 会让终端继续运行。重新打开 Runner 即可接回原来的会话。
 - **桌面通知**。点击通知，直接打开需要你处理的对话或任务。
-- **远程访问**。在侧边栏切换到另一台电脑，或[从 iPhone 连接](#移动端)。会话全程端到端加密。
+- **远程访问**。在侧边栏切换到另一台电脑，或[从手机连接](#移动端)。会话全程端到端加密。
 
 ### 工具与自动化
 
@@ -123,9 +123,12 @@ https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 
 ## 移动端
 
-**[通过 TestFlight 加入 Runner iOS 版公测 →](https://testflight.apple.com/join/CRdfZzmS)**
+用手机连接已配对的 Mac、Windows 或 Linux 电脑，查看实时终端，发起对话和任务，随时回复团队。两个移动端应用均已开源。
 
-在 iPhone 上查看已配对的 Mac、Windows 或 Linux 电脑上的实时终端，发起对话和任务，随时回复团队。
+| 平台 | 阶段 | 安装 | 源码 |
+| --- | --- | --- | --- |
+| iOS | 公测 | [通过 TestFlight 加入公测](https://testflight.apple.com/join/CRdfZzmS) | [runner-ios](https://github.com/yicheng47/runner-ios) |
+| Android | Alpha | [下载 APK](https://github.com/yicheng47/runner-android/releases/latest) | [runner-android](https://github.com/yicheng47/runner-android) |
 
 [通过局域网或 Tailscale 直连](./docs/guide/zh-CN/guides/remote-access.md)，扫描一次性二维码或使用配对链接即可。直连无需 Runner 账号或邀请码。
 
@@ -140,7 +143,7 @@ https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 - 加入 [Runner Discord](https://discord.gg/6BrfZdHKNf)，交流使用问题、工作流、Bug 和代码贡献。
 - Bug 和功能建议：[GitHub Issues](https://github.com/yicheng47/runner/issues)。
 - 感谢 [LINUX DO](https://linux.do) 社区提供交流与开源推广平台。
-- 扫码加入 Runner 微信用户群，交流使用问题、工作流和反馈。二维码于 2026-12-14 更新，7 天后过期；如果扫码提示失效，请[提一个 issue](https://github.com/yicheng47/runner/issues/new) 提醒我更新。
+- 扫码加入 Runner 微信用户群，交流使用问题、工作流和反馈。二维码于 2026-12-22 更新，7 天后过期。如果扫码提示失效，请[提一个 issue](https://github.com/yicheng47/runner/issues/new) 提醒我更新。
 
 <img src="assets/wechat_group_qr.png" alt="Runner 微信用户群二维码" width="200" />
 

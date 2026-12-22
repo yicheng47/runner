@@ -91,7 +91,7 @@ The native desktop app is built with Rust, GPUI and libghostty-vt. Your session 
 
 - **Background sessions.** Choose **Keep running** when you quit. Runner’s background service (`runnerd`) keeps the terminals live so you can reconnect later.
 - **Notifications.** Click a desktop notification to open the chat or mission that needs you.
-- **Remote access.** Switch computers in the sidebar or [connect from your iPhone](#mobile). Sessions are encrypted end to end.
+- **Remote access.** Switch computers in the sidebar or [connect from your phone](#mobile). Sessions are encrypted end to end.
 
 ### Tools and automation
 
@@ -123,9 +123,12 @@ Try this goal in a test repository where the agents can edit files and run comma
 
 ## Mobile
 
-**[Join the Runner for iOS public beta on TestFlight →](https://testflight.apple.com/join/CRdfZzmS)**
+Use your phone to watch live terminals, start chats and missions, and answer your crew on a paired Mac, Windows or Linux computer. Both mobile apps are open source.
 
-Use your iPhone to watch live terminals, start chats and missions, and answer your crew on a paired Mac, Windows or Linux computer.
+| Platform | Stage | Install | Source code |
+| --- | --- | --- | --- |
+| iOS | Public beta | [Join on TestFlight](https://testflight.apple.com/join/CRdfZzmS) | [runner-ios](https://github.com/yicheng47/runner-ios) |
+| Android | Alpha | [Download the APK](https://github.com/yicheng47/runner-android/releases/latest) | [runner-android](https://github.com/yicheng47/runner-android) |
 
 [Pair over your local network or Tailscale](./docs/guide/guides/remote-access.md) with a one-time QR code or link. Direct connections work without a Runner account or invite.
 
@@ -140,9 +143,9 @@ Use your iPhone to watch live terminals, start chats and missions, and answer yo
 - Join the [Runner Discord](https://discord.gg/6BrfZdHKNf) for questions, workflows, bug reports and contribution discussions.
 - Bugs and feature requests: [GitHub Issues](https://github.com/yicheng47/runner/issues).
 - Thanks to [LINUX DO](https://linux.do) for providing a community for discussion and sharing open-source projects.
-- Scan the QR code below to join the Runner WeChat group for setup help, workflows and feedback. Updated on 2026-12-14; group QR codes expire after 7 days. If it has expired, [open an issue](https://github.com/yicheng47/runner/issues/new) so I can refresh it.
+- Scan the QR code below to join the Runner WeChat group for setup help, workflows and feedback. The code was updated on 2026-12-22 and expires after 7 days. If it has expired, [open an issue](https://github.com/yicheng47/runner/issues/new) so I can refresh it.
 
-<img src="assets/wechat_group_qr.png" alt="Runner 微信用户群二维码" width="200" />
+<img src="assets/wechat_group_qr.png" alt="Runner WeChat group QR code" width="200" />
 
 ## Support Runner
 
