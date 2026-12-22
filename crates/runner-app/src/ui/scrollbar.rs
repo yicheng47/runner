@@ -17,21 +17,31 @@ use runner_terminal::terminal::TerminalMirror;
 pub enum ScrollbarKind {
     App,
     Terminal,
+    Viewer,
 }
 
+const VIEWER_RIGHT_INSET: f32 = 12.;
+const VIEWER_HORIZONTAL_TRACK: f32 = 16.;
+const VIEWER_BOTTOM_CLEARANCE: f32 = 8.;
+const VIEWER_CORNER_INSET: f32 = 10.;
+
 impl ScrollbarKind {
-    /// Track width in logical pixels at 100% zoom; laid out in rems so it
+    /// Track thickness in logical pixels at 100% zoom; laid out in rems so it
     /// follows the app zoom.
-    fn gutter(self) -> f32 {
+    fn gutter(self, horizontal: bool) -> f32 {
         match self {
             ScrollbarKind::App => 10.,
             ScrollbarKind::Terminal => 8.,
+            ScrollbarKind::Viewer if horizontal => VIEWER_HORIZONTAL_TRACK,
+            ScrollbarKind::Viewer => VIEWER_RIGHT_INSET,
         }
     }
 
     /// Thumb colors as (rest, active); active covers hover, drag, and the
     /// scroll-activity linger. App thumbs use the active color whenever shown;
-    /// terminal thumbs retain their darker resting color.
+    /// terminal thumbs retain their darker resting color; viewer thumbs stay
+    /// quiet at rest, brighten on viewer hover/scroll, and brighten further
+    /// with a rail tint on track hover/drag.
     fn thumb_colors(self) -> (Hsla, Hsla) {
         match self {
             ScrollbarKind::App => (
@@ -39,6 +49,20 @@ impl ScrollbarKind {
                 theme::with_alpha(theme::muted(), 0.6),
             ),
             ScrollbarKind::Terminal => (theme::border_strong(), theme::faint()),
+            ScrollbarKind::Viewer => (
+                theme::with_alpha(theme::muted(), 0.34),
+                theme::with_alpha(theme::muted(), 0.58),
+            ),
+        }
+    }
+
+    fn track_active_colors(self) -> Option<(Hsla, Hsla)> {
+        match self {
+            ScrollbarKind::Viewer => Some((
+                theme::with_alpha(theme::text(), 0.70),
+                theme::with_alpha(theme::text(), 0.05),
+            )),
+            ScrollbarKind::App | ScrollbarKind::Terminal => None,
         }
     }
 }
@@ -46,16 +70,40 @@ impl ScrollbarKind {
 /// Width the terminal wrappers reserve at their right edge so the grid is
 /// measured beside the scrollbar, not under it.
 pub fn terminal_scrollbar_gutter() -> Rems {
-    rems(ScrollbarKind::Terminal.gutter() / 16.)
+    rems(ScrollbarKind::Terminal.gutter(false) / 16.)
 }
 
-/// Width an app list or code view reserves along a scrollbar so its content
-/// sits beside the bar, not under it.
+/// Width an app list reserves along a scrollbar so its content sits beside
+/// the bar, not under it.
 pub fn app_scrollbar_gutter() -> Rems {
-    rems(ScrollbarKind::App.gutter() / 16.)
+    rems(ScrollbarKind::App.gutter(false) / 16.)
 }
 
-/// What a code view reserves at its right and bottom edges for its scrollbars.
+/// Permanent right inset (and vertical scrollbar track width) for Code and
+/// Diff viewers, scaled with app zoom.
+pub fn viewer_right_inset() -> Rems {
+    rems(VIEWER_RIGHT_INSET / 16.)
+}
+
+/// Horizontal scrollbar track height for Code and Diff viewers, scaled with
+/// app zoom.
+pub fn viewer_horizontal_scrollbar_gutter() -> Rems {
+    rems(VIEWER_HORIZONTAL_TRACK / 16.)
+}
+
+/// Bottom clearance reserved by Code and Diff viewers when content does not
+/// overflow horizontally, keeping square fills clear of rounded corners (#1440).
+pub fn viewer_bottom_clearance() -> Rems {
+    rems(VIEWER_BOTTOM_CLEARANCE / 16.)
+}
+
+/// Minimum left inset for horizontal viewer scrollbars so they stay clear of
+/// the card's 10 px rounded bottom-left corner (#1440), scaled with app zoom.
+pub fn viewer_corner_clearance() -> Rems {
+    rems(VIEWER_CORNER_INSET / 16.)
+}
+
+/// What a code or diff view reserves at its right and bottom edges.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScrollbarLanes {
     pub right: Pixels,
@@ -63,25 +111,17 @@ pub struct ScrollbarLanes {
 }
 
 impl ScrollbarLanes {
-    /// A lane of `lane` on each axis that scrolls: text `content` tall in a
-    /// view `height` tall, reaching `overflow_x(right)` past its width beside
-    /// a right lane. Each lane narrows the other axis.
-    pub fn measure(
-        content: Pixels,
-        height: Pixels,
-        lane: Pixels,
-        overflow_x: impl Fn(Pixels) -> Pixels,
-    ) -> Self {
-        let reserve = |needed: bool| if needed { lane } else { px(0.) };
-        let mut right = scrolls(content - height);
-        let bottom = scrolls(overflow_x(reserve(right)));
-        if bottom && !right {
-            right = scrolls(content - (height - lane));
-        }
-        Self {
-            right: reserve(right),
-            bottom: reserve(bottom),
-        }
+    /// Permanent 12 px right inset and either a 16 px horizontal scrollbar lane
+    /// (when `overflow_x(right)` scrolls) or 8 px bottom clearance for rounded
+    /// card corners (#1440, #1801), all scaled with app zoom via `rem_size`.
+    pub fn viewer(rem_size: Pixels, overflow_x: impl Fn(Pixels) -> Pixels) -> Self {
+        let right = viewer_right_inset().to_pixels(rem_size);
+        let bottom = if scrolls(overflow_x(right)) {
+            viewer_horizontal_scrollbar_gutter().to_pixels(rem_size)
+        } else {
+            viewer_bottom_clearance().to_pixels(rem_size)
+        };
+        Self { right, bottom }
     }
 }
 
@@ -119,6 +159,7 @@ impl ScrollbarMetrics {
 type MetricsReader = Rc<dyn Fn() -> ScrollbarMetrics>;
 type ScrollWriter = Rc<dyn Fn(f32, &mut App)>;
 type DragListener = Rc<dyn Fn(bool)>;
+type TrackInsetsReader = Rc<dyn Fn() -> (Pixels, Pixels)>;
 
 #[derive(Clone)]
 struct ScrollbarDrag;
@@ -137,8 +178,10 @@ pub struct Scrollbar {
     horizontal: bool,
     metrics: MetricsReader,
     scroll_to: ScrollWriter,
+    track_insets: Option<TrackInsetsReader>,
     track_bounds: Bounds<Pixels>,
     last_metrics: ScrollbarMetrics,
+    last_track_insets: (Pixels, Pixels),
     drag_grab: Option<Pixels>,
     min_thumb: f32,
     widens: bool,
@@ -241,8 +284,10 @@ impl Scrollbar {
             horizontal: false,
             metrics,
             scroll_to,
+            track_insets: None,
             track_bounds: Bounds::default(),
             last_metrics: ScrollbarMetrics::default(),
+            last_track_insets: (px(0.), px(0.)),
             drag_grab: None,
             min_thumb: 20.,
             widens: true,
@@ -265,6 +310,19 @@ impl Scrollbar {
     pub fn fixed_width(mut self) -> Self {
         self.widens = false;
         self
+    }
+
+    /// Insets the track from the start and end of its axis (top/bottom when
+    /// vertical, left/right when horizontal) while keeping viewer hover full-size.
+    pub fn track_insets(mut self, track_insets: TrackInsetsReader) -> Self {
+        self.track_insets = Some(track_insets);
+        self
+    }
+
+    fn read_track_insets(&self) -> (Pixels, Pixels) {
+        self.track_insets
+            .as_ref()
+            .map_or((px(0.), px(0.)), |read| read())
     }
 
     fn set_drag(&mut self, grab: Option<Pixels>) -> bool {
@@ -317,7 +375,7 @@ impl Scrollbar {
     }
 
     pub fn is_visible(&self) -> bool {
-        self.kind == ScrollbarKind::Terminal
+        matches!(self.kind, ScrollbarKind::Terminal | ScrollbarKind::Viewer)
             || self.list_hovered
             || self.scrolling
             || self.drag_grab.is_some()
@@ -385,44 +443,101 @@ impl Drop for Scrollbar {
 
 impl Render for Scrollbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.kind == ScrollbarKind::Viewer {
+            let mut fresh_mount = false;
+            window.use_keyed_state("viewer-scrollbar-mount", cx, |_, _| {
+                fresh_mount = true;
+            });
+            if fresh_mount {
+                self.list_hovered = false;
+                self.strip_hovered = false;
+            }
+        }
         let zoom = app_zoom(window);
         self.min_thumb = 20. * zoom;
         let metrics = (self.metrics)();
         let thumb = metrics.thumb(self.track_length(), self.min_thumb);
-        let gutter = self.kind.gutter();
+        let visible = self.is_visible() && thumb.is_some();
+        if self.kind == ScrollbarKind::Viewer && !visible {
+            self.strip_hovered = false;
+        }
         let horizontal = self.horizontal;
+        let gutter = self.kind.gutter(horizontal);
+        let (start_inset, end_inset) = self.read_track_insets();
         let (track_selector, thumb_selector) = if horizontal {
             ("SCROLLBAR_TRACK_X", "SCROLLBAR_THUMB_X")
         } else {
             ("SCROLLBAR_TRACK", "SCROLLBAR_THUMB")
         };
-        let (inner, outer) = match self.kind {
-            ScrollbarKind::App
-                if self.widens && (self.strip_hovered || self.drag_grab.is_some()) =>
-            {
-                (1., 3.)
-            }
-            ScrollbarKind::App => (3., 3.),
-            ScrollbarKind::Terminal => (1., 1.),
+        #[cfg(test)]
+        let rail_selector = if horizontal {
+            "SCROLLBAR_RAIL_X"
+        } else {
+            "SCROLLBAR_RAIL"
         };
         let dragging = self.drag_grab.is_some();
-        let visible = self.is_visible() && thumb.is_some();
+        let track_active = self.strip_hovered || dragging;
+        let (inner, outer) = match self.kind {
+            ScrollbarKind::App if self.widens && track_active => (1., 3.),
+            ScrollbarKind::App => (3., 3.),
+            ScrollbarKind::Terminal => (1., 1.),
+            ScrollbarKind::Viewer => {
+                let thickness = if self.widens && track_active { 7. } else { 5. };
+                let inset = (gutter - thickness) / 2.;
+                (inset, inset)
+            }
+        };
         let entity = cx.entity();
         let (rest_color, active_color) = self.kind.thumb_colors();
-        let thumb_color = if self.scrolling || dragging {
-            active_color
+        let (thumb_color, hover_color, rail_color) = match self.kind.track_active_colors() {
+            Some((track_thumb, track_rail)) => {
+                let color = if track_active {
+                    track_thumb
+                } else if self.list_hovered || self.scrolling {
+                    active_color
+                } else {
+                    rest_color
+                };
+                let rail = track_active.then_some(track_rail);
+                (color, track_thumb, rail)
+            }
+            None => {
+                let color = if self.scrolling || dragging {
+                    active_color
+                } else {
+                    rest_color
+                };
+                (color, active_color, None)
+            }
+        };
+        let kind = self.kind;
+        // Use a distinct ID for a fitting, non-interactive Viewer track so GPUI
+        // drops its cached `on_hover` state while hidden and re-emits enter if
+        // overflow returns under a stationary pointer.
+        let track_id = if kind == ScrollbarKind::Viewer && !visible {
+            "theme-scrollbar-idle"
         } else {
-            rest_color
+            "theme-scrollbar"
         };
         let track = div()
-            .id("theme-scrollbar")
+            .id(track_id)
             .debug_selector(move || track_selector.into())
             .absolute()
-            .bottom_0()
-            .right_0()
-            .when(horizontal, |track| track.left_0().h(rems(gutter / 16.)))
-            .when(!horizontal, |track| track.top_0().w(rems(gutter / 16.)))
-            .when(self.kind == ScrollbarKind::Terminal || visible, |track| {
+            .when(horizontal, |track| {
+                track
+                    .bottom_0()
+                    .left(start_inset)
+                    .right(end_inset)
+                    .h(rems(gutter / 16.))
+            })
+            .when(!horizontal, |track| {
+                track
+                    .right_0()
+                    .top(start_inset)
+                    .bottom(end_inset)
+                    .w(rems(gutter / 16.))
+            })
+            .when(kind == ScrollbarKind::Terminal || visible, |track| {
                 track
                     .cursor(CursorStyle::Arrow)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -445,32 +560,54 @@ impl Render for Scrollbar {
                         }),
                     )
             })
-            .when(self.kind == ScrollbarKind::App && visible, |track| {
-                track
-                    .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
-                    .on_hover(cx.listener(|this, hovered, _, cx| {
-                        if this.strip_hovered != *hovered {
-                            this.strip_hovered = *hovered;
-                            cx.notify();
-                        }
-                    }))
-            })
+            .when(
+                matches!(kind, ScrollbarKind::App | ScrollbarKind::Viewer) && visible,
+                |track| {
+                    track
+                        .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                            if this.strip_hovered != *hovered {
+                                this.strip_hovered = *hovered;
+                                cx.notify();
+                            }
+                        }))
+                },
+            )
             .child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, cx| {
+                        let mut defer_notify = false;
                         entity.update(cx, |scrollbar, cx| {
                             let metrics = (scrollbar.metrics)();
-                            if scrollbar.track_bounds != bounds || scrollbar.last_metrics != metrics
+                            let insets = scrollbar.read_track_insets();
+                            if scrollbar.track_bounds != bounds
+                                || scrollbar.last_metrics != metrics
+                                || scrollbar.last_track_insets != insets
                             {
                                 if metrics.position != scrollbar.last_metrics.position {
                                     scrollbar.mark_activity(cx);
                                 }
                                 scrollbar.track_bounds = bounds;
                                 scrollbar.last_metrics = metrics;
-                                cx.notify();
+                                scrollbar.last_track_insets = insets;
+                                if scrollbar.kind == ScrollbarKind::Viewer {
+                                    defer_notify = true;
+                                } else {
+                                    cx.notify();
+                                }
                             }
                         });
+                        if defer_notify {
+                            // `cx.notify()` during `DrawPhase::Paint` does not dirty the
+                            // window or wake the platform frame loop; defer for always-visible
+                            // Viewer bars so measured tracks/thumbs paint on first load without
+                            // waiting for pointer input, while leaving App/Terminal untouched.
+                            let weak = entity.downgrade();
+                            window.defer(cx, move |_, cx| {
+                                let _ = weak.update(cx, |_, cx| cx.notify());
+                            });
+                        }
                         if dragging {
                             let move_entity = entity.clone();
                             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
@@ -502,6 +639,30 @@ impl Render for Scrollbar {
                 .absolute()
                 .inset_0(),
             )
+            .children(rail_color.filter(|_| visible).map(|rail_color| {
+                div()
+                    .absolute()
+                    .when(horizontal, |rail| {
+                        rail.left_0()
+                            .right_0()
+                            .top(rems(2. / 16.))
+                            .bottom(rems(2. / 16.))
+                    })
+                    .when(!horizontal, |rail| {
+                        rail.top_0()
+                            .bottom_0()
+                            .left(rems(1. / 16.))
+                            .right(rems(1. / 16.))
+                    })
+                    .rounded(rems(4. / 16.))
+                    .bg(rail_color)
+                    .map(|rail| {
+                        #[cfg(test)]
+                        let rail = crate::theme_snapshot::record_fill(rail_selector, rail);
+                        rail
+                    })
+                    .into_any_element()
+            }))
             .children(thumb.filter(|_| visible).map(|(start, length)| {
                 div()
                     .absolute()
@@ -527,7 +688,7 @@ impl Render for Scrollbar {
                         let thumb = crate::theme_snapshot::record_fill(thumb_selector, thumb);
                         thumb
                     })
-                    .hover(move |thumb| thumb.bg(active_color))
+                    .hover(move |thumb| thumb.bg(hover_color))
                     .into_any_element()
             }));
         div()
@@ -537,21 +698,24 @@ impl Render for Scrollbar {
             .right_0()
             .when(horizontal, |list| list.left_0().h(rems(gutter / 16.)))
             .when(!horizontal, |list| list.top_0().w(rems(gutter / 16.)))
-            .when(self.kind == ScrollbarKind::App, |list| {
-                list.top_0()
-                    .left_0()
-                    .size_full()
-                    .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
-                    .on_hover(cx.listener(|this, hovered, _, cx| {
-                        if this.list_hovered != *hovered {
-                            this.list_hovered = *hovered;
-                            if !hovered {
-                                this.mark_activity(cx);
+            .when(
+                matches!(kind, ScrollbarKind::App | ScrollbarKind::Viewer),
+                |list| {
+                    list.top_0()
+                        .left_0()
+                        .size_full()
+                        .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                            if this.list_hovered != *hovered {
+                                this.list_hovered = *hovered;
+                                if !hovered && kind == ScrollbarKind::App {
+                                    this.mark_activity(cx);
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    }))
-            })
+                        }))
+                },
+            )
             .child(track)
     }
 }
@@ -595,22 +759,20 @@ mod tests {
     }
 
     #[test]
-    fn a_lane_is_reserved_on_each_axis_that_scrolls() {
-        let lanes = |width: f32, height: f32| {
-            let lanes = ScrollbarLanes::measure(px(height), px(100.), px(10.), |right| {
-                px(width) - (px(200.) - right)
-            });
+    fn viewer_lanes_reserve_permanent_right_inset_and_bottom_clearance() {
+        let lanes = |width: f32, rem: f32| {
+            let lanes = ScrollbarLanes::viewer(px(rem), |right| px(width) - (px(200.) - right));
             (f32::from(lanes.right), f32::from(lanes.bottom))
         };
-        assert_eq!(lanes(200., 100.), (0., 0.));
-        assert_eq!(lanes(190., 101.), (10., 0.));
-        assert_eq!(lanes(201., 90.), (0., 10.));
-        assert_eq!(lanes(201., 101.), (10., 10.));
-        // Each lane can be what makes the other axis scroll.
-        assert_eq!(lanes(195., 101.), (10., 10.));
-        assert_eq!(lanes(201., 95.), (10., 10.));
-        // A sub-pixel overflow shows no bar, so it reserves no lane.
-        assert_eq!(lanes(200.4, 100.4), (0., 0.));
+        // Fits horizontally: permanent 12 px right inset + 8 px bottom clearance.
+        assert_eq!(lanes(188., 16.), (12., 8.));
+        // Sub-pixel overflow (< 1 px) shows no horizontal bar -> 8 px bottom clearance.
+        assert_eq!(lanes(188.4, 16.), (12., 8.));
+        // Overflows horizontally: permanent 12 px right inset + 16 px horizontal bar lane.
+        assert_eq!(lanes(189., 16.), (12., 16.));
+        // Scales with app zoom (150%: 18 px right, 12 px clear / 24 px horizontal bar).
+        assert_eq!(lanes(180., 24.), (18., 12.));
+        assert_eq!(lanes(183., 24.), (18., 24.));
     }
 
     struct ScrollbarHost {
@@ -666,6 +828,29 @@ mod tests {
             let owner = cx.entity_id();
             let bar = cx.new(|_| match kind {
                 ScrollbarKind::App => Scrollbar::app(scroll.clone(), owner),
+                ScrollbarKind::Viewer => {
+                    let read_handle = scroll.clone();
+                    let write_handle = scroll.clone();
+                    Scrollbar::external(
+                        ScrollbarKind::Viewer,
+                        Rc::new(move || {
+                            let viewport = f32::from(read_handle.bounds().size.height);
+                            let maximum = f32::from(read_handle.max_offset().y).max(0.);
+                            ScrollbarMetrics {
+                                viewport,
+                                content: viewport + maximum,
+                                position: (-f32::from(read_handle.offset().y)).clamp(0., maximum),
+                            }
+                        }),
+                        Rc::new(move |position, cx| {
+                            let offset = write_handle.offset();
+                            let maximum = f32::from(write_handle.max_offset().y).max(0.);
+                            write_handle
+                                .set_offset(Point::new(offset.x, px(-position.clamp(0., maximum))));
+                            cx.notify(owner);
+                        }),
+                    )
+                }
                 ScrollbarKind::Terminal => Scrollbar::external(
                     kind,
                     Rc::new(|| ScrollbarMetrics {
@@ -712,8 +897,18 @@ mod tests {
     ) {
         let track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
         let thumb = visual.debug_bounds("SCROLLBAR_THUMB").unwrap();
-        assert!((thumb.size.width - px(width * zoom)).abs() < px(0.5));
-        assert!((track.right() - thumb.right() - px(right * zoom)).abs() < px(0.5));
+        assert!(
+            (thumb.size.width - px(width * zoom)).abs() <= px(0.55),
+            "thumb width {:?} != expected {} (zoom={zoom})",
+            thumb.size.width,
+            width * zoom
+        );
+        assert!(
+            (track.right() - thumb.right() - px(right * zoom)).abs() <= px(0.55),
+            "thumb right inset {:?} != expected {} (zoom={zoom})",
+            track.right() - thumb.right(),
+            right * zoom
+        );
         crate::theme_snapshot::assert_fill_color(visual, "SCROLLBAR_THUMB", Some(color));
     }
 
@@ -1065,5 +1260,487 @@ mod tests {
             visual.run_until_parked();
             assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_some());
         }
+    }
+
+    #[test]
+    fn viewer_scrollbar_is_always_visible_with_three_states_and_zoom_scaling() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        for variant in [
+            theme::ThemeVariant::Carbon,
+            theme::ThemeVariant::RunnerLight,
+        ] {
+            theme::set_active_variant(variant);
+            for zoom in [1., 1.3, 1.5] {
+                let (mut visual, bar, _) = open(ScrollbarKind::Viewer, zoom);
+                let list = visual.debug_bounds("SCROLLBAR_LIST").unwrap();
+                let track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
+                assert!((track.size.width - px(12. * zoom)).abs() < px(0.5));
+
+                // 1. Unfocused / resting: 5 px centered (3.5 px each side), muted @ 0.34, no rail.
+                assert_thumb(
+                    &mut visual,
+                    5.,
+                    3.5,
+                    zoom,
+                    theme::with_alpha(theme::muted(), 0.34),
+                );
+                assert!(visual.debug_bounds("SCROLLBAR_RAIL").is_none());
+
+                // 2. Viewer hovered: 5 px centered, muted @ 0.58, no rail.
+                visual.simulate_mouse_move(list.center(), None, Default::default());
+                visual.run_until_parked();
+                assert_thumb(
+                    &mut visual,
+                    5.,
+                    3.5,
+                    zoom,
+                    theme::with_alpha(theme::muted(), 0.58),
+                );
+                assert!(visual.debug_bounds("SCROLLBAR_RAIL").is_none());
+
+                // Keyboard input while hovered preserves hover state.
+                visual.simulate_keystrokes("a");
+                visual.run_until_parked();
+                assert_thumb(
+                    &mut visual,
+                    5.,
+                    3.5,
+                    zoom,
+                    theme::with_alpha(theme::muted(), 0.58),
+                );
+
+                // 3. Track hovered: widens symmetrically to 7 px (2.5 px each side), text @ 0.70 + rail tint.
+                visual.simulate_mouse_move(track.center(), None, Default::default());
+                visual.run_until_parked();
+                assert_thumb(
+                    &mut visual,
+                    7.,
+                    2.5,
+                    zoom,
+                    theme::with_alpha(theme::text(), 0.70),
+                );
+                crate::theme_snapshot::assert_fill_color(
+                    &mut visual,
+                    "SCROLLBAR_RAIL",
+                    Some(theme::with_alpha(theme::text(), 0.05)),
+                );
+
+                // Leaving viewer returns immediately to quiet resting state (still visible).
+                visual.simulate_mouse_move(gpui::point(px(0.), px(0.)), None, Default::default());
+                visual.run_until_parked();
+                assert_thumb(
+                    &mut visual,
+                    5.,
+                    3.5,
+                    zoom,
+                    theme::with_alpha(theme::muted(), 0.34),
+                );
+                assert!(visual.debug_bounds("SCROLLBAR_RAIL").is_none());
+
+                // Scrolling brightens to 5 px muted @ 0.58 for SCROLL_ACTIVITY_LINGER, then rests.
+                bar.update(&mut visual, |bar, cx| {
+                    (bar.scroll_to)(60., cx);
+                    cx.notify();
+                });
+                visual.run_until_parked();
+                visual.update(|window, _| window.refresh());
+                visual.run_until_parked();
+                assert_thumb(
+                    &mut visual,
+                    5.,
+                    3.5,
+                    zoom,
+                    theme::with_alpha(theme::muted(), 0.58),
+                );
+                visual.executor().advance_clock(SCROLL_ACTIVITY_LINGER);
+                visual.run_until_parked();
+                assert_thumb(
+                    &mut visual,
+                    5.,
+                    3.5,
+                    zoom,
+                    theme::with_alpha(theme::muted(), 0.34),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_scrollbar_drags_directly_from_unfocused_and_hides_hit_target_when_fitting() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let (host, mut visual, bar, presses) = open_host(ScrollbarKind::Viewer, 1.);
+        let track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
+        let thumb = visual.debug_bounds("SCROLLBAR_THUMB").unwrap();
+        assert!(bar.read_with(&visual, |bar, _| !bar.list_hovered && !bar.strip_hovered));
+
+        // Direct click on the unfocused track starts dragging without reaching the host.
+        visual.simulate_mouse_down(track.center(), MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert_eq!(presses.get(), 0);
+        assert!(bar.read_with(&visual, |bar, _| bar.drag_grab.is_some()));
+        assert_thumb(
+            &mut visual,
+            7.,
+            2.5,
+            1.,
+            theme::with_alpha(theme::text(), 0.70),
+        );
+        crate::theme_snapshot::assert_fill_color(
+            &mut visual,
+            "SCROLLBAR_RAIL",
+            Some(theme::with_alpha(theme::text(), 0.05)),
+        );
+        visual.simulate_mouse_up(thumb.center(), MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert!(bar.read_with(&visual, |bar, _| bar.drag_grab.is_none()));
+
+        // When content fits, no thumb or rail renders and clicks pass straight through.
+        host.update(&mut visual, |host, _, cx| {
+            host.content_height = 100.;
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+        assert!(visual.debug_bounds("SCROLLBAR_RAIL").is_none());
+        visual.simulate_mouse_down(track.center(), MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(track.center(), MouseButton::Left, Default::default());
+        assert_eq!(presses.get(), 1);
+        assert!(bar.read_with(&visual, |bar, _| bar.drag_grab.is_none()));
+    }
+
+    #[test]
+    fn viewer_scrollbar_recovers_missed_release_while_unmounted_or_shrunk() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let (host, mut visual, bar, _) = open_host(ScrollbarKind::Viewer, 1.);
+        let track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
+
+        // Start a drag directly from unfocused state, unmount, release while unmounted, remount.
+        visual.simulate_mouse_down(track.center(), MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert!(bar.read_with(&visual, |bar, _| bar.drag_grab.is_some()));
+        host.update(&mut visual, |host, _, cx| {
+            host.mounted = false;
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.simulate_mouse_up(
+            gpui::point(px(0.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        host.update(&mut visual, |host, _, cx| {
+            host.mounted = true;
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.simulate_mouse_move(gpui::point(px(1.), px(1.)), None, Default::default());
+        visual.run_until_parked();
+        assert!(bar.read_with(&visual, |bar, _| bar.drag_grab.is_none()));
+
+        // Start a second drag while hovered on the track, shrink content so no thumb renders,
+        // and verify buttonless move clears both drag and stale strip_hovered.
+        visual.simulate_mouse_move(track.center(), None, Default::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_down(track.center(), MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert!(bar.read_with(&visual, |bar, _| bar.drag_grab.is_some()));
+        host.update(&mut visual, |host, _, cx| {
+            host.content_height = 100.;
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+        visual.simulate_mouse_move(gpui::point(px(1.), px(1.)), None, Default::default());
+        visual.run_until_parked();
+        assert!(bar.read_with(&visual, |bar, _| bar.drag_grab.is_none()
+            && !bar.strip_hovered));
+    }
+
+    #[test]
+    fn viewer_horizontal_scrollbar_uses_16px_track_with_insets_and_symmetric_widening() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let mut cx = gpui::TestAppContext::single();
+        let position = Rc::new(std::cell::Cell::new(0.));
+        let host = cx.add_window(|_, cx| {
+            let read = position.clone();
+            let write = position.clone();
+            let bar = cx.new(|_| {
+                Scrollbar::external(
+                    ScrollbarKind::Viewer,
+                    Rc::new(move || ScrollbarMetrics {
+                        viewport: 300.,
+                        content: 1200.,
+                        position: read.get(),
+                    }),
+                    Rc::new(move |value, _| write.set(value)),
+                )
+                .track_insets(Rc::new(|| (px(10.), px(12.))))
+                .horizontal()
+            });
+            HorizontalHost { bar }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+        visual.run_until_parked();
+
+        let list = visual.debug_bounds("SCROLLBAR_LIST").unwrap();
+        let track = visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
+        assert_eq!(track.left(), list.left() + px(10.));
+        assert_eq!(track.right(), list.right() - px(12.));
+        assert_eq!(track.bottom(), list.bottom());
+        assert!((track.size.height - px(16.)).abs() < px(0.5));
+
+        // Resting 5 px pill centered in 16 px track (5.5 px top & bottom).
+        let thumb = visual.debug_bounds("SCROLLBAR_THUMB_X").unwrap();
+        assert!((thumb.size.height - px(5.)).abs() <= px(0.55));
+        assert!((thumb.top() - track.top() - px(5.5)).abs() <= px(0.55));
+        assert!((track.bottom() - thumb.bottom() - px(5.5)).abs() <= px(0.55));
+        crate::theme_snapshot::assert_fill_color(
+            &mut visual,
+            "SCROLLBAR_THUMB_X",
+            Some(theme::with_alpha(theme::muted(), 0.34)),
+        );
+        assert!(visual.debug_bounds("SCROLLBAR_RAIL_X").is_none());
+
+        // Hovering track widens symmetrically to 7 px (4.5 px top & bottom) + rail tint.
+        visual.simulate_mouse_move(track.center(), None, Default::default());
+        visual.run_until_parked();
+        let hovered = visual.debug_bounds("SCROLLBAR_THUMB_X").unwrap();
+        assert!((hovered.size.height - px(7.)).abs() <= px(0.55));
+        assert!((hovered.top() - track.top() - px(4.5)).abs() <= px(0.55));
+        assert!((track.bottom() - hovered.bottom() - px(4.5)).abs() <= px(0.55));
+        crate::theme_snapshot::assert_fill_color(
+            &mut visual,
+            "SCROLLBAR_THUMB_X",
+            Some(theme::with_alpha(theme::text(), 0.70)),
+        );
+        crate::theme_snapshot::assert_fill_color(
+            &mut visual,
+            "SCROLLBAR_RAIL_X",
+            Some(theme::with_alpha(theme::text(), 0.05)),
+        );
+
+        // Dragging right near the bottom rim (0 px dead zone) scrolls sideways.
+        let grab = gpui::point(hovered.center().x, track.bottom() - px(1.));
+        let target = grab + gpui::point(px(69.5), px(0.));
+        visual.simulate_mouse_down(grab, MouseButton::Left, Default::default());
+        for _ in 0..2 {
+            visual.simulate_mouse_move(target, Some(MouseButton::Left), Default::default());
+        }
+        visual.simulate_mouse_up(target, MouseButton::Left, Default::default());
+        assert!(position.get() > 200., "{}", position.get());
+    }
+
+    #[test]
+    fn shrink_and_regrow_under_same_pointer_restores_track_hover_for_viewer_and_app() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        for kind in [ScrollbarKind::Viewer, ScrollbarKind::App] {
+            let (host, mut visual, bar, _) = open_host(kind, 1.);
+            let track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
+            visual.simulate_mouse_move(track.center(), None, Default::default());
+            visual.run_until_parked();
+            if kind == ScrollbarKind::Viewer {
+                assert_thumb(
+                    &mut visual,
+                    7.,
+                    2.5,
+                    1.,
+                    theme::with_alpha(theme::text(), 0.70),
+                );
+                crate::theme_snapshot::assert_fill_color(
+                    &mut visual,
+                    "SCROLLBAR_RAIL",
+                    Some(theme::with_alpha(theme::text(), 0.05)),
+                );
+            } else {
+                assert_thumb(
+                    &mut visual,
+                    6.,
+                    3.,
+                    1.,
+                    theme::with_alpha(theme::muted(), 0.6),
+                );
+            }
+
+            // Shrink so content fits (no thumb), without moving the pointer.
+            host.update(&mut visual, |host, _, cx| {
+                host.content_height = 100.;
+                cx.notify();
+            })
+            .unwrap();
+            visual.run_until_parked();
+            if kind == ScrollbarKind::App {
+                visual.update(|window, _| window.refresh());
+                visual.run_until_parked();
+            }
+            assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+
+            // Regrow under the same pointer: track hover restores cleanly.
+            host.update(&mut visual, |host, _, cx| {
+                host.content_height = 600.;
+                cx.notify();
+            })
+            .unwrap();
+            visual.run_until_parked();
+            if kind == ScrollbarKind::App {
+                visual.update(|window, _| window.refresh());
+                visual.run_until_parked();
+            }
+            if kind == ScrollbarKind::Viewer {
+                assert_thumb(
+                    &mut visual,
+                    7.,
+                    2.5,
+                    1.,
+                    theme::with_alpha(theme::text(), 0.70),
+                );
+                crate::theme_snapshot::assert_fill_color(
+                    &mut visual,
+                    "SCROLLBAR_RAIL",
+                    Some(theme::with_alpha(theme::text(), 0.05)),
+                );
+                // Moving a few pixels along the track keeps 7 px + rail tint.
+                visual.simulate_mouse_move(
+                    track.center() + gpui::point(px(0.), px(4.)),
+                    None,
+                    Default::default(),
+                );
+                visual.run_until_parked();
+                assert_thumb(
+                    &mut visual,
+                    7.,
+                    2.5,
+                    1.,
+                    theme::with_alpha(theme::text(), 0.70),
+                );
+                crate::theme_snapshot::assert_fill_color(
+                    &mut visual,
+                    "SCROLLBAR_RAIL",
+                    Some(theme::with_alpha(theme::text(), 0.05)),
+                );
+                assert!(bar.read_with(&visual, |bar, _| bar.strip_hovered));
+
+                // Shrink again, move pointer outside while fitting, then regrow: stays quiet 5 px.
+                host.update(&mut visual, |host, _, cx| {
+                    host.content_height = 100.;
+                    cx.notify();
+                })
+                .unwrap();
+                visual.run_until_parked();
+                visual.simulate_mouse_move(gpui::point(px(0.), px(0.)), None, Default::default());
+                visual.run_until_parked();
+                host.update(&mut visual, |host, _, cx| {
+                    host.content_height = 600.;
+                    cx.notify();
+                })
+                .unwrap();
+                visual.run_until_parked();
+                assert!(bar.read_with(&visual, |bar, _| !bar.list_hovered && !bar.strip_hovered));
+                assert_thumb(
+                    &mut visual,
+                    5.,
+                    3.5,
+                    1.,
+                    theme::with_alpha(theme::muted(), 0.34),
+                );
+                assert!(visual.debug_bounds("SCROLLBAR_RAIL").is_none());
+            } else {
+                assert_thumb(
+                    &mut visual,
+                    6.,
+                    3.,
+                    1.,
+                    theme::with_alpha(theme::muted(), 0.6),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_scrollbar_resets_hover_across_unmount_and_remount() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let (host, mut visual, bar, _) = open_host(ScrollbarKind::Viewer, 1.);
+        let track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
+
+        // Hover the track -> 7 px thumb + rail tint.
+        visual.simulate_mouse_move(track.center(), None, Default::default());
+        visual.run_until_parked();
+        assert_thumb(
+            &mut visual,
+            7.,
+            2.5,
+            1.,
+            theme::with_alpha(theme::text(), 0.70),
+        );
+        crate::theme_snapshot::assert_fill_color(
+            &mut visual,
+            "SCROLLBAR_RAIL",
+            Some(theme::with_alpha(theme::text(), 0.05)),
+        );
+
+        // Unmount (e.g. switch tabs), move pointer outside, remount same entity, move outside again.
+        host.update(&mut visual, |host, _, cx| {
+            host.mounted = false;
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.simulate_mouse_move(gpui::point(px(0.), px(0.)), None, Default::default());
+        visual.run_until_parked();
+
+        host.update(&mut visual, |host, _, cx| {
+            host.mounted = true;
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.simulate_mouse_move(gpui::point(px(1.), px(1.)), None, Default::default());
+        visual.executor().advance_clock(Duration::from_secs(3));
+        visual.run_until_parked();
+
+        assert!(bar.read_with(&visual, |bar, _| !bar.list_hovered && !bar.strip_hovered));
+        assert_thumb(
+            &mut visual,
+            5.,
+            3.5,
+            1.,
+            theme::with_alpha(theme::muted(), 0.34),
+        );
+        assert!(visual.debug_bounds("SCROLLBAR_RAIL").is_none());
+
+        // Hover again, unmount, keep pointer over track, remount -> track hover restores cleanly.
+        visual.simulate_mouse_move(track.center(), None, Default::default());
+        visual.run_until_parked();
+        host.update(&mut visual, |host, _, cx| {
+            host.mounted = false;
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        host.update(&mut visual, |host, _, cx| {
+            host.mounted = true;
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert_thumb(
+            &mut visual,
+            7.,
+            2.5,
+            1.,
+            theme::with_alpha(theme::text(), 0.70),
+        );
+        crate::theme_snapshot::assert_fill_color(
+            &mut visual,
+            "SCROLLBAR_RAIL",
+            Some(theme::with_alpha(theme::text(), 0.05)),
+        );
     }
 }

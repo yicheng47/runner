@@ -15,14 +15,14 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, fill, point, px, relative, size, svg, App, Bounds, ClipboardItem, ContentMask, Context,
-    CursorStyle, DispatchPhase, Element, Entity, FocusHandle, Font, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style,
-    TextAlign, TextRun, Window,
+    div, fill, point, px, relative, rems, size, svg, App, Bounds, ClipboardItem, ContentMask,
+    Context, CursorStyle, DispatchPhase, Element, Entity, FocusHandle, Font, GlobalElementId,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, KeyDownEvent, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine,
+    SharedString, Style, TextAlign, TextRun, Window,
 };
 use runner_app::ui::{
-    app_scrollbar_gutter, Scrollbar, ScrollbarKind, ScrollbarLanes, ScrollbarMetrics,
+    viewer_corner_clearance, Scrollbar, ScrollbarKind, ScrollbarLanes, ScrollbarMetrics,
 };
 use runner_core::protocol::changes::{DiffHunk, DiffOp};
 
@@ -44,6 +44,7 @@ const GUTTER_PAD_LEFT: f32 = 8.;
 const COL_GAP: f32 = 8.;
 const SIGN_WIDTH: f32 = 10.;
 const TEXT_GAP: f32 = 8.;
+const SPLIT_LEFT_INSET: f32 = 8.;
 const TEXT_PAD_RIGHT: f32 = 24.;
 const TOP_PAD: f32 = 6.;
 const BOTTOM_PAD_NO_FOOTER: f32 = 8.;
@@ -102,6 +103,7 @@ struct Metrics {
     right_num_right: Pixels,
     right_sign_left: Pixels,
     right_text_left: Pixels,
+    split_left_inset: Pixels,
     lanes: ScrollbarLanes,
 }
 
@@ -118,7 +120,7 @@ impl Metrics {
     }
 
     fn left_text_width(&self) -> Pixels {
-        (self.left_col_width - self.text_left).max(px(0.))
+        (self.left_col_width - self.split_left_inset - self.text_left).max(px(0.))
     }
 
     fn right_text_width(&self) -> Pixels {
@@ -160,7 +162,9 @@ impl Metrics {
 
     fn side_right_abs(&self, side: DiffSide) -> Pixels {
         match (self.mode, side) {
-            (DiffViewMode::Split, DiffSide::Left) => self.bounds.left() + self.left_col_width,
+            (DiffViewMode::Split, DiffSide::Left) => {
+                self.bounds.left() + self.left_col_width - self.split_left_inset
+            }
             _ => self.viewport().right(),
         }
     }

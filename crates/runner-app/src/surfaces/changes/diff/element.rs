@@ -94,6 +94,8 @@ impl Element for UnifiedDiffElement {
         let right_sign_left = right_num_right + px(COL_GAP);
         let right_text_left = right_sign_left + px(SIGN_WIDTH + TEXT_GAP);
 
+        let rem_size = window.rem_size();
+        let split_left_inset = rems(SPLIT_LEFT_INSET / 16.).to_pixels(rem_size);
         let mut metrics = Metrics {
             mode,
             bounds,
@@ -109,35 +111,38 @@ impl Element for UnifiedDiffElement {
             right_num_right,
             right_sign_left,
             right_text_left,
+            split_left_inset,
             lanes: ScrollbarLanes::default(),
         };
         let view = self.view.read(cx);
-        metrics.lanes = ScrollbarLanes::measure(
-            view.content_height(&metrics),
-            bounds.size.height,
-            app_scrollbar_gutter().to_pixels(window.rem_size()),
-            |right| {
-                let lanes = ScrollbarLanes {
-                    right,
-                    bottom: px(0.),
-                };
-                view.overflow_x(&Metrics { lanes, ..metrics })
-            },
-        );
+        metrics.lanes = ScrollbarLanes::viewer(rem_size, |right| {
+            let lanes = ScrollbarLanes {
+                right,
+                bottom: px(0.),
+            };
+            view.overflow_x(&Metrics { lanes, ..metrics })
+        });
         let viewport = metrics.viewport();
         let scroll_hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let text_hitbox = window.insert_hitbox(viewport, HitboxBehavior::Normal);
 
-        self.view.update(cx, |view, cx| {
+        let mut notify_lanes = false;
+        self.view.update(cx, |view, _| {
             let previous = view.metrics.replace(Some(metrics));
-            // The bars and the footer are laid out from the last frame's lanes.
+            // The footer is laid out from the last frame's lanes.
             if previous.map(|metrics| metrics.lanes) != Some(metrics.lanes) {
-                cx.notify();
+                notify_lanes = true;
             }
             view.apply_reveal(&metrics);
             view.clamp_scroll(&metrics);
-            view.measure_scrollbars(&metrics);
+            view.measure_scrollbars(&metrics, rem_size);
         });
+        if notify_lanes {
+            let view = self.view.downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = view.update(cx, |_, cx| cx.notify());
+            });
+        }
 
         let view = self.view.read(cx);
         let scroll = view.scroll;

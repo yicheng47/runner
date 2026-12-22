@@ -1235,10 +1235,16 @@ impl UnifiedViewer {
                 }
             }
         };
+        let uses_viewer_bottom_clearance = matches!(
+            &doc.content,
+            Content::Text(_) | Content::Deleted(Some(DeletedContent::Text(_)))
+        ) && !self.shows_markdown_rendered(doc)
+            && !self.shows_svg_rendered(doc);
         div()
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
+            .when(!uses_viewer_bottom_clearance, |el| el.pb(rems(8. / 16.)))
             .flex()
             .flex_col()
             .child(subbar)
@@ -1573,6 +1579,14 @@ impl UnifiedViewer {
             },
         };
 
+        let uses_viewer_bottom_clearance = matches!(
+            &doc.diff,
+            FileTabDiff::Loaded(loaded)
+                if matches!(
+                    loaded.kind,
+                    LoadedDiffKind::Unified(_) | LoadedDiffKind::Svg { source: true, .. }
+                )
+        );
         div()
             .id("changes-diff-column")
             .when(cfg!(test), |el| {
@@ -1581,6 +1595,7 @@ impl UnifiedViewer {
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
+            .when(!uses_viewer_bottom_clearance, |el| el.pb(rems(8. / 16.)))
             .flex()
             .flex_col()
             .child(header)
@@ -1854,7 +1869,6 @@ impl Render for UnifiedViewer {
                     .flex_1()
                     .min_w(px(0.))
                     .min_h(px(0.))
-                    .pb(rems(8. / 16.))
                     .flex()
                     .flex_col()
                     .child(file),
