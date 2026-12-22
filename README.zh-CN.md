@@ -34,13 +34,15 @@
 </p>
 
 <p align="center">
-  <img src="assets/hero.png" alt="桌面端的 Claude Code 终端显示 5 项测试全部通过。右侧的 Antigravity CLI 负责代码审查，Codex 负责测试验证。两张 iPhone 截图分别展示项目列表和团队发来的问题。" width="100%" />
+  <img src="assets/hero.png" alt="桌面端的 Claude Code 终端显示 5 项测试全部通过，Antigravity CLI 负责代码审查，Codex 负责测试验证。右侧的 iPhone 展示项目列表，Android 手机展示任务动态和团队发来的问题。" width="100%" />
 </p>
 
 <p align="center">
   <a href="#快速上手">快速上手</a>
   ·
   <a href="#演示">演示</a>
+  ·
+  <a href="#移动端">移动端</a>
   ·
   <a href="#功能">功能</a>
   ·
@@ -49,8 +51,6 @@
   <a href="#支持的-agent">Agent</a>
   ·
   <a href="#示例-crew">Crew 示例</a>
-  ·
-  <a href="#移动端">移动端</a>
   ·
   <a href="#社区">社区</a>
   ·
@@ -70,6 +70,23 @@
 看看团队如何在真实终端里协作、向你提问，再到侧边栏查看改动，用手机跟进进度。
 
 https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
+
+## 移动端
+
+用手机连接已配对的 Mac、Windows 或 Linux 电脑，查看实时终端，发起对话和任务，随时回复团队。两个移动端应用均已开源。
+
+| 平台 | 阶段 | 安装 | 源码 |
+| --- | --- | --- | --- |
+| iOS | 公测 | [通过 TestFlight 加入公测](https://testflight.apple.com/join/CRdfZzmS) | [runner-ios](https://github.com/yicheng47/runner-ios) |
+| Android | Alpha | [下载 APK](https://github.com/yicheng47/runner-android/releases/latest) | [runner-android](https://github.com/yicheng47/runner-android) |
+
+[通过局域网或 Tailscale 直连](./docs/guide/zh-CN/guides/remote-access.md)，扫描一次性二维码或使用配对链接即可。直连无需 Runner 账号或邀请码。
+
+> **可选的中继服务**。Runner 官方中继支持云端设备发现、直连失败时的备用连接和 iPhone 推送通知。目前仅在中国大陆开放邀请制内测。[加入中继内测候补名单 →](https://runnersh.dev/zh-CN/beta/)
+
+<p align="center">
+  <img src="assets/ios-showcase-0.22.0.png" alt="Runner iOS 版的连接拓扑、活跃会话、团队提问和实时终端" width="100%" />
+</p>
 
 ## 功能
 
@@ -120,23 +137,6 @@ https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 > 修复 README.md 中的失效链接。请 reviewer 逐一核对链接指向的页面。把改动留在工作区，不要提交，方便我查看 diff。
 
 [浏览示例团队](./examples/)，包括开发、写作和视频制作等场景。通过 **小队 → + → 导入模板…** 导入 `.crew.toml` 文件，或运行 `runner crew import <file> --dry-run` 预览导入计划。[导入团队和角色 →](./docs/guide/zh-CN/guides/build-a-crew.md#分享或导入模板)
-
-## 移动端
-
-用手机连接已配对的 Mac、Windows 或 Linux 电脑，查看实时终端，发起对话和任务，随时回复团队。两个移动端应用均已开源。
-
-| 平台 | 阶段 | 安装 | 源码 |
-| --- | --- | --- | --- |
-| iOS | 公测 | [通过 TestFlight 加入公测](https://testflight.apple.com/join/CRdfZzmS) | [runner-ios](https://github.com/yicheng47/runner-ios) |
-| Android | Alpha | [下载 APK](https://github.com/yicheng47/runner-android/releases/latest) | [runner-android](https://github.com/yicheng47/runner-android) |
-
-[通过局域网或 Tailscale 直连](./docs/guide/zh-CN/guides/remote-access.md)，扫描一次性二维码或使用配对链接即可。直连无需 Runner 账号或邀请码。
-
-> **可选的中继服务**。Runner 官方中继支持云端设备发现、直连失败时的备用连接和 iPhone 推送通知。目前仅在中国大陆开放邀请制内测。[加入中继内测候补名单 →](https://runnersh.dev/zh-CN/beta/)
-
-<p align="center">
-  <img src="assets/ios-showcase-0.22.0.png" alt="Runner iOS 版的连接拓扑、活跃会话、团队提问和实时终端" width="100%" />
-</p>
 
 ## 社区
 

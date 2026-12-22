@@ -34,13 +34,15 @@
 </p>
 
 <p align="center">
-  <img src="assets/hero.png" alt="Masaüstünde Claude Code terminali beş testin de geçtiğini gösteriyor. Antigravity CLI kodu inceliyor, Codex test sonuçlarını doğruluyor. İki iPhone ekranında proje listesi ve ekibin sorusu yer alıyor." width="100%" />
+  <img src="assets/hero.png" alt="Masaüstünde Claude Code terminali beş testin de geçtiğini gösteriyor. Antigravity CLI kodu inceliyor, Codex test sonuçlarını doğruluyor. Bir iPhone ekranında proje listesi, bir Android telefon ekranında ise görev akışı ve ekibin sorusu yer alıyor." width="100%" />
 </p>
 
 <p align="center">
   <a href="#hızlı-başlangıç">Hızlı başlangıç</a>
   ·
   <a href="#demo">Demo</a>
+  ·
+  <a href="#mobil">Mobil</a>
   ·
   <a href="#özellikler">Özellikler</a>
   ·
@@ -49,8 +51,6 @@
   <a href="#desteklenen-ajanlar">Ajanlar</a>
   ·
   <a href="#örnek-ekip">Örnek ekip</a>
-  ·
-  <a href="#mobil">Mobil</a>
   ·
   <a href="#topluluk">Topluluk</a>
   ·
@@ -70,6 +70,23 @@ Bir ekiple başlamak için kurulum sırasında başlangıç ekibi seçeneğini a
 Bir ekibin gerçek terminallerde nasıl çalıştığını ve size nasıl soru sorduğunu izleyin. Ardından değişiklikleri inceleyin ve çalışmayı telefonunuzdan takip edin.
 
 https://github.com/user-attachments/assets/13e4d920-a803-47d5-8a99-8078b364bc3e
+
+## Mobil
+
+Telefonunuzdan eşleştirdiğiniz Mac, Windows veya Linux bilgisayarındaki canlı terminalleri izleyin, sohbet ve görev başlatın ve ekibinize yanıt verin. Her iki mobil uygulama da açık kaynaklıdır.
+
+| Platform | Aşama | Kurulum | Kaynak kodu |
+| --- | --- | --- | --- |
+| iOS | Herkese açık beta | [TestFlight üzerinden katılın](https://testflight.apple.com/join/CRdfZzmS) | [runner-ios](https://github.com/yicheng47/runner-ios) |
+| Android | Alfa | [APK dosyasını indirin](https://github.com/yicheng47/runner-android/releases/latest) | [runner-android](https://github.com/yicheng47/runner-android) |
+
+Tek kullanımlık QR kodu veya bağlantıyla [yerel ağınız ya da Tailscale üzerinden eşleştirin](./docs/guide/guides/remote-access.md). Doğrudan bağlantı için Runner hesabı veya davetiye gerekmez.
+
+> **İsteğe bağlı aktarım hizmeti.** Runner’ın aktarım sunucusu bulut üzerinden cihaz keşfi, doğrudan bağlantı kurulamadığında yedek bağlantı ve iPhone’a anlık bildirim sağlar. Hizmet şu anda yalnızca Çin anakarasında davetle erişilen özel beta aşamasındadır. [Bekleme listesine katılın →](https://runnersh.dev/beta/)
+
+<p align="center">
+  <img src="assets/ios-showcase-0.22.0.png" alt="iOS için Runner’da bağlantı haritası, etkin oturumlar, ekipten gelen bir soru ve canlı terminal" width="100%" />
+</p>
 
 ## Özellikler
 
@@ -120,23 +137,6 @@ Ajanların dosyaları düzenleyip komut çalıştırabileceği bir test deposund
 > README.md dosyasındaki bozuk bağlantıları düzeltin. İncelemeyi yapan ajan her bağlantının hedefini doğrulasın. Değişiklikleri inceleyebilmem için commit oluşturmayın.
 
 Yazılım geliştirme, yazı ve video üretimi için [örnek ekiplere göz atın](./examples/). `.crew.toml` dosyasını **Crews → + → Import template…** ile içe aktarın veya önizleme için `runner crew import <file> --dry-run` komutunu çalıştırın. [Ekipleri ve rolleri içe aktarma →](./docs/guide/guides/build-a-crew.md#share-or-import-a-template)
-
-## Mobil
-
-Telefonunuzdan eşleştirdiğiniz Mac, Windows veya Linux bilgisayarındaki canlı terminalleri izleyin, sohbet ve görev başlatın ve ekibinize yanıt verin. Her iki mobil uygulama da açık kaynaklıdır.
-
-| Platform | Aşama | Kurulum | Kaynak kodu |
-| --- | --- | --- | --- |
-| iOS | Herkese açık beta | [TestFlight üzerinden katılın](https://testflight.apple.com/join/CRdfZzmS) | [runner-ios](https://github.com/yicheng47/runner-ios) |
-| Android | Alfa | [APK dosyasını indirin](https://github.com/yicheng47/runner-android/releases/latest) | [runner-android](https://github.com/yicheng47/runner-android) |
-
-Tek kullanımlık QR kodu veya bağlantıyla [yerel ağınız ya da Tailscale üzerinden eşleştirin](./docs/guide/guides/remote-access.md). Doğrudan bağlantı için Runner hesabı veya davetiye gerekmez.
-
-> **İsteğe bağlı aktarım hizmeti.** Runner’ın aktarım sunucusu bulut üzerinden cihaz keşfi, doğrudan bağlantı kurulamadığında yedek bağlantı ve iPhone’a anlık bildirim sağlar. Hizmet şu anda yalnızca Çin anakarasında davetle erişilen özel beta aşamasındadır. [Bekleme listesine katılın →](https://runnersh.dev/beta/)
-
-<p align="center">
-  <img src="assets/ios-showcase-0.22.0.png" alt="iOS için Runner’da bağlantı haritası, etkin oturumlar, ekipten gelen bir soru ve canlı terminal" width="100%" />
-</p>
 
 ## Topluluk
 
