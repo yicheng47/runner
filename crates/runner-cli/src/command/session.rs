@@ -1,6 +1,7 @@
 use runner_core::protocol::{
-    parse_key_chord, validate_text_input, SessionCaller, SessionCaptureArgs, SessionRawBytes,
-    SessionSendArgs, SessionSendKeyArgs, SessionSendPayload, INPUT_MAX_BYTES,
+    parse_key_chord, validate_text_input, ScopedSessionStartArgs, ScopedSessionStartTarget,
+    SessionCaller, SessionCaptureArgs, SessionRawBytes, SessionSendArgs, SessionSendKeyArgs,
+    SessionSendPayload, INPUT_MAX_BYTES,
 };
 
 use super::*;
@@ -12,12 +13,97 @@ pub(super) fn validate_session_command(
     session: Option<&str>,
 ) -> Result<(), CliError> {
     match command {
+        SessionCommand::Start {
+            role,
+            runtime,
+            shell,
+            model,
+            effort,
+            speed,
+            target,
+            prompt,
+            prompt_file,
+            ..
+        } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner session start is for the person or an external operator; ask the person to start a session",
+                ));
+            }
+            let selected =
+                usize::from(role.is_some()) + usize::from(runtime.is_some()) + usize::from(*shell);
+            if selected != 1 {
+                return Err(CliError::usage(
+                    "runner session start requires exactly one role, --runtime, or --shell",
+                ));
+            }
+            let is_shell = *shell
+                || runtime
+                    .as_deref()
+                    .is_some_and(|rt| rt.eq_ignore_ascii_case("shell"));
+            if is_shell {
+                if model.is_some()
+                    || effort.is_some()
+                    || speed.is_some()
+                    || target.is_some()
+                    || prompt.is_some()
+                    || prompt_file.is_some()
+                {
+                    return Err(CliError::usage(
+                        "runner session start: --model, --effort, --speed, --target, --prompt, and --prompt-file cannot be used with --shell or --runtime shell",
+                    ));
+                }
+                return Ok(());
+            }
+            if let Some(runtime) = runtime.as_deref() {
+                runtime_command(runtime)?;
+            }
+            validate_target(*target)?;
+            if let Some(inline) = prompt.as_deref() {
+                if inline.trim().is_empty() {
+                    return Err(CliError::usage(
+                        "runner session start: --prompt must not be blank",
+                    ));
+                }
+            }
+            Ok(())
+        }
         SessionCommand::List {
+            live,
+            kind,
             project,
             mission,
             tab,
+            archived,
             ..
         } => {
+            if *archived {
+                if matches!(context, BusContext::Mission(_)) {
+                    return Err(CliError::usage(
+                        "runner session list: --archived is not available inside a mission",
+                    ));
+                }
+                if *live {
+                    return Err(CliError::usage(
+                        "runner session list: --archived cannot be combined with --live",
+                    ));
+                }
+                if mission.is_some() {
+                    return Err(CliError::usage(
+                        "runner session list: --archived cannot be combined with --mission",
+                    ));
+                }
+                if tab.is_some() {
+                    return Err(CliError::usage(
+                        "runner session list: --archived cannot be combined with --tab",
+                    ));
+                }
+                if kind.is_some_and(|kind| kind != SessionKindArg::Chat) {
+                    return Err(CliError::usage(
+                        "runner session list: --archived only applies to chat sessions",
+                    ));
+                }
+            }
             if let Some(project) = project.as_deref() {
                 if project.trim().is_empty() {
                     return Err(CliError::usage(
@@ -63,7 +149,7 @@ pub(super) fn validate_session_command(
                     "runner session capture: -q is not supported",
                 ));
             }
-            validate_live_session_ref("runner session capture", target)?;
+            validate_session_ref("runner session capture", target)?;
             if *lines == Some(0) {
                 return Err(CliError::usage(
                     "runner session capture: --lines must be greater than zero",
@@ -77,7 +163,7 @@ pub(super) fn validate_session_command(
             stdin,
             raw,
         } => {
-            validate_live_session_ref("runner session send", target)?;
+            validate_session_ref("runner session send", target)?;
             if *raw && !*stdin {
                 return Err(CliError::usage(
                     "runner session send: --raw requires --stdin",
@@ -102,7 +188,7 @@ pub(super) fn validate_session_command(
             session: target,
             key,
         } => {
-            validate_live_session_ref("runner session send-key", target)?;
+            validate_session_ref("runner session send-key", target)?;
             parse_key_chord(key)
                 .map_err(|err| CliError::usage(format!("runner session send-key: {err}")))?;
             Ok(())
@@ -117,20 +203,90 @@ pub(super) fn validate_session_command(
         }
         SessionCommand::Show {
             session: Some(session),
+        } => validate_session_ref("runner session show", session),
+        SessionCommand::Stop { session } => validate_session_ref("runner session stop", session),
+        SessionCommand::Resume { session } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner session resume is for the person or an external operator; ask the person to resume a session",
+                ));
+            }
+            validate_session_ref("runner session resume", session)
         }
-        | SessionCommand::Stop { session }
-        | SessionCommand::Archive { session, .. }
-        | SessionCommand::Resume { session }
-        | SessionCommand::Restart { session } => {
-            if session.trim().is_empty() {
-                return Err(CliError::usage("session reference must not be empty"));
+        SessionCommand::Restart { session } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner session restart is for the person or an external operator; ask the person to restart a session",
+                ));
+            }
+            validate_session_ref("runner session restart", session)
+        }
+        SessionCommand::Archive { session, .. } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner session archive is for the person or an external operator; ask the person to archive a session",
+                ));
+            }
+            validate_session_ref("runner session archive", session)
+        }
+        SessionCommand::Unarchive { session } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner session unarchive is for the person or an external operator; ask the person to unarchive a session",
+                ));
+            }
+            validate_session_ref("runner session unarchive", session)
+        }
+        SessionCommand::Rename { session, title } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner session rename is for the person or an external operator; ask the person to rename a session",
+                ));
+            }
+            validate_session_ref("runner session rename", session)?;
+            if title.trim().is_empty() {
+                return Err(CliError::usage(
+                    "runner session rename: title must not be blank",
+                ));
+            }
+            Ok(())
+        }
+        SessionCommand::Pin { session } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner session pin is for the person or an external operator; ask the person to pin a session",
+                ));
+            }
+            validate_session_ref("runner session pin", session)
+        }
+        SessionCommand::Unpin { session } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner session unpin is for the person or an external operator; ask the person to unpin a session",
+                ));
+            }
+            validate_session_ref("runner session unpin", session)
+        }
+        SessionCommand::Fork { session, title } => {
+            if matches!(context, BusContext::Mission(_)) {
+                return Err(CliError::usage(
+                    "runner session fork is for the person or an external operator; ask the person to fork a session",
+                ));
+            }
+            validate_session_ref("runner session fork", session)?;
+            if let Some(title) = title.as_deref() {
+                if title.trim().is_empty() {
+                    return Err(CliError::usage(
+                        "runner session fork: --title must not be blank",
+                    ));
+                }
             }
             Ok(())
         }
     }
 }
 
-fn validate_live_session_ref(command: &str, target: &str) -> Result<(), CliError> {
+pub(super) fn validate_session_ref(command: &str, target: &str) -> Result<(), CliError> {
     if target.trim().is_empty() {
         return Err(CliError::usage(format!(
             "{command}: session reference must not be empty"
@@ -234,6 +390,14 @@ pub(super) async fn run_session(
     .await
 }
 
+fn serialize_tool_response(value: impl serde::Serialize) -> Result<ToolResponse, CliError> {
+    let value = serde_json::to_value(value).map_err(|error| CliError {
+        code: 1,
+        message: error.to_string(),
+    })?;
+    response(value)
+}
+
 pub(super) async fn run_session_with_stdin(
     client: &impl Caller,
     command: &SessionCommand,
@@ -242,17 +406,122 @@ pub(super) async fn run_session_with_stdin(
     stdin: impl std::io::Read,
 ) -> Result<ToolResponse, CliError> {
     match command {
-        SessionCommand::List { .. } => {
-            let Some(filter) = command.list_filter() else {
-                return call(client, "session_list", json!({})).await;
+        SessionCommand::Start {
+            role,
+            runtime,
+            shell,
+            model,
+            effort,
+            speed,
+            project,
+            cwd,
+            worktree,
+            base,
+            target,
+            prompt,
+            prompt_file,
+        } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let is_shell = *shell
+                || runtime
+                    .as_deref()
+                    .is_some_and(|rt| rt.eq_ignore_ascii_case("shell"));
+            let initial_prompt = if is_shell {
+                None
+            } else {
+                match read_text_with_stdin(
+                    prompt.as_deref(),
+                    prompt_file.as_deref(),
+                    "prompt",
+                    stdin,
+                )? {
+                    Some(text) if text.trim().is_empty() => {
+                        return Err(CliError::usage(
+                            "runner session start: prompt must not be blank",
+                        ));
+                    }
+                    other => other,
+                }
+            };
+            let resolved_project = match project {
+                Some(project) => Some(resolve_project(client, project).await?),
+                None => None,
+            };
+            let project_id = resolved_project.as_ref().map(|project| project.id.clone());
+            let cwd = match (cwd.as_deref(), resolved_project) {
+                (Some(path), _) => Some(absolute_path(path)?),
+                (None, Some(project)) if project.cwd.is_some() => None,
+                (None, _) => Some(absolute_path(Path::new("."))?),
+            };
+            let worktree = worktree
+                .as_ref()
+                .map(|branch| runner_core::protocol::WorktreeSpec {
+                    branch: branch.clone(),
+                    base: base.clone(),
+                });
+            let speed = speed.and_then(|s| match s {
+                SpeedArg::Inherit => None,
+                SpeedArg::Standard => Some(runner_core::protocol::CodexSpeed::Standard),
+                SpeedArg::Fast => Some(runner_core::protocol::CodexSpeed::Fast),
+            });
+            let execution_target = target.map(|t| match t {
+                TargetArg::Native => runner_core::wsl_paths::TargetOverride::Native,
+                TargetArg::Wsl => runner_core::wsl_paths::TargetOverride::Wsl2,
+            });
+            let start_target = if is_shell {
+                ScopedSessionStartTarget::Shell
+            } else if let Some(role) = role.as_deref() {
+                let role_id = resolve_role(client, role).await?.id;
+                ScopedSessionStartTarget::Role {
+                    role_id,
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    speed,
+                    initial_prompt,
+                    execution_target,
+                }
+            } else {
+                let raw_rt = runtime.as_deref().expect("validated exactly one target");
+                let parsed_rt = runner_core::Runtime::parse(raw_rt)
+                    .ok_or_else(|| CliError::usage(format!("unknown role runtime {raw_rt:?}")))?;
+                ScopedSessionStartTarget::Runtime {
+                    runtime: parsed_rt,
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    speed,
+                    initial_prompt,
+                    execution_target,
+                }
             };
             let caller = session_caller(context, caller_session)?;
-            let entries = client.session_list_scoped(caller, filter).await?;
-            let value = serde_json::to_value(entries).map_err(|error| CliError {
-                code: 1,
-                message: error.to_string(),
-            })?;
-            response(value)
+            let output = client
+                .session_start_scoped(ScopedSessionStartArgs {
+                    caller,
+                    target: start_target,
+                    project_id,
+                    cwd,
+                    worktree,
+                    scope: None,
+                    cols: None,
+                    rows: None,
+                })
+                .await?;
+            serialize_tool_response(output)
+        }
+        SessionCommand::List { .. } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let filter = command.list_filter().expect("list command has filter");
+            let caller = session_caller(context, caller_session)?;
+            let entries = client.session_list_scoped_v2(caller, filter).await?;
+            serialize_tool_response(entries)
+        }
+        SessionCommand::Show { session } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let detail = client
+                .session_show_scoped(caller, session.as_deref())
+                .await?;
+            serialize_tool_response(detail)
         }
         SessionCommand::Capture {
             session,
@@ -262,7 +531,7 @@ pub(super) async fn run_session_with_stdin(
             trim,
             unwrap,
         } => {
-            validate_live_session_ref("runner session capture", session)?;
+            validate_session_ref("runner session capture", session)?;
             if *lines == Some(0) {
                 return Err(CliError::usage(
                     "runner session capture: --lines must be greater than zero",
@@ -282,11 +551,7 @@ pub(super) async fn run_session_with_stdin(
                     unwrap: *unwrap,
                 })
                 .await?;
-            let value = serde_json::to_value(output).map_err(|error| CliError {
-                code: 1,
-                message: error.to_string(),
-            })?;
-            response(value)
+            serialize_tool_response(output)
         }
         SessionCommand::Send {
             session,
@@ -294,7 +559,7 @@ pub(super) async fn run_session_with_stdin(
             stdin: from_stdin,
             raw,
         } => {
-            validate_live_session_ref("runner session send", session)?;
+            validate_session_ref("runner session send", session)?;
             let payload = if *from_stdin {
                 read_stdin_payload(stdin, *raw)?
             } else {
@@ -318,14 +583,10 @@ pub(super) async fn run_session_with_stdin(
                     payload,
                 })
                 .await?;
-            let value = serde_json::to_value(output).map_err(|error| CliError {
-                code: 1,
-                message: error.to_string(),
-            })?;
-            response(value)
+            serialize_tool_response(output)
         }
         SessionCommand::SendKey { session, key } => {
-            validate_live_session_ref("runner session send-key", session)?;
+            validate_session_ref("runner session send-key", session)?;
             parse_key_chord(key)
                 .map_err(|err| CliError::usage(format!("runner session send-key: {err}")))?;
             let caller = session_caller(context, caller_session)?;
@@ -341,41 +602,70 @@ pub(super) async fn run_session_with_stdin(
                     key: key.clone(),
                 })
                 .await?;
-            let value = serde_json::to_value(output).map_err(|error| CliError {
-                code: 1,
-                message: error.to_string(),
-            })?;
-            response(value)
-        }
-        SessionCommand::Show { session } => {
-            let session_id =
-                resolve_session_arg(client, session.as_deref(), caller_session).await?;
-            call(client, "session_get", json!({"session_id": session_id})).await
+            serialize_tool_response(output)
         }
         SessionCommand::Stop { session } => {
-            let session_id = resolve_session(client, session).await?;
-            call(client, "session_stop", json!({"session_id": session_id})).await
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let out = client.session_stop_scoped(caller, session).await?;
+            serialize_tool_response(out)
+        }
+        SessionCommand::Resume { session } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let out = client.session_resume_scoped(caller, session).await?;
+            serialize_tool_response(out)
+        }
+        SessionCommand::Restart { session } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let out = client.session_restart_scoped(caller, session).await?;
+            serialize_tool_response(out)
         }
         SessionCommand::Archive {
             session,
             with_missions,
         } => {
-            let session_id = resolve_session(client, session).await?;
-            let args = if *with_missions {
-                json!({"session_id": session_id, "with_missions": true})
-            } else {
-                json!({"session_id": session_id})
-            };
-            call(client, "session_archive", args).await
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let out = client
+                .session_archive_scoped(caller, session, *with_missions)
+                .await?;
+            serialize_tool_response(out)
         }
-        SessionCommand::Resume { session } | SessionCommand::Restart { session } => {
-            let id = resolve_session(client, session).await?;
-            let tool = if matches!(command, SessionCommand::Resume { .. }) {
-                "session_resume"
-            } else {
-                "session_restart"
-            };
-            call(client, tool, json!({"session_id": id})).await
+        SessionCommand::Unarchive { session } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let out = client.session_unarchive_scoped(caller, session).await?;
+            serialize_tool_response(out)
+        }
+        SessionCommand::Rename { session, title } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let out = client
+                .session_rename_scoped(caller, session, title.clone())
+                .await?;
+            serialize_tool_response(out)
+        }
+        SessionCommand::Pin { session } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let out = client.session_pin_scoped(caller, session, true).await?;
+            serialize_tool_response(out)
+        }
+        SessionCommand::Unpin { session } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let out = client.session_pin_scoped(caller, session, false).await?;
+            serialize_tool_response(out)
+        }
+        SessionCommand::Fork { session, title } => {
+            validate_session_command(command, false, context, caller_session)?;
+            let caller = session_caller(context, caller_session)?;
+            let out = client
+                .session_fork_scoped(caller, session, title.clone())
+                .await?;
+            serialize_tool_response(out)
         }
     }
 }

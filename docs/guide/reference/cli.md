@@ -76,18 +76,22 @@ Every public `runner` command and option below comes from the CLI shipped with t
 - [runner mission dismiss-question](#runner-mission-dismiss-question)
 - [runner mission reopen-question](#runner-mission-reopen-question)
 - [runner mission answer](#runner-mission-answer)
-- [runner chat](#runner-chat)
-- [runner chat start](#runner-chat-start)
 - [runner session](#runner-session)
+- [runner session start](#runner-session-start)
 - [runner session list](#runner-session-list)
+- [runner session show](#runner-session-show)
 - [runner session capture](#runner-session-capture)
 - [runner session send](#runner-session-send)
 - [runner session send-key](#runner-session-send-key)
-- [runner session show](#runner-session-show)
 - [runner session stop](#runner-session-stop)
-- [runner session archive](#runner-session-archive)
 - [runner session resume](#runner-session-resume)
 - [runner session restart](#runner-session-restart)
+- [runner session archive](#runner-session-archive)
+- [runner session unarchive](#runner-session-unarchive)
+- [runner session rename](#runner-session-rename)
+- [runner session pin](#runner-session-pin)
+- [runner session unpin](#runner-session-unpin)
+- [runner session fork](#runner-session-fork)
 - [runner msg](#runner-msg)
 - [runner msg post](#runner-msg-post)
 - [runner msg read](#runner-msg-read)
@@ -103,12 +107,13 @@ runner — operate Runner from a shell or a mission session
 USAGE
   runner status
   runner daemon status|stop
+  runner remote computers|pair|forget|overview|login|logout|status|pin|devices|revoke|reset-identity
   runner project list|show|create|update|rename|delete
+  runner worktree create|list|remove
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
-  runner chat start
-  runner session list|capture|send|send-key|show|stop|archive|resume|restart
+  runner mission list|show|start|add-role|remove-role|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
+  runner session start|list|show|capture|send|send-key|stop|resume|restart|archive|unarchive|rename|pin|unpin|fork
   runner msg post|read
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
   runner ask --withdraw <id> --reason <text>
@@ -124,9 +129,6 @@ CONTEXT
   and use the event log directly; --mission naming another mission is refused.
   msg read optionally queries the existing daemon for a read cursor; offline reads still work.
   Outside, mission-scoped writes require --mission; --as names a roster handle.
-
-RESERVED FOR #562
-  spawn, ps, wait, stop <handle>, done
 ```
 
 ## Agent guide
@@ -141,7 +143,6 @@ DISCOVER
   runner role --help
   runner crew --help
   runner mission --help
-  runner chat --help
   runner session --help
   runner daemon --help
   runner msg --help
@@ -167,12 +168,24 @@ REFERENCES
   chat started inside a bound project's directory belongs to it. --project overrides and can
   be combined with --cwd. Run runner session show (no argument) for the current session's live project.
 
-FINDING AND CAPTURING SESSIONS
-  Without filters, runner session list lists recent direct chats. Add --live, --project, --mission,
-  --tab (or --tab here from a direct chat in one saved tab), or --search to filter unarchived
-  direct chats, shells and mission members visible to you (combined with AND).
-  Outside a mission you can list and capture eligible local sessions across projects. Inside a
-  mission you can list and capture only your own mission's active members and drawer shells.
+STARTING, FINDING, AND MANAGING SESSIONS
+  Start a direct chat or standalone terminal tab with:
+    runner session start (<role> | --runtime <rt> | --shell)
+      [--model <m>] [--effort <e>] [--speed <inherit|standard|fast>]
+      [--project <p>] [--cwd <dir>] [--worktree <branch> [--base <ref>]]
+      [--target <native|wsl>] [--prompt <text> | --prompt-file <path|->]
+  --runtime shell is equivalent to --shell (agent-only flags are refused).
+  runner session list lists all unarchived sessions visible to you (direct chats, shells, and
+  mission members) with one consistent schema and supports --live, --kind chat|member|shell,
+  --project, --mission, --tab (or --tab here from a direct chat in one saved tab), --search,
+  and --archived (archived direct chats, outside a mission only).
+  Manage sessions with runner session show [session], stop, resume, restart, archive [--with-missions],
+  unarchive, rename, pin, unpin, and fork [--title <title>].
+  Outside a mission you can inspect, start, and manage eligible local sessions across projects
+  (stopping a shell closes its pane—and its tab when it is the last pane). Inside a mission you can list, show, and capture
+  only your own mission's active members and drawer shells, and stop or write only to your own
+  mission's drawer shells; starting, resuming, restarting, archiving, unarchiving, renaming,
+  pinning, forking, and mission link belong to the person or an external operator.
   Use runner session capture <session> [--history <rows>] [--lines <rows>]
     [--format plain|vt|html] [--trim] [--unwrap] [--json]
   to read one bounded snapshot of a live local terminal's active screen (capped at 8 MiB; -q is
@@ -300,8 +313,7 @@ Commands:
   role      Manage reusable agent roles
   crew      Manage crews and their slots
   mission   Manage crew missions
-  chat      Start direct chats
-  session   Inspect and manage sessions
+  session   Start, inspect, and manage sessions
   msg       Post to or read a mission log
   ask       Ask the person at the app
   call      Call any registered socket tool
@@ -1553,15 +1565,29 @@ Options:
   -h, --help                   Print help
 ```
 
-## runner chat
+## runner session
 
 ```text
-Start direct chats
+Start, inspect, and manage sessions
 
-Usage: runner chat [OPTIONS] <COMMAND>
+Usage: runner session [OPTIONS] <COMMAND>
 
 Commands:
-  start  Start a role-backed or runtime-only direct chat
+  start      Start a role-backed chat, runtime-only chat, or standalone terminal tab
+  list       List visible sessions across projects, missions, and tabs (or archived direct chats)
+  show       Show one session with its live status and details
+  capture    Capture the active screen and optional history of a live local session
+  send       Paste text or write raw stdin bytes into a live local session (capped at 1 MiB)
+  send-key   Send one mode-aware logical key press to a live local session
+  stop       Stop a session (closes a terminal cleanly; leaves chats and mission members resumable)
+  resume     Resume a stopped or crashed chat or mission member
+  restart    Restart a mission session with a fresh conversation
+  archive    Stop and archive a direct chat
+  unarchive  Restore an archived direct chat to active lists
+  rename     Rename an unarchived direct chat
+  pin        Pin an unarchived direct chat (and its saved tab) in the sidebar
+  unpin      Unpin an unarchived direct chat (and its saved tab) in the sidebar
+  fork       Fork an unarchived forkable direct chat into a new tab
 
 Options:
       --json  Print the tool result as exact JSON
@@ -1569,101 +1595,104 @@ Options:
   -h, --help  Print help
 ```
 
-## runner chat start
+## runner session start
 
 ```text
-Start a role-backed or runtime-only direct chat
+Start a role-backed chat, runtime-only chat, or standalone terminal tab
 
-Usage: runner chat start [OPTIONS] [ROLE]
+Usage: runner session start [OPTIONS] <ROLE|--runtime <RUNTIME>|--shell>
 
 Arguments:
   [ROLE]
-
+          Role handle to start a direct chat for
 
 Options:
       --json
           Print the tool result as exact JSON
 
       --runtime <RUNTIME>
-          Start a role-free chat with this runtime
-
-      --model <MODEL>
-          Model override
+          Start a role-free chat with this runtime, or `shell` for a standalone terminal tab
 
   -q
           Print only result IDs
 
+      --shell
+          Open a standalone terminal tab running the login shell
+
+      --model <MODEL>
+          Model override (agent chats only)
+
       --effort <EFFORT>
-          Reasoning effort override
+          Reasoning effort override (agent chats only)
 
       --speed <SPEED>
-          Codex Speed override: inherit, standard, or fast
+          Codex Speed override: inherit, standard, or fast (agent chats only)
 
           [possible values: inherit, standard, fast]
 
       --project <PROJECT>
-          Project ID or exact name to file the chat under
+          Project ID or exact name to file the session under
 
       --cwd <CWD>
-          Chat directory; defaults to --project's directory or the current directory
+          Working directory; defaults to --project's directory or the current directory
 
       --worktree <WORKTREE>
-          Create or reuse a linked git worktree for the chat
+          Create or reuse a linked git worktree for the session
 
       --base <BASE>
           Base ref for a new worktree branch; requires --worktree
 
       --target <TARGET>
-          Execution environment override on Windows: native or wsl
+          Execution environment override on Windows: native or wsl (agent chats only)
 
           Possible values:
           - native: Run natively on the host OS
           - wsl:    Run inside the default WSL2 distribution (Windows only)
 
+      --prompt <PROMPT>
+          First user turn sent once the direct chat starts (agent chats only)
+
+      --prompt-file <PROMPT_FILE>
+          Read the first user turn from a file, or `-` for stdin (agent chats only)
+
   -h, --help
           Print help (see a summary with '-h')
-```
-
-## runner session
-
-```text
-Inspect and manage sessions
-
-Usage: runner session [OPTIONS] <COMMAND>
-
-Commands:
-  list      List recent direct-chat sessions, or filter visible sessions across projects, missions and tabs
-  capture   Capture the active screen and optional history of a live local session
-  send      Paste text or write raw stdin bytes into a live local session (capped at 1 MiB)
-  send-key  Send one mode-aware logical key press to a live local session
-  show      Show one session with its live agent status
-  stop      Stop a session and leave it resumable
-  archive   Stop and archive a direct chat
-  resume    Resume a stopped session
-  restart   Restart a mission session with a fresh conversation
-
-Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
 ```
 
 ## runner session list
 
 ```text
-List recent direct-chat sessions, or filter visible sessions across projects, missions and tabs
+List visible sessions across projects, missions, and tabs (or archived direct chats)
 
 Usage: runner session list [OPTIONS]
 
 Options:
       --json                    Print the tool result as exact JSON
       --live                    Show only sessions with a live process
-      --project <ID_OR_NAME>    Filter by project ID or exact project name
+      --kind <KIND>             Filter by session kind: chat, member, or shell [possible values: chat, member, shell]
   -q                            Print only result IDs
+      --project <ID_OR_NAME>    Filter by project ID or exact project name
       --mission <ID_OR_PREFIX>  Filter by mission ID or unique nonempty prefix
       --tab <TAB_ID>            Filter by saved tab ID, or `here` for the calling chat's tab
       --search <TEXT>           Case-insensitive literal match on session title, member handle or runtime
+      --archived                List archived direct chats instead of unarchived sessions (outside a mission only)
   -h, --help                    Print help
+```
+
+## runner session show
+
+```text
+Show one session with its live status and details
+
+Usage: runner session show [OPTIONS] [SESSION]
+
+Arguments:
+  [SESSION]  Session ID or unique prefix; defaults to this session
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
 ```
 
 ## runner session capture
@@ -1743,15 +1772,15 @@ Examples:
 Notes: Inspect the screen before sending Enter or Ctrl+C. Inside a mission, writes are limited to your own mission's drawer shells; use `runner msg post` for another member.
 ```
 
-## runner session show
+## runner session stop
 
 ```text
-Show one session with its live agent status
+Stop a session (closes a terminal cleanly; leaves chats and mission members resumable)
 
-Usage: runner session show [OPTIONS] [SESSION]
+Usage: runner session stop [OPTIONS] <SESSION>
 
 Arguments:
-  [SESSION]  Session ID or unique prefix; defaults to this session
+  <SESSION>
 
 Options:
       --json  Print the tool result as exact JSON
@@ -1759,12 +1788,28 @@ Options:
   -h, --help  Print help
 ```
 
-## runner session stop
+## runner session resume
 
 ```text
-Stop a session and leave it resumable
+Resume a stopped or crashed chat or mission member
 
-Usage: runner session stop [OPTIONS] <SESSION>
+Usage: runner session resume [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+```
+
+## runner session restart
+
+```text
+Restart a mission session with a fresh conversation
+
+Usage: runner session restart [OPTIONS] <SESSION>
 
 Arguments:
   <SESSION>
@@ -1792,12 +1837,12 @@ Options:
   -h, --help           Print help
 ```
 
-## runner session resume
+## runner session unarchive
 
 ```text
-Resume a stopped session
+Restore an archived direct chat to active lists
 
-Usage: runner session resume [OPTIONS] <SESSION>
+Usage: runner session unarchive [OPTIONS] <SESSION>
 
 Arguments:
   <SESSION>
@@ -1808,12 +1853,29 @@ Options:
   -h, --help  Print help
 ```
 
-## runner session restart
+## runner session rename
 
 ```text
-Restart a mission session with a fresh conversation
+Rename an unarchived direct chat
 
-Usage: runner session restart [OPTIONS] <SESSION>
+Usage: runner session rename [OPTIONS] <SESSION> <TITLE>
+
+Arguments:
+  <SESSION>
+  <TITLE>
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+```
+
+## runner session pin
+
+```text
+Pin an unarchived direct chat (and its saved tab) in the sidebar
+
+Usage: runner session pin [OPTIONS] <SESSION>
 
 Arguments:
   <SESSION>
@@ -1822,6 +1884,39 @@ Options:
       --json  Print the tool result as exact JSON
   -q          Print only result IDs
   -h, --help  Print help
+```
+
+## runner session unpin
+
+```text
+Unpin an unarchived direct chat (and its saved tab) in the sidebar
+
+Usage: runner session unpin [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+```
+
+## runner session fork
+
+```text
+Fork an unarchived forkable direct chat into a new tab
+
+Usage: runner session fork [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>
+
+Options:
+      --json           Print the tool result as exact JSON
+      --title <TITLE>  Optional title for the forked chat
+  -q                   Print only result IDs
+  -h, --help           Print help
 ```
 
 ## runner msg

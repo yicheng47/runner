@@ -428,6 +428,13 @@ impl SessionManager {
             .unwrap_or_default()
     }
 
+    pub fn live_agent_status(&self, session_id: &str) -> Option<AgentStatus> {
+        self.session_state(session_id).and_then(|session| {
+            let session = session.lock().unwrap();
+            (!session.key_only).then(|| session.model.status().clone())
+        })
+    }
+
     pub fn status_snapshot(&self) -> BTreeMap<String, AgentStatus> {
         let sessions: Vec<_> = self
             .sessions

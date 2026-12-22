@@ -646,22 +646,101 @@ variant!(SessionCaller => Self::Mission {
 variant!(SessionKind => Self::Member);
 record!(SessionListFilter {
     live,
+    kind,
     project,
     mission,
     tab,
-    search
+    search,
+    archived
 });
 record!(ScopedSessionEntry {
     session_id,
     status,
+    activity,
     kind,
     title,
     runtime,
+    role_handle,
+    cwd,
     project_id,
     tab_id,
     pane_id,
     mission_id,
-    handle
+    handle,
+    pinned
+});
+variant!(ScopedSessionStartTarget => Self::Role {
+    role_id: Sample::sample(),
+    model: Sample::sample(),
+    effort: Sample::sample(),
+    speed: Sample::sample(),
+    initial_prompt: Sample::sample(),
+    execution_target: Sample::sample(),
+});
+record!(ScopedSessionStartArgs {
+    caller,
+    target,
+    project_id,
+    cwd,
+    worktree,
+    scope,
+    cols,
+    rows
+});
+record!(ScopedSessionStartOutput {
+    session_id,
+    kind,
+    tab_id,
+    pane_id,
+    runtime,
+    role_id,
+    handle,
+    project_id,
+    cwd,
+    execution_target
+});
+record!(ScopedSessionShow {
+    session_id,
+    kind,
+    title,
+    live_title,
+    runtime,
+    command,
+    role_handle,
+    model,
+    effort,
+    speed,
+    execution_target,
+    project_id,
+    project_name,
+    mission_id,
+    handle,
+    tab_id,
+    pane_id,
+    pinned,
+    archived_at,
+    resumable,
+    forkable,
+    agent_session_key,
+    cwd,
+    status,
+    lifecycle,
+    activity,
+    agent_status,
+    live_cwd,
+    has_foreground_process
+});
+record!(ScopedSessionIdOutput { session_id });
+record!(ScopedSessionArchiveOutput {
+    session_id,
+    archived_mission_ids
+});
+record!(ScopedSessionRenameOutput { session_id, title });
+record!(ScopedSessionPinOutput { session_id, pinned });
+record!(ScopedSessionForkOutput {
+    session_id,
+    tab_id,
+    pane_id
 });
 record!(SessionTarget {
     session_id,
@@ -2169,4 +2248,128 @@ fn execution_target_override_uses_distinct_wire_ops_rejected_by_legacy_daemons()
     })
     .unwrap();
     assert!(serde_json::from_str::<LegacyLaunchRequest>(&add_role_legacy).is_ok());
+
+    // #1797: `session_start_scoped` is a distinct wire op so an older daemon rejects
+    // it cleanly (including with explicit `--target`) instead of falling back.
+    let scoped_start = serde_json::to_string(&Request::session_start_scoped {
+        args: ScopedSessionStartArgs {
+            caller: SessionCaller::Operator { session_id: None },
+            target: ScopedSessionStartTarget::Runtime {
+                runtime: Runtime::Codex,
+                model: None,
+                effort: None,
+                speed: None,
+                initial_prompt: None,
+                execution_target: Some(crate::wsl_paths::TargetOverride::Wsl2),
+            },
+            project_id: None,
+            cwd: Some("/tmp/repo".into()),
+            worktree: None,
+            scope: None,
+            cols: None,
+            rows: None,
+        },
+    })
+    .unwrap();
+    assert!(
+        serde_json::from_str::<LegacyLaunchRequest>(&scoped_start).is_err(),
+        "an older runnerd must reject session_start_scoped: {scoped_start}"
+    );
+}
+
+#[test]
+fn session_list_scoped_v2_and_legacy_skew_roundtrip_cleanly() {
+    // Mirrors a pre-#1797 daemon decoder that only knows legacy `session_list_scoped`
+    // and ignores unknown filter fields like `kind` and `archived`.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(non_camel_case_types, dead_code)]
+    enum LegacyScopedListRequest {
+        session_list_scoped {
+            caller: serde_json::Value,
+            filter: serde_json::Value,
+        },
+    }
+
+    // Mirrors a pre-#1797 client decoding a reply from the new daemon.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyScopedSessionEntry {
+        session_id: String,
+        status: SessionStatus,
+        kind: SessionKind,
+        title: Option<String>,
+        runtime: String,
+        project_id: Option<String>,
+        tab_id: Option<String>,
+        pane_id: Option<String>,
+        mission_id: Option<String>,
+        handle: Option<String>,
+    }
+
+    // 1. New CLI uses `session_list_scoped_v2`: an older daemon rejects it cleanly
+    //    even when the result would have been empty `[]`.
+    let v2_wire = serde_json::to_string(&Request::session_list_scoped_v2 {
+        caller: SessionCaller::Operator { session_id: None },
+        filter: SessionListFilter {
+            archived: true,
+            kind: Some(SessionKind::Chat),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert!(
+        serde_json::from_str::<LegacyScopedListRequest>(&v2_wire).is_err(),
+        "older runnerd must reject session_list_scoped_v2 instead of ignoring --kind/--archived: {v2_wire}"
+    );
+
+    // 2. Empty `[]` response round-trips on `session_list_scoped_v2`.
+    let empty_v2 =
+        serde_json::to_string(&Response::session_list_scoped_v2(Ok(Ok(vec![])))).unwrap();
+    let decoded_empty: Response = serde_json::from_str(&empty_v2).unwrap();
+    assert!(
+        matches!(decoded_empty, Response::session_list_scoped_v2(Ok(Ok(ref v))) if v.is_empty())
+    );
+
+    // 3. Older clients calling legacy `session_list_scoped` without `kind`/`archived`
+    //    decode cleanly on the new daemon with defaults (`kind: None`, `archived: false`).
+    let legacy_req_json = r#"{"session_list_scoped":{"caller":{"kind":"operator"},"filter":{"live":true,"project":"Runner"}}}"#;
+    match serde_json::from_str::<Request>(legacy_req_json).unwrap() {
+        Request::session_list_scoped { filter, .. } => {
+            assert!(filter.live);
+            assert_eq!(filter.project.as_deref(), Some("Runner"));
+            assert_eq!(filter.kind, None);
+            assert!(!filter.archived);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    // 4. New `ScopedSessionEntry` (including `activity`, `role_handle`, `cwd`, `pinned`)
+    //    remains readable by older clients that ignore unknown fields, AND always
+    //    serializes `execution_target` on `ScopedSessionStartOutput` and `ScopedSessionShow`.
+    let entry_json = serde_json::to_string(&ScopedSessionEntry::sample()).unwrap();
+    let legacy_entry: LegacyScopedSessionEntry = serde_json::from_str(&entry_json).unwrap();
+    assert_eq!(
+        legacy_entry.session_id,
+        ScopedSessionEntry::sample().session_id
+    );
+
+    let native_start = ScopedSessionStartOutput {
+        execution_target: ExecutionTarget::Native,
+        ..ScopedSessionStartOutput::sample()
+    };
+    let native_start_val = serde_json::to_value(&native_start).unwrap();
+    assert_eq!(
+        native_start_val["execution_target"],
+        serde_json::json!({"type": "native"})
+    );
+
+    let native_show = ScopedSessionShow {
+        execution_target: ExecutionTarget::Native,
+        ..ScopedSessionShow::sample()
+    };
+    let native_show_val = serde_json::to_value(&native_show).unwrap();
+    assert_eq!(
+        native_show_val["execution_target"],
+        serde_json::json!({"type": "native"})
+    );
 }

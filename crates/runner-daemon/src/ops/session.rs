@@ -2318,6 +2318,17 @@ pub fn session_start_shell_in(
     rows: Option<u16>,
     worktree: Option<runner_core::protocol::WorktreeSpec>,
 ) -> Result<SpawnedSession> {
+    session_start_shell_in_output(state, scope, cwd, cols, rows, worktree).map(|out| out.session)
+}
+
+pub(crate) fn session_start_shell_in_output(
+    state: &AppCore,
+    scope: ProjectScope,
+    cwd: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    worktree: Option<runner_core::protocol::WorktreeSpec>,
+) -> Result<StartDirectSessionOutput> {
     let command = resolve_shell_command(std::env::var("SHELL").ok())?;
     let role = runtime_direct_role(Runtime::Shell.key(), Some(&command), None, None)?;
     preflight_scope_cwd_with_deadline(
@@ -2338,8 +2349,8 @@ pub fn session_start_shell_in(
         .spawn_direct_after_insert(
             &role,
             crate::session::manager::DirectLaunch {
-                project_id,
-                cwd,
+                project_id: project_id.clone(),
+                cwd: cwd.clone(),
                 cols,
                 rows,
                 runtime_direct: true,
@@ -2355,7 +2366,11 @@ pub fn session_start_shell_in(
         "session/updated",
         &serde_json::json!({ "session_id": spawned.id }),
     );
-    Ok(spawned)
+    Ok(StartDirectSessionOutput {
+        session: spawned,
+        project_id,
+        cwd,
+    })
 }
 
 pub fn session_stop(state: &AppCore, session_id: &str) -> Result<()> {
@@ -2495,7 +2510,10 @@ pub fn session_list_with_activity(state: &AppCore) -> Result<Vec<serde_json::Val
 
 mod pane_io;
 pub use pane_io::{
-    session_capture, session_list_scoped, session_resolve_live, session_send, session_send_key,
+    mission_link_scoped, session_archive_scoped, session_capture, session_fork_scoped,
+    session_list_scoped, session_pin_scoped, session_rename_scoped, session_resolve_live,
+    session_restart_scoped, session_resume_scoped, session_send, session_send_key,
+    session_show_scoped, session_start_scoped, session_stop_scoped, session_unarchive_scoped,
 };
 
 #[cfg(test)]

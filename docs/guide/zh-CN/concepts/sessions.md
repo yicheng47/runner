@@ -12,7 +12,7 @@
 
 点击聊天窗格的 **标题 ▾**——或按 **⌘I** / **Ctrl+Shift+I**——即可在不占用工作区宽度的情况下查看会话元数据：角色或运行时、模型与思考强度、**工作树**（分支、`来自 <base>` 与路径复制）或 **工作目录**、非默认启动命令、配置、可复制的 `session_key`，以及角色对话中可展开滚动查看的 **系统提示词**。对于 Windows 上的 WSL2 会话，信息弹窗还会显示 **环境**（`WSL2 · <distro> (<user>)`）、**宿主机路径** 与 **Linux 目录**（包括在远程访问客户端中）。
 
-在 Shell 或其他智能体中，可以使用 `runner session list` 过滤参数（`--live`、`--project`、`--mission`、`--tab`、`--search`）定位可见会话，用 `runner session capture <session>` 读取活动本机终端的当前屏幕与可选历史而不把窗口切到前台或影响滚动位置与选区，并用 `runner session send` / `runner session send-key` 执行经检查并确认的文本、原始字节或按键写入——即使 Runner 以 **保持运行（Keep running）** 关闭窗口也同样可用。参见[查找并抓取活动会话](../guides/drive-runner-from-agents.md#查找并抓取活动会话)。
+在 Shell 或其他智能体中，可以使用 `runner session start`（启动角色聊天、带可选 `--prompt`/`--prompt-file` 的运行时聊天，或独立 `--shell` 终端）、`runner session list`（`--live`、`--kind`、`--project`、`--mission`、`--tab`、`--search`、`--archived`）、`runner session show`、`runner session capture <session>`（读取活动本机终端的当前屏幕与可选历史而不把窗口切到前台或影响滚动位置与选区）、`runner session send` / `runner session send-key`（执行经检查并确认的写入）以及生命周期命令（`stop`、`resume`、`restart`、`archive`、`unarchive`、`rename`、`pin`、`unpin`、`fork`）——即使 Runner 以 **保持运行（Keep running）** 关闭窗口也同样可用。参见[查找并抓取活动会话](../guides/drive-runner-from-agents.md#查找并抓取活动会话)。
 
 ## 打开终端链接
 

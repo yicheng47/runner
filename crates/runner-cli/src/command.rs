@@ -15,7 +15,6 @@ use runner_core::SignalKind;
 use std::path::PathBuf;
 
 mod ask;
-mod chat;
 mod cli;
 mod crew;
 mod daemon;
@@ -31,7 +30,6 @@ mod wait;
 mod worktree;
 
 use ask::*;
-use chat::*;
 pub use cli::Cli;
 use cli::*;
 use crew::*;
@@ -495,36 +493,20 @@ fn validate_remote_with(
             Ok(())
         }
         Command::Call { tool, arguments } => {
-            let args = parse_json_object(arguments.as_deref().unwrap_or("{}"))?;
-            if let BusContext::Mission(env) = context {
-                if tool == "mission_signal"
-                    && (args["mission_id"] != env.mission_id || args["from"] != env.handle)
-                {
-                    return Err(CliError::usage(
-                        "runner call mission_signal: use your own mission ID and handle",
-                    ));
-                }
-            }
+            validate_call_command(tool, arguments.as_deref(), context)?;
             Ok(())
         }
-        Command::Chat {
-            command:
-                ChatCommand::Start {
-                    role,
-                    runtime,
-                    target,
-                    ..
-                },
+        Command::Mission {
+            command: MissionCommand::Link { chat, .. },
         } => {
-            if role.is_none() == runtime.is_none() {
+            if matches!(context, BusContext::Mission(_)) {
                 return Err(CliError::usage(
-                    "runner chat start requires exactly one role or --runtime",
+                    "runner mission link is for the person or an external operator; ask the person to link a mission",
                 ));
             }
-            if let Some(runtime) = runtime.as_deref() {
-                runtime_command(runtime)?;
+            if let Some(chat) = chat.as_deref() {
+                validate_session_ref("runner mission link", chat)?;
             }
-            validate_target(*target)?;
             Ok(())
         }
         Command::Mission {
@@ -656,20 +638,54 @@ async fn run_connected(
         Command::Role { command } => run_role(client, command).await,
         Command::Crew { command } => run_crew(client, command).await,
         Command::Mission { command } => run_mission(client, command, context, session).await,
-        Command::Chat { command } => run_chat(client, command).await,
         Command::Session { command } => run_session(client, command, context, session).await,
         Command::Msg { command } => run_msg(client, command, context).await,
         Command::Ask(args) => run_ask(client, args, context).await,
         Command::Call { tool, arguments } => {
-            call(
-                client,
-                tool,
-                parse_json_object(arguments.as_deref().unwrap_or("{}"))?,
-            )
-            .await
+            let parsed = validate_call_command(tool, arguments.as_deref(), context)?;
+            call(client, tool, parsed).await
         }
         Command::Help { .. } => unreachable!(),
     }
+}
+
+const MISSION_FORBIDDEN_CALL_TOOLS: &[&str] = &[
+    "session_list",
+    "session_get",
+    "session_start_direct",
+    "session_stop",
+    "session_resume",
+    "session_restart",
+    "session_archive",
+    "mission_link",
+];
+
+fn validate_call_command(
+    tool: &str,
+    arguments: Option<&str>,
+    context: &BusContext,
+) -> Result<Value, CliError> {
+    let parsed = parse_json_object(arguments.unwrap_or("{}"))?;
+    if parsed.get("caller").is_some() {
+        return Err(CliError::usage(
+            "runner call: caller fields are not accepted",
+        ));
+    }
+    if let BusContext::Mission(env) = context {
+        if MISSION_FORBIDDEN_CALL_TOOLS.contains(&tool) {
+            return Err(CliError::usage(format!(
+                "runner call {tool} is not allowed inside a mission; use scoped `runner session` commands or ask the person"
+            )));
+        }
+        if tool == "mission_signal"
+            && (parsed["mission_id"] != env.mission_id || parsed["from"] != env.handle)
+        {
+            return Err(CliError::usage(
+                "runner call mission_signal: use your own mission ID and handle",
+            ));
+        }
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]

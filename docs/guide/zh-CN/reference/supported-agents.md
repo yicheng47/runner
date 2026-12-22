@@ -118,7 +118,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 ## 平台与恢复说明
 
 - Runner 提供 macOS（Apple Silicon 与 Intel）与 Windows x64 构建。上文 Linux 引用描述的是运行时适配器行为，不表示 Runner 的 Linux 构建能力；Linux 测试版安装与验证范围见[安装 Runner](../getting-started/install.md)。
-- Windows 智能体默认原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows。npm 安装的智能体需要 Node.js；Copilot 的 npm 安装需要 Node.js 22。PowerShell 7 可选。在 Windows 上，**Codex**、**Claude Code**、**Antigravity CLI** 与 **pi** 还可在 **设置 → 智能体** 中按智能体切换至默认 **WSL2** 发行版（或在 CLI 中使用 `runner chat start --target <native|wsl>`、`runner mission add-role --target <native|wsl>` 按次覆盖）。WSL2 会话使用 Linux 发行版的登录 `PATH`、凭据、钩子与 OSC 7501 状态，并对 `\\wsl.localhost\<distro>\…` 项目在发行版内执行 Git；处于 WSL2 模式时，Windows 本地路径覆盖与自动更新不适用。
+- Windows 智能体默认原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows。npm 安装的智能体需要 Node.js；Copilot 的 npm 安装需要 Node.js 22。PowerShell 7 可选。在 Windows 上，**Codex**、**Claude Code**、**Antigravity CLI** 与 **pi** 还可在 **设置 → 智能体** 中按智能体切换至默认 **WSL2** 发行版（或在 CLI 中使用 `runner session start --target <native|wsl>`、`runner mission add-role --target <native|wsl>` 按次覆盖）。WSL2 会话使用 Linux 发行版的登录 `PATH`、凭据、钩子与 OSC 7501 状态，并对 `\\wsl.localhost\<distro>\…` 项目在发行版内执行 Git；处于 WSL2 模式时，Windows 本地路径覆盖与自动更新不适用。
 - Antigravity CLI 与 pi 有 Windows 实现路径，但没有完成原生 Windows 冒烟检查。Cursor、Grok、OpenCode v2、TRAE CLI 2.0 和 oh-my-pi 也存在 Windows 验证缺口。
 - Grok 聊天、任务与停止/恢复已在 macOS 检查；完整应用重启持久化仍未验证。在已加载 Grok 仪表盘切换对话，会在下次提示时更新恢复标识，而非空闲时切换就更新。
 - 恢复标识用于识别运行时对话，运行时仍须保有该历史。工作中/空闲与需要输入标记依赖运行时报告，不能证明任务完成。

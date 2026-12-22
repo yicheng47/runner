@@ -15,7 +15,7 @@ runner role list --json
 
 Runner installs a skill for detected agents when **Settings → General → Command line → Runner skill for agents** is enabled. The skill directs the agent to `runner help agents`. Ask your agent to read that guide before delegating work; its instructions match the local binary.
 
-Roles use their unique handles. Crews and projects accept an ID or exact name. Missions and direct-chat sessions accept an ID or unique prefix. Add `--json` for structured output or `-q` for only the result ID; the flags are mutually exclusive.
+Roles use their unique handles. Crews and projects accept an ID or exact name. Missions and sessions (direct chats, terminals, and mission members) accept an ID or unique prefix within your permitted scope. Add `--json` for structured output or `-q` for only the result ID; the flags are mutually exclusive.
 
 ## Start and follow a crew
 
@@ -36,7 +36,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Mission start failed' }
 runner mission feed $mission --watch --json
 ```
 
-Replace the crew name, title and directory with yours. `--goal-file -` reads standard input; a file path avoids shell-specific input-redirection differences. Use `--project "My app"` to file under a project (using its default folder when it has one), and add `--cwd` to launch in a different directory. Pass `--worktree <branch>` (with optional `--base <ref>`) on `runner mission start` or `runner chat start` to create or reuse a linked worktree under `.worktrees/` for that launch, or manage them separately with `runner worktree create|list|remove` (see [CLI reference](../reference/cli.md#runner-worktree)). Setup creates the **Pair coding** starter crew unless opted out; if no crews exist yet, omitting `--crew` prints how to create one.
+Replace the crew name, title and directory with yours. `--goal-file -` reads standard input; a file path avoids shell-specific input-redirection differences. Use `--project "My app"` to file under a project (using its default folder when it has one), and add `--cwd` to launch in a different directory. Pass `--worktree <branch>` (with optional `--base <ref>`) on `runner mission start` or `runner session start` to create or reuse a linked worktree under `.worktrees/` for that launch, or manage them separately with `runner worktree create|list|remove` (see [CLI reference](../reference/cli.md#runner-worktree)). Setup creates the **Pair coding** starter crew unless opted out; if no crews exist yet, omitting `--crew` prints how to create one.
 
 The watcher (`--watch`, also accepted as `--follow`) displays new events until the mission ends or all its sessions exit. Pressing **Ctrl+C** ends your watch; it does not stop the mission. Leave it running in one terminal and use another for commands. If you only want to block until the mission settles, needs you, fails, or ends instead of streaming events, use `runner mission wait` below.
 
@@ -53,7 +53,7 @@ runner mission unlink <mission-id>
 runner mission list --linked-here
 ```
 
-`mission link` links an existing mission to the chat it runs in, or to `--chat` from outside a chat, and moves a link the mission already has. Only an agent chat that is not archived can be linked, in the mission's project or with both outside a project. `mission unlink` removes the link. `mission list --linked-here` lists the missions linked to the current chat, which helps an agent find them again after a compaction. You can also link from the left sidebar, as [Chats and windows](chats-and-windows.md#missions-under-the-chat-that-started-them) describes.
+`mission link` links an existing mission to the chat it runs in, or to `--chat` from outside a chat, and moves a link the mission already has (mission members cannot run `mission link`). Only an agent chat that is not archived can be linked, in the mission's project or with both outside a project. `mission unlink` removes the link. `mission list --linked-here` lists the missions linked to the current chat, which helps an agent find them again after a compaction. You can also link from the left sidebar, as [Chats and windows](chats-and-windows.md#missions-under-the-chat-that-started-them) describes.
 
 An agent outside a Runner chat gets no link and no reports. It tells you the mission ID, and you follow the mission in the app or with `runner mission feed <mission-id> --watch`. An external coordinator or script that needs to wake on the same state transitions can block on `runner mission wait <mission-id> [--json] [--timeout <duration>]`: it stays silent until the mission settles (`0`), needs you (`10`), fails (`11`), is interrupted, stopped or archived (`12`), or hits `--timeout` (`13`), then prints one `mission show` snapshot to stdout and exits.
 
@@ -132,10 +132,15 @@ Started from a Runner chat, the mission links to that chat as above. These membe
 
 ## Find and capture a live session
 
-Without filters, `runner session list` keeps its recent direct-chat table. Pass any combination of `--live`, `--project <id-or-name>`, `--mission <id-or-prefix>`, `--tab <tab-id|here>` and `--search <text>` to filter unarchived direct chats, shells and mission members visible to the caller; multiple filters require every condition. Outside a mission you can list eligible local sessions across projects, while inside a mission you see only your own mission's active members and drawer shells. Use `--tab here` from a direct chat inside a single saved tab; shells and mission members refuse `here`.
+Start an agent chat or a standalone terminal tab from outside a mission with `runner session start (<role> | --runtime <rt> | --shell)`, using `--prompt <text>` or `--prompt-file <path|->` to send the first user turn to an agent chat (or `--target <native|wsl>` on Windows). `--runtime shell` is equivalent to `--shell` and rejects agent-only flags. Direct chats also support `runner session rename`, `pin`, `unpin`, `fork`, `archive` (with optional `--with-missions`), and `unarchive`.
+
+`runner session list` uses one unified scoped listing and JSON schema whether filters are passed or not. Pass any combination of `--live`, `--kind chat|member|shell`, `--project <id-or-name>`, `--mission <id-or-prefix>`, `--tab <tab-id|here>`, and `--search <text>` (multiple filters require every condition), or pass `--archived` outside a mission to list archived direct chats (combinable only with `--project`, `--search`, and `--kind chat`). Outside a mission you can list eligible local sessions across projects, while inside a mission you see only your own mission's active members and drawer shells. Use `--tab here` from a direct chat inside a single saved tab; shells and mission members refuse `here`. `runner session show [session]` defaults to `RUNNER_SESSION_ID` inside a session, resolves exact IDs or unique prefixes in your permitted scope (plus archived full IDs off-bus), and surfaces shell `LIVE CWD` and `FOREGROUND` state for live shells. Inside a mission, `runner session stop` is restricted to that mission's drawer shells, while `start`, `resume`, `restart`, `archive`, `unarchive`, `rename`, `pin`, `unpin`, and `fork` are operator-only.
 
 ```sh
+runner session start coder --project "My app" --prompt "Audit the parser tests."
+runner session start --shell --cwd /absolute/path/to/project
 runner session list --live --json
+runner session list --kind chat --archived
 runner session list --mission <mission-id> --search reviewer
 runner session capture <session-id> --history 80 --unwrap --trim
 runner session capture <session-id> --format plain --lines 40 --json

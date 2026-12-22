@@ -240,7 +240,7 @@ impl SocketClient {
             .await
     }
 
-    pub async fn session_list_scoped(
+    pub async fn session_list_scoped_v2(
         &self,
         caller: runner_core::protocol::SessionCaller,
         filter: runner_core::protocol::SessionListFilter,
@@ -251,8 +251,164 @@ impl SocketClient {
         >,
         ClientError,
     > {
-        self.invoke_protocol(move |daemon| daemon.session_list_scoped(caller, filter))
+        self.invoke_protocol(move |daemon| daemon.session_list_scoped_v2(caller, filter))
             .await
+    }
+
+    pub async fn session_start_scoped(
+        &self,
+        args: runner_core::protocol::ScopedSessionStartArgs,
+    ) -> Result<
+        Result<
+            runner_core::protocol::ScopedSessionStartOutput,
+            runner_core::protocol::SessionOpError,
+        >,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_start_scoped(args))
+            .await
+    }
+
+    pub async fn session_show_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: Option<String>,
+    ) -> Result<
+        Result<runner_core::protocol::ScopedSessionShow, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_show_scoped(caller, reference))
+            .await
+    }
+
+    pub async fn session_stop_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: String,
+    ) -> Result<
+        Result<runner_core::protocol::ScopedSessionIdOutput, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_stop_scoped(caller, &reference))
+            .await
+    }
+
+    pub async fn session_resume_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: String,
+    ) -> Result<
+        Result<runner_core::protocol::SpawnedSession, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_resume_scoped(caller, &reference))
+            .await
+    }
+
+    pub async fn session_restart_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: String,
+    ) -> Result<
+        Result<runner_core::protocol::SpawnedSession, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_restart_scoped(caller, &reference))
+            .await
+    }
+
+    pub async fn session_archive_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: String,
+        with_missions: bool,
+    ) -> Result<
+        Result<
+            runner_core::protocol::ScopedSessionArchiveOutput,
+            runner_core::protocol::SessionOpError,
+        >,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| {
+            daemon.session_archive_scoped(caller, &reference, with_missions)
+        })
+        .await
+    }
+
+    pub async fn session_unarchive_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: String,
+    ) -> Result<
+        Result<runner_core::protocol::ScopedSessionIdOutput, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_unarchive_scoped(caller, &reference))
+            .await
+    }
+
+    pub async fn session_rename_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: String,
+        title: String,
+    ) -> Result<
+        Result<
+            runner_core::protocol::ScopedSessionRenameOutput,
+            runner_core::protocol::SessionOpError,
+        >,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_rename_scoped(caller, &reference, title))
+            .await
+    }
+
+    pub async fn session_pin_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: String,
+        pinned: bool,
+    ) -> Result<
+        Result<
+            runner_core::protocol::ScopedSessionPinOutput,
+            runner_core::protocol::SessionOpError,
+        >,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_pin_scoped(caller, &reference, pinned))
+            .await
+    }
+
+    pub async fn session_fork_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: String,
+        title: Option<String>,
+    ) -> Result<
+        Result<
+            runner_core::protocol::ScopedSessionForkOutput,
+            runner_core::protocol::SessionOpError,
+        >,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| daemon.session_fork_scoped(caller, &reference, title))
+            .await
+    }
+
+    pub async fn mission_link_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        mission_id: String,
+        chat_ref: Option<String>,
+        no_report: bool,
+    ) -> Result<
+        Result<runner_core::protocol::Mission, runner_core::protocol::SessionOpError>,
+        ClientError,
+    > {
+        self.invoke_protocol(move |daemon| {
+            daemon.mission_link_scoped(caller, mission_id, chat_ref, no_report)
+        })
+        .await
     }
 
     pub async fn session_resolve_live(
@@ -436,6 +592,11 @@ pub fn call_daemon(
             "tool arguments must be a JSON object".into(),
         ));
     }
+    if args.get("caller").is_some() {
+        return Err(ClientError::Refused(
+            "caller fields are not accepted by runner call".into(),
+        ));
+    }
     match name {
         "crew_list" => response(client.crew_list_all()),
         "crew_get" => response(client.crew_get(&argument::<String>(&args, "id")?)),
@@ -594,14 +755,7 @@ pub fn call_daemon(
         "mission_rename" => {
             response(client.mission_rename_impl(argument(&args, "id")?, argument(&args, "title")?))
         }
-        "session_list" => {
-            if args.get("caller").is_some() {
-                return Err(ClientError::Refused(
-                    "caller fields are not accepted by runner call".into(),
-                ));
-            }
-            response(client.session_list_with_activity())
-        }
+        "session_list" => response(client.session_list_with_activity()),
         "session_get" => {
             response(client.session_get_with_status(&argument::<String>(&args, "session_id")?))
         }
@@ -1081,6 +1235,18 @@ mod remote_tests {
         let client = DaemonClient::new(std::sync::Arc::new(NoCalls));
         for name in [
             "session_list_scoped",
+            "session_list_scoped_v2",
+            "session_start_scoped",
+            "session_show_scoped",
+            "session_stop_scoped",
+            "session_resume_scoped",
+            "session_restart_scoped",
+            "session_archive_scoped",
+            "session_unarchive_scoped",
+            "session_rename_scoped",
+            "session_pin_scoped",
+            "session_fork_scoped",
+            "mission_link_scoped",
             "session_resolve_live",
             "session_capture",
             "session_send",
@@ -1090,20 +1256,26 @@ mod remote_tests {
                 &client,
                 name,
                 json!({
-                    "caller": { "kind": "operator" },
                     "session_id": "01S1",
                 }),
             )
             .unwrap_err();
             assert_eq!(err, ClientError::Refused("tool not found".into()), "{name}");
         }
-        let forged = call_daemon(
-            &client,
+        for name in [
             "session_list",
-            json!({ "caller": { "kind": "operator" } }),
-        )
-        .unwrap_err();
-        assert!(matches!(forged, ClientError::Refused(msg) if msg.contains("caller")));
+            "session_get",
+            "session_stop",
+            "mission_link",
+            "role_list",
+        ] {
+            let forged = call_daemon(&client, name, json!({ "caller": { "kind": "operator" } }))
+                .unwrap_err();
+            assert!(
+                matches!(forged, ClientError::Refused(ref msg) if msg.contains("caller")),
+                "{name}: {forged:?}"
+            );
+        }
     }
 
     #[test]

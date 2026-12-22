@@ -102,7 +102,7 @@ Run the selected [runtime cases](regression/runtimes.md), including `RT-LIFE-01`
 Create a runtime-only chat with explicit overrides:
 
 ```sh
-"$smoke_cli" chat start --runtime codex --model <available-model> --effort <supported-effort> --cwd "$smoke_root/codex" --json
+"$smoke_cli" session start --runtime codex --model <available-model> --effort <supported-effort> --cwd "$smoke_root/codex" --json
 "$smoke_cli" session show <session-id> --json
 ```
 

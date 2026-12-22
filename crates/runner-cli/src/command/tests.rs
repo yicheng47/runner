@@ -50,6 +50,25 @@ impl SequenceClient {
     }
 }
 
+impl RecordingClient {
+    fn record_request(
+        &self,
+        request: runner_core::protocol::Request,
+        name: &str,
+        arguments: Value,
+    ) {
+        let value = serde_json::to_value(request).unwrap();
+        self.requests
+            .lock()
+            .unwrap()
+            .push(value.as_object().unwrap().keys().next().unwrap().clone());
+        self.calls
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), arguments));
+    }
+}
+
 impl Caller for RecordingClient {
     async fn call(&self, name: &str, arguments: Value) -> Result<ToolResponse, CliError> {
         let transport = std::sync::Arc::new(RequestRecorder::default());
@@ -141,6 +160,339 @@ impl Caller for RecordingClient {
             _ => json!({"id": "changed-id"}),
         };
         response(value)
+    }
+
+    async fn session_list_scoped_v2(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        filter: runner_core::protocol::SessionListFilter,
+    ) -> Result<Vec<runner_core::protocol::ScopedSessionEntry>, CliError> {
+        let args = json!({"caller": caller, "filter": filter});
+        self.record_request(
+            runner_core::protocol::Request::session_list_scoped_v2 { caller, filter },
+            "session_list_scoped_v2",
+            args,
+        );
+        Ok(vec![runner_core::protocol::ScopedSessionEntry {
+            session_id: "01S00000000000000000000000".into(),
+            status: runner_core::protocol::SessionStatus::Running,
+            activity: Some(runner_core::protocol::Activity::Idle),
+            kind: runner_core::protocol::SessionKind::Chat,
+            title: Some("Coder".into()),
+            runtime: "codex".into(),
+            role_handle: Some("coder".into()),
+            cwd: Some("/tmp/project".into()),
+            project_id: Some("project-id".into()),
+            tab_id: Some("tab-id".into()),
+            pane_id: Some("p1".into()),
+            mission_id: None,
+            handle: None,
+            pinned: false,
+        }])
+    }
+
+    async fn session_start_scoped(
+        &self,
+        args: runner_core::protocol::ScopedSessionStartArgs,
+    ) -> Result<runner_core::protocol::ScopedSessionStartOutput, CliError> {
+        let json_args = serde_json::to_value(&args).unwrap();
+        let (kind, runtime, role_id) = match &args.target {
+            runner_core::protocol::ScopedSessionStartTarget::Role { role_id, .. } => (
+                runner_core::protocol::SessionKind::Chat,
+                "codex".to_owned(),
+                Some(role_id.clone()),
+            ),
+            runner_core::protocol::ScopedSessionStartTarget::Runtime { runtime, .. } => (
+                runner_core::protocol::SessionKind::Chat,
+                runtime.key().to_owned(),
+                None,
+            ),
+            runner_core::protocol::ScopedSessionStartTarget::Shell => (
+                runner_core::protocol::SessionKind::Shell,
+                "shell".to_owned(),
+                None,
+            ),
+        };
+        let project_id = args.project_id.clone();
+        let cwd = args.cwd.clone();
+        self.record_request(
+            runner_core::protocol::Request::session_start_scoped { args },
+            "session_start_scoped",
+            json_args,
+        );
+        Ok(runner_core::protocol::ScopedSessionStartOutput {
+            session_id: "01S00000000000000000000000".into(),
+            kind,
+            tab_id: Some("tab-id".into()),
+            pane_id: Some("p1".into()),
+            runtime,
+            role_id,
+            handle: "coder".into(),
+            project_id,
+            cwd,
+            execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
+        })
+    }
+
+    async fn session_show_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: Option<&str>,
+    ) -> Result<runner_core::protocol::ScopedSessionShow, CliError> {
+        let reference = reference.map(str::to_owned);
+        let args = json!({"caller": caller, "reference": reference});
+        self.record_request(
+            runner_core::protocol::Request::session_show_scoped {
+                caller,
+                reference: reference.clone(),
+            },
+            "session_show_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::ScopedSessionShow {
+            session_id: reference.unwrap_or_else(|| "01S00000000000000000000000".into()),
+            kind: runner_core::protocol::SessionKind::Chat,
+            title: Some("Coder".into()),
+            live_title: None,
+            runtime: "codex".into(),
+            command: Some("codex".into()),
+            role_handle: Some("coder".into()),
+            model: None,
+            effort: None,
+            speed: None,
+            execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
+            project_id: Some("project-id".into()),
+            project_name: Some("Runner".into()),
+            mission_id: None,
+            handle: None,
+            tab_id: Some("tab-id".into()),
+            pane_id: Some("p1".into()),
+            pinned: false,
+            archived_at: None,
+            resumable: true,
+            forkable: true,
+            agent_session_key: None,
+            cwd: Some("/tmp/project".into()),
+            status: runner_core::protocol::SessionStatus::Running,
+            lifecycle: runner_core::protocol::Lifecycle::Running,
+            activity: Some(runner_core::protocol::Activity::Idle),
+            agent_status: runner_core::protocol::AgentStatus::default(),
+            live_cwd: None,
+            has_foreground_process: None,
+        })
+    }
+
+    async fn session_stop_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+    ) -> Result<runner_core::protocol::ScopedSessionIdOutput, CliError> {
+        let args = json!({"caller": caller, "reference": reference});
+        self.record_request(
+            runner_core::protocol::Request::session_stop_scoped {
+                caller,
+                reference: reference.to_owned(),
+            },
+            "session_stop_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::ScopedSessionIdOutput {
+            session_id: "01S00000000000000000000000".into(),
+        })
+    }
+
+    async fn session_resume_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+    ) -> Result<runner_core::protocol::SpawnedSession, CliError> {
+        let args = json!({"caller": caller, "reference": reference});
+        self.record_request(
+            runner_core::protocol::Request::session_resume_scoped {
+                caller,
+                reference: reference.to_owned(),
+            },
+            "session_resume_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::SpawnedSession {
+            id: "01S00000000000000000000000".into(),
+            mission_id: None,
+            role_id: Some("role-id".into()),
+            handle: "coder".into(),
+            pid: Some(42),
+        })
+    }
+
+    async fn session_restart_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+    ) -> Result<runner_core::protocol::SpawnedSession, CliError> {
+        let args = json!({"caller": caller, "reference": reference});
+        self.record_request(
+            runner_core::protocol::Request::session_restart_scoped {
+                caller,
+                reference: reference.to_owned(),
+            },
+            "session_restart_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::SpawnedSession {
+            id: "01S00000000000000000000000".into(),
+            mission_id: Some("01M00000000000000000000000".into()),
+            role_id: Some("role-id".into()),
+            handle: "coder".into(),
+            pid: Some(42),
+        })
+    }
+
+    async fn session_archive_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+        with_missions: bool,
+    ) -> Result<runner_core::protocol::ScopedSessionArchiveOutput, CliError> {
+        let args =
+            json!({"caller": caller, "reference": reference, "with_missions": with_missions});
+        self.record_request(
+            runner_core::protocol::Request::session_archive_scoped {
+                caller,
+                reference: reference.to_owned(),
+                with_missions,
+            },
+            "session_archive_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::ScopedSessionArchiveOutput {
+            session_id: "01S00000000000000000000000".into(),
+            archived_mission_ids: with_missions.then(Vec::new),
+        })
+    }
+
+    async fn session_unarchive_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+    ) -> Result<runner_core::protocol::ScopedSessionIdOutput, CliError> {
+        let args = json!({"caller": caller, "reference": reference});
+        self.record_request(
+            runner_core::protocol::Request::session_unarchive_scoped {
+                caller,
+                reference: reference.to_owned(),
+            },
+            "session_unarchive_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::ScopedSessionIdOutput {
+            session_id: "01S00000000000000000000000".into(),
+        })
+    }
+
+    async fn session_rename_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+        title: String,
+    ) -> Result<runner_core::protocol::ScopedSessionRenameOutput, CliError> {
+        let args = json!({"caller": caller, "reference": reference, "title": title});
+        self.record_request(
+            runner_core::protocol::Request::session_rename_scoped {
+                caller,
+                reference: reference.to_owned(),
+                title: title.clone(),
+            },
+            "session_rename_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::ScopedSessionRenameOutput {
+            session_id: "01S00000000000000000000000".into(),
+            title,
+        })
+    }
+
+    async fn session_pin_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+        pinned: bool,
+    ) -> Result<runner_core::protocol::ScopedSessionPinOutput, CliError> {
+        let args = json!({"caller": caller, "reference": reference, "pinned": pinned});
+        self.record_request(
+            runner_core::protocol::Request::session_pin_scoped {
+                caller,
+                reference: reference.to_owned(),
+                pinned,
+            },
+            "session_pin_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::ScopedSessionPinOutput {
+            session_id: "01S00000000000000000000000".into(),
+            pinned,
+        })
+    }
+
+    async fn session_fork_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+        title: Option<String>,
+    ) -> Result<runner_core::protocol::ScopedSessionForkOutput, CliError> {
+        let args = json!({"caller": caller, "reference": reference, "title": title});
+        self.record_request(
+            runner_core::protocol::Request::session_fork_scoped {
+                caller,
+                reference: reference.to_owned(),
+                title,
+            },
+            "session_fork_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::ScopedSessionForkOutput {
+            session_id: "01S00000000000000000000001".into(),
+            tab_id: Some("tab-fork".into()),
+            pane_id: Some("p1".into()),
+        })
+    }
+
+    async fn mission_link_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        mission_id: String,
+        chat_ref: Option<String>,
+        no_report: bool,
+    ) -> Result<runner_core::protocol::Mission, CliError> {
+        let args = json!({
+            "caller": caller,
+            "mission_id": mission_id,
+            "chat_reference": chat_ref,
+            "no_report": no_report,
+        });
+        self.record_request(
+            runner_core::protocol::Request::mission_link_scoped {
+                caller,
+                mission_id: mission_id.clone(),
+                chat_ref,
+                no_report,
+            },
+            "mission_link_scoped",
+            args,
+        );
+        Ok(runner_core::protocol::Mission {
+            id: mission_id,
+            crew_id: Some("crew-id".into()),
+            project_id: Some("project-id".into()),
+            title: "Fixture mission".into(),
+            status: runner_core::protocol::MissionStatus::Running,
+            goal_override: None,
+            cwd: Some("/tmp/project".into()),
+            started_at: chrono::Utc::now(),
+            stopped_at: None,
+            archived_at: None,
+            pinned_at: None,
+            linked_chat: None,
+        })
     }
 }
 
@@ -1326,14 +1678,14 @@ async fn speed_flags_send_structured_values_and_preserve_omissions() {
                 "slot_update",
             ),
             (
-                vec!["chat", "start", "coder"],
+                vec!["session", "start", "coder"],
                 "speed",
-                "session_start_direct",
+                "session_start_scoped",
             ),
             (
-                vec!["chat", "start", "--runtime", "codex"],
+                vec!["session", "start", "--runtime", "codex"],
                 "speed",
-                "session_start_direct",
+                "session_start_scoped",
             ),
         ] {
             let mut args = vec!["runner"];
@@ -1354,10 +1706,17 @@ async fn speed_flags_send_structured_values_and_preserve_omissions() {
             let (_, request) = calls.iter().find(|(name, _)| name == tool).unwrap();
             let fields = if tool == "role_update" || tool == "slot_update" {
                 &request["input"]
+            } else if tool == "session_start_scoped" {
+                &request["target"]
             } else {
                 request
             };
-            assert_eq!(fields.get(key), expected.as_ref(), "{tool}: {flag:?}");
+            let expected_for_tool = if tool == "session_start_scoped" && flag == Some("inherit") {
+                None
+            } else {
+                expected.as_ref()
+            };
+            assert_eq!(fields.get(key), expected_for_tool, "{tool}: {flag:?}");
         }
     }
 }
@@ -1369,7 +1728,7 @@ fn speed_flag_help_lists_only_supported_choices() {
         &["role", "update"],
         &["crew", "add"],
         &["crew", "set"],
-        &["chat", "start"],
+        &["session", "start"],
     ] {
         let mut args = vec!["runner"];
         args.extend_from_slice(command);
@@ -1380,7 +1739,7 @@ fn speed_flag_help_lists_only_supported_choices() {
     }
     assert!(Cli::try_parse_from([
         "runner",
-        "chat",
+        "session",
         "start",
         "--runtime",
         "codex",
@@ -1838,7 +2197,6 @@ async fn mission_lifecycle_uses_real_shapes_and_adds_the_crew_name() {
 async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() {
     const MISSION_ID: &str = "01M00000000000000000000000";
     const ARCHIVED_ID: &str = "01A00000000000000000000000";
-    const SESSION_ID: &str = "01S00000000000000000000000";
     const MISSION_SESSION_ID: &str = "01X00000000000000000000000";
     let cwd = absolute_path(Path::new(".")).unwrap();
     let nested_cwd = absolute_path(Path::new("./x/../y")).unwrap();
@@ -2177,12 +2535,12 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         ),
         (
             vec!["mission", "link", "01M", "--chat", "01S"],
-            vec!["mission_list", "session_list", "mission_link"],
+            vec!["mission_list", "mission_link_scoped"],
             json!({
+                "caller": {"kind": "operator"},
                 "mission_id": MISSION_ID,
-                "session_id": "01S00000000000000000000000",
+                "chat_reference": "01S",
                 "no_report": false,
-                "caller_session_id": null,
             }),
         ),
         (
@@ -2227,20 +2585,21 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             }),
         ),
         (
-            vec!["chat", "start", "coder", "--project", "Runner"],
-            vec!["role_list", "project_list", "session_start_direct"],
+            vec!["session", "start", "coder", "--project", "Runner"],
+            vec!["project_list", "role_list", "session_start_scoped"],
             json!({
-                "role_id": "role-id",
-                "runtime": null,
-                "model": null,
-                "effort": null,
+                "caller": {"kind": "operator"},
+                "target": {"mode": "role", "role_id": "role-id"},
                 "project_id": "project-id",
                 "cwd": null,
+                "scope": null,
+                "cols": null,
+                "rows": null,
             }),
         ),
         (
             vec![
-                "chat",
+                "session",
                 "start",
                 "--runtime",
                 "codex",
@@ -2251,39 +2610,68 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
                 "--base",
                 "main",
             ],
-            vec!["project_list", "session_start_direct"],
+            vec!["project_list", "session_start_scoped"],
             json!({
-                "role_id": null,
-                "runtime": "codex",
-                "model": null,
-                "effort": null,
+                "caller": {"kind": "operator"},
+                "target": {"mode": "runtime", "runtime": "codex"},
                 "project_id": "project-id",
                 "cwd": null,
                 "worktree": {"branch": "feat/wt", "base": "main"},
+                "scope": null,
+                "cols": null,
+                "rows": null,
             }),
         ),
         (
-            vec!["chat", "start", "--runtime", "codex", "--cwd", "."],
-            vec!["session_start_direct"],
+            vec!["session", "start", "--runtime", "codex", "--cwd", "."],
+            vec!["session_start_scoped"],
             json!({
-                "role_id": null,
-                "runtime": "codex",
-                "model": null,
-                "effort": null,
+                "caller": {"kind": "operator"},
+                "target": {"mode": "runtime", "runtime": "codex"},
                 "project_id": null,
                 "cwd": cwd,
+                "scope": null,
+                "cols": null,
+                "rows": null,
             }),
         ),
         (
-            vec!["chat", "start", "coder", "--project", "Research"],
-            vec!["role_list", "project_list", "session_start_direct"],
+            vec!["session", "start", "coder", "--project", "Research"],
+            vec!["project_list", "role_list", "session_start_scoped"],
             json!({
-                "role_id": "role-id",
-                "runtime": null,
-                "model": null,
-                "effort": null,
+                "caller": {"kind": "operator"},
+                "target": {"mode": "role", "role_id": "role-id"},
                 "project_id": "unbound-id",
                 "cwd": cwd,
+                "scope": null,
+                "cols": null,
+                "rows": null,
+            }),
+        ),
+        (
+            vec!["session", "start", "--shell", "--project", "Runner"],
+            vec!["project_list", "session_start_scoped"],
+            json!({
+                "caller": {"kind": "operator"},
+                "target": {"mode": "shell"},
+                "project_id": "project-id",
+                "cwd": null,
+                "scope": null,
+                "cols": null,
+                "rows": null,
+            }),
+        ),
+        (
+            vec!["session", "start", "--runtime", "shell", "--cwd", "."],
+            vec!["session_start_scoped"],
+            json!({
+                "caller": {"kind": "operator"},
+                "target": {"mode": "shell"},
+                "project_id": null,
+                "cwd": cwd,
+                "scope": null,
+                "cols": null,
+                "rows": null,
             }),
         ),
         (
@@ -2308,41 +2696,75 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
                 "no_report": false,
             }),
         ),
-        (vec!["session", "list"], vec!["session_list"], json!({})),
+        (
+            vec!["session", "list"],
+            vec!["session_list_scoped_v2"],
+            json!({"caller": {"kind": "operator"}, "filter": {"live": false, "archived": false}}),
+        ),
+        (
+            vec!["session", "list", "--kind", "chat", "--archived"],
+            vec!["session_list_scoped_v2"],
+            json!({"caller": {"kind": "operator"}, "filter": {"live": false, "kind": "chat", "archived": true}}),
+        ),
         (
             vec!["session", "show", "01S"],
-            vec!["session_list", "session_get"],
-            json!({"session_id": SESSION_ID}),
+            vec!["session_show_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S"}),
         ),
         (
             vec!["session", "stop", "01S"],
-            vec!["session_list", "session_stop"],
-            json!({"session_id": SESSION_ID}),
+            vec!["session_stop_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S"}),
         ),
         (
             vec!["session", "archive", "01S"],
-            vec!["session_list", "session_archive"],
-            json!({"session_id": SESSION_ID}),
+            vec!["session_archive_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S", "with_missions": false}),
         ),
         (
             vec!["session", "archive", "--with-missions", "01S"],
-            vec!["session_list", "session_archive"],
-            json!({"session_id": SESSION_ID, "with_missions": true}),
+            vec!["session_archive_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S", "with_missions": true}),
+        ),
+        (
+            vec!["session", "unarchive", "01S"],
+            vec!["session_unarchive_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S"}),
+        ),
+        (
+            vec!["session", "rename", "01S", "Renamed chat"],
+            vec!["session_rename_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S", "title": "Renamed chat"}),
+        ),
+        (
+            vec!["session", "pin", "01S"],
+            vec!["session_pin_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S", "pinned": true}),
+        ),
+        (
+            vec!["session", "unpin", "01S"],
+            vec!["session_pin_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S", "pinned": false}),
+        ),
+        (
+            vec!["session", "fork", "01S", "--title", "Forked"],
+            vec!["session_fork_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S", "title": "Forked"}),
         ),
         (
             vec!["session", "resume", "01S"],
-            vec!["session_list", "session_resume"],
-            json!({"session_id": SESSION_ID}),
+            vec!["session_resume_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S"}),
         ),
         (
             vec!["session", "restart", "01S"],
-            vec!["session_list", "session_restart"],
-            json!({"session_id": SESSION_ID}),
+            vec!["session_restart_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": "01S"}),
         ),
         (
             vec!["session", "restart", MISSION_SESSION_ID],
-            vec!["session_list", "session_restart"],
-            json!({"session_id": MISSION_SESSION_ID}),
+            vec!["session_restart_scoped"],
+            json!({"caller": {"kind": "operator"}, "reference": MISSION_SESSION_ID}),
         ),
         (
             vec![
@@ -2471,18 +2893,21 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         "mission_pin_impl",
         "mission_rename_impl",
         "mission_set_project",
-        "mission_link",
+        "mission_link_scoped",
         "mission_unlink",
         "mission_post_impl",
         "mission_signal_impl",
-        "session_list_with_activity",
-        "session_get_with_status",
-        "session_stop",
-        "session_archive_direct",
-        "session_archive_direct_with_missions",
-        "session_start_chat",
-        "session_resume",
-        "session_restart",
+        "session_list_scoped_v2",
+        "session_start_scoped",
+        "session_show_scoped",
+        "session_stop_scoped",
+        "session_resume_scoped",
+        "session_restart_scoped",
+        "session_archive_scoped",
+        "session_unarchive_scoped",
+        "session_rename_scoped",
+        "session_pin_scoped",
+        "session_fork_scoped",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -2543,8 +2968,9 @@ fn every_command_leaf_parses_without_a_socket() {
         &["mission", "feed", "01M", "--oldest-first"],
         &["mission", "wait", "01M", "--timeout", "5m"],
         &["mission", "answer", "01M", "question", "yes"],
-        &["chat", "start", "coder"],
-        &["chat", "start", "--runtime", "codex"],
+        &["session", "start", "coder"],
+        &["session", "start", "--runtime", "codex"],
+        &["session", "start", "--shell"],
         &["session", "list"],
         &["session", "capture", "01S"],
         &["session", "send", "01S", "hello"],
@@ -2553,6 +2979,11 @@ fn every_command_leaf_parses_without_a_socket() {
         &["session", "stop", "01S"],
         &["session", "archive", "01S"],
         &["session", "archive", "--with-missions", "01S"],
+        &["session", "unarchive", "01S"],
+        &["session", "rename", "01S", "Renamed"],
+        &["session", "pin", "01S"],
+        &["session", "unpin", "01S"],
+        &["session", "fork", "01S"],
         &["session", "resume", "01S"],
         &["session", "restart", "01S"],
         &["msg", "post", "hello", "--mission", "01M"],
@@ -2634,18 +3065,25 @@ async fn mission_commands_carry_the_calling_chat() {
     );
 
     let (_, calls) = run(&["mission", "link", "01M"], Some(CHAT)).await;
-    let link = request(&calls, "mission_link");
+    let link = request(&calls, "mission_link_scoped");
     assert_eq!(link["mission_id"], MISSION);
-    assert_eq!(link["session_id"], CHAT, "inside a chat, that chat");
-    assert_eq!(link["caller_session_id"], CHAT);
+    assert_eq!(
+        link["chat_reference"],
+        Value::Null,
+        "inside a chat, implicit"
+    );
+    assert_eq!(
+        link["caller"],
+        json!({"kind": "operator", "session_id": CHAT})
+    );
     let (_, calls) = run(
         &["mission", "link", MISSION, "--chat", "01S", "--no-report"],
         None,
     )
     .await;
-    let link = request(&calls, "mission_link");
-    assert_eq!(link["session_id"], CHAT, "outside one, --chat");
-    assert_eq!(link["caller_session_id"], Value::Null);
+    let link = request(&calls, "mission_link_scoped");
+    assert_eq!(link["chat_reference"], "01S", "outside one, --chat");
+    assert_eq!(link["caller"], json!({"kind": "operator"}));
     assert_eq!(link["no_report"], true);
     let (result, calls) = run(&["mission", "link", MISSION], None).await;
     assert_eq!(
@@ -2653,7 +3091,7 @@ async fn mission_commands_carry_the_calling_chat() {
         2,
         "outside a chat, --chat is needed"
     );
-    assert!(calls.iter().all(|(name, _)| name != "mission_link"));
+    assert!(calls.iter().all(|(name, _)| name != "mission_link_scoped"));
 
     let (_, calls) = run(&["mission", "unlink", MISSION], None).await;
     assert_eq!(request(&calls, "mission_unlink")["mission_id"], MISSION);
@@ -2693,10 +3131,10 @@ async fn mission_start_without_crew_explains_setup_when_no_crews_exist() {
 }
 
 #[test]
-fn base_requires_worktree_on_chat_and_mission_start() {
+fn base_requires_worktree_on_session_and_mission_start() {
     assert!(Cli::try_parse_from([
         "runner",
-        "chat",
+        "session",
         "start",
         "--runtime",
         "codex",
@@ -2710,10 +3148,21 @@ fn base_requires_worktree_on_chat_and_mission_start() {
     );
     assert!(Cli::try_parse_from([
         "runner",
-        "chat",
+        "session",
         "start",
         "--runtime",
         "codex",
+        "--worktree",
+        "feat/x",
+        "--base",
+        "main"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "runner",
+        "session",
+        "start",
+        "--shell",
         "--worktree",
         "feat/x",
         "--base",
@@ -3691,14 +4140,14 @@ async fn target_flag_wires_execution_target_and_guards_non_windows() {
             (
                 vec![
                     "runner",
-                    "chat",
+                    "session",
                     "start",
                     "--runtime",
                     "codex",
                     "--target",
                     flag,
                 ],
-                "session_start_direct",
+                "session_start_scoped",
             ),
             (
                 vec![
@@ -3729,7 +4178,12 @@ async fn target_flag_wires_execution_target_and_guards_non_windows() {
             let calls = client.calls.lock().unwrap();
             let (name, args) = calls.last().unwrap();
             assert_eq!(name, method);
-            assert_eq!(args["execution_target"], json!(encoded));
+            let target_field = if method == "session_start_scoped" {
+                &args["target"]["execution_target"]
+            } else {
+                &args["execution_target"]
+            };
+            assert_eq!(target_field, &json!(encoded));
         }
     }
 }
@@ -3817,7 +4271,7 @@ async fn filtered_session_list_and_capture_use_typed_scoped_requests_not_generic
         async fn call(&self, name: &str, _arguments: Value) -> Result<ToolResponse, CliError> {
             panic!("typed scoped session op unexpectedly hit generic call: {name}");
         }
-        async fn session_list_scoped(
+        async fn session_list_scoped_v2(
             &self,
             caller: SessionCaller,
             filter: SessionListFilter,
@@ -3826,14 +4280,18 @@ async fn filtered_session_list_and_capture_use_typed_scoped_requests_not_generic
             Ok(vec![ScopedSessionEntry {
                 session_id: "01S_FULL_ID_00000000000001".into(),
                 status: SessionStatus::Running,
+                activity: Some(runner_core::protocol::Activity::Idle),
                 kind: SessionKind::Member,
                 title: None,
                 runtime: "codex".into(),
+                role_handle: Some("reviewer".into()),
+                cwd: Some("/tmp/repo".into()),
                 project_id: Some("p1".into()),
                 tab_id: None,
                 pane_id: None,
                 mission_id: Some("01M1".into()),
                 handle: Some("reviewer".into()),
+                pinned: false,
             }])
         }
         async fn session_resolve_live(
@@ -3879,7 +4337,7 @@ async fn filtered_session_list_and_capture_use_typed_scoped_requests_not_generic
         event_log: PathBuf::from("/tmp/events.ndjson"),
     });
 
-    // Filtered list uses View::FilteredSessionList and typed session_list_scoped.
+    // Both filtered and bare list use View::SessionList and typed session_list_scoped_v2.
     let list_cli = Cli::try_parse_from([
         "runner",
         "session",
@@ -3893,10 +4351,7 @@ async fn filtered_session_list_and_capture_use_typed_scoped_requests_not_generic
         "reviewer",
     ])
     .unwrap();
-    assert_eq!(
-        output_view(&list_cli.command),
-        output::View::FilteredSessionList
-    );
+    assert_eq!(output_view(&list_cli.command), output::View::SessionList);
     let list_resp = run_connected(&client, &list_cli, &mission_ctx, Some("01S_CALLER"))
         .await
         .unwrap();
@@ -4060,7 +4515,7 @@ async fn mission_and_chat_start_combine_project_and_cwd_while_worktree_rejects_p
         (
             vec![
                 "runner",
-                "chat",
+                "session",
                 "start",
                 "coder",
                 "--project",
@@ -4068,13 +4523,13 @@ async fn mission_and_chat_start_combine_project_and_cwd_while_worktree_rejects_p
                 "--cwd",
                 "./x/../y",
             ],
-            "session_start_direct",
+            "session_start_scoped",
             "project-id",
         ),
         (
             vec![
                 "runner",
-                "chat",
+                "session",
                 "start",
                 "--runtime",
                 "codex",
@@ -4083,7 +4538,7 @@ async fn mission_and_chat_start_combine_project_and_cwd_while_worktree_rejects_p
                 "--cwd",
                 "./x/../y",
             ],
-            "session_start_direct",
+            "session_start_scoped",
             "unbound-id",
         ),
     ] {
@@ -4157,7 +4612,7 @@ async fn session_show_defaults_to_caller_session_and_errors_off_bus() {
     assert_eq!(error.code, 2);
     assert!(client.calls.into_inner().unwrap().is_empty());
 
-    // Inside a direct chat (OffBus + RUNNER_SESSION_ID): resolves directly to session_get.
+    // Inside a direct chat (OffBus + RUNNER_SESSION_ID): sends implicit session_show_scoped.
     assert!(validate_remote_with(&cli, &BusContext::OffBus, Some(CHAT), |_| None).is_ok());
     let client = RecordingClient::default();
     run_connected(&client, &cli, &BusContext::OffBus, Some(CHAT))
@@ -4166,10 +4621,13 @@ async fn session_show_defaults_to_caller_session_and_errors_off_bus() {
     let calls = client.calls.into_inner().unwrap();
     assert_eq!(
         calls,
-        vec![("session_get".into(), json!({"session_id": CHAT}))]
+        vec![(
+            "session_show_scoped".into(),
+            json!({"caller": {"kind": "operator", "session_id": CHAT}, "reference": null})
+        )]
     );
 
-    // Inside a mission (BusContext::Mission + RUNNER_SESSION_ID): resolves directly to session_get.
+    // Inside a mission (BusContext::Mission + RUNNER_SESSION_ID): sends implicit session_show_scoped.
     let mission_context = BusContext::Mission(crate::env::MissionEnv {
         crew_id: None,
         mission_id: "01M00000000000000000000000".into(),
@@ -4183,7 +4641,18 @@ async fn session_show_defaults_to_caller_session_and_errors_off_bus() {
     let calls = client.calls.into_inner().unwrap();
     assert_eq!(
         calls,
-        vec![("session_get".into(), json!({"session_id": MEMBER}))]
+        vec![(
+            "session_show_scoped".into(),
+            json!({
+                "caller": {
+                    "kind": "mission",
+                    "mission_id": "01M00000000000000000000000",
+                    "handle": "coder",
+                    "session_id": MEMBER
+                },
+                "reference": null
+            })
+        )]
     );
 }
 
@@ -4603,4 +5072,364 @@ fn wsl_path_like_arg_preserves_branch_names_and_translates_linux_paths() {
         translate_wsl_path_like_arg_with_context("sub/dir", true, ctx).unwrap(),
         r"\\wsl.localhost\Ubuntu\home\alice\repo\sub\dir"
     );
+}
+
+#[test]
+fn runner_chat_is_removed_and_session_start_validates_shell_and_prompt_flags() {
+    // 1. `runner chat` is completely removed (exit 2).
+    for argv in [
+        vec!["runner", "chat"],
+        vec!["runner", "chat", "start", "coder"],
+        vec!["runner", "chat", "--help"],
+    ] {
+        let err = Cli::try_parse_from(&argv).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "argv={argv:?}");
+    }
+
+    // 2. Target selection mutual exclusion (including `--shell --runtime shell`).
+    for bad in [
+        vec!["runner", "session", "start"],
+        vec!["runner", "session", "start", "coder", "--shell"],
+        vec![
+            "runner",
+            "session",
+            "start",
+            "--shell",
+            "--runtime",
+            "shell",
+        ],
+        vec![
+            "runner",
+            "session",
+            "start",
+            "--shell",
+            "--runtime",
+            "codex",
+        ],
+        vec!["runner", "session", "start", "coder", "--runtime", "codex"],
+        vec![
+            "runner",
+            "session",
+            "start",
+            "coder",
+            "--prompt",
+            "hi",
+            "--prompt-file",
+            "p.txt",
+        ],
+    ] {
+        let err = Cli::try_parse_from(&bad).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "bad={bad:?}");
+    }
+
+    // 3. Both `--shell` and `--runtime shell` refuse every agent-only flag with exit 2.
+    for shell_target in [vec!["--shell"], vec!["--runtime", "shell"]] {
+        for flag in [
+            vec!["--model", "gpt-5"],
+            vec!["--effort", "high"],
+            vec!["--speed", "fast"],
+            vec!["--target", "native"],
+            vec!["--prompt", "hello"],
+            vec!["--prompt-file", "prompt.txt"],
+        ] {
+            let mut argv = vec!["runner", "session", "start"];
+            argv.extend(&shell_target);
+            argv.extend(&flag);
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            let err = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+            assert_eq!(err.code, 2, "argv={argv:?}");
+        }
+    }
+
+    // 4. Blank `--prompt` rejected before connecting.
+    for blank in ["", "   ", "\n\t"] {
+        let cli = Cli::try_parse_from(["runner", "session", "start", "coder", "--prompt", blank])
+            .unwrap();
+        let err = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+        assert_eq!(err.code, 2);
+    }
+
+    // 5. `--kind` validation and `--archived` conflicts.
+    assert_eq!(
+        Cli::try_parse_from(["runner", "session", "list", "--kind", "bogus"])
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+    for parse_conflict in [
+        vec!["runner", "session", "list", "--archived", "--live"],
+        vec![
+            "runner",
+            "session",
+            "list",
+            "--archived",
+            "--mission",
+            "01M1",
+        ],
+        vec!["runner", "session", "list", "--archived", "--tab", "tab-1"],
+    ] {
+        let err = Cli::try_parse_from(&parse_conflict).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "parse_conflict={parse_conflict:?}");
+    }
+    for kind_conflict in [
+        vec![
+            "runner",
+            "session",
+            "list",
+            "--archived",
+            "--kind",
+            "member",
+        ],
+        vec!["runner", "session", "list", "--archived", "--kind", "shell"],
+    ] {
+        let cli = Cli::try_parse_from(&kind_conflict).unwrap();
+        let err = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+        assert_eq!(err.code, 2, "kind_conflict={kind_conflict:?}");
+    }
+    let archived_chat =
+        Cli::try_parse_from(["runner", "session", "list", "--archived", "--kind", "chat"]).unwrap();
+    assert!(validate_remote(&archived_chat, &BusContext::OffBus).is_ok());
+
+    // 6. Blank rename/fork titles and remote refs rejected before connecting.
+    for bad in [
+        vec!["runner", "session", "rename", "01S1", ""],
+        vec!["runner", "session", "rename", "01S1", "   "],
+        vec!["runner", "session", "fork", "01S1", "--title", ""],
+        vec!["runner", "session", "fork", "01S1", "--title", "  \t "],
+        vec!["runner", "session", "show", "remote:mac:01S1"],
+        vec!["runner", "session", "stop", "remote:mac:01S1"],
+        vec!["runner", "session", "resume", "remote:mac:01S1"],
+        vec!["runner", "session", "restart", "remote:mac:01S1"],
+        vec!["runner", "session", "archive", "remote:mac:01S1"],
+        vec!["runner", "session", "unarchive", "remote:mac:01S1"],
+        vec!["runner", "session", "rename", "remote:mac:01S1", "Title"],
+        vec!["runner", "session", "pin", "remote:mac:01S1"],
+        vec!["runner", "session", "unpin", "remote:mac:01S1"],
+        vec!["runner", "session", "fork", "remote:mac:01S1"],
+        vec![
+            "runner",
+            "mission",
+            "link",
+            "01M1",
+            "--chat",
+            "remote:mac:01S1",
+        ],
+        vec!["runner", "mission", "link", "01M1", "--chat", "  "],
+    ] {
+        let cli = Cli::try_parse_from(&bad).unwrap();
+        let err = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+        assert_eq!(err.code, 2, "bad={bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn session_start_prompt_and_prompt_file_read_and_validate_stdin_and_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let prompt_file = dir.path().join("prompt.txt");
+    std::fs::write(&prompt_file, "Fix the parser bug\n").unwrap();
+    let blank_file = dir.path().join("blank.txt");
+    std::fs::write(&blank_file, "  \n\t ").unwrap();
+
+    // Prompt from file.
+    let cli = Cli::try_parse_from([
+        "runner",
+        "session",
+        "start",
+        "--runtime",
+        "codex",
+        "--prompt-file",
+        prompt_file.to_str().unwrap(),
+    ])
+    .unwrap();
+    let client = RecordingClient::default();
+    let Command::Session { command } = cli.command else {
+        panic!("expected session");
+    };
+    session::run_session_with_stdin(&client, &command, &BusContext::OffBus, None, &b""[..])
+        .await
+        .unwrap();
+    let calls = client.calls.into_inner().unwrap();
+    assert_eq!(
+        calls.last().unwrap().1["target"]["initial_prompt"],
+        "Fix the parser bug\n"
+    );
+
+    // Blank prompt file fails with exit 2.
+    let cli = Cli::try_parse_from([
+        "runner",
+        "session",
+        "start",
+        "--runtime",
+        "codex",
+        "--prompt-file",
+        blank_file.to_str().unwrap(),
+    ])
+    .unwrap();
+    let client = RecordingClient::default();
+    let Command::Session { command } = cli.command else {
+        panic!("expected session");
+    };
+    let err =
+        session::run_session_with_stdin(&client, &command, &BusContext::OffBus, None, &b""[..])
+            .await
+            .unwrap_err();
+    assert_eq!(err.code, 2);
+    assert!(client.calls.into_inner().unwrap().is_empty());
+
+    // Prompt from stdin (`--prompt-file -`).
+    let cli =
+        Cli::try_parse_from(["runner", "session", "start", "coder", "--prompt-file", "-"]).unwrap();
+    let client = RecordingClient::default();
+    let Command::Session { command } = cli.command else {
+        panic!("expected session");
+    };
+    session::run_session_with_stdin(
+        &client,
+        &command,
+        &BusContext::OffBus,
+        None,
+        &b"Ship the feature"[..],
+    )
+    .await
+    .unwrap();
+    let calls = client.calls.into_inner().unwrap();
+    assert_eq!(
+        calls.last().unwrap().1["target"]["initial_prompt"],
+        "Ship the feature"
+    );
+
+    // Blank stdin (`--prompt-file -`) fails with exit 2 without connecting.
+    let client = RecordingClient::default();
+    let err = session::run_session_with_stdin(
+        &client,
+        &command,
+        &BusContext::OffBus,
+        None,
+        &b"   \n"[..],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, 2);
+    assert!(client.calls.into_inner().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bus_context_isolation_and_legacy_call_guards_enforce_mission_boundaries() {
+    // Handle-only direct chat stays off-bus.
+    let handle_only = crate::env::resolve_from(|k| match k {
+        "RUNNER_HANDLE" => Some("coder".into()),
+        _ => None,
+    });
+    assert!(matches!(handle_only, BusContext::OffBus));
+
+    let mission_ctx = BusContext::Mission(MissionEnv {
+        crew_id: Some("01CREW".into()),
+        mission_id: "01M00000000000000000000000".into(),
+        handle: "coder".into(),
+        event_log: PathBuf::from("/tmp/events.ndjson"),
+    });
+    let partial_ctx = BusContext::Partial {
+        missing: vec!["RUNNER_HANDLE", "RUNNER_EVENT_LOG"],
+    };
+
+    // Partial env exits 2 on all session & mission link commands before connecting.
+    for argv in [
+        vec!["runner", "session", "start", "--shell"],
+        vec!["runner", "session", "list"],
+        vec!["runner", "session", "show", "01S1"],
+        vec!["runner", "session", "stop", "01S1"],
+        vec!["runner", "session", "resume", "01S1"],
+        vec!["runner", "session", "restart", "01S1"],
+        vec!["runner", "session", "archive", "01S1"],
+        vec!["runner", "session", "unarchive", "01S1"],
+        vec!["runner", "session", "rename", "01S1", "New"],
+        vec!["runner", "session", "pin", "01S1"],
+        vec!["runner", "session", "unpin", "01S1"],
+        vec!["runner", "session", "fork", "01S1"],
+        vec!["runner", "mission", "link", "01M1", "--chat", "01S1"],
+        vec!["runner", "mission", "link", "01M1"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        let err = validate_remote_with(&cli, &partial_ctx, Some("01S1"), |_| None).unwrap_err();
+        assert_eq!(err.code, 2, "partial argv={argv:?}");
+    }
+
+    // Mission callers are refused on direct-chat/lifecycle verbs, archived list, and explicit/implicit mission link.
+    for argv in [
+        vec!["runner", "session", "start", "coder"],
+        vec!["runner", "session", "start", "--shell"],
+        vec!["runner", "session", "list", "--archived"],
+        vec!["runner", "session", "resume", "01S1"],
+        vec!["runner", "session", "restart", "01S1"],
+        vec!["runner", "session", "archive", "01S1"],
+        vec!["runner", "session", "unarchive", "01S1"],
+        vec!["runner", "session", "rename", "01S1", "New"],
+        vec!["runner", "session", "pin", "01S1"],
+        vec!["runner", "session", "unpin", "01S1"],
+        vec!["runner", "session", "fork", "01S1"],
+        vec!["runner", "mission", "link", "01M1", "--chat", "01S1"],
+        vec!["runner", "mission", "link", "01M1"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        let err = validate_remote_with(&cli, &mission_ctx, Some("01S1"), |_| None).unwrap_err();
+        assert_eq!(err.code, 2, "mission argv={argv:?}");
+    }
+
+    // Legacy `runner call` bypasses are refused inside a mission, while allowed off-bus.
+    for legacy_tool in [
+        "session_list",
+        "session_get",
+        "session_start_direct",
+        "session_stop",
+        "session_resume",
+        "session_restart",
+        "session_archive",
+        "mission_link",
+    ] {
+        let cli = Cli::try_parse_from(["runner", "call", legacy_tool, "{}"]).unwrap();
+        let err = validate_remote_with(&cli, &mission_ctx, Some("01S1"), |_| None).unwrap_err();
+        assert_eq!(err.code, 2, "mission call {legacy_tool}");
+        assert!(
+            validate_remote_with(&cli, &BusContext::OffBus, None, |_| None).is_ok(),
+            "off-bus call {legacy_tool} must stay compatible"
+        );
+    }
+
+    // Forged `caller` field in `runner call` is refused everywhere.
+    for ctx in [&BusContext::OffBus, &mission_ctx] {
+        let cli = Cli::try_parse_from([
+            "runner",
+            "call",
+            "role_get",
+            r#"{"id":"role-id","caller":{"kind":"operator"}}"#,
+        ])
+        .unwrap();
+        let err = validate_remote_with(&cli, ctx, None, |_| None).unwrap_err();
+        assert_eq!(err.code, 2);
+    }
+
+    // Mission callers CAN run `session list`, `session show`, and `session stop` with SessionCaller::Mission.
+    for argv in [
+        vec!["runner", "session", "list"],
+        vec!["runner", "session", "show", "01S1"],
+        vec!["runner", "session", "stop", "01S1"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        validate_remote_with(&cli, &mission_ctx, Some("01S_CALLER"), |_| None).unwrap();
+        let client = RecordingClient::default();
+        run_connected(&client, &cli, &mission_ctx, Some("01S_CALLER"))
+            .await
+            .unwrap();
+        let calls = client.calls.into_inner().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1["caller"],
+            json!({
+                "kind": "mission",
+                "mission_id": "01M00000000000000000000000",
+                "handle": "coder",
+                "session_id": "01S_CALLER"
+            })
+        );
+    }
 }

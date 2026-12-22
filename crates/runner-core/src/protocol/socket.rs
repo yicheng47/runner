@@ -79,20 +79,26 @@ pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration>
         | Request::remote_follow { .. }
         | Request::remote_take_control { .. }
         | Request::remote_claim_control { .. } => Some(timeout.max(REMOTE_REQUEST_TIMEOUT)),
-        Request::session_fork { .. } => Some(timeout.max(FORK_REQUEST_TIMEOUT)),
+        Request::session_fork { .. } | Request::session_fork_scoped { .. } => {
+            Some(timeout.max(FORK_REQUEST_TIMEOUT))
+        }
         Request::claude_account_action {
             action: ClaudeAccountAction::SignOut { .. },
         } => Some(timeout.max(CLAUDE_SIGN_OUT_REQUEST_TIMEOUT)),
         Request::session_start_chat { .. }
         | Request::session_start_chat_with_target { .. }
+        | Request::session_start_scoped { .. }
         | Request::session_start_direct { .. }
         | Request::session_start_direct_with_speed { .. }
         | Request::session_start_runtime_with_speed { .. }
         | Request::session_start_shell_in { .. }
         | Request::session_resume { .. }
+        | Request::session_resume_scoped { .. }
         | Request::session_resume_on_launch { .. }
         | Request::session_restart { .. }
+        | Request::session_restart_scoped { .. }
         | Request::session_unarchive { .. }
+        | Request::session_unarchive_scoped { .. }
         | Request::mission_start_impl_with_size { .. }
         | Request::mission_resume { .. }
         | Request::mission_unarchive { .. }
@@ -923,6 +929,7 @@ pub fn request_path(request: &Request) -> Option<String> {
         Request::session_start_chat { args } | Request::session_start_chat_with_target { args } => {
             args.cwd.clone()
         }
+        Request::session_start_scoped { args } => args.cwd.clone(),
         Request::mission_start_impl_with_size { input, .. } => input.cwd.clone(),
         _ => None,
     }
@@ -2608,6 +2615,54 @@ mod remote_deadline_tests {
         assert_eq!(
             companion_request_timeout(&remote_start_shell),
             WSL_LAUNCH_REQUEST_TIMEOUT
+        );
+
+        // #1797: Scoped start/resume/restart/unarchive get WSL_LAUNCH_REQUEST_TIMEOUT (45s),
+        // scoped fork gets FORK_REQUEST_TIMEOUT (150s), and scoped start exposes cwd in request_path.
+        let scoped_start = Request::session_start_scoped {
+            args: ScopedSessionStartArgs {
+                caller: SessionCaller::Operator { session_id: None },
+                target: ScopedSessionStartTarget::Shell,
+                project_id: None,
+                cwd: Some("/tmp/stalled-volume".into()),
+                worktree: None,
+                scope: None,
+                cols: None,
+                rows: None,
+            },
+        };
+        assert_eq!(
+            request_path(&scoped_start).as_deref(),
+            Some("/tmp/stalled-volume")
+        );
+        for request in [
+            scoped_start,
+            Request::session_resume_scoped {
+                caller: SessionCaller::Operator { session_id: None },
+                reference: "s1".into(),
+            },
+            Request::session_restart_scoped {
+                caller: SessionCaller::Operator { session_id: None },
+                reference: "s1".into(),
+            },
+            Request::session_unarchive_scoped {
+                caller: SessionCaller::Operator { session_id: None },
+                reference: "s1".into(),
+            },
+        ] {
+            assert_eq!(
+                request_timeout(&request, REQUEST_TIMEOUT),
+                Some(WSL_LAUNCH_REQUEST_TIMEOUT)
+            );
+        }
+        let scoped_fork = Request::session_fork_scoped {
+            caller: SessionCaller::Operator { session_id: None },
+            reference: "s1".into(),
+            title: None,
+        };
+        assert_eq!(
+            request_timeout(&scoped_fork, REQUEST_TIMEOUT),
+            Some(FORK_REQUEST_TIMEOUT)
         );
     }
 }
