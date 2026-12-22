@@ -1,24 +1,15 @@
-pub fn print(topic: Option<&str>) {
-    if topic == Some("agents") {
-        println!("{AGENT_GUIDE}");
-        return;
-    }
-    if let Some(topic) = topic {
-        println!("runner help {topic}: use `runner {topic} --help` for the command reference.");
-        return;
-    }
-    println!(
-        r#"runner — operate Runner from a shell or a mission session
+pub const USAGE: &str = r#"runner — operate Runner from a shell or a mission session
 
 USAGE
   runner status
   runner daemon status|stop
+  runner remote computers|pair|forget|overview|login|logout|status|pin|devices|revoke|reset-identity
   runner project list|show|create|update|rename|delete
+  runner worktree create|list|remove
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
-  runner chat start
-  runner session list|capture|send|send-key|show|stop|archive|resume|restart
+  runner mission list|show|start|add-role|remove-role|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
+  runner session start|list|show|capture|send|send-key|stop|resume|restart|archive|unarchive|rename|pin|unpin|fork
   runner msg post|read
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
   runner ask --withdraw <id> --reason <text>
@@ -33,18 +24,24 @@ CONTEXT
   Inside a mission, msg post/read and ask apply only to the caller's own mission
   and use the event log directly; --mission naming another mission is refused.
   msg read optionally queries the existing daemon for a read cursor; offline reads still work.
-  Outside, mission-scoped writes require --mission; --as names a roster handle.
+  Outside, mission-scoped writes require --mission; --as names a roster handle."#;
 
-RESERVED FOR #562
-  spawn, ps, wait, stop <handle>, done
-"#
-    );
+pub fn print(topic: Option<&str>) {
+    if topic == Some("agents") {
+        println!("{AGENT_GUIDE}");
+        return;
+    }
+    if let Some(topic) = topic {
+        println!("runner help {topic}: use `runner {topic} --help` for the command reference.");
+        return;
+    }
+    println!("{USAGE}");
 }
 
 #[cfg(test)]
 pub const AGENT_TOP_LEVEL_COMMANDS: &[&str] = &[
-    "status", "project", "worktree", "role", "crew", "mission", "chat", "session", "msg", "ask",
-    "call", "help", "daemon",
+    "status", "project", "worktree", "role", "crew", "mission", "session", "msg", "ask", "call",
+    "help", "daemon",
 ];
 
 pub const AGENT_GUIDE: &str = r#"runner — version-matched guide for agents
@@ -56,7 +53,6 @@ DISCOVER
   runner role --help
   runner crew --help
   runner mission --help
-  runner chat --help
   runner session --help
   runner daemon --help
   runner msg --help
@@ -82,12 +78,24 @@ REFERENCES
   chat started inside a bound project's directory belongs to it. --project overrides and can
   be combined with --cwd. Run runner session show (no argument) for the current session's live project.
 
-FINDING AND CAPTURING SESSIONS
-  Without filters, runner session list lists recent direct chats. Add --live, --project, --mission,
-  --tab (or --tab here from a direct chat in one saved tab), or --search to filter unarchived
-  direct chats, shells and mission members visible to you (combined with AND).
-  Outside a mission you can list and capture eligible local sessions across projects. Inside a
-  mission you can list and capture only your own mission's active members and drawer shells.
+STARTING, FINDING, AND MANAGING SESSIONS
+  Start a direct chat or standalone terminal tab with:
+    runner session start (<role> | --runtime <rt> | --shell)
+      [--model <m>] [--effort <e>] [--speed <inherit|standard|fast>]
+      [--project <p>] [--cwd <dir>] [--worktree <branch> [--base <ref>]]
+      [--target <native|wsl>] [--prompt <text> | --prompt-file <path|->]
+  --runtime shell is equivalent to --shell (agent-only flags are refused).
+  runner session list lists all unarchived sessions visible to you (direct chats, shells, and
+  mission members) with one consistent schema and supports --live, --kind chat|member|shell,
+  --project, --mission, --tab (or --tab here from a direct chat in one saved tab), --search,
+  and --archived (archived direct chats, outside a mission only).
+  Manage sessions with runner session show [session], stop, resume, restart, archive [--with-missions],
+  unarchive, rename, pin, unpin, and fork [--title <title>].
+  Outside a mission you can inspect, start, and manage eligible local sessions across projects
+  (stopping a shell closes its pane—and its tab when it is the last pane). Inside a mission you can list, show, and capture
+  only your own mission's active members and drawer shells, and stop or write only to your own
+  mission's drawer shells; starting, resuming, restarting, archiving, unarchiving, renaming,
+  pinning, forking, and mission link belong to the person or an external operator.
   Use runner session capture <session> [--history <rows>] [--lines <rows>]
     [--format plain|vt|html] [--trim] [--unwrap] [--json]
   to read one bounded snapshot of a live local terminal's active screen (capped at 8 MiB; -q is
@@ -251,6 +259,12 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(guide, clap);
         assert!(!AGENT_GUIDE.contains("runner remote"));
+        assert!(!AGENT_GUIDE.contains("runner chat"));
+        assert!(USAGE.contains("runner remote "));
+        assert!(USAGE.contains("runner worktree "));
+        assert!(USAGE.contains("add-role|remove-role"));
+        assert!(!USAGE.contains("runner chat"));
+        assert!(!USAGE.contains("RESERVED FOR #562"));
         assert!(crate::command::Cli::command()
             .find_subcommand("hook")
             .unwrap()
@@ -272,8 +286,12 @@ mod tests {
     #[test]
     fn agent_guide_documents_session_filters_capture_and_prefers_msg_post() {
         for rule in [
-            "FINDING AND CAPTURING SESSIONS",
+            "STARTING, FINDING, AND MANAGING SESSIONS",
+            "runner session start",
+            "--runtime shell is equivalent to --shell",
             "runner session list",
+            "--kind chat|member|shell",
+            "--archived",
             "--tab here",
             "runner session capture <session>",
             "capped at 8 MiB; -q is\n  refused",

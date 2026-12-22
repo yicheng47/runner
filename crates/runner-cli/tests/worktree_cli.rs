@@ -43,7 +43,7 @@ impl TestDaemon {
             }
         }
 
-        // Provide a minimal `codex` stub in PATH so `chat start` and `mission start` spawn
+        // Provide a minimal `codex` stub in PATH so `session start` and `mission start` spawn
         // real PTY processes against our git worktrees without invoking an external LLM CLI.
         #[cfg(unix)]
         {
@@ -317,7 +317,7 @@ fn worktree_subcommands_and_start_flags_work_end_to_end() {
     let chat_json: Value = serde_json::from_str(&daemon.cli_ok(
         &repo,
         &[
-            "chat",
+            "session",
             "start",
             "--runtime",
             "codex",
@@ -329,7 +329,11 @@ fn worktree_subcommands_and_start_flags_work_end_to_end() {
         ],
     ))
     .unwrap();
-    let chat_id = chat_json["id"].as_str().unwrap();
+    let chat_id = chat_json["session_id"].as_str().unwrap();
+    assert_eq!(chat_json["kind"], "chat");
+    assert!(chat_json["tab_id"].as_str().is_some());
+    assert!(chat_json["pane_id"].as_str().is_some());
+    assert_eq!(chat_json["execution_target"]["type"], "native");
     assert!(same_checkout_path(
         Path::new(chat_json["cwd"].as_str().unwrap()),
         &expected_wt

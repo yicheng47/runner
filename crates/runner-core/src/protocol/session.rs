@@ -247,6 +247,8 @@ pub struct SessionListFilter {
     #[serde(default)]
     pub live: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SessionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission: Option<String>,
@@ -254,20 +256,158 @@ pub struct SessionListFilter {
     pub tab: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedSessionEntry {
     pub session_id: String,
     pub status: SessionStatus,
+    #[serde(default)]
+    pub activity: Option<super::status::Activity>,
     pub kind: SessionKind,
     pub title: Option<String>,
     pub runtime: String,
+    #[serde(default)]
+    pub role_handle: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub project_id: Option<String>,
     pub tab_id: Option<String>,
     pub pane_id: Option<String>,
     pub mission_id: Option<String>,
     pub handle: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ScopedSessionStartTarget {
+    Role {
+        role_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<super::model::CodexSpeed>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_target: Option<TargetOverride>,
+    },
+    Runtime {
+        runtime: super::model::Runtime,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<super::model::CodexSpeed>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_target: Option<TargetOverride>,
+    },
+    Shell,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSessionStartArgs {
+    pub caller: SessionCaller,
+    pub target: ScopedSessionStartTarget,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<super::worktree::WorktreeSpec>,
+    #[serde(default)]
+    pub scope: Option<super::project::ProjectScope>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSessionStartOutput {
+    pub session_id: String,
+    pub kind: SessionKind,
+    pub tab_id: Option<String>,
+    pub pane_id: Option<String>,
+    pub runtime: String,
+    pub role_id: Option<String>,
+    pub handle: String,
+    pub project_id: Option<String>,
+    pub cwd: Option<String>,
+    pub execution_target: ExecutionTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSessionShow {
+    pub session_id: String,
+    pub kind: SessionKind,
+    pub title: Option<String>,
+    pub live_title: Option<String>,
+    pub runtime: String,
+    pub command: Option<String>,
+    pub role_handle: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub speed: Option<super::model::CodexSpeed>,
+    pub execution_target: ExecutionTarget,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub mission_id: Option<String>,
+    pub handle: Option<String>,
+    pub tab_id: Option<String>,
+    pub pane_id: Option<String>,
+    pub pinned: bool,
+    pub archived_at: Option<Timestamp>,
+    pub resumable: bool,
+    pub forkable: bool,
+    pub agent_session_key: Option<String>,
+    pub cwd: Option<String>,
+    pub status: SessionStatus,
+    pub lifecycle: super::status::Lifecycle,
+    pub activity: Option<super::status::Activity>,
+    pub agent_status: super::status::AgentStatus,
+    pub live_cwd: Option<String>,
+    pub has_foreground_process: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSessionIdOutput {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSessionArchiveOutput {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_mission_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSessionRenameOutput {
+    pub session_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSessionPinOutput {
+    pub session_id: String,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSessionForkOutput {
+    pub session_id: String,
+    pub tab_id: Option<String>,
+    pub pane_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

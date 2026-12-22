@@ -57,14 +57,129 @@ pub(super) trait Caller {
         Box::new(ClosedSubscription)
     }
     async fn call(&self, name: &str, arguments: Value) -> Result<ToolResponse, CliError>;
-    async fn session_list_scoped(
+    async fn session_list_scoped_v2(
         &self,
         _caller: runner_core::protocol::SessionCaller,
         _filter: runner_core::protocol::SessionListFilter,
     ) -> Result<Vec<runner_core::protocol::ScopedSessionEntry>, CliError> {
         Err(CliError {
             code: 1,
-            message: "session_list_scoped is not implemented for this caller".into(),
+            message: "session_list_scoped_v2 is not implemented for this caller".into(),
+        })
+    }
+    async fn session_start_scoped(
+        &self,
+        _args: runner_core::protocol::ScopedSessionStartArgs,
+    ) -> Result<runner_core::protocol::ScopedSessionStartOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_start_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_show_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: Option<&str>,
+    ) -> Result<runner_core::protocol::ScopedSessionShow, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_show_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_stop_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: &str,
+    ) -> Result<runner_core::protocol::ScopedSessionIdOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_stop_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_resume_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: &str,
+    ) -> Result<runner_core::protocol::SpawnedSession, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_resume_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_restart_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: &str,
+    ) -> Result<runner_core::protocol::SpawnedSession, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_restart_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_archive_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: &str,
+        _with_missions: bool,
+    ) -> Result<runner_core::protocol::ScopedSessionArchiveOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_archive_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_unarchive_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: &str,
+    ) -> Result<runner_core::protocol::ScopedSessionIdOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_unarchive_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_rename_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: &str,
+        _title: String,
+    ) -> Result<runner_core::protocol::ScopedSessionRenameOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_rename_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_pin_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: &str,
+        _pinned: bool,
+    ) -> Result<runner_core::protocol::ScopedSessionPinOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_pin_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn session_fork_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _reference: &str,
+        _title: Option<String>,
+    ) -> Result<runner_core::protocol::ScopedSessionForkOutput, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "session_fork_scoped is not implemented for this caller".into(),
+        })
+    }
+    async fn mission_link_scoped(
+        &self,
+        _caller: runner_core::protocol::SessionCaller,
+        _mission_id: String,
+        _chat_ref: Option<String>,
+        _no_report: bool,
+    ) -> Result<runner_core::protocol::Mission, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "mission_link_scoped is not implemented for this caller".into(),
         })
     }
     async fn session_resolve_live(
@@ -126,12 +241,127 @@ impl Caller for SocketClient {
             .await
             .map_err(Into::into)
     }
-    async fn session_list_scoped(
+    async fn session_list_scoped_v2(
         &self,
         caller: runner_core::protocol::SessionCaller,
         filter: runner_core::protocol::SessionListFilter,
     ) -> Result<Vec<runner_core::protocol::ScopedSessionEntry>, CliError> {
-        SocketClient::session_list_scoped(self, caller, filter)
+        SocketClient::session_list_scoped_v2(self, caller, filter)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_start_scoped(
+        &self,
+        args: runner_core::protocol::ScopedSessionStartArgs,
+    ) -> Result<runner_core::protocol::ScopedSessionStartOutput, CliError> {
+        SocketClient::session_start_scoped(self, args)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_show_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: Option<&str>,
+    ) -> Result<runner_core::protocol::ScopedSessionShow, CliError> {
+        SocketClient::session_show_scoped(self, caller, reference.map(str::to_owned))
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_stop_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+    ) -> Result<runner_core::protocol::ScopedSessionIdOutput, CliError> {
+        SocketClient::session_stop_scoped(self, caller, reference.to_owned())
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_resume_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+    ) -> Result<runner_core::protocol::SpawnedSession, CliError> {
+        SocketClient::session_resume_scoped(self, caller, reference.to_owned())
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_restart_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+    ) -> Result<runner_core::protocol::SpawnedSession, CliError> {
+        SocketClient::session_restart_scoped(self, caller, reference.to_owned())
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_archive_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+        with_missions: bool,
+    ) -> Result<runner_core::protocol::ScopedSessionArchiveOutput, CliError> {
+        SocketClient::session_archive_scoped(self, caller, reference.to_owned(), with_missions)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_unarchive_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+    ) -> Result<runner_core::protocol::ScopedSessionIdOutput, CliError> {
+        SocketClient::session_unarchive_scoped(self, caller, reference.to_owned())
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_rename_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+        title: String,
+    ) -> Result<runner_core::protocol::ScopedSessionRenameOutput, CliError> {
+        SocketClient::session_rename_scoped(self, caller, reference.to_owned(), title)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_pin_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+        pinned: bool,
+    ) -> Result<runner_core::protocol::ScopedSessionPinOutput, CliError> {
+        SocketClient::session_pin_scoped(self, caller, reference.to_owned(), pinned)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn session_fork_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        reference: &str,
+        title: Option<String>,
+    ) -> Result<runner_core::protocol::ScopedSessionForkOutput, CliError> {
+        SocketClient::session_fork_scoped(self, caller, reference.to_owned(), title)
+            .await
+            .map_err(CliError::from)?
+            .map_err(CliError::from_session_op)
+    }
+    async fn mission_link_scoped(
+        &self,
+        caller: runner_core::protocol::SessionCaller,
+        mission_id: String,
+        chat_ref: Option<String>,
+        no_report: bool,
+    ) -> Result<runner_core::protocol::Mission, CliError> {
+        SocketClient::mission_link_scoped(self, caller, mission_id, chat_ref, no_report)
             .await
             .map_err(CliError::from)?
             .map_err(CliError::from_session_op)
@@ -242,22 +472,21 @@ pub(super) fn output_view(command: &Command) -> output::View {
             | MissionCommand::Unpin { .. }
             | MissionCommand::Move { .. } => View::Mission,
         },
-        Command::Chat { .. } => View::Confirmation("Started session"),
         Command::Session { command } => match command {
-            SessionCommand::List { .. } => {
-                if command.list_filter().is_some() {
-                    View::FilteredSessionList
-                } else {
-                    View::SessionList
-                }
-            }
+            SessionCommand::Start { .. } => View::Confirmation("Started session"),
+            SessionCommand::List { .. } => View::SessionList,
             SessionCommand::Capture { .. } => View::SessionCapture,
             SessionCommand::Send { .. } | SessionCommand::SendKey { .. } => View::SessionWrite,
             SessionCommand::Show { .. } => View::SessionShow,
             SessionCommand::Stop { .. } => View::Confirmation("Stopped session"),
-            SessionCommand::Archive { .. } => View::SessionArchive,
             SessionCommand::Resume { .. } => View::Confirmation("Resumed session"),
             SessionCommand::Restart { .. } => View::Confirmation("Restarted session"),
+            SessionCommand::Archive { .. } => View::SessionArchive,
+            SessionCommand::Unarchive { .. } => View::Confirmation("Unarchived session"),
+            SessionCommand::Rename { .. } => View::Confirmation("Renamed session"),
+            SessionCommand::Pin { .. } => View::Confirmation("Pinned session"),
+            SessionCommand::Unpin { .. } => View::Confirmation("Unpinned session"),
+            SessionCommand::Fork { .. } => View::Confirmation("Forked session"),
         },
         Command::Msg { .. } => View::Confirmation("Posted message"),
         Command::Ask(args) if args.withdraw.is_some() => View::Confirmation("Withdrew question"),
@@ -333,22 +562,6 @@ pub(super) async fn resolve_mission_arg(
             BusContext::Mission(mission) => Ok(mission.mission_id.clone()),
             BusContext::OffBus => Err(CliError::usage("mission reference is required")),
             BusContext::Partial { .. } => unreachable!(),
-        },
-    }
-}
-
-pub(super) async fn resolve_session_arg(
-    client: &impl Caller,
-    target: Option<&str>,
-    session: Option<&str>,
-) -> Result<String, CliError> {
-    match target {
-        Some(target) => resolve_session(client, target).await,
-        None => match session {
-            Some(session) => Ok(session.to_owned()),
-            None => Err(CliError::usage(
-                "runner: a session reference is required outside a session",
-            )),
         },
     }
 }
@@ -445,17 +658,6 @@ pub(super) fn resolve_named_rows(
 pub(super) async fn resolve_role(client: &impl Caller, handle: &str) -> Result<Resolved, CliError> {
     let rows = list(client, "role_list", json!({})).await?;
     resolve_role_rows(&rows, handle)
-}
-
-pub(super) async fn resolve_session(
-    client: &impl Caller,
-    target: &str,
-) -> Result<String, CliError> {
-    match resolve_prefix(client, "session", "session_list", target).await {
-        Ok(id) => Ok(id),
-        Err(error) if target.len() == 26 && error.code == 2 => Ok(target.to_owned()),
-        Err(error) => Err(error),
-    }
 }
 
 pub(super) fn resolve_role_rows(rows: &[Value], handle: &str) -> Result<Resolved, CliError> {
@@ -653,10 +855,19 @@ pub(super) fn read_text(
     file: Option<&Path>,
     label: &str,
 ) -> Result<Option<String>, CliError> {
+    read_text_with_stdin(inline, file, label, std::io::stdin().lock())
+}
+
+pub(super) fn read_text_with_stdin(
+    inline: Option<&str>,
+    file: Option<&Path>,
+    label: &str,
+    stdin: impl std::io::Read,
+) -> Result<Option<String>, CliError> {
     if let Some(value) = inline {
         Ok(Some(value.to_owned()))
     } else if let Some(path) = file {
-        read_file(path, label).map(Some)
+        read_file_with_stdin(path, label, stdin).map(Some)
     } else {
         Ok(None)
     }
@@ -692,9 +903,17 @@ pub(super) fn read_template_file(path: &Path) -> Result<String, CliError> {
 }
 
 pub(super) fn read_file(path: &Path, label: &str) -> Result<String, CliError> {
+    read_file_with_stdin(path, label, std::io::stdin().lock())
+}
+
+pub(super) fn read_file_with_stdin(
+    path: &Path,
+    label: &str,
+    mut stdin: impl std::io::Read,
+) -> Result<String, CliError> {
     if path == Path::new("-") {
         let mut text = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).map_err(|error| {
+        stdin.read_to_string(&mut text).map_err(|error| {
             CliError::usage(format!("failed to read {label} from stdin: {error}"))
         })?;
         Ok(text)

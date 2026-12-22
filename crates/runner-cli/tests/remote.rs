@@ -41,13 +41,20 @@ fn remote_has_clap_help_but_is_absent_from_the_agent_guide() {
         .unwrap();
     assert!(help.status.success());
     assert!(String::from_utf8(help.stdout).unwrap().contains("login"));
-    for args in [vec!["help"], vec!["help", "agents"]] {
-        let guide = Command::new(binary).args(args).output().unwrap();
-        assert!(guide.status.success());
-        assert!(!String::from_utf8(guide.stdout)
-            .unwrap()
-            .contains("runner remote"));
-    }
+    let usage = Command::new(binary).args(["help"]).output().unwrap();
+    assert!(usage.status.success());
+    assert!(String::from_utf8(usage.stdout)
+        .unwrap()
+        .contains("runner remote"));
+
+    let guide = Command::new(binary)
+        .args(["help", "agents"])
+        .output()
+        .unwrap();
+    assert!(guide.status.success());
+    assert!(!String::from_utf8(guide.stdout)
+        .unwrap()
+        .contains("runner remote"));
 }
 
 #[cfg(unix)]

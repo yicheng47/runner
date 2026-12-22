@@ -821,44 +821,64 @@ exit 1
 [stderr]
 mission mission-fixture is not running (status = Completed); cannot post signals
 
-$ runner chat start coder --cwd not-a-directory
+$ runner session start coder --cwd not-a-directory
 exit 1
 [stderr]
 session_start_direct: working directory does not exist: <ROOT>/not-a-directory
 
-$ runner chat start coder --cwd not-a-directory --json
+$ runner session start coder --cwd not-a-directory --json
 exit 1
 [stderr]
 session_start_direct: working directory does not exist: <ROOT>/not-a-directory
 
-$ runner chat start --runtime codex --cwd not-a-directory
+$ runner session start --runtime codex --cwd not-a-directory
 exit 1
 [stderr]
 session_start_runtime: Codex executable was not found. Open Settings → Agents to refresh discovery or set an override.
 
-$ runner chat start --runtime codex --cwd not-a-directory --json
+$ runner session start --runtime codex --cwd not-a-directory --json
 exit 1
 [stderr]
 session_start_runtime: Codex executable was not found. Open Settings → Agents to refresh discovery or set an override.
+
+$ runner session start --shell --cwd not-a-directory
+exit 1
+[stderr]
+session_start_shell: working directory does not exist: <ROOT>/not-a-directory
+
+$ runner session start --shell --cwd not-a-directory --json
+exit 1
+[stderr]
+session_start_shell: working directory does not exist: <ROOT>/not-a-directory
 
 $ runner session list
 exit 0
-ID               RUNTIME  ROLE   TITLE         STATUS   ACTIVITY     CWD
-session-fixture  codex    coder  Fixture chat  stopped  unavailable  <ROOT>/not-a-directory
+ID               STATUS   KIND    TITLE         RUNTIME  PROJECT          TAB / MISSION
+session-fixture  stopped  chat    Fixture chat  codex    project-fixture  node-chat
+session-mission  stopped  member  coder         codex    project-fixture  mission-fixture
 
 $ runner session list --json
 exit 0
-[{"session_id":"session-fixture","project_id":"project-fixture","role_id":"role-coder","handle":"coder","agent_runtime":"codex","agent_command":"missing-fixture-agent","agent_model":"fixture-model","agent_effort":"high","display_name":"Coder","status":"stopped","title":"Fixture chat","live_title":null,"cwd":"<ROOT>/not-a-directory","started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","resumable":false,"native_fork":true,"forkable":false,"agent_session_key":null,"pinned":false,"archived_at":null,"activity":"unavailable"}]
+[{"session_id":"session-fixture","status":"stopped","activity":null,"kind":"chat","title":"Fixture chat","runtime":"codex","role_handle":"coder","cwd":"<ROOT>/not-a-directory","project_id":"project-fixture","tab_id":"node-chat","pane_id":"p1","mission_id":null,"handle":null,"pinned":false},{"session_id":"session-mission","status":"stopped","activity":null,"kind":"member","title":null,"runtime":"codex","role_handle":"coder","cwd":"<ROOT>","project_id":"project-fixture","tab_id":null,"pane_id":null,"mission_id":"mission-fixture","handle":"coder","pinned":false}]
 
 $ runner session list --project Runner
 exit 0
-ID               STATUS   KIND    TITLE         PROJECT          TAB / MISSION
-session-fixture  stopped  chat    Fixture chat  project-fixture  node-chat
-session-mission  stopped  member  coder         project-fixture  mission-fixture
+ID               STATUS   KIND    TITLE         RUNTIME  PROJECT          TAB / MISSION
+session-fixture  stopped  chat    Fixture chat  codex    project-fixture  node-chat
+session-mission  stopped  member  coder         codex    project-fixture  mission-fixture
 
 $ runner session list --project Runner --json
 exit 0
-[{"session_id":"session-fixture","status":"stopped","kind":"chat","title":"Fixture chat","runtime":"codex","project_id":"project-fixture","tab_id":"node-chat","pane_id":"p1","mission_id":null,"handle":null},{"session_id":"session-mission","status":"stopped","kind":"member","title":null,"runtime":"codex","project_id":"project-fixture","tab_id":null,"pane_id":null,"mission_id":"mission-fixture","handle":"coder"}]
+[{"session_id":"session-fixture","status":"stopped","activity":null,"kind":"chat","title":"Fixture chat","runtime":"codex","role_handle":"coder","cwd":"<ROOT>/not-a-directory","project_id":"project-fixture","tab_id":"node-chat","pane_id":"p1","mission_id":null,"handle":null,"pinned":false},{"session_id":"session-mission","status":"stopped","activity":null,"kind":"member","title":null,"runtime":"codex","role_handle":"coder","cwd":"<ROOT>","project_id":"project-fixture","tab_id":null,"pane_id":null,"mission_id":"mission-fixture","handle":"coder","pinned":false}]
+
+$ runner session list --archived
+exit 0
+ID                          STATUS   KIND  TITLE          RUNTIME  PROJECT          TAB / MISSION
+01K5ZCJNP00000000000000011  stopped  chat  Archived chat  codex    project-fixture  -
+
+$ runner session list --archived --json
+exit 0
+[{"session_id":"01K5ZCJNP00000000000000011","status":"stopped","activity":null,"kind":"chat","title":"Archived chat","runtime":"codex","role_handle":"coder","cwd":"<ROOT>","project_id":"project-fixture","tab_id":null,"pane_id":null,"mission_id":null,"handle":null,"pinned":false}]
 
 $ runner session capture session-fixture
 exit 2
@@ -892,28 +912,28 @@ session session-fixture is not live (stopped)
 
 $ runner session show session-fixture
 exit 0
-ID            session-fixture
-MISSION       -
-PROJECT       Runner
-RUNTIME       codex
-ROLE          coder
-COMMAND       missing-fixture-agent
-MODEL         fixture-model
-EFFORT        high
-SPEED         fast
-ROW STATUS    stopped
-LIFECYCLE     starting
-ACTIVITY      unavailable
-RAW ACTIVITY  -
-SOURCE        unavailable
-OUTCOME       -
-DETAIL        -
-WAITS         0
-CWD           <ROOT>/not-a-directory
+ID       session-fixture
+KIND     chat
+TITLE    Fixture chat
+MISSION  -
+PROJECT  Runner
+TAB      node-chat
+RUNTIME  codex
+ROLE     coder
+COMMAND  missing-fixture-agent
+MODEL    fixture-model
+EFFORT   high
+SPEED    fast
+STATUS   stopped
+SOURCE   unavailable
+OUTCOME  -
+DETAIL   -
+WAITS    0
+CWD      <ROOT>/not-a-directory
 
 $ runner session show session-fixture --json
 exit 0
-{"session_id":"session-fixture","project_id":"project-fixture","role_id":"role-coder","handle":"coder","agent_runtime":"codex","agent_command":"missing-fixture-agent","agent_model":"fixture-model","agent_effort":"high","display_name":"Coder","status":"stopped","title":"Fixture chat","live_title":null,"cwd":"<ROOT>/not-a-directory","started_at":"2026-09-18T10:20:30Z","stopped_at":"2026-09-18T10:20:30Z","resumable":false,"native_fork":true,"forkable":false,"agent_session_key":null,"pinned":false,"archived_at":null,"project_name":"Runner","agent_speed":"fast","agent_status":{"lifecycle":"starting","observation":{"activity":"unavailable","source":"unavailable","outcome":null,"interactions":[],"detail":null},"exit_code":null,"error_since":null,"failed_since":null,"unread_since":null},"activity":null}
+{"session_id":"session-fixture","kind":"chat","title":"Fixture chat","live_title":null,"runtime":"codex","command":"missing-fixture-agent","role_handle":"coder","model":"fixture-model","effort":"high","speed":"fast","execution_target":{"type":"native"},"project_id":"project-fixture","project_name":"Runner","mission_id":null,"handle":null,"tab_id":"node-chat","pane_id":"p1","pinned":false,"archived_at":null,"resumable":false,"forkable":false,"agent_session_key":null,"cwd":"<ROOT>/not-a-directory","status":"stopped","lifecycle":"stopped","activity":null,"agent_status":{"lifecycle":"stopped","observation":{"activity":"unavailable","source":"unavailable","outcome":null,"interactions":[],"detail":null},"exit_code":null,"error_since":null,"failed_since":null,"unread_since":null},"live_cwd":null,"has_foreground_process":null}
 
 $ runner session stop session-fixture
 exit 0
@@ -938,6 +958,48 @@ Archived session session-fixture and 1 linked mission (mission-running)
 $ runner session archive --with-missions session-fixture --json
 exit 0
 {"session_id":"session-fixture","archived_mission_ids":["mission-running"]}
+
+$ runner session unarchive 01K5ZCJNP00000000000000011
+exit 0
+Unarchived session 01K5ZCJNP00000000000000011
+
+$ runner session unarchive 01K5ZCJNP00000000000000011 --json
+exit 0
+{"session_id":"01K5ZCJNP00000000000000011"}
+
+$ runner session rename session-fixture 'Renamed chat'
+exit 0
+Renamed session session-fixture
+
+$ runner session rename session-fixture 'Renamed chat' --json
+exit 0
+{"session_id":"session-fixture","title":"Renamed chat"}
+
+$ runner session pin session-fixture
+exit 0
+Pinned session session-fixture
+
+$ runner session pin session-fixture --json
+exit 0
+{"session_id":"session-fixture","pinned":true}
+
+$ runner session unpin session-fixture
+exit 0
+Unpinned session session-fixture
+
+$ runner session unpin session-fixture --json
+exit 0
+{"session_id":"session-fixture","pinned":false}
+
+$ runner session fork session-fixture
+exit 1
+[stderr]
+session session-fixture is not forkable yet (no captured conversation key)
+
+$ runner session fork session-fixture --json
+exit 1
+[stderr]
+session session-fixture is not forkable yet (no captured conversation key)
 
 $ runner session resume session-fixture
 exit 1
@@ -1250,6 +1312,30 @@ exit 2
 runner mission remove-role is for the person; ask the person to remove a role
 
 # context: inside mission
+$ runner mission link mission-fixture --chat session-fixture
+exit 2
+[stderr]
+runner mission link is for the person or an external operator; ask the person to link a mission
+
+# context: inside mission
+$ runner mission link mission-fixture --chat session-fixture --json
+exit 2
+[stderr]
+runner mission link is for the person or an external operator; ask the person to link a mission
+
+# context: inside mission
+$ runner session start coder
+exit 2
+[stderr]
+runner session start is for the person or an external operator; ask the person to start a session
+
+# context: inside mission
+$ runner session start coder --json
+exit 2
+[stderr]
+runner session start is for the person or an external operator; ask the person to start a session
+
+# context: inside mission
 $ runner msg read
 exit 0
 [2026-09-18T10:20:30+00:00] @reviewer -> @coder: Ready for review
@@ -1363,12 +1449,13 @@ runner — operate Runner from a shell or a mission session
 USAGE
   runner status
   runner daemon status|stop
+  runner remote computers|pair|forget|overview|login|logout|status|pin|devices|revoke|reset-identity
   runner project list|show|create|update|rename|delete
+  runner worktree create|list|remove
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
-  runner chat start
-  runner session list|capture|send|send-key|show|stop|archive|resume|restart
+  runner mission list|show|start|add-role|remove-role|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
+  runner session start|list|show|capture|send|send-key|stop|resume|restart|archive|unarchive|rename|pin|unpin|fork
   runner msg post|read
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
   runner ask --withdraw <id> --reason <text>
@@ -1385,10 +1472,6 @@ CONTEXT
   msg read optionally queries the existing daemon for a read cursor; offline reads still work.
   Outside, mission-scoped writes require --mission; --as names a roster handle.
 
-RESERVED FOR #562
-  spawn, ps, wait, stop <handle>, done
-
-
 # context: not running
 $ runner help agents
 exit 0
@@ -1401,7 +1484,6 @@ DISCOVER
   runner role --help
   runner crew --help
   runner mission --help
-  runner chat --help
   runner session --help
   runner daemon --help
   runner msg --help
@@ -1427,12 +1509,24 @@ REFERENCES
   chat started inside a bound project's directory belongs to it. --project overrides and can
   be combined with --cwd. Run runner session show (no argument) for the current session's live project.
 
-FINDING AND CAPTURING SESSIONS
-  Without filters, runner session list lists recent direct chats. Add --live, --project, --mission,
-  --tab (or --tab here from a direct chat in one saved tab), or --search to filter unarchived
-  direct chats, shells and mission members visible to you (combined with AND).
-  Outside a mission you can list and capture eligible local sessions across projects. Inside a
-  mission you can list and capture only your own mission's active members and drawer shells.
+STARTING, FINDING, AND MANAGING SESSIONS
+  Start a direct chat or standalone terminal tab with:
+    runner session start (<role> | --runtime <rt> | --shell)
+      [--model <m>] [--effort <e>] [--speed <inherit|standard|fast>]
+      [--project <p>] [--cwd <dir>] [--worktree <branch> [--base <ref>]]
+      [--target <native|wsl>] [--prompt <text> | --prompt-file <path|->]
+  --runtime shell is equivalent to --shell (agent-only flags are refused).
+  runner session list lists all unarchived sessions visible to you (direct chats, shells, and
+  mission members) with one consistent schema and supports --live, --kind chat|member|shell,
+  --project, --mission, --tab (or --tab here from a direct chat in one saved tab), --search,
+  and --archived (archived direct chats, outside a mission only).
+  Manage sessions with runner session show [session], stop, resume, restart, archive [--with-missions],
+  unarchive, rename, pin, unpin, and fork [--title <title>].
+  Outside a mission you can inspect, start, and manage eligible local sessions across projects
+  (stopping a shell closes its pane—and its tab when it is the last pane). Inside a mission you can list, show, and capture
+  only your own mission's active members and drawer shells, and stop or write only to your own
+  mission's drawer shells; starting, resuming, restarting, archiving, unarchiving, renaming,
+  pinning, forking, and mission link belong to the person or an external operator.
   Use runner session capture <session> [--history <rows>] [--lines <rows>]
     [--format plain|vt|html] [--trim] [--unwrap] [--json]
   to read one bounded snapshot of a live local terminal's active screen (capped at 8 MiB; -q is
@@ -1633,8 +1727,7 @@ Commands:
   role      Manage reusable agent roles
   crew      Manage crews and their slots
   mission   Manage crew missions
-  chat      Start direct chats
-  session   Inspect and manage sessions
+  session   Start, inspect, and manage sessions
   msg       Post to or read a mission log
   ask       Ask the person at the app
   call      Call any registered socket tool
@@ -1950,37 +2043,28 @@ Options:
   -h, --help  Print help
 
 # context: not running
-$ runner chat --help
-exit 0
-Start direct chats
-
-Usage: runner chat [OPTIONS] <COMMAND>
-
-Commands:
-  start  Start a role-backed or runtime-only direct chat
-
-Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
-
-# context: not running
 $ runner session --help
 exit 0
-Inspect and manage sessions
+Start, inspect, and manage sessions
 
 Usage: runner session [OPTIONS] <COMMAND>
 
 Commands:
-  list      List recent direct-chat sessions, or filter visible sessions across projects, missions and tabs
-  capture   Capture the active screen and optional history of a live local session
-  send      Paste text or write raw stdin bytes into a live local session (capped at 1 MiB)
-  send-key  Send one mode-aware logical key press to a live local session
-  show      Show one session with its live agent status
-  stop      Stop a session and leave it resumable
-  archive   Stop and archive a direct chat
-  resume    Resume a stopped session
-  restart   Restart a mission session with a fresh conversation
+  start      Start a role-backed chat, runtime-only chat, or standalone terminal tab
+  list       List visible sessions across projects, missions, and tabs (or archived direct chats)
+  show       Show one session with its live status and details
+  capture    Capture the active screen and optional history of a live local session
+  send       Paste text or write raw stdin bytes into a live local session (capped at 1 MiB)
+  send-key   Send one mode-aware logical key press to a live local session
+  stop       Stop a session (closes a terminal cleanly; leaves chats and mission members resumable)
+  resume     Resume a stopped or crashed chat or mission member
+  restart    Restart a mission session with a fresh conversation
+  archive    Stop and archive a direct chat
+  unarchive  Restore an archived direct chat to active lists
+  rename     Rename an unarchived direct chat
+  pin        Pin an unarchived direct chat (and its saved tab) in the sidebar
+  unpin      Unpin an unarchived direct chat (and its saved tab) in the sidebar
+  fork       Fork an unarchived forkable direct chat into a new tab
 
 Options:
       --json  Print the tool result as exact JSON
@@ -2829,55 +2913,64 @@ Options:
   -h, --help                   Print help
 
 # context: not running
-$ runner chat start --help
+$ runner session start --help
 exit 0
-Start a role-backed or runtime-only direct chat
+Start a role-backed chat, runtime-only chat, or standalone terminal tab
 
-Usage: runner chat start [OPTIONS] [ROLE]
+Usage: runner session start [OPTIONS] <ROLE|--runtime <RUNTIME>|--shell>
 
 Arguments:
   [ROLE]
-          
+          Role handle to start a direct chat for
 
 Options:
       --json
           Print the tool result as exact JSON
 
       --runtime <RUNTIME>
-          Start a role-free chat with this runtime
-
-      --model <MODEL>
-          Model override
+          Start a role-free chat with this runtime, or `shell` for a standalone terminal tab
 
   -q
           Print only result IDs
 
+      --shell
+          Open a standalone terminal tab running the login shell
+
+      --model <MODEL>
+          Model override (agent chats only)
+
       --effort <EFFORT>
-          Reasoning effort override
+          Reasoning effort override (agent chats only)
 
       --speed <SPEED>
-          Codex Speed override: inherit, standard, or fast
+          Codex Speed override: inherit, standard, or fast (agent chats only)
           
           [possible values: inherit, standard, fast]
 
       --project <PROJECT>
-          Project ID or exact name to file the chat under
+          Project ID or exact name to file the session under
 
       --cwd <CWD>
-          Chat directory; defaults to --project's directory or the current directory
+          Working directory; defaults to --project's directory or the current directory
 
       --worktree <WORKTREE>
-          Create or reuse a linked git worktree for the chat
+          Create or reuse a linked git worktree for the session
 
       --base <BASE>
           Base ref for a new worktree branch; requires --worktree
 
       --target <TARGET>
-          Execution environment override on Windows: native or wsl
+          Execution environment override on Windows: native or wsl (agent chats only)
 
           Possible values:
           - native: Run natively on the host OS
           - wsl:    Run inside the default WSL2 distribution (Windows only)
+
+      --prompt <PROMPT>
+          First user turn sent once the direct chat starts (agent chats only)
+
+      --prompt-file <PROMPT_FILE>
+          Read the first user turn from a file, or `-` for stdin (agent chats only)
 
   -h, --help
           Print help (see a summary with '-h')
@@ -2885,18 +2978,20 @@ Options:
 # context: not running
 $ runner session list --help
 exit 0
-List recent direct-chat sessions, or filter visible sessions across projects, missions and tabs
+List visible sessions across projects, missions, and tabs (or archived direct chats)
 
 Usage: runner session list [OPTIONS]
 
 Options:
       --json                    Print the tool result as exact JSON
       --live                    Show only sessions with a live process
-      --project <ID_OR_NAME>    Filter by project ID or exact project name
+      --kind <KIND>             Filter by session kind: chat, member, or shell [possible values: chat, member, shell]
   -q                            Print only result IDs
+      --project <ID_OR_NAME>    Filter by project ID or exact project name
       --mission <ID_OR_PREFIX>  Filter by mission ID or unique nonempty prefix
       --tab <TAB_ID>            Filter by saved tab ID, or `here` for the calling chat's tab
       --search <TEXT>           Case-insensitive literal match on session title, member handle or runtime
+      --archived                List archived direct chats instead of unarchived sessions (outside a mission only)
   -h, --help                    Print help
 
 # context: not running
@@ -2976,7 +3071,7 @@ Notes: Inspect the screen before sending Enter or Ctrl+C. Inside a mission, writ
 # context: not running
 $ runner session show --help
 exit 0
-Show one session with its live agent status
+Show one session with its live status and details
 
 Usage: runner session show [OPTIONS] [SESSION]
 
@@ -2991,7 +3086,7 @@ Options:
 # context: not running
 $ runner session stop --help
 exit 0
-Stop a session and leave it resumable
+Stop a session (closes a terminal cleanly; leaves chats and mission members resumable)
 
 Usage: runner session stop [OPTIONS] <SESSION>
 
@@ -3020,9 +3115,86 @@ Options:
   -h, --help           Print help
 
 # context: not running
+$ runner session unarchive --help
+exit 0
+Restore an archived direct chat to active lists
+
+Usage: runner session unarchive [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+
+# context: not running
+$ runner session rename --help
+exit 0
+Rename an unarchived direct chat
+
+Usage: runner session rename [OPTIONS] <SESSION> <TITLE>
+
+Arguments:
+  <SESSION>  
+  <TITLE>    
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+
+# context: not running
+$ runner session pin --help
+exit 0
+Pin an unarchived direct chat (and its saved tab) in the sidebar
+
+Usage: runner session pin [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+
+# context: not running
+$ runner session unpin --help
+exit 0
+Unpin an unarchived direct chat (and its saved tab) in the sidebar
+
+Usage: runner session unpin [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+
+# context: not running
+$ runner session fork --help
+exit 0
+Fork an unarchived forkable direct chat into a new tab
+
+Usage: runner session fork [OPTIONS] <SESSION>
+
+Arguments:
+  <SESSION>  
+
+Options:
+      --json           Print the tool result as exact JSON
+      --title <TITLE>  Optional title for the forked chat
+  -q                   Print only result IDs
+  -h, --help           Print help
+
+# context: not running
 $ runner session resume --help
 exit 0
-Resume a stopped session
+Resume a stopped or crashed chat or mission member
 
 Usage: runner session resume [OPTIONS] <SESSION>
 

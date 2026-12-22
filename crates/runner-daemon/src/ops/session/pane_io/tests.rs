@@ -9,10 +9,11 @@ use runner_core::mission_roster::{MissionRoster, RosterSlot};
 use runner_core::pane_layout::{MissionLayout, PaneLayout};
 use runner_core::protocol::node::{NodeRow, NodeType};
 use runner_core::protocol::session::{
-    ScopedSessionEntry, SessionCaller, SessionCaptureArgs, SessionCaptureFormat,
-    SessionCaptureOutput, SessionCaptureScreen, SessionKind, SessionListFilter, SessionOpError,
-    SessionRawBytes, SessionSendArgs, SessionSendKeyArgs, SessionSendPayload, SessionWriteOutcome,
-    CAPTURE_MAX_BYTES, INPUT_MAX_BYTES,
+    ScopedSessionEntry, ScopedSessionStartArgs, ScopedSessionStartTarget, SessionCaller,
+    SessionCaptureArgs, SessionCaptureFormat, SessionCaptureOutput, SessionCaptureScreen,
+    SessionKind, SessionListFilter, SessionOpError, SessionRawBytes, SessionSendArgs,
+    SessionSendKeyArgs, SessionSendPayload, SessionWriteOutcome, CAPTURE_MAX_BYTES,
+    INPUT_MAX_BYTES,
 };
 use runner_core::protocol::{wire, Response};
 use tokio_util::sync::CancellationToken;
@@ -26,9 +27,13 @@ use crate::session::runtime::{
 use crate::{repo, AppCore};
 
 use super::{
-    check_capture_wire_size, session_capture, session_capture_inner, session_list_scoped,
-    session_resolve_live, session_send, session_send_inner, session_send_key,
-    session_send_key_inner, session_send_with_hooks,
+    check_capture_wire_size, ensure_single_pane_tab_for_direct_session_with_hook,
+    mission_link_scoped, session_archive_scoped, session_capture, session_capture_inner,
+    session_fork_scoped, session_list_scoped, session_pin_scoped, session_rename_scoped,
+    session_resolve_live, session_restart_scoped, session_resume_scoped, session_send,
+    session_send_inner, session_send_key, session_send_key_inner, session_send_with_hooks,
+    session_show_scoped, session_start_scoped, session_start_scoped_with_hook, session_stop_scoped,
+    session_stop_scoped_with_hook, session_unarchive_scoped,
 };
 
 type WriteGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
@@ -495,6 +500,19 @@ fn member_caller(mission_id: &str, handle: &str, session_id: Option<&str>) -> Se
     }
 }
 
+fn unique_prefix(target: &str, others: &[&str]) -> String {
+    for len in 1..target.len() {
+        let candidate = &target[..len];
+        if others
+            .iter()
+            .all(|other| *other == target || !other.starts_with(candidate))
+        {
+            return candidate.to_owned();
+        }
+    }
+    panic!("cannot derive strict unique prefix for {target:?} against {others:?}");
+}
+
 #[test]
 fn list_filters_alone_and_combined_with_dedup_search_and_tabs() {
     let fx = Fixture::new();
@@ -727,7 +745,7 @@ fn list_filters_alone_and_combined_with_dedup_search_and_tabs() {
         Err(SessionOpError::Usage(_))
     ));
 
-    // 5. --tab here resolves single containing tab for direct chat, refuses shell/missing/duplicate/mission.
+    // 5. --tab here resolves single containing tab for direct chat, refuses shell/prefix/missing/duplicate/mission.
     let here_ok = session_list_scoped(
         &fx.core,
         operator(Some(&chat_live)),
@@ -739,6 +757,44 @@ fn list_filters_alone_and_combined_with_dedup_search_and_tabs() {
     .unwrap()
     .unwrap();
     assert_eq!(here_ok.len(), 2);
+
+    // Split shell sharing the same tab must be refused on --tab here.
+    assert!(matches!(
+        session_list_scoped(
+            &fx.core,
+            operator(Some(&shell_tab)),
+            SessionListFilter {
+                tab: Some("here".into()),
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        Err(SessionOpError::Usage(_))
+    ));
+
+    // Unique prefix of the direct chat must be refused on --tab here (exact ID only).
+    let chat_live_prefix = unique_prefix(
+        &chat_live,
+        &[
+            &chat_dup_title,
+            &chat_stopped,
+            &shell_tab,
+            &drawer_shell,
+            m1_coder,
+        ],
+    );
+    assert!(matches!(
+        session_list_scoped(
+            &fx.core,
+            operator(Some(&chat_live_prefix)),
+            SessionListFilter {
+                tab: Some("here".into()),
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        Err(SessionOpError::Usage(_))
+    ));
 
     assert!(matches!(
         session_list_scoped(
@@ -1396,18 +1452,22 @@ fn wire_size_probe_matches_real_response_frame_length() {
 }
 
 #[test]
-fn scoped_session_entry_serializes_exact_ten_fields_with_nulls() {
+fn scoped_session_entry_serializes_exact_fourteen_fields_with_nulls() {
     let entry = ScopedSessionEntry {
         session_id: "01S1".into(),
         status: SessionStatus::Running,
+        activity: Some(runner_core::protocol::Activity::Idle),
         kind: SessionKind::Member,
         title: None,
         runtime: "codex".into(),
+        role_handle: Some("reviewer".into()),
+        cwd: Some("/tmp/repo".into()),
         project_id: None,
         tab_id: None,
         pane_id: None,
         mission_id: Some("01M1".into()),
         handle: Some("reviewer".into()),
+        pinned: false,
     };
     let val = serde_json::to_value(&entry).unwrap();
     assert_eq!(
@@ -1415,14 +1475,18 @@ fn scoped_session_entry_serializes_exact_ten_fields_with_nulls() {
         serde_json::json!({
             "session_id": "01S1",
             "status": "running",
+            "activity": "idle",
             "kind": "member",
             "title": null,
             "runtime": "codex",
+            "role_handle": "reviewer",
+            "cwd": "/tmp/repo",
             "project_id": null,
             "tab_id": null,
             "pane_id": null,
             "mission_id": "01M1",
-            "handle": "reviewer"
+            "handle": "reviewer",
+            "pinned": false
         })
     );
 }
@@ -4040,7 +4104,1210 @@ fn raw_writes_stay_byte_only_including_invalid_bytes_inside_paste_markers() {
                 matches!(err, SessionOpError::Refused(ref msg) if msg.contains("draft")),
                 "{label}: expected draft refusal past typing window, got {err:?}"
             );
-            assert!(fx.runtime.take_writes(&uchat).is_empty(), "{label}");
+            assert_eq!(fx.runtime.take_writes(&uchat).len(), 0, "{label}");
         });
+    }
+}
+
+fn drain_event_names(
+    rx: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        names.push(event.name.to_owned());
+    }
+    names
+}
+
+#[test]
+fn scoped_session_list_supports_kind_and_archived_filters_with_mission_isolation() {
+    let fx = Fixture::new();
+    let proj_a = fx.create_project("Alpha");
+    let proj_b = fx.create_project("Beta");
+
+    // Role-backed direct chat (pinned), runtime-only chat (no role), standalone shell.
+    let role_chat = fx.start_live_chat("role-coder", Some(&proj_a));
+    let tab_role = ulid::Ulid::new().to_string();
+    fx.insert_tab(&tab_role, None, &[&role_chat]);
+    session::session_pin(&fx.core, &role_chat, true).unwrap();
+
+    let runtime_chat = session::session_start_direct(
+        &fx.core,
+        DirectLaunch {
+            role_id: None,
+            runtime: Some(crate::model::Runtime::Codex.key().to_owned()),
+            scope: ProjectScope::or_root(Some(proj_b.clone())),
+            cols: Some(40),
+            rows: Some(6),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .session
+    .id;
+    let standalone_shell = fx.start_live_shell(Some(&proj_a));
+
+    // Archived direct chat (project A) + defensive archived shell row (must never appear in --archived).
+    let archived_chat = "01ARCHIVED_CHAT_0000000001";
+    let archived_shell = "01ARCHIVED_SHELL_000000001";
+    {
+        let conn = fx.core.db.get().unwrap();
+        let now = Utc::now();
+        let mut row = repo::session::SessionRowDb::new_running(archived_chat.into());
+        row.role_id = Some("role-coder".into());
+        row.project_id = Some(proj_a.clone());
+        row.status = SessionStatus::Stopped;
+        row.started_at = Some(now);
+        row.stopped_at = Some(now);
+        row.archived_at = Some(now);
+        row.title = Some("Old parser chat".into());
+        row.agent_runtime = Some("codex".into());
+        repo::session::insert(&conn, &row).unwrap();
+
+        let mut srow = repo::session::SessionRowDb::new_running(archived_shell.into());
+        srow.project_id = Some(proj_a.clone());
+        srow.status = SessionStatus::Stopped;
+        srow.started_at = Some(now);
+        srow.stopped_at = Some(now);
+        srow.archived_at = Some(now);
+        srow.agent_runtime = Some("shell".into());
+        repo::session::insert(&conn, &srow).unwrap();
+    }
+
+    // Active mission with member + drawer shell.
+    let drawer_shell = fx.start_live_shell(Some(&proj_a));
+    let m1 = "01MISSION_LIST_KIND_000001";
+    let m1_coder = "01MEM_LIST_KIND_CODER_0001";
+    fx.seed_mission(
+        m1,
+        Some(&proj_a),
+        false,
+        &[(m1_coder, "slot-lk-1", "role-coder", "coder", true)],
+        Some(&[&drawer_shell]),
+    );
+
+    // 1. Bare list returns all unarchived sessions across kinds with new fields populated.
+    let all = session_list_scoped(&fx.core, operator(None), SessionListFilter::default())
+        .unwrap()
+        .unwrap();
+    let by_id: HashMap<&str, &ScopedSessionEntry> =
+        all.iter().map(|e| (e.session_id.as_str(), e)).collect();
+    assert!(by_id.contains_key(role_chat.as_str()));
+    assert!(by_id.contains_key(runtime_chat.as_str()));
+    assert!(by_id.contains_key(standalone_shell.as_str()));
+    assert!(by_id.contains_key(drawer_shell.as_str()));
+    assert!(by_id.contains_key(m1_coder));
+    assert!(!by_id.contains_key(archived_chat));
+    assert!(!by_id.contains_key(archived_shell));
+
+    let role_entry = by_id[role_chat.as_str()];
+    assert_eq!(role_entry.kind, SessionKind::Chat);
+    assert_eq!(role_entry.role_handle.as_deref(), Some("coder"));
+    assert_eq!(role_entry.handle, None);
+    assert!(role_entry.pinned);
+    assert!(role_entry.activity.is_some());
+
+    let rt_entry = by_id[runtime_chat.as_str()];
+    assert_eq!(rt_entry.kind, SessionKind::Chat);
+    assert_eq!(rt_entry.role_handle, None);
+    assert_eq!(rt_entry.handle, None);
+    assert!(!rt_entry.pinned);
+
+    let shell_entry = by_id[standalone_shell.as_str()];
+    assert_eq!(shell_entry.kind, SessionKind::Shell);
+    assert_eq!(shell_entry.role_handle, None);
+    assert_eq!(shell_entry.handle, None);
+    assert_eq!(shell_entry.activity, None);
+
+    let mem_entry = by_id[m1_coder];
+    assert_eq!(mem_entry.kind, SessionKind::Member);
+    assert_eq!(mem_entry.role_handle.as_deref(), Some("coder"));
+    assert_eq!(mem_entry.handle.as_deref(), Some("coder"));
+    assert_eq!(mem_entry.mission_id.as_deref(), Some(m1));
+
+    // 2. --kind filtering across chat / member / shell.
+    for (kind, expected_ids) in [
+        (
+            SessionKind::Chat,
+            vec![role_chat.as_str(), runtime_chat.as_str()],
+        ),
+        (SessionKind::Member, vec![m1_coder]),
+        (
+            SessionKind::Shell,
+            vec![standalone_shell.as_str(), drawer_shell.as_str()],
+        ),
+    ] {
+        let filtered = session_list_scoped(
+            &fx.core,
+            operator(None),
+            SessionListFilter {
+                kind: Some(kind),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(filtered.len(), expected_ids.len(), "kind={kind:?}");
+        for id in expected_ids {
+            assert!(filtered.iter().any(|e| e.session_id == id), "missing {id}");
+        }
+    }
+
+    // 3. --archived lists archived direct chats only (defensively excludes shells) and honors --project / --search / --kind chat.
+    let archived = session_list_scoped(
+        &fx.core,
+        operator(None),
+        SessionListFilter {
+            archived: true,
+            kind: Some(SessionKind::Chat),
+            project: Some("Alpha".into()),
+            search: Some("parser".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].session_id, archived_chat);
+    assert_eq!(archived[0].kind, SessionKind::Chat);
+    assert_eq!(archived[0].activity, None);
+
+    // --archived conflicts with --live, --mission, --tab, and non-chat --kind.
+    for bad_filter in [
+        SessionListFilter {
+            archived: true,
+            live: true,
+            ..Default::default()
+        },
+        SessionListFilter {
+            archived: true,
+            mission: Some(m1.into()),
+            ..Default::default()
+        },
+        SessionListFilter {
+            archived: true,
+            tab: Some(tab_role.clone()),
+            ..Default::default()
+        },
+        SessionListFilter {
+            archived: true,
+            kind: Some(SessionKind::Member),
+            ..Default::default()
+        },
+        SessionListFilter {
+            archived: true,
+            kind: Some(SessionKind::Shell),
+            ..Default::default()
+        },
+    ] {
+        let err = session_list_scoped(&fx.core, operator(None), bad_filter)
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, SessionOpError::Usage(_)), "{err:?}");
+    }
+
+    // 4. Inside a mission: sees only own member & drawer shell, refuses --archived.
+    let mission_caller = member_caller(m1, "coder", Some(m1_coder));
+    let visible_in_mission = session_list_scoped(
+        &fx.core,
+        mission_caller.clone(),
+        SessionListFilter::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(visible_in_mission.len(), 2);
+    assert!(visible_in_mission.iter().any(|e| e.session_id == m1_coder));
+    assert!(visible_in_mission
+        .iter()
+        .any(|e| e.session_id == drawer_shell));
+
+    let chats_in_mission = session_list_scoped(
+        &fx.core,
+        mission_caller.clone(),
+        SessionListFilter {
+            kind: Some(SessionKind::Chat),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(chats_in_mission.is_empty());
+
+    let archived_in_mission = session_list_scoped(
+        &fx.core,
+        mission_caller,
+        SessionListFilter {
+            archived: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(archived_in_mission, SessionOpError::Refused(_)),
+        "{archived_in_mission:?}"
+    );
+}
+
+#[test]
+fn scoped_session_show_normalizes_kinds_titles_lifecycles_and_privacy() {
+    let fx = Fixture::new();
+    let proj_a = fx.create_project("Alpha");
+
+    // 1. Live direct chat with title=None, persisted live_title="D", secret env in LaunchDefinition.
+    let chat = fx.start_live_chat("role-coder", Some(&proj_a));
+    let tab_id = ulid::Ulid::new().to_string();
+    fx.insert_tab(&tab_id, None, &[&chat]);
+    {
+        let conn = fx.core.db.get().unwrap();
+        conn.execute(
+            "UPDATE sessions SET title = NULL, live_title = 'D', agent_session_key = 'key-abc' WHERE id = ?1",
+            [&chat],
+        )
+        .unwrap();
+        let mut def = repo::session::get_row(&conn, &chat)
+            .unwrap()
+            .unwrap()
+            .launch_definition
+            .unwrap();
+        def.command = "codex-custom".into();
+        def.env
+            .insert("TOP_SECRET".into(), "NEVER_LEAK_1797".into());
+        repo::session::set_launch(&conn, &chat, "codex", &def).unwrap();
+    }
+    let chat_prefix = unique_prefix(&chat, &[]);
+    let show_chat = session_show_scoped(&fx.core, operator(None), Some(&chat_prefix))
+        .unwrap()
+        .unwrap();
+    assert_eq!(show_chat.session_id, chat);
+    assert_eq!(show_chat.kind, SessionKind::Chat);
+    // Astra note (a): title stays null and separate from live_title="D".
+    assert_eq!(show_chat.title, None);
+    assert_eq!(show_chat.live_title.as_deref(), Some("D"));
+    assert_eq!(show_chat.command.as_deref(), Some("codex-custom"));
+    assert_eq!(show_chat.role_handle.as_deref(), Some("coder"));
+    assert_eq!(show_chat.tab_id.as_deref(), Some(tab_id.as_str()));
+    assert_eq!(show_chat.project_id.as_deref(), Some(proj_a.as_str()));
+    assert_eq!(show_chat.project_name.as_deref(), Some("Alpha"));
+    assert_eq!(show_chat.agent_session_key.as_deref(), Some("key-abc"));
+    assert_eq!(show_chat.live_cwd, None);
+    assert_eq!(show_chat.has_foreground_process, None);
+    let show_json = serde_json::to_string(&show_chat).unwrap();
+    assert!(!show_json.contains("NEVER_LEAK_1797"));
+    let parsed: serde_json::Value = serde_json::from_str(&show_json).unwrap();
+    assert_eq!(
+        parsed["execution_target"],
+        serde_json::json!({"type": "native"})
+    );
+
+    // Ignored raw OSC title on an agent chat must not override persisted row.live_title.
+    let unkeyed_chat = fx.start_live_chat("role-coder", Some(&proj_a));
+    fx.runtime
+        .send_output(&unkeyed_chat, b"\x1b]2;unfiltered-raw-osc\x07");
+    fx.feed_and_wait(&unkeyed_chat, b"hello");
+    {
+        let conn = fx.core.db.get().unwrap();
+        conn.execute(
+            "UPDATE sessions SET title = NULL, live_title = NULL WHERE id = ?1",
+            [&unkeyed_chat],
+        )
+        .unwrap();
+    }
+    let show_unfiltered = session_show_scoped(&fx.core, operator(None), Some(&unkeyed_chat))
+        .unwrap()
+        .unwrap();
+    assert_eq!(show_unfiltered.title, None);
+    assert_eq!(show_unfiltered.live_title, None);
+
+    // 2. Persisted stopped and crashed chats without live state (Astra note (b)).
+    let stopped_id = "01SHOW_STOPPED_00000000001";
+    let crashed_id = "01SHOW_CRASHED_00000000001";
+    {
+        let conn = fx.core.db.get().unwrap();
+        let now = Utc::now();
+        for (id, status) in [
+            (stopped_id, SessionStatus::Stopped),
+            (crashed_id, SessionStatus::Crashed),
+        ] {
+            let mut row = repo::session::SessionRowDb::new_running(id.into());
+            row.role_id = Some("role-coder".into());
+            row.project_id = Some(proj_a.clone());
+            row.status = status;
+            row.started_at = Some(now);
+            row.stopped_at = Some(now);
+            row.agent_runtime = Some("codex".into());
+            repo::session::insert(&conn, &row).unwrap();
+        }
+    }
+    let show_stopped = session_show_scoped(&fx.core, operator(None), Some(stopped_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(show_stopped.status, SessionStatus::Stopped);
+    assert_eq!(
+        show_stopped.lifecycle,
+        runner_core::protocol::Lifecycle::Stopped
+    );
+    assert_eq!(
+        show_stopped.agent_status.lifecycle,
+        runner_core::protocol::Lifecycle::Stopped
+    );
+    assert_eq!(show_stopped.activity, None);
+
+    let show_crashed = session_show_scoped(&fx.core, operator(None), Some(crashed_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(show_crashed.status, SessionStatus::Crashed);
+    assert_eq!(
+        show_crashed.lifecycle,
+        runner_core::protocol::Lifecycle::Error
+    );
+    assert_eq!(
+        show_crashed.agent_status.lifecycle,
+        runner_core::protocol::Lifecycle::Error
+    );
+    assert_eq!(show_crashed.activity, None);
+
+    // 3. Live shell surfaces live_cwd via OSC 7 and has_foreground_process.
+    let shell = fx.start_live_shell(Some(&proj_a));
+    fx.runtime.send_output(
+        &shell,
+        b"\x1b]7;file://localhost/tmp/shell-sub\x07\x1b]2;vim\x07",
+    );
+    fx.feed_and_wait(&shell, b"ready");
+    let show_shell = session_show_scoped(&fx.core, operator(None), Some(&shell))
+        .unwrap()
+        .unwrap();
+    assert_eq!(show_shell.kind, SessionKind::Shell);
+    assert_eq!(show_shell.live_title.as_deref(), Some("vim"));
+    assert_eq!(show_shell.live_cwd.as_deref(), Some("/tmp/shell-sub"));
+    assert!(show_shell.has_foreground_process.is_some());
+    assert_eq!(show_shell.activity, None);
+    assert!(!show_shell.resumable);
+    assert!(!show_shell.forkable);
+
+    // 4. Implicit RUNNER_SESSION_ID matches strictly exact-only (never as prefix).
+    let implicit_exact = session_show_scoped(&fx.core, operator(Some(&chat)), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(implicit_exact.session_id, chat);
+    let chat_unique_prefix = unique_prefix(&chat, &[&unkeyed_chat, stopped_id, crashed_id, &shell]);
+    let implicit_prefix = session_show_scoped(&fx.core, operator(Some(&chat_unique_prefix)), None)
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(implicit_prefix, SessionOpError::Usage(_)));
+
+    // 5. Archived direct chat + archived mission member: exact works off-bus, prefix rejected, mission caller refused.
+    let archived_direct = "01SHOW_ARCHIVED_DIRECT_001";
+    {
+        let conn = fx.core.db.get().unwrap();
+        let now = Utc::now();
+        let mut row = repo::session::SessionRowDb::new_running(archived_direct.into());
+        row.role_id = Some("role-coder".into());
+        row.status = SessionStatus::Stopped;
+        row.started_at = Some(now);
+        row.stopped_at = Some(now);
+        row.archived_at = Some(now);
+        row.agent_runtime = Some("codex".into());
+        repo::session::insert(&conn, &row).unwrap();
+    }
+    let m_arch = "01MISSION_SHOW_ARCHIVED_01";
+    let m_arch_mem = "01MEM_SHOW_ARCHIVED_000001";
+    fx.seed_mission(
+        m_arch,
+        Some(&proj_a),
+        true,
+        &[(m_arch_mem, "slot-sa-1", "role-coder", "coder", false)],
+        None,
+    );
+
+    let show_arch_direct = session_show_scoped(&fx.core, operator(None), Some(archived_direct))
+        .unwrap()
+        .unwrap();
+    assert!(show_arch_direct.archived_at.is_some());
+    let show_arch_mem = session_show_scoped(&fx.core, operator(None), Some(m_arch_mem))
+        .unwrap()
+        .unwrap();
+    assert_eq!(show_arch_mem.kind, SessionKind::Member);
+    assert!(
+        show_arch_mem.archived_at.is_some(),
+        "archived mission member must inherit parent mission's archived_at"
+    );
+    assert!(matches!(
+        session_show_scoped(&fx.core, operator(None), Some(&archived_direct[..14]))
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Usage(_)
+    ));
+    assert!(matches!(
+        session_show_scoped(&fx.core, operator(None), Some(&m_arch_mem[..14]))
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Usage(_)
+    ));
+    // Operator restarting a member of an archived mission is refused cleanly.
+    assert!(matches!(
+        session_restart_scoped(&fx.core, operator(None), m_arch_mem)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(ref msg) if msg.contains("archived")
+    ));
+
+    // Mission caller can see own member/drawer, never foreign or archived sessions.
+    let m_active = "01MISSION_SHOW_ACTIVE_0001";
+    let m_active_mem = "01MEM_SHOW_ACTIVE_00000001";
+    let m_drawer = fx.start_live_shell(Some(&proj_a));
+    fx.seed_mission(
+        m_active,
+        Some(&proj_a),
+        false,
+        &[(m_active_mem, "slot-act-1", "role-coder", "coder", true)],
+        Some(&[&m_drawer]),
+    );
+    let m_caller = member_caller(m_active, "coder", Some(m_active_mem));
+    assert_eq!(
+        session_show_scoped(&fx.core, m_caller.clone(), None)
+            .unwrap()
+            .unwrap()
+            .session_id,
+        m_active_mem
+    );
+    let m_drawer_prefix = unique_prefix(&m_drawer, &[m_active_mem]);
+    assert_eq!(
+        session_show_scoped(&fx.core, m_caller.clone(), Some(&m_drawer_prefix))
+            .unwrap()
+            .unwrap()
+            .session_id,
+        m_drawer
+    );
+    for forbidden in [chat.as_str(), archived_direct, m_arch_mem] {
+        assert!(
+            matches!(
+                session_show_scoped(&fx.core, m_caller.clone(), Some(forbidden))
+                    .unwrap()
+                    .unwrap_err(),
+                SessionOpError::Usage(_)
+            ),
+            "mission caller must not view {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn scoped_session_start_and_tab_placement_handle_repair_fast_exit_and_raw_shell_invariance() {
+    let fx = Fixture::new();
+    let proj_a = fx.create_project("Alpha");
+    let proj_node_id = {
+        let mut conn = fx.core.db.get().unwrap();
+        let nodes = repo::node::list_with_repair(&mut conn).unwrap();
+        nodes
+            .into_iter()
+            .find(|n| n.node_type == NodeType::Project && n.ref_id.as_deref() == Some(&proj_a))
+            .unwrap()
+            .id
+    };
+
+    // 1. Normal chat start and standalone --shell start create single-pane tabs under project node
+    //    and emit `chat/layout-changed`.
+    let mut events = fx.core.events.subscribe();
+    let chat_out = session_start_scoped(
+        &fx.core,
+        ScopedSessionStartArgs {
+            caller: operator(None),
+            target: ScopedSessionStartTarget::Role {
+                role_id: "role-coder".into(),
+                model: None,
+                effort: None,
+                speed: None,
+                initial_prompt: None,
+                execution_target: None,
+            },
+            project_id: Some(proj_a.clone()),
+            cwd: None,
+            worktree: None,
+            scope: None,
+            cols: Some(40),
+            rows: Some(6),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(chat_out.kind, SessionKind::Chat);
+    assert!(chat_out.tab_id.is_some());
+    assert!(chat_out.pane_id.is_some());
+    assert!(drain_event_names(&mut events).contains(&"chat/layout-changed".to_owned()));
+    {
+        let conn = fx.core.db.get().unwrap();
+        let tab = repo::node::find_for_session(&conn, &chat_out.session_id)
+            .unwrap()
+            .expect("chat tab created");
+        assert_eq!(tab.id, chat_out.tab_id.as_deref().unwrap());
+        assert_eq!(tab.parent_id.as_deref(), Some(proj_node_id.as_str()));
+    }
+
+    let _ = drain_event_names(&mut events);
+    let shell_out = session_start_scoped(
+        &fx.core,
+        ScopedSessionStartArgs {
+            caller: operator(None),
+            target: ScopedSessionStartTarget::Shell,
+            project_id: Some(proj_a.clone()),
+            cwd: None,
+            worktree: None,
+            scope: None,
+            cols: Some(40),
+            rows: Some(6),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(shell_out.kind, SessionKind::Shell);
+    assert_eq!(shell_out.runtime, "shell");
+    assert!(shell_out.tab_id.is_some());
+    assert!(shell_out.pane_id.is_some());
+    assert!(drain_event_names(&mut events).contains(&"chat/layout-changed".to_owned()));
+
+    // 2. Concurrent `node_list` repair before placement: reuses repaired tab, returns actual
+    //    (tab_id, pane_id), creates NO duplicate tab, and emits NO extra `chat/layout-changed`.
+    let repaired_tab_info = Mutex::new(None::<(String, String)>);
+    let _ = drain_event_names(&mut events);
+    let repaired_out = session_start_scoped_with_hook(
+        &fx.core,
+        ScopedSessionStartArgs {
+            caller: operator(None),
+            target: ScopedSessionStartTarget::Shell,
+            project_id: Some(proj_a.clone()),
+            cwd: None,
+            worktree: None,
+            scope: None,
+            cols: Some(40),
+            rows: Some(6),
+        },
+        |sid| {
+            let nodes = crate::ops::node::node_list(&fx.core).unwrap();
+            let tab = nodes
+                .iter()
+                .find(|n| {
+                    n.node_type == NodeType::Tab
+                        && PaneLayout::from_node_row(n)
+                            .ok()
+                            .is_some_and(|l| l.session_ids().iter().any(|s| s == sid))
+                })
+                .expect("node_list repair created tab");
+            let pane_id = PaneLayout::from_node_row(tab)
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.session_id.as_deref() == Some(sid))
+                .unwrap()
+                .id
+                .clone();
+            *repaired_tab_info.lock().unwrap() = Some((tab.id.clone(), pane_id));
+            // Drain any events emitted before placement transaction runs.
+            let _ = drain_event_names(&mut events);
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let (expected_tab, expected_pane) = repaired_tab_info.into_inner().unwrap().unwrap();
+    assert_eq!(repaired_out.tab_id.as_deref(), Some(expected_tab.as_str()));
+    assert_eq!(
+        repaired_out.pane_id.as_deref(),
+        Some(expected_pane.as_str())
+    );
+    assert!(!drain_event_names(&mut events).contains(&"chat/layout-changed".to_owned()));
+    {
+        let conn = fx.core.db.get().unwrap();
+        let tab_count = repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|n| {
+                n.node_type == NodeType::Tab
+                    && PaneLayout::from_node_row(n)
+                        .ok()
+                        .is_some_and(|l| l.session_ids().contains(&repaired_out.session_id))
+            })
+            .count();
+        assert_eq!(tab_count, 1, "must never duplicate repaired tab");
+    }
+
+    // 3. Fast-exited / removed shell row before placement: no ghost tab, returns (None, None).
+    let _ = drain_event_names(&mut events);
+    let exited_out = session_start_scoped_with_hook(
+        &fx.core,
+        ScopedSessionStartArgs {
+            caller: operator(None),
+            target: ScopedSessionStartTarget::Shell,
+            project_id: Some(proj_a.clone()),
+            cwd: None,
+            worktree: None,
+            scope: None,
+            cols: Some(40),
+            rows: Some(6),
+        },
+        |sid| {
+            session::session_close(&fx.core, sid).unwrap();
+            let _ = drain_event_names(&mut events);
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(exited_out.tab_id, None);
+    assert_eq!(exited_out.pane_id, None);
+    assert!(!drain_event_names(&mut events).contains(&"chat/layout-changed".to_owned()));
+    {
+        let conn = fx.core.db.get().unwrap();
+        assert!(repo::node::find_for_session(&conn, &exited_out.session_id)
+            .unwrap()
+            .is_none());
+    }
+
+    // 4. Raw `session_start_shell_in` still creates NO tab node (safe for mission drawers & splits).
+    let raw_shell = fx.start_live_shell(Some(&proj_a));
+    {
+        let conn = fx.core.db.get().unwrap();
+        assert!(repo::node::find_for_session(&conn, &raw_shell)
+            .unwrap()
+            .is_none());
+    }
+
+    // 5. Shared atomic placement helper works identically for fork placement (reuse & create).
+    let fork_like = fx.start_live_chat("role-coder", Some(&proj_a));
+    let created =
+        ensure_single_pane_tab_for_direct_session_with_hook(&fx.core, &fork_like, |_| {}).unwrap();
+    let reused =
+        ensure_single_pane_tab_for_direct_session_with_hook(&fx.core, &fork_like, |_| {}).unwrap();
+    assert!(created.tab_id.is_some());
+    assert_eq!(created.tab_id, reused.tab_id);
+    assert_eq!(created.pane_id, reused.pane_id);
+
+    // 6. Mission caller refused on session_start_scoped.
+    let err = session_start_scoped(
+        &fx.core,
+        ScopedSessionStartArgs {
+            caller: member_caller("01M1", "coder", None),
+            target: ScopedSessionStartTarget::Shell,
+            project_id: None,
+            cwd: None,
+            worktree: None,
+            scope: None,
+            cols: None,
+            rows: None,
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(err, SessionOpError::Refused(_)));
+}
+
+#[test]
+fn scoped_session_stop_handles_shells_tabs_idempotency_and_drawer_recheck() {
+    let fx = Fixture::new();
+    let proj_a = fx.create_project("Alpha");
+    let proj_b = fx.create_project("Beta");
+
+    // 1. Operator stopping standalone shell closes row & tab cleanly.
+    let standalone = session_start_scoped(
+        &fx.core,
+        ScopedSessionStartArgs {
+            caller: operator(None),
+            target: ScopedSessionStartTarget::Shell,
+            project_id: Some(proj_a.clone()),
+            cwd: None,
+            worktree: None,
+            scope: None,
+            cols: Some(40),
+            rows: Some(6),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let standalone_prefix = unique_prefix(&standalone.session_id, &[]);
+    session_stop_scoped(&fx.core, operator(None), &standalone_prefix)
+        .unwrap()
+        .unwrap();
+    {
+        let conn = fx.core.db.get().unwrap();
+        assert!(repo::session::get_row(&conn, &standalone.session_id)
+            .unwrap()
+            .is_none());
+        assert!(
+            repo::node::get(&conn, standalone.tab_id.as_deref().unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 2. Operator stopping split-pane shell removes only its pane and preserves surviving chat pane.
+    let survivor_chat = fx.start_live_chat("role-coder", Some(&proj_a));
+    let split_shell = fx.start_live_shell(Some(&proj_a));
+    let split_tab = ulid::Ulid::new().to_string();
+    fx.insert_tab(&split_tab, None, &[&survivor_chat, &split_shell]);
+    session_stop_scoped(&fx.core, operator(None), &split_shell)
+        .unwrap()
+        .unwrap();
+    {
+        let conn = fx.core.db.get().unwrap();
+        assert!(repo::session::get_row(&conn, &split_shell)
+            .unwrap()
+            .is_none());
+        let tab = repo::node::get(&conn, &split_tab)
+            .unwrap()
+            .expect("split tab survives");
+        let layout = PaneLayout::from_node_row(&tab).unwrap();
+        assert!(layout.session_ids().contains(&survivor_chat));
+        assert!(!layout.session_ids().contains(&split_shell));
+    }
+
+    // 3. Operator stopping chat leaves it resumable & idempotent; raw ops::session::session_stop
+    //    on a resume_on_launch shell leaves the row intact (unlike session_close).
+    session_stop_scoped(&fx.core, operator(None), &survivor_chat)
+        .unwrap()
+        .unwrap();
+    session_stop_scoped(&fx.core, operator(None), &survivor_chat)
+        .unwrap()
+        .unwrap();
+    {
+        let conn = fx.core.db.get().unwrap();
+        let row = repo::session::get_row(&conn, &survivor_chat)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, SessionStatus::Stopped);
+    }
+    let raw_stop_shell = fx.start_live_shell(Some(&proj_a));
+    {
+        let mut conn = fx.core.db.get().unwrap();
+        repo::session::mark_running_for_resume_on_launch(&mut conn).unwrap();
+    }
+    session::session_stop(&fx.core, &raw_stop_shell).unwrap();
+    {
+        let conn = fx.core.db.get().unwrap();
+        let row = repo::session::get_row(&conn, &raw_stop_shell)
+            .unwrap()
+            .expect("raw session_stop must keep resume_on_launch shell row intact");
+        assert!(row.resume_on_launch);
+    }
+
+    // 4. Mission caller stopping own drawer shell succeeds; sibling member refused.
+    let m1 = "01MISSION_STOP_SCOPE_00001";
+    let m1_coder = "01MEM_STOP_CODER_000000001";
+    let m1_rev = "01MEM_STOP_REV_00000000001";
+    let ok_drawer = fx.start_live_shell(Some(&proj_a));
+    let race_stale = fx.start_live_shell(Some(&proj_a));
+    let race_moved = fx.start_live_shell(Some(&proj_a));
+    let race_tabbed = fx.start_live_shell(Some(&proj_a));
+    let race_slots_only_tab = fx.start_live_shell(Some(&proj_a));
+    fx.seed_mission(
+        m1,
+        Some(&proj_a),
+        false,
+        &[
+            (m1_coder, "slot-st-1", "role-coder", "coder", true),
+            (m1_rev, "slot-st-2", "role-reviewer", "reviewer", true),
+        ],
+        Some(&[
+            &ok_drawer,
+            &race_stale,
+            &race_moved,
+            &race_tabbed,
+            &race_slots_only_tab,
+        ]),
+    );
+    let m_caller = member_caller(m1, "coder", Some(m1_coder));
+
+    // Sibling member refused.
+    assert!(matches!(
+        session_stop_scoped(&fx.core, m_caller.clone(), m1_rev)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+
+    // Own drawer shell closes cleanly and disappears from mission drawer layout.
+    session_stop_scoped(&fx.core, m_caller.clone(), &ok_drawer)
+        .unwrap()
+        .unwrap();
+    {
+        let conn = fx.core.db.get().unwrap();
+        assert!(repo::session::get_row(&conn, &ok_drawer).unwrap().is_none());
+        let m_node = repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.node_type == NodeType::Mission && n.ref_id.as_deref() == Some(m1))
+            .unwrap();
+        let layout = MissionLayout::from_node_row(&m_node).unwrap();
+        assert!(!layout.drawer.shells().iter().any(|s| s == &ok_drawer));
+    }
+
+    // 5. Drawer-ownership recheck right before `session_close` fails closed without killing shell:
+    //    (a) stale drawer claim (removed from drawer), (b) cross-project move, (c) added to saved tab.
+    let err_stale = session_stop_scoped_with_hook(&fx.core, m_caller.clone(), &race_stale, || {
+        let conn = fx.core.db.get().unwrap();
+        let mut m_node = repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.node_type == NodeType::Mission && n.ref_id.as_deref() == Some(m1))
+            .unwrap();
+        let mut layout = MissionLayout::from_node_row(&m_node).unwrap();
+        layout.drawer.remove(&race_stale);
+        m_node.layout = Some(layout.serialize().unwrap());
+        repo::node::upsert(&conn, &m_node).unwrap();
+    })
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(err_stale, SessionOpError::Refused(_)));
+    assert!(fx.core.sessions.session_live(&race_stale));
+
+    let err_moved = session_stop_scoped_with_hook(&fx.core, m_caller.clone(), &race_moved, || {
+        let conn = fx.core.db.get().unwrap();
+        conn.execute(
+            "UPDATE sessions SET project_id = ?2 WHERE id = ?1",
+            [&race_moved, &proj_b],
+        )
+        .unwrap();
+    })
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(err_moved, SessionOpError::Refused(_)));
+    assert!(fx.core.sessions.session_live(&race_moved));
+
+    let err_tabbed =
+        session_stop_scoped_with_hook(&fx.core, m_caller.clone(), &race_tabbed, || {
+            let tid = ulid::Ulid::new().to_string();
+            fx.insert_tab(&tid, None, &[&race_tabbed]);
+        })
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err_tabbed, SessionOpError::Refused(_)));
+    assert!(fx.core.sessions.session_live(&race_tabbed));
+
+    // (d) Conflicting slots-only saved tab (lacking tree/preset so PaneLayout decode fails,
+    //     while repo::node::session_ids still reports it) must also fail closed without closing.
+    let err_slots_only =
+        session_stop_scoped_with_hook(&fx.core, m_caller, &race_slots_only_tab, || {
+            let conn = fx.core.db.get().unwrap();
+            let node = NodeRow {
+                id: ulid::Ulid::new().to_string(),
+                parent_id: None,
+                position: 99,
+                node_type: NodeType::Tab,
+                name: Some("Slots-only conflict".into()),
+                ref_id: None,
+                layout: Some(format!(r#"{{"slots":["{race_slots_only_tab}"]}}"#)),
+                pinned_position: None,
+                last_completed_at: None,
+                last_viewed_at: None,
+                created_at: Utc::now().to_rfc3339(),
+            };
+            repo::node::upsert(&conn, &node).unwrap();
+        })
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err_slots_only, SessionOpError::Refused(_)));
+    assert!(fx.core.sessions.session_live(&race_slots_only_tab));
+}
+
+#[test]
+fn scoped_parity_verbs_ambiguity_wrong_kinds_and_mission_link_isolation() {
+    let fx = Fixture::new();
+    let proj_a = fx.create_project("Alpha");
+
+    // Seed two sessions sharing prefix "01AMBIG_PFX_" across different kinds (chat + shell)
+    // plus a live chat, shell, and mission with member.
+    let ambig_chat = "01AMBIG_PFX_CHAT_000000001";
+    let ambig_shell = "01AMBIG_PFX_SHELL_00000001";
+    let arch_chat = "01UNARCH_PFX_CHAT_00000001";
+    {
+        let conn = fx.core.db.get().unwrap();
+        let now = Utc::now();
+        for (id, rt, archived) in [
+            (ambig_chat, "codex", false),
+            (ambig_shell, "shell", false),
+            (arch_chat, "codex", true),
+        ] {
+            let mut row = repo::session::SessionRowDb::new_running(id.into());
+            row.role_id = (rt != "shell").then(|| "role-coder".into());
+            row.project_id = Some(proj_a.clone());
+            row.status = SessionStatus::Stopped;
+            row.started_at = Some(now);
+            row.stopped_at = Some(now);
+            row.archived_at = archived.then_some(now);
+            row.title = Some(format!("Title {id}"));
+            row.agent_runtime = Some(rt.into());
+            repo::session::insert(&conn, &row).unwrap();
+        }
+    }
+    let live_chat = fx.start_live_chat("role-coder", Some(&proj_a));
+    let live_shell = fx.start_live_shell(Some(&proj_a));
+    let m1 = "01MISSION_PARITY_000000001";
+    let m1_coder = "01MEM_PARITY_CODER_0000001";
+    fx.seed_mission(
+        m1,
+        Some(&proj_a),
+        false,
+        &[(m1_coder, "slot-par-1", "role-coder", "coder", true)],
+        None,
+    );
+
+    // 1. Ambiguous prefix across visible kinds exits Usage and mutates nothing.
+    for err in [
+        session_show_scoped(&fx.core, operator(None), Some("01AMBIG_PFX_"))
+            .unwrap()
+            .unwrap_err(),
+        session_stop_scoped(&fx.core, operator(None), "01AMBIG_PFX_")
+            .unwrap()
+            .unwrap_err(),
+        session_rename_scoped(&fx.core, operator(None), "01AMBIG_PFX_", "Nope".into())
+            .unwrap()
+            .unwrap_err(),
+        session_pin_scoped(&fx.core, operator(None), "01AMBIG_PFX_", true)
+            .unwrap()
+            .unwrap_err(),
+        session_archive_scoped(&fx.core, operator(None), "01AMBIG_PFX_", false)
+            .unwrap()
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, SessionOpError::Usage(ref msg) if msg.contains(ambig_chat) && msg.contains(ambig_shell)),
+            "{err:?}"
+        );
+    }
+    {
+        let conn = fx.core.db.get().unwrap();
+        let row = repo::session::get_row(&conn, ambig_chat).unwrap().unwrap();
+        assert_eq!(
+            row.title.as_deref(),
+            Some("Title 01AMBIG_PFX_CHAT_000000001")
+        );
+        assert!(row.pinned_at.is_none());
+        assert!(row.archived_at.is_none());
+    }
+
+    // 2. Rename, pin, unpin on direct chat succeed; blank rename/fork title rejected;
+    //    wrong kinds (member, shell) and archived chat refused.
+    let live_chat_prefix = unique_prefix(
+        &live_chat,
+        &[ambig_chat, ambig_shell, arch_chat, &live_shell, m1_coder],
+    );
+    let renamed = session_rename_scoped(
+        &fx.core,
+        operator(None),
+        &live_chat_prefix,
+        "  My Title ".into(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(renamed.session_id, live_chat);
+    assert_eq!(renamed.title, "My Title");
+    assert!(matches!(
+        session_rename_scoped(&fx.core, operator(None), &live_chat, "   ".into())
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Usage(_)
+    ));
+
+    let pinned = session_pin_scoped(&fx.core, operator(None), &live_chat_prefix, true)
+        .unwrap()
+        .unwrap();
+    assert!(pinned.pinned);
+    let unpinned = session_pin_scoped(&fx.core, operator(None), &live_chat_prefix, false)
+        .unwrap()
+        .unwrap();
+    assert!(!unpinned.pinned);
+
+    for bad_target in [m1_coder, live_shell.as_str(), arch_chat] {
+        assert!(matches!(
+            session_rename_scoped(&fx.core, operator(None), bad_target, "X".into())
+                .unwrap()
+                .unwrap_err(),
+            SessionOpError::Refused(_)
+        ));
+        assert!(matches!(
+            session_pin_scoped(&fx.core, operator(None), bad_target, true)
+                .unwrap()
+                .unwrap_err(),
+            SessionOpError::Refused(_)
+        ));
+        assert!(matches!(
+            session_fork_scoped(&fx.core, operator(None), bad_target, None)
+                .unwrap()
+                .unwrap_err(),
+            SessionOpError::Refused(_)
+        ));
+    }
+
+    // Blank fork --title and unkeyed direct chat refused cleanly.
+    assert!(matches!(
+        session_fork_scoped(&fx.core, operator(None), &live_chat, Some("  ".into()))
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Usage(_)
+    ));
+    assert!(matches!(
+        session_fork_scoped(&fx.core, operator(None), &live_chat, None)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(ref msg) if msg.contains("conversation key")
+    ));
+
+    // Wrong kinds on resume/restart/archive.
+    assert!(matches!(
+        session_resume_scoped(&fx.core, operator(None), &live_shell)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    assert!(matches!(
+        session_resume_scoped(&fx.core, operator(None), arch_chat)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    assert!(matches!(
+        session_restart_scoped(&fx.core, operator(None), &live_chat)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    assert!(matches!(
+        session_restart_scoped(&fx.core, operator(None), &live_shell)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    assert!(matches!(
+        session_archive_scoped(&fx.core, operator(None), m1_coder, false)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    assert!(matches!(
+        session_archive_scoped(&fx.core, operator(None), &live_shell, false)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+
+    // 3. Unarchive resolves archived direct chats by unique prefix, refuses active/member/shell.
+    assert!(matches!(
+        session_unarchive_scoped(&fx.core, operator(None), &live_chat)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    assert!(matches!(
+        session_unarchive_scoped(&fx.core, operator(None), m1_coder)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    assert!(matches!(
+        session_unarchive_scoped(&fx.core, operator(None), &live_shell)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    let unarchived = session_unarchive_scoped(&fx.core, operator(None), "01UNARCH_PFX_")
+        .unwrap()
+        .unwrap();
+    assert_eq!(unarchived.session_id, arch_chat);
+    {
+        let conn = fx.core.db.get().unwrap();
+        assert!(repo::session::get_row(&conn, arch_chat)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
+    }
+
+    // 4. mission_link_scoped: operator explicit prefix & implicit exact work, implicit prefix rejected,
+    //    mission caller refused with zero link/report mutation.
+    let m_caller = member_caller(m1, "coder", Some(m1_coder));
+    assert!(matches!(
+        mission_link_scoped(&fx.core, m_caller.clone(), m1, Some(&live_chat), true)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    assert!(matches!(
+        mission_link_scoped(&fx.core, m_caller.clone(), m1, None, true)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+    {
+        let conn = fx.core.db.get().unwrap();
+        let m = repo::mission::get(&conn, m1).unwrap().unwrap();
+        assert!(m.linked_chat.is_none());
+    }
+
+    // Operator implicit prefix rejected with Usage.
+    assert!(matches!(
+        mission_link_scoped(&fx.core, operator(Some(&live_chat_prefix)), m1, None, false)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Usage(_)
+    ));
+    // Operator implicit exact links mission.
+    let linked = mission_link_scoped(&fx.core, operator(Some(&live_chat)), m1, None, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        linked.linked_chat.as_ref().map(|c| c.session_id.as_str()),
+        Some(live_chat.as_str())
+    );
+    // Operator explicit prefix re-links mission with no_report=true.
+    let relinked = mission_link_scoped(&fx.core, operator(None), m1, Some(&live_chat_prefix), true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        relinked
+            .linked_chat
+            .as_ref()
+            .map(|c| (c.session_id.as_str(), c.reports)),
+        Some((live_chat.as_str(), false))
+    );
+
+    // 5. Archive with_missions archives linked mission and returns archived_mission_ids; repeated archive refused.
+    let archived_with = session_archive_scoped(&fx.core, operator(None), &live_chat_prefix, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(archived_with.session_id, live_chat);
+    assert_eq!(
+        archived_with.archived_mission_ids,
+        Some(vec![m1.to_owned()])
+    );
+    assert!(matches!(
+        session_archive_scoped(&fx.core, operator(None), &live_chat, false)
+            .unwrap()
+            .unwrap_err(),
+        SessionOpError::Refused(_)
+    ));
+
+    // 6. Mission caller refused on all operator-only lifecycle verbs.
+    for err in [
+        session_resume_scoped(&fx.core, m_caller.clone(), ambig_chat)
+            .unwrap()
+            .unwrap_err(),
+        session_restart_scoped(&fx.core, m_caller.clone(), m1_coder)
+            .unwrap()
+            .unwrap_err(),
+        session_archive_scoped(&fx.core, m_caller.clone(), ambig_chat, false)
+            .unwrap()
+            .unwrap_err(),
+        session_unarchive_scoped(&fx.core, m_caller.clone(), &live_chat)
+            .unwrap()
+            .unwrap_err(),
+        session_rename_scoped(&fx.core, m_caller.clone(), ambig_chat, "X".into())
+            .unwrap()
+            .unwrap_err(),
+        session_pin_scoped(&fx.core, m_caller.clone(), ambig_chat, true)
+            .unwrap()
+            .unwrap_err(),
+        session_fork_scoped(&fx.core, m_caller, ambig_chat, None)
+            .unwrap()
+            .unwrap_err(),
+    ] {
+        assert!(matches!(err, SessionOpError::Refused(_)), "{err:?}");
     }
 }

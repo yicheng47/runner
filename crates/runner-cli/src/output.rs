@@ -29,7 +29,6 @@ pub enum View {
     MissionFeed,
     AllMissionFeed,
     SessionList,
-    FilteredSessionList,
     SessionCapture,
     SessionWrite,
     SessionShow,
@@ -160,7 +159,6 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
             render_mission_feed(value, view == View::AllMissionFeed)
         }
         View::SessionList => render_session_list(value),
-        View::FilteredSessionList => render_filtered_session_list(value),
         View::SessionCapture => vec![text(value.get("content"))],
         View::SessionWrite => render_session_write(value),
         View::SessionShow => render_session_show(value),
@@ -919,38 +917,6 @@ fn render_session_list(value: &Value) -> Vec<String> {
         .map(|row| {
             let title = row
                 .get("title")
-                .filter(|value| !value.is_null())
-                .or_else(|| row.get("live_title").filter(|value| !value.is_null()))
-                .or_else(|| row.get("display_name"));
-            let role = row
-                .get("handle")
-                .filter(|value| !value.is_null())
-                .or_else(|| row.get("role_id"));
-            vec![
-                cell(row.get("session_id")),
-                cell(row.get("agent_runtime")),
-                cell(role),
-                cell(title),
-                cell(row.get("status")),
-                cell(row.get("activity")),
-                cell(row.get("cwd")),
-            ]
-        })
-        .collect();
-    table(
-        &[
-            "ID", "RUNTIME", "ROLE", "TITLE", "STATUS", "ACTIVITY", "CWD",
-        ],
-        rows,
-    )
-}
-
-fn render_filtered_session_list(value: &Value) -> Vec<String> {
-    let rows = array(value)
-        .iter()
-        .map(|row| {
-            let title = row
-                .get("title")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
@@ -974,62 +940,147 @@ fn render_filtered_session_list(value: &Value) -> Vec<String> {
                 cell(row.get("status")),
                 cell(row.get("kind")),
                 cell(Some(&label)),
+                cell(row.get("runtime")),
                 cell(row.get("project_id")),
                 cell(scope),
             ]
         })
         .collect();
     table(
-        &["ID", "STATUS", "KIND", "TITLE", "PROJECT", "TAB / MISSION"],
+        &[
+            "ID",
+            "STATUS",
+            "KIND",
+            "TITLE",
+            "RUNTIME",
+            "PROJECT",
+            "TAB / MISSION",
+        ],
         rows,
     )
 }
 
-fn render_session_show(value: &Value) -> Vec<String> {
-    let status = value.get("agent_status").unwrap_or(&Value::Null);
-    let observation = status.get("observation").unwrap_or(&Value::Null);
-    let waits = observation
-        .get("interactions")
-        .and_then(Value::as_array)
-        .map(|values| values.len().to_string())
-        .unwrap_or_else(|| "0".into());
-    let waits = Value::String(waits);
-    let speed = Value::String(match value.get("agent_speed").and_then(Value::as_str) {
-        Some(speed) => speed.to_owned(),
-        None => "default (Codex config)".to_owned(),
+fn format_session_show_status(value: &Value) -> Value {
+    let kind = value.get("kind").and_then(Value::as_str);
+    let status = value.get("status").and_then(Value::as_str);
+    let lifecycle = value.get("lifecycle").and_then(Value::as_str).or_else(|| {
+        value
+            .get("agent_status")
+            .and_then(|s| s.get("lifecycle"))
+            .and_then(Value::as_str)
     });
-    let mut fields = vec![
+    let activity = value.get("activity").and_then(Value::as_str);
+
+    if status == Some("crashed") {
+        return Value::String("crashed".into());
+    }
+    if lifecycle == Some("stopped") || status == Some("stopped") {
+        return Value::String("stopped".into());
+    }
+    if lifecycle == Some("error") {
+        return Value::String("error".into());
+    }
+    let base = lifecycle.or(status).unwrap_or("-");
+    if kind == Some("shell") {
+        return Value::String(base.to_owned());
+    }
+    match activity {
+        Some(act) if act != "unavailable" => Value::String(format!("{base} ({act})")),
+        _ => Value::String(base.to_owned()),
+    }
+}
+
+fn render_session_show(value: &Value) -> Vec<String> {
+    let kind = value.get("kind").and_then(Value::as_str);
+    let is_shell = kind == Some("shell");
+    let status_summary = format_session_show_status(value);
+    let runtime = value.get("runtime").or_else(|| value.get("agent_runtime"));
+    let command = value.get("command").or_else(|| value.get("agent_command"));
+    let title = value
+        .get("title")
+        .filter(|v| !v.is_null())
+        .or_else(|| value.get("live_title").filter(|v| !v.is_null()));
+
+    let mut fields: Vec<(&str, Option<&Value>)> = vec![
         ("ID", value.get("session_id").or_else(|| value.get("id"))),
+        ("KIND", value.get("kind")),
+        ("TITLE", title),
         ("MISSION", value.get("mission_id")),
         ("PROJECT", value.get("project_name")),
-        ("RUNTIME", value.get("agent_runtime")),
-        ("ROLE", value.get("handle").or_else(|| value.get("role_id"))),
-        ("COMMAND", value.get("agent_command")),
-        ("MODEL", value.get("agent_model")),
-        ("EFFORT", value.get("agent_effort")),
+        ("TAB", value.get("tab_id")),
+        ("RUNTIME", runtime),
     ];
-    if value
-        .get("agent_runtime")
-        .and_then(Value::as_str)
-        .is_some_and(|key| {
+
+    let speed_val;
+    let waits_val;
+    if !is_shell {
+        if kind == Some("member") {
+            fields.push(("HANDLE", value.get("handle")));
+        }
+        fields.push((
+            "ROLE",
+            value
+                .get("role_handle")
+                .or_else(|| value.get("handle"))
+                .or_else(|| value.get("role_id")),
+        ));
+        fields.push(("COMMAND", command));
+        fields.push((
+            "MODEL",
+            value.get("model").or_else(|| value.get("agent_model")),
+        ));
+        fields.push((
+            "EFFORT",
+            value.get("effort").or_else(|| value.get("agent_effort")),
+        ));
+        if runtime.and_then(Value::as_str).is_some_and(|key| {
             runner_daemon::runtimes::for_key(key)
                 .capabilities()
                 .codex_speed
-        })
-    {
-        fields.push(("SPEED", Some(&speed)));
+        }) {
+            speed_val = Value::String(
+                match value
+                    .get("speed")
+                    .or_else(|| value.get("agent_speed"))
+                    .and_then(Value::as_str)
+                {
+                    Some(speed) => speed.to_owned(),
+                    None => "default (Codex config)".to_owned(),
+                },
+            );
+            fields.push(("SPEED", Some(&speed_val)));
+        }
+        let agent_status = value.get("agent_status").unwrap_or(&Value::Null);
+        let observation = agent_status.get("observation").unwrap_or(&Value::Null);
+        waits_val = Value::String(
+            observation
+                .get("interactions")
+                .and_then(Value::as_array)
+                .map(|values| values.len().to_string())
+                .unwrap_or_else(|| "0".into()),
+        );
+        fields.extend([
+            ("STATUS", Some(&status_summary)),
+            ("SOURCE", observation.get("source")),
+            ("OUTCOME", observation.get("outcome")),
+            ("DETAIL", observation.get("detail")),
+            ("WAITS", Some(&waits_val)),
+            ("CWD", value.get("cwd")),
+        ]);
+    } else {
+        fields.push(("COMMAND", command));
+        fields.push(("STATUS", Some(&status_summary)));
+        fields.push(("CWD", value.get("cwd")));
+        if value.get("status").and_then(Value::as_str) == Some("running")
+            || value.get("live_cwd").is_some_and(|v| !v.is_null())
+            || value
+                .get("has_foreground_process")
+                .is_some_and(|v| !v.is_null())
+        {
+            fields.push(("LIVE CWD", value.get("live_cwd")));
+            fields.push(("FOREGROUND", value.get("has_foreground_process")));
+        }
     }
-    fields.extend([
-        ("ROW STATUS", value.get("status")),
-        ("LIFECYCLE", status.get("lifecycle")),
-        ("ACTIVITY", observation.get("activity")),
-        ("RAW ACTIVITY", value.get("activity")),
-        ("SOURCE", observation.get("source")),
-        ("OUTCOME", observation.get("outcome")),
-        ("DETAIL", observation.get("detail")),
-        ("WAITS", Some(&waits)),
-        ("CWD", value.get("cwd")),
-    ]);
     key_values(&fields)
 }
 
@@ -1469,16 +1520,72 @@ mod tests {
         assert!(lines.contains("standard (slot)"));
         assert!(lines.contains("inherit (Codex config)"));
 
-        let session = json!({"session_id": "s1", "agent_runtime": "codex", "agent_speed": "fast", "role_id": "role", "project_name": "Research"});
+        let session = json!({"session_id": "s1", "kind": "chat", "runtime": "codex", "speed": "fast", "role_handle": "coder", "project_name": "Research", "status": "running", "lifecycle": "running", "activity": "idle"});
         let rendered = render_session_show(&session);
-        assert!(rendered.contains(&"PROJECT       Research".to_owned()));
-        assert!(rendered.contains(&"SPEED         fast".to_owned()));
-        let inherited = json!({"id": "s2", "mission_id": "mission", "agent_runtime": "codex", "agent_speed": null, "role_id": "role", "project_name": null});
+        assert!(
+            rendered.contains(&"PROJECT  Research".to_owned()),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains(&"SPEED    fast".to_owned()),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains(&"STATUS   running (idle)".to_owned()),
+            "{rendered:?}"
+        );
+        let inherited = json!({"session_id": "s2", "kind": "member", "mission_id": "mission", "handle": "coder", "runtime": "codex", "speed": null, "role_handle": "coder", "project_name": null, "status": "stopped", "lifecycle": "stopped", "activity": null});
         let rendered_inherited = render_session_show(&inherited);
-        assert!(rendered_inherited.contains(&"PROJECT       -".to_owned()));
+        assert!(
+            rendered_inherited.contains(&"PROJECT  -".to_owned()),
+            "{rendered_inherited:?}"
+        );
+        assert!(
+            rendered_inherited.contains(&"HANDLE   coder".to_owned()),
+            "{rendered_inherited:?}"
+        );
+        assert!(
+            rendered_inherited.contains(&"STATUS   stopped".to_owned()),
+            "{rendered_inherited:?}"
+        );
         assert!(rendered_inherited
             .iter()
             .any(|line| line.contains("default (Codex config)")));
+
+        let live_shell = json!({
+            "session_id": "s3",
+            "kind": "shell",
+            "title": "zsh",
+            "runtime": "shell",
+            "command": "/bin/zsh",
+            "status": "running",
+            "lifecycle": "running",
+            "cwd": "/repo",
+            "live_cwd": "/repo/sub",
+            "has_foreground_process": true
+        });
+        let rendered_shell = render_session_show(&live_shell);
+        assert!(rendered_shell
+            .iter()
+            .any(|l| l.starts_with("COMMAND") && l.contains("/bin/zsh")));
+        assert!(rendered_shell
+            .iter()
+            .any(|l| l.starts_with("STATUS") && l.ends_with("running")));
+        assert!(rendered_shell
+            .iter()
+            .any(|l| l.starts_with("LIVE CWD") && l.contains("/repo/sub")));
+        assert!(rendered_shell
+            .iter()
+            .any(|l| l.starts_with("FOREGROUND") && l.contains("true")));
+        for omitted in [
+            "ROLE", "MODEL", "EFFORT", "SPEED", "WAITS", "SOURCE", "OUTCOME", "DETAIL",
+        ] {
+            assert!(
+                !rendered_shell.iter().any(|l| l.starts_with(omitted)),
+                "shell show should omit {omitted}: {rendered_shell:?}"
+            );
+        }
+
         let response = ToolResponse {
             value: session.clone(),
             raw_json: serde_json::to_string(&session).unwrap(),
@@ -1729,15 +1836,26 @@ mod tests {
             ]
         );
         let sessions = json!([{
-            "session_id": "session-id", "agent_runtime": "codex", "handle": "coder",
-            "title": null, "live_title": "Fix\nCLI", "display_name": "Coder", "status": "running", "activity": "working", "cwd": "/repo",
-            "nested": {"ignored": true}
+            "session_id": "session-id",
+            "status": "running",
+            "activity": "working",
+            "kind": "chat",
+            "title": "Fix\nCLI",
+            "runtime": "codex",
+            "role_handle": "coder",
+            "cwd": "/repo",
+            "project_id": "proj-1",
+            "tab_id": "tab-1",
+            "pane_id": "p1",
+            "mission_id": null,
+            "handle": null,
+            "pinned": false
         }]);
         assert_eq!(
             render_default(View::SessionList, &sessions),
             [
-                "ID          RUNTIME  ROLE   TITLE    STATUS   ACTIVITY  CWD",
-                "session-id  codex    coder  Fix CLI  running  working   /repo",
+                "ID          STATUS   KIND  TITLE    RUNTIME  PROJECT  TAB / MISSION",
+                "session-id  running  chat  Fix CLI  codex    proj-1   tab-1",
             ]
         );
     }
@@ -1900,14 +2018,14 @@ mod tests {
                 "handle": null
             }
         ]);
-        let table_lines = render_default(View::FilteredSessionList, &rows);
+        let table_lines = render_default(View::SessionList, &rows);
         assert_eq!(
             table_lines,
             vec![
-                "ID       STATUS   KIND    TITLE       PROJECT  TAB / MISSION",
-                "01CHAT   running  chat    Fix parser  proj-1   tab-1",
-                "01MEM    running  member  reviewer    proj-1   m-1",
-                "01SHELL  running  shell   zsh         -        m-1",
+                "ID       STATUS   KIND    TITLE       RUNTIME      PROJECT  TAB / MISSION",
+                "01CHAT   running  chat    Fix parser  codex        proj-1   tab-1",
+                "01MEM    running  member  reviewer    claude-code  proj-1   m-1",
+                "01SHELL  running  shell   zsh         shell        -        m-1",
             ]
         );
         let list_response = ToolResponse {
@@ -1915,10 +2033,10 @@ mod tests {
             value: rows,
         };
         assert_eq!(
-            machine_lines(&list_response, false, true, View::FilteredSessionList).unwrap(),
+            machine_lines(&list_response, false, true, View::SessionList).unwrap(),
             vec!["01CHAT", "01MEM", "01SHELL"]
         );
-        assert!(render_default(View::FilteredSessionList, &json!([])).is_empty());
+        assert!(render_default(View::SessionList, &json!([])).is_empty());
 
         // Plain capture writes raw bytes directly with no added newline.
         let cap_val = json!({
@@ -2009,7 +2127,7 @@ mod tests {
         for (json_mode, view) in [
             (false, View::SessionCapture),
             (true, View::SessionCapture),
-            (false, View::FilteredSessionList),
+            (false, View::SessionList),
         ] {
             let payload = if matches!(view, View::SessionCapture) {
                 &cap_resp

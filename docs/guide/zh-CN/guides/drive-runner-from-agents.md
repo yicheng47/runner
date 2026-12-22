@@ -15,7 +15,7 @@ runner role list --json
 
 启用 **设置 → 通用 → 命令行 → 供智能体使用的 Runner 技能（Settings → General → Command line → Runner skill for agents）** 后，Runner 会为检测到的智能体安装技能。技能引导智能体读取 `runner help agents`。委派工作前请让智能体阅读此指南；指令与本地二进制版本匹配。
 
-角色使用唯一代号。小队和项目接受 ID 或精确名称。任务和直接聊天会话接受 ID 或唯一前缀。`--json` 提供结构化输出，`-q` 仅输出结果 ID；两者互斥。
+角色使用唯一代号。小队和项目接受 ID 或精确名称。任务和会话（直接聊天、终端与任务成员）在调用者允许范围内接受完整 ID 或唯一前缀。`--json` 提供结构化输出，`-q` 仅输出结果 ID；两者互斥。
 
 ## 启动并跟进小队
 
@@ -36,7 +36,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Mission start failed' }
 runner mission feed $mission --watch --json
 ```
 
-将小队名、标题和目录替换为自己的值。`--goal-file -` 从标准输入读取；使用文件路径可避免不同 Shell 的输入重定向差异。使用 `--project "My app"` 可将任务归入指定项目（项目已绑定文件夹时默认使用该文件夹），也可同时加上 `--cwd` 在其他目录启动。在 `runner mission start` 或 `runner chat start` 时传入 `--worktree <branch>`（可选 `--base <ref>`），可在 `.worktrees/` 下为本次启动创建或复用链接工作树；也可以通过 `runner worktree create|list|remove` 单独管理工作树（见 [CLI 参考](../reference/cli.md#runner-worktree)）。若未在首次引导中取消勾选，引导会创建 **Pair coding** 起步小队；如果尚未存在任何小队，省略 `--crew` 时会提示如何创建。
+将小队名、标题和目录替换为自己的值。`--goal-file -` 从标准输入读取；使用文件路径可避免不同 Shell 的输入重定向差异。使用 `--project "My app"` 可将任务归入指定项目（项目已绑定文件夹时默认使用该文件夹），也可同时加上 `--cwd` 在其他目录启动。在 `runner mission start` 或 `runner session start` 时传入 `--worktree <branch>`（可选 `--base <ref>`），可在 `.worktrees/` 下为本次启动创建或复用链接工作树；也可以通过 `runner worktree create|list|remove` 单独管理工作树（见 [CLI 参考](../reference/cli.md#runner-worktree)）。若未在首次引导中取消勾选，引导会创建 **Pair coding** 起步小队；如果尚未存在任何小队，省略 `--crew` 时会提示如何创建。
 
 监控命令（`--watch`，也兼容 `--follow`）会显示新事件，直到任务结束或所有会话退出。按 **Ctrl+C** 只结束监控，不会停止任务。可以在一个终端中保持监控，另开终端运行其他命令。如果你只想阻塞等待任务已稳定、需要处理、失败或结束，而不是持续流式查看事件，请使用下方的 `runner mission wait`。
 
@@ -53,7 +53,7 @@ runner mission unlink <mission-id>
 runner mission list --linked-here
 ```
 
-`mission link` 把已有任务关联到当前所在的聊天，在聊天外则关联到 `--chat` 指定的聊天；任务已有关联时会改为新聊天。只能关联未归档的智能体聊天，且它须与任务属于同一项目，或两者都不属于项目。`mission unlink` 解除关联。`mission list --linked-here` 列出关联到当前聊天的任务，便于智能体在上下文压缩后重新找到它们。也可以在左侧边栏中关联，见[聊天与窗口](chats-and-windows.md#聊天下方的关联任务)。
+`mission link` 把已有任务关联到当前所在的聊天，在聊天外则关联到 `--chat` 指定的聊天；任务已有关联时会改为新聊天（任务成员不可运行 `mission link`）。只能关联未归档的智能体聊天，且它须与任务属于同一项目，或两者都不属于项目。`mission unlink` 解除关联。`mission list --linked-here` 列出关联到当前聊天的任务，便于智能体在上下文压缩后重新找到它们。也可以在左侧边栏中关联，见[聊天与窗口](chats-and-windows.md#聊天下方的关联任务)。
 
 Runner 聊天之外的智能体没有关联，也收不到汇报。它会告诉你任务 ID，你可以在应用中或用 `runner mission feed <mission-id> --watch` 跟进任务。需要在同样状态切换时被唤醒的外部协调器或脚本可以阻塞在 `runner mission wait <mission-id> [--json] [--timeout <duration>]`：它静默等待直到任务已稳定（`0`）、需要处理（`10`）、失败（`11`）、已中断/已停止/已归档（`12`）或达到 `--timeout`（`13`），随后向 stdout 打印一次 `mission show` 快照并退出。
 
@@ -132,10 +132,15 @@ runner mission add-role <returned-mission-id> reviewer --task "Review the coder'
 
 ## 查找并抓取活动会话
 
-不带过滤参数时，`runner session list` 保持原有的最近直接聊天列表。传入 `--live`、`--project <id-or-name>`、`--mission <id-or-prefix>`、`--tab <tab-id|here>` 和 `--search <text>` 的任意组合时，会按“与”条件过滤调用者可见的未归档直接聊天、Shell 和任务成员。在任务外部可查看跨项目的本机符合条件会话；在任务内部仅能查看自己任务的活动成员和抽屉 Shell。在单个已保存标签页中的直接聊天里可使用 `--tab here`；Shell 和任务成员会拒绝 `here`。
+在任务外部，使用 `runner session start (<role> | --runtime <rt> | --shell)` 启动智能体聊天或独立终端标签页；智能体聊天支持 `--prompt <text>` 或 `--prompt-file <path|->` 发送首轮用户提示（Windows 上还支持 `--target <native|wsl>`）。`--runtime shell` 与 `--shell` 等价，且会拒绝仅适用于智能体的参数。直接聊天还支持 `runner session rename`、`pin`、`unpin`、`fork`、`archive`（可选 `--with-missions`）与 `unarchive`。
+
+无论是否传入过滤参数，`runner session list` 均使用统一的作用域列表和 JSON 结构。可按“与”条件自由组合 `--live`、`--kind chat|member|shell`、`--project <id-or-name>`、`--mission <id-or-prefix>`、`--tab <tab-id|here>` 与 `--search <text>`；也可在任务外部传入 `--archived` 列出已归档直接聊天（仅可与 `--project`、`--search` 和 `--kind chat` 组合）。在任务外部可查看跨项目的本机符合条件会话；在任务内部仅能查看自己任务的活动成员和抽屉 Shell。在单个已保存标签页中的直接聊天里可使用 `--tab here`；Shell 和任务成员会拒绝 `here`。`runner session show [session]` 在会话内默认使用 `RUNNER_SESSION_ID`，在允许范围内按完整 ID 或唯一前缀解析（任务外部还接受已归档完整 ID），并为活动 Shell 显示 `LIVE CWD` 与 `FOREGROUND` 状态。在任务内部，`runner session stop` 仅限停止本任务的抽屉 Shell，而 `start`、`resume`、`restart`、`archive`、`unarchive`、`rename`、`pin`、`unpin` 与 `fork` 仅限任务外操作者执行。
 
 ```sh
+runner session start coder --project "My app" --prompt "Audit the parser tests."
+runner session start --shell --cwd /absolute/path/to/project
 runner session list --live --json
+runner session list --kind chat --archived
 runner session list --mission <mission-id> --search reviewer
 runner session capture <session-id> --history 80 --unwrap --trim
 runner session capture <session-id> --format plain --lines 40 --json
