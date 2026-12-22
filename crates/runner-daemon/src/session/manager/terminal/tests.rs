@@ -3936,7 +3936,6 @@ fn kitty_atomic_transfer_and_detach_cancel_fences_without_promoting_text() {
             agent: false,
             cwd: None,
             initial_title: "rebound".into(),
-            initial_conversation_id: None,
             started_at: None,
             started_at_ts: None,
         },

@@ -169,23 +169,6 @@ fn antigravity_settings_inject_title_hook_across_launches_and_respect_role_setti
             antigravity_settings_args(&role_args, app_data).is_empty(),
             "{custom:?}"
         );
-        let fake_home = tempfile::tempdir().unwrap();
-        let role_env = std::collections::HashMap::new();
-        crate::runtimes::with_conversation_home(fake_home.path(), || {
-            assert_eq!(
-                antigravity_summaries_db_path(&[], &role_env),
-                Some(
-                    fake_home
-                        .path()
-                        .join(".gemini/antigravity-cli/conversation_summaries.db")
-                )
-            );
-            assert_eq!(
-                antigravity_summaries_db_path(&role_args, &role_env),
-                None,
-                "{custom:?}"
-            );
-        });
         let args = Antigravity.launch_args(&LaunchContext {
             default_model: None,
             env: &env,
@@ -393,7 +376,7 @@ fn antigravity_conversation_probe_honors_wsl_role_env_home() {
 
     // On Unix/Windows native paths, `role_env["HOME"]` / `USERPROFILE` overrides
     // the default home directly; on WSL, `resolve_target_env_dir_on_host` resolves
-    // `role_env["HOME"]` into the WSL target host path (matching summaries DB lookup).
+    // `role_env["HOME"]` into the WSL target host path.
     let mut native_env = std::collections::HashMap::new();
     native_env.insert(
         if cfg!(windows) { "USERPROFILE" } else { "HOME" }.into(),

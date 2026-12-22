@@ -326,7 +326,6 @@ struct SessionState {
     controller: terminal::Controller,
     terminal: Option<Arc<runner_terminal::terminal::TerminalModel>>,
     terminal_started_at: Option<terminal::TerminalStartedAt>,
-    osc_title_tracker: Option<(String, Arc<Mutex<terminal::OscTitleTracker>>)>,
     terminal_input: Option<terminal::TerminalInput>,
     terminal_input_worker: Option<thread::JoinHandle<()>>,
     subscribers: Vec<terminal::Subscriber>,
@@ -538,8 +537,6 @@ pub struct SessionManager {
     #[cfg(test)]
     live_session_scan_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    agy_summary_poll_count: AtomicU64,
-    #[cfg(test)]
     agy_capture_exit_count: AtomicU64,
     #[cfg(test)]
     install_checkout_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
@@ -549,8 +546,6 @@ pub struct SessionManager {
     resume_trust_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_claim_finish_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    agy_summary_baseline_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     agy_capture_start_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -939,8 +934,6 @@ impl SessionManager {
             #[cfg(test)]
             live_session_scan_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            agy_summary_poll_count: AtomicU64::new(0),
-            #[cfg(test)]
             agy_capture_exit_count: AtomicU64::new(0),
             #[cfg(test)]
             install_checkout_hooks: Mutex::default(),
@@ -950,8 +943,6 @@ impl SessionManager {
             resume_trust_hooks: Mutex::default(),
             #[cfg(test)]
             before_claim_finish_hooks: Mutex::default(),
-            #[cfg(test)]
-            agy_summary_baseline_hooks: Mutex::default(),
             #[cfg(test)]
             agy_capture_start_hooks: Mutex::default(),
             #[cfg(test)]
@@ -1120,30 +1111,6 @@ impl SessionManager {
     pub(crate) fn run_before_claim_finish_hook(&self, session_id: &str) {
         let hook = self
             .before_claim_finish_hooks
-            .lock()
-            .unwrap()
-            .remove(session_id);
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_agy_summary_baseline_hook(
-        &self,
-        session_id: &str,
-        hook: impl FnOnce() + Send + 'static,
-    ) {
-        self.agy_summary_baseline_hooks
-            .lock()
-            .unwrap()
-            .insert(session_id.to_owned(), Box::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run_agy_summary_baseline_hook(&self, session_id: &str) {
-        let hook = self
-            .agy_summary_baseline_hooks
             .lock()
             .unwrap()
             .remove(session_id);

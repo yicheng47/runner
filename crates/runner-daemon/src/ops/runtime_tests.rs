@@ -132,7 +132,7 @@ fn catalog_matches_supported_runtime_order_and_defaults() {
 
     let agy = &catalog[2];
     assert_eq!(agy.command, "agy");
-    assert_eq!(agy.min_version.as_deref(), Some("1.5.8"));
+    assert_eq!(agy.min_version.as_deref(), Some("1.5.28"));
     assert!(!agy.native_fork);
     assert!(agy.default_enabled);
     assert_eq!(

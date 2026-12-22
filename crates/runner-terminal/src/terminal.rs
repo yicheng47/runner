@@ -111,8 +111,6 @@ const XTERM_WORD_BOUNDARIES: [u32; 11] = [
 
 const MIRROR_SYNC_HOLD_TIMEOUT: Duration = Duration::from_millis(150);
 
-type PersistSessionTitle = Box<dyn FnOnce(&str, bool) -> Option<Box<dyn FnOnce() + Send>> + Send>;
-
 pub fn query_color(
     screen: &ScreenView<'_>,
     index: usize,

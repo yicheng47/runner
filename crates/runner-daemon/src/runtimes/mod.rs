@@ -448,34 +448,11 @@ pub struct CaptureContext {
     pub manager: Weak<crate::session::manager::SessionManager>,
     pub session_id: String,
     pub mission_id: Option<String>,
-    pub role_args: Vec<String>,
-    pub role_env: std::collections::HashMap<String, String>,
-    pub cwd: Option<String>,
-    pub initial_key: Option<String>,
     pub app_data_dir: PathBuf,
     pub row_started_at: String,
     pub stop: Arc<AtomicBool>,
     pub pool: Arc<crate::db::DbPool>,
     pub events: Arc<dyn crate::session::manager::SessionEvents>,
-    pub target: Option<RuntimeTargetContext>,
-}
-
-pub struct PrepareCaptureContext<'a> {
-    #[cfg(test)]
-    pub(crate) manager: &'a crate::session::manager::SessionManager,
-    pub(crate) session_id: &'a str,
-    pub(crate) role_args: &'a [String],
-    pub(crate) role_env: &'a std::collections::HashMap<String, String>,
-    pub(crate) cwd: Option<&'a str>,
-    pub(crate) initial_key: Option<&'a str>,
-    pub(crate) fresh: bool,
-    pub(crate) pool: &'a crate::db::DbPool,
-    pub(crate) target: Option<&'a RuntimeTargetContext>,
-}
-
-#[derive(Default)]
-pub struct PreparedRuntimeCapture {
-    pub(crate) antigravity: Option<antigravity::agy_capture::PreparedCapture>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -976,22 +953,6 @@ pub trait RuntimeAdapter: Send + Sync {
         (first_turn, None)
     }
     fn prepare_capture(&self, _app_data_dir: &Path, _session_id: &str) {}
-    fn prepare_capture_baseline(&self, _ctx: PrepareCaptureContext<'_>) -> PreparedRuntimeCapture {
-        PreparedRuntimeCapture::default()
-    }
-    fn bind_prepared_capture(
-        &self,
-        _prepared: &mut PreparedRuntimeCapture,
-        _manager: &crate::session::manager::SessionManager,
-        _session_id: &str,
-        _app_data_dir: &Path,
-        _row_started_at: &str,
-        _initial_key: Option<String>,
-    ) {
-    }
-    fn start_prepared_capture(&self, _prepared: PreparedRuntimeCapture, ctx: CaptureContext) {
-        self.start_capture(ctx);
-    }
     fn start_capture(&self, _ctx: CaptureContext) {}
     fn start_rollout_capture(&self, _request: RolloutCaptureRequest) {}
     fn cleanup_capture(&self, _app_data_dir: &Path, _pool: &crate::db::DbPool) {}

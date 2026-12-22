@@ -907,12 +907,12 @@ SCRIPT
 
         let dir = tempfile::tempdir().unwrap();
         let version_file = dir.path().join("agy-version");
-        std::fs::write(&version_file, "1.4.7\n").unwrap();
+        std::fs::write(&version_file, "1.5.27\n").unwrap();
         let agy = dir.path().join("agy");
         std::fs::write(
             &agy,
             format!(
-                "#!/bin/sh\nPATH=\"/usr/bin:/bin${{PATH:+:$PATH}}\"\nif [ \"$1\" = \"--version\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$1\" = \"update\" ]; then\n  if [ -n \"$AGY_CLI_DISABLE_AUTO_UPDATE\" ]; then\n    echo 'AGY_CLI_DISABLE_AUTO_UPDATE must not be set' >&2\n    exit 9\n  fi\n  printf '1.5.17\\n' > \"{}\"\n  echo 'Updated to 1.5.17'\n  exit 0\nfi\nexit 2\n",
+                "#!/bin/sh\nPATH=\"/usr/bin:/bin${{PATH:+:$PATH}}\"\nif [ \"$1\" = \"--version\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$1\" = \"update\" ]; then\n  if [ -n \"$AGY_CLI_DISABLE_AUTO_UPDATE\" ]; then\n    echo 'AGY_CLI_DISABLE_AUTO_UPDATE must not be set' >&2\n    exit 9\n  fi\n  printf '1.5.28\\n' > \"{}\"\n  echo 'Updated to 1.5.28'\n  exit 0\nfi\nexit 2\n",
                 version_file.display(),
                 version_file.display(),
             ),
@@ -936,7 +936,7 @@ SCRIPT
             .unwrap();
         assert_eq!(
             crate::ops::runtime::runtime_probe_version(&core, Runtime::Antigravity).as_deref(),
-            Some("1.4.7")
+            Some("1.5.27")
         );
         let before = crate::ops::runtime::runtime_status_list(&core)
             .unwrap()
@@ -948,10 +948,10 @@ SCRIPT
 
         let started = start(&core, Runtime::Antigravity).unwrap();
         assert_eq!(started.kind, RuntimeTaskKind::Update);
-        assert_eq!(started.from_version.as_deref(), Some("1.4.7"));
+        assert_eq!(started.from_version.as_deref(), Some("1.5.27"));
 
         let finished = await_task(&core, RuntimeUpdateState::Succeeded);
-        assert_eq!(finished.installed_version.as_deref(), Some("1.5.17"));
+        assert_eq!(finished.installed_version.as_deref(), Some("1.5.28"));
 
         let after = crate::ops::runtime::runtime_status_list(&core)
             .unwrap()
@@ -959,7 +959,7 @@ SCRIPT
             .into_iter()
             .find(|r| r.name == Runtime::Antigravity)
             .unwrap();
-        assert_eq!(after.installed_version.as_deref(), Some("1.5.17"));
+        assert_eq!(after.installed_version.as_deref(), Some("1.5.28"));
         assert!(!after.below_minimum);
         core.sessions.drain_terminal_workers();
     }

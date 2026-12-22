@@ -271,7 +271,7 @@ fn unprobed_opencode_v1_is_probed_synchronously_and_refused_on_start_and_resume(
 fn claude_code_antigravity_pi_grok_and_opencode_enforce_osc7501_minimum_versions() {
     for (runtime, below, at_min, min_version) in [
         (Runtime::ClaudeCode, "2.1.294", "2.1.295", "2.1.295"),
-        (Runtime::Antigravity, "1.4.7", "1.5.8", "1.5.8"),
+        (Runtime::Antigravity, "1.5.27", "1.5.28", "1.5.28"),
         (Runtime::Pi, "1.0.9", "1.1.0", "1.1.0"),
         (Runtime::Grok, "1.0.88", "1.0.89", "1.0.89"),
         (Runtime::OpenCode, "2.0.29", "2.1.0", "2.1.0"),
@@ -359,8 +359,8 @@ fn grok_and_opencode_v2_below_minimum_build_update_specs_while_opencode_v1_stays
         (
             Runtime::Antigravity,
             "agy",
-            "1.4.7",
-            "1.5.8",
+            "1.5.27",
+            "1.5.28",
             vec!["update"],
         ),
         (Runtime::Grok, "grok", "1.0.88", "1.0.89", vec!["update"]),
@@ -480,8 +480,11 @@ fn unprobed_antigravity_below_minimum_is_probed_synchronously_and_refused_on_sta
     let data = tempfile::tempdir().unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
     let bin = bin_dir.path().join("agy");
-    std::fs::write(&bin, "#!/bin/sh\necho '1.5.8'\n").unwrap();
+    let custom_bin = bin_dir.path().join("agy-custom");
+    std::fs::write(&bin, "#!/bin/sh\necho '1.5.28'\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&custom_bin, "#!/bin/sh\necho '1.5.27'\n").unwrap();
+    std::fs::set_permissions(&custom_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let fake = fake_runtime();
     let manager = mgr_with_fake(None, fake.clone());
@@ -513,11 +516,31 @@ fn unprobed_antigravity_below_minimum_is_probed_synchronously_and_refused_on_sta
         )
         .unwrap();
 
-    // Downgrade agy on PATH to 1.4.7 and clear cached version probes.
-    std::fs::write(&bin, "#!/bin/sh\necho '1.4.7'\n").unwrap();
+    // Explicit custom role command pointing at 1.5.27 is refused before spawn even while
+    // default `agy` on PATH is still 1.5.28.
+    let spawns_before = fake.spawns.lock().unwrap().len();
+    let mut custom_role = super::role(custom_bin.to_str().unwrap(), &[]);
+    custom_role.runtime = "antigravity".into();
+    let Err(Error::RuntimeVersionGate(custom_gate)) = manager.spawn_direct(
+        &custom_role,
+        DirectLaunch {
+            cwd: Some(fixture_tmp_dir().to_str().unwrap().into()),
+            ..Default::default()
+        },
+        data.path(),
+        pool.clone(),
+        capture(),
+    ) else {
+        panic!("expected RuntimeVersionGate on custom Antigravity 1.5.27 launch");
+    };
+    assert_eq!(custom_gate.runtime, Runtime::Antigravity);
+    assert_eq!(custom_gate.installed_version, "1.5.27");
+    assert_eq!(custom_gate.min_version, "1.5.28");
+
+    // Downgrade agy on PATH to 1.5.27 and clear cached version probes.
+    std::fs::write(&bin, "#!/bin/sh\necho '1.5.27'\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     manager.discovery_state.write().unwrap().versions = Default::default();
-    let spawns_before = fake.spawns.lock().unwrap().len();
 
     let Err(Error::RuntimeVersionGate(gate)) = manager.spawn_direct(
         &role,
@@ -530,11 +553,9 @@ fn unprobed_antigravity_below_minimum_is_probed_synchronously_and_refused_on_sta
         pool.clone(),
         capture(),
     ) else {
-        panic!("expected RuntimeVersionGate on unprobed Antigravity 1.4.7 launch");
+        panic!("expected RuntimeVersionGate on unprobed Antigravity 1.5.27 launch");
     };
-    assert_eq!(gate.runtime, Runtime::Antigravity);
-    assert_eq!(gate.installed_version, "1.4.7");
-    assert_eq!(gate.min_version, "1.5.8");
+    assert_eq!(gate, custom_gate);
 
     manager.discovery_state.write().unwrap().versions = Default::default();
     let Err(Error::RuntimeVersionGate(resume_gate)) = manager.resume(
@@ -545,11 +566,11 @@ fn unprobed_antigravity_below_minimum_is_probed_synchronously_and_refused_on_sta
         pool.clone(),
         capture(),
     ) else {
-        panic!("expected RuntimeVersionGate on unprobed Antigravity 1.4.7 resume");
+        panic!("expected RuntimeVersionGate on unprobed Antigravity 1.5.27 resume");
     };
     assert_eq!(resume_gate.runtime, Runtime::Antigravity);
-    assert_eq!(resume_gate.installed_version, "1.4.7");
-    assert_eq!(resume_gate.min_version, "1.5.8");
+    assert_eq!(resume_gate.installed_version, "1.5.27");
+    assert_eq!(resume_gate.min_version, "1.5.28");
 
     manager.discovery_state.write().unwrap().versions = Default::default();
     let Err(Error::RuntimeVersionGate(relaunch_gate)) = manager.resume_on_launch(
@@ -560,14 +581,46 @@ fn unprobed_antigravity_below_minimum_is_probed_synchronously_and_refused_on_sta
         pool.clone(),
         capture(),
     ) else {
-        panic!("expected RuntimeVersionGate on unprobed Antigravity 1.4.7 resume_on_launch");
+        panic!("expected RuntimeVersionGate on unprobed Antigravity 1.5.27 resume_on_launch");
     };
     assert_eq!(relaunch_gate, resume_gate);
     assert_eq!(
         fake.spawns.lock().unwrap().len(),
         spawns_before,
-        "must refuse agy < 1.5.8 before spawning"
+        "must refuse agy < 1.5.28 before spawning"
     );
+
+    // Upgrading to a newer release (1.6.1) passes start and resume.
+    std::fs::write(&bin, "#!/bin/sh\necho '1.6.1'\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    manager.discovery_state.write().unwrap().versions = Default::default();
+    manager
+        .resume(
+            &started.id,
+            None,
+            None,
+            data.path(),
+            pool.clone(),
+            capture(),
+        )
+        .unwrap();
+    manager.kill(&started.id).unwrap();
+
+    // Unknown version output remains allowed to launch and resume.
+    std::fs::write(&bin, "#!/bin/sh\necho 'agy dev-build'\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    manager.discovery_state.write().unwrap().versions = Default::default();
+    manager
+        .resume(
+            &started.id,
+            None,
+            None,
+            data.path(),
+            pool.clone(),
+            capture(),
+        )
+        .unwrap();
+    manager.kill(&started.id).unwrap();
 }
 
 #[test]
@@ -714,4 +767,105 @@ fn wsl_role_executable_preflight_fails_closed_after_warm_probe_when_binary_moves
         .resolve_role_executable_for_target(&default_role, &pool, &target, Some(&wsl_env), None)
         .unwrap();
     assert_eq!(upgraded.command, "/usr/local/bin/codex");
+}
+
+#[test]
+fn wsl_antigravity_enforces_1_5_28_minimum_and_allows_unknown_version() {
+    use runner_core::protocol::runtime::WslRuntimeProbe;
+    use runner_core::wsl_paths::ExecutionTarget;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    let empty_probes = crate::wsl::default_empty_wsl_probes();
+    let agy_empty = empty_probes
+        .iter()
+        .find(|p| p.runtime == Runtime::Antigravity)
+        .expect("Antigravity is in WSL v1 probes");
+    assert_eq!(agy_empty.min_version.as_deref(), Some("1.5.28"));
+
+    let pool = pool_with_schema();
+    let fake = fake_runtime();
+    let manager = mgr_with_fake(None, fake);
+    let target = ExecutionTarget::Wsl2 {
+        distro: "Ubuntu".into(),
+        user: "jason".into(),
+    };
+    let wsl_env = crate::wsl::WslSessionEnv {
+        distro: "Ubuntu".into(),
+        user: "jason".into(),
+        linux_home: "/home/jason".into(),
+        shell: "/bin/bash".into(),
+        automount_root: "/mnt".into(),
+        env: BTreeMap::new(),
+    };
+
+    let version_state: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(Some("1.5.27")));
+    let version_cb = Arc::clone(&version_state);
+    manager
+        .wsl()
+        .set_test_command_probe(Some(Arc::new(move |_env, runtime, cmd, _deadline| {
+            let min_version = crate::runtimes::adapter(runtime)
+                .catalog()
+                .and_then(|c| c.min_version)
+                .map(str::to_owned);
+            let installed_version = (*version_cb.lock().unwrap()).map(str::to_owned);
+            let below_minimum = crate::runtime_status::versions::below_minimum(
+                installed_version.as_deref(),
+                min_version.as_deref(),
+            );
+            let detected_path = if cmd.starts_with('/') {
+                cmd.to_owned()
+            } else {
+                format!("/usr/local/bin/{cmd}")
+            };
+            Ok(WslRuntimeProbe {
+                runtime,
+                probed: true,
+                detected_path: Some(detected_path),
+                installed_version,
+                min_version,
+                below_minimum,
+                default_model: None,
+                default_effort: None,
+                error: None,
+            })
+        })));
+
+    let mut default_role = role("agy", &[]);
+    default_role.runtime = "antigravity".into();
+    let mut custom_role = role("/home/jason/bin/agy-custom", &[]);
+    custom_role.runtime = "antigravity".into();
+
+    // 1.5.27 is rejected for both default and custom commands with WSL2 upgrade guidance.
+    for test_role in [&default_role, &custom_role] {
+        let err = manager
+            .resolve_role_executable_for_target(test_role, &pool, &target, Some(&wsl_env), None)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Wsl(_)),
+            "expected WSL-specific upgrade error, got: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("1.5.27") && text.contains("1.5.28") && text.contains("Ubuntu"),
+            "unexpected WSL upgrade guidance: {text}"
+        );
+    }
+
+    // 1.5.28, 1.6.1, and unknown version are all accepted.
+    for (version, label) in [
+        (Some("1.5.28"), "at minimum"),
+        (Some("1.6.1"), "above minimum"),
+        (None, "unknown version"),
+    ] {
+        *version_state.lock().unwrap() = version;
+        let resolved_default = manager
+            .resolve_role_executable_for_target(&default_role, &pool, &target, Some(&wsl_env), None)
+            .unwrap_or_else(|e| panic!("default agy ({label}) must be allowed: {e}"));
+        assert_eq!(resolved_default.command, "/usr/local/bin/agy");
+        let resolved_custom = manager
+            .resolve_role_executable_for_target(&custom_role, &pool, &target, Some(&wsl_env), None)
+            .unwrap_or_else(|e| panic!("custom agy ({label}) must be allowed: {e}"));
+        assert_eq!(resolved_custom.command, "/home/jason/bin/agy-custom");
+    }
 }

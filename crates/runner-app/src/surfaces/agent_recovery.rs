@@ -756,9 +756,9 @@ mod tests {
             (
                 Runtime::Antigravity,
                 "antigravity-old",
-                "1.4.7",
-                "1.5.8",
-                "AGENT_RECOVERY_CAUSE:Runner needs 1.5.8 or newer. Antigravity CLI 1.4.7 is installed.",
+                "1.5.27",
+                "1.5.28",
+                "AGENT_RECOVERY_CAUSE:Runner needs 1.5.28 or newer. Antigravity CLI 1.5.27 is installed.",
             ),
             (
                 Runtime::Grok,

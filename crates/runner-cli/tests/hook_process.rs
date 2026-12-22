@@ -519,7 +519,7 @@ fn antigravity_title_hook_prints_trimmed_title_and_stays_silent_on_blank_or_inva
     for via_shell in [false, true] {
         for (stdin_bytes, expected_stdout) in [
             (
-                r#"{"cwd":"/tmp","conversation_title":"  修复 Antigravity 标题  ","product":"antigravity"}"#
+                r#"{"cwd":"/tmp","conversation_id":"27499127-777f-4aad-9e04-7c9208bfd9b6","conversation_title":"  修复 Antigravity 标题  ","product":"antigravity"}"#
                     .as_bytes(),
                 "修复 Antigravity 标题\n",
             ),

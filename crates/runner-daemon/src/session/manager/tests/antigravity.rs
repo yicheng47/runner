@@ -441,24 +441,233 @@ fn antigravity_capture_writes_nothing_after_its_session_stops() {
 }
 
 #[test]
-fn antigravity_capture_syncs_turn_one_summary_title_and_honors_settings_opt_out_and_resume_generation(
-) {
+fn antigravity_osc_title_propagates_latest_wins_survives_resume_and_switches_conversations() {
+    let app_data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = app_data.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let fake = fake_runtime();
+    let mut core = crate::test_support::test_core_in(app_data.path().to_owned());
+    core.db = Arc::new(db::open_pool(&app_data.path().join("runner.db")).unwrap());
+    core.sessions = manager_with_runtime(
+        crate::shell_path::LoginShellEnv::default(),
+        Arc::clone(&fake) as Arc<dyn SessionRuntime>,
+    );
+    core.db
+        .get()
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE title_writes (title TEXT);
+             CREATE TRIGGER record_title AFTER UPDATE OF live_title ON sessions
+             BEGIN INSERT INTO title_writes VALUES (NEW.live_title); END;",
+        )
+        .unwrap();
+
+    let registry = runner_terminal::terminal::TerminalBridge::new(
+        crate::daemon::InProcessTransport::client(core.clone()),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let direct_role = runtime_direct_role("antigravity", Some("agy"), None, None).unwrap();
+    let spawned = crate::runtimes::with_conversation_home(home.path(), || {
+        core.sessions.spawn_direct(
+            &direct_role,
+            DirectLaunch {
+                cwd: Some(project.to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                runtime_direct: true,
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::new(core.session_events()),
+        )
+    })
+    .unwrap();
+    let id = spawned.id;
+
+    let wait_for_mirror = || {
+        let deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
+        loop {
+            if let Some(mirror) = registry.session(&id) {
+                return mirror;
+            }
+            assert!(Instant::now() < deadline, "mirror never attached for {id}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let _ = wait_for_mirror();
+
+    let push_and_flush_osc = |spawn_idx: usize, bytes: &[u8], expected_mirror_title: &str| {
+        let mirror = wait_for_mirror();
+        let prev_seq = core.sessions.terminal_output_sequence(&id);
+        fake.push_output(spawn_idx, bytes);
+        let wait_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
+        while core.sessions.terminal_output_sequence(&id) <= prev_seq
+            || mirror.title() != expected_mirror_title
+        {
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for output seq > {prev_seq} and mirror title {expected_mirror_title:?} (got {:?})",
+                mirror.title()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        core.sessions.terminal_model(&id).unwrap().flush_events();
+    };
+
+    let title_state = || {
+        let row = crate::repo::session::get_row(&core.db.get().unwrap(), &id)
+            .unwrap()
+            .unwrap();
+        let entry = crate::ops::session::session_list_recent_direct(&core)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.session_id == id)
+            .unwrap();
+        let live = wait_for_mirror().title();
+        (
+            row.title,
+            row.live_title,
+            live.clone(),
+            entry.preferred_title(Some(&live)),
+        )
+    };
+
+    let write_count = || -> usize {
+        core.db
+            .get()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM title_writes", [], |row| row.get(0))
+            .unwrap()
+    };
+
+    // 1. First conversation captures its key and receives an automatic first-turn OSC 2 title
+    // from `runner hook title` while provider chrome is ignored.
+    let c1 = uuid::Uuid::new_v4().to_string();
+    append_log(app_data.path(), &id, &created_line(&c1));
+    wait_for_key(&core.db, &id, &c1);
+    push_and_flush_osc(
+        0,
+        b"\x1b]2;Antigravity CLI\x07\x1b]2;agy\x07\x1b]2;Rainbows Form Through Light Refraction\x07",
+        "Rainbows Form Through Light Refraction",
+    );
+    assert_eq!(
+        crate::session::manager::terminal::metadata(&core, &id)
+            .unwrap()
+            .title,
+        "Rainbows Form Through Light Refraction"
+    );
+    assert_eq!(
+        title_state(),
+        (
+            None,
+            Some("Rainbows Form Through Light Refraction".into()),
+            "Rainbows Form Through Light Refraction".into(),
+            Some("Rainbows Form Through Light Refraction".into()),
+        )
+    );
+
+    // 2. Native `/rename` updates title via OSC 2; a later manual Runner rename survives
+    // repeated identical OSC 2 titles with zero extra DB writes.
+    push_and_flush_osc(0, b"\x1b]2;Rename B\x07", "Rename B");
+    crate::ops::session::session_rename(&core, &id, Some("Runner C".into())).unwrap();
+    let writes_before_repeat = write_count();
+    push_and_flush_osc(0, b"\x1b]2;Rename B\x07", "Rename B");
+    assert_eq!(write_count(), writes_before_repeat);
+    assert_eq!(
+        title_state(),
+        (
+            Some("Runner C".into()),
+            Some("Rename B".into()),
+            "Rename B".into(),
+            Some("Runner C".into()),
+        )
+    );
+
+    // 3. Stop and resume the same conversation: unchanged OSC 2 replay on resume does not
+    // overwrite the Runner rename, while a subsequent native `/rename` takes effect.
+    std::fs::write(conversation_db(home.path(), &c1), "").unwrap();
+    crate::ops::session::session_stop(&core, &id).unwrap();
+    assert!(
+        registry.session(&id).is_none(),
+        "mirror should detach when the session stops"
+    );
+    crate::runtimes::with_conversation_home(home.path(), || {
+        crate::ops::session::session_resume(&core, &id, None, None, false)
+    })
+    .unwrap();
+    let _ = wait_for_mirror();
+    let writes_before_resume_replay = write_count();
+    push_and_flush_osc(1, b"\x1b]2;Rename B\x07", "Rename B");
+    assert_eq!(write_count(), writes_before_resume_replay);
+    assert_eq!(
+        title_state(),
+        (
+            Some("Runner C".into()),
+            Some("Rename B".into()),
+            "Rename B".into(),
+            Some("Runner C".into()),
+        )
+    );
+
+    push_and_flush_osc(1, b"\x1b]2;Rename D\x07", "Rename D");
+    assert_eq!(
+        title_state(),
+        (
+            None,
+            Some("Rename D".into()),
+            "Rename D".into(),
+            Some("Rename D".into()),
+        )
+    );
+
+    // 4. `/new` switches to a second conversation with a new OSC 2 title, and switching back
+    // to `c1` updates the resume key and restores `c1`'s OSC 2 title.
+    let c2 = uuid::Uuid::new_v4().to_string();
+    append_log(app_data.path(), &id, &created_line(&c2));
+    wait_for_key(&core.db, &id, &c2);
+    push_and_flush_osc(
+        1,
+        b"\x1b]2;Second Conversation Topic\x07",
+        "Second Conversation Topic",
+    );
+    assert_eq!(
+        title_state(),
+        (
+            None,
+            Some("Second Conversation Topic".into()),
+            "Second Conversation Topic".into(),
+            Some("Second Conversation Topic".into()),
+        )
+    );
+
+    append_log(app_data.path(), &id, &created_line(&c1));
+    wait_for_key(&core.db, &id, &c1);
+    push_and_flush_osc(1, b"\x1b]2;Rename D\x07", "Rename D");
+    assert_eq!(
+        title_state(),
+        (
+            None,
+            Some("Rename D".into()),
+            "Rename D".into(),
+            Some("Rename D".into()),
+        )
+    );
+
+    crate::ops::session::session_stop(&core, &id).unwrap();
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
+fn antigravity_ignores_summaries_db_and_honors_custom_settings_opt_out() {
     fn session_live_title(pool: &DbPool, session_id: &str) -> Option<String> {
         crate::repo::session::get_row(&pool.get().unwrap(), session_id)
             .unwrap()
             .unwrap()
             .live_title
-    }
-
-    fn wait_for_live_title(pool: &DbPool, session_id: &str, expected: &str) {
-        let deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
-        while session_live_title(pool, session_id).as_deref() != Some(expected) {
-            assert!(
-                Instant::now() < deadline,
-                "live_title {expected:?} never persisted for {session_id}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
     }
 
     let pool = pool_with_schema();
@@ -499,29 +708,45 @@ fn antigravity_capture_syncs_turn_one_summary_title_and_honors_settings_opt_out_
     })
     .unwrap();
 
+    // Populate and hold an exclusive write lock on `conversation_summaries.db`: capture must
+    // neither read the summary title nor stall on shutdown.
     let key = uuid::Uuid::new_v4().to_string();
     writer
         .execute(
             "INSERT INTO conversation_summaries (conversation_id, title) VALUES (?1, ?2)",
-            [&key, ""],
+            [&key, "Summary DB Title Must Be Ignored"],
         )
         .unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
     append_log(app_data.path(), &spawned.id, &created_line(&key));
     wait_for_key(&pool, &spawned.id, &key);
-    assert_eq!(session_live_title(&pool, &spawned.id), None);
 
+    let exits_before = mgr.agy_capture_exit_count();
+    mgr.kill(&spawned.id).unwrap();
+    let exit_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
+    while mgr.agy_capture_exit_count() < exits_before + 1 {
+        assert!(
+            Instant::now() < exit_deadline,
+            "agy capture thread did not exit promptly while summaries DB was exclusively locked"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        session_live_title(&pool, &spawned.id),
+        None,
+        "Runner must never adopt titles from conversation_summaries.db"
+    );
+    writer.execute_batch("COMMIT").unwrap();
+
+    // Resuming the keyed conversation also ignores `conversation_summaries.db`.
+    std::fs::write(conversation_db(home.path(), &key), "").unwrap();
     writer
         .execute(
             "UPDATE conversation_summaries SET title = ?2 WHERE conversation_id = ?1",
-            [&key, "Rainbows Form Through Light Refraction"],
+            [&key, "Resumed Summary DB Title Must Be Ignored"],
         )
         .unwrap();
-    wait_for_live_title(&pool, &spawned.id, "Rainbows Form Through Light Refraction");
-
-    // Stop and resume the same conversation (`initial_key = Some(key)`), then verify
-    // summary updates land under the resumed `started_at` generation.
-    mgr.kill(&spawned.id).unwrap();
-    std::fs::write(conversation_db(home.path(), &key), "").unwrap();
     crate::runtimes::with_conversation_home(home.path(), || {
         mgr.resume(
             &spawned.id,
@@ -533,17 +758,20 @@ fn antigravity_capture_syncs_turn_one_summary_title_and_honors_settings_opt_out_
         )
     })
     .unwrap();
-    writer
-        .execute(
-            "UPDATE conversation_summaries SET title = ?2 WHERE conversation_id = ?1",
-            [&key, "Resumed Summary Topic"],
-        )
-        .unwrap();
-    wait_for_live_title(&pool, &spawned.id, "Resumed Summary Topic");
+    let exits_before = mgr.agy_capture_exit_count();
     mgr.kill(&spawned.id).unwrap();
+    let exit_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
+    while mgr.agy_capture_exit_count() < exits_before + 1 {
+        assert!(
+            Instant::now() < exit_deadline,
+            "resumed agy capture thread did not exit promptly"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(session_live_title(&pool, &spawned.id), None);
 
-    // Custom role passing `--settings` opts out of both `--settings` injection and
-    // `conversation_summaries.db` polling while preserving conversation-key capture.
+    // Custom role passing `--settings` opts out of Runner's `--settings` title-hook injection
+    // while preserving conversation-ID log capture.
     let mut opt_out_role = role(
         "agy-optout",
         &["--settings", r#"{"toolPermission":"request-review"}"#],
@@ -563,573 +791,76 @@ fn antigravity_capture_syncs_turn_one_summary_title_and_honors_settings_opt_out_
         )
     })
     .unwrap();
+    let opt_out_spec = fake.last_spawn_spec().unwrap();
+    assert_eq!(
+        opt_out_spec
+            .args
+            .iter()
+            .filter(|arg| arg.starts_with("--settings") || arg.starts_with("-settings"))
+            .count(),
+        1,
+        "custom --settings role must not receive Runner's title-hook --settings: {:?}",
+        opt_out_spec.args
+    );
+    assert!(
+        !opt_out_spec
+            .args
+            .iter()
+            .any(|arg| arg.contains("hook title")),
+        "custom --settings role must omit hook title injection: {:?}",
+        opt_out_spec.args
+    );
     let opt_out_key = uuid::Uuid::new_v4().to_string();
-    writer
-        .execute(
-            "INSERT INTO conversation_summaries (conversation_id, title) VALUES (?1, ?2)",
-            [&opt_out_key, "Opt-Out Summary Topic"],
-        )
-        .unwrap();
     append_log(app_data.path(), &opt_out.id, &created_line(&opt_out_key));
     wait_for_key(&pool, &opt_out.id, &opt_out_key);
-    std::thread::sleep(Duration::from_millis(600));
     assert_eq!(session_live_title(&pool, &opt_out.id), None);
+    let exits_before = mgr.agy_capture_exit_count();
     mgr.kill(&opt_out.id).unwrap();
-}
-
-#[test]
-fn antigravity_summary_title_updates_attached_terminal_metadata_and_preferred_title_after_osc_title(
-) {
-    let app_data = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let agy_home = home.path().join(".gemini/antigravity-cli");
-    std::fs::create_dir_all(&agy_home).unwrap();
-    let summaries_db = agy_home.join("conversation_summaries.db");
-    let writer = rusqlite::Connection::open(&summaries_db).unwrap();
-    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
-    writer
-        .execute_batch(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT PRIMARY KEY,
-                title TEXT NOT NULL DEFAULT ''
-            );",
-        )
-        .unwrap();
-
-    let project = app_data.path().join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    let fake = fake_runtime();
-    let mut core = crate::test_support::test_core_in(app_data.path().to_owned());
-    core.db = Arc::new(db::open_pool(&app_data.path().join("runner.db")).unwrap());
-    core.sessions = manager_with_runtime(
-        crate::shell_path::LoginShellEnv::default(),
-        Arc::clone(&fake) as Arc<dyn SessionRuntime>,
-    );
-    core.db
-        .get()
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE title_writes (title TEXT);
-             CREATE TRIGGER record_title AFTER UPDATE OF live_title ON sessions
-             BEGIN INSERT INTO title_writes VALUES (NEW.live_title); END;",
-        )
-        .unwrap();
-
-    let registry = runner_terminal::terminal::TerminalBridge::new(
-        crate::daemon::InProcessTransport::client(core.clone()),
-        Arc::new(|| {}),
-    )
-    .unwrap();
-    let direct_role = runtime_direct_role("antigravity", Some("agy"), None, None).unwrap();
-    let spawned = crate::runtimes::with_conversation_home(home.path(), || {
-        core.sessions.spawn_direct(
-            &direct_role,
-            DirectLaunch {
-                cwd: Some(project.to_str().unwrap().into()),
-                cols: Some(80),
-                rows: Some(24),
-                runtime_direct: true,
-                ..Default::default()
-            },
-            &core.app_data_dir,
-            core.db.clone(),
-            Arc::new(core.session_events()),
-        )
-    })
-    .unwrap();
-    let id = spawned.id;
-
-    let deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
-    let mirror = loop {
-        if let Some(mirror) = registry.session(&id) {
-            break mirror;
-        }
-        assert!(Instant::now() < deadline, "mirror never attached for {id}");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-
-    let selected_ui_title =
-        |core: &crate::AppCore, mirror: &runner_terminal::terminal::TerminalMirror| {
-            let entry = crate::ops::session::session_list_recent_direct(core)
-                .unwrap()
-                .into_iter()
-                .find(|entry| entry.session_id == id)
-                .unwrap();
-            let live = mirror.title();
-            (entry.live_title.clone(), entry.preferred_title(Some(&live)))
-        };
-
-    let push_and_flush_osc = |bytes: &[u8], expected_mirror_title: &str| {
-        let prev_seq = core.sessions.terminal_output_sequence(&id);
-        fake.push_output(0, bytes);
-        let wait_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
-        while core.sessions.terminal_output_sequence(&id) <= prev_seq
-            || mirror.title() != expected_mirror_title
-        {
-            assert!(
-                Instant::now() < wait_deadline,
-                "timed out waiting for output seq > {prev_seq} and mirror title {expected_mirror_title:?} (got {:?})",
-                mirror.title()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        core.sessions.terminal_model(&id).unwrap().flush_events();
-    };
-
-    // 1. Conversation 1 emits OSC 2 title A (e.g. `/rename` or `--conversation` resume).
-    let c1 = uuid::Uuid::new_v4().to_string();
-    append_log(app_data.path(), &id, &created_line(&c1));
-    wait_for_key(&core.db, &id, &c1);
-    push_and_flush_osc(b"\x1b]2;Initial OSC Title A\x07", "Initial OSC Title A");
-    assert_eq!(
-        crate::session::manager::terminal::metadata(&core, &id)
-            .unwrap()
-            .title,
-        "Initial OSC Title A"
-    );
-    assert_eq!(
-        selected_ui_title(&core, &mirror),
-        (
-            Some("Initial OSC Title A".into()),
-            Some("Initial OSC Title A".into())
-        )
-    );
-
-    // 2. Switch to fresh conversation 2, which writes native summary title B into
-    // `conversation_summaries.db` without emitting any OSC 2 output.
-    let c2 = uuid::Uuid::new_v4().to_string();
-    writer
-        .execute(
-            "INSERT INTO conversation_summaries (conversation_id, title) VALUES (?1, ?2)",
-            [&c2, "Switched Summary Title B"],
-        )
-        .unwrap();
-    append_log(app_data.path(), &id, &created_line(&c2));
-    let switch_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
-    while mirror.title() != "Switched Summary Title B" {
-        assert!(
-            Instant::now() < switch_deadline,
-            "attached mirror kept {:?} instead of updating to Switched Summary Title B",
-            mirror.title()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    core.sessions.terminal_model(&id).unwrap().flush_events();
-    assert_eq!(
-        crate::session::manager::terminal::metadata(&core, &id)
-            .unwrap()
-            .title,
-        "Switched Summary Title B"
-    );
-    assert_eq!(
-        selected_ui_title(&core, &mirror),
-        (
-            Some("Switched Summary Title B".into()),
-            Some("Switched Summary Title B".into())
-        )
-    );
-
-    // 3. Identical OSC 2 is deduplicated (`0` extra DB writes), while a later `/rename`
-    // back to Title A updates both SQLite and attached metadata without being reverted
-    // by the unchanged summary row.
-    let writes_before: usize = core
-        .db
-        .get()
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM title_writes", [], |row| row.get(0))
-        .unwrap();
-    push_and_flush_osc(
-        b"\x1b]2;Switched Summary Title B\x07",
-        "Switched Summary Title B",
-    );
-    let writes_after_same: usize = core
-        .db
-        .get()
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM title_writes", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(writes_after_same, writes_before);
-
-    push_and_flush_osc(b"\x1b]2;Initial OSC Title A\x07", "Initial OSC Title A");
-    std::thread::sleep(Duration::from_millis(600));
-    assert_eq!(
-        selected_ui_title(&core, &mirror),
-        (
-            Some("Initial OSC Title A".into()),
-            Some("Initial OSC Title A".into())
-        )
-    );
-
-    crate::ops::session::session_stop(&core, &id).unwrap();
-    core.sessions.drain_terminal_workers();
-}
-
-#[test]
-fn antigravity_stale_summary_rollback_does_not_revert_live_osc_title_or_manual_runner_rename() {
-    let app_data = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let agy_home = home.path().join(".gemini/antigravity-cli");
-    std::fs::create_dir_all(&agy_home).unwrap();
-    let summaries_db = agy_home.join("conversation_summaries.db");
-    let writer = rusqlite::Connection::open(&summaries_db).unwrap();
-    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
-    writer
-        .execute_batch(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT PRIMARY KEY,
-                title TEXT NOT NULL DEFAULT '',
-                last_modified_time TEXT NOT NULL
-            );",
-        )
-        .unwrap();
-
-    let project = app_data.path().join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    let fake = fake_runtime();
-    let mut core = crate::test_support::test_core_in(app_data.path().to_owned());
-    core.db = Arc::new(db::open_pool(&app_data.path().join("runner.db")).unwrap());
-    core.sessions = manager_with_runtime(
-        crate::shell_path::LoginShellEnv::default(),
-        Arc::clone(&fake) as Arc<dyn SessionRuntime>,
-    );
-    core.db
-        .get()
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE title_writes (title TEXT);
-             CREATE TRIGGER record_title AFTER UPDATE OF live_title ON sessions
-             BEGIN INSERT INTO title_writes VALUES (NEW.live_title); END;",
-        )
-        .unwrap();
-
-    let registry = runner_terminal::terminal::TerminalBridge::new(
-        crate::daemon::InProcessTransport::client(core.clone()),
-        Arc::new(|| {}),
-    )
-    .unwrap();
-    let direct_role = runtime_direct_role("antigravity", Some("agy"), None, None).unwrap();
-    let spawned = crate::runtimes::with_conversation_home(home.path(), || {
-        core.sessions.spawn_direct(
-            &direct_role,
-            DirectLaunch {
-                cwd: Some(project.to_str().unwrap().into()),
-                cols: Some(80),
-                rows: Some(24),
-                runtime_direct: true,
-                ..Default::default()
-            },
-            &core.app_data_dir,
-            core.db.clone(),
-            Arc::new(core.session_events()),
-        )
-    })
-    .unwrap();
-    let id = spawned.id;
-
-    let deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
-    let mirror = loop {
-        if let Some(mirror) = registry.session(&id) {
-            break mirror;
-        }
-        assert!(Instant::now() < deadline, "mirror never attached for {id}");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-
-    let wait_for_mirror_title = |expected: &str| {
-        let wait_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
-        while mirror.title() != expected {
-            assert!(
-                Instant::now() < wait_deadline,
-                "timed out waiting for mirror title {expected:?} (got {:?})",
-                mirror.title()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        core.sessions.terminal_model(&id).unwrap().flush_events();
-    };
-
-    let wait_for_summary_polls = |target: u64| {
-        let wait_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
-        while core.sessions.agy_summary_poll_count() < target {
-            assert!(
-                Instant::now() < wait_deadline,
-                "timed out waiting for summary poll count {target} (got {})",
-                core.sessions.agy_summary_poll_count()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        core.sessions.terminal_model(&id).unwrap().flush_events();
-    };
-
-    let push_and_flush_osc = |bytes: &[u8], expected_mirror_title: &str| {
-        let prev_seq = core.sessions.terminal_output_sequence(&id);
-        fake.push_output(0, bytes);
-        let wait_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
-        while core.sessions.terminal_output_sequence(&id) <= prev_seq
-            || mirror.title() != expected_mirror_title
-        {
-            assert!(
-                Instant::now() < wait_deadline,
-                "timed out waiting for output seq > {prev_seq} and mirror title {expected_mirror_title:?} (got {:?})",
-                mirror.title()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        core.sessions.terminal_model(&id).unwrap().flush_events();
-    };
-
-    let title_state = || {
-        let row = crate::repo::session::get_row(&core.db.get().unwrap(), &id)
-            .unwrap()
-            .unwrap();
-        let entry = crate::ops::session::session_list_recent_direct(&core)
-            .unwrap()
-            .into_iter()
-            .find(|entry| entry.session_id == id)
-            .unwrap();
-        let live = mirror.title();
-        (
-            row.title,
-            row.live_title,
-            live.clone(),
-            entry.preferred_title(Some(&live)),
-        )
-    };
-
-    let written_titles = || -> Vec<Option<String>> {
-        let conn = core.db.get().unwrap();
-        let mut stmt = conn.prepare("SELECT title FROM title_writes").unwrap();
-        stmt.query_map([], |row| row.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
-
-    let format_ts =
-        |dt: chrono::DateTime<chrono::Utc>| dt.format("%Y-%m-%d %H:%M:%S%.6f+00:00").to_string();
-
-    // 1. Capture c1 and adopt its turn-1 summary title.
-    let c1 = uuid::Uuid::new_v4().to_string();
-    let t_turn1 = format_ts(chrono::Utc::now() - chrono::Duration::minutes(20));
-    writer
-        .execute(
-            "INSERT INTO conversation_summaries (conversation_id, title, last_modified_time)
-             VALUES (?1, ?2, ?3)",
-            [&c1, "Turn One Topic", &t_turn1],
-        )
-        .unwrap();
-    append_log(app_data.path(), &id, &created_line(&c1));
-    wait_for_key(&core.db, &id, &c1);
-    wait_for_mirror_title("Turn One Topic");
-
-    // 2. Rename twice via live OSC 2 (A -> B), then rename manually in Runner to C.
-    push_and_flush_osc(b"\x1b]2;Rename A\x07", "Rename A");
-    push_and_flush_osc(b"\x1b]2;Rename B\x07", "Rename B");
-    crate::ops::session::session_rename(&core, &id, Some("Runner C".into())).unwrap();
-    assert_eq!(
-        title_state(),
-        (
-            Some("Runner C".into()),
-            Some("Rename B".into()),
-            "Rename B".into(),
-            Some("Runner C".into()),
-        )
-    );
-
-    // 3. Summary reconciliation rolls back conversation_summaries.db to an older snapshot
-    // (newer than Turn One Topic, but older than the live OSC 2 rename B). Two full poll
-    // cycles must leave Rename B and Runner C intact with zero writes of the stale title.
-    let t_stale = format_ts(chrono::Utc::now() - chrono::Duration::minutes(10));
-    writer
-        .execute(
-            "UPDATE conversation_summaries SET title = ?2, last_modified_time = ?3 WHERE conversation_id = ?1",
-            [&c1, "Stale Rollback A", &t_stale],
-        )
-        .unwrap();
-    let polls_before = core.sessions.agy_summary_poll_count();
-    wait_for_summary_polls(polls_before + 2);
-    assert_eq!(
-        title_state(),
-        (
-            Some("Runner C".into()),
-            Some("Rename B".into()),
-            "Rename B".into(),
-            Some("Runner C".into()),
-        )
-    );
-    assert!(
-        !written_titles()
-            .iter()
-            .any(|title| title.as_deref() == Some("Stale Rollback A")),
-        "stale summary row wrote to sessions.live_title: {:?}",
-        written_titles()
-    );
-
-    // 4. A genuinely newer summary row still updates live_title, TerminalModel, and replaces
-    // the manual Runner title (#1442).
-    let t_newer = format_ts(chrono::Utc::now() + chrono::Duration::minutes(1));
-    writer
-        .execute(
-            "UPDATE conversation_summaries SET title = ?2, last_modified_time = ?3 WHERE conversation_id = ?1",
-            [&c1, "Newer Summary D", &t_newer],
-        )
-        .unwrap();
-    wait_for_mirror_title("Newer Summary D");
-    assert_eq!(
-        title_state(),
-        (
-            None,
-            Some("Newer Summary D".into()),
-            "Newer Summary D".into(),
-            Some("Newer Summary D".into()),
-        )
-    );
-
-    // 5. Switching to an older conversation c2 adopts c2's summary title despite c1's newer
-    // OSC floor and watermark, and then rejects an even older rollback on c2.
-    let c2 = uuid::Uuid::new_v4().to_string();
-    let t_c2 = format_ts(chrono::Utc::now() - chrono::Duration::hours(24));
-    writer
-        .execute(
-            "INSERT INTO conversation_summaries (conversation_id, title, last_modified_time)
-             VALUES (?1, ?2, ?3)",
-            [&c2, "Older C2 Topic", &t_c2],
-        )
-        .unwrap();
-    append_log(app_data.path(), &id, &created_line(&c2));
-    wait_for_key(&core.db, &id, &c2);
-    wait_for_mirror_title("Older C2 Topic");
-    assert_eq!(
-        title_state(),
-        (
-            None,
-            Some("Older C2 Topic".into()),
-            "Older C2 Topic".into(),
-            Some("Older C2 Topic".into()),
-        )
-    );
-
-    let t_c2_stale = format_ts(chrono::Utc::now() - chrono::Duration::hours(48));
-    writer
-        .execute(
-            "UPDATE conversation_summaries SET title = ?2, last_modified_time = ?3 WHERE conversation_id = ?1",
-            [&c2, "Stale C2 Rollback", &t_c2_stale],
-        )
-        .unwrap();
-    let polls_before = core.sessions.agy_summary_poll_count();
-    wait_for_summary_polls(polls_before + 2);
-    assert_eq!(
-        title_state(),
-        (
-            None,
-            Some("Older C2 Topic".into()),
-            "Older C2 Topic".into(),
-            Some("Older C2 Topic".into()),
-        )
-    );
-    assert!(
-        !written_titles()
-            .iter()
-            .any(|title| title.as_deref() == Some("Stale C2 Rollback")),
-        "stale c2 summary row wrote to sessions.live_title: {:?}",
-        written_titles()
-    );
-
-    // 6. Returning to c1 keeps c1's watermark, rejects the rolled-back c1 summary, and
-    // restores c1's last trusted title ("Newer Summary D") once with zero stale writes.
-    let t_c1_rollback = format_ts(chrono::Utc::now() - chrono::Duration::minutes(5));
-    writer
-        .execute(
-            "UPDATE conversation_summaries SET title = ?2, last_modified_time = ?3 WHERE conversation_id = ?1",
-            [&c1, "Stale C1 Return", &t_c1_rollback],
-        )
-        .unwrap();
-    append_log(app_data.path(), &id, &created_line(&c1));
-    wait_for_key(&core.db, &id, &c1);
-    wait_for_mirror_title("Newer Summary D");
-    let polls_before = core.sessions.agy_summary_poll_count();
-    wait_for_summary_polls(polls_before + 2);
-    assert_eq!(
-        title_state(),
-        (
-            None,
-            Some("Newer Summary D".into()),
-            "Newer Summary D".into(),
-            Some("Newer Summary D".into()),
-        )
-    );
-    assert!(
-        !written_titles()
-            .iter()
-            .any(|title| title.as_deref() == Some("Stale C1 Return")),
-        "stale c1 return wrote to sessions.live_title: {:?}",
-        written_titles()
-    );
-
-    // 7. Switching to c3 with an OSC rename protects c3 from an older summary row,
-    // and stopping the session retains that floor through the final post-stop poll.
-    let c3 = uuid::Uuid::new_v4().to_string();
-    append_log(app_data.path(), &id, &created_line(&c3));
-    push_and_flush_osc(b"\x1b]2;Live OSC C3\x07", "Live OSC C3");
-    wait_for_key(&core.db, &id, &c3);
-    let t_c3_stale = format_ts(chrono::Utc::now() - chrono::Duration::minutes(30));
-    writer
-        .execute(
-            "INSERT INTO conversation_summaries (conversation_id, title, last_modified_time)
-             VALUES (?1, ?2, ?3)",
-            [&c3, "Stale C3 Pre-Capture", &t_c3_stale],
-        )
-        .unwrap();
-    let polls_before = core.sessions.agy_summary_poll_count();
-    wait_for_summary_polls(polls_before + 2);
-    assert_eq!(
-        title_state(),
-        (
-            None,
-            Some("Live OSC C3".into()),
-            "Live OSC C3".into(),
-            Some("Live OSC C3".into()),
-        )
-    );
-    assert!(
-        !written_titles()
-            .iter()
-            .any(|title| title.as_deref() == Some("Stale C3 Pre-Capture")),
-        "stale c3 summary row wrote to sessions.live_title: {:?}",
-        written_titles()
-    );
-
-    crate::ops::session::session_rename(&core, &id, Some("Runner Final".into())).unwrap();
-    let t_c3_exit_stale = format_ts(chrono::Utc::now() - chrono::Duration::minutes(5));
-    writer
-        .execute(
-            "UPDATE conversation_summaries SET title = ?2, last_modified_time = ?3 WHERE conversation_id = ?1",
-            [&c3, "Stale C3 On Exit", &t_c3_exit_stale],
-        )
-        .unwrap();
-    let exits_before = core.sessions.agy_capture_exit_count();
-    crate::ops::session::session_stop(&core, &id).unwrap();
     let exit_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
-    while core.sessions.agy_capture_exit_count() < exits_before + 1 {
+    while mgr.agy_capture_exit_count() < exits_before + 1 {
         assert!(
             Instant::now() < exit_deadline,
-            "timed out waiting for agy capture thread final post-stop poll to exit"
+            "opt-out agy capture thread did not exit promptly"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let stopped_row = crate::repo::session::get_row(&core.db.get().unwrap(), &id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(stopped_row.title.as_deref(), Some("Runner Final"));
-    assert_eq!(stopped_row.live_title.as_deref(), Some("Live OSC C3"));
-    assert!(
-        !written_titles()
-            .iter()
-            .any(|title| title.as_deref() == Some("Stale C3 On Exit")),
-        "post-exit stale summary wrote to sessions.live_title: {:?}",
-        written_titles()
-    );
-    core.sessions.drain_terminal_workers();
+
+    // In a fresh home without `conversation_summaries.db`, launching and capturing a key
+    // never creates the database or any SQLite sidecar files.
+    let clean_home = tempfile::tempdir().unwrap();
+    let clean_chat = crate::runtimes::with_conversation_home(clean_home.path(), || {
+        mgr.spawn_direct(
+            &direct_role,
+            DirectLaunch {
+                cwd: Some(project.to_str().unwrap().into()),
+                runtime_direct: true,
+                ..Default::default()
+            },
+            app_data.path(),
+            Arc::clone(&pool),
+            capture(),
+        )
+    })
+    .unwrap();
+    let clean_key = uuid::Uuid::new_v4().to_string();
+    append_log(app_data.path(), &clean_chat.id, &created_line(&clean_key));
+    wait_for_key(&pool, &clean_chat.id, &clean_key);
+    let exits_before = mgr.agy_capture_exit_count();
+    mgr.kill(&clean_chat.id).unwrap();
+    let exit_deadline = Instant::now() + ci_scaled_budget(Duration::from_secs(5));
+    while mgr.agy_capture_exit_count() < exits_before + 1 {
+        assert!(
+            Instant::now() < exit_deadline,
+            "clean-home agy capture thread did not exit promptly"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let clean_agy_dir = clean_home.path().join(".gemini/antigravity-cli");
+    assert!(!clean_agy_dir.join("conversation_summaries.db").exists());
+    assert!(!clean_agy_dir.join("conversation_summaries.db-wal").exists());
+    assert!(!clean_agy_dir.join("conversation_summaries.db-shm").exists());
+
+    mgr.drain_terminal_workers();
 }
 
 #[test]

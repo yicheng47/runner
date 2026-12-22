@@ -451,7 +451,7 @@ pub mod antigravity {
     pub fn catalog() -> Option<RuntimeCatalog> {
         Some(RuntimeCatalog {
             name: Runtime::Antigravity,
-            min_version: Some("1.5.8"),
+            min_version: Some("1.5.28"),
             display_name: Runtime::Antigravity.display_name(),
             command: Runtime::Antigravity.command().unwrap(),
             capabilities: capabilities(),
