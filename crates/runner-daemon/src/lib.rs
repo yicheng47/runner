@@ -79,6 +79,7 @@ pub struct AppCore {
     /// Most recent mission-pane grid measured by the frontend. Backend-only
     /// mission starts use it when their caller cannot provide a size.
     pub mission_roster_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    pub mission_question_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub mission_grid_hint: Arc<Mutex<Option<(u16, u16)>>>,
     /// Cross-window coordination map (impl 0018). Tracks which subject
     /// (mission / direct chat) each window is looking at + when it

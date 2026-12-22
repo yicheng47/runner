@@ -3,7 +3,10 @@ use gpui::{
     div, px, rems, svg, AnyElement, ClipboardItem, CursorStyle, FontWeight, KeyDownEvent,
     MouseButton, SharedString, Window,
 };
-use runner_app::ui::{app_scrollbar_gutter, Button, ButtonVariant, RoleAvatar, Tooltip};
+use runner_app::ui::{
+    app_scrollbar_gutter, Button, ButtonSize, ButtonVariant, RoleAvatar, Tooltip,
+};
+use runner_core::model::QuestionOutcome;
 use runner_core::protocol::model::Event;
 
 use super::*;
@@ -13,6 +16,12 @@ use crate::ui::markdown::{
     FeedSelectionPhase, Position,
 };
 use crate::*;
+
+pub(super) enum QuestionAction {
+    Answer(String),
+    Dismiss,
+    Reopen,
+}
 
 impl MissionWorkspace {
     pub(super) fn session_title_tooltip(
@@ -854,9 +863,9 @@ impl MissionWorkspace {
                 .into_any_element(),
             FeedBlock::MessageGroup { .. } => unreachable!(),
             FeedBlock::Signal(event) => self.render_mission_signal_row(event),
-            FeedBlock::AskCard { event, question_id } => {
-                self.render_mission_ask_card(event, question_id, cx)
-            }
+            FeedBlock::AskCard {
+                event, question_id, ..
+            } => self.render_mission_ask_card(event, question_id, cx),
             FeedBlock::Goal { id, ts, text } => div()
                 .id(SharedString::from(format!("mission-goal-{id}")))
                 .px_4()
@@ -1234,24 +1243,82 @@ impl MissionWorkspace {
             chain,
             time,
         } = question;
-        if !self.remote_supports(&["answer"]) {
+        let outcome = self.resolved_asks.get(&question_id);
+        let pending = outcome.is_none();
+        if !pending || !self.remote_supports(&["answer"]) {
             choices.clear();
         }
         let available = !self.presentation.is_remote()
             || self
                 .remote_summary()
                 .is_some_and(|mission| mission.asks.iter().any(|ask| ask.question == question_id));
-        let resolved = self.resolved_asks.get(&question_id).cloned();
         let pending_choice = self.pending_ask_choices.get(&question_id).cloned();
-        let submitting = self.submitting_asks.contains(&question_id) || !available;
+        let submitting = self.submitting_asks.contains(&question_id)
+            || !self.questions_enabled()
+            || (pending && !available);
         let root = cx.entity();
+        let id = question_id.clone();
+        let header_button = |label, icon| {
+            let label = crate::i18n::text(label);
+            Button::new(
+                SharedString::from(format!("mission-question-action-{question_id}")),
+                label,
+            )
+            .aria_label(label)
+            .icon(icon)
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+        };
+        let action = match outcome {
+            None if self.remote_supports(&["dismissQuestion"]) => Some(
+                header_button("mission.question_dismiss", "close.svg")
+                    .disabled(submitting)
+                    .tooltip(crate::i18n::text("mission.question_dismiss_hint"))
+                    .on_press(move |_, cx| {
+                        root.update(cx, |this, cx| {
+                            this.submit_question(id.clone(), QuestionAction::Dismiss, cx)
+                        })
+                    }),
+            ),
+            Some(QuestionOutcome::Dismissed) if self.remote_supports(&["reopenQuestion"]) => Some(
+                header_button("mission.question_reopen", "undo-2.svg")
+                    .disabled(submitting)
+                    .on_press(move |_, cx| {
+                        root.update(cx, |this, cx| {
+                            this.submit_question(id.clone(), QuestionAction::Reopen, cx)
+                        })
+                    }),
+            ),
+            Some(QuestionOutcome::Replaced { replacement, .. }) => {
+                let target = replacement.clone();
+                Some(
+                    header_button("mission.question_view", "arrow-down.svg").on_press(
+                        move |_, cx| {
+                            root.update(cx, |this, cx| this.scroll_to_question(&target, cx))
+                        },
+                    ),
+                )
+            }
+            _ => None,
+        }
+        .map(|button| {
+            let focus = self
+                .question_focus
+                .borrow_mut()
+                .entry(question_id.clone())
+                .or_insert_with(|| cx.focus_handle())
+                .clone();
+            div()
+                .flex_none()
+                .ml_auto()
+                .child(button.focus_handle(focus))
+        });
         let mut buttons = div().mt_3().flex().flex_col().gap_1();
         for (index, choice) in choices.into_iter().enumerate() {
-            let action_root = root.clone();
+            let action_root = cx.entity();
             let action_question = question_id.clone();
             let action_choice = choice.clone();
-            let picked = resolved.as_deref() == Some(choice.as_str())
-                || pending_choice.as_deref() == Some(choice.as_str());
+            let picked = pending_choice.as_deref() == Some(choice.as_str());
             buttons = buttons.child(
                 div()
                     .id(SharedString::from(format!(
@@ -1272,16 +1339,12 @@ impl MissionWorkspace {
                     })
                     .px_3()
                     .py_2()
-                    .cursor(if submitting || resolved.is_some() {
+                    .cursor(if submitting {
                         CursorStyle::OperationNotAllowed
                     } else {
                         CursorStyle::PointingHand
                     })
-                    .opacity(if submitting || resolved.is_some() {
-                        0.6
-                    } else {
-                        1.
-                    })
+                    .opacity(if submitting { 0.6 } else { 1. })
                     .text_size(theme::text_ui())
                     .font_weight(if index == 0 {
                         FontWeight::SEMIBOLD
@@ -1295,7 +1358,7 @@ impl MissionWorkspace {
                     } else {
                         theme::text()
                     })
-                    .when(!submitting && resolved.is_none(), |button| {
+                    .when(!submitting, |button| {
                         button.hover(|button| button.border_color(theme::border_strong()))
                     })
                     .on_click(move |_, _, cx| {
@@ -1310,92 +1373,181 @@ impl MissionWorkspace {
                     .child(choice),
             );
         }
+        let prompt = if prompt.is_empty() {
+            div()
+                .text_color(theme::faint())
+                .child(crate::i18n::text("ui.no_prompt"))
+                .into_any_element()
+        } else {
+            self.render_feed_markdown(&markdown_id, &prompt, cx)
+        };
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .font_family(theme::UI_MONOSPACE_FONT)
+                    .text_size(theme::text_body())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(runner_app::ui::hue_for_seed(&asker).color())
+                    .child(format!("@{asker}")),
+            )
+            .when(pending, |header| {
+                header.child(
+                    div()
+                        .flex_none()
+                        .rounded_sm()
+                        .bg(theme::with_alpha(theme::warning(), 0.1))
+                        .px_1()
+                        .py(rems(2. / 16.))
+                        .text_size(theme::text_micro())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::warning())
+                        .child(crate::i18n::text("ui.needs_your_input")),
+                )
+            })
+            .child(
+                div()
+                    .truncate()
+                    .font_family(theme::UI_MONOSPACE_FONT)
+                    .text_size(theme::text_meta())
+                    .text_color(theme::muted())
+                    .child(chain),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(theme::text_meta())
+                    .text_color(theme::faint())
+                    .children(time),
+            );
+        let body = if let Some(outcome) = outcome {
+            let (state, icon, detail) = match outcome {
+                QuestionOutcome::Answered { choice, note } => (
+                    "mission.question_answered",
+                    "circle-check.svg",
+                    runner_core::model::format_respond_text(choice, note.as_deref()),
+                ),
+                QuestionOutcome::Dismissed => (
+                    "mission.question_dismissed",
+                    "circle-minus.svg",
+                    crate::i18n::tf("mission.question_no_reply", &[("asker", asker.clone())]),
+                ),
+                QuestionOutcome::Withdrawn { reason } => (
+                    "mission.question_withdrawn",
+                    "undo-2.svg",
+                    format!("@{asker} · {reason}"),
+                ),
+                QuestionOutcome::Replaced { reason, .. } => (
+                    "mission.question_replaced",
+                    "arrow-right-left.svg",
+                    format!("@{asker} · {reason}"),
+                ),
+            };
+            header = header.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_sm()
+                    .bg(theme::raised())
+                    .px(rems(6. / 16.))
+                    .py(rems(2. / 16.))
+                    .text_size(theme::text_meta())
+                    .text_color(theme::text())
+                    .child(
+                        svg()
+                            .path(icon)
+                            .size(rems(12. / 16.))
+                            .text_color(theme::muted()),
+                    )
+                    .child(crate::i18n::text(state)),
+            );
+            let answered = matches!(outcome, QuestionOutcome::Answered { .. });
+            let resolution = div()
+                .flex()
+                .items_center()
+                .gap(rems(6. / 16.))
+                .text_size(theme::text_ui())
+                .text_color(if answered {
+                    theme::text()
+                } else {
+                    theme::muted()
+                })
+                .when(answered, |row| {
+                    row.font_weight(FontWeight::MEDIUM).child(
+                        svg()
+                            .flex_none()
+                            .path("check.svg")
+                            .size(rems(13. / 16.))
+                            .text_color(theme::accent()),
+                    )
+                })
+                .child(div().min_w(px(0.)).flex_1().child(detail));
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(5. / 16.))
+                .child(prompt)
+                .child(resolution)
+        } else {
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme::with_alpha(theme::warning(), 0.6))
+                .bg(theme::with_alpha(theme::warning(), 0.1))
+                .p_4()
+                .child(prompt)
+                .child(buttons)
+        };
         div()
             .id(SharedString::from(format!("mission-ask-{question_id}")))
             .px_4()
             .flex()
             .items_start()
             .gap_3()
-            .child(RoleAvatar::new(asker.clone(), 35.))
+            .child(RoleAvatar::new(asker, 35.))
             .child(
                 div()
                     .min_w(px(0.))
                     .flex_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(theme::UI_MONOSPACE_FONT)
-                                    .text_size(theme::text_body())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(runner_app::ui::hue_for_seed(&asker).color())
-                                    .child(format!("@{asker}")),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .rounded_sm()
-                                    .bg(theme::with_alpha(theme::warning(), 0.1))
-                                    .px_1()
-                                    .py(rems(2. / 16.))
-                                    .text_size(theme::text_micro())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::warning())
-                                    .child(crate::i18n::text("ui.needs_your_input")),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(theme::UI_MONOSPACE_FONT)
-                                    .text_size(theme::text_meta())
-                                    .text_color(theme::muted())
-                                    .child(chain),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(theme::text_meta())
-                                    .text_color(theme::faint())
-                                    .children(time),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt_1()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(theme::with_alpha(theme::warning(), 0.6))
-                            .bg(theme::with_alpha(theme::warning(), 0.1))
-                            .p_4()
-                            .text_size(theme::text_body())
-                            .text_color(theme::text())
-                            .child(if prompt.is_empty() {
-                                div()
-                                    .text_size(theme::text_body())
-                                    .text_color(theme::faint())
-                                    .child(crate::i18n::text("ui.no_prompt"))
-                                    .into_any_element()
-                            } else {
-                                self.render_feed_markdown(&markdown_id, &prompt, cx)
-                            })
-                            .child(buttons)
-                            .children(resolved.map(|choice| {
-                                div()
-                                    .mt_1()
-                                    .text_size(theme::text_meta())
-                                    .text_color(theme::faint())
-                                    .child(crate::i18n::tf(
-                                        "format.answered",
-                                        &[("choice", (choice).to_string())],
-                                    ))
-                            })),
-                    ),
+                    .flex()
+                    .flex_col()
+                    .gap(rems(5. / 16.))
+                    .text_size(theme::text_body())
+                    .text_color(theme::text())
+                    .child(header.children(action))
+                    .child(body),
             )
             .into_any_element()
+    }
+
+    fn scroll_to_question(&self, target: &str, cx: &mut Context<Self>) {
+        let index = self.feed_blocks.iter().position(|block| match block {
+            FeedBlock::AskCard { question_id, .. } => question_id == target,
+            FeedBlock::PendingAsk(ask) => ask.id == target,
+            _ => false,
+        });
+        if let Some(index) = index {
+            self.feed_list.scroll_to(gpui::ListOffset {
+                item_ix: self.feed_block_starts[index],
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
+    }
+
+    fn questions_enabled(&self) -> bool {
+        mission_slot_actions_available(
+            self.mission_view().map(|mission| mission.status),
+            self.archived(),
+            self.secondary,
+        )
     }
 
     pub(super) fn answer_mission_question(
@@ -1404,27 +1556,48 @@ impl MissionWorkspace {
         choice: String,
         cx: &mut Context<Self>,
     ) {
-        if !self.remote_supports(&["answer"])
-            || (self.client.is_remote()
-                && !self.remote_summary().is_some_and(|mission| {
-                    mission.asks.iter().any(|ask| ask.question == question_id)
-                }))
-        {
-            return;
-        }
+        self.submit_question(question_id, QuestionAction::Answer(choice), cx)
+    }
+
+    pub(super) fn submit_question(
+        &mut self,
+        question_id: String,
+        action: QuestionAction,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mission_id) = self.mission_id.clone() else {
             return;
         };
-        if self.secondary_state(cx).secondary {
-            return;
-        }
-        if self.resolved_asks.contains_key(&question_id)
+        let (feature, label) = match &action {
+            QuestionAction::Answer(_) => ("answer", "action.answer"),
+            QuestionAction::Dismiss => ("dismissQuestion", "action.dismiss_question"),
+            QuestionAction::Reopen => ("reopenQuestion", "action.reopen_question"),
+        };
+        let valid = match action {
+            QuestionAction::Reopen => matches!(
+                self.resolved_asks.get(&question_id),
+                Some(QuestionOutcome::Dismissed)
+            ),
+            _ => {
+                !self.resolved_asks.contains_key(&question_id)
+                    && (!self.client.is_remote()
+                        || self.remote_summary().is_some_and(|mission| {
+                            mission.asks.iter().any(|ask| ask.question == question_id)
+                        }))
+            }
+        };
+        if !valid
+            || !self.questions_enabled()
+            || !self.remote_supports(&[feature])
+            || self.secondary_state(cx).secondary
             || !self.submitting_asks.insert(question_id.clone())
         {
             return;
         }
-        self.pending_ask_choices
-            .insert(question_id.clone(), choice.clone());
+        if let QuestionAction::Answer(choice) = &action {
+            self.pending_ask_choices
+                .insert(question_id.clone(), choice.clone());
+        }
         self.invalidate_feed_ask(&question_id);
         cx.notify();
         let core = self.client.clone();
@@ -1432,8 +1605,16 @@ impl MissionWorkspace {
         let generation = self.generation;
         let post_question = question_id.clone();
         let task = cx.background_spawn(async move {
-            core.answer(mission_id, post_question, choice)
-                .map_err(|error| error.to_string())
+            match action {
+                QuestionAction::Answer(choice) => core.answer(mission_id, post_question, choice),
+                QuestionAction::Dismiss => {
+                    core.set_question_dismissed(mission_id, post_question, true)
+                }
+                QuestionAction::Reopen => {
+                    core.set_question_dismissed(mission_id, post_question, false)
+                }
+            }
+            .map_err(|error| error.to_string())
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
@@ -1445,10 +1626,12 @@ impl MissionWorkspace {
                 this.invalidate_feed_ask(&question_id);
                 if let Err(error) = result {
                     this.pending_ask_choices.remove(&question_id);
-                    this.report_error(
-                        action_failure(crate::i18n::message("action.answer"), error),
-                        cx,
-                    );
+                    if let Some(feed) = this.presentation.feed() {
+                        feed.update(cx, |feed, cx| feed.refresh(cx));
+                    } else {
+                        this.resync_mission_events(cx);
+                    }
+                    this.report_error(action_failure(crate::i18n::message(label), error), cx);
                 }
                 cx.notify();
             });

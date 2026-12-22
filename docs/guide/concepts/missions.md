@@ -20,6 +20,10 @@ You can see the goal in Mission Info and just below **Mission started** in the f
 
 Answer a question through its feed card. The feed shows the selected choice and any note. If you resume a session from before the switch to `ask` events, have the member repeat any outstanding question with `runner ask`. For an ordinary follow-up, use the message composer. Type `@` at the start and pick a member to add a recipient chip; repeat to choose several. Click a chip to remove it, or press Backspace in an empty draft to remove the last chip. With no chips or leading mentions, the message broadcasts to the crew. Only its recipients receive inbox notifications. Mentions inside the text remain text. You can also [use the CLI](../guides/drive-runner-from-agents.md) to read the feed, send a message or answer a pending question.
 
+If a question no longer applies, choose **Dismiss** in its header. This clears that request for attention without replying, granting permission or stopping work. Choose **Reopen** to restore the original choices. Other pending questions or member approvals still keep the mission in **Needs you**.
+
+Resolved questions stay in place as compact rows. An answered row shows your choice and note. When a member withdraws or replaces a question, the row shows why. Choose **View new question** to jump to its replacement. Your answer applies only to the question you answer.
+
 In a local mission, paste a screenshot into the composer, drop files on the Feed or choose **Attach files**. On macOS and Windows you can also paste copied files. On Linux, use the picker or drag files. Wayland supports pasted images, while X11 supplies clipboard text. A path pasted as text stays text.
 
 Review the tray and remove anything you don’t want to share. Send up to eight items together, with or without a message. Each image can be up to 10 MiB. If a file becomes unavailable before you send, the whole draft stays in place for you to fix and retry. Anyone who can read the local Feed can see the attachments and paths, even on a directed message.

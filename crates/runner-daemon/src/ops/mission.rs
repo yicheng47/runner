@@ -523,10 +523,19 @@ pub async fn mission_signal_impl(
         input.from.as_deref(),
         SignalKind::from_name(&input.signal_type),
     ) {
-        (Some(handle), Some(SignalKind::Ask)) if !is_reserved_signal_sender(handle) => {
-            SignalKind::Ask
+        (Some(handle), Some(kind @ (SignalKind::Ask | SignalKind::WithdrawQuestion)))
+            if !is_reserved_signal_sender(handle) =>
+        {
+            kind
         }
-        (None, Some(SignalKind::Respond)) => SignalKind::Respond,
+        (
+            None,
+            Some(
+                kind @ (SignalKind::Respond
+                | SignalKind::DismissQuestion
+                | SignalKind::ReopenQuestion),
+            ),
+        ) => kind,
         _ => {
             return Err(Error::msg(format!(
                 "signal_type {:?} is not allowed for this sender",
@@ -534,6 +543,19 @@ pub async fn mission_signal_impl(
             )))
         }
     };
+    let roster_lock = input
+        .from
+        .as_ref()
+        .map(|_| roles::mission_lock(state, &input.mission_id));
+    let _roster = roster_lock.as_ref().map(|lock| lock.lock().unwrap());
+    let lock = state
+        .mission_question_locks
+        .lock()
+        .unwrap()
+        .entry(input.mission_id.clone())
+        .or_default()
+        .clone();
+    let _guard = lock.lock().unwrap();
     let (mission, roster) = {
         let conn = state.db.get()?;
         let mission = get(&conn, &input.mission_id)?;
@@ -545,7 +567,7 @@ pub async fn mission_signal_impl(
             return Err(Error::msg(format!("@{from} is not in the mission roster")));
         }
     }
-    if !matches!(mission.status, MissionStatus::Running) {
+    if mission.status != MissionStatus::Running || mission.archived_at.is_some() {
         return Err(Error::msg(format!(
             "mission {} is not running (status = {:?}); cannot post signals",
             mission.id, mission.status
@@ -556,46 +578,43 @@ pub async fn mission_signal_impl(
     let mission_dir =
         event_log::mission_dir(&state.app_data_dir, mission.crew_id.as_deref(), &mission.id);
     let log = EventLog::open(&mission_dir)?;
+    let (entries, _) = log.read_from_lossy(0)?;
+    let questions = crate::router::questions_from_log(
+        &entries,
+        roster.into_iter().map(|member| member.slot.slot_handle),
+    );
+    let from = input.from.unwrap_or_else(|| "human".into());
+    if let Err(error) = questions.validate(kind, &from, &payload) {
+        if matches!(kind, SignalKind::Respond | SignalKind::DismissQuestion) {
+            if let Some(id) = payload["question_id"].as_str().filter(|s| !s.is_empty()) {
+                let ids = questions.pending_ids().collect::<Vec<_>>();
+                return Err(Error::msg(if ids.is_empty() {
+                    format!("{id} is not a pending question; the mission has none pending")
+                } else {
+                    format!(
+                        "{id} is not a pending question; pending question IDs: {}",
+                        ids.join(", ")
+                    )
+                }));
+            }
+        }
+        return Err(Error::msg(format!("{}: {error}", kind.as_str())));
+    }
     if kind == SignalKind::Respond {
-        let question_id = payload["question_id"]
-            .as_str()
-            .ok_or_else(|| Error::msg("respond requires payload.question_id"))?;
-        resolve_pending_question(
-            &log,
-            roster.into_iter().map(|member| member.slot.slot_handle),
-            question_id,
-        )?;
         payload["delivery"] = "inbox".into();
+    }
+    if kind == SignalKind::WithdrawQuestion
+        || (kind == SignalKind::Ask && payload.get("replaces").is_some())
+    {
+        payload["reason"] = payload["reason"].as_str().unwrap().trim().into();
     }
     Ok(log.append(EventDraft::signal(
         mission.crew_id.as_deref(),
         mission.id,
-        input.from.unwrap_or_else(|| "human".into()),
+        from,
         kind,
         payload,
     ))?)
-}
-
-fn resolve_pending_question(
-    log: &EventLog,
-    roster: impl IntoIterator<Item = String>,
-    question_id: &str,
-) -> Result<()> {
-    let (entries, _) = log.read_from_lossy(0)?;
-    let pending = crate::router::pending_asks(&entries, roster);
-    if pending.contains_key(question_id) {
-        return Ok(());
-    }
-    let mut ids = pending.into_keys().collect::<Vec<_>>();
-    ids.sort();
-    Err(Error::msg(if ids.is_empty() {
-        format!("{question_id} is not a pending question; the mission has none pending")
-    } else {
-        format!(
-            "{question_id} is not a pending question; pending question IDs: {}",
-            ids.join(", ")
-        )
-    }))
 }
 
 fn prepare_post_message(
@@ -1798,7 +1817,9 @@ fn count_pending_asks_from_log(mission_dir: &Path) -> usize {
         .into_iter()
         .flat_map(|roster| roster.slots)
         .map(|slot| slot.handle);
-    crate::router::pending_asks(&entries, handles).len()
+    crate::router::questions_from_log(&entries, handles)
+        .pending_ids()
+        .count()
 }
 
 fn latest_session_statuses_from_log(
@@ -1942,11 +1963,8 @@ fn summaries(state: &AppCore, missions: Vec<Mission>) -> Result<Vec<MissionSumma
         } else {
             None
         };
-        let phase = state.reports.phase(&m.id).unwrap_or_else(|| {
-            report::derive(
-                &report::phase_input(state, &m, &sessions, &statuses, pending_ask_count),
-                None,
-            )
+        let phase = state.reports.snapshot_phase(&m.id, pending_ask_count, || {
+            report::phase_input(state, &m, &sessions, &statuses, pending_ask_count)
         });
         let session_statuses = sessions
             .into_iter()

@@ -322,8 +322,10 @@ pub(super) fn write_follow_events(
             seen.insert(key)
         });
     }
-    output::write_feed_events(&filtered.value, json, quiet, writer).map_err(|error| CliError {
-        code: 1,
-        message: format!("runner mission feed: write failed: {error}"),
+    output::write_feed_events(&filtered.value, filter.all, json, quiet, writer).map_err(|error| {
+        CliError {
+            code: 1,
+            message: format!("runner mission feed: write failed: {error}"),
+        }
     })
 }

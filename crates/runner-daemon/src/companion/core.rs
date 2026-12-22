@@ -2129,6 +2129,118 @@ mod tests {
     }
 
     #[test]
+    fn question_pages_and_live_updates_share_host_validation() {
+        use runner_core::{EventDraft, EventLog};
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+        let dir = seed_cached_mission_fixture(&core, "m", "c", "agent");
+        let log = EventLog::open(&dir).unwrap();
+        let host = DaemonCore::new(Arc::downgrade(&core));
+        let signal = |from: &str, kind: &str, payload| {
+            log.append(EventDraft::signal(Some("c"), "m", from, kind, payload))
+                .unwrap()
+                .id
+        };
+        let page = |before| {
+            host.feed_page(FeedRequest {
+                id: 1,
+                mission: "m".into(),
+                limit: 1,
+                before,
+            })
+            .unwrap()
+        };
+        let a = signal(
+            "coder",
+            "ask",
+            json!({"prompt":"Go?", "reason":"unrelated"}),
+        );
+        let cursor = log.size().unwrap();
+        let dismiss = || {
+            host.action(ActionRequest::DismissQuestion {
+                id: 2,
+                mission: "m".into(),
+                question: a.clone(),
+            })
+        };
+        dismiss().unwrap();
+        assert!(dismiss().is_err());
+        assert!(host
+            .answer_question(AnswerRequest {
+                id: 3,
+                mission: "m".into(),
+                question: a.clone(),
+                text: "yes".into()
+            })
+            .is_err());
+        let newest = page(None);
+        assert!(
+            matches!(&newest.entries[0].content, FeedContent::QuestionUpdate {
+                question, status: QuestionUpdateStatus::Dismissed,
+                asker: Some(asker), prompt: Some(prompt), ..
+            } if question == &a && asker == "coder" && prompt == "Go?")
+        );
+        assert_eq!(host.updates("m", cursor).unwrap().entries, newest.entries);
+        assert!(matches!(
+            page(newest.before).entries[0].content,
+            FeedContent::Ask {
+                reason: None,
+                outcome: Some(QuestionOutcome::Dismissed),
+                ..
+            }
+        ));
+        host.action(ActionRequest::ReopenQuestion {
+            id: 4,
+            mission: "m".into(),
+            question: a.clone(),
+        })
+        .unwrap();
+        let b = signal(
+            "coder",
+            "ask",
+            json!({"prompt":"Other?","replaces":a,"reason":" new "}),
+        );
+        let offset = log.size().unwrap();
+        for (from, kind) in [
+            ("human", "respond"),
+            ("human", "dismiss_question"),
+            ("human", "reopen_question"),
+            ("coder", "withdraw_question"),
+            ("coder", "ask"),
+        ] {
+            signal(
+                from,
+                kind,
+                json!({"question_id":a,"replaces":a,"reason":"late"}),
+            );
+        }
+        let rejected = host.updates("m", offset).unwrap();
+        assert_eq!(rejected.entries.len(), 5);
+        assert!(rejected
+            .entries
+            .iter()
+            .all(|entry| matches!(entry.content, FeedContent::Signal { .. })));
+        signal(
+            "coder",
+            "withdraw_question",
+            json!({"question_id":b,"reason":" done "}),
+        );
+        let all = host.updates("m", 0).unwrap().entries;
+        assert!(
+            matches!(&all.iter().find(|r| r.id == a).unwrap().content, FeedContent::Ask {
+                outcome: Some(QuestionOutcome::Replaced { replacement, reason }), ..
+            } if replacement == &b && reason == "new")
+        );
+        assert!(
+            matches!(&all.iter().find(|r| r.id == b).unwrap().content, FeedContent::Ask {
+                replaces: Some(old), reason: Some(reason),
+                outcome: Some(QuestionOutcome::Withdrawn { reason: why }), ..
+            } if old == &a && reason == "new" && why == "done")
+        );
+    }
+
+    #[test]
     fn feed_goal_cost_includes_escaping_and_preserves_paging_progress() {
         use runner_core::{EventDraft, EventLog};
         let temp = tempfile::tempdir().unwrap();

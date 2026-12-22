@@ -1433,6 +1433,25 @@ impl MissionWorkspace {
         let can_drop = can_compose && !paused && !self.composer.posting && has_members;
         div()
             .debug_selector(|| "MISSION_FEED".into())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key != "tab"
+                    || modifiers.control
+                    || modifiers.platform
+                    || modifiers.alt
+                    || modifiers.function
+                    || this.composer_input.read(cx).is_composing()
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                if modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.notify();
+            }))
             .absolute()
             .inset_0()
             .flex()

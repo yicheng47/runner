@@ -65,6 +65,7 @@ pub struct Button {
     disabled: bool,
     loading: bool,
     focus_handle: Option<FocusHandle>,
+    aria_label: Option<SharedString>,
     tooltip: Option<SharedString>,
     debug_selector: Option<SharedString>,
     on_press: Option<PressHandler>,
@@ -86,6 +87,7 @@ impl Button {
             disabled: false,
             loading: false,
             focus_handle: None,
+            aria_label: None,
             tooltip: None,
             debug_selector: None,
             on_press: None,
@@ -147,6 +149,11 @@ impl Button {
 
     pub fn focus_handle(mut self, focus_handle: FocusHandle) -> Self {
         self.focus_handle = Some(focus_handle);
+        self
+    }
+
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
         self
     }
 
@@ -217,6 +224,25 @@ impl RenderOnce for Button {
                 button.debug_selector(|| selector.to_string())
             })
             .id(self.id)
+            .when_some(self.aria_label, |button, label| {
+                let button = button
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .when_some(self.tooltip.clone(), |button, text| {
+                        button.aria_description(text)
+                    });
+                if !inactive {
+                    if let Some(press) = self.on_press.clone() {
+                        return button.on_a11y_action(
+                            gpui::AccessibleAction::Click,
+                            move |_, window, cx| {
+                                press(window, cx);
+                            },
+                        );
+                    }
+                }
+                button
+            })
             .when_some(self.focus_handle, |button, handle| {
                 button.track_focus(&handle.tab_stop(!inactive))
             })

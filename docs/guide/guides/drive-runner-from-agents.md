@@ -80,6 +80,22 @@ Add `--note <text>`, or `--note-file <path>` (`-` reads stdin), when an answer n
 
 Members use `runner msg post --to reviewer "Ready for review"`, `runner msg read` and `runner ask "Proceed?" --choices "yes,no"` in their own mission. Cross-mission writes are refused. After compaction, `runner mission show` recovers the goal. When resuming a session from before the switch to `ask` events, repeat outstanding questions with `runner ask`. Outside a mission, `runner msg post --mission <mission-id>` speaks as the person unless you supply `--as`. `runner ask --mission <mission-id> --as <handle> "Proceed?"` returns the question ID. Use only a handle you hold.
 
+A linked chat should dismiss or reopen a question only at your request. Run these commands outside the mission. Both exit with code 2 inside a mission, and neither sends a reply. Find dismissed IDs under `DISMISSED QUESTIONS` in `mission show` or in `dismissed_asks` in JSON.
+
+```sh
+runner mission dismiss-question <mission-id> <ask-id>
+runner mission reopen-question <mission-id> <ask-id>
+```
+
+`runner ask` prints the posted question ID. Use `-q` for the ID alone or `--json` for the full event. Only the asker can retire their pending question. Choose one of these commands and supply a reason. A replacement gets its own ID.
+
+```sh
+runner ask --withdraw <ask-id> --reason "The test finished."
+runner ask "Which build?" --choices "Debug,Release" --replaces <ask-id> --reason "Both builds are ready."
+```
+
+Inside the mission, Runner uses the member’s handle and refuses `--as` or another mission. Outside it, include `--mission <mission-id> --as <handle>`. Only an explicit answer conveys a decision.
+
 Plain feed output and `--watch` hide routine status events, read receipts and inbox copies of answers, even with `--from`. Use `--all` to include them or `--types message` to see all messages. Unfiltered one-shot `--json` returns raw events. `--watch --json` keeps the default filtering and emits separate `payload.choice`, `payload.note` and `next_offset` fields.
 
 To share evidence with a local mission, repeat `--image` and `--file` in the order you want the items to appear. These examples run inside the mission.

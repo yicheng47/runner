@@ -21,7 +21,7 @@ use crate::{
 
 use super::roster;
 
-fn mission_lock(state: &AppCore, mission_id: &str) -> Arc<Mutex<()>> {
+pub(super) fn mission_lock(state: &AppCore, mission_id: &str) -> Arc<Mutex<()>> {
     state
         .mission_roster_locks
         .lock()

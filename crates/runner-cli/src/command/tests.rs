@@ -1452,8 +1452,114 @@ fn mission_start_requires_an_explicit_title_with_or_without_a_crew_or_goal() {
 }
 
 #[test]
+fn question_action_usage_is_checked_before_connecting() {
+    let context = BusContext::Mission(MissionEnv {
+        crew_id: None,
+        mission_id: "mine".into(),
+        handle: "qa".into(),
+        event_log: "events.ndjson".into(),
+    });
+    for argv in [
+        vec!["mission", "dismiss-question", "mine", "a"],
+        vec!["mission", "reopen-question", "mine", "a"],
+        vec!["ask", "--withdraw", "a", "--reason", " "],
+        vec!["ask", "--withdraw", "a", "--reason", "x", "--as", "lead"],
+        vec![
+            "ask",
+            "B",
+            "--replaces",
+            "a",
+            "--reason",
+            "x",
+            "--mission",
+            "other",
+        ],
+        vec![
+            "ask",
+            "B",
+            "--replaces",
+            "a",
+            "--reason",
+            "x",
+            "--as",
+            "lead",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(std::iter::once("runner").chain(argv)).unwrap();
+        assert_eq!(validate_remote(&cli, &context).unwrap_err().code, 2);
+    }
+    for (mission, from, allowed) in [
+        ("mine", None, false),
+        ("other", Some("qa"), false),
+        ("mine", Some("lead"), false),
+        ("mine", Some("qa"), true),
+    ] {
+        let args = json!({
+            "mission_id": mission,
+            "from": from,
+            "signal_type": if from.is_none() { "dismiss_question" } else { "withdraw_question" },
+            "payload": {"question_id":"a","reason":"done"}
+        })
+        .to_string();
+        let cli = Cli::try_parse_from(["runner", "call", "mission_signal", &args]).unwrap();
+        assert_eq!(validate_remote(&cli, &context).is_ok(), allowed);
+    }
+    for flags in [
+        vec!["A"],
+        vec!["--human", "A"],
+        vec!["--choices", "yes"],
+        vec!["--replaces", "a"],
+    ] {
+        assert!(Cli::try_parse_from(
+            ["runner", "ask", "--withdraw", "a", "--reason", "done"]
+                .into_iter()
+                .chain(flags)
+        )
+        .is_err());
+    }
+}
+
+#[tokio::test]
+async fn in_mission_retirement_uses_the_daemon_and_caller_identity() {
+    let context = BusContext::Mission(MissionEnv {
+        crew_id: None,
+        mission_id: "mine".into(),
+        handle: "qa".into(),
+        event_log: "events.ndjson".into(),
+    });
+    for (args, kind) in [
+        (vec!["--withdraw", "a"], "withdraw_question"),
+        (vec!["B", "--replaces", "a"], "ask"),
+    ] {
+        let cli = Cli::try_parse_from(
+            ["runner", "ask", "--reason", " done "]
+                .into_iter()
+                .chain(args),
+        )
+        .unwrap();
+        assert_eq!(run_local(&cli, &context), None);
+        validate_remote(&cli, &context).unwrap();
+        let client = RecordingClient::default();
+        let Command::Ask(args) = &cli.command else {
+            unreachable!()
+        };
+        run_ask(&client, args, &context).await.unwrap();
+        let calls = client.calls.lock().unwrap();
+        let (name, input) = &calls[0];
+        assert_eq!(name, "mission_signal");
+        assert_eq!(input["mission_id"], "mine");
+        assert_eq!(input["from"], "qa");
+        assert_eq!(input["signal_type"], kind);
+        assert_eq!(input["payload"]["reason"], "done");
+    }
+}
+
+#[test]
 fn ask_shorthand_and_human_alias_ask_the_person() {
     let lead = AskArgs {
+        withdraw: None,
+        replaces: None,
+        reason: None,
         question: Some("Ship?".into()),
         human: None,
         choices: None,
@@ -1465,6 +1571,9 @@ fn ask_shorthand_and_human_alias_ask_the_person() {
         json!({"prompt":"Ship?", "choices":[]})
     );
     let human = AskArgs {
+        withdraw: None,
+        replaces: None,
+        reason: None,
         question: None,
         human: Some("Ship?".into()),
         choices: Some("yes, no".into()),

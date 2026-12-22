@@ -1573,7 +1573,9 @@ fn ask_creates_a_card_and_routes_its_response_to_the_recorded_asker() {
     assert_eq!(card.signal_kind(), Some(SignalKind::Ask));
     assert_eq!(f.router.pending_ask_count(), 1);
     assert_eq!(
-        f.router.state.lock().unwrap().pending_asks[&card.id].asker,
+        f.router.state.lock().unwrap().questions.by_id[&card.id]
+            .ask
+            .from,
         "worker"
     );
     let response = f.signal(
@@ -2186,9 +2188,9 @@ fn live_and_reconstructed_asks_follow_membership_at_the_cursor() {
             f.router.reconstruct_from_log().unwrap();
         }
         let state = f.router.state.lock().unwrap();
-        assert_eq!(state.pending_asks.len(), 2);
-        assert_eq!(state.pending_asks[&ask.id].asker, "worker");
-        assert_eq!(state.pending_asks[&joined.id].asker, "new");
+        assert_eq!(state.questions.pending_ids().count(), 2);
+        assert_eq!(state.questions.by_id[&ask.id].ask.from, "worker");
+        assert_eq!(state.questions.by_id[&joined.id].ask.from, "new");
     }
     let entries = f.router.log.read_from(0).unwrap();
     assert_eq!(
@@ -2201,7 +2203,7 @@ fn live_and_reconstructed_asks_follow_membership_at_the_cursor() {
     assert!(entries
         .iter()
         .all(|row| row.event.kind != EventKind::Message));
-    assert_eq!(pending_asks(&entries, []).len(), 2);
+    assert_eq!(questions_from_log(&entries, []).pending_ids().count(), 2);
 }
 
 #[test]
@@ -2348,6 +2350,70 @@ fn an_answer_without_a_usable_note_keeps_todays_text() {
             );
         }
     }
+}
+
+#[test]
+fn question_lifecycle_matches_live_and_replay_after_removal() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let a = f.signal("worker", "ask", json!({"prompt":"A"}));
+    let b = f.signal(
+        "worker",
+        "ask",
+        json!({"prompt":"B","replaces":a.id,"reason":"better"}),
+    );
+    let c = f.signal("worker", "ask", json!({"prompt":"C"}));
+    f.signal(
+        "worker",
+        "withdraw_question",
+        json!({"question_id":c.id,"reason":"done"}),
+    );
+    f.signal("human", "role_removed", json!({"handle":"worker"}));
+    for kind in ["ask", "withdraw_question"] {
+        f.signal(
+            "worker",
+            kind,
+            json!({"replaces":b.id,"question_id":b.id,"reason":"late"}),
+        );
+    }
+    f.signal(
+        "human",
+        "respond",
+        json!({"question_id":a.id,"choice":"no","delivery":"inbox"}),
+    );
+    let check = |expected: &[&str]| {
+        for replay in [false, true] {
+            if replay {
+                f.router.reconstruct_from_log().unwrap();
+            }
+            let state = f.router.state.lock().unwrap();
+            assert_eq!(state.questions.pending_ids().collect::<Vec<_>>(), expected);
+        }
+    };
+    check(&[&b.id]);
+    f.signal("human", "dismiss_question", json!({"question_id":b.id}));
+    f.signal(
+        "human",
+        "respond",
+        json!({"question_id":b.id,"choice":"no","delivery":"inbox"}),
+    );
+    check(&[]);
+    f.signal("human", "reopen_question", json!({"question_id":b.id}));
+    check(&[&b.id]);
+    f.signal(
+        "human",
+        "respond",
+        json!({"question_id":b.id,"choice":"yes","delivery":"inbox"}),
+    );
+    check(&[]);
+    let entries = f.router.log.read_from(0).unwrap();
+    let messages = entries
+        .iter()
+        .filter(|row| row.event.kind == EventKind::Message)
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].event.payload["question_id"], b.id);
+    assert_eq!(messages[0].event.payload["text"], r#"Answer to "B": yes"#);
 }
 
 #[test]

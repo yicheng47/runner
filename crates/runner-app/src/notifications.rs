@@ -466,7 +466,7 @@ struct NotificationController {
     posted: BTreeMap<String, Posted>,
     next_dismissal: u64,
     pending_dismissals: BTreeMap<u64, Shared<Task<()>>>,
-    checking_questions: BTreeMap<String, String>,
+    checking_questions: BTreeMap<String, (String, String)>,
     pending_questions: BTreeMap<String, Event>,
     permission: Permission,
     permission_refresh_in_flight: bool,
@@ -745,7 +745,7 @@ impl NotificationController {
             self.pending_questions.clear();
             self.checking_questions.clear();
         } else {
-            self.checking_questions.retain(|_, mission| {
+            self.checking_questions.retain(|_, (mission, _)| {
                 store
                     .missions
                     .iter()
@@ -766,94 +766,141 @@ impl NotificationController {
         }
     }
 
+    fn clear_question(&mut self, mission_id: &str, id: &str, cx: &mut Context<Self>) {
+        self.pending_questions.retain(|_, event| {
+            event.mission_id != mission_id
+                || (event.id != id && event.payload["question_id"].as_str() != Some(id))
+        });
+        if self
+            .checking_questions
+            .get(id)
+            .is_some_and(|(mission, _)| mission == mission_id)
+        {
+            self.checking_questions.remove(id);
+        }
+        let tag = format!("question:{id}");
+        if self.posted.get(&tag).is_some_and(|posted| {
+            matches!(&posted.target, Target::Question { mission } if mission == mission_id)
+        }) {
+            self.posted.remove(&tag);
+            self.dismiss(&tag, cx);
+        }
+    }
+
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
-        match event.signal_kind() {
-            Some(SignalKind::Respond) if event.from == "human" => {
-                if let Some(id) = event.payload["question_id"].as_str() {
-                    self.pending_questions.remove(id);
-                    self.checking_questions.remove(id);
-                    let tag = format!("question:{id}");
-                    if self.posted.remove(&tag).is_some() {
-                        self.dismiss(&tag, cx);
-                    }
+        let target = event.payload["question_id"].as_str();
+        let (id, retired) = match event.signal_kind() {
+            Some(SignalKind::Respond | SignalKind::DismissQuestion) if event.from == "human" => {
+                if let Some(id) = target {
+                    self.clear_question(&event.mission_id, id, cx);
                 }
+                return;
             }
+            Some(SignalKind::ReopenQuestion) if event.from == "human" => (target, None),
             Some(SignalKind::Ask)
                 if !runner_core::model::is_reserved_signal_sender(&event.from) =>
             {
-                if visible(cx).app_active {
+                (Some(event.id.as_str()), event.payload["replaces"].as_str())
+            }
+            Some(SignalKind::WithdrawQuestion)
+                if !runner_core::model::is_reserved_signal_sender(&event.from) =>
+            {
+                (Some(event.id.as_str()), target)
+            }
+            _ => return,
+        };
+        let Some(id) = id.map(str::to_owned) else {
+            return;
+        };
+        let retired = retired.map(str::to_owned);
+        // Foreground events can retire an earlier notification even outside the Feed.
+        let notify =
+            !visible(cx).app_active && event.signal_kind() != Some(SignalKind::WithdrawQuestion);
+        if !notify && retired.is_none() {
+            return;
+        }
+        let store = self.store.read(cx);
+        if !Reason::Question.enabled(&store.settings.notifications, true) {
+            return;
+        }
+        let Some(mission) = store
+            .missions
+            .iter()
+            .find(|row| row.mission.id == event.mission_id)
+        else {
+            if notify {
+                self.pending_questions.insert(event.id.clone(), event);
+            }
+            return;
+        };
+        let tag = format!("question:{id}");
+        if mission.mission.archived_at.is_some()
+            || (retired.is_none()
+                && (self.posted.contains_key(&tag) || self.checking_questions.contains_key(&id)))
+        {
+            return;
+        }
+        if notify {
+            self.checking_questions
+                .insert(id.clone(), (event.mission_id.clone(), event.id.clone()));
+        }
+        let client = store.client.clone();
+        let mission_id = event.mission_id.clone();
+        let check = cx.background_spawn(async move { client.mission_status(&mission_id) });
+        cx.spawn(async move |weak, cx| {
+            let status = check.await;
+            let _ = weak.update(cx, |this, cx| {
+                let current = notify
+                    && this
+                        .checking_questions
+                        .get(&id)
+                        .is_some_and(|(_, token)| *token == event.id);
+                if current {
+                    this.checking_questions.remove(&id);
+                }
+                let Ok(status) = status else { return };
+                let pending =
+                    |id: &str| status.pending_asks.iter().find(|ask| ask.question_id == id);
+                if let Some(old) = retired {
+                    if pending(&old).is_none() {
+                        this.clear_question(&event.mission_id, &old, cx);
+                    }
+                }
+                if !current {
                     return;
                 }
-                let store = self.store.read(cx);
-                if !Reason::Question.enabled(&store.settings.notifications, true) {
-                    return;
-                }
-                let Some(mission) = store
-                    .missions
-                    .iter()
-                    .find(|row| row.mission.id == event.mission_id)
-                else {
-                    self.pending_questions.insert(event.id.clone(), event);
-                    return;
-                };
-                let tag = format!("question:{}", event.id);
-                if mission.mission.archived_at.is_some()
-                    || self.posted.contains_key(&tag)
-                    || self.checking_questions.contains_key(&event.id)
+                let Some(ask) = pending(&id) else { return };
+                if status.mission.archived_at.is_some()
+                    || visible(cx).app_active
+                    || this.posted.contains_key(&tag)
                 {
                     return;
                 }
-                self.checking_questions
-                    .insert(event.id.clone(), event.mission_id.clone());
-                let client = store.client.clone();
-                let mission_id = event.mission_id.clone();
-                let check = cx.background_spawn(async move { client.mission_status(&mission_id) });
-                cx.spawn(async move |weak, cx| {
-                    let status = check.await;
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.checking_questions.remove(&event.id).is_none() {
-                            return;
-                        }
-                        let Ok(status) = status else {
-                            return;
-                        };
-                        if status.mission.archived_at.is_some()
-                            || !status
-                                .pending_asks
-                                .iter()
-                                .any(|ask| ask.question_id == event.id)
-                            || visible(cx).app_active
-                        {
-                            return;
-                        }
-                        let store = this.store.read(cx);
-                        let target = Target::Question {
-                            mission: event.mission_id,
-                        };
-                        if !target_exists(store, &target)
-                            || !Reason::Question.enabled(&store.settings.notifications, true)
-                        {
-                            return;
-                        }
-                        cx.show_system_notification(question_content(
-                            &tag,
-                            Some(&event.from),
-                            &status.mission.title,
-                            event.payload["prompt"].as_str().unwrap_or_default(),
-                        ));
-                        this.posted.insert(
-                            tag,
-                            Posted {
-                                target,
-                                reason: Reason::Question,
-                            },
-                        );
-                    });
-                })
-                .detach();
-            }
-            _ => {}
-        }
+                let store = this.store.read(cx);
+                let target = Target::Question {
+                    mission: event.mission_id,
+                };
+                if !target_exists(store, &target)
+                    || !Reason::Question.enabled(&store.settings.notifications, true)
+                {
+                    return;
+                }
+                cx.show_system_notification(question_content(
+                    &tag,
+                    Some(&ask.asker),
+                    &status.mission.title,
+                    &ask.prompt,
+                ));
+                this.posted.insert(
+                    tag,
+                    Posted {
+                        target,
+                        reason: Reason::Question,
+                    },
+                );
+            });
+        })
+        .detach();
     }
 }
 
@@ -871,10 +918,8 @@ pub(crate) fn install(cx: &mut App) {
                         else {
                             continue;
                         };
-                        if matches!(
-                            event.signal_kind(),
-                            Some(SignalKind::Ask | SignalKind::Respond)
-                        ) && tx.unbounded_send(event).is_err()
+                        if event.signal_kind().is_some_and(SignalKind::is_question)
+                            && tx.unbounded_send(event).is_err()
                         {
                             break;
                         }

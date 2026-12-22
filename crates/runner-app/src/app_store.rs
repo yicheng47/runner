@@ -80,6 +80,9 @@ impl StoreRefreshKind {
                                 | RoleRemoved
                                 | Ask
                                 | Respond
+                                | DismissQuestion
+                                | ReopenQuestion
+                                | WithdrawQuestion
                                 | SessionStatus
                         )
                     }) =>

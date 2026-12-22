@@ -1,7 +1,7 @@
 use super::core::{failed, DaemonCore, Failure, Result};
 use runner_core::{
     companion::*,
-    model::{ActiveAskers, Event, EventKind, SignalKind},
+    model::{Event, EventKind, Questions, SignalKind},
     protocol as p,
 };
 use std::collections::HashSet;
@@ -16,30 +16,31 @@ pub struct Updates {
     pub more: bool,
 }
 
+#[derive(Default)]
+struct FeedQuestions {
+    questions: Questions,
+    valid: HashSet<String>,
+}
+
 fn valid_asks(
     rows: &[runner_core::event_log::LogEntry],
     roster: Vec<crate::model::SlotWithRole>,
-) -> HashSet<String> {
-    let mut active = ActiveAskers::at_start(
+) -> FeedQuestions {
+    let mut questions = Questions::at_start(
         rows.iter().map(|row| &row.event),
         roster.into_iter().map(|member| member.slot.slot_handle),
     );
     let mut valid = HashSet::new();
     for row in rows {
         let event = &row.event;
-        active.apply(event);
-        if event.signal_kind() == Some(SignalKind::Ask) && active.accepts(&event.from) {
+        if questions.apply(event).is_some() {
             valid.insert(event.id.clone());
         }
     }
-    valid
+    FeedQuestions { questions, valid }
 }
 
-fn entry(
-    event: Event,
-    asks: &HashSet<String>,
-    budget: usize,
-) -> Result<Option<(FeedEntry, usize)>> {
+fn entry(event: Event, asks: &FeedQuestions, budget: usize) -> Result<Option<(FeedEntry, usize)>> {
     if matches!(
         event.signal_kind(),
         Some(SignalKind::SessionStatus | SignalKind::InboxRead)
@@ -47,6 +48,13 @@ fn entry(
     {
         return Ok(None);
     }
+    let reason = || {
+        event.payload["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     let content = match event.kind {
         EventKind::Message => FeedContent::Message {
             attachment_count: event.payload["attachments"].as_array().map_or(0, Vec::len),
@@ -58,12 +66,38 @@ fn entry(
                 .into(),
         },
         EventKind::Signal => match event.signal_kind() {
-            Some(SignalKind::Ask) if asks.contains(&event.id) => FeedContent::Ask {
+            Some(SignalKind::Ask) if asks.valid.contains(&event.id) => FeedContent::Ask {
                 question: event.id.clone(),
                 prompt: event.payload["prompt"].as_str().unwrap_or_default().into(),
                 choices: serde_json::from_value(event.payload["choices"].clone()).unwrap_or(None),
+                replaces: event.payload["replaces"].as_str().map(str::to_owned),
+                reason: event.payload["replaces"].as_str().and_then(|_| reason()),
+                outcome: asks.questions.by_id[&event.id].outcome.clone(),
             },
-            Some(SignalKind::Respond) if event.from == "human" => FeedContent::Answer {
+            Some(
+                kind @ (SignalKind::DismissQuestion
+                | SignalKind::ReopenQuestion
+                | SignalKind::WithdrawQuestion),
+            ) if asks.valid.contains(&event.id) => {
+                let question = event.payload["question_id"].as_str().unwrap();
+                let original = &asks.questions.by_id[question].ask;
+                FeedContent::QuestionUpdate {
+                    question: question.to_owned(),
+                    status: match kind {
+                        SignalKind::DismissQuestion => QuestionUpdateStatus::Dismissed,
+                        SignalKind::ReopenQuestion => QuestionUpdateStatus::Reopened,
+                        _ => QuestionUpdateStatus::Withdrawn,
+                    },
+                    reason: if kind == SignalKind::WithdrawQuestion {
+                        reason()
+                    } else {
+                        None
+                    },
+                    asker: Some(original.from.clone()),
+                    prompt: original.payload["prompt"].as_str().map(str::to_owned),
+                }
+            }
+            Some(SignalKind::Respond) if asks.valid.contains(&event.id) => FeedContent::Answer {
                 note: event.payload["note"]
                     .as_str()
                     .map(str::trim)
@@ -125,7 +159,7 @@ impl DaemonCore {
         let asks = if page
             .events
             .iter()
-            .any(|row| row.event.signal_kind() == Some(SignalKind::Ask))
+            .any(|row| row.event.signal_kind().is_some_and(SignalKind::is_question))
         {
             let (_, rows, roster) = feed_history(&core, mission)?;
             valid_asks(&rows, roster)
@@ -190,7 +224,7 @@ fn feed_history(
 fn select_page(
     request: FeedRequest,
     events: impl IntoIterator<Item = Event>,
-    asks: &HashSet<String>,
+    asks: &FeedQuestions,
     goal: Option<String>,
 ) -> Result<FeedPage> {
     let goal_bytes = match &goal {
@@ -240,19 +274,6 @@ fn select_page(
 impl DaemonCore {
     pub(super) fn answer_question(&self, request: AnswerRequest) -> Result<()> {
         let core = self.core()?;
-        let pending =
-            crate::ops::mission::feed::mission_status(&core, &request.mission).map_err(failed)?;
-        if !pending
-            .pending_asks
-            .iter()
-            .any(|ask| ask.question_id == request.question)
-        {
-            return Err(Failure(
-                ErrorCode::NotFound,
-                "That question is no longer pending.",
-                None,
-            ));
-        }
         crate::daemon::block_on(crate::ops::mission::mission_signal_impl(
             &core,
             p::PostSignalInput {

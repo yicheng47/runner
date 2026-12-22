@@ -325,6 +325,7 @@ impl MissionWorkspace {
             feed_selecting: false,
             askers_by_question: HashMap::new(),
             resolved_asks: HashMap::new(),
+            question_focus: Default::default(),
             pending_ask_choices: HashMap::new(),
             submitting_asks: HashSet::new(),
             feed_list: Self::new_feed_list(),
@@ -481,6 +482,7 @@ impl MissionWorkspace {
         self.feed_selecting = false;
         self.askers_by_question.clear();
         self.resolved_asks.clear();
+        self.question_focus.get_mut().clear();
         self.pending_ask_choices.clear();
         self.submitting_asks.clear();
         self.feed_list = Self::new_feed_list();
@@ -590,14 +592,10 @@ impl MissionWorkspace {
         self.handle_feed_append(&event);
         let at_tail = self.events.last().is_none_or(|tail| tail.id < event.id);
         if !at_tail
+            || event.signal_kind().is_some_and(SignalKind::is_question)
             || matches!(
                 event.signal_kind(),
-                Some(
-                    SignalKind::MissionStart
-                        | SignalKind::Ask
-                        | SignalKind::RoleJoined
-                        | SignalKind::RoleRemoved
-                )
+                Some(SignalKind::MissionStart | SignalKind::RoleJoined | SignalKind::RoleRemoved)
             )
         {
             let index = self

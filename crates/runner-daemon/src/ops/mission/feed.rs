@@ -2,7 +2,7 @@ use crate::error::Result;
 use crate::model::SessionStatus;
 use crate::ops::{mission, session};
 use runner_core::event_log::{self, LogEntry, SkipReport};
-use runner_core::model::{ActiveAskers, SignalKind};
+use runner_core::model::{QuestionOutcome, Questions, SignalKind};
 use runner_core::protocol::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ const STATUS_WARNING_LIMIT: usize = 5;
 struct EventProjection {
     latest_session_status_by_handle: BTreeMap<String, SessionStatusSnapshot>,
     pending_asks: BTreeMap<String, PendingAskSnapshot>,
+    dismissed_asks: BTreeMap<String, PendingAskSnapshot>,
     recent_warnings: Vec<MissionWarningSnapshot>,
     removed_handles: BTreeSet<String>,
 }
@@ -22,41 +23,11 @@ struct EventProjection {
 impl EventProjection {
     fn from_entries(entries: &[LogEntry], handles: impl IntoIterator<Item = String>) -> Self {
         let mut projection = Self::default();
-        let mut active = ActiveAskers::at_start(entries.iter().map(|row| &row.event), handles);
+        let mut questions = Questions::at_start(entries.iter().map(|row| &row.event), handles);
         for entry in entries {
             let event = &entry.event;
-            active.apply(event);
+            questions.apply(event);
             match event.signal_kind() {
-                Some(SignalKind::Ask) if active.accepts(&event.from) => {
-                    projection.pending_asks.insert(
-                        event.id.clone(),
-                        PendingAskSnapshot {
-                            question_id: event.id.clone(),
-                            asker: event.from.clone(),
-                            prompt: event
-                                .payload
-                                .get("prompt")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            choices: event.payload.get("choices").cloned(),
-                            on_behalf_of: event
-                                .payload
-                                .get("on_behalf_of")
-                                .and_then(|v| v.as_str())
-                                .map(ToOwned::to_owned),
-                            event_id: event.id.clone(),
-                            ts: event.ts,
-                        },
-                    );
-                }
-                Some(SignalKind::Respond) if event.from == "human" => {
-                    if let Some(question_id) =
-                        event.payload.get("question_id").and_then(|v| v.as_str())
-                    {
-                        projection.pending_asks.remove(question_id);
-                    }
-                }
                 Some(SignalKind::SessionStatus) => {
                     if let Some(state) = event.payload.get("state").and_then(|v| v.as_str()) {
                         if matches!(state, "busy" | "idle") {
@@ -101,6 +72,35 @@ impl EventProjection {
             }
         }
 
+        for question in questions.by_id.into_values() {
+            let target = match question.outcome {
+                None => &mut projection.pending_asks,
+                Some(QuestionOutcome::Dismissed) => &mut projection.dismissed_asks,
+                _ => continue,
+            };
+            let event = question.ask;
+            target.insert(
+                event.id.clone(),
+                PendingAskSnapshot {
+                    question_id: event.id.clone(),
+                    asker: event.from.clone(),
+                    prompt: event
+                        .payload
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    choices: event.payload.get("choices").cloned(),
+                    on_behalf_of: event
+                        .payload
+                        .get("on_behalf_of")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    event_id: event.id.clone(),
+                    ts: event.ts,
+                },
+            );
+        }
         projection
     }
 }
@@ -466,18 +466,10 @@ fn build_mission_status(
         .iter()
         .filter(|s| matches!(s.session.status, SessionStatus::Crashed))
         .count();
-    let phase = state.reports.phase(&mission.id).unwrap_or_else(|| {
+    let pending = log.projection.pending_asks.len();
+    let phase = state.reports.snapshot_phase(&mission.id, pending, || {
         let statuses = crate::ops::session::session_status_snapshot(state).unwrap_or_default();
-        super::report::derive(
-            &super::report::phase_input(
-                state,
-                &mission,
-                &sessions,
-                &statuses,
-                log.projection.pending_asks.len(),
-            ),
-            None,
-        )
+        super::report::phase_input(state, &mission, &sessions, &statuses, pending)
     });
     MissionStatusSnapshot {
         mission,
@@ -489,6 +481,7 @@ fn build_mission_status(
         latest_session_status_by_handle,
         pending_ask_count: log.projection.pending_asks.len(),
         pending_asks: log.projection.pending_asks.values().cloned().collect(),
+        dismissed_asks: log.projection.dismissed_asks.values().cloned().collect(),
         live_session_count,
         stopped_session_count,
         crashed_session_count,

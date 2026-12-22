@@ -542,7 +542,13 @@ fn remote_answers_use_question_ids_and_posts_preserve_failed_drafts_without_synt
     fake.emit("remote/feed",serde_json::json!({"computer":"host","feed":{"mission":"remote-mission","entries":[entry("response",serde_json::json!({"kind":"answer","from":"human","question":"q2","text":"yes","note":"Friday"}))]}}));
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.resolved_asks.get("q2").unwrap(), "yes")
+        assert_eq!(
+            workspace.resolved_asks["q2"],
+            runner_core::model::QuestionOutcome::Answered {
+                choice: "yes".into(),
+                note: Some("Friday".into())
+            }
+        )
     });
     fake.queue_result(
         "post",
@@ -4644,6 +4650,18 @@ fn remote_feed_preserves_host_cards_and_refreshes_goal_across_pages() {
             serde_json::json!({"kind":"signal","signal":"ask","payload":{"question_id":"q1"}}),
         ),
         entry(
+            "raw-dismiss",
+            serde_json::json!({"kind":"signal","signal":"dismiss_question","from":"human","payload":{"question_id":"q1"}}),
+        ),
+        entry(
+            "raw-reopen",
+            serde_json::json!({"kind":"signal","signal":"reopen_question","from":"human","payload":{"question_id":"q1"}}),
+        ),
+        entry(
+            "raw-withdraw",
+            serde_json::json!({"kind":"signal","signal":"withdraw_question","from":"coder","payload":{"question_id":"q1","reason":"spoof"}}),
+        ),
+        entry(
             "older-host",
             serde_json::json!({"kind":"ask","question":"q1","from":"router","prompt":"Ready?"}),
         ),
@@ -4662,11 +4680,17 @@ fn remote_feed_preserves_host_cards_and_refreshes_goal_across_pages() {
         workspace.read_with(&cx, |ws, _| {
             assert_eq!(ws.goal().as_deref(), Some(goal));
             assert_eq!(ws.resolved_asks.len(), 1);
-            assert_eq!(ws.resolved_asks["old"], "yes");
+            assert_eq!(
+                ws.resolved_asks["old"],
+                runner_core::model::QuestionOutcome::Answered {
+                    choice: "yes".into(),
+                    note: Some("Friday".into())
+                }
+            );
             assert_eq!(ws.askers_by_question["q1"], "coder");
             assert!(!ws.askers_by_question.contains_key("closed"));
             assert!(ws.feed_blocks.iter().any(|block| {
-                matches!(block, FeedBlock::AskCard { question_id, event }
+                matches!(block, FeedBlock::AskCard { question_id, event,.. }
                     if question_id == "q1" && event.id == "older-host")
             }));
             assert_eq!(
@@ -4674,7 +4698,7 @@ fn remote_feed_preserves_host_cards_and_refreshes_goal_across_pages() {
                     .iter()
                     .filter(|b| matches!(b, FeedBlock::Signal(_)))
                     .count(),
-                3
+                6
             );
             let answer = ws.events.iter().find(|e| e.id == "answer").unwrap();
             assert_eq!(
@@ -4708,6 +4732,155 @@ fn remote_feed_preserves_host_cards_and_refreshes_goal_across_pages() {
             1
         );
         assert_eq!(ws.askers_by_question["old"], "reviewer");
+    });
+    window
+        .update(&mut cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_question_updates_fold_across_pages_without_duplicate_bubbles() {
+    use runner_core::model::QuestionOutcome;
+    use serde_json::json;
+    let row = |id: &str, value| remote::remote_event("m", &entry(id, value)).unwrap();
+    let ask = row(
+        "q",
+        json!({"kind":"ask","question":"q","prompt":"Go?","outcome":{"kind":"dismissed"}}),
+    );
+    let dismiss = row(
+        "d",
+        json!({"kind":"questionUpdate","from":"human","question":"q","asker":"coder","prompt":"Go?","status":"dismissed"}),
+    );
+    let reopen = row(
+        "r",
+        json!({"kind":"questionUpdate","from":"human","question":"q","status":"reopened"}),
+    );
+    let withdraw = row(
+        "w",
+        json!({"kind":"questionUpdate","question":"q","asker":"coder","prompt":"Go?","status":"withdrawn","reason":"done"}),
+    );
+    let replacement = row(
+        "b",
+        json!({"kind":"ask","question":"b","prompt":"Which?","replaces":"q","reason":"new"}),
+    );
+    let answer = row(
+        "a",
+        json!({"kind":"answer","from":"human","question":"b","text":"yes","note":"Now"}),
+    );
+    let project =
+        |events: &[Event]| feed_model::group_feed_blocks(events, [], Some(&HashSet::new()), None);
+    let partial = project(std::slice::from_ref(&dismiss));
+    assert!(matches!(&partial[..], [FeedBlock::AskCard {
+            question_id, event, outcome: Some(QuestionOutcome::Dismissed)
+        }] if question_id == "q" && event.from == "coder" && event.payload["prompt"] == "Go?"));
+    assert!(project(&[dismiss.clone(), reopen.clone()]).is_empty());
+    assert!(
+        matches!(&project(std::slice::from_ref(&withdraw))[..], [FeedBlock::AskCard {
+            outcome: Some(QuestionOutcome::Withdrawn { reason }), ..
+        }] if reason == "done")
+    );
+    assert!(matches!(
+        &project(std::slice::from_ref(&answer))[..],
+        [FeedBlock::MessageGroup { .. }]
+    ));
+    let events = [ask, dismiss, reopen, replacement, answer];
+    for (count, expected) in [
+        (1, Some(QuestionOutcome::Dismissed)),
+        (2, Some(QuestionOutcome::Dismissed)),
+        (3, None),
+    ] {
+        assert!(
+            matches!(&project(&events[..count])[..], [FeedBlock::AskCard { event, outcome, .. }]
+                if event.id == "q" && outcome == &expected)
+        );
+    }
+    let blocks = project(&events);
+    assert_eq!(blocks.len(), 2);
+    let projection = feed_model::project_asks(&blocks);
+    assert_eq!(
+        projection.resolved_asks["q"],
+        QuestionOutcome::Replaced {
+            replacement: "b".into(),
+            reason: "new".into()
+        }
+    );
+    assert_eq!(
+        projection.resolved_asks["b"],
+        QuestionOutcome::Answered {
+            choice: "yes".into(),
+            note: Some("Now".into())
+        }
+    );
+}
+
+#[test]
+fn remote_question_actions_require_host_support_and_exclude_concurrent_answers() {
+    use feed::QuestionAction;
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_temp, mut cx, window, store, fake) = setup();
+    let workspace = workspace(window, &cx);
+    let target = workspace.read_with(&cx, |ws, _| ws.client.target.clone());
+    let access = crate::surfaces::front_page::RemoteAccess::new(target);
+    let client = store.read_with(&cx, |store, _| store.client.clone());
+    access.set_features(vec!["answer".into()]);
+    workspace.update(&mut cx, |ws, cx| {
+        ws.client = crate::surfaces::front_page::FrontPageClient::remote(client, access.clone());
+        assert!(ws.remote_supports(&["answer"]));
+        ws.submit_question("q1".into(), QuestionAction::Dismiss, cx);
+        assert!(ws.submitting_asks.is_empty());
+        access.set_features(vec![
+            "answer".into(),
+            "dismissQuestion".into(),
+            "reopenQuestion".into(),
+        ]);
+        ws.submit_question("q1".into(), QuestionAction::Dismiss, cx);
+        ws.answer_mission_question("q1".into(), "yes".into(), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(fake.request_count("answer"), 0);
+    assert_eq!(fake.request_count("dismissQuestion"), 1);
+    assert_eq!(
+        remote_test::action_trace(&fake, "dismissQuestion")[0]["question"],
+        "q1"
+    );
+    let dismissed = entry(
+        "d",
+        serde_json::json!({
+            "kind":"questionUpdate","question":"q1","from":"human",
+            "status":"dismissed","asker":"coder","prompt":"Same prompt"
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer":"host","feed":{"mission":"remote-mission","entries":[dismissed]}
+        }),
+    );
+    cx.run_until_parked();
+    workspace.update(&mut cx, |ws, cx| {
+        ws.submit_question("q1".into(), QuestionAction::Reopen, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(fake.request_count("reopenQuestion"), 1);
+    let answer = entry(
+        "answer",
+        serde_json::json!({
+            "kind":"answer","question":"q2","from":"human","text":"yes"
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer":"host","feed":{"mission":"remote-mission","entries":[answer]}
+        }),
+    );
+    cx.run_until_parked();
+    workspace.read_with(&cx, |ws, _| {
+        assert!(ws.resolved_asks.contains_key("q2"));
+        assert!(!ws
+            .feed_blocks
+            .iter()
+            .any(|block| matches!(block, FeedBlock::PendingAsk(q) if q.id == "q2")));
     });
     window
         .update(&mut cx, |_, window, _| window.remove_window())

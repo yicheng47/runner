@@ -94,6 +94,7 @@ pub(crate) fn test_core_in_with_runtime(
         buses: BusRegistry::new(),
         routers: RouterRegistry::new(),
         mission_roster_locks: Default::default(),
+        mission_question_locks: Default::default(),
         mission_grid_hint: Arc::new(std::sync::Mutex::new(None)),
         windows: Arc::new(WindowRegistry::new()),
         events,

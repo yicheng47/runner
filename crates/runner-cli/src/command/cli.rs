@@ -533,6 +533,16 @@ pub(super) enum MissionCommand {
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
     },
+    /// Dismiss a pending question without replying (person only).
+    DismissQuestion {
+        mission: String,
+        question_id: String,
+    },
+    /// Restore a dismissed question (person only).
+    ReopenQuestion {
+        mission: String,
+        question_id: String,
+    },
     /// Answer a pending person question.
     Answer {
         mission: String,
@@ -825,6 +835,15 @@ pub(super) struct AskArgs {
     /// Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission.
     #[arg(long)]
     pub(super) mission: Option<String>,
+    /// Withdraw your own pending question.
+    #[arg(long, value_name="ID", requires="reason", conflicts_with_all=["question","human","choices","replaces"])]
+    pub(super) withdraw: Option<String>,
+    /// Replace your own pending question with this one.
+    #[arg(long, value_name = "ID", requires = "reason")]
+    pub(super) replaces: Option<String>,
+    /// Why the earlier question no longer applies.
+    #[arg(long)]
+    pub(super) reason: Option<String>,
     /// Attribute the question to this roster handle.
     #[arg(long = "as")]
     pub(super) from: Option<String>,

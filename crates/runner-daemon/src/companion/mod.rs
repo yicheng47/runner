@@ -64,6 +64,8 @@ pub const FEATURES: &[&str] = &[
     "follow",
     "unfollow",
     "answer",
+    "dismissQuestion",
+    "reopenQuestion",
     "post",
     "role",
     "crew",

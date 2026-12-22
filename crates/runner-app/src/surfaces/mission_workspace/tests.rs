@@ -3741,7 +3741,8 @@ fn feed_remeasures_growing_groups_ask_cards_and_text_settings() {
     });
     visual.run_until_parked();
     workspace.update(&mut visual, |this, cx| {
-        assert!(this.feed_list.bounds_for_item(0).unwrap().size.height > ask_height);
+        assert!(this.feed_list.bounds_for_item(0).unwrap().size.height < ask_height);
+        assert!(matches!(this.resolved_asks.get("0000"),Some(runner_core::model::QuestionOutcome::Answered{choice,..}) if choice=="yes"));
         this.pending_ask_choices.insert("0000".into(), "yes".into());
         this.invalidate_feed_ask("0000");
         assert!(this.feed_list.bounds_for_item(0).is_none());
@@ -3761,6 +3762,125 @@ fn feed_remeasures_growing_groups_ask_cards_and_text_settings() {
     workspace.read_with(&visual, |this, _| {
         assert!(this.feed_list.bounds_for_item(0).unwrap().size.height > before_zoom);
     });
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn tab_from_feed_and_shift_tab_from_composer_reach_question_actions() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_temp, mut cx, host, fake) = suspended_mission_test();
+    let mut ask = signal("ask", serde_json::json!({"prompt": "Continue?"}));
+    ask.mission_id = "test-mission".into();
+    ask.from = "agent".into();
+    fake.replay.lock().unwrap().push(ask);
+    let workspace = host
+        .update(&mut cx, |root, window, cx| {
+            root.open_mission("test-mission".into(), window, cx);
+            root.mission_workspace.clone()
+        })
+        .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(930.), px(800.)));
+    visual.simulate_accessibility_activation();
+    visual.run_until_parked();
+    let (feed, composer, dismiss) = workspace.read_with(&visual, |ws, cx| {
+        assert_eq!(ws.active_tab, MissionTab::Feed);
+        (
+            ws.root_focus.clone(),
+            ws.composer_input.read(cx).focus_handle(),
+            ws.question_focus.borrow()["ask"].clone(),
+        )
+    });
+    visual.update(|window, cx| composer.focus(window, cx));
+    let bounds = visual.debug_bounds("MISSION_FEED").unwrap();
+    visual.simulate_click(
+        bounds.origin + gpui::point(px(12.), px(12.)),
+        gpui::Modifiers::default(),
+    );
+    visual.update(|window, _| assert!(feed.is_focused(window)));
+    for (key, expected) in [
+        ("tab", &dismiss),
+        ("tab", &composer),
+        ("shift-tab", &dismiss),
+    ] {
+        visual.simulate_keystrokes(key);
+        visual.run_until_parked();
+        visual.update(|window, _| assert!(expected.is_focused(window), "{key}"));
+    }
+    let tree: serde_json::Value = serde_json::from_str(
+        &visual
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap(),
+    )
+    .unwrap();
+    let aria = &tree["nodes"][tree["gpui_focus"].as_str().unwrap()]["aria"];
+    assert_eq!(aria["role"], "Button");
+    assert_eq!(aria["label"], crate::i18n::text("mission.question_dismiss"));
+    assert_eq!(
+        aria["description"],
+        crate::i18n::text("mission.question_dismiss_hint")
+    );
+    assert!(aria["on_action"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|action| action == "Click"));
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn replacement_header_navigates_by_keyboard_to_an_answered_question_in_read_only_feed() {
+    use serde_json::json;
+    let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    workspace.update(&mut cx, |this, _| {
+        let mut events = long_feed_events();
+        events.truncate(50);
+        let original = signal("ask", json!({"prompt":"Original?"}));
+        let mut replacement = signal(
+            "ask",
+            json!({
+                "prompt":"Replacement?", "replaces":original.id, "reason":"changed"
+            }),
+        );
+        replacement.id = "new".into();
+        events.insert(0, original);
+        events.insert(26, replacement);
+        events.insert(
+            27,
+            signal("respond", json!({"question_id":"new","choice":"yes"})),
+        );
+        this.secondary = true;
+        this.events = events;
+        this.rebuild_event_projection();
+    });
+    host.update(&mut cx, |host, _, cx| {
+        host.show_feed = true;
+        host.width = 360.;
+        cx.notify();
+    })
+    .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    for key in ["enter", "space"] {
+        workspace.update(&mut visual, |this, cx| {
+            this.feed_list.scroll_to(gpui::ListOffset::default());
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let focus = workspace.read(cx).question_focus.borrow()["ask"].clone();
+            focus.focus(window, cx);
+        });
+        visual.simulate_keystrokes(key);
+        visual.run_until_parked();
+        workspace.read_with(&visual, |this, _| {
+            assert_eq!(
+                this.feed_list.logical_scroll_top().item_ix,
+                this.feed_block_starts[26]
+            );
+        });
+    }
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }

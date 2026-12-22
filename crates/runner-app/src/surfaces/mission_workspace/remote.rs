@@ -417,8 +417,16 @@ impl MissionWorkspace {
             return;
         };
         for ask in mission.asks {
-            let represented = self.feed_blocks.iter().any(|block| {
-                matches!(block, FeedBlock::AskCard { question_id, .. } if question_id == &ask.question)
+            // Feed updates can arrive before the overview drops a retired question.
+            let represented = self.feed_blocks.iter().any(|block| match block {
+                FeedBlock::AskCard {
+                    question_id, event, ..
+                } => question_id == &ask.question || event.payload["replaces"] == ask.question,
+                FeedBlock::MessageGroup { events, .. } => events.iter().any(|event| {
+                    event.signal_kind() == Some(SignalKind::Respond)
+                        && event.payload["question_id"] == ask.question
+                }),
+                _ => false,
             });
             if !represented {
                 self.feed_blocks.push(FeedBlock::PendingAsk(
@@ -477,7 +485,7 @@ impl MissionWorkspace {
     }
 }
 
-fn remote_event(mission: &str, entry: &FeedEntry) -> Option<Event> {
+pub(super) fn remote_event(mission: &str, entry: &FeedEntry) -> Option<Event> {
     let ts = chrono::DateTime::parse_from_rfc3339(&entry.ts)
         .ok()?
         .with_timezone(&chrono::Utc);
@@ -496,10 +504,37 @@ fn remote_event(mission: &str, entry: &FeedEntry) -> Option<Event> {
             question,
             prompt,
             choices,
+            replaces,
+            reason,
+            outcome,
         } => (
             EventKind::Signal,
             Some(SignalKind::Ask.into()),
-            serde_json::json!({"question_id": question, "prompt": prompt, "choices": choices}),
+            serde_json::json!({"question_id": question, "prompt": prompt, "choices": choices, "replaces":replaces, "reason":reason, "outcome":outcome}),
+        ),
+        FeedContent::QuestionUpdate {
+            question,
+            status,
+            reason,
+            asker,
+            prompt,
+        } => (
+            EventKind::Signal,
+            Some(
+                match status {
+                    runner_core::companion::QuestionUpdateStatus::Dismissed => {
+                        SignalKind::DismissQuestion
+                    }
+                    runner_core::companion::QuestionUpdateStatus::Reopened => {
+                        SignalKind::ReopenQuestion
+                    }
+                    runner_core::companion::QuestionUpdateStatus::Withdrawn => {
+                        SignalKind::WithdrawQuestion
+                    }
+                }
+                .into(),
+            ),
+            serde_json::json!({"question_id":question,"reason":reason,"asker":asker,"prompt":prompt}),
         ),
         FeedContent::Answer {
             question,
@@ -931,7 +966,7 @@ impl MissionPresentation {
             .iter()
             .filter(|entry| {
                 matches!(&entry.content, FeedContent::Signal { signal, .. }
-                    if matches!(SignalKind::from_name(signal), Some(SignalKind::Ask | SignalKind::Respond)))
+                    if SignalKind::from_name(signal).is_some_and(SignalKind::is_question))
             })
             .map(|entry| entry.id.clone())
             .collect();
