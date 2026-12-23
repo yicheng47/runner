@@ -2869,7 +2869,6 @@ impl MirrorActor {
             return;
         }
         if self.resync_in_flight.is_some() {
-            self.active_subscription = None;
             return;
         }
         self.resync_generation = self.resync_generation.wrapping_add(1);
@@ -2878,7 +2877,8 @@ impl MirrorActor {
         self.decode_retry = None;
         self.stream_generation = self.stream_generation.wrapping_add(1);
         self.mailbox.reset(self.stream_generation);
-        self.active_subscription = None;
+        // Keep `active_subscription` alive until `complete_resync` installs the replacement
+        // or clears it on failure so `wire::DETACH` does not race ahead of replacement `wire::ATTACH`.
         let shared = Arc::clone(&self.shared);
         let cmd_tx = self.self_tx.clone();
         self.shared.rpc_pool.spawn(move || {

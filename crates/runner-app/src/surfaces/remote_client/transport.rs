@@ -79,34 +79,32 @@ impl RemoteTransport {
         cell_width: u16,
         cell_height: u16,
     ) -> Result<(), ClientError> {
-        let config = self.config.lock().unwrap().clone();
         let cols = cols.clamp(20, 512);
         let rows = rows.clamp(8, 256);
-        let (cell_width, cell_height) =
-            runner_core::protocol::terminal::normalize_cell_size(cell_width, cell_height)
-                .unwrap_or((config.cell_width, config.cell_height));
-        let result = if self.connected.load(Ordering::Acquire) {
-            self.client.remote_claim_control(
-                config.computer,
-                config.session,
-                cols,
-                rows,
-                cell_width,
-                cell_height,
-            )
-        } else {
-            Err(ClientError::msg("remote terminal is disconnected"))
-        };
-        if result.is_ok() {
+        let (computer, session, cell_width, cell_height) = {
             let mut config = self.config.lock().unwrap();
+            let (cell_width, cell_height) =
+                runner_core::protocol::terminal::normalize_cell_size(cell_width, cell_height)
+                    .unwrap_or((config.cell_width, config.cell_height));
             config.cols = cols;
             config.rows = rows;
             if cell_width > 0 && cell_height > 0 {
                 config.cell_width = cell_width;
                 config.cell_height = cell_height;
             }
+            (
+                config.computer.clone(),
+                config.session.clone(),
+                cell_width,
+                cell_height,
+            )
+        };
+        if self.connected.load(Ordering::Acquire) {
+            self.client
+                .remote_claim_control(computer, session, cols, rows, cell_width, cell_height)
+        } else {
+            Err(ClientError::msg("remote terminal is disconnected"))
         }
-        result
     }
 
     #[cfg(test)]
@@ -151,12 +149,36 @@ impl Transport for RemoteTransport {
                 cell_width,
                 cell_height,
             } => {
-                let config = self.check(&session_id)?;
-                let (cols, rows) = (cols.clamp(20, 512), rows.clamp(8, 256));
+                let cols = cols.clamp(20, 512);
+                let rows = rows.clamp(8, 256);
+                let (computer, session, cell_width, cell_height) = {
+                    let mut config = self.config.lock().unwrap();
+                    if session_id != config.address() {
+                        return Err(ClientError::msg("invalid remote terminal address"));
+                    }
+                    let (cell_width, cell_height) =
+                        runner_core::protocol::terminal::normalize_cell_size(
+                            cell_width,
+                            cell_height,
+                        )
+                        .unwrap_or((config.cell_width, config.cell_height));
+                    config.cols = cols;
+                    config.rows = rows;
+                    if cell_width > 0 && cell_height > 0 {
+                        config.cell_width = cell_width;
+                        config.cell_height = cell_height;
+                    }
+                    (
+                        config.computer.clone(),
+                        config.session.clone(),
+                        cell_width,
+                        cell_height,
+                    )
+                };
                 let result = if self.connected.load(Ordering::Acquire) {
                     self.client.remote_take_control(
-                        config.computer,
-                        config.session,
+                        computer,
+                        session,
                         cols,
                         rows,
                         cell_width,
@@ -165,15 +187,6 @@ impl Transport for RemoteTransport {
                 } else {
                     Err(ClientError::msg("remote terminal is disconnected"))
                 };
-                if result.is_ok() {
-                    let mut config = self.config.lock().unwrap();
-                    config.cols = cols;
-                    config.rows = rows;
-                    if cell_width > 0 && cell_height > 0 {
-                        config.cell_width = cell_width;
-                        config.cell_height = cell_height;
-                    }
-                }
                 Ok(Response::terminal_take_back(result))
             }
             Request::terminal_observe_input { session_id, .. } => {

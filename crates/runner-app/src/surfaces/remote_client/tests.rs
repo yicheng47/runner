@@ -476,7 +476,7 @@ impl Transport for Fake {
                 self.claims
                     .lock()
                     .unwrap()
-                    .push((computer, session, cols, rows));
+                    .push((computer, session.clone(), cols, rows));
                 let hook = self.on_claim.lock().unwrap().take();
                 if let Some(mut hook) = hook {
                     hook(self);
@@ -494,7 +494,17 @@ impl Transport for Fake {
                     current.clone()
                 };
                 let seq = self.next_seq();
-                if let Some(tx) = self.frame_senders.lock().unwrap().last() {
+                let target_sender = {
+                    let attaches = self.attaches.lock().unwrap();
+                    let senders = self.frame_senders.lock().unwrap();
+                    attaches
+                        .iter()
+                        .rposition(|item| item.session == session)
+                        .and_then(|idx| senders.get(idx))
+                        .or_else(|| senders.last())
+                        .cloned()
+                };
+                if let Some(tx) = target_sender {
                     let _ = tx.send(Ok(TerminalFrame::Resized {
                         seq,
                         cols,
@@ -20607,4 +20617,315 @@ fn topology_incoming_only_routes_are_read_only_and_overflow_scrolls_to_devices()
             assert!(root.settings_page.content_scroll.offset().y < px(-100.))
         })
         .unwrap();
+}
+
+#[test]
+fn remote_transport_updates_geometry_before_claim_and_take_back_dispatch_1679() {
+    struct ReentrantTransport {
+        base: Arc<Fake>,
+        transport_slot: Mutex<Option<std::sync::Weak<transport::RemoteTransport>>>,
+        address: String,
+        attached_during_rpc: Mutex<Vec<RemoteTerminal>>,
+    }
+    impl Transport for ReentrantTransport {
+        fn call(&self, request: Request) -> Result<Response, ClientError> {
+            match &request {
+                Request::remote_claim_control { .. } | Request::remote_take_control { .. } => {
+                    // Simulate a concurrent resync fallback calling RemoteTransport::attach()
+                    // BEFORE remote_claim_control / remote_take_control returns.
+                    let rt = self
+                        .transport_slot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .unwrap();
+                    let _ = rt.attach(&self.address).unwrap();
+                    let last = self.base.attaches.lock().unwrap().last().unwrap().clone();
+                    self.attached_during_rpc.lock().unwrap().push(last);
+                }
+                _ => {}
+            }
+            self.base.call(request)
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            self.base.subscribe()
+        }
+        fn attach_remote(&self, config: RemoteTerminal) -> Result<TerminalAttachment, ClientError> {
+            self.base.attach_remote(config)
+        }
+    }
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (_, base, _) = fixture(&mut cx, temp.path());
+    let config = RemoteTerminal {
+        computer: "host".into(),
+        session: "s".into(),
+        cols: 80,
+        rows: 24,
+        cell_width: 9,
+        cell_height: 18,
+        take_control: true,
+    };
+    let address = config.address();
+    let reentrant = Arc::new(ReentrantTransport {
+        base: base.clone(),
+        transport_slot: Mutex::new(None),
+        address: address.clone(),
+        attached_during_rpc: Mutex::new(Vec::new()),
+    });
+    let connected = Arc::new(AtomicBool::new(true));
+    let (client, _lifetime, rt) = transport::RemoteTransport::client_with_handle(
+        DaemonClient::new(reentrant.clone()),
+        config,
+        "Remote".into(),
+        connected,
+    );
+    *reentrant.transport_slot.lock().unwrap() = Some(Arc::downgrade(&rt));
+    let _initial = client.attach(&address).unwrap();
+
+    // 1. claim_if_free writes clamped/normalized geometry into self.config BEFORE dispatching RPC.
+    rt.claim_if_free(140, 44, 10, 20).unwrap();
+    // 2. terminal_take_back also writes clamped/normalized geometry into self.config BEFORE RPC.
+    client
+        .terminal_take_back(&address, 600, 300, 5000, 22)
+        .unwrap();
+
+    let during_rpc = reentrant.attached_during_rpc.lock().unwrap();
+    assert_eq!(during_rpc.len(), 2);
+    assert_eq!(
+        (
+            during_rpc[0].cols,
+            during_rpc[0].rows,
+            during_rpc[0].cell_width,
+            during_rpc[0].cell_height,
+        ),
+        (140, 44, 10, 20),
+        "concurrent attach during claim_if_free must carry updated measured size"
+    );
+    assert_eq!(
+        (
+            during_rpc[1].cols,
+            during_rpc[1].rows,
+            during_rpc[1].cell_width,
+            during_rpc[1].cell_height,
+        ),
+        (512, 256, 1024, 22),
+        "concurrent attach during terminal_take_back must carry clamped/normalized size"
+    );
+}
+
+#[test]
+fn split_tab_two_pane_auto_take_recovery_converges_to_each_panes_exact_size_1679() {
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    // Build an asymmetric 2-pane split tab ("s" and "s2") so both panes have distinct measured sizes.
+    let mut overview = fake.overview.lock().unwrap().clone();
+    let mut s2 = overview.sessions["s"].clone();
+    s2.title = "Pane 2".into();
+    overview.sessions.insert("s2".into(), s2);
+    overview.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "column",
+        "sizes": [0.65, 0.35],
+        "a": { "session": "s" },
+        "b": { "session": "s2" }
+    }))
+    .unwrap();
+    let window = add_window(&mut cx, &store, temp.path(), "split-tab-recovery-1679");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    let full_cols = window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal
+                .size()
+                .0
+        })
+        .unwrap();
+    fake.set_overview(overview);
+    wait_until(
+        &mut visual,
+        "both split panes attach and measure post-split sizes",
+        |visual| {
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            window
+                .read_with(visual, |root, cx| {
+                    let Some(ws) = root.remote_client.workspace() else {
+                        return false;
+                    };
+                    let Some(pane_s) = ws.terminals.get("s") else {
+                        return false;
+                    };
+                    let Some(pane_s2) = ws.terminals.get("s2") else {
+                        return false;
+                    };
+                    let ps = pane_s.attachment.terminal_interaction.read(cx).pane_size;
+                    let ps2 = pane_s2.attachment.terminal_interaction.read(cx).pane_size;
+                    ps.is_some_and(|s| s.cols < full_cols) && ps2.is_some()
+                })
+                .unwrap()
+        },
+    );
+    for entry in fake.frame_entries.lock().unwrap().iter() {
+        entry.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    let (mirror_s, mirror_s2, expected_s, expected_s2) = window
+        .read_with(&visual, |root, cx| {
+            let ws = root.remote_client.workspace().unwrap();
+            let ms = ws.terminals["s"].attachment.terminal.clone();
+            let ms2 = ws.terminals["s2"].attachment.terminal.clone();
+            let ps = ws.terminals["s"]
+                .attachment
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap();
+            let ps2 = ws.terminals["s2"]
+                .attachment
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap();
+            (
+                ms,
+                ms2,
+                (ps.cols.clamp(20, 512), ps.rows.clamp(8, 256)),
+                (ps2.cols.clamp(20, 512), ps2.rows.clamp(8, 256)),
+            )
+        })
+        .unwrap();
+    assert_ne!(
+        expected_s, expected_s2,
+        "asymmetric split panes should measure distinct sizes"
+    );
+
+    let sender_for = |session: &str| {
+        let attaches = fake.attaches.lock().unwrap();
+        let senders = fake.frame_senders.lock().unwrap();
+        let idx = attaches
+            .iter()
+            .rposition(|item| item.session == session)
+            .unwrap();
+        senders[idx].clone()
+    };
+    let phone = TerminalController::Browser {
+        channel: 0,
+        name: "iPhone".into(),
+    };
+    *fake.controller.lock().unwrap() = phone.clone();
+    for id in ["s", "s2"] {
+        sender_for(id)
+            .send(Ok(TerminalFrame::Resized {
+                seq: fake.next_seq(),
+                cols: 52,
+                rows: 36,
+                cell_width: 0,
+                cell_height: 0,
+                controller: phone.clone(),
+            }))
+            .unwrap();
+    }
+    wait_until(
+        &mut visual,
+        "both panes show iPhone control at (52, 36)",
+        |visual| {
+            visual.executor().advance_clock(Duration::from_millis(4));
+            visual.run_until_parked();
+            mirror_s.size() == (52, 36)
+                && mirror_s2.size() == (52, 36)
+                && mirror_s.control().controller == phone
+                && mirror_s2.control().controller == phone
+                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
+        },
+    );
+    fake.claims.lock().unwrap().clear();
+    fake.takes.lock().unwrap().clear();
+
+    // Release ONLY "s" first while "s2" is still held by iPhone: tab_held_elsewhere must wait
+    // until all panes in the tab observe None before issuing auto-take claims.
+    sender_for("s")
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols: 52,
+            rows: 36,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::None,
+        }))
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "pane s observes None while s2 stays Browser",
+        |visual| {
+            visual.executor().advance_clock(Duration::from_millis(4));
+            visual.run_until_parked();
+            mirror_s.control().controller == TerminalController::None
+        },
+    );
+    assert!(
+        fake.claims.lock().unwrap().is_empty(),
+        "tab_held_elsewhere must delay auto-take while sibling pane is still Browser-controlled"
+    );
+
+    // Now release "s2" as well -> both panes recover control and converge to their exact sizes
+    // regardless of claim ordering (with zero force-takes).
+    *fake.controller.lock().unwrap() = TerminalController::None;
+    // Allow both panes' claims to grant Desktop (first claim transitions Fake.controller to Desktop,
+    // which second claim also preserves as Desktop while sending its own pane's exact size).
+    sender_for("s2")
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols: 52,
+            rows: 36,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::None,
+        }))
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "both split panes converge to Desktop control and exact split sizes",
+        |visual| {
+            visual.executor().advance_clock(Duration::from_millis(4));
+            visual.run_until_parked();
+            mirror_s.control().desktop()
+                && mirror_s2.control().desktop()
+                && mirror_s.size() == expected_s
+                && mirror_s2.size() == expected_s2
+                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_none()
+                && window
+                    .read_with(visual, |root, cx| {
+                        root.session_is_interactive("s", cx)
+                            && root.session_is_interactive("s2", cx)
+                    })
+                    .unwrap()
+        },
+    );
+    assert!(fake.takes.lock().unwrap().is_empty());
+    let claimed_sessions: std::collections::HashSet<String> = fake
+        .claims
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, session, _, _)| session.clone())
+        .collect();
+    assert_eq!(
+        claimed_sessions,
+        std::collections::HashSet::from(["s".to_owned(), "s2".to_owned()])
+    );
 }

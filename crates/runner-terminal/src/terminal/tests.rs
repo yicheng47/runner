@@ -11100,3 +11100,396 @@ fn wsl_file_link_context_maps_linux_paths_and_mounts_to_host_paths() {
         crate::terminal::LinkLookup::NeedsOffscreen
     ));
 }
+
+#[test]
+fn push_sink_resync_retains_subscription_until_replacement_and_clears_on_failures_1679() {
+    use runner_core::protocol::terminal::{
+        FrameSink, SnapshotStream, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    type SharedFrameSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
+    struct PushQueue {
+        sink: Mutex<Option<SharedFrameSink>>,
+    }
+    struct PushFrames {
+        queue: Arc<PushQueue>,
+        on_drop: Option<Sender<()>>,
+    }
+    impl Drop for PushFrames {
+        fn drop(&mut self) {
+            if let Some(tx) = self.on_drop.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    impl TerminalSubscription for PushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("push-only"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, sink: FrameSink) -> bool {
+            *self.queue.sink.lock().unwrap() = Some(Arc::from(sink));
+            true
+        }
+    }
+
+    type RpcGate = (Sender<()>, mpsc::Receiver<()>);
+    enum AttachBehavior {
+        Ready {
+            gate: Option<RpcGate>,
+            text: String,
+            on_drop: Option<Sender<()>>,
+        },
+        StageFail,
+        AttachFail,
+    }
+    struct ScriptedTransport {
+        behaviors: Mutex<VecDeque<AttachBehavior>>,
+        queues: Mutex<Vec<Arc<PushQueue>>>,
+        attaches: AtomicUsize,
+        next_sub: AtomicU64,
+    }
+    impl Transport for ScriptedTransport {
+        fn call(&self, request: Request) -> std::result::Result<Response, ClientError> {
+            match request {
+                Request::terminal_metadata { .. } => {
+                    Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+                }
+                _ => Err(ClientError::msg("unexpected request")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            self.attaches.fetch_add(1, Ordering::AcqRel);
+            let behavior = self
+                .behaviors
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra attach");
+            let sub = self.next_sub.fetch_add(1, Ordering::SeqCst);
+            match behavior {
+                AttachBehavior::Ready {
+                    gate,
+                    text,
+                    on_drop,
+                } => {
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        let _ = release.recv_timeout(Duration::from_secs(10));
+                    }
+                    let q = Arc::new(PushQueue {
+                        sink: Mutex::new(None),
+                    });
+                    self.queues.lock().unwrap().push(Arc::clone(&q));
+                    Ok(TerminalAttachment {
+                        subscriber_id: sub,
+                        snapshot: TerminalSnapshot {
+                            graphics_owner: false,
+                            seq: sub * 10,
+                            format: SnapshotFormat::Vt,
+                            unavailable: false,
+                            cols: 40,
+                            rows: 4,
+                            cell_width: 0,
+                            cell_height: 0,
+                            bytes: text.into_bytes(),
+                            title_stack: Vec::new(),
+                            stream: None,
+                            unfinished_len: 0,
+                            preceding_char: None,
+                            activity: None,
+                            controller: Default::default(),
+                        },
+                        frames: Box::new(PushFrames { queue: q, on_drop }),
+                    })
+                }
+                AttachBehavior::StageFail => {
+                    let (sink, stream) = SnapshotStream::staged(64, 64);
+                    drop(sink);
+                    let q = Arc::new(PushQueue {
+                        sink: Mutex::new(None),
+                    });
+                    self.queues.lock().unwrap().push(Arc::clone(&q));
+                    Ok(TerminalAttachment {
+                        subscriber_id: sub,
+                        snapshot: TerminalSnapshot {
+                            graphics_owner: false,
+                            seq: sub * 10,
+                            format: SnapshotFormat::GhosttyBinary,
+                            unavailable: false,
+                            cols: 40,
+                            rows: 4,
+                            cell_width: 0,
+                            cell_height: 0,
+                            bytes: Vec::new(),
+                            title_stack: Vec::new(),
+                            stream: Some(stream),
+                            unfinished_len: 0,
+                            preceding_char: None,
+                            activity: None,
+                            controller: Default::default(),
+                        },
+                        frames: Box::new(PushFrames {
+                            queue: q,
+                            on_drop: None,
+                        }),
+                    })
+                }
+                AttachBehavior::AttachFail => Err(ClientError::msg("attach failed")),
+            }
+        }
+    }
+
+    // Subcase A: Happy path retains old subscription until complete_resync installs replacement,
+    // and stray frames from the retained subscription during resync are ignored by generation.
+    {
+        let (sub1_drop_tx, sub1_drop_rx) = mpsc::channel();
+        let (sub2_drop_tx, sub2_drop_rx) = mpsc::channel();
+        let (resync_entered_tx, resync_entered_rx) = mpsc::channel();
+        let (resync_release_tx, resync_release_rx) = mpsc::channel();
+        let transport = Arc::new(ScriptedTransport {
+            behaviors: Mutex::new(VecDeque::from([
+                AttachBehavior::Ready {
+                    gate: None,
+                    text: "SUB1".into(),
+                    on_drop: Some(sub1_drop_tx),
+                },
+                AttachBehavior::Ready {
+                    gate: Some((resync_entered_tx, resync_release_rx)),
+                    text: "SUB2".into(),
+                    on_drop: Some(sub2_drop_tx),
+                },
+            ])),
+            queues: Mutex::default(),
+            attaches: AtomicUsize::new(0),
+            next_sub: AtomicU64::new(1),
+        });
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "resync-retain-a".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let sink1 = transport.queues.lock().unwrap()[0]
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(!sink1(Some(TerminalFrame::Resync)));
+        resync_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("attach_for_sync must enter while old subscription is retained");
+        mirror.flush();
+        assert!(
+            sub1_drop_rx.try_recv().is_err(),
+            "old subscription must stay alive while attach_for_sync is running"
+        );
+        // Stray frames on the retained old subscription must be rejected by generation gating.
+        assert!(!sink1(Some(TerminalFrame::Output {
+            seq: 11,
+            bytes: b"STRAY".to_vec().into(),
+        })));
+        assert!(!sink1(Some(TerminalFrame::Resync)));
+        mirror.flush();
+        assert_eq!(mirror.visible_lines()[0], "SUB1");
+        assert_eq!(transport.attaches.load(Ordering::Acquire), 2);
+        assert!(
+            sub1_drop_rx.try_recv().is_err(),
+            "stray frames during resync must not drop old subscription prematurely"
+        );
+
+        resync_release_tx.send(()).unwrap();
+        sub1_drop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old subscription must drop once complete_resync installs replacement");
+        mirror.flush();
+        assert_eq!(mirror.visible_lines()[0], "SUB2");
+        assert!(sub2_drop_rx.try_recv().is_err());
+        drop(mirror);
+        sub2_drop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("replacement subscription must drop on mirror shutdown");
+    }
+
+    // Subcase B: StageFailed drops old subscription and retains prior view.
+    {
+        let (sub1_drop_tx, sub1_drop_rx) = mpsc::channel();
+        let transport = Arc::new(ScriptedTransport {
+            behaviors: Mutex::new(VecDeque::from([
+                AttachBehavior::Ready {
+                    gate: None,
+                    text: "BEFORE_STAGE_FAIL".into(),
+                    on_drop: Some(sub1_drop_tx),
+                },
+                AttachBehavior::StageFail,
+                // Trailing AttachFail absorbs the automatic 20ms decode_retry if the test thread
+                // is delayed before drop(mirror).
+                AttachBehavior::AttachFail,
+            ])),
+            queues: Mutex::default(),
+            attaches: AtomicUsize::new(0),
+            next_sub: AtomicU64::new(1),
+        });
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "resync-retain-b".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let sink1 = transport.queues.lock().unwrap()[0]
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(!sink1(Some(TerminalFrame::Resync)));
+        sub1_drop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old subscription must drop on StageFailed");
+        mirror.flush();
+        assert_eq!(mirror.visible_lines()[0], "BEFORE_STAGE_FAIL");
+    }
+
+    // Subcase C: AttachFailed drops old subscription.
+    {
+        let (sub1_drop_tx, sub1_drop_rx) = mpsc::channel();
+        let transport = Arc::new(ScriptedTransport {
+            behaviors: Mutex::new(VecDeque::from([
+                AttachBehavior::Ready {
+                    gate: None,
+                    text: "BEFORE_ATTACH_FAIL".into(),
+                    on_drop: Some(sub1_drop_tx),
+                },
+                AttachBehavior::AttachFail,
+            ])),
+            queues: Mutex::default(),
+            attaches: AtomicUsize::new(0),
+            next_sub: AtomicU64::new(1),
+        });
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "resync-retain-c".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let sink1 = transport.queues.lock().unwrap()[0]
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(!sink1(Some(TerminalFrame::Resync)));
+        sub1_drop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old subscription must drop on AttachFailed");
+        mirror.flush();
+        assert_eq!(mirror.visible_lines()[0], "BEFORE_ATTACH_FAIL");
+    }
+
+    // Subcase D: StopFrames (reattach) drops retained subscription immediately during resync.
+    {
+        let (sub1_drop_tx, sub1_drop_rx) = mpsc::channel();
+        let (resync_entered_tx, resync_entered_rx) = mpsc::channel();
+        let (resync_release_tx, resync_release_rx) = mpsc::channel();
+        let transport = Arc::new(ScriptedTransport {
+            behaviors: Mutex::new(VecDeque::from([
+                AttachBehavior::Ready {
+                    gate: None,
+                    text: "BEFORE_STOP".into(),
+                    on_drop: Some(sub1_drop_tx),
+                },
+                AttachBehavior::Ready {
+                    gate: Some((resync_entered_tx, resync_release_rx)),
+                    text: "STALE".into(),
+                    on_drop: None,
+                },
+                AttachBehavior::Ready {
+                    gate: None,
+                    text: "AFTER_REATTACH".into(),
+                    on_drop: None,
+                },
+            ])),
+            queues: Mutex::default(),
+            attaches: AtomicUsize::new(0),
+            next_sub: AtomicU64::new(1),
+        });
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "resync-retain-d".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let sink1 = transport.queues.lock().unwrap()[0]
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(!sink1(Some(TerminalFrame::Resync)));
+        resync_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("resync must enter attach_for_sync");
+        assert!(sub1_drop_rx.try_recv().is_err());
+
+        mirror.reattach().unwrap();
+        sub1_drop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("StopFrames via reattach must drop retained old subscription");
+        assert_eq!(mirror.visible_lines()[0], "AFTER_REATTACH");
+        resync_release_tx.send(()).unwrap();
+    }
+
+    // Subcase E: Shutdown (drop(mirror)) drops retained subscription immediately during resync.
+    {
+        let (sub1_drop_tx, sub1_drop_rx) = mpsc::channel();
+        let (resync_entered_tx, resync_entered_rx) = mpsc::channel();
+        let (resync_release_tx, resync_release_rx) = mpsc::channel();
+        let transport = Arc::new(ScriptedTransport {
+            behaviors: Mutex::new(VecDeque::from([
+                AttachBehavior::Ready {
+                    gate: None,
+                    text: "BEFORE_SHUTDOWN".into(),
+                    on_drop: Some(sub1_drop_tx),
+                },
+                AttachBehavior::Ready {
+                    gate: Some((resync_entered_tx, resync_release_rx)),
+                    text: "STALE".into(),
+                    on_drop: None,
+                },
+            ])),
+            queues: Mutex::default(),
+            attaches: AtomicUsize::new(0),
+            next_sub: AtomicU64::new(1),
+        });
+        let mirror = TerminalMirror::attach(
+            DaemonClient::new(transport.clone()),
+            "resync-retain-e".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let sink1 = transport.queues.lock().unwrap()[0]
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(!sink1(Some(TerminalFrame::Resync)));
+        resync_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("resync must enter attach_for_sync");
+        assert!(sub1_drop_rx.try_recv().is_err());
+
+        drop(mirror);
+        sub1_drop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Shutdown must drop retained old subscription");
+        resync_release_tx.send(()).unwrap();
+    }
+}
