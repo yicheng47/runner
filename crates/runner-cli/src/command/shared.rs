@@ -237,7 +237,6 @@ pub(super) trait Caller {
             message: "remote_computers is not implemented for this caller".into(),
         })
     }
-    #[allow(dead_code)]
     async fn remote_overview(
         &self,
         _computer: &str,

@@ -23,6 +23,7 @@ mod mission;
 mod msg;
 mod node;
 mod project;
+mod remote_mission;
 mod role;
 mod session;
 mod shared;
@@ -40,6 +41,7 @@ use mission::*;
 use msg::*;
 use node::*;
 use project::*;
+use remote_mission::*;
 use role::*;
 use session::*;
 use shared::*;
@@ -772,13 +774,9 @@ async fn run_connected(
             if let Some(raw_node) = cli.node.as_deref() {
                 match resolve_target_node(client, raw_node, context).await? {
                     ResolvedTarget::Local => run_mission(client, command, context, session).await,
-                    ResolvedTarget::Remote(node) => Err(CliError {
-                        code: 1,
-                        message: format!(
-                            "remote mission dispatch for {} is not wired yet",
-                            node.name
-                        ),
-                    }),
+                    ResolvedTarget::Remote(node) => {
+                        run_remote_mission(client, &node, command).await
+                    }
                 }
             } else {
                 run_mission(client, command, context, session).await
