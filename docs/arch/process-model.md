@@ -55,6 +55,10 @@ native reports + hooks + activity → SessionModel → status events and mission
 
 The reader sends output through a channel. The forwarder queues bytes for clients before authoritative parsing so both sides can parse concurrently. To attach, the manager requests an actor snapshot at sequence N and subscribes to subsequent output under one lock. It waits for the snapshot after releasing the lock. Unfinished parser input and synchronized-update state survive the handoff. Queue overflow forces a slow subscriber to resync.
 
+Shell title and local OSC 7 directory changes reach mirrors through `terminal/metadata-changed`. The bridge coalesces these events with `session/updated` and `router/delivery-blocked` on its bounded RPC pool. On `daemon/lagged` it marks pending attaches for reconciliation and refreshes attached mirrors after releasing the sessions lock. Neither push nor pull subscriptions fetch metadata for ordinary output or resize frames.
+
+A failed change, attach, reattach or resync fetch arms the mirror actor’s existing deadline loop. It retries after 50, 150 and 500 ms. Each fresh trigger gets a new retry budget. A delayed success can update older visible state, but only a reply covering the highest failed request sequence clears recovery. A changed result from a retry or resync wakes the app even when the session has no visible pane.
+
 The authoritative model keeps parsing with no viewer attached. Its effects worker handles ordinary terminal queries. A designated local mirror can own Kitty graphics, process the original commands and return replies and cursor effects through the [graphics acknowledgment path](../tech/libghostty-vt.md#viewer-owned-kitty-graphics-and-pixel-geometry). Other mirrors discard generated replies.
 
 GPUI wake batching affects when panes repaint. Session status comes from the daemon’s reducer, which considers native program status, hooks and activity according to the adapter. Output silence alone cannot establish turn completion.

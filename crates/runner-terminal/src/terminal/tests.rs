@@ -5813,15 +5813,13 @@ fn recv_based_mirror_drop_cancels_idle_reader_and_avoids_self_join_deadlock() {
     let (entered_tx, entered_rx) = mpsc::channel();
     let (meta_entered_tx, meta_entered_rx) = mpsc::channel();
     let (meta_release_tx, meta_release_rx) = mpsc::channel();
-    let cancels = Arc::new(AtomicUsize::new(0));
-    let exited = Arc::new(AtomicBool::new(false));
     let transport = Arc::new(RecvTransport {
         frames: Mutex::new(Some(BlockingRecvFrames {
             rx,
             tx: tx.clone(),
-            cancels: Arc::clone(&cancels),
+            cancels: Arc::default(),
             entered: entered_tx,
-            exited: Arc::clone(&exited),
+            exited: Arc::default(),
         })),
         on_metadata: Mutex::new(None),
     });
@@ -5836,11 +5834,17 @@ fn recv_based_mirror_drop_cancels_idle_reader_and_avoids_self_join_deadlock() {
         let _ = meta_entered_tx.send(());
         let _ = meta_release_rx.recv_timeout(Duration::from_secs(5));
     }));
-    tx.send(Ok(TerminalFrame::Output {
-        seq: 1,
-        bytes: b"hi".to_vec().into(),
-    }))
-    .unwrap();
+    let (next_tx, next_rx) = mpsc::channel();
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let exited = Arc::new(AtomicBool::new(false));
+    *transport.frames.lock().unwrap() = Some(BlockingRecvFrames {
+        rx: next_rx,
+        tx: next_tx,
+        cancels: cancels.clone(),
+        entered: mpsc::channel().0,
+        exited: exited.clone(),
+    });
+    tx.send(Ok(TerminalFrame::Resync)).unwrap();
     meta_entered_rx
         .recv_timeout(Duration::from_secs(5))
         .unwrap();
@@ -9367,10 +9371,25 @@ fn mirror_async_resync_and_metadata_do_not_block_ui_or_shutdown_1626() {
             .unwrap()
             .clone()
             .unwrap();
+        let (drained, drained_rx) = mpsc::channel();
+        mirror.test_set_after_drain_slice(Some(Arc::new(move || {
+            let _ = drained.send(());
+        })));
+        let before = mirror.shared.metadata_state.lock().unwrap().requested_seq;
         assert!(sink(Some(TerminalFrame::Output {
             seq: 11,
             bytes: b"\r\nLIVE_OUTPUT".to_vec().into(),
         })));
+        drained_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            mirror.shared.metadata_state.lock().unwrap().requested_seq,
+            before
+        );
+        assert!(mirror
+            .visible_lines()
+            .iter()
+            .any(|line| line.contains("LIVE_OUTPUT")));
+        mirror.shared.request_metadata_refresh(true);
         meta_entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("off-actor metadata refresh must enter transport");
@@ -11493,3 +11512,5 @@ fn push_sink_resync_retains_subscription_until_replacement_and_clears_on_failure
         resync_release_tx.send(()).unwrap();
     }
 }
+
+mod metadata;

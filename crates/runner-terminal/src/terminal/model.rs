@@ -14,6 +14,7 @@ pub trait TerminalHost: Send + Sync + 'static {
     fn write_input(&self, session_id: &str, bytes: &[u8]) -> Result<()>;
     fn write_reply(&self, session_id: &str, bytes: &[u8]) -> Result<()>;
     fn report_input_state(&self, session_id: &str, observation: InputObservation);
+    fn live_cwd_changed(&self, _session_id: &str) {}
     fn set_live_title(&self, session_id: &str, title: &str) -> Result<()>;
     fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<()>;
     fn is_local_host(&self, host: &str) -> bool;
@@ -136,6 +137,7 @@ pub struct ModelOptions {
 enum HostEffect {
     WriteReply(Vec<u8>),
     TitleChanged(String),
+    LiveCwdChanged,
     ClipboardStore {
         target: ClipboardTarget,
         text: String,
@@ -507,6 +509,7 @@ impl TerminalModel {
                         HostEffect::WriteReply(bytes) => {
                             let _ = fx_host.write_reply(&fx_session, &bytes);
                         }
+                        HostEffect::LiveCwdChanged => fx_host.live_cwd_changed(&fx_session),
                         HostEffect::TitleChanged(raw) => {
                             let cleaned = match fx_runtime {
                                 Some(runtime) if !runtime.is_shell() => {
@@ -1208,7 +1211,12 @@ impl ModelActor {
                         if let Some(cwd) =
                             parse_cwd_report(&raw_pwd, &|host| self.host.is_local_host(host))
                         {
-                            *self.shared.live_cwd.lock().unwrap() = Some(cwd);
+                            let mut slot = self.shared.live_cwd.lock().unwrap();
+                            if slot.as_ref() != Some(&cwd) {
+                                *slot = Some(cwd);
+                                drop(slot);
+                                let _ = self.effects_tx.send(HostEffect::LiveCwdChanged);
+                            }
                         }
                     }
                 }
@@ -2581,6 +2589,7 @@ mod clipboard_tests {
 
     #[derive(Default)]
     struct Host {
+        cwd_changes: Mutex<usize>,
         stores: Mutex<Vec<(ClipboardTarget, String)>>,
         replies: Mutex<Vec<Vec<u8>>>,
     }
@@ -2603,6 +2612,10 @@ mod clipboard_tests {
         }
         fn is_local_host(&self, host: &str) -> bool {
             host.is_empty() || host.eq_ignore_ascii_case("localhost")
+        }
+        fn live_cwd_changed(&self, session_id: &str) {
+            assert_eq!(session_id, "osc7");
+            *self.cwd_changes.lock().unwrap() += 1;
         }
         fn clipboard_store(&self, session_id: &str, target: ClipboardTarget, text: &str) {
             assert_eq!(session_id, "osc52");
@@ -2707,6 +2720,49 @@ mod clipboard_tests {
                 b"\x1b[?5522;0$y".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn osc7_notifies_only_distinct_local_shell_directories() {
+        let prefix = if cfg!(windows) { "/C:/tmp" } else { "/tmp" };
+        for runtime in [runner_core::Runtime::Shell, runner_core::Runtime::Codex] {
+            let host = Arc::new(Host::default());
+            let model = TerminalModel::new(
+                host.clone(),
+                "osc7".into(),
+                80,
+                4,
+                ModelOptions {
+                    runtime: Some(runtime),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for (seq, (name, dir, count)) in [
+                ("foreign", "a", 0),
+                ("localhost", "a", 1),
+                ("localhost", "a", 1),
+                ("foreign", "b", 1),
+                ("localhost", "b", 2),
+                ("localhost", "a", 3),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                model.feed_output(
+                    seq as u64 + 1,
+                    format!("\x1b]7;file://{name}{prefix}/{dir}\x07").as_bytes(),
+                );
+                model.flush_events();
+                assert_eq!(
+                    *host.cwd_changes.lock().unwrap(),
+                    if runtime.is_shell() { count } else { 0 }
+                );
+            }
+            for worker in model.stop_workers() {
+                worker.join().unwrap();
+            }
+        }
     }
 
     #[test]

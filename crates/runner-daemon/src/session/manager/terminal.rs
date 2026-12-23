@@ -550,6 +550,9 @@ impl TerminalHost for Host {
             manager.report_input_state(id, observation);
         }
     }
+    fn live_cwd_changed(&self, id: &str) {
+        self.events.terminal_metadata_changed(id);
+    }
     fn set_live_title(&self, id: &str, title: &str) -> HostResult<()> {
         if !self.agent {
             self.events.terminal_metadata_changed(id);

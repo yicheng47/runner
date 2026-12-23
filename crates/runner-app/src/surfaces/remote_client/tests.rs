@@ -15523,6 +15523,7 @@ fn remote_terminal_wake_coalesces_bursts_and_only_notifies_root_on_label_or_cont
     root_notifies.store(0, Ordering::SeqCst);
     emitted.lock().unwrap().clear();
     transport.set_test_metadata("Updated remote title".into(), None);
+    mirror.refresh_metadata();
     fake.frame_senders.lock().unwrap()[0]
         .send(Ok(TerminalFrame::Output {
             seq: fake.next_seq(),
@@ -15556,6 +15557,7 @@ fn remote_terminal_wake_coalesces_bursts_and_only_notifies_root_on_label_or_cont
     root_notifies.store(0, Ordering::SeqCst);
     emitted.lock().unwrap().clear();
     transport.set_test_metadata("Updated remote title".into(), Some(live_dir.clone()));
+    mirror.refresh_metadata();
     fake.frame_senders.lock().unwrap()[0]
         .send(Ok(TerminalFrame::Output {
             seq: fake.next_seq(),
@@ -20814,14 +20816,24 @@ fn split_tab_two_pane_auto_take_recovery_converges_to_each_panes_exact_size_1679
         "asymmetric split panes should measure distinct sizes"
     );
 
-    let sender_for = |session: &str| {
-        let attaches = fake.attaches.lock().unwrap();
-        let senders = fake.frame_senders.lock().unwrap();
-        let idx = attaches
+    let send_resize = |session: &str, cols, rows, controller| {
+        let idx = fake
+            .attaches
+            .lock()
+            .unwrap()
             .iter()
             .rposition(|item| item.session == session)
             .unwrap();
-        senders[idx].clone()
+        fake.frame_senders.lock().unwrap()[idx]
+            .send(Ok(TerminalFrame::Resized {
+                seq: fake.next_seq(),
+                cols,
+                rows,
+                cell_width: 0,
+                cell_height: 0,
+                controller,
+            }))
+            .unwrap();
     };
     let phone = TerminalController::Browser {
         channel: 0,
@@ -20829,16 +20841,7 @@ fn split_tab_two_pane_auto_take_recovery_converges_to_each_panes_exact_size_1679
     };
     *fake.controller.lock().unwrap() = phone.clone();
     for id in ["s", "s2"] {
-        sender_for(id)
-            .send(Ok(TerminalFrame::Resized {
-                seq: fake.next_seq(),
-                cols: 52,
-                rows: 36,
-                cell_width: 0,
-                cell_height: 0,
-                controller: phone.clone(),
-            }))
-            .unwrap();
+        send_resize(id, 52, 36, phone.clone());
     }
     wait_until(
         &mut visual,
@@ -20858,16 +20861,7 @@ fn split_tab_two_pane_auto_take_recovery_converges_to_each_panes_exact_size_1679
 
     // Release ONLY "s" first while "s2" is still held by iPhone: tab_held_elsewhere must wait
     // until all panes in the tab observe None before issuing auto-take claims.
-    sender_for("s")
-        .send(Ok(TerminalFrame::Resized {
-            seq: fake.next_seq(),
-            cols: 52,
-            rows: 36,
-            cell_width: 0,
-            cell_height: 0,
-            controller: TerminalController::None,
-        }))
-        .unwrap();
+    send_resize("s", 52, 36, TerminalController::None);
     wait_until(
         &mut visual,
         "pane s observes None while s2 stays Browser",
@@ -20885,24 +20879,22 @@ fn split_tab_two_pane_auto_take_recovery_converges_to_each_panes_exact_size_1679
     // Now release "s2" as well -> both panes recover control and converge to their exact sizes
     // regardless of claim ordering (with zero force-takes).
     *fake.controller.lock().unwrap() = TerminalController::None;
-    // Allow both panes' claims to grant Desktop (first claim transitions Fake.controller to Desktop,
-    // which second claim also preserves as Desktop while sending its own pane's exact size).
-    sender_for("s2")
-        .send(Ok(TerminalFrame::Resized {
-            seq: fake.next_seq(),
-            cols: 52,
-            rows: 36,
-            cell_width: 0,
-            cell_height: 0,
-            controller: TerminalController::None,
-        }))
-        .unwrap();
+    fake.sizes.lock().unwrap().clear();
+    send_resize("s2", 52, 36, TerminalController::None);
     wait_until(
         &mut visual,
         "both split panes converge to Desktop control and exact split sizes",
         |visual| {
             visual.executor().advance_clock(Duration::from_millis(4));
             visual.run_until_parked();
+            // A claim can use the shorter grid measured with the takeover banner.
+            // Acknowledge the actual viewport updates after the banner disappears.
+            let resizes = std::mem::take(&mut *fake.sizes.lock().unwrap());
+            for (address, cols, rows) in resizes {
+                let (_, id) = runner_core::remote::terminal_target(&address).unwrap();
+                let controller = fake.controller.lock().unwrap().clone();
+                send_resize(id, cols, rows, controller);
+            }
             mirror_s.control().desktop()
                 && mirror_s2.control().desktop()
                 && mirror_s.size() == expected_s
