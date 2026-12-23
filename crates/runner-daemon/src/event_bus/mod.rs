@@ -268,11 +268,11 @@ struct BusState {
     next_offset: u64,
     /// Current team reached by broadcasts, projected from human join and leave signals.
     handles: Vec<String>,
-    inbox: BTreeMap<String, RoleInbox>,
+    inbox: BTreeMap<String, SlotInbox>,
 }
 
 #[derive(Default)]
-struct RoleInbox {
+struct SlotInbox {
     matched: Vec<String>, // ULIDs in append order
     offsets: BTreeMap<String, u64>,
     start_offset: u64,
@@ -290,7 +290,7 @@ impl BusState {
     fn new(mission_id: String, handles: Vec<String>) -> Self {
         let mut inbox = BTreeMap::new();
         for h in &handles {
-            inbox.insert(h.clone(), RoleInbox::default());
+            inbox.insert(h.clone(), SlotInbox::default());
         }
         Self {
             mission_id,
@@ -348,9 +348,9 @@ impl BusState {
                         self.handles.retain(|existing| existing != handle);
                         self.inbox.insert(
                             handle.to_owned(),
-                            RoleInbox {
+                            SlotInbox {
                                 start_offset: entry.next_offset,
-                                ..RoleInbox::default()
+                                ..SlotInbox::default()
                             },
                         );
                     }
@@ -373,9 +373,9 @@ impl BusState {
                     }
                     let inbox = self.inbox.entry(handle.to_owned()).or_default();
                     if inbox.start_offset == 0 {
-                        *inbox = RoleInbox {
+                        *inbox = SlotInbox {
                             start_offset: entry.next_offset,
-                            ..RoleInbox::default()
+                            ..SlotInbox::default()
                         };
                     }
                 }

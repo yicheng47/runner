@@ -76,7 +76,7 @@ The log is the restart recovery record. Appending does not call `sync_all` or `s
 
 The per-mission [`EventBus`](../../crates/runner-daemon/src/event_bus/mod.rs) watches the mission directory and tails the log from a byte offset. A filesystem notification is a prompt to check the file, not the event itself. A 500 ms receive timeout also triggers a tail, so a missed watcher notification does not permanently strand a message. Malformed complete lines are skipped with diagnostics; an incomplete trailing line waits for completion or append-time repair.
 
-For a handle `h`, the inbox contains message events from another sender whose recipients are empty or include `h`. Signals are excluded. `RoleInbox` tracks matching IDs and offsets, a read index, a read watermark and the membership start offset. Original members start at the beginning; later members start after their `role_joined` boundary. Membership changes are folded in log order.
+For a handle `h`, the inbox contains message events from another sender whose recipients are empty or include `h`. Signals are excluded. `SlotInbox` tracks matching IDs and offsets, a read index, a read watermark and the membership start offset. Original members start at the beginning; later members start after their `role_joined` boundary. Membership changes are folded in log order.
 
 Three event surfaces have different jobs:
 
