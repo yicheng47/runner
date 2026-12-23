@@ -2066,7 +2066,7 @@ fn worktree_actions_optional_fields_and_errors_round_trip_with_legacy_compatibil
 
     let start_mission = ActionRequest::StartMission {
         id: 52,
-        crew: "crew-1".into(),
+        crew: Some("crew-1".into()),
         project: None,
         title: "Remote WT".into(),
         goal: Some("Ship it".into()),
@@ -2382,5 +2382,52 @@ fn question_actions_and_feed_additions_round_trip() {
         let content: FeedContent = serde_json::from_value(wire.clone()).unwrap();
         assert!(!matches!(content, FeedContent::Unknown(_)));
         assert_eq!(serde_json::to_value(content).unwrap(), wire);
+    }
+}
+
+#[test]
+fn crewless_start_mission_wire_compatibility_and_validation() {
+    assert!(!ActionRequest::NAMES.contains(&CREWLESS_MISSION_START_FEATURE));
+
+    let legacy_raw = fixture("start_mission");
+    assert_eq!(legacy_raw["crew"], json!("crew-a"));
+    let legacy_decoded = ClientMessage::decode(&serde_json::to_vec(&legacy_raw).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(&legacy_decoded).unwrap(), legacy_raw);
+
+    let crewless = ActionRequest::StartMission {
+        id: 91,
+        crew: None,
+        project: Some("proj-1".into()),
+        title: "Crewless".into(),
+        goal: Some("Ad-hoc task".into()),
+        cwd: Some("/repo".into()),
+        worktree: None,
+        cols: 120,
+        rows: 40,
+    };
+    let wire = serde_json::to_value(&crewless).unwrap();
+    assert!(wire.get("crew").is_none(), "None crew should be omitted");
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&wire).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(crewless.clone()))
+    );
+
+    let mut with_null = wire.clone();
+    with_null["crew"] = Value::Null;
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&with_null).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(crewless))
+    );
+
+    for bad_crew in [json!(123), json!(true), json!([]), json!({})] {
+        let mut invalid = wire.clone();
+        invalid["crew"] = bad_crew;
+        let err = ClientMessage::decode(&serde_json::to_vec(&invalid).unwrap()).unwrap_err();
+        assert_eq!(err.id, Some(91));
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(
+            err.message.contains("field crew must be a string or null."),
+            "{err:?}"
+        );
     }
 }

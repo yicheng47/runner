@@ -2352,8 +2352,34 @@ fn required_worktree_features(message: &c::ClientMessage) -> &'static [&'static 
         _ => &[],
     }
 }
+fn required_feature_error(
+    message: &c::ClientMessage,
+    features: &HashSet<String>,
+) -> Option<&'static str> {
+    let required_worktree = required_worktree_features(message);
+    if !required_worktree.is_empty()
+        && !required_worktree
+            .iter()
+            .all(|feature| features.contains(*feature))
+    {
+        return Some(WORKTREE_UNSUPPORTED_ERROR);
+    }
+    if let c::ClientMessage::Action(action) = message {
+        if let c::ActionRequest::StartMission { crew: None, .. } = action.as_ref() {
+            if !["startMission", c::CREWLESS_MISSION_START_FEATURE]
+                .iter()
+                .all(|feature| features.contains(*feature))
+            {
+                return Some(CREWLESS_MISSION_UNSUPPORTED_ERROR);
+            }
+        }
+    }
+    None
+}
 pub(super) const WORKTREE_UNSUPPORTED_ERROR: &str =
     "The remote computer no longer supports that worktree action. Refresh and choose again.";
+pub(super) const CREWLESS_MISSION_UNSUPPORTED_ERROR: &str =
+    "The remote computer requires a newer Runner version to start a mission without a crew. Pass --crew <name> or update Runner on that computer.";
 pub(super) struct Session {
     writer: Writer,
     records: Records,
@@ -2623,13 +2649,8 @@ impl Session {
             let _ = reply.send(Err("Unsupported remote request".into()));
             return false;
         };
-        let required = required_worktree_features(&message);
-        if !required.is_empty()
-            && !required
-                .iter()
-                .all(|feature| self.features.contains(*feature))
-        {
-            let _ = reply.send(Err(WORKTREE_UNSUPPORTED_ERROR.into()));
+        if let Some(error) = required_feature_error(&message, &self.features) {
+            let _ = reply.send(Err(error.into()));
             return false;
         }
         let subscription = match &message {
@@ -8235,7 +8256,7 @@ mod tests {
             })),
             c::ClientMessage::Action(Box::new(c::ActionRequest::StartMission {
                 id: 34,
-                crew: "c1".into(),
+                crew: Some("c1".into()),
                 project: None,
                 title: "M".into(),
                 goal: None,
@@ -8472,7 +8493,7 @@ mod tests {
                 vec!["startMission"],
                 c::ClientMessage::Action(Box::new(c::ActionRequest::StartMission {
                     id: 10,
-                    crew: "c1".into(),
+                    crew: Some("c1".into()),
                     project: None,
                     title: "M".into(),
                     goal: None,
@@ -10589,5 +10610,115 @@ mod tests {
             "uninterrupted None snapshot must not bump occupied_epoch"
         );
         drop(mirror);
+    }
+
+    #[tokio::test]
+    async fn session_request_gates_crewless_start_mission_and_combined_worktree_capabilities() {
+        let worktree_spec = Some(runner_core::protocol::WorktreeSpec {
+            branch: "feat/crewless".into(),
+            base: None,
+        });
+        let crewless_plain = || {
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartMission {
+                id: 60,
+                crew: None,
+                project: None,
+                title: "Ad-hoc".into(),
+                goal: None,
+                cwd: Some("/repo".into()),
+                worktree: None,
+                cols: 120,
+                rows: 40,
+            }))
+        };
+        let crewless_worktree = || {
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartMission {
+                id: 61,
+                crew: None,
+                project: None,
+                title: "Ad-hoc WT".into(),
+                goal: None,
+                cwd: Some("/repo".into()),
+                worktree: worktree_spec.clone(),
+                cols: 120,
+                rows: 40,
+            }))
+        };
+
+        for (label, advertised, message, expected_error) in [
+            (
+                "crewless startMission requires crewlessMissionStart",
+                vec!["startMission"],
+                crewless_plain(),
+                CREWLESS_MISSION_UNSUPPORTED_ERROR,
+            ),
+            (
+                "crewless startMission requires startMission alongside crewlessMissionStart",
+                vec![c::CREWLESS_MISSION_START_FEATURE],
+                crewless_plain(),
+                CREWLESS_MISSION_UNSUPPORTED_ERROR,
+            ),
+            (
+                "crewless + worktree missing crewlessMissionStart fails",
+                vec!["startMission", "worktreeStart"],
+                crewless_worktree(),
+                CREWLESS_MISSION_UNSUPPORTED_ERROR,
+            ),
+            (
+                "crewless + worktree missing worktreeStart fails",
+                vec!["startMission", c::CREWLESS_MISSION_START_FEATURE],
+                crewless_worktree(),
+                WORKTREE_UNSUPPORTED_ERROR,
+            ),
+        ] {
+            let (mut session, _) = session().await;
+            session.features = advertised.into_iter().map(str::to_owned).collect();
+            let id = message.id().unwrap();
+            let (reply, rx) = oneshot::channel();
+            assert!(!session.request(message, reply), "{label}");
+            assert!(
+                !session.has_pending(id) && session.outgoing.is_empty(),
+                "{label}"
+            );
+            assert_eq!(
+                rx.await.unwrap().unwrap_err().message,
+                expected_error,
+                "{label}"
+            );
+        }
+
+        // Crew-based startMission without worktree still passes on older hosts lacking crewlessMissionStart.
+        let (mut legacy_session, _) = session().await;
+        legacy_session.features = ["startMission"].into_iter().map(str::to_owned).collect();
+        let (reply, _rx) = oneshot::channel();
+        assert!(legacy_session.request(
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartMission {
+                id: 62,
+                crew: Some("c1".into()),
+                project: None,
+                title: "Legacy".into(),
+                goal: None,
+                cwd: Some("/repo".into()),
+                worktree: None,
+                cols: 120,
+                rows: 40,
+            })),
+            reply,
+        ));
+        assert!(legacy_session.has_pending(62));
+
+        // Combined crewless + worktree succeeds when both capabilities are advertised.
+        let (mut modern_session, _) = session().await;
+        modern_session.features = [
+            "startMission",
+            "worktreeStart",
+            c::CREWLESS_MISSION_START_FEATURE,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (reply, _rx) = oneshot::channel();
+        assert!(modern_session.request(crewless_worktree(), reply));
+        assert!(modern_session.has_pending(61));
     }
 }

@@ -228,7 +228,8 @@ pub enum ActionRequest {
     },
     StartMission {
         id: u64,
-        crew: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crew: Option<String>,
         project: Option<String>,
         title: String,
         goal: Option<String>,
@@ -486,7 +487,20 @@ impl ActionRequest {
                         .flatten()
                 }),
             "startMission" => {
-                fields!(crew: String => "a string", project: Option<String> => "a string or null", title: String => "a string", goal: Option<String> => "a string or null", cwd: Option<String> => "a string or null", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
+                value
+                    .get("crew")
+                    .is_some()
+                    .then(|| {
+                        super::messages::field_problem::<Option<String>>(
+                            value,
+                            "crew",
+                            "a string or null",
+                        )
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        fields!(project: Option<String> => "a string or null", title: String => "a string", goal: Option<String> => "a string or null", cwd: Option<String> => "a string or null", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
+                    })
                     .or_else(|| {
                         value
                             .get("worktree")

@@ -1020,6 +1020,9 @@ impl DaemonCore {
                 rows,
                 ..
             } => {
+                if crew.as_deref().is_some_and(|id| id.trim().is_empty()) {
+                    return Err(bad_request());
+                }
                 if let Some(ref spec) = worktree {
                     validate_worktree_spec(spec)?;
                 }
@@ -1027,7 +1030,7 @@ impl DaemonCore {
                 let output = crate::daemon::block_on(ops::mission::mission_start_impl_with_size(
                     core,
                     p::MissionStart {
-                        crew_id: Some(crew),
+                        crew_id: crew,
                         scope: p::ProjectScope::or_root(project),
                         title,
                         goal_override: goal,
@@ -3803,7 +3806,7 @@ mod tests {
         let mission_out = daemon
             .action(ActionRequest::StartMission {
                 id: 3,
-                crew: "c1".into(),
+                crew: Some("c1".into()),
                 project: None,
                 title: "WT Mission".into(),
                 goal: Some("Work in repo A".into()),
@@ -5237,5 +5240,115 @@ mod tests {
             );
             std::fs::remove_file(repo.join("apps/sub-link")).unwrap();
         }
+    }
+
+    #[test]
+    fn crewless_start_mission_accepts_none_rejects_blank_and_allows_add_role() {
+        assert!(crate::companion::FEATURES.contains(&CREWLESS_MISSION_START_FEATURE));
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let work_dir = temp.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let core = worktree_test_core(&data_dir);
+        {
+            let conn = core.db.get().unwrap();
+            let now = chrono::Utc::now();
+            repo::role::insert(
+                &conn,
+                &repo::role::RoleRow {
+                    id: "r-solo".into(),
+                    handle: "coder".into(),
+                    display_name: "Coder".into(),
+                    runtime: "codex".into(),
+                    command: "codex".into(),
+                    args_json: None,
+                    working_dir: None,
+                    system_prompt: None,
+                    env_json: None,
+                    model: None,
+                    effort: None,
+                    codex_speed: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .unwrap();
+        }
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
+
+        for blank in ["", "   "] {
+            let err = daemon
+                .action(ActionRequest::StartMission {
+                    id: 1,
+                    crew: Some(blank.into()),
+                    project: None,
+                    title: "Blank crew".into(),
+                    goal: None,
+                    cwd: Some(work_dir.to_string_lossy().into_owned()),
+                    worktree: None,
+                    cols: 120,
+                    rows: 40,
+                })
+                .unwrap_err();
+            assert_eq!(err.0, ErrorCode::BadRequest, "blank={blank:?}");
+        }
+
+        let started = daemon
+            .action(ActionRequest::StartMission {
+                id: 2,
+                crew: None,
+                project: None,
+                title: "Ad-hoc mission".into(),
+                goal: Some("Investigate".into()),
+                cwd: Some(work_dir.to_string_lossy().into_owned()),
+                worktree: None,
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        let mission_id = started["mission"].as_str().unwrap().to_owned();
+        let wait_spawns = |mission_id: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while core.sessions.has_pending_mission_spawns(mission_id)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                !core.sessions.has_pending_mission_spawns(mission_id),
+                "timed out waiting for pending mission spawns on {mission_id}"
+            );
+        };
+        wait_spawns(&mission_id);
+        {
+            let conn = core.db.get().unwrap();
+            let mission = repo::mission::get(&conn, &mission_id).unwrap().unwrap();
+            assert_eq!(mission.crew_id, None);
+            assert_eq!(mission.title, "Ad-hoc mission");
+            assert_eq!(mission.goal_override.as_deref(), Some("Investigate"));
+        }
+
+        let added = daemon
+            .action(ActionRequest::AddMissionRole {
+                id: 3,
+                mission: mission_id.clone(),
+                role: "r-solo".into(),
+                handle: Some("worker".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                task: Some("Do the thing".into()),
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        assert_eq!(added["mission"], mission_id);
+        assert_eq!(added["handle"], "worker");
+        assert!(added["session"].as_str().is_some_and(|s| !s.is_empty()));
+        wait_spawns(&mission_id);
     }
 }
