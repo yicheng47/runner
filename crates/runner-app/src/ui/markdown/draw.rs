@@ -652,6 +652,16 @@ impl Draw<'_> {
 
     fn content(&self, row: &Row) -> AnyElement {
         match &row.kind {
+            RowKind::FrontMatterField {
+                key,
+                value,
+                first,
+                last,
+                key_columns,
+            } => self.front_matter_field(key, value, *first, *last, *key_columns),
+            RowKind::FrontMatterYaml { yaml, line, bytes } => {
+                self.front_matter_yaml(yaml, *line, bytes.clone())
+            }
             RowKind::Heading(level, text) => self.heading(*level, text),
             RowKind::Paragraph(text) => self.paragraph(text),
             RowKind::Image(image) => self.image(image, format!("md-{}-image", self.index)),
@@ -665,6 +675,186 @@ impl Draw<'_> {
             } => self.table_row(alignments, cells, *head, *last),
             RowKind::Rule => self.rule(),
             RowKind::Html(line) => self.html(line),
+        }
+    }
+
+    fn front_matter_field(
+        &self,
+        key: &str,
+        value: &str,
+        first: bool,
+        last: bool,
+        key_columns: u16,
+    ) -> AnyElement {
+        let len = key.len() + 1 + value.len();
+        let row_index = self.index;
+        match &self.surface {
+            Surface::Document { look, .. } => {
+                let scale = look.base / 13.;
+                let key_size = look.code_size();
+                let value_size = px(look.base * (12.5 / 13.));
+                let line_height = px((look.base * (18. / 13.)).round());
+                let min_key_w = (78. * scale).round();
+                let max_key_w = (156. * scale).round();
+                let desired_key_w =
+                    (f32::from(key_columns) * f32::from(key_size) * 0.62 + 4.).ceil();
+                let key_width = px(desired_key_w.clamp(min_key_w, max_key_w));
+                let gap = px((12. * scale).round());
+
+                let key_display = if key.is_empty() {
+                    " ".to_owned()
+                } else {
+                    key.to_owned()
+                };
+                let key_runs = vec![Self::run(
+                    key_display.len(),
+                    look.mono.clone(),
+                    theme::muted(),
+                )];
+                let key_styled = StyledText::new(key_display).with_runs(key_runs);
+
+                let value_display = if value.is_empty() {
+                    " ".to_owned()
+                } else {
+                    value.to_owned()
+                };
+                let value_runs = vec![Self::run(
+                    value_display.len(),
+                    look.ui.clone(),
+                    theme::text(),
+                )];
+                let value_styled = StyledText::new(value_display).with_runs(value_runs);
+
+                let inner = div()
+                    .when(cfg!(test), move |el| {
+                        el.debug_selector(move || format!("FILE_MD_FM_ROW {row_index}"))
+                    })
+                    .w_full()
+                    .min_w(px(0.))
+                    .px(px(12.))
+                    .pt(px(if first { 10. } else { 2. }))
+                    .pb(px(if last { 10. } else { 2. }))
+                    .when(first, |el| el.rounded_t(px(5.)))
+                    .when(last, |el| el.rounded_b(px(5.)))
+                    .flex()
+                    .items_start()
+                    .gap(gap)
+                    .child(
+                        div()
+                            .when(cfg!(test), move |el| {
+                                el.debug_selector(move || format!("FILE_MD_FM_KEY {row_index}"))
+                            })
+                            .flex_none()
+                            .w(key_width)
+                            .max_w(relative(0.4))
+                            .min_w(px(0.))
+                            .text_size(key_size)
+                            .line_height(line_height)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .whitespace_normal()
+                                    .child(key_styled),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .when(cfg!(test), move |el| {
+                                el.debug_selector(move || format!("FILE_MD_FM_VALUE {row_index}"))
+                            })
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(value_size)
+                            .line_height(line_height)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .whitespace_normal()
+                                    .child(value_styled),
+                            ),
+                    );
+
+                div()
+                    .when(cfg!(test) && first, |el| {
+                        el.debug_selector(|| "FILE_MD_FRONT_MATTER".into())
+                    })
+                    .w_full()
+                    .min_w(px(0.))
+                    .bg(theme::panel())
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(theme::border())
+                    .when(first, |el| el.border_t_1().rounded_t(px(6.)))
+                    .when(last, |el| el.border_b_1().rounded_b(px(6.)))
+                    .child(self.whole_row(inner, len))
+                    .into_any_element()
+            }
+            Surface::Compact { doc_id, .. } => {
+                // Compact parsing does not emit front matter; keep a safe fallback.
+                div()
+                    .line_height(rems(20. / 16.))
+                    .child(self.compact_plain_line(
+                        format!("{doc_id}-{row_index}-fm"),
+                        format!("{key}\t{value}"),
+                    ))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn front_matter_yaml(
+        &self,
+        yaml: &Arc<CodeBlock>,
+        line: usize,
+        bytes: Range<usize>,
+    ) -> AnyElement {
+        let line_len = yaml.document.line(line).len();
+        let first = line == 0 && bytes.start == 0;
+        let last = line + 1 == yaml.document.line_count() && bytes.end == line_len;
+        let (text, spans) = yaml.fragment(line, bytes);
+        match &self.surface {
+            Surface::Document { look, .. } => {
+                let size = look.code_size();
+                let line_height = px((f32::from(size) * 1.55).round());
+                let runs = spans
+                    .into_iter()
+                    .map(|(len, capture)| {
+                        let color = capture
+                            .and_then(|capture| look.syntax.color(capture))
+                            .unwrap_or(theme::text());
+                        Self::run(len, look.mono.clone(), color)
+                    })
+                    .collect();
+                let selectable = self.document_selectable_with_wrap(text, runs, &[], true);
+                div()
+                    .when(cfg!(test) && first, |el| {
+                        el.debug_selector(|| "FILE_MD_FM_YAML".into())
+                    })
+                    .w_full()
+                    .min_w(px(0.))
+                    .px(px(12.))
+                    .bg(theme::panel())
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(theme::border())
+                    .when(first, |el| el.border_t_1().rounded_t(px(6.)).pt(px(10.)))
+                    .when(last, |el| el.border_b_1().rounded_b(px(6.)).pb(px(10.)))
+                    .text_size(size)
+                    .line_height(line_height)
+                    .child(selectable)
+                    .into_any_element()
+            }
+            Surface::Compact { doc_id, .. } => {
+                // Compact parsing does not emit front matter; keep a safe fallback.
+                div()
+                    .line_height(rems(20. / 16.))
+                    .child(
+                        self.compact_plain_line(format!("{doc_id}-{}-fm-yaml", self.index), text),
+                    )
+                    .into_any_element()
+            }
         }
     }
 

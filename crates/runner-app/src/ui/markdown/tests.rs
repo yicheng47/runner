@@ -2489,3 +2489,1030 @@ fn markdown_font_size_change_at_fixed_width_rehints_unseen_rows_and_keeps_scroll
         "thumb grows back with smaller text: thumb_32={thumb_32:?} thumb_back={thumb_back:?}"
     );
 }
+
+// ── YAML front matter in Files Markdown preview (#1687) ───────────────
+
+#[test]
+fn front_matter_renders_spec_example_with_real_body_heading() {
+    let source = concat!(
+        "---\n",
+        "title: Example\n",
+        "status: draft\n",
+        "languages: [en, fr]\n",
+        "---\n",
+        "\n",
+        "## Notes\n",
+        "\n",
+        "Body text.\n",
+    );
+    let parsed = page(source);
+    let [Block::FrontMatter(FrontMatter::Fields {
+        entries,
+        key_columns,
+    }), Block::Heading(2, heading), Block::Paragraph(body)] = &parsed.blocks[..]
+    else {
+        panic!("unexpected blocks: {:?}", parsed.blocks);
+    };
+    assert_eq!(
+        entries,
+        &[
+            ("title".into(), "Example".into()),
+            ("status".into(), "draft".into()),
+            ("languages".into(), "[en, fr]".into()),
+        ]
+    );
+    assert_eq!(*key_columns, "languages".len() as u16);
+    assert_eq!(heading.text, "Notes");
+    assert_eq!(body.text, "Body text.");
+
+    assert_eq!(parsed.rows.len(), 5);
+    assert_eq!(parsed.rows[0].text(), "title\tExample");
+    assert_eq!(parsed.rows[1].text(), "status\tdraft");
+    assert_eq!(parsed.rows[2].text(), "languages\t[en, fr]");
+    assert_eq!(parsed.rows[3].text(), "Notes");
+    assert_eq!(parsed.rows[4].text(), "Body text.");
+    assert!(matches!(
+        parsed.rows[0].kind,
+        RowKind::FrontMatterField {
+            first: true,
+            last: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parsed.rows[1].kind,
+        RowKind::FrontMatterField {
+            first: false,
+            last: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parsed.rows[2].kind,
+        RowKind::FrontMatterField {
+            first: false,
+            last: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn front_matter_handles_crlf_immediate_body_and_empty_body() {
+    let crlf = "---\r\ntitle: Example\r\nstatus: draft\r\n---\r\n## Notes\r\nBody.\r\n";
+    let parsed = page(crlf);
+    let [Block::FrontMatter(FrontMatter::Fields { entries, .. }), Block::Heading(2, heading), Block::Paragraph(body)] =
+        &parsed.blocks[..]
+    else {
+        panic!("unexpected blocks: {:?}", parsed.blocks);
+    };
+    assert_eq!(
+        entries,
+        &[
+            ("title".into(), "Example".into()),
+            ("status".into(), "draft".into()),
+        ]
+    );
+    assert_eq!(heading.text, "Notes");
+    assert_eq!(body.text, "Body.");
+
+    // Body immediately after LF closing delimiter with no blank line.
+    let immediate = "---\ntitle: Immediate\n---\n## Heading\n";
+    let parsed = page(immediate);
+    assert!(matches!(
+        &parsed.blocks[..],
+        [
+            Block::FrontMatter(FrontMatter::Fields { .. }),
+            Block::Heading(2, h)
+        ] if h.text == "Heading"
+    ));
+
+    // Closing delimiter at EOF with no trailing newline or body.
+    let no_body = "---\ntitle: Only metadata\n---";
+    let parsed = page(no_body);
+    let [Block::FrontMatter(FrontMatter::Fields { entries, .. })] = &parsed.blocks[..] else {
+        panic!("unexpected blocks: {:?}", parsed.blocks);
+    };
+    assert_eq!(entries, &[("title".into(), "Only metadata".into())]);
+    assert!(matches!(
+        parsed.rows[0].kind,
+        RowKind::FrontMatterField {
+            first: true,
+            last: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn front_matter_accepts_arbitrary_keys_quoted_colons_comments_and_lists() {
+    let source = concat!(
+        "---\n",
+        "# Leading comment\n",
+        "title: \"Part 1: Overview\"\n",
+        "subtitle: 'Note: it''s fine # kept'\n",
+        "\"a: b\": plain value # trailing comment\n",
+        "url: https://example.com/a:b#section\n",
+        "custom-key: 42\n",
+        "标题: 中文标题\n",
+        "empty_field:\n",
+        "empty_list: []\n",
+        "flow_list: [\n",
+        "  \"a, b\",\n",
+        "  en,\n",
+        "]\n",
+        "block_list:\n",
+        "  - rust\n",
+        "  - gpui\n",
+        "flush_list:\n",
+        "- alpha\n",
+        "- beta\n",
+        "---\n",
+        "Body.\n",
+    );
+    let parsed = page(source);
+    let [Block::FrontMatter(FrontMatter::Fields { entries, .. }), Block::Paragraph(body)] =
+        &parsed.blocks[..]
+    else {
+        panic!("unexpected blocks: {:?}", parsed.blocks);
+    };
+    assert_eq!(
+        entries,
+        &[
+            ("title".into(), "Part 1: Overview".into()),
+            ("subtitle".into(), "Note: it's fine # kept".into()),
+            ("a: b".into(), "plain value".into()),
+            ("url".into(), "https://example.com/a:b#section".into()),
+            ("custom-key".into(), "42".into()),
+            ("标题".into(), "中文标题".into()),
+            ("empty_field".into(), "".into()),
+            ("empty_list".into(), "[]".into()),
+            ("flow_list".into(), "[\"a, b\", en]".into()),
+            ("block_list".into(), "[rust, gpui]".into()),
+            ("flush_list".into(), "[alpha, beta]".into()),
+        ]
+    );
+    assert_eq!(body.text, "Body.");
+
+    // Top-level flow mapping is also a valid nonempty YAML mapping.
+    let flow = page("---\n{title: Flow, languages: [en, fr]}\n---\nBody.\n");
+    let [Block::FrontMatter(FrontMatter::Fields { entries, .. }), Block::Paragraph(_)] =
+        &flow.blocks[..]
+    else {
+        panic!("unexpected blocks: {:?}", flow.blocks);
+    };
+    assert_eq!(
+        entries,
+        &[
+            ("title".into(), "Flow".into()),
+            ("languages".into(), "[en, fr]".into()),
+        ]
+    );
+}
+
+#[test]
+fn front_matter_respects_folded_and_literal_scalars_and_indented_delimiter() {
+    let source = concat!(
+        "---\n",
+        "title: Chats and windows\n",
+        "summary: >-\n",
+        "  Start a chat, name the tab and open\n",
+        "  a second window for another project.\n",
+        "folded_paras: >\n",
+        "  First sentence\n",
+        "  continues here.\n",
+        "\n",
+        "  Second paragraph.\n",
+        "    indented code line\n",
+        "  Back to normal.\n",
+        "literal_note: |\n",
+        "  First\tline\n",
+        "  ---\n",
+        "  Third line\n",
+        "---\n",
+        "\n",
+        "# Start a chat\n",
+    );
+    let parsed = page(source);
+    let [Block::FrontMatter(FrontMatter::Fields { entries, .. }), Block::Heading(1, heading)] =
+        &parsed.blocks[..]
+    else {
+        panic!("unexpected blocks: {:?}", parsed.blocks);
+    };
+    assert_eq!(
+        entries,
+        &[
+            ("title".into(), "Chats and windows".into()),
+            (
+                "summary".into(),
+                "Start a chat, name the tab and open a second window for another project.".into(),
+            ),
+            (
+                "folded_paras".into(),
+                "First sentence continues here.\nSecond paragraph.\n  indented code line\nBack to normal.".into(),
+            ),
+            ("literal_note".into(), "First\tline\n---\nThird line".into()),
+        ]
+    );
+    assert_eq!(heading.text, "Start a chat");
+}
+
+#[test]
+fn front_matter_falls_back_to_indented_yaml_block_for_nested_data() {
+    let nested_map = concat!(
+        "---\n",
+        "title: Example\n",
+        "author:\n",
+        "  name: Alice\n",
+        "  role: Editor\n",
+        "---\n",
+        "\n",
+        "## Notes\n",
+    );
+    let parsed = page(nested_map);
+    let [Block::FrontMatter(FrontMatter::Yaml(yaml)), Block::Heading(2, heading)] =
+        &parsed.blocks[..]
+    else {
+        panic!("expected YAML fallback, got {:?}", parsed.blocks);
+    };
+    let lines: Vec<&str> = (0..yaml.document.line_count())
+        .map(|i| yaml.document.line(i))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "title: Example",
+            "author:",
+            "  name: Alice",
+            "  role: Editor"
+        ]
+    );
+    assert!(
+        yaml.highlights().is_some(),
+        "YAML fallback should carry syntax highlights"
+    );
+    assert_eq!(heading.text, "Notes");
+    assert_eq!(
+        parsed.rows.iter().map(Row::text).collect::<Vec<_>>(),
+        [
+            "title: Example",
+            "author:",
+            "  name: Alice",
+            "  role: Editor",
+            "Notes",
+        ]
+    );
+
+    // Trailing blank interior line before closing `---` survives in Fallback C
+    // (LF and CRLF) and copies cleanly before the Markdown body.
+    for trailing_blank in [
+        "---\nauthor:\n  name: Alice\n\n---\nBody\n",
+        "---\r\nauthor:\r\n  name: Alice\r\n\r\n---\r\nBody\r\n",
+    ] {
+        let parsed = page(trailing_blank);
+        assert!(matches!(
+            &parsed.blocks[..],
+            [Block::FrontMatter(FrontMatter::Yaml(_)), Block::Paragraph(p)] if p.text == "Body"
+        ));
+        assert_eq!(
+            parsed.rows.iter().map(Row::text).collect::<Vec<_>>(),
+            ["author:", "  name: Alice", "", "Body"]
+        );
+        assert_eq!(
+            parsed.selected_text(
+                Position { row: 0, offset: 0 },
+                Position { row: 3, offset: 4 }
+            ),
+            Some("author:\n  name: Alice\n\nBody".into())
+        );
+    }
+
+    // Other nested structures also use the indented YAML fallback without delimiters.
+    for (label, doc) in [
+        (
+            "flow mapping",
+            "---\ntitle: A\nmeta: {a: 1, b: 2}\n---\nBody\n",
+        ),
+        (
+            "list of mappings",
+            "---\nauthors:\n  - name: Alice\n    role: Editor\n  - name: Bob\n---\nBody\n",
+        ),
+        (
+            "nested sequence",
+            "---\nmatrix:\n  - [1, 2]\n  - [3, 4]\n---\nBody\n",
+        ),
+        (
+            "multiline list item",
+            "---\nnotes:\n  - |\n    line one\n    line two\n---\nBody\n",
+        ),
+    ] {
+        let parsed = page(doc);
+        assert!(
+            matches!(
+                &parsed.blocks[..],
+                [Block::FrontMatter(FrontMatter::Yaml(_)), Block::Paragraph(p)] if p.text == "Body"
+            ),
+            "{label}: unexpected blocks {:?}",
+            parsed.blocks
+        );
+        assert!(
+            !parsed.rows.iter().any(|row| row.text().trim() == "---"),
+            "{label}: delimiter lines must be omitted"
+        );
+    }
+}
+
+#[test]
+fn front_matter_recognizes_only_one_header_preserves_body_blocks_and_suppresses_metadata_images() {
+    let source = concat!(
+        "---\n",
+        "title: \"# Not a heading [link](other.md) ![alt](meta.png)\"\n",
+        "cover: Preview ![shot](../assets/shot.png)\n",
+        "diagram: |\n",
+        "  ![diagram](../assets/diagram.png)\n",
+        "---\n",
+        "\n",
+        "## Real Heading\n",
+        "\n",
+        "A paragraph with [a link](guide.md).\n",
+        "\n",
+        "![Real](../assets/real.png)\n",
+        "\n",
+        "- item\n",
+        "\n",
+        "> quoted\n",
+        "\n",
+        "```rust\n",
+        "fn main() {}\n",
+        "```\n",
+        "\n",
+        "| Col |\n",
+        "| --- |\n",
+        "| val |\n",
+        "\n",
+        "---\n",
+        "second: not front matter\n",
+        "---\n",
+    );
+    let parsed = page(source);
+
+    let front_matter_count = parsed
+        .blocks
+        .iter()
+        .filter(|block| matches!(block, Block::FrontMatter(_)))
+        .count();
+    assert_eq!(front_matter_count, 1, "only one leading header recognized");
+
+    // Metadata image syntax must never produce image requests; body images still load.
+    assert_eq!(parsed.images(), ["assets/real.png"]);
+
+    assert!(matches!(
+        &parsed.blocks[0],
+        Block::FrontMatter(FrontMatter::Fields { entries, .. })
+            if entries[0].1 == "# Not a heading [link](other.md) ![alt](meta.png)"
+                && entries[1].1 == "Preview ![shot](../assets/shot.png)"
+                && entries[2].1 == "![diagram](../assets/diagram.png)"
+    ));
+    assert!(matches!(&parsed.blocks[1], Block::Heading(2, h) if h.text == "Real Heading"));
+    assert!(matches!(&parsed.blocks[2], Block::Paragraph(p) if p.links.len() == 1));
+    assert!(matches!(&parsed.blocks[3], Block::Image(img) if img.path == "assets/real.png"));
+    assert!(matches!(&parsed.blocks[4], Block::List { .. }));
+    assert!(matches!(&parsed.blocks[5], Block::Quote(_)));
+    assert!(matches!(&parsed.blocks[6], Block::Code(_)));
+    assert!(matches!(&parsed.blocks[7], Block::Table { .. }));
+    // Second `--- ... ---` stays ordinary Markdown (Rule + Setext heading).
+    assert!(matches!(&parsed.blocks[8], Block::Rule));
+    assert!(matches!(
+        &parsed.blocks[9],
+        Block::Heading(2, h) if h.text == "second: not front matter"
+    ));
+
+    // Metadata-only documents (both Option A and Fallback C) with image syntax add zero image requests.
+    let meta_only = page("---\nimage: \"![pic](local.png)\"\n---\nPlain body.\n");
+    assert!(matches!(
+        meta_only.blocks.first(),
+        Some(Block::FrontMatter(FrontMatter::Fields { .. }))
+    ));
+    assert!(meta_only.images().is_empty());
+
+    let nested_meta = page("---\nmedia:\n  cover: \"![nested](nested.png)\"\n---\nPlain body.\n");
+    assert!(matches!(
+        nested_meta.blocks.first(),
+        Some(Block::FrontMatter(FrontMatter::Yaml(_)))
+    ));
+    assert!(nested_meta.images().is_empty());
+
+    // Plain scalar continuation line starting with `!` is valid YAML and must
+    // fold into the field with zero image requests.
+    let continued_img = concat!(
+        "---\n",
+        "title: Part one\n",
+        "  ![image](photo.png)\n",
+        "\n",
+        "status: draft\n",
+        "---\n",
+        "Body\n",
+    );
+    let parsed = page(continued_img);
+    let [Block::FrontMatter(FrontMatter::Fields { entries, .. }), Block::Paragraph(body)] =
+        &parsed.blocks[..]
+    else {
+        panic!(
+            "expected plain continuation front matter, got {:?}",
+            parsed.blocks
+        );
+    };
+    assert_eq!(
+        entries,
+        &[
+            ("title".into(), "Part one ![image](photo.png)".into()),
+            ("status".into(), "draft".into()),
+        ]
+    );
+    assert_eq!(body.text, "Body");
+    assert!(parsed.images().is_empty());
+}
+
+#[test]
+fn front_matter_invalid_empty_unclosed_and_prose_inputs_stay_unchanged_markdown() {
+    let cases = [
+        (
+            "unclosed",
+            "---\ntitle: Example\nstatus: draft\n\n## Notes\n",
+        ),
+        ("empty", "---\n---\nBody text.\n"),
+        ("blank lines only", "---\n\n   \n---\nBody text.\n"),
+        (
+            "comment only (heading between rules)",
+            "---\n# Heading\n---\nBody text.\n",
+        ),
+        ("top-level sequence", "---\n- one\n- two\n---\nBody text.\n"),
+        (
+            "ordinary prose between rules",
+            "---\nJust ordinary prose.\n---\nBody text.\n",
+        ),
+        ("empty flow mapping", "---\n{}\n---\nBody text.\n"),
+        (
+            "unclosed double quote",
+            "---\ntitle: \"unclosed\n---\nBody text.\n",
+        ),
+        (
+            "unclosed single quote",
+            "---\ntitle: 'unclosed\n---\nBody text.\n",
+        ),
+        (
+            "unclosed flow sequence",
+            "---\nlanguages: [en, fr\n---\nBody text.\n",
+        ),
+        (
+            "unclosed flow mapping",
+            "---\nmeta: {a: 1\n---\nBody text.\n",
+        ),
+        (
+            "colon in plain scalar",
+            "---\ntitle: Part 1: Intro\n---\nBody text.\n",
+        ),
+        (
+            "prose line after mapping",
+            "---\ntitle: Example\nNot a mapping line\n---\nBody text.\n",
+        ),
+        (
+            "tab indentation",
+            "---\n\ttitle: Example\n---\nBody text.\n",
+        ),
+        (
+            "space-plus-tab indentation",
+            "---\n \ttitle: Example\n---\nBody text.\n",
+        ),
+        (
+            "comment then tab indentation",
+            "---\n# comment\n\ttitle: Example\n---\nBody text.\n",
+        ),
+        (
+            "tab indentation in nested mapping",
+            "---\nauthor:\n\tname: Alice\n---\nBody text.\n",
+        ),
+        (
+            "tab indentation in block scalar",
+            "---\nnote: |\n\tvalue\n---\nBody text.\n",
+        ),
+        (
+            "malformed nested value",
+            "---\nauthor:\n  name: [unclosed\n---\nBody text.\n",
+        ),
+        (
+            "dot closing marker",
+            "---\ntitle: Example\n...\nBody text.\n",
+        ),
+        (
+            "trailing junk after quote",
+            "---\ntitle: \"Example\" extra\n---\nBody text.\n",
+        ),
+        (
+            "trailing junk after list",
+            "---\nlanguages: [en, fr] extra\n---\nBody text.\n",
+        ),
+        ("undefined alias", "---\nowner: *unknown\n---\nBody text.\n"),
+        (
+            "markdown bold syntax",
+            "---\ntitle: **Important**\n---\nBody text.\n",
+        ),
+        (
+            "repeated node properties",
+            "---\na:\n  &x\n  &y\n---\nBody text.\n",
+        ),
+        (
+            "leading blank line",
+            "\n---\ntitle: Example\n---\nBody text.\n",
+        ),
+        (
+            "indented opening delimiter",
+            "  ---\ntitle: Example\n---\nBody text.\n",
+        ),
+        ("setext heading", "Heading\n---\nBody text.\n"),
+        (
+            "fenced example",
+            "```markdown\n---\ntitle: Example\n---\n```\nBody text.\n",
+        ),
+    ];
+
+    for (label, source) in cases {
+        let parsed = page(source);
+        assert!(
+            !parsed
+                .blocks
+                .iter()
+                .any(|block| matches!(block, Block::FrontMatter(_))),
+            "{label}: must not recognize front matter, got {:?}",
+            parsed.blocks
+        );
+        // Verify lossless fallback against parsing the same text without front matter:
+        // Compact parsing never recognizes front matter, so every block's visible text
+        // (and count for simple cases) stays intact with zero discarded prefix.
+        let combined: String = parsed
+            .rows
+            .iter()
+            .map(Row::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if source.contains("Body text.") {
+            assert!(
+                combined.contains("Body text."),
+                "{label}: body lost in {combined:?}"
+            );
+        }
+        if source.contains("title: Example") {
+            assert!(
+                combined.contains("title: Example"),
+                "{label}: prefix lost in {combined:?}"
+            );
+        }
+    }
+
+    // Specifically verify unclosed front matter preserves the leading rule and all lines.
+    let unclosed = page("---\ntitle: Example\nstatus: draft\n\n## Notes\n");
+    assert!(matches!(unclosed.blocks[0], Block::Rule));
+    assert!(matches!(
+        &unclosed.blocks[1],
+        Block::Paragraph(p) if p.text == "title: Example status: draft"
+    ));
+    assert!(matches!(
+        &unclosed.blocks[2],
+        Block::Heading(2, h) if h.text == "Notes"
+    ));
+
+    // Heading between two rules stays Rule + Heading(1) + Rule + Paragraph.
+    let heading_between = page("---\n# Heading\n---\nBody text.\n");
+    assert!(matches!(heading_between.blocks[0], Block::Rule));
+    assert!(matches!(
+        &heading_between.blocks[1],
+        Block::Heading(1, h) if h.text == "Heading"
+    ));
+    assert!(matches!(heading_between.blocks[2], Block::Rule));
+
+    // Tab-indented line between two rules stays Rule + indented Code + Rule + Paragraph.
+    let tab_indented = page("---\n\ttitle: Example\n---\nBody text.\n");
+    assert!(matches!(tab_indented.blocks[0], Block::Rule));
+    assert!(matches!(
+        &tab_indented.blocks[1],
+        Block::Code(code) if code.document.line(0) == "title: Example"
+    ));
+    assert!(matches!(tab_indented.blocks[2], Block::Rule));
+    assert!(matches!(
+        &tab_indented.blocks[3],
+        Block::Paragraph(p) if p.text == "Body text."
+    ));
+}
+
+#[test]
+fn front_matter_does_not_affect_compact_markdown() {
+    let source = concat!(
+        "---\n",
+        "title: Example\n",
+        "status: draft\n",
+        "languages: [en, fr]\n",
+        "---\n",
+        "\n",
+        "## Notes\n",
+        "\n",
+        "Body text.\n",
+    );
+    let compact = Page::parse_compact(source);
+    assert!(
+        !compact
+            .blocks
+            .iter()
+            .any(|block| matches!(block, Block::FrontMatter(_))),
+        "Compact mode must not parse front matter: {:?}",
+        compact.blocks
+    );
+    assert!(matches!(compact.blocks[0], Block::Rule));
+    assert!(matches!(compact.blocks[1], Block::Heading(2, _)));
+    assert!(matches!(&compact.blocks[2], Block::Heading(2, h) if h.text == "Notes"));
+    assert!(matches!(&compact.blocks[3], Block::Paragraph(p) if p.text == "Body text."));
+}
+
+#[test]
+fn front_matter_parsing_stays_bounded_on_untrusted_files() {
+    // 1. Oversized front matter (> 64 KiB) falls back cleanly.
+    let huge_val = "x".repeat(70 * 1024);
+    let oversized = format!("---\ntitle: {huge_val}\n---\nBody.\n");
+    let parsed = page(&oversized);
+    assert!(!matches!(
+        parsed.blocks.first(),
+        Some(Block::FrontMatter(_))
+    ));
+
+    // 2. Too many lines (> 1024) falls back cleanly.
+    let mut many_lines = String::from("---\n");
+    for i in 0..1_100 {
+        many_lines.push_str(&format!("k{i}: v{i}\n"));
+    }
+    many_lines.push_str("---\nBody.\n");
+    let parsed = page(&many_lines);
+    assert!(!matches!(
+        parsed.blocks.first(),
+        Some(Block::FrontMatter(_))
+    ));
+
+    // 3. Deeply nested YAML collections and chained node properties must not
+    // overflow a 512 KB stack.
+    let deep_seq = format!(
+        "---\na: {}{}\n---\nBody.\n",
+        "[".repeat(4_000),
+        "]".repeat(4_000)
+    );
+    let deep_map = format!(
+        "---\n{}{}\n---\nBody.\n",
+        "{a: ".repeat(1_000),
+        "}".repeat(1_000)
+    );
+    let mut deep_block = String::from("---\n");
+    for depth in 0..100 {
+        deep_block.push_str(&format!("{}k{depth}:\n", "  ".repeat(depth)));
+    }
+    deep_block.push_str(&format!("{}leaf\n---\nBody.\n", "  ".repeat(100)));
+    let mut chained_props = String::from("---\na:\n");
+    for i in 0..1_000 {
+        chained_props.push_str(&format!("  &a{i}\n"));
+    }
+    chained_props.push_str("---\nBody.\n");
+
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            for input in [deep_seq, deep_map, deep_block, chained_props] {
+                let parsed = Page::parse(&input, "untrusted.md");
+                assert!(
+                    !matches!(parsed.blocks.first(), Some(Block::FrontMatter(_))),
+                    "deeply nested or malformed untrusted YAML should fall back cleanly"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    // 4. Billion-laughs YAML anchor/alias bomb never expands aliases.
+    let bomb = concat!(
+        "---\n",
+        "a: &a [lol, lol, lol, lol, lol, lol, lol, lol, lol]\n",
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\n",
+        "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\n",
+        "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]\n",
+        "e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]\n",
+        "f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]\n",
+        "---\n",
+        "Body.\n",
+    );
+    let parsed = page(bomb);
+    assert!(matches!(
+        &parsed.blocks[..],
+        [Block::FrontMatter(FrontMatter::Yaml(yaml)), Block::Paragraph(p)]
+            if yaml.document.line_count() == 6 && p.text == "Body."
+    ));
+}
+
+#[test]
+fn front_matter_selection_copy_and_reload_equivalence() {
+    let source = concat!(
+        "---\n",
+        "title: Example\n",
+        "status: draft\n",
+        "languages: [en, fr]\n",
+        "---\n",
+        "\n",
+        "## Notes\n",
+        "\n",
+        "Body text.\n",
+    );
+    let parsed = page(source);
+
+    // Selection spanning front matter rows into the body heading and paragraph.
+    assert_eq!(
+        parsed.selected_text(
+            Position { row: 0, offset: 0 },
+            Position { row: 4, offset: 4 }
+        ),
+        Some("title\tExample\nstatus\tdraft\nlanguages\t[en, fr]\nNotes\nBody".into())
+    );
+    // Reverse drag from body up into the middle front matter row selects whole field rows.
+    assert_eq!(
+        parsed.selected_text(
+            Position { row: 3, offset: 3 },
+            Position { row: 1, offset: 12 }
+        ),
+        Some("status\tdraft\nlanguages\t[en, fr]\nNot".into())
+    );
+
+    // Field-only reload changes row text and rendered output even when body is identical.
+    let field_edited = page(&source.replace("status: draft", "status: published"));
+    assert!(!parsed.matches_text(&field_edited));
+    assert!(!parsed.same_rendered(&field_edited));
+
+    // Identical rewrite matches both text and rendered output.
+    let identical = page(source);
+    assert!(parsed.matches_text(&identical));
+    assert!(parsed.same_rendered(&identical));
+
+    // Body formatting-only edit with identical front matter preserves row text.
+    let body_formatted = page(&source.replace("Body text.", "**Body** text."));
+    assert!(parsed.matches_text(&body_formatted));
+    assert!(!parsed.same_rendered(&body_formatted));
+
+    // Fallback C selection preserves leading indentation across the panel boundary.
+    let nested = page("---\nauthor:\n  name: Alice\n  role: Editor\n---\n\nBody.\n");
+    assert_eq!(
+        nested.selected_text(
+            Position { row: 1, offset: 0 },
+            Position { row: 3, offset: 4 }
+        ),
+        Some("  name: Alice\n  role: Editor\nBody".into())
+    );
+    let nested_edited = page("---\nauthor:\n  name: Bob\n  role: Editor\n---\n\nBody.\n");
+    assert!(!nested.matches_text(&nested_edited));
+    assert!(!nested.same_rendered(&nested_edited));
+}
+
+#[test]
+fn front_matter_visual_layout_wrapping_selection_and_reload() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        store.settings.files_font_size = Some(18);
+    });
+
+    let source = concat!(
+        "---\n",
+        "title: Example\n",
+        "very_long_front_matter_key_name: draft\n",
+        "languages: [en, fr]\n",
+        "summary: >-\n",
+        "  Start a chat, name the tab and open\n",
+        "  a second window for another project.\n",
+        "literal_note: |\n",
+        "  First line\n",
+        "  Second line\n",
+        "---\n",
+        "\n",
+        "## Notes\n",
+        "\n",
+        "Body text.\n",
+    );
+    let window = cx.add_window(move |_, cx| {
+        let parsed = Arc::new(Page::parse(source, "docs/guide.md"));
+        MarkdownView::new(parsed, "docs/guide.md".into(), Default::default(), cx)
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+
+    // Narrow viewer + increased font size across both dark and light themes:
+    // keys share one aligned column, values stay clear of keys, and long text
+    // wraps without horizontal overflow or extra copied line breaks.
+    for variant in [
+        theme::ThemeVariant::Carbon,
+        theme::ThemeVariant::RunnerLight,
+    ] {
+        theme::set_active_variant(variant);
+        visual.simulate_resize(gpui::size(px(280.), px(640.)));
+        window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+        visual.run_until_parked();
+
+        assert!(visual.debug_bounds("FILE_MD_FRONT_MATTER").is_some());
+        let first_key = visual.debug_bounds("FILE_MD_FM_KEY 0").unwrap();
+        let single_row_h = visual
+            .debug_bounds("FILE_MD_FM_VALUE 0")
+            .unwrap()
+            .size
+            .height;
+        let row_selectors = [
+            "FILE_MD_FM_ROW 0",
+            "FILE_MD_FM_ROW 1",
+            "FILE_MD_FM_ROW 2",
+            "FILE_MD_FM_ROW 3",
+            "FILE_MD_FM_ROW 4",
+        ];
+        let key_selectors = [
+            "FILE_MD_FM_KEY 0",
+            "FILE_MD_FM_KEY 1",
+            "FILE_MD_FM_KEY 2",
+            "FILE_MD_FM_KEY 3",
+            "FILE_MD_FM_KEY 4",
+        ];
+        let value_selectors = [
+            "FILE_MD_FM_VALUE 0",
+            "FILE_MD_FM_VALUE 1",
+            "FILE_MD_FM_VALUE 2",
+            "FILE_MD_FM_VALUE 3",
+            "FILE_MD_FM_VALUE 4",
+        ];
+        for row_ix in 0..5 {
+            let row = visual.debug_bounds(row_selectors[row_ix]).unwrap();
+            let key = visual.debug_bounds(key_selectors[row_ix]).unwrap();
+            let value = visual.debug_bounds(value_selectors[row_ix]).unwrap();
+            assert_eq!(
+                key.left(),
+                first_key.left(),
+                "{variant:?} row {row_ix} key left"
+            );
+            assert_eq!(
+                key.size.width, first_key.size.width,
+                "{variant:?} row {row_ix} shared key width"
+            );
+            assert!(
+                key.right() < value.left(),
+                "{variant:?} row {row_ix} key overlaps value: key={key:?} value={value:?}"
+            );
+            assert!(
+                value.right() <= row.right() + px(1.),
+                "{variant:?} row {row_ix} value clips row: value={value:?} row={row:?}"
+            );
+        }
+
+        // Long key and folded summary wrap onto multiple visual lines.
+        let long_key = visual.debug_bounds("FILE_MD_FM_KEY 1").unwrap();
+        let summary_val = visual.debug_bounds("FILE_MD_FM_VALUE 3").unwrap();
+        let literal_val = visual.debug_bounds("FILE_MD_FM_VALUE 4").unwrap();
+        assert!(
+            long_key.size.height > single_row_h,
+            "{variant:?}: long key should wrap in narrow viewer: {long_key:?} vs {single_row_h:?}"
+        );
+        assert!(
+            summary_val.size.height > single_row_h,
+            "{variant:?}: folded summary should wrap visually: {summary_val:?} vs {single_row_h:?}"
+        );
+        assert!(
+            literal_val.size.height > single_row_h,
+            "{variant:?}: literal block scalar should keep its line break: {literal_val:?}"
+        );
+    }
+
+    // Drag-select across front matter rows into the body heading.
+    let fm_row_2 = visual.debug_bounds("FILE_MD_FM_ROW 2").unwrap();
+    let heading = visual.debug_bounds("FILE_MD_TEXT 5").unwrap();
+    let from = point(fm_row_2.left() + px(6.), fm_row_2.center().y);
+    let to = point(heading.right() - px(2.), heading.center().y);
+    visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+
+    let copied = window
+        .read_with(&visual, |view, _| view.selected_text())
+        .unwrap()
+        .expect("selection across front matter and body");
+    assert_eq!(
+        copied,
+        concat!(
+            "languages\t[en, fr]\n",
+            "summary\tStart a chat, name the tab and open a second window for another project.\n",
+            "literal_note\tFirst line\nSecond line\n",
+            "Notes",
+        ),
+        "visual wrapping must not insert extra line breaks, while literal newlines survive"
+    );
+
+    // Body formatting-only edit preserves the selection across the front matter boundary.
+    let formatted = Arc::new(Page::parse(
+        &source.replace("Body text.", "**Body** text."),
+        "docs/guide.md",
+    ));
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.set_page(formatted, Default::default(), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&visual, |view, _| view.selected_text())
+            .unwrap()
+            .as_deref(),
+        Some(copied.as_str())
+    );
+
+    // Field-only edit refreshes the preview and clears stale selection.
+    let edited_field = Arc::new(Page::parse(
+        &source.replace("title: Example", "title: Updated"),
+        "docs/guide.md",
+    ));
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.set_page(edited_field, Default::default(), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&visual, |view, _| view.selected_text())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        window
+            .read_with(&visual, |view, _| view.page().rows[0].text())
+            .unwrap(),
+        "title\tUpdated"
+    );
+
+    // Removing the closing delimiter falls back to full Markdown; restoring returns the table.
+    let unclosed = Arc::new(Page::parse(
+        &source.replacen("\n---\n", "\n\n", 1),
+        "docs/guide.md",
+    ));
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.set_page(unclosed, Default::default(), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("FILE_MD_FRONT_MATTER").is_none());
+
+    let restored = Arc::new(Page::parse(source, "docs/guide.md"));
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.set_page(restored, Default::default(), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("FILE_MD_FRONT_MATTER").is_some());
+
+    // Nested mapping renders as Fallback C (`FILE_MD_FM_YAML`), preserves indentation
+    // across selection into the body, and keeps no `---` delimiter rows.
+    let nested = concat!(
+        "---\n",
+        "title: Nested\n",
+        "author:\n",
+        "  name: Alice\n",
+        "  role: Editor\n",
+        "---\n",
+        "\n",
+        "## Notes\n",
+    );
+    let nested_page = Arc::new(Page::parse(nested, "docs/guide.md"));
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.set_page(nested_page, Default::default(), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("FILE_MD_FM_YAML").is_some());
+    assert!(visual.debug_bounds("FILE_MD_FRONT_MATTER").is_none());
+
+    let indented_line = visual.debug_bounds("FILE_MD_TEXT 2").unwrap();
+    let body_heading = visual.debug_bounds("FILE_MD_TEXT 4").unwrap();
+    let drag_start = point(indented_line.left() + px(1.), indented_line.center().y);
+    let drag_end = point(body_heading.right() - px(2.), body_heading.center().y);
+    visual.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&visual, |view, _| view.selected_text())
+            .unwrap()
+            .as_deref(),
+        Some("  name: Alice\n  role: Editor\nNotes")
+    );
+}

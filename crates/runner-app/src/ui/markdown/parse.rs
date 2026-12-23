@@ -31,14 +31,23 @@ fn parse_blocks(text: &str, config: ParseConfig<'_>) -> Vec<Block> {
 }
 
 pub(super) fn parse_document_blocks(text: &str, path: &str) -> Vec<Block> {
-    parse_blocks(
-        text,
+    let (front_matter, body) = match super::front_matter::parse_front_matter(text) {
+        Some((front_matter, body)) => (Some(front_matter), body),
+        None => (None, text),
+    };
+    let mut blocks = Vec::new();
+    if let Some(front_matter) = front_matter {
+        blocks.push(Block::FrontMatter(front_matter));
+    }
+    blocks.extend(parse_blocks(
+        body,
         ParseConfig {
             path: Some(path),
             highlight_code: true,
             soft_break_as_newline: false,
         },
-    )
+    ));
+    blocks
 }
 
 pub(super) fn parse_compact_blocks(text: &str) -> Vec<Block> {
