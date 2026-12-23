@@ -5,7 +5,7 @@ use pulldown_cmark::Alignment;
 use unicode_width::UnicodeWidthChar as _;
 
 use super::view::Position;
-use super::{cell_text, Block, Cell, CodeBlock, ImageRef, Inline, FRAGMENT_BYTES};
+use super::{cell_text, Block, Cell, CodeBlock, FrontMatter, ImageRef, Inline, FRAGMENT_BYTES};
 
 /// Which look's spacing and paragraph-splitting rules [`flatten`] applies.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -41,6 +41,18 @@ pub(crate) struct Row {
 
 #[derive(Debug)]
 pub(crate) enum RowKind {
+    FrontMatterField {
+        key: String,
+        value: String,
+        first: bool,
+        last: bool,
+        key_columns: u16,
+    },
+    FrontMatterYaml {
+        yaml: Arc<CodeBlock>,
+        line: usize,
+        bytes: Range<usize>,
+    },
     Heading(u8, Inline),
     Paragraph(Inline),
     Image(ImageRef),
@@ -66,15 +78,28 @@ pub(crate) enum RowKind {
 }
 
 impl Row {
+    /// Whether this row selects as a whole unit rather than by character offset.
+    pub(super) fn selects_whole_row(&self) -> bool {
+        matches!(
+            self.kind,
+            RowKind::TableRow { .. } | RowKind::FrontMatterField { .. }
+        )
+    }
+
     /// Whether the row goes on from the row before it, as the later pieces
     /// of a long code line do: copying joins them without a line break.
     pub(super) fn continues(&self) -> bool {
-        matches!(&self.kind, RowKind::Code { bytes, .. } if bytes.start > 0)
+        matches!(
+            &self.kind,
+            RowKind::Code { bytes, .. } | RowKind::FrontMatterYaml { bytes, .. } if bytes.start > 0
+        )
     }
 
     /// The row's text as selection and copy see it.
     pub(super) fn text(&self) -> String {
         match &self.kind {
+            RowKind::FrontMatterField { key, value, .. } => format!("{key}\t{value}"),
+            RowKind::FrontMatterYaml { yaml, line, bytes } => yaml.fragment(*line, bytes.clone()).0,
             RowKind::Heading(_, inline) | RowKind::Paragraph(inline) => inline.text.clone(),
             RowKind::Code { code, line, bytes } => code.fragment(*line, bytes.clone()).0,
             RowKind::TableRow { cells, .. } => cells
@@ -182,6 +207,7 @@ enum CompactKind {
 
 fn compact_margins(block: &Block) -> (CompactKind, f32, f32) {
     match block {
+        Block::FrontMatter(_) => (CompactKind::Other, 8., 8.),
         Block::Paragraph(_) => (CompactKind::Paragraph, 6., 6.),
         Block::List { .. } => (CompactKind::ListItem, 6., 6.),
         Block::Heading(1, _) => (CompactKind::Other, 12., 6.),
@@ -204,6 +230,7 @@ fn collapse_compact_top(previous: Option<(CompactKind, f32)>, kind: CompactKind,
 
 fn document_top(block: &Block) -> f32 {
     match block {
+        Block::FrontMatter(_) => 0.,
         Block::Heading(1 | 2, _) => 24.,
         Block::Heading(3, _) => 20.,
         Block::Heading(_, _) => 16.,
@@ -262,6 +289,36 @@ fn flatten_blocks(
         };
         let first = rows.len();
         match block {
+            Block::FrontMatter(FrontMatter::Fields {
+                entries,
+                key_columns,
+            }) => {
+                let last = entries.len().saturating_sub(1);
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    let kind = RowKind::FrontMatterField {
+                        key: key.clone(),
+                        value: value.clone(),
+                        first: index == 0,
+                        last: index == last,
+                        key_columns: *key_columns,
+                    };
+                    push(rows, kind, if index == 0 { gap } else { 0. });
+                }
+            }
+            Block::FrontMatter(FrontMatter::Yaml(yaml)) => {
+                let mut first = true;
+                for line in 0..yaml.document.line_count() {
+                    for bytes in fragments(yaml.document.line(line)) {
+                        let kind = RowKind::FrontMatterYaml {
+                            yaml: yaml.clone(),
+                            line,
+                            bytes,
+                        };
+                        push(rows, kind, if first { gap } else { 0. });
+                        first = false;
+                    }
+                }
+            }
             Block::Heading(level, text) => {
                 push(rows, RowKind::Heading(*level, text.clone()), gap);
             }
@@ -402,7 +459,7 @@ pub(super) fn selected_range(
     if index < start.row || index > end.row || start == end {
         return 0..0;
     }
-    if matches!(row.kind, RowKind::TableRow { .. }) {
+    if row.selects_whole_row() {
         return 0..text.len();
     }
     let from = if index == start.row {

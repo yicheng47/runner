@@ -7,6 +7,7 @@
 mod code;
 mod draw;
 mod feed;
+mod front_matter;
 mod layout;
 mod links;
 mod parse;
@@ -475,7 +476,20 @@ pub(crate) struct ListItem {
 }
 
 #[derive(Debug)]
+pub(crate) enum FrontMatter {
+    /// Ordered key/value fields rendered in a compact two-column table.
+    Fields {
+        entries: Vec<(String, String)>,
+        /// Widest key in monospace display columns, shared across rows.
+        key_columns: u16,
+    },
+    /// Indented YAML fallback preserving interior lines without delimiters.
+    Yaml(Arc<CodeBlock>),
+}
+
+#[derive(Debug)]
 pub(crate) enum Block {
+    FrontMatter(FrontMatter),
     Heading(u8, Inline),
     Paragraph(Inline),
     /// A local image on a line of its own.
@@ -628,6 +642,7 @@ impl Page {
             && self.rows.iter().zip(&other.rows).all(|(left, right)| {
                 matches!(left.kind, RowKind::CodeHeader { .. })
                     == matches!(right.kind, RowKind::CodeHeader { .. })
+                    && left.selects_whole_row() == right.selects_whole_row()
                     && left.continues() == right.continues()
                     && left.text() == right.text()
             })
@@ -658,6 +673,34 @@ impl Page {
                 return false;
             }
             match (&left.kind, &right.kind) {
+                (
+                    RowKind::FrontMatterField {
+                        key: ka,
+                        value: va,
+                        first: fa,
+                        last: la,
+                        key_columns: ca,
+                    },
+                    RowKind::FrontMatterField {
+                        key: kb,
+                        value: vb,
+                        first: fb,
+                        last: lb,
+                        key_columns: cb,
+                    },
+                ) => ka == kb && va == vb && fa == fb && la == lb && ca == cb,
+                (
+                    RowKind::FrontMatterYaml {
+                        yaml: a,
+                        line: la,
+                        bytes: ba,
+                    },
+                    RowKind::FrontMatterYaml {
+                        yaml: b,
+                        line: lb,
+                        bytes: bb,
+                    },
+                ) => la == lb && ba == bb && same_code(a, b),
                 (RowKind::Heading(la, ia), RowKind::Heading(lb, ib)) => la == lb && ia == ib,
                 (RowKind::Paragraph(ia), RowKind::Paragraph(ib)) => ia == ib,
                 (RowKind::Image(ia), RowKind::Image(ib)) => ia == ib,

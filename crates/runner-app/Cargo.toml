@@ -34,6 +34,7 @@ regex = "1"
 resvg = { version = "0.49.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 runner-core = { path = "../runner-core" }
 runner-terminal = { path = "../runner-terminal" }
+saphyr-parser = "0.4.1"
 serde.workspace = true
 serde_json.workspace = true
 shlex = "2"
