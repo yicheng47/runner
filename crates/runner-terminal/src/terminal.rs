@@ -570,13 +570,14 @@ impl PushMailbox {
 enum ResyncOutcome {
     Ready {
         attachment: Box<TerminalAttachment>,
-        metadata: Option<(u64, TerminalMetadata)>,
+        metadata: (u64, Option<TerminalMetadata>),
     },
     StageFailed(String),
     AttachFailed,
 }
 
 enum MirrorCommand {
+    ScheduleMetadataRetry(Option<(Instant, u64)>),
     Restore {
         snapshot: TerminalSnapshot,
         reply: Sender<Result<()>>,
@@ -887,15 +888,28 @@ struct ConfigureState {
     in_flight: bool,
 }
 
+const MAX_METADATA_RETRIES: usize = 3;
+const METADATA_BACKOFF_MS: [u64; MAX_METADATA_RETRIES] = [50, 150, 500];
+
 #[derive(Default)]
 struct MetadataState {
+    consecutive_failures: u8,
+    max_failed_seq: Option<u64>,
     current: TerminalMetadata,
     next_seq: u64,
     applied_seq: u64,
     requested_seq: u64,
     in_flight: bool,
+    // None while the latest request is queued, even if an older RPC is still running.
+    latest_refresh_seq: Option<u64>,
     wake_always_req_seq: u64,
     woken_always_req_seq: u64,
+}
+
+impl MetadataState {
+    fn newer_refresh_pending(&self, failed_seq: u64) -> bool {
+        self.in_flight && self.latest_refresh_seq.is_none_or(|seq| seq > failed_seq)
+    }
 }
 
 #[derive(Default)]
@@ -945,6 +959,7 @@ struct MirrorShared {
     resize_epoch: AtomicU64,
     graphics_observer: Mutex<MirrorGraphicsObserverState>,
     metadata_state: Mutex<MetadataState>,
+    cmd_tx: Sender<MirrorCommand>,
     remote_vt_title: Mutex<Option<String>>,
     configure: Mutex<ConfigureState>,
     control: Mutex<TerminalControl>,
@@ -998,6 +1013,7 @@ impl MirrorShared {
 
     fn begin_metadata_fetch(&self) -> u64 {
         let mut state = self.metadata_state.lock().unwrap();
+        state.consecutive_failures = 0;
         state.next_seq = state.next_seq.wrapping_add(1);
         state.next_seq
     }
@@ -1008,26 +1024,66 @@ impl MirrorShared {
         state.applied_seq = state.next_seq;
     }
 
-    fn apply_metadata_if_current(&self, seq: u64, metadata: TerminalMetadata) -> bool {
-        let mut state = self.metadata_state.lock().unwrap();
+    fn apply_metadata_if_current(
+        &self,
+        state: &mut MetadataState,
+        seq: u64,
+        metadata: Option<TerminalMetadata>,
+    ) -> Option<bool> {
         if seq < state.applied_seq {
-            return false;
+            return None;
+        }
+        let Some(metadata) = metadata else {
+            if state.max_failed_seq.is_none_or(|failed| seq > failed) {
+                state.max_failed_seq = Some(seq);
+                if state.newer_refresh_pending(seq) || self.shutting_down.load(Ordering::Acquire) {
+                    return None;
+                }
+                if let Some(ms) = METADATA_BACKOFF_MS.get(usize::from(state.consecutive_failures)) {
+                    let deadline = Instant::now() + Duration::from_millis(*ms);
+                    let _ = self
+                        .cmd_tx
+                        .send(MirrorCommand::ScheduleMetadataRetry(Some((deadline, seq))));
+                }
+            }
+            return None;
+        };
+        // An older resync can still improve the snapshot without covering a newer lost change.
+        if state.max_failed_seq.is_some_and(|failed| seq >= failed) {
+            state.max_failed_seq = None;
+            state.consecutive_failures = 0;
+            let _ = self.cmd_tx.send(MirrorCommand::ScheduleMetadataRetry(None));
         }
         let changed = Self::metadata_changed(&state.current, &metadata);
         state.current = metadata;
         state.applied_seq = seq;
-        changed
+        Some(changed)
+    }
+
+    fn fetch_metadata(&self) -> (u64, Option<TerminalMetadata>) {
+        let seq = self.begin_metadata_fetch();
+        (seq, self.client.terminal_metadata(&self.session_id).ok())
+    }
+
+    fn finish_metadata(&self, (seq, metadata): (u64, Option<TerminalMetadata>)) -> bool {
+        let mut state = self.metadata_state.lock().unwrap();
+        self.apply_metadata_if_current(&mut state, seq, metadata)
+            .unwrap_or(false)
     }
 
     fn refresh_metadata(&self) -> bool {
-        let seq = self.begin_metadata_fetch();
-        match self.client.terminal_metadata(&self.session_id) {
-            Ok(metadata) => self.apply_metadata_if_current(seq, metadata),
-            Err(_) => false,
-        }
+        self.finish_metadata(self.fetch_metadata())
     }
 
     fn request_metadata_refresh(self: &Arc<Self>, wake_always_on_change: bool) {
+        self.queue_metadata_refresh(wake_always_on_change, None);
+    }
+
+    fn queue_metadata_refresh(
+        self: &Arc<Self>,
+        wake_always_on_change: bool,
+        retry_for: Option<u64>,
+    ) {
         #[cfg(any(test, feature = "test-support"))]
         if self.metadata_refreshes_stopped.load(Ordering::Acquire) {
             return;
@@ -1037,6 +1093,21 @@ impl MirrorShared {
         }
         let spawn = {
             let mut state = self.metadata_state.lock().unwrap();
+            if let Some(failed_seq) = retry_for {
+                if state.max_failed_seq != Some(failed_seq)
+                    || state.applied_seq >= failed_seq
+                    || state.newer_refresh_pending(failed_seq)
+                {
+                    return;
+                }
+                state.consecutive_failures += 1;
+            } else {
+                state.consecutive_failures = 0;
+                if state.max_failed_seq.is_some() {
+                    let _ = self.cmd_tx.send(MirrorCommand::ScheduleMetadataRetry(None));
+                }
+            }
+            state.latest_refresh_seq = None;
             state.requested_seq = state.requested_seq.wrapping_add(1);
             if wake_always_on_change {
                 state.wake_always_req_seq = state.requested_seq;
@@ -1066,6 +1137,7 @@ impl MirrorShared {
                     return;
                 }
                 state.next_seq = state.next_seq.wrapping_add(1);
+                state.latest_refresh_seq = Some(state.next_seq);
                 (state.requested_seq, state.next_seq)
             };
 
@@ -1073,20 +1145,12 @@ impl MirrorShared {
 
             let (wake_always, wake_viewers, requeue) = {
                 let mut state = shared.metadata_state.lock().unwrap();
-                let mut changed = false;
-                let mut accepted = false;
-                if let Some(metadata) = fetched {
-                    if rpc_seq >= state.applied_seq {
-                        changed = Self::metadata_changed(&state.current, &metadata);
-                        state.current = metadata;
-                        state.applied_seq = rpc_seq;
-                        accepted = true;
-                    }
-                }
+                let applied = shared.apply_metadata_if_current(&mut state, rpc_seq, fetched);
+                let changed = applied.unwrap_or(false);
                 let pending_lifecycle_wake = state.wake_always_req_seq > state.woken_always_req_seq;
                 let wake_always = changed && pending_lifecycle_wake;
                 let wake_viewers = changed && !wake_always;
-                if accepted {
+                if applied.is_some() {
                     let covered = started_req_seq.min(state.wake_always_req_seq);
                     if covered > state.woken_always_req_seq {
                         state.woken_always_req_seq = covered;
@@ -1400,6 +1464,7 @@ struct MirrorActor {
     has_synced_view: bool,
     awaiting_resync: bool,
     decode_retry: Option<DecodeRetry>,
+    metadata_retry: Option<(Instant, u64)>,
     sequence: SequenceState,
     burst: BurstHold,
     coalesce_bursts: bool,
@@ -1714,6 +1779,7 @@ impl MirrorActor {
             self.burst.deadline(),
             self.render_hold_deadline,
             self.decode_retry.map(|retry| retry.deadline),
+            self.metadata_retry.map(|(deadline, _)| deadline),
             anim_deadline,
         ]
         .into_iter()
@@ -1733,6 +1799,11 @@ impl MirrorActor {
             && self.next_anim_deadline.is_some_and(|d| d <= now)
         {
             self.tick_animations(true);
+        }
+        if let Some((_, failed_seq)) = self.metadata_retry.filter(|(deadline, _)| *deadline <= now)
+        {
+            self.metadata_retry = None;
+            self.shared.queue_metadata_refresh(true, Some(failed_seq));
         }
         if self.decode_retry.is_some_and(|retry| retry.deadline <= now) {
             self.start_resync();
@@ -2888,19 +2959,12 @@ impl MirrorActor {
             let outcome = match shared.attach_for_sync() {
                 Ok(attachment) => match attachment.snapshot.finish_staging() {
                     Ok(()) => {
-                        let metadata = if shared.shutting_down.load(Ordering::Acquire) {
-                            None
-                        } else {
-                            let meta_seq = shared.begin_metadata_fetch();
-                            shared
-                                .client
-                                .terminal_metadata(&shared.session_id)
-                                .ok()
-                                .map(|metadata| (meta_seq, metadata))
-                        };
+                        if shared.shutting_down.load(Ordering::Acquire) {
+                            return;
+                        }
                         ResyncOutcome::Ready {
                             attachment: Box::new(attachment),
-                            metadata,
+                            metadata: shared.fetch_metadata(),
                         }
                     }
                     Err(err) => ResyncOutcome::StageFailed(err.to_string()),
@@ -2950,12 +3014,11 @@ impl MirrorActor {
                     .subscriber_id
                     .store(subscriber_id, Ordering::Release);
                 let _ = self.install_subscription(attachment.frames);
-                if let Some((meta_seq, metadata)) = metadata {
-                    self.shared.apply_metadata_if_current(meta_seq, metadata);
+                if self.shared.finish_metadata(metadata) {
+                    (self.shared.waker)();
                 } else {
-                    self.shared.advance_metadata_barrier();
+                    self.shared.wake_viewers();
                 }
-                self.shared.wake_viewers();
             }
             ResyncOutcome::StageFailed(err) => {
                 log::warn!(
@@ -3046,7 +3109,6 @@ impl MirrorActor {
             }
         }
         if changed {
-            self.shared.request_metadata_refresh(false);
             self.shared.wake_viewers();
         }
         #[cfg(test)]
@@ -3681,6 +3743,7 @@ impl MirrorActor {
         }
         match cmd {
             MirrorCommand::Shutdown => return false,
+            MirrorCommand::ScheduleMetadataRetry(retry) => self.metadata_retry = retry,
             MirrorCommand::Restore { snapshot, reply } => {
                 self.resync_generation = self.resync_generation.wrapping_add(1);
                 self.resync_in_flight = None;
@@ -4406,10 +4469,8 @@ impl TerminalMirror {
                             TerminalFrame::Output { seq, bytes } => {
                                 if !mirror.feed_output(seq, &bytes) {
                                     continue;
-                                } else {
-                                    mirror.refresh_metadata();
-                                    mirror.wake_viewers();
                                 }
+                                mirror.wake_viewers();
                             }
                             TerminalFrame::GraphicsSync {fence_id, report_cursor} => {
                                 let _ = mirror.cmd_tx.send(MirrorCommand::GraphicsSync {fence_id,report_cursor});
@@ -4436,7 +4497,6 @@ impl TerminalMirror {
                                     })
                                     .is_ok()
                                     && rx.recv().unwrap_or(false);
-                                mirror.refresh_metadata();
                                 mirror.wake_viewers();
                             }
                             TerminalFrame::Resync => {
@@ -4473,8 +4533,11 @@ impl TerminalMirror {
                                             err
                                         };
                                         let Some(err) = restore_err else {
-                                            mirror.refresh_metadata();
-                                            mirror.wake_viewers();
+                                            if mirror.shared.refresh_metadata() {
+                                                (mirror.shared.waker)();
+                                            } else {
+                                                mirror.wake_viewers();
+                                            }
                                             break;
                                         };
                                         log::warn!(
@@ -4607,7 +4670,9 @@ impl TerminalMirror {
         let enable_graphics = attachment.snapshot.graphics_owner && !coalesce_bursts;
         let mirror_id = NEXT_MIRROR_ID.fetch_add(1, Ordering::Relaxed);
         let viewers = Arc::new(AtomicUsize::new(0));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let shared = Arc::new(MirrorShared {
+            cmd_tx: cmd_tx.clone(),
             mirror_id,
             published: Mutex::new(Arc::new(ViewportSnapshot::new(
                 ScreenData::empty(usize::from(cols), usize::from(rows)),
@@ -4665,7 +4730,6 @@ impl TerminalMirror {
                 LOCAL_PUSH_MAILBOX_MAX_BYTES
             },
         ));
-        let (cmd_tx, cmd_rx) = mpsc::channel();
         let actor_tx = cmd_tx.clone();
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
         let actor_shared = Arc::clone(&shared);
@@ -4716,6 +4780,7 @@ impl TerminalMirror {
                         has_synced_view: false,
                         awaiting_resync: false,
                         decode_retry: None,
+                        metadata_retry: None,
                         sequence: SequenceState::default(),
                         burst: BurstHold::default(),
                         coalesce_bursts,
@@ -6607,6 +6672,20 @@ impl TerminalBridge {
     }
 
     pub fn handle_event(&self, event: &ClientEvent) {
+        if event.name == "daemon/lagged" {
+            let mirrors = {
+                let sessions = self.sessions.lock().unwrap();
+                for entry in sessions.attaching.values() {
+                    entry.metadata_changed.store(true, Ordering::Release);
+                }
+                sessions.mirrors.values().cloned().collect::<Vec<_>>()
+            };
+            for mirror in mirrors {
+                mirror.shared.request_metadata_refresh(true);
+            }
+            return;
+        }
+
         if event.name == "daemon/reconnected" {
             let generation = {
                 let mut sessions = self.sessions.lock().unwrap();

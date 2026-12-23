@@ -6,6 +6,8 @@ A plan is written on its feature's branch and lands in the pull request with the
 
 ## Active
 
+[Terminal round trips](818-terminal-round-trips.md) ([#818](https://github.com/yicheng47/runner/issues/818)) covers the cross-platform socket benchmark and event-driven metadata in PR A, followed by typed input and conditional worker changes in PR B.
+
 [Remote control's 0.22 program](remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)): terminal resume, direct connections over Tailscale, instant typing, remote polish and SSH hosts, in that order. Its [plan](remote-control/plan.md) has each step's detail.
 
 Terminal capture and input from the CLI ([#1530](https://github.com/yicheng47/runner/issues/1530)) shipped in 0.22.2 ([#1748](https://github.com/yicheng47/runner/pull/1748), [#1762](https://github.com/yicheng47/runner/pull/1762)); its canonical spec is archived at [1530-pane-io.md](../features/archive/1530-pane-io.md) and its tactical two-PR plan was deleted in the 0.22.2 sweep (available at [v0.22.2](https://github.com/yicheng47/runner/blob/v0.22.2/docs/impls/1530-pane-io.md)).

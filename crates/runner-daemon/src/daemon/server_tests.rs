@@ -1604,7 +1604,7 @@ fn wait_until_cond(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kitty_socket_owner_hidden_media_and_fresh_reattach() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use runner_terminal::terminal::TerminalMirror;
+    use runner_terminal::terminal::{TerminalBridge, TerminalMirror};
     let f = KittySocketFixture::start().await;
     let id = &f.session_id;
     f.core
@@ -1612,8 +1612,9 @@ async fn kitty_socket_owner_hidden_media_and_fresh_reattach() {
         .resize_with_cell_size(id, 80, 24, 16, 32, &f.core.db)
         .unwrap();
     f.ingest(b"\x1b]2;outer-title\x07\x1b[22;2t\x1b]2;inner-title\x07");
-    let client = f.connect().client();
-    let owner = TerminalMirror::attach(client.clone(), id.clone(), Arc::new(|| {})).unwrap();
+    f.core.sessions.terminal_model(id).unwrap().flush_events();
+    let bridge = TerminalBridge::new(f.connect().client(), Arc::new(|| {})).unwrap();
+    let owner = bridge.attach(id).unwrap();
     let second = TerminalMirror::attach(f.connect().client(), id.clone(), Arc::new(|| {})).unwrap();
     let _second_view = second.view();
     assert_eq!(
@@ -1653,7 +1654,7 @@ async fn kitty_socket_owner_hidden_media_and_fresh_reattach() {
     assert!(runner_terminal::kitty::transport::shm_consumed(&shm));
     assert_eq!(owner.kitty_image_pixels(42).unwrap().data, [100, 4, 3, 255]);
     assert!(second.kitty_image_pixels(42).is_none());
-    drop((owner, second));
+    drop((owner, second, bridge));
     f.finish().await;
 }
 

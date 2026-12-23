@@ -593,6 +593,56 @@ fn cwd_report(path: &std::path::Path, terminator: &str) -> String {
 }
 
 #[test]
+fn osc7_publishes_shell_metadata_to_event_bus_and_in_process_observer() {
+    use runner_core::protocol::terminal::TerminalLifecycle;
+    use runner_core::protocol::ClientEvent;
+    use std::sync::mpsc;
+
+    struct Observer(mpsc::Sender<ClientEvent>);
+    impl TerminalLifecycle for Observer {
+        fn event(&self, event: ClientEvent) {
+            self.0.send(event).unwrap();
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let id = "shell-cwd";
+    insert_runtime_session_row(&core, id, "shell", temp.path());
+    let terminal =
+        TerminalSession::attach(core.clone(), id.into(), 80, 4, Arc::new(|| {})).unwrap();
+    let mut events = core.events.subscribe();
+    let (tx, rx) = mpsc::channel();
+    let observer: Arc<dyn TerminalLifecycle> = Arc::new(Observer(tx));
+    for seq in 1..=2 {
+        if seq == 2 {
+            crate::daemon::InProcessTransport::client(core.clone())
+                .observe_terminals(Arc::downgrade(&observer));
+        }
+        let path = temp.path().join(format!("live {seq}"));
+        std::fs::create_dir(&path).unwrap();
+        terminal
+            .model
+            .feed_output(seq, cwd_report(&path, "\x07").as_bytes());
+        terminal.model.flush_events();
+        let (name, payload) = if seq == 1 {
+            let event = events.try_recv().unwrap();
+            (event.name.to_string(), event.payload)
+        } else {
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            (event.name, event.payload)
+        };
+        assert_eq!(name, "terminal/metadata-changed");
+        assert_eq!(payload["session_id"], id);
+        assert_eq!(super::metadata(&core, id).unwrap().live_cwd, Some(path));
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[test]
 fn a_shell_session_keeps_its_last_valid_osc7_directory_while_it_exists() {
     let temp = tempfile::tempdir().unwrap();
     let core = test_core(temp.path());

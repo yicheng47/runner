@@ -19,22 +19,31 @@ pub(crate) struct RecordingHost {
     pub(crate) sizes: Mutex<Vec<(u16, u16)>>,
     controller: Mutex<TerminalController>,
     stream: Mutex<Option<(mpsc::Sender<TerminalFrame>, mpsc::Receiver<TerminalFrame>)>>,
-    processed: Mutex<Option<mpsc::Sender<()>>>,
+    processed: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     input_tracker: Mutex<Option<runner_terminal::input_state::InputTracker>>,
     input_observation: Mutex<Option<runner_terminal::input_state::InputObservation>>,
     composition_clear_failures: Mutex<usize>,
 }
 struct Frames {
+    processed: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    resized: bool,
     tx: mpsc::Sender<TerminalFrame>,
     rx: mpsc::Receiver<TerminalFrame>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 impl TerminalSubscription for Frames {
     fn recv(&mut self) -> Result<TerminalFrame, ClientError> {
+        // Returning to recv fences the previous resize, including ignored stale frames.
+        if self.resized {
+            if let Some(tx) = &*self.processed.lock().unwrap() {
+                let _ = tx.send(());
+            }
+        }
         let frame = self.rx.recv().map_err(|_| ClientError::msg("closed"))?;
         if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(ClientError::msg("cancelled"));
         }
+        self.resized = matches!(frame, TerminalFrame::Resized { .. });
         Ok(frame)
     }
     fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -116,6 +125,8 @@ impl Transport for RecordingHost {
                 preceding_char: None,
             },
             frames: Box::new(Frames {
+                processed: self.processed.clone(),
+                resized: false,
                 tx,
                 rx,
                 cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
