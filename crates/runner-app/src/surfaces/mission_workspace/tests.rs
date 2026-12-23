@@ -6166,25 +6166,36 @@ fn mission_rail_progressively_widens_on_file_or_diff_and_shrinks_back_to_300px()
             visual.run_until_parked();
         }
     };
-    // The rail's square fills stay inside its 1 px border and clear of its 11 px bottom curves,
-    // and a column at the right edge meets the border without a gap (#1440).
-    let assert_inside_card =
-        |visual: &mut gpui::VisualTestContext, column: &'static str, at_right_edge: bool| {
-            let rail = visual.debug_bounds("MISSION_RAIL").unwrap();
-            let bounds = visual.debug_bounds(column).unwrap();
+    // The rail's square fills stay inside its 1 px border and clear of its bottom curves (#1440):
+    // list columns keep the 8 px outer bottom padding while diff/code views sit flush to the bottom
+    // rim and reserve their own internal 8 px / 16 px bottom clearance (#1801). A column at the
+    // right edge meets the border without a gap.
+    let assert_inside_card = |visual: &mut gpui::VisualTestContext,
+                              column: &'static str,
+                              at_right_edge: bool,
+                              flush_bottom: bool| {
+        let rail = visual.debug_bounds("MISSION_RAIL").unwrap();
+        let bounds = visual.debug_bounds(column).unwrap();
+        assert!(
+            bounds.right() <= rail.right() - px(0.5),
+            "{column} {bounds:?} crosses the rail's right border {rail:?}"
+        );
+        let bottom_inset = if flush_bottom { px(0.5) } else { px(8.5) };
+        assert!(
+            bounds.bottom() <= rail.bottom() - bottom_inset,
+            "{column} {bounds:?} crosses the rail's bottom inset {rail:?}"
+        );
+        if flush_bottom {
             assert!(
-                bounds.right() <= rail.right() - px(0.5),
-                "{column} {bounds:?} crosses the rail's right border {rail:?}"
+                bounds.bottom() >= rail.bottom() - px(1.5),
+                "{column} {bounds:?} leaves a dead band above the rail bottom {rail:?}"
             );
-            assert!(
-                bounds.bottom() <= rail.bottom() - px(8.5),
-                "{column} {bounds:?} reaches the rail's bottom corners {rail:?}"
-            );
-            assert!(
-                !at_right_edge || bounds.right() >= rail.right() - px(1.01),
-                "{column} {bounds:?} leaves a gap before the rail's right border {rail:?}"
-            );
-        };
+        }
+        assert!(
+            !at_right_edge || bounds.right() >= rail.right() - px(1.01),
+            "{column} {bounds:?} leaves a gap before the rail's right border {rail:?}"
+        );
+    };
 
     // Fresh mission rail starts compact at 300 px on Sessions (single-column session cards).
     assert!((rail_width(&mut visual) - 300.).abs() <= 1.);
@@ -6215,8 +6226,8 @@ fn mission_rail_progressively_widens_on_file_or_diff_and_shrinks_back_to_300px()
             && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
             && (rail_width(v) - 700.).abs() <= 1.
     });
-    assert_inside_card(&mut visual, "CHANGES_LIST_COLUMN", true);
-    assert_inside_card(&mut visual, "CHANGES_DIFF_CODE", false);
+    assert_inside_card(&mut visual, "CHANGES_LIST_COLUMN", true, false);
+    assert_inside_card(&mut visual, "CHANGES_DIFF_CODE", false, true);
     // Switching right rail to Sessions and Files while the diff is open produces 0 px jump!
     click(&mut visual, "PANEL_ACTIVITY Sessions");
     assert!(
@@ -6276,8 +6287,8 @@ fn mission_rail_progressively_widens_on_file_or_diff_and_shrinks_back_to_300px()
         visual.simulate_scale_factor_change(scale);
         visual.update(|window, _| window.refresh());
         visual.run_until_parked();
-        assert_inside_card(&mut visual, "FILES_TREE_COLUMN", true);
-        assert_inside_card(&mut visual, "FILE_CODE", false);
+        assert_inside_card(&mut visual, "FILES_TREE_COLUMN", true, false);
+        assert_inside_card(&mut visual, "FILE_CODE", false, true);
     }
     visual.simulate_scale_factor_change(2.);
     visual.run_until_parked();

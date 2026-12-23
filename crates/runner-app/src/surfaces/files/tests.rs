@@ -600,32 +600,41 @@ fn tree_rows_span_the_column_with_a_guide_for_each_ancestor() {
 }
 
 #[test]
-fn a_long_line_scrolls_by_a_horizontal_scrollbar_that_shows_on_hover() {
+fn a_long_line_scrolls_by_an_always_visible_flush_horizontal_scrollbar() {
     let mut h = viewer(chat("in-project"));
-    std::fs::write(h.repo.join("src/long.rs"), format!("{}\n", "x".repeat(600))).unwrap();
-    h.open("src/long.rs");
+    // Plain `.txt` has no background syntax-highlight notify, proving the
+    // deferred post-paint invalidation paints the scrollbar on first load
+    // without any pointer movement or extra redraw.
+    std::fs::write(
+        h.repo.join("tiny-wide.txt"),
+        format!("{}\n", "x".repeat(300)).repeat(4),
+    )
+    .unwrap();
+    h.open("tiny-wide.txt");
     h.wait("the file", |h| h.has("FILE_CODE"));
-    h.redraw();
     let code = h.code();
+    let viewer_bounds = h.visual.debug_bounds("FILE_VIEWER").unwrap();
     let bounds = h.visual.debug_bounds("FILE_CODE").unwrap();
-    assert!(
-        !h.has("SCROLLBAR_THUMB_X"),
-        "hidden until the pointer is over the file"
+    assert_eq!(
+        bounds.bottom(),
+        viewer_bounds.bottom(),
+        "CodeView sits flush to the viewer bottom with zero dead band"
     );
 
-    h.visual
-        .simulate_mouse_move(bounds.center(), None, Modifiers::default());
-    h.settle();
+    // Visible immediately on first load (unfocused, zero pointer movement) with 16 px track flush to bottom.
+    let track = h.visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
+    assert_eq!(track.bottom(), viewer_bounds.bottom());
+    assert!((track.size.height - px(16.)).abs() < px(0.5));
     let thumb = h.visual.debug_bounds("SCROLLBAR_THUMB_X").unwrap();
     assert!(thumb.bottom() <= bounds.bottom());
     assert!(thumb.size.width < bounds.size.width / 2.);
+    assert!((thumb.size.height - px(5.)).abs() < px(0.5));
 
-    let target = thumb.center() + gpui::point(px(80.), px(0.));
-    h.visual.simulate_mouse_down(
-        thumb.center(),
-        gpui::MouseButton::Left,
-        Modifiers::default(),
-    );
+    // Clicking and dragging right near the bottom rim works directly from unfocused state.
+    let grab = gpui::point(thumb.center().x, track.bottom() - px(1.));
+    let target = grab + gpui::point(px(80.), px(0.));
+    h.visual
+        .simulate_mouse_down(grab, gpui::MouseButton::Left, Modifiers::default());
     // The first move starts the drag; the next one moves it.
     for _ in 0..2 {
         h.visual
@@ -639,6 +648,151 @@ fn a_long_line_scrolls_by_a_horizontal_scrollbar_that_shows_on_hover() {
         code.read_with(&h.visual, |code, _| code.selected_text()),
         None,
         "dragging the thumb selects no text"
+    );
+}
+
+#[test]
+fn viewer_bottom_clearance_stays_flush_for_code_and_diff_and_padded_for_non_code_bodies() {
+    let mut h = viewer(chat("in-project"));
+    std::fs::write(
+        h.repo.join("src/long.rs"),
+        format!("{}\n", "x".repeat(600)).repeat(4),
+    )
+    .unwrap();
+    std::fs::write(
+        h.repo.join("docs.md"),
+        (0..60)
+            .map(|i| format!("Paragraph {i} with enough text to overflow vertically.\n\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    std::fs::write(h.repo.join("blob.bin"), [0u8, 1, 2, 3, 255]).unwrap();
+    // Modify a tracked plain-text file (no syntax-highlight notify) so Diff mode is available.
+    std::fs::write(
+        h.repo.join("a.txt"),
+        format!("{}\n", "y".repeat(600)).repeat(240),
+    )
+    .unwrap();
+
+    // 1. CodeView: flush to viewer bottom; font size change does not scale 16 px track.
+    h.open("src/long.rs");
+    h.wait("code file", |h| h.has("FILE_CODE"));
+    h.redraw();
+    let viewer_bounds = h.visual.debug_bounds("FILE_VIEWER").unwrap();
+    let code_bounds = h.visual.debug_bounds("FILE_CODE").unwrap();
+    assert_eq!(code_bounds.bottom(), viewer_bounds.bottom());
+    let track_13 = h.visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
+    assert!((track_13.size.height - px(16.)).abs() < px(0.5));
+
+    h.set(|settings| settings.files_font_size = Some(24));
+    h.redraw();
+    let track_24 = h.visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
+    assert!(
+        (track_24.size.height - px(16.)).abs() < px(0.5),
+        "viewer font size must not scale scrollbar track height"
+    );
+
+    h.visual.update(|window, _| {
+        window.set_rem_size(px(24.));
+        window.refresh();
+    });
+    h.redraw();
+    let track_zoom = h.visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
+    assert!(
+        (track_zoom.size.height - px(24.)).abs() < px(0.5),
+        "app zoom 150% scales scrollbar track height to 24 px"
+    );
+    h.visual.update(|window, _| {
+        window.set_rem_size(px(16.));
+        window.refresh();
+    });
+    h.set(|settings| settings.files_font_size = None);
+    h.redraw();
+
+    // 2. UnifiedDiffView: flush to viewer bottom with 16 px horizontal bar and both thumbs visible on first load.
+    h.open("a.txt");
+    h.wait("modified file", |h| {
+        h.has("FILE_CODE") && h.has("VIEWER_MODE_DIFF")
+    });
+    h.click("VIEWER_MODE_DIFF");
+    h.wait("diff view", |h| h.has("CHANGES_DIFF_CODE"));
+    let viewer_bounds = h.visual.debug_bounds("FILE_VIEWER").unwrap();
+    let diff_bounds = h.visual.debug_bounds("CHANGES_DIFF_CODE").unwrap();
+    assert_eq!(diff_bounds.bottom(), viewer_bounds.bottom());
+    let diff_track = h.visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
+    assert_eq!(diff_track.bottom(), viewer_bounds.bottom());
+    assert!((diff_track.size.height - px(16.)).abs() < px(0.5));
+    assert!(h.has("SCROLLBAR_THUMB"));
+    assert!(h.has("SCROLLBAR_THUMB_X"));
+
+    // 3. Rendered Markdown: retains 8 px bottom padding (#1440) and hover-revealed App scrollbar.
+    h.open("docs.md");
+    h.wait("rendered markdown", |h| h.has("FILE_MARKDOWN"));
+    h.redraw();
+    let viewer_bounds = h.visual.debug_bounds("FILE_VIEWER").unwrap();
+    let md_bounds = h.visual.debug_bounds("FILE_MARKDOWN").unwrap();
+    assert!(
+        (viewer_bounds.bottom() - md_bounds.bottom() - px(8.)).abs() < px(0.5),
+        "rendered Markdown keeps 8 px bottom corner clearance: viewer={viewer_bounds:?} md={md_bounds:?}"
+    );
+    assert!(
+        !h.has("SCROLLBAR_THUMB"),
+        "rendered Markdown keeps hover-revealed App scrollbar"
+    );
+
+    // 4. Image tab: retains 8 px bottom padding (#1440).
+    std::fs::write(
+        h.repo.join("sample.png"),
+        encode_test_png(32, 32, [40, 120, 220, 255]),
+    )
+    .unwrap();
+    h.open("sample.png");
+    h.wait("image canvas", |h| h.has("IMAGE_CANVAS"));
+    h.redraw();
+    let viewer_bounds = h.visual.debug_bounds("FILE_VIEWER").unwrap();
+    let img_bounds = h.visual.debug_bounds("IMAGE_CANVAS").unwrap();
+    assert!(
+        (viewer_bounds.bottom() - img_bounds.bottom() - px(8.)).abs() < px(0.5),
+        "image tab keeps 8 px bottom corner clearance: viewer={viewer_bounds:?} img={img_bounds:?}"
+    );
+
+    // 5. SVG rendered retains 8 px bottom padding; SVG Source becomes flush CodeView.
+    std::fs::write(
+        h.repo.join("mark.svg"),
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#39e5ff"/></svg>"##,
+    )
+    .unwrap();
+    h.open("mark.svg");
+    h.wait("svg rendered", |h| {
+        h.has("IMAGE_CANVAS") && h.has("FILE_MD_SOURCE")
+    });
+    h.redraw();
+    let viewer_bounds = h.visual.debug_bounds("FILE_VIEWER").unwrap();
+    let svg_bounds = h.visual.debug_bounds("IMAGE_CANVAS").unwrap();
+    assert!(
+        (viewer_bounds.bottom() - svg_bounds.bottom() - px(8.)).abs() < px(0.5),
+        "rendered SVG keeps 8 px bottom corner clearance: viewer={viewer_bounds:?} svg={svg_bounds:?}"
+    );
+    h.click("FILE_MD_SOURCE");
+    h.wait("svg source", |h| h.has("FILE_CODE"));
+    h.redraw();
+    let viewer_bounds = h.visual.debug_bounds("FILE_VIEWER").unwrap();
+    let svg_code_bounds = h.visual.debug_bounds("FILE_CODE").unwrap();
+    assert_eq!(
+        svg_code_bounds.bottom(),
+        viewer_bounds.bottom(),
+        "SVG Source CodeView sits flush to viewer bottom"
+    );
+
+    // 6. Placeholder body (Binary): retains 8 px bottom padding (#1440).
+    h.open("blob.bin");
+    h.wait("binary placeholder", |h| h.has("FILE_BINARY"));
+    h.redraw();
+    let viewer_bounds = h.visual.debug_bounds("FILE_VIEWER").unwrap();
+    let bin_bounds = h.visual.debug_bounds("FILE_BINARY").unwrap();
+    assert!(
+        (viewer_bounds.bottom() - bin_bounds.bottom() - px(8.)).abs() < px(0.5),
+        "binary placeholder keeps 8 px bottom corner clearance: viewer={viewer_bounds:?} bin={bin_bounds:?}"
     );
 }
 

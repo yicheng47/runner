@@ -1,5 +1,8 @@
 use super::*;
 
+type AxisInsets = (Pixels, Pixels);
+type BarInsets = Rc<Cell<(AxisInsets, AxisInsets)>>;
+
 pub(crate) struct UnifiedDiffView {
     pub(super) old_doc: Arc<Document>,
     pub(super) new_doc: Arc<Document>,
@@ -29,6 +32,7 @@ pub(crate) struct UnifiedDiffView {
     changed_since_viewed: bool,
     pub(super) metrics: Cell<Option<Metrics>>,
     bar_metrics: Rc<Cell<(ScrollbarMetrics, ScrollbarMetrics)>>,
+    bar_insets: BarInsets,
     vertical_bar: Entity<Scrollbar>,
     horizontal_bar: Entity<Scrollbar>,
     on_escape: Option<DiffCallback>,
@@ -203,8 +207,9 @@ impl UnifiedDiffView {
             .map(|&h| (h + 1).min(rows.len().saturating_sub(1)))
             .unwrap_or(0);
         let bar_metrics = Rc::new(Cell::new(Default::default()));
-        let vertical_bar = diff_scrollbar(&bar_metrics, false, cx);
-        let horizontal_bar = diff_scrollbar(&bar_metrics, true, cx);
+        let bar_insets = Rc::new(Cell::new(((px(0.), px(0.)), (px(0.), px(0.)))));
+        let vertical_bar = diff_scrollbar(&bar_metrics, &bar_insets, false, cx);
+        let horizontal_bar = diff_scrollbar(&bar_metrics, &bar_insets, true, cx);
         let mut view = Self {
             old_doc,
             new_doc,
@@ -234,6 +239,7 @@ impl UnifiedDiffView {
             changed_since_viewed,
             metrics: Cell::new(None),
             bar_metrics,
+            bar_insets,
             vertical_bar,
             horizontal_bar,
             on_escape: None,
@@ -800,7 +806,7 @@ impl UnifiedDiffView {
         self.horizontal_extent(metrics).1
     }
 
-    pub(super) fn measure_scrollbars(&self, metrics: &Metrics) {
+    pub(super) fn measure_scrollbars(&self, metrics: &Metrics, rem_size: Pixels) {
         let (viewport_width, overflow_x) = self.horizontal_extent(metrics);
         self.bar_metrics.set((
             ScrollbarMetrics {
@@ -813,6 +819,15 @@ impl UnifiedDiffView {
                 content: f32::from(viewport_width + overflow_x),
                 position: f32::from(self.scroll.x),
             },
+        ));
+        let corner = viewer_corner_clearance().to_pixels(rem_size);
+        let horizontal_left = match metrics.mode {
+            DiffViewMode::Unified => metrics.text_left.max(corner),
+            DiffViewMode::Split => corner,
+        };
+        self.bar_insets.set((
+            (px(0.), metrics.lanes.bottom),
+            (horizontal_left, metrics.lanes.right),
         ));
     }
 
@@ -917,14 +932,16 @@ impl Drop for UnifiedDiffView {
 
 fn diff_scrollbar(
     bar_metrics: &Rc<Cell<(ScrollbarMetrics, ScrollbarMetrics)>>,
+    bar_insets: &BarInsets,
     horizontal: bool,
     cx: &mut Context<UnifiedDiffView>,
 ) -> Entity<Scrollbar> {
     let read = bar_metrics.clone();
+    let read_insets = bar_insets.clone();
     let view = cx.weak_entity();
     cx.new(|_| {
         let bar = Scrollbar::external(
-            ScrollbarKind::App,
+            ScrollbarKind::Viewer,
             Rc::new(move || {
                 let (vertical, sideways) = read.get();
                 if horizontal {
@@ -944,7 +961,14 @@ fn diff_scrollbar(
                 });
             }),
         )
-        .fixed_width();
+        .track_insets(Rc::new(move || {
+            let (vertical, sideways) = read_insets.get();
+            if horizontal {
+                sideways
+            } else {
+                vertical
+            }
+        }));
         if horizontal {
             bar.horizontal()
         } else {
@@ -985,13 +1009,6 @@ impl Render for UnifiedDiffView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (_, font_size) = CodeView::font(cx);
         let line_height = (font_size * crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT).round();
-        let horizontal_left = match self.mode {
-            DiffViewMode::Unified => self
-                .metrics
-                .get()
-                .map_or(px(0.), |metrics| metrics.text_left),
-            DiffViewMode::Split => px(0.),
-        };
         let lanes = self
             .metrics
             .get()
@@ -1077,14 +1094,6 @@ impl Render for UnifiedDiffView {
                 )
             })
             .child(self.vertical_bar.clone())
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(horizontal_left)
-                    .right(lanes.right)
-                    .child(self.horizontal_bar.clone()),
-            )
+            .child(self.horizontal_bar.clone())
     }
 }

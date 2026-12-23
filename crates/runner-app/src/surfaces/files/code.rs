@@ -24,7 +24,7 @@ use super::syntax::SyntaxTheme;
 use crate::theme;
 use crate::{Copy, SelectAll};
 use runner_app::ui::{
-    app_scrollbar_gutter, Scrollbar, ScrollbarKind, ScrollbarLanes, ScrollbarMetrics,
+    viewer_corner_clearance, Scrollbar, ScrollbarKind, ScrollbarLanes, ScrollbarMetrics,
 };
 
 const GUTTER_PAD_LEFT: f32 = 12.;
@@ -34,6 +34,8 @@ const TOP_PAD: f32 = 8.;
 
 /// ⌘-click (Ctrl-click) on a line: opens the file at that line, 1-based.
 pub(crate) type OpenLine = Rc<dyn Fn(u32, &mut Window, &mut App)>;
+type AxisInsets = (Pixels, Pixels);
+type BarInsets = Rc<Cell<(AxisInsets, AxisInsets)>>;
 
 #[derive(Clone, Copy, Debug)]
 struct Metrics {
@@ -95,6 +97,8 @@ pub(crate) struct CodeView {
     cited: bool,
     /// What the scrollbars read, vertical then horizontal, measured each frame.
     bar_metrics: Rc<Cell<(ScrollbarMetrics, ScrollbarMetrics)>>,
+    /// Track start/end insets, vertical then horizontal, measured each frame.
+    bar_insets: BarInsets,
     vertical_bar: Entity<Scrollbar>,
     horizontal_bar: Entity<Scrollbar>,
     open_line: Option<OpenLine>,
@@ -113,8 +117,9 @@ impl CodeView {
         cx: &mut Context<Self>,
     ) -> Self {
         let bar_metrics = Rc::new(Cell::new(Default::default()));
-        let vertical_bar = code_scrollbar(&bar_metrics, false, cx);
-        let horizontal_bar = code_scrollbar(&bar_metrics, true, cx);
+        let bar_insets = Rc::new(Cell::new(((px(0.), px(0.)), (px(0.), px(0.)))));
+        let vertical_bar = code_scrollbar(&bar_metrics, &bar_insets, false, cx);
+        let horizontal_bar = code_scrollbar(&bar_metrics, &bar_insets, true, cx);
         let mut view = Self {
             document,
             grammar,
@@ -133,6 +138,7 @@ impl CodeView {
             hunk_cursor: None,
             cited: false,
             bar_metrics,
+            bar_insets,
             vertical_bar,
             horizontal_bar,
             open_line: None,
@@ -402,7 +408,7 @@ impl CodeView {
         (width, height)
     }
 
-    fn measure_scrollbars(&self, metrics: &Metrics) {
+    fn measure_scrollbars(&self, metrics: &Metrics, rem_size: Pixels) {
         let (width, height) = self.content_size(metrics);
         self.bar_metrics.set((
             ScrollbarMetrics {
@@ -415,6 +421,11 @@ impl CodeView {
                 content: f32::from(width),
                 position: f32::from(self.scroll.x),
             },
+        ));
+        let corner = viewer_corner_clearance().to_pixels(rem_size);
+        self.bar_insets.set((
+            (px(0.), metrics.lanes.bottom),
+            (metrics.text_left.max(corner), metrics.lanes.right),
         ));
     }
 
@@ -495,14 +506,16 @@ impl CodeView {
 
 fn code_scrollbar(
     bar_metrics: &Rc<Cell<(ScrollbarMetrics, ScrollbarMetrics)>>,
+    bar_insets: &BarInsets,
     horizontal: bool,
     cx: &mut Context<CodeView>,
 ) -> Entity<Scrollbar> {
     let read = bar_metrics.clone();
+    let read_insets = bar_insets.clone();
     let view = cx.weak_entity();
     cx.new(|_| {
         let bar = Scrollbar::external(
-            ScrollbarKind::App,
+            ScrollbarKind::Viewer,
             Rc::new(move || {
                 let (vertical, sideways) = read.get();
                 if horizontal {
@@ -522,7 +535,14 @@ fn code_scrollbar(
                 });
             }),
         )
-        .fixed_width();
+        .track_insets(Rc::new(move || {
+            let (vertical, sideways) = read_insets.get();
+            if horizontal {
+                sideways
+            } else {
+                vertical
+            }
+        }));
         if horizontal {
             bar.horizontal()
         } else {
@@ -539,9 +559,6 @@ impl Drop for CodeView {
 
 impl Render for CodeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (text_left, lane) = self.metrics.get().map_or_else(Default::default, |metrics| {
-            (metrics.text_left, metrics.lanes.right)
-        });
         div()
             .id("file-code")
             .when(cfg!(test), |element| {
@@ -555,15 +572,7 @@ impl Render for CodeView {
             .on_key_down(cx.listener(Self::on_key))
             .child(CodeElement { view: cx.entity() })
             .child(self.vertical_bar.clone())
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(text_left)
-                    .right(lane)
-                    .child(self.horizontal_bar.clone()),
-            )
+            .child(self.horizontal_bar.clone())
     }
 }
 
@@ -719,13 +728,11 @@ impl Element for CodeElement {
             text_left,
             lanes: ScrollbarLanes::default(),
         };
-        let (width, height) = self.view.read(cx).content_size(&metrics);
-        metrics.lanes = ScrollbarLanes::measure(
-            height,
-            bounds.size.height,
-            app_scrollbar_gutter().to_pixels(window.rem_size()),
-            |right| width - (bounds.size.width - text_left - right),
-        );
+        let (width, _) = self.view.read(cx).content_size(&metrics);
+        let rem_size = window.rem_size();
+        metrics.lanes = ScrollbarLanes::viewer(rem_size, |right| {
+            width - (bounds.size.width - text_left - right)
+        });
         let viewport = metrics.viewport();
         let scroll_hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let text_hitbox = window.insert_hitbox(viewport, HitboxBehavior::Normal);
@@ -734,16 +741,22 @@ impl Element for CodeElement {
         } else {
             theme::text()
         };
-        self.view.update(cx, |view, cx| {
+        let mut notify_lanes = false;
+        self.view.update(cx, |view, _| {
             let previous = view.metrics.replace(Some(metrics));
-            // The horizontal bar is laid out from the last frame's lanes.
             if previous.map(|metrics| metrics.lanes) != Some(metrics.lanes) {
-                cx.notify();
+                notify_lanes = true;
             }
             view.apply_reveal(&metrics);
             view.clamp_scroll(&metrics);
-            view.measure_scrollbars(&metrics);
+            view.measure_scrollbars(&metrics, rem_size);
         });
+        if notify_lanes {
+            let view = self.view.downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = view.update(cx, |_, cx| cx.notify());
+            });
+        }
         let view = self.view.read(cx);
         let document = view.document.clone();
         let scroll = view.scroll;
@@ -1141,38 +1154,65 @@ mod tests {
     }
 
     #[test]
-    fn the_scrollbars_take_a_lane_beside_the_code_on_the_axes_that_scroll() {
-        for (lines, columns, right, bottom) in [
-            (3, 5, 0., 0.),
-            (200, 5, 10., 0.),
-            (3, 500, 0., 10.),
-            (200, 500, 10., 10.),
+    fn the_scrollbars_reserve_permanent_right_inset_and_show_when_overflowing() {
+        for (lines, columns, vertical_overflow, horizontal_overflow) in [
+            (3, 5, false, false),
+            (200, 5, true, false),
+            (3, 500, false, true),
+            (200, 500, true, true),
         ] {
+            let expected_bottom = if horizontal_overflow { 16. } else { 8. };
             let (window, mut visual) = open(&text(lines, columns));
-            let hidden = metrics(&window, &visual);
-            let viewport = hidden.viewport();
-            assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_none());
-            assert!(visual.debug_bounds("SCROLLBAR_THUMB_X").is_none());
-            assert_eq!(viewport.right(), px(WIDTH - right), "{lines}x{columns}");
-            assert_eq!(viewport.bottom(), px(HEIGHT - bottom), "{lines}x{columns}");
+            let resting = metrics(&window, &visual);
+            let viewport = resting.viewport();
+            assert_eq!(
+                viewport.right(),
+                px(WIDTH - 12.),
+                "permanent 12 px right inset ({lines}x{columns})"
+            );
+            assert_eq!(
+                viewport.bottom(),
+                px(HEIGHT - expected_bottom),
+                "bottom lane or corner clearance ({lines}x{columns})"
+            );
+
+            // Overflowing axes keep quiet thumbs visible even unfocused.
+            let vertical = visual.debug_bounds("SCROLLBAR_THUMB");
+            let horizontal = visual.debug_bounds("SCROLLBAR_THUMB_X");
+            assert_eq!(vertical.is_some(), vertical_overflow, "{lines}x{columns}");
+            assert_eq!(
+                horizontal.is_some(),
+                horizontal_overflow,
+                "{lines}x{columns}"
+            );
+            assert!(vertical.is_none_or(|thumb| {
+                thumb.left() >= viewport.right() && thumb.bottom() <= viewport.bottom()
+            }));
+            assert!(horizontal.is_none_or(|thumb| thumb.top() >= viewport.bottom()));
+
+            let v_track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
+            assert_eq!(v_track.right(), px(WIDTH));
+            assert!((v_track.size.width - px(12.)).abs() < px(0.5));
+            assert_eq!(
+                v_track.bottom(),
+                viewport.bottom(),
+                "vertical bar stops above bottom band"
+            );
+            if horizontal_overflow {
+                let h_track = visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
+                assert_eq!(h_track.bottom(), px(HEIGHT));
+                assert!((h_track.size.height - px(16.)).abs() <= px(0.55));
+                assert!((h_track.left() - resting.text_left.max(px(10.))).abs() <= px(0.55));
+                assert_eq!(h_track.right(), viewport.right(), "the bars do not meet");
+            }
 
             visual.simulate_mouse_move(viewport.center(), None, Modifiers::default());
             visual.run_until_parked();
             assert_eq!(
                 metrics(&window, &visual).lanes,
-                hidden.lanes,
-                "showing the bars moves no text"
+                resting.lanes,
+                "hovering moves no text"
             );
-            let vertical = visual.debug_bounds("SCROLLBAR_THUMB");
-            let horizontal = visual.debug_bounds("SCROLLBAR_THUMB_X");
-            assert_eq!(vertical.is_some(), right > 0., "{lines}x{columns}");
-            assert_eq!(horizontal.is_some(), bottom > 0., "{lines}x{columns}");
-            assert!(vertical.is_none_or(|thumb| thumb.left() >= viewport.right()));
-            assert!(horizontal.is_none_or(|thumb| thumb.top() >= viewport.bottom()));
-            if bottom > 0. {
-                let track = visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
-                assert_eq!(track.right(), viewport.right(), "the bars do not meet");
-            }
         }
     }
 
@@ -1204,7 +1244,27 @@ mod tests {
     }
 
     #[test]
-    fn the_lanes_follow_the_app_zoom() {
+    fn fresh_overflowing_code_view_shows_scrollbars_without_pointer_movement() {
+        let document = Arc::new(Document::decode(text(200, 500).as_bytes()));
+        let cx = &mut TestAppContext::single();
+        let window = cx.add_window(|_, cx| CodeView::new(document, None, cx));
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(WIDTH), px(HEIGHT)));
+        visual.run_until_parked();
+
+        // Both thumbs and inset tracks paint automatically without any pointer event or extra refresh.
+        let m = metrics(&window, &visual);
+        let v_track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
+        let h_track = visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
+        assert_eq!(v_track.bottom(), m.viewport().bottom());
+        assert_eq!(h_track.right(), m.viewport().right());
+        assert!((h_track.left() - m.text_left.max(px(10.))).abs() <= px(0.55));
+        assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_some());
+        assert!(visual.debug_bounds("SCROLLBAR_THUMB_X").is_some());
+    }
+
+    #[test]
+    fn the_lanes_and_thumbs_follow_the_app_zoom() {
         let (window, mut visual) = open(&text(200, 500));
         visual.update(|window, _| {
             window.set_rem_size(px(24.));
@@ -1212,7 +1272,30 @@ mod tests {
         });
         visual.run_until_parked();
         let lanes = metrics(&window, &visual).lanes;
-        assert_eq!((lanes.right, lanes.bottom), (px(15.), px(15.)));
+        assert_eq!((lanes.right, lanes.bottom), (px(18.), px(24.)));
+        let v_track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
+        let h_track = visual.debug_bounds("SCROLLBAR_TRACK_X").unwrap();
+        assert!((v_track.size.width - px(18.)).abs() <= px(0.55));
+        assert!((h_track.size.height - px(24.)).abs() <= px(0.55));
+        assert_eq!(h_track.right(), px(WIDTH - 18.));
+        assert_eq!(v_track.bottom(), px(HEIGHT - 24.));
+        let v_thumb = visual.debug_bounds("SCROLLBAR_THUMB").unwrap();
+        let h_thumb = visual.debug_bounds("SCROLLBAR_THUMB_X").unwrap();
+        assert!((v_thumb.size.width - px(7.5)).abs() <= px(0.55));
+        assert!((h_thumb.size.height - px(7.5)).abs() <= px(0.55));
+
+        // Non-horizontally-overflowing file scales 12 px right / 8 px bottom to 18 px / 12 px.
+        let (narrow, mut narrow_visual) = open(&text(3, 5));
+        narrow_visual.update(|window, _| {
+            window.set_rem_size(px(24.));
+            window.refresh();
+        });
+        narrow_visual.run_until_parked();
+        let narrow_lanes = metrics(&narrow, &narrow_visual).lanes;
+        assert_eq!(
+            (narrow_lanes.right, narrow_lanes.bottom),
+            (px(18.), px(12.))
+        );
     }
 
     #[test]

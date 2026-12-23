@@ -5783,24 +5783,31 @@ fn an_open_file_and_its_tree_stay_inside_the_chat_panel_card() {
                 .unwrap()
     });
 
-    // The square fills stay inside the card's 1 px border and clear of its 11 px bottom curves,
-    // and the tree meets the right border without a gap at a fractional display scale (#1440).
+    // The square fills stay inside the card's 1 px border and clear of its bottom curves (#1440):
+    // the tree keeps the 8 px outer bottom padding while CodeView sits flush to the bottom rim and
+    // reserves its own internal 8 px / 16 px bottom clearance (#1801). The tree also meets the
+    // right border without a gap at a fractional display scale.
     for scale in [2., 1.5] {
         visual.simulate_scale_factor_change(scale);
         visual.update(|window, _| window.refresh());
         visual.run_until_parked();
         let panel = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
-        for column in ["FILES_TREE_COLUMN", "FILE_CODE"] {
+        for (column, bottom_inset) in [("FILES_TREE_COLUMN", px(8.5)), ("FILE_CODE", px(0.5))] {
             let bounds = visual.debug_bounds(column).unwrap();
             assert!(
                 bounds.right() <= panel.right() - px(0.5),
                 "{scale}x: {column} {bounds:?} crosses the panel's right border {panel:?}"
             );
             assert!(
-                bounds.bottom() <= panel.bottom() - px(8.5),
-                "{scale}x: {column} {bounds:?} reaches the panel's bottom corners {panel:?}"
+                bounds.bottom() <= panel.bottom() - bottom_inset,
+                "{scale}x: {column} {bounds:?} crosses the panel's bottom inset {panel:?}"
             );
         }
+        let code = visual.debug_bounds("FILE_CODE").unwrap();
+        assert!(
+            code.bottom() >= panel.bottom() - px(1.5),
+            "{scale}x: FILE_CODE {code:?} leaves a dead band above the panel bottom {panel:?}"
+        );
         let tree = visual.debug_bounds("FILES_TREE_COLUMN").unwrap();
         assert!(
             tree.right() >= panel.right() - px(1.01),
