@@ -80,6 +80,94 @@ fn connection_cleanup_and_desktop_takeback_release_owned_compositions() {
         model.input_reset_guard() > revision,
         "another desktop client's takeback clears preedit"
     );
+
+    // window_take_control enforces connection ownership and transfers explicit ownership atomically.
+    let s_chat = runner_core::protocol::window::Subject::DirectChat("preedit".into());
+    assert!(first
+        .dispatch(Request::window_register {
+            label: "win-1".into(),
+        })
+        .is_none()); // cancelled connection
+    let conn_a = connection(10);
+    let conn_b = connection(11);
+    assert!(matches!(
+        conn_a.dispatch(Request::window_register {
+            label: "win-a".into()
+        }),
+        Some(Response::window_register(Ok(())))
+    ));
+    assert!(matches!(
+        conn_b.dispatch(Request::window_register {
+            label: "win-b".into()
+        }),
+        Some(Response::window_register(Ok(())))
+    ));
+    assert!(matches!(
+        conn_a.dispatch(Request::report_subjects {
+            label: "win-a".into(),
+            subjects: vec![s_chat.clone()],
+            viewed_session_id: Some("preedit".into()),
+        }),
+        Some(Response::report_subjects(Ok(())))
+    ));
+    assert!(matches!(
+        conn_b.dispatch(Request::report_subjects {
+            label: "win-b".into(),
+            subjects: vec![s_chat.clone()],
+            viewed_session_id: Some("preedit".into()),
+        }),
+        Some(Response::report_subjects(Ok(())))
+    ));
+    assert_eq!(core.windows.primary_for(&s_chat), Some("win-a".into()));
+    // Another connection cannot claim win-b's subjects on its behalf.
+    assert!(matches!(
+        conn_a.dispatch(Request::window_take_control {
+            label: "win-b".into(),
+            subjects: vec![s_chat.clone()],
+        }),
+        Some(Response::window_take_control(Err(_)))
+    ));
+    assert_eq!(core.windows.primary_for(&s_chat), Some("win-a".into()));
+    assert!(matches!(
+        conn_b.dispatch(Request::window_take_control {
+            label: "win-b".into(),
+            subjects: vec![s_chat.clone()],
+        }),
+        Some(Response::window_take_control(Ok(())))
+    ));
+    assert_eq!(core.windows.primary_for(&s_chat), Some("win-b".into()));
+
+    // terminal_reclaim_if_free returns Ok(false) when a browser owns the terminal, and Ok(true) when None.
+    core.sessions
+        .browser_attached("preedit", 1, 9, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_resize("preedit", 9, "Remote", 90, 28, 0, 0, true, false, &core.db)
+        .unwrap();
+    assert!(matches!(
+        conn_b.dispatch(Request::terminal_reclaim_if_free {
+            session_id: "preedit".into(),
+            cols: 100,
+            rows: 30,
+            cell_width: 0,
+            cell_height: 0,
+        }),
+        Some(Response::terminal_reclaim_if_free(Ok(false)))
+    ));
+    core.sessions
+        .browser_detached("preedit", 1, 9, true, &core.db)
+        .unwrap();
+    assert!(matches!(
+        conn_b.dispatch(Request::terminal_reclaim_if_free {
+            session_id: "preedit".into(),
+            cols: 100,
+            rows: 30,
+            cell_width: 0,
+            cell_height: 0,
+        }),
+        Some(Response::terminal_reclaim_if_free(Ok(true)))
+    ));
+    assert_eq!(model.size(), (100, 30));
     drop(model);
     core.sessions.drain_terminal_workers();
 }
@@ -293,7 +381,7 @@ async fn oversized_response_fails_only_its_call_and_connection_serves_next_reque
         let error = socket.client().window_snapshot().unwrap_err();
         assert_eq!(
             error.message,
-            "response too large from runnerd: frame too large (64.0 MB, limit 64 MB)"
+            "response too large from runnerd: frame too large (128.0 MB, limit 64 MB)"
         );
         assert!(!socket.is_closed());
         assert_eq!(socket.client().app_version().unwrap(), "0.0.0-test");

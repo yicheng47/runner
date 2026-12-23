@@ -2037,18 +2037,20 @@ fn store_updates_in_two_split_windows() {
             .read_with(&f.cx, |root, cx| {
                 for id in ["busy-shell", "direct-agent"] {
                     let primary = !root.chat_secondary_state(id, cx).secondary;
-                    assert_eq!(root.attached.contains_key(id), primary);
-                    if primary {
-                        assert_eq!(
-                            root.attached[id].terminal.mirror_id(),
-                            root.app_store
-                                .read(cx)
-                                .bridge
-                                .session(id)
-                                .unwrap()
-                                .mirror_id()
-                        );
-                    }
+                    assert!(
+                        root.attached.contains_key(id),
+                        "both primary and passive secondary windows keep live shared mirrors"
+                    );
+                    assert_eq!(root.session_is_interactive(id, cx), primary);
+                    assert_eq!(
+                        root.attached[id].terminal.mirror_id(),
+                        root.app_store
+                            .read(cx)
+                            .bridge
+                            .session(id)
+                            .unwrap()
+                            .mirror_id()
+                    );
                 }
             })
             .unwrap();

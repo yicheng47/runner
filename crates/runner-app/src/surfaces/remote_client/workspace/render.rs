@@ -132,10 +132,14 @@ impl RemoteClient {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_remote_terminal_content(
         &self,
         id: &str,
         allow_resize: bool,
+        passive_framing: bool,
+        show_margin_tag: bool,
+        is_secondary: bool,
         window: &Window,
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
@@ -152,7 +156,7 @@ impl RemoteClient {
                     Status::Stopped | Status::Error
                 )
             });
-        let mut surface = div()
+        let surface = div()
             .relative()
             .size_full()
             .flex()
@@ -245,120 +249,90 @@ impl RemoteClient {
         let terminal = pane.attachment.terminal.clone();
         let key_terminal = terminal.clone();
         let copy_terminal = terminal.clone();
+        let copy_interaction = pane.attachment.terminal_interaction.clone();
         let paste_terminal = terminal.clone();
         let input = pane.attachment.terminal_input.clone();
-        let no_controller = terminal.control().controller
-            == runner_core::protocol::terminal::TerminalController::None;
-        let take_button = || {
-            let take = cx.weak_entity();
-            let take_id = id.to_owned();
-            Button::new(
-                SharedString::from(format!("take-remote-{id}")),
-                crate::i18n::text("client.take_control"),
-            )
-            .size(ButtonSize::Sm)
-            .radius(6.)
-            .variant(ButtonVariant::Secondary)
-            .disabled(!connected)
-            .on_press(move |_, cx| {
-                let _ = take.update(cx, |root, cx| {
-                    root.remote_client.take_remote_control(&take_id, cx)
-                });
-            })
-        };
-        if !controlled && !no_controller {
-            let owner_name =
-                match &terminal.control().controller {
-                    runner_core::protocol::terminal::TerminalController::Browser {
-                        name, ..
-                    } if name != "Host desktop" => name.clone(),
-                    _ => remote.computer.name.clone(),
-                };
-            surface = surface.child(
-                div()
-                    .debug_selector(|| "REMOTE_TAKEN_BACK".into())
-                    .flex_none()
-                    .h(rems(34. / 16.))
-                    .px(rems(12. / 16.))
-                    .flex()
-                    .items_center()
-                    .gap(rems(8. / 16.))
-                    .bg(theme::panel())
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .text_size(theme::text_ui())
-                    .child(
-                        gpui::svg()
-                            .flex_none()
-                            .size(rems(14. / 16.))
-                            .path("monitor.svg")
-                            .text_color(theme::muted()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme::text())
-                            .child(label("client.taken_back", &owner_name)),
-                    )
-                    .child(take_button()),
-            );
-        }
-        let interactive = connected && controlled && running;
+        let terminal_find = pane.attachment.terminal_find.clone();
+        let interactive = connected && controlled && running && !is_secondary && !passive_framing;
         let option_as_meta = self.settings(cx).option_as_meta;
+        let take_root = cx.weak_entity();
         surface
             .child(
-                div().relative().flex_1().min_h_0().min_w_0().child(
-                    crate::surfaces::panes::TerminalSurface {
-                        terminal,
-                        interaction: pane.attachment.terminal_interaction.clone(),
-                        input: pane.attachment.terminal_input.clone(),
-                        focus: pane.attachment.terminal_focus.clone(),
-                        scrollbar: pane.attachment.terminal_scrollbar.clone(),
-                        style,
-                        interactive,
-                        resize_owner: interactive && allow_resize,
-                        scrollable: true,
-                        find: None,
-                        file_links: Some(crate::file_links::FileLinkRoute::remote()),
-                    }
-                    .render(window)
-                    .id(SharedString::from(format!("remote-terminal-{id}")))
-                    .when(cfg!(test), |el| {
-                        el.debug_selector(|| "REMOTE_TERMINAL_SURFACE".into())
-                    })
-                    .opacity(if interactive { 1. } else { 0.45 })
-                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                        if !interactive {
-                            cx.stop_propagation();
-                            return;
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(
+                        crate::surfaces::panes::TerminalSurface {
+                            terminal,
+                            interaction: pane.attachment.terminal_interaction.clone(),
+                            input: pane.attachment.terminal_input.clone(),
+                            focus: pane.attachment.terminal_focus.clone(),
+                            scrollbar: pane.attachment.terminal_scrollbar.clone(),
+                            style,
+                            interactive,
+                            resize_owner: interactive && allow_resize && !is_secondary,
+                            scrollable: true,
+                            passive_framing: passive_framing && running,
+                            show_margin_tag: show_margin_tag && passive_framing && running,
+                            find: Some(terminal_find.clone()),
+                            file_links: Some(crate::file_links::FileLinkRoute::remote()),
                         }
-                        let option_is_meta = option_as_meta.is_meta(cx);
-                        let _ = crate::terminal::input::handle_key(
-                            &key_terminal,
-                            input.read(cx).is_composing(),
-                            &event.keystroke,
-                            option_is_meta,
-                            cx,
-                        );
-                    })
-                    .on_action(move |_: &Copy, _, cx| {
-                        if !crate::terminal::input::copy_selection(&copy_terminal, cx) {
-                            #[cfg(any(windows, target_os = "linux"))]
-                            cx.propagate();
-                        }
-                    })
-                    .on_action(move |_: &Paste, _, cx| {
-                        if interactive {
-                            let _ = crate::terminal::input::paste_text_from_clipboard(
-                                &paste_terminal,
+                        .render(window)
+                        .id(SharedString::from(format!("remote-terminal-{id}")))
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(|| "REMOTE_TERMINAL_SURFACE".into())
+                        })
+                        .opacity(1.)
+                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                            if !interactive {
+                                if crate::terminal::control::handle_passive_tab(event, window, cx) {
+                                    return;
+                                }
+                                if connected && crate::terminal::control::is_passive_enter(event) {
+                                    cx.stop_propagation();
+                                    let _ = take_root.update(cx, |root, cx| {
+                                        root.take_control_active_remote_group(window, cx);
+                                    });
+                                } else if crate::terminal::control::is_unmodified_text_or_control_key(
+                                    event,
+                                ) {
+                                    cx.stop_propagation();
+                                }
+                                return;
+                            }
+                            let option_is_meta = option_as_meta.is_meta(cx);
+                            let _ = crate::terminal::input::handle_key(
+                                &key_terminal,
+                                input.read(cx).is_composing(),
+                                &event.keystroke,
+                                option_is_meta,
                                 cx,
                             );
-                        }
-                        cx.stop_propagation();
-                    }),
-                ),
+                        })
+                        .on_action(move |_: &Copy, _, cx| {
+                            let selection_id = copy_interaction.read(cx).active_selection_id();
+                            if !crate::terminal::input::copy_selection_for(
+                                &copy_terminal,
+                                selection_id,
+                                cx,
+                            ) {
+                                #[cfg(any(windows, target_os = "linux"))]
+                                cx.propagate();
+                            }
+                        })
+                        .on_action(move |_: &Paste, _, cx| {
+                            if interactive {
+                                let _ = crate::terminal::input::paste_text_from_clipboard(
+                                    &paste_terminal,
+                                    cx,
+                                );
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(crate::terminal::find::find_bar(&terminal_find)),
             )
             .into_any_element()
     }
@@ -375,9 +349,184 @@ impl RemoteClient {
         }
     }
 
+    pub(crate) fn take_remote_tab_control(
+        &mut self,
+        _window: &Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let Some(remote) = self.workspace.as_ref() else {
+            return;
+        };
+        let Some(Item::Tab(tab_id)) = remote.active.as_ref() else {
+            return;
+        };
+        let Some(layout) = remote.layouts.get(tab_id).cloned() else {
+            return;
+        };
+        let overview = state(&self.app_store, cx)
+            .read(cx)
+            .overviews
+            .get(&remote.computer.id)
+            .cloned();
+        let is_running = |id: &String| {
+            overview
+                .as_ref()
+                .and_then(|overview| overview.sessions.get(id))
+                .is_some_and(|session| {
+                    !matches!(
+                        session.status.status.effective(),
+                        Status::Stopped | Status::Error
+                    )
+                })
+        };
+        let leaf_ids = layout
+            .session_ids()
+            .into_iter()
+            .filter(is_running)
+            .collect::<Vec<_>>();
+        let drawer_ids = layout
+            .drawer_shells()
+            .iter()
+            .filter(|id| is_running(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let by_id = |id: &str| {
+            remote
+                .terminals
+                .get(id)
+                .and_then(|pane| pane.attachment.terminal_interaction.read(cx).pane_size)
+                .or_else(|| remote.sizes.get(id).copied())
+        };
+        let pane_fallback = layout
+            .focused_session_id()
+            .and_then(by_id)
+            .or_else(|| leaf_ids.iter().find_map(|id| by_id(id)));
+        let drawer_fallback = layout
+            .active_drawer_shell()
+            .and_then(by_id)
+            .or_else(|| drawer_ids.iter().find_map(|id| by_id(id)));
+        let mut target_sizes = HashMap::new();
+        let mut running_ids = Vec::new();
+        for id in leaf_ids {
+            if let Some(size) = by_id(&id).or(pane_fallback) {
+                target_sizes.insert(id.clone(), size);
+            }
+            running_ids.push(id);
+        }
+        for id in drawer_ids {
+            if let Some(size) = by_id(&id).or(drawer_fallback) {
+                target_sizes.insert(id.clone(), size);
+            }
+            running_ids.push(id);
+        }
+        self.take_remote_group_control(&running_ids, &target_sizes, cx);
+    }
+
+    pub(crate) fn take_remote_mission_control(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let Some(remote) = self.workspace.as_ref() else {
+            return;
+        };
+        if !matches!(remote.active, Some(Item::Mission(_))) {
+            return;
+        }
+        let workspace = remote.mission_workspace.read(cx);
+        let (member_ids, drawer_ids) = workspace.remote_split_control_sessions(cx);
+        let active_member = workspace.active_member_session_id().map(str::to_owned);
+        let active_drawer = workspace.active_drawer_shell_id().map(str::to_owned);
+        let drawer_visible = workspace.is_drawer_visible();
+        let estimated_member = workspace.estimated_mission_terminal_size(window, cx);
+        let estimated_drawer = workspace.estimated_mission_drawer_terminal_size(window, cx);
+        let by_id = |id: &str| {
+            remote
+                .terminals
+                .get(id)
+                .and_then(|pane| pane.attachment.terminal_interaction.read(cx).pane_size)
+                .or_else(|| remote.sizes.get(id).copied())
+        };
+        let member_fallback = active_member
+            .as_deref()
+            .and_then(by_id)
+            .or_else(|| member_ids.iter().find_map(|id| by_id(id)))
+            .unwrap_or(runner_app::terminal_resize::TerminalGridSize {
+                cols: estimated_member.0.max(20),
+                rows: estimated_member.1.max(8),
+                cell_width: 0,
+                cell_height: 0,
+            });
+        let drawer_fallback = (drawer_visible)
+            .then(|| active_drawer.as_deref().and_then(by_id))
+            .flatten()
+            .or_else(|| drawer_ids.iter().find_map(|id| by_id(id)))
+            .unwrap_or(runner_app::terminal_resize::TerminalGridSize {
+                cols: estimated_drawer.0.max(20),
+                rows: estimated_drawer.1.max(8),
+                cell_width: 0,
+                cell_height: 0,
+            });
+        let mut target_sizes = HashMap::new();
+        let mut running_ids = Vec::new();
+        for id in member_ids {
+            let size = if active_member.as_deref() == Some(id.as_str()) {
+                by_id(&id).unwrap_or(member_fallback)
+            } else {
+                member_fallback
+            };
+            target_sizes.insert(id.clone(), size);
+            running_ids.push(id);
+        }
+        for id in drawer_ids {
+            let size = if drawer_visible && active_drawer.as_deref() == Some(id.as_str()) {
+                by_id(&id).unwrap_or(drawer_fallback)
+            } else {
+                drawer_fallback
+            };
+            target_sizes.insert(id.clone(), size);
+            running_ids.push(id);
+        }
+        self.take_remote_group_control(&running_ids, &target_sizes, cx);
+    }
+
+    fn take_remote_group_control(
+        &mut self,
+        session_ids: &[String],
+        target_sizes: &HashMap<String, runner_app::terminal_resize::TerminalGridSize>,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        if session_ids.is_empty() {
+            return;
+        }
+        self.mark_remote_sessions_viewed(cx);
+        let mut attached_ids = Vec::new();
+        let mut unattached_ids = Vec::new();
+        if let Some(remote) = self.workspace.as_mut() {
+            for id in session_ids {
+                if remote.terminals.contains_key(id) {
+                    attached_ids.push(id.clone());
+                } else if remote.pending.contains_key(id) {
+                    remote
+                        .pending_takes
+                        .insert(id.clone(), target_sizes.get(id).copied());
+                } else {
+                    remote.errors.remove(id);
+                    unattached_ids.push(id.clone());
+                }
+            }
+        }
+        for id in &attached_ids {
+            self.request_remote_control(id, true, target_sizes.get(id).copied(), cx);
+        }
+        if !unattached_ids.is_empty() {
+            self.attach_remote_group_sessions(&unattached_ids, true, target_sizes, cx);
+        }
+    }
+
     pub(crate) fn take_remote_control(&mut self, id: &str, cx: &mut Context<NativeRoot>) {
         self.mark_remote_sessions_viewed(cx);
-        self.request_remote_control(id, true, cx);
+        self.request_remote_control(id, true, None, cx);
     }
 
     pub(in crate::surfaces::remote_client) fn claim_remote_control_if_free(
@@ -385,24 +534,31 @@ impl RemoteClient {
         id: &str,
         cx: &mut Context<NativeRoot>,
     ) {
-        self.request_remote_control(id, false, cx);
+        self.request_remote_control(id, false, None, cx);
     }
 
-    fn request_remote_control(&mut self, id: &str, force_take: bool, cx: &mut Context<NativeRoot>) {
+    pub(super) fn request_remote_control(
+        &mut self,
+        id: &str,
+        force_take: bool,
+        explicit_size: Option<runner_app::terminal_resize::TerminalGridSize>,
+        cx: &mut Context<NativeRoot>,
+    ) {
         let Some(remote) = self.workspace.as_mut() else {
             return;
         };
-        let fallback_size = remote.sizes.get(id).copied();
+        let fallback_size = explicit_size.or_else(|| remote.sizes.get(id).copied());
         let Some(pane) = remote.terminals.get_mut(id) else {
             return;
         };
+        if pane.transport.is_passive() {
+            return;
+        }
         let terminal = pane.attachment.terminal.clone();
         let transport = pane.transport.clone();
-        let (cols, rows, cell_width, cell_height) = pane
-            .attachment
-            .terminal_interaction
-            .read(cx)
-            .pane_size
+        let control_epoch = transport.control_epoch();
+        let (cols, rows, cell_width, cell_height) = explicit_size
+            .or_else(|| pane.attachment.terminal_interaction.read(cx).pane_size)
             .or(fallback_size)
             .map_or_else(
                 || {
@@ -447,11 +603,15 @@ impl RemoteClient {
             });
         }
         let taking = terminal.clone();
+        let task_transport = transport.clone();
         let task = cx.background_spawn(async move {
+            if task_transport.is_passive() || task_transport.control_epoch() != control_epoch {
+                return Ok(());
+            }
             if force_take {
                 taking.take_back(cols, rows, cell_width, cell_height)
             } else {
-                transport.claim_if_free(cols, rows, cell_width, cell_height)
+                task_transport.claim_if_free(cols, rows, cell_width, cell_height)
             }
         });
         let id = id.to_owned();
@@ -473,6 +633,9 @@ impl RemoteClient {
                 else {
                     return;
                 };
+                if pane.transport.is_passive() || pane.transport.control_epoch() != control_epoch {
+                    return;
+                }
                 let failed = result.is_err();
                 pane.control_failed = failed;
                 if failed {

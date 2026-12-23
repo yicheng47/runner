@@ -11514,3 +11514,96 @@ fn push_sink_resync_retains_subscription_until_replacement_and_clears_on_failure
 }
 
 mod metadata;
+
+#[test]
+fn per_pane_selections_stay_isolated_from_primary_typing_and_preserve_across_handoff() {
+    let mirror = snapshot_mirror(1, &[b"hello world\r\nsecond line"]);
+    let _view = mirror.view();
+
+    let pane_a = 11;
+    let pane_b = 42;
+    mirror.sync_pane_selection_owner(pane_a, true);
+    mirror.sync_pane_selection_owner(pane_b, false);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_a));
+
+    // Primary pane A selects "hello".
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    assert!(mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(4)), Side::Right));
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("hello"));
+
+    // Passive sibling pane B selects "world".
+    mirror.start_selection_for(
+        pane_b,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(6)),
+        Side::Left,
+    );
+    assert!(mirror.update_selection_for(pane_b, GridPoint::new(Line(0), Column(10)), Side::Right));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some("world"));
+    assert_eq!(
+        mirror.selection_text_for(pane_a).as_deref(),
+        Some("hello"),
+        "passive selection must not overwrite primary selection"
+    );
+
+    let snap = mirror.viewport_snapshot();
+    assert_eq!(snap.primary_selection_owner(), Some(pane_a));
+    assert!(snap
+        .pane_selection(pane_a)
+        .is_some_and(|r| r.contains(GridPoint::new(Line(0), Column(0)))
+            && !r.contains(GridPoint::new(Line(0), Column(6)))));
+    assert!(snap
+        .pane_selection(pane_b)
+        .is_some_and(|r| r.contains(GridPoint::new(Line(0), Column(6)))
+            && !r.contains(GridPoint::new(Line(0), Column(0)))));
+
+    // Primary typing clears only primary pane A; passive pane B retains its selection intact.
+    let _ = mirror.write_user_bytes(b"x");
+    assert_eq!(mirror.selection_text_for(pane_a), None);
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some("world"));
+    assert!(mirror.selection_contains_for(pane_b, GridPoint::new(Line(0), Column(8))));
+
+    // Re-select "second" in primary pane A.
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(1), Column(0)),
+        Side::Left,
+    );
+    assert!(mirror.update_selection_for(pane_a, GridPoint::new(Line(1), Column(5)), Side::Right));
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("second"));
+
+    // Paint order 1: A demotes first, then B promotes. Both selections survive intact.
+    mirror.sync_pane_selection_owner(pane_a, false);
+    mirror.sync_pane_selection_owner(pane_b, true);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_b));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some("world"));
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("second"));
+
+    // Paint order 2 (reversed / delayed hidden pane): A promotes FIRST while B is still
+    // hidden and has NOT repainted yet; B's selection is saved atomically before slot 0 is
+    // replaced, and B's delayed passive repaint later is a no-op that never clobbers A!
+    mirror.sync_pane_selection_owner(pane_a, true);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_a));
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("second"));
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("world"),
+        "demoted owner B must retain its selection immediately even before B repaints"
+    );
+    // Delayed hidden B finally repaints as passive: must NOT demote A's selection into B!
+    mirror.sync_pane_selection_owner(pane_b, false);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_a));
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("second"));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some("world"));
+
+    // Clearing passive pane B leaves primary pane A intact.
+    assert!(mirror.clear_selection_for(pane_b));
+    assert_eq!(mirror.selection_text_for(pane_b), None);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("second"));
+}

@@ -40,13 +40,21 @@ pub(crate) fn handle_key(
 }
 
 pub(crate) fn copy_selection(terminal: &TerminalMirror, cx: &mut App) -> bool {
-    let Some(text) = terminal.selection_text() else {
+    copy_selection_for(terminal, 0, cx)
+}
+
+pub(crate) fn copy_selection_for(
+    terminal: &TerminalMirror,
+    selection_id: u64,
+    cx: &mut App,
+) -> bool {
+    let Some(text) = terminal.selection_text_for(selection_id) else {
         return false;
     };
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     // Ctrl+C copies only while text is selected; clearing it lets the next press interrupt.
     #[cfg(any(windows, target_os = "linux"))]
-    terminal.clear_selection();
+    terminal.clear_selection_for(selection_id);
     cx.stop_propagation();
     true
 }

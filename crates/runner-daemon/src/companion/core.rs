@@ -113,10 +113,11 @@ const COMPANION_WATCH_CLIENT_BASE: u64 = 1u64 << 62;
 fn companion_watch_client(channel: u64) -> u64 {
     COMPANION_WATCH_CLIENT_BASE ^ channel
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Control {
     Take,
     IfFree,
+    Observe,
     Viewport,
 }
 
@@ -252,6 +253,9 @@ impl Core for DaemonCore {
         cell_size: (u16, u16),
         control: Control,
     ) -> Result<()> {
+        if matches!(control, Control::Observe) {
+            return Ok(());
+        }
         let core = self.terminal(session)?;
         core.sessions
             .browser_resize(

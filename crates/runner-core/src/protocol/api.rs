@@ -97,6 +97,7 @@ macro_rules! daemon_api {
         runtime_task_stop(id: &str => String = { id.to_owned() }) -> () [false] => |core: &crate::AppCore, id: String| { crate::ops::runtime_tasks::stop(core, &id) };
         runtime_task_dismiss(id: &str => String = { id.to_owned() }) -> () [false] => |core: &crate::AppCore, id: String| { crate::ops::runtime_tasks::dismiss(core, &id) };
         terminal_take_back(session_id: &str => String = { session_id.to_owned() }, cols: u16 => u16 = { cols }, rows: u16 => u16 = { rows }, cell_width: u16 => u16 = { cell_width }, cell_height: u16 => u16 = { cell_height }) -> () [true] => |core: &crate::AppCore, session_id: String, cols: u16, rows: u16, cell_width: u16, cell_height: u16| { core.sessions.take_back_terminal(&session_id, cols, rows, cell_width, cell_height, &core.db) };
+        terminal_reclaim_if_free(session_id: &str => String = { session_id.to_owned() }, cols: u16 => u16 = { cols }, rows: u16 => u16 = { rows }, cell_width: u16 => u16 = { cell_width }, cell_height: u16 => u16 = { cell_height }) -> bool [true] => |core: &crate::AppCore, session_id: String, cols: u16, rows: u16, cell_width: u16, cell_height: u16| { core.sessions.reclaim_terminal_if_free(&session_id, cols, rows, cell_width, cell_height, &core.db) };
         terminal_deliver_now(session_id: &str => String = { session_id.to_owned() }, mission_id: Option<String> => Option<String> = { mission_id }, action: String => String = { action }) -> () [true] => |core: &crate::AppCore, session_id: String, mission_id: Option<String>, action: String| {
             if let Some(id) = mission_id {
                 if let Some(router) = core.routers.get(&id) {
@@ -221,6 +222,7 @@ macro_rules! daemon_api {
         crew_list_all() -> Vec<CrewListItem> [false] => |core: &crate::AppCore| { { let conn = core.db.get()?; crate::ops::crew::list(&conn) } };
         window_snapshot() -> Vec<WindowEntry> [true] => |core: &crate::AppCore| { Ok(core.windows.snapshot()) };
         window_register(label: &str => String = { label.to_owned() }) -> () [false] => |core: &crate::AppCore, label: String| { core.windows.register(&label); core.broadcast_focus_map(); Ok(()) };
+        window_take_control(label: &str => String = { label.to_owned() }, subjects: Vec<Subject> => Vec<Subject> = { subjects }) -> () [false] => |core: &crate::AppCore, label: String, subjects: Vec<Subject>| { Ok(crate::ops::window::take_control(core, &label, &subjects)) };
         usage_snapshot() -> UsageSnapshot [true] => |core: &crate::AppCore| { Ok(core.usage.snapshot()) };
         claude_account_usage() -> BTreeMap<String, RuntimeUsage> [true] => |core: &crate::AppCore| { Ok(core.usage.account_usage(crate::model::Runtime::ClaudeCode)) };
         claude_accounts() -> ClaudeAccounts [true] => |core: &crate::AppCore| { crate::runtimes::claude_code::accounts::snapshot(core) };

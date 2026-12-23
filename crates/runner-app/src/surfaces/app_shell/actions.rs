@@ -213,6 +213,7 @@ impl NativeRoot {
                 self.set_route(AppRoute::Chat, cx);
                 match self.ensure_active_tab_attached(window, cx) {
                     Ok(()) => {
+                        self.reclaim_active_tab_if_free(cx);
                         self.mark_active_tab_viewed(window, cx);
                         self.focus_active_terminal(window, cx);
                     }

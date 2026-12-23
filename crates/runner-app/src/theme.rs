@@ -1022,6 +1022,35 @@ pub fn surface_border(tone: Hsla) -> Hsla {
     surface_tint(panel(), tone, SURFACE_BORDER_TINT)
 }
 
+fn rgb_is_light(rgb: [u8; 3]) -> bool {
+    srgb_luminance(gpui::Rgba {
+        r: f32::from(rgb[0]) / 255.,
+        g: f32::from(rgb[1]) / 255.,
+        b: f32::from(rgb[2]) / 255.,
+        a: 1.,
+    }) > 0.5
+}
+
+/// 1 px inner grid edge for a passive terminal mirror whose active grid is
+/// smaller than the pane (`#FFFFFF24` dark / `#1C1D2226` light per #1563).
+pub fn terminal_grid_edge(terminal_bg: [u8; 3]) -> Hsla {
+    if rgb_is_light(terminal_bg) {
+        with_alpha(color(0x1c1d22), 0x26 as f32 / 255.)
+    } else {
+        with_alpha(color(0xffffff), 0x24 as f32 / 255.)
+    }
+}
+
+/// Faint 45° diagonal hatch stroke for unused margins outside a smaller
+/// passive terminal grid (`#FFFFFF12` dark / `#1C1D2214` light per #1563).
+pub fn terminal_hatch_line(terminal_bg: [u8; 3]) -> Hsla {
+    if rgb_is_light(terminal_bg) {
+        with_alpha(color(0x1c1d22), 0x14 as f32 / 255.)
+    } else {
+        with_alpha(color(0xffffff), 0x12 as f32 / 255.)
+    }
+}
+
 #[cfg(any(test, debug_assertions))]
 pub mod testing {
     use super::ThemeVariant;

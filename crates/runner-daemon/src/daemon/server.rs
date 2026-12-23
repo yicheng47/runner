@@ -1100,7 +1100,9 @@ impl ConnectionWindows {
     fn dispatch_inner(&self, request: Request) -> Option<Response> {
         if matches!(
             request,
-            Request::terminal_observe_input { .. } | Request::terminal_take_back { .. }
+            Request::terminal_observe_input { .. }
+                | Request::terminal_take_back { .. }
+                | Request::terminal_reclaim_if_free { .. }
         ) {
             let _owners = self.owners.lock().unwrap();
             if self.closed.is_cancelled() {
@@ -1126,6 +1128,37 @@ impl ConnectionWindows {
                         ))));
                     }
                     super::dispatch(&self.core, request)
+                }
+                Request::terminal_reclaim_if_free {
+                    session_id,
+                    cols,
+                    rows,
+                    cell_width,
+                    cell_height,
+                } => {
+                    let result = self
+                        .core
+                        .sessions
+                        .reclaim_terminal_if_free(
+                            &session_id,
+                            cols,
+                            rows,
+                            cell_width,
+                            cell_height,
+                            &self.core.db,
+                        )
+                        .and_then(|reclaimed| {
+                            if reclaimed {
+                                self.core.sessions.take_terminal_input_control(
+                                    &session_id,
+                                    self.id,
+                                    &self.core.db,
+                                )?;
+                            }
+                            Ok(reclaimed)
+                        })
+                        .map_err(|error| ClientError::msg(error.to_string()));
+                    Response::terminal_reclaim_if_free(result)
                 }
                 _ => unreachable!(),
             });
@@ -1231,6 +1264,7 @@ impl ConnectionWindows {
         }
         let label = match &request {
             Request::window_register { label }
+            | Request::window_take_control { label, .. }
             | Request::report_subjects { label, .. }
             | Request::mark_focused { label }
             | Request::mark_blurred { label }
@@ -1248,6 +1282,7 @@ impl ConnectionWindows {
         {
             let error = Err(ClientError::msg("window belongs to another connection"));
             return Some(match request {
+                Request::window_take_control { .. } => Response::window_take_control(error),
                 Request::report_subjects { .. } => Response::report_subjects(error),
                 Request::mark_focused { .. } => Response::mark_focused(error),
                 Request::mark_blurred { .. } => Response::mark_blurred(error),

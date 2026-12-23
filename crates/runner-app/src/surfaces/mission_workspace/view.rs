@@ -90,8 +90,6 @@ impl MissionWorkspace {
             cx,
         );
         let notices = self.render_mission_notices(cx);
-        let covered_top = Rc::new(Cell::new(None));
-        let column_top = Rc::new(Cell::new(None));
         let body = if self.loading {
             div()
                 .relative()
@@ -105,13 +103,13 @@ impl MissionWorkspace {
         } else if self.mission_view().is_none() {
             self.render_mission_load_error(cx)
         } else {
-            self.render_loaded_mission(covered_top.clone(), window, cx)
+            self.render_loaded_mission(window, cx)
         };
-        let control_ids = self.control_session_ids(cx);
-        let group_control = crate::terminal::control::mission_covered(
-            control_ids.iter().map(|id| self.attached.get(id)),
-        );
-        let drawer_visible = self.drawer_visible(group_control);
+        let mission_bar = self.mission_control_bar_spec(cx);
+        let feed_active = self.active_tab == MissionTab::Feed;
+        let member_passive = !feed_active && mission_bar.is_some();
+        let drawer_passive = mission_bar.is_some();
+        let drawer_visible = self.drawer_visible();
         let drawer_focused = drawer_visible && self.drawer_focused(window, cx);
         let drawer = drawer_visible.then(|| self.render_mission_terminal_drawer(window, cx));
         let island_hairline = runner_app::ui::work_card::island_hairline(window);
@@ -166,7 +164,7 @@ impl MissionWorkspace {
             .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
             .border(island_hairline)
             .border_color(runner_app::ui::work_card::island_border_color(
-                !drawer_focused,
+                !drawer_focused && !member_passive,
                 window,
             ))
             .bg(theme::bg())
@@ -186,15 +184,6 @@ impl MissionWorkspace {
             .h_full()
             .flex()
             .flex_col()
-            .child({
-                let column_top = column_top.clone();
-                gpui::canvas(
-                    move |bounds, _, _| column_top.set(Some(bounds.top())),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0()
-            })
             .child(center)
             .children(drawer.map(|drawer| {
                 div()
@@ -218,8 +207,8 @@ impl MissionWorkspace {
                             |drag: &DrawerResizeDrag, _, _, cx: &mut App| cx.new(|_| drag.clone()),
                         ),
                     )
-                    .child({
-                        let drawer = div()
+                    .child(
+                        div()
                             .debug_selector(|| "MISSION_DRAWER_ISLAND".into())
                             .relative()
                             .h(rems(self.layout.drawer.height() / 16.))
@@ -231,7 +220,7 @@ impl MissionWorkspace {
                             .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
                             .border(island_hairline)
                             .border_color(runner_app::ui::work_card::island_border_color(
-                                drawer_focused,
+                                drawer_focused && !drawer_passive,
                                 window,
                             ))
                             .bg(theme::bg())
@@ -244,21 +233,8 @@ impl MissionWorkspace {
                                 element
                             })
                             .overflow_hidden()
-                            .child(drawer);
-                        if group_control {
-                            crate::terminal::control::cover(
-                                drawer,
-                                "take-back-mission-drawer",
-                                &control_ids
-                                    .iter()
-                                    .filter_map(|id| self.attached.get(id))
-                                    .collect::<Vec<_>>(),
-                                crate::terminal::control::GroupKind::MissionDrawer,
-                            )
-                        } else {
-                            drawer
-                        }
-                    })
+                            .child(drawer),
+                    )
             }))
             .on_drag_move::<DrawerResizeDrag>(cx.listener(
                 |this, event: &DragMoveEvent<DrawerResizeDrag>, _, cx| {
@@ -268,32 +244,6 @@ impl MissionWorkspace {
             .on_drop(cx.listener(|this, _: &DrawerResizeDrag, _, cx| {
                 this.finish_terminal_drawer_resize(cx)
             }));
-        let center = center.children(group_control.then(|| {
-            let card = crate::terminal::control::mission_card(
-                &control_ids
-                    .iter()
-                    .filter_map(|id| self.attached.get(id))
-                    .collect::<Vec<_>>(),
-            );
-            gpui::container_query(move |_, _, _| {
-                let inset = covered_top
-                    .get()
-                    .zip(column_top.get())
-                    .map_or(px(0.), |(body, column)| (body - column).max(px(0.)));
-                div().size_full().pt(inset).flex().flex_col().child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .p_6()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .children(card),
-                )
-            })
-            .absolute()
-            .inset_0()
-        }));
         let rail_open = self.settings(cx).show_side_panel && self.rail_is_open(cx);
         if !rail_open && self.rail_maximized {
             self.rail_maximized = false;
@@ -952,16 +902,39 @@ impl MissionWorkspace {
                     .child(crate::i18n::text("ui.terminal_unavailable"))
                     .into_any_element()
             });
+        let feed_active = self.active_tab == MissionTab::Feed;
+        let drawer_control_bar = feed_active
+            .then(|| self.render_mission_control_bar("mission-drawer-control-bar", cx))
+            .flatten();
+        let drawer_can_enter_take = self.mission_control_bar_spec(cx).is_some_and(|(kind, _)| {
+            !matches!(
+                kind,
+                crate::terminal::control::ControlBarKind::Offline { .. }
+            )
+        });
         div()
             .id("mission-terminal-drawer")
             .debug_selector(|| "MISSION_TERMINAL_DRAWER".into())
             .track_focus(&self.drawer_focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if drawer_can_enter_take {
+                    if crate::terminal::control::handle_passive_tab(event, window, cx) {
+                        cx.notify();
+                        return;
+                    }
+                    if crate::terminal::control::is_passive_enter(event) {
+                        cx.stop_propagation();
+                        this.take_control_mission(window, cx);
+                    }
+                }
+            }))
             .flex_1()
             .min_h(px(0.))
             .flex()
             .flex_col()
             .overflow_hidden()
             .child(strip)
+            .children(drawer_control_bar)
             .child(body)
             .into_any_element()
     }
@@ -1047,14 +1020,16 @@ impl MissionWorkspace {
             entry.resumable,
             self.drawer_exit_codes.get(&session_id).copied().flatten(),
         );
-        let interactive = self.cached_mission_terminal_interactive(&session_id, cx);
+        let mission_bar = self.mission_control_bar_spec(cx);
+        let passive = mission_bar.is_some() && entry.status == SessionStatus::Running;
+        let interactive = !passive && self.cached_mission_terminal_interactive(&session_id, cx);
         let scrollable = self.is_active(cx) && transition.is_none();
         let terminal_style = self.terminal_style(cx);
         let terminal_background =
             crate::terminal::element::to_hsla(terminal_style.palette.background, 1.);
         let inner_radius = runner_app::ui::work_card::island_inner_corner_radius(window);
         let terminal_surface = if self.presentation.is_remote() {
-            self.remote_terminal_content(&session_id, window, cx)
+            self.remote_terminal_content(&session_id, passive, window, cx)
         } else if let Some(chat) = self.attached.get(&session_id) {
             let terminal = Arc::clone(&chat.terminal);
             let terminal_interaction = chat.terminal_interaction.clone();
@@ -1120,10 +1095,11 @@ impl MissionWorkspace {
                                 terminal_input,
                                 terminal_focus,
                                 interactive,
-                                scrollable,
+                                interactive && !self.secondary,
                                 terminal_style,
                             )
                             .scrollable(scrollable)
+                            .passive_framing(passive)
                             .find(terminal_find.clone())
                             .file_links(Some(
                                 self.file_link_route_for_session(Some(&session_id), cx),
@@ -1132,22 +1108,19 @@ impl MissionWorkspace {
                         )
                         .child(terminal_scrollbar),
                 );
-            if interactive
-                || self
-                    .attached
-                    .get(&session_id)
-                    .is_some_and(|chat| !chat.terminal.control().desktop())
-            {
+            if interactive || passive {
                 let key_root = root.clone();
+                surface = surface.on_key_down(move |event, window, cx| {
+                    key_root.update(cx, |this, cx| {
+                        this.on_mission_key_down(&key_id, event, window, cx)
+                    });
+                });
+            }
+            if interactive {
                 let paste_root = root.clone();
                 let drop_root = root.clone();
                 let drop_id = session_id.clone();
                 surface = surface
-                    .on_key_down(move |event, window, cx| {
-                        key_root.update(cx, |this, cx| {
-                            this.on_mission_key_down(&key_id, event, window, cx)
-                        });
-                    })
                     .on_action(move |action: &Paste, window, cx| {
                         paste_root.update(cx, |this, cx| {
                             this.on_mission_paste(&paste_id, action, window, cx)
@@ -1209,48 +1182,6 @@ impl MissionWorkspace {
             chat_lifecycle::PaneOverlayState::Archiving
             | chat_lifecycle::PaneOverlayState::None => None,
         };
-        let terminal_surface = if self.layout.drawer.shells().iter().any(|id| {
-            self.attached
-                .get(id)
-                .is_some_and(|chat| !chat.terminal.control().desktop())
-        }) {
-            crate::terminal::control::measure_panes_with_padding(
-                div().absolute().inset_0().child(terminal_surface),
-                &self
-                    .layout
-                    .drawer
-                    .shells()
-                    .iter()
-                    .filter_map(|id| self.attached.get(id))
-                    .collect::<Vec<_>>(),
-                self.terminal_style(cx),
-                super::panes::TERMINAL_SURFACE_PADDING_TOP,
-                super::panes::TERMINAL_SURFACE_PADDING_BOTTOM,
-            )
-            .into_any_element()
-        } else {
-            terminal_surface
-        };
-        let remote = self.attached.get(&session_id).filter(|chat| {
-            entry.status == SessionStatus::Running && !chat.terminal.control().desktop()
-        });
-        let group = crate::terminal::control::mission_covered(
-            self.control_session_ids(cx)
-                .iter()
-                .map(|id| self.attached.get(id)),
-        );
-        let remote_overlay = (!group)
-            .then(|| {
-                remote.map(|chat| {
-                    crate::terminal::control::cover(
-                        div().absolute().inset_0(),
-                        format!("take-back-mission-drawer-{session_id}"),
-                        &[chat],
-                        crate::terminal::control::GroupKind::Tab,
-                    )
-                })
-            })
-            .flatten();
         let focus_id = session_id.clone();
         let drawer_body = div()
             .relative()
@@ -1261,10 +1192,10 @@ impl MissionWorkspace {
             .bg(terminal_background)
             .child(terminal_surface)
             .children(overlay_element)
-            .children(remote_overlay)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
+                    this.reclaim_mission_if_free(window, cx);
                     this.focus_mission_drawer_terminal(&focus_id, window, cx);
                 }),
             );
@@ -1274,12 +1205,7 @@ impl MissionWorkspace {
         Some(drawer_body.into_any_element())
     }
 
-    fn render_loaded_mission(
-        &mut self,
-        covered_top: Rc<Cell<Option<Pixels>>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_loaded_mission(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if !self.presentation.is_remote()
             && self.members().iter().any(|session| {
                 self.app_store
@@ -1312,11 +1238,17 @@ impl MissionWorkspace {
                 }
             }
         }
-        let control_ids = self.control_session_ids(cx);
-        let group_control = crate::terminal::control::mission_covered(
-            control_ids.iter().map(|id| self.attached.get(id)),
-        );
-        let feed_active = self.secondary || self.active_tab == MissionTab::Feed;
+        let feed_active = self.active_tab == MissionTab::Feed;
+        let mission_control_bar = (!feed_active)
+            .then(|| self.render_mission_control_bar("mission-control-bar", cx))
+            .flatten();
+        let mission_can_enter_take = !feed_active
+            && self.mission_control_bar_spec(cx).is_some_and(|(kind, _)| {
+                !matches!(
+                    kind,
+                    crate::terminal::control::ControlBarKind::Offline { .. }
+                )
+            });
         let tabs = self.cached_region(
             "mission-tabs",
             gpui::StyleRefinement::default()
@@ -1358,54 +1290,29 @@ impl MissionWorkspace {
             .min_h(px(0.))
             .flex_1()
             .overflow_hidden()
-            .child(pane)
-            .child(
-                gpui::canvas(
-                    move |bounds, _, _| covered_top.set(Some(bounds.top())),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            );
+            .child(pane);
         if self.archiving {
             panes = panes.child(SessionOverlay::transition(
                 "mission-archiving",
                 SessionOverlayKind::Archiving,
             ));
         }
-        if group_control {
-            let slots = self
-                .members()
-                .iter()
-                .filter_map(|session| self.attached.get(&session.session.id))
-                .collect::<Vec<_>>();
-            panes = crate::terminal::control::measure_panes(panes, &slots, self.terminal_style(cx));
-        }
-        if self.secondary && !self.duplicate_dismissed && !group_control {
-            panes = panes.child(self.render_duplicate_mission_overlay(cx));
-        }
-        let surface = div()
+        div()
             .relative()
             .min_h(px(0.))
             .flex_1()
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if mission_can_enter_take && crate::terminal::control::is_passive_enter(event) {
+                    cx.stop_propagation();
+                    this.take_control_mission(window, cx);
+                }
+            }))
             .child(tabs)
-            .child(panes);
-        let surface = if group_control {
-            crate::terminal::control::cover(
-                surface,
-                "take-back-mission",
-                &control_ids
-                    .iter()
-                    .filter_map(|id| self.attached.get(id))
-                    .collect::<Vec<_>>(),
-                crate::terminal::control::GroupKind::MissionBody(WORKSPACE_TABS_HEIGHT),
-            )
-        } else {
-            surface
-        };
-        surface.into_any_element()
+            .children(mission_control_bar)
+            .child(panes)
+            .into_any_element()
     }
 
     fn render_mission_feed_surface(
@@ -1514,10 +1421,10 @@ impl MissionWorkspace {
 }
 
 impl MissionWorkspace {
-    fn drawer_visible(&self, group_control: bool) -> bool {
+    pub(super) fn drawer_visible(&self) -> bool {
         !self.loading
             && self.mission_view().is_some()
-            && mission_drawer_available(self.archived(), self.secondary && !group_control)
+            && !self.archived()
             && self.layout.drawer.open()
     }
 
@@ -1538,11 +1445,7 @@ impl MissionWorkspace {
                 ids.push(id.clone());
             }
         }
-        let control_ids = self.control_session_ids(cx);
-        let group_control = crate::terminal::control::mission_covered(
-            control_ids.iter().map(|id| self.attached.get(id)),
-        );
-        if self.drawer_visible(group_control) {
+        if !self.secondary && self.drawer_visible() {
             ids.extend(self.layout.drawer.active_shell().map(str::to_owned));
         }
         ids

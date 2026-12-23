@@ -796,6 +796,7 @@ impl crate::companion::core::Core for TestCore {
         let mode = match control {
             crate::companion::core::Control::Take => "take",
             crate::companion::core::Control::IfFree => "ifFree",
+            crate::companion::core::Control::Observe => "observe",
             crate::companion::core::Control::Viewport => "viewport",
         };
         self.sizes.lock().unwrap().push((size.0, size.1, mode));
@@ -975,11 +976,13 @@ async fn terminal_attachment_maps_snapshot_output_resize_input_and_control() {
         cell_width: 0,
         cell_height: 0,
         take_control: true,
+        passive: false,
     };
     let mut attachment = fixture.client.attach(config).await.unwrap();
     assert_eq!(attachment.snapshot.bytes, b"screen");
-    assert!(
-        matches!(attachment.snapshot.controller, TerminalController::Browser { ref name, .. } if name == "Host desktop")
+    assert_eq!(
+        attachment.snapshot.controller,
+        TerminalController::HostDesktop
     );
     let tx = fixture.core.streams.lock().unwrap()[0].clone();
     tx.send(TerminalFrame::Output {
@@ -1684,6 +1687,7 @@ async fn dropped_terminal_reconnects_with_snapshot_and_does_not_replay_input() {
         cell_width: 0,
         cell_height: 0,
         take_control: true,
+        passive: false,
     };
     let mut attachment = fixture.client.attach(config.clone()).await.unwrap();
     fixture
@@ -2141,6 +2145,7 @@ fn terminal_config() -> RemoteTerminal {
         cell_width: 0,
         cell_height: 0,
         take_control: true,
+        passive: false,
     }
 }
 #[tokio::test]
@@ -2482,6 +2487,7 @@ async fn typed_input_for_remote_target_forwards_only_the_encoded_bytes() {
             cell_width: 0,
             cell_height: 0,
             take_control: true,
+            passive: false,
         })
         .await
         .unwrap();
@@ -3487,6 +3493,7 @@ async fn remote_terminal_strips_kitty_graphics_from_pre_phase1_host_snapshot_and
             cell_width: 0,
             cell_height: 0,
             take_control: true,
+            passive: false,
         })
         .await
         .unwrap();
@@ -3697,6 +3704,7 @@ async fn client_sleep_sends_close_away_before_wait_parked_including_full_queue_a
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();
@@ -4061,6 +4069,7 @@ async fn client_two_sleep_wake_cycles_preserve_terminal_io_and_open_one_writer_p
             cell_width: 0,
             cell_height: 0,
             take_control: true,
+            passive: false,
         })
         .await
         .unwrap();
@@ -4147,6 +4156,7 @@ async fn client_coordinator_writer_exit_before_power_rx_preserves_session_via_se
             cell_width: 0,
             cell_height: 0,
             take_control: true,
+            passive: false,
         })
         .await
         .unwrap();
@@ -5115,6 +5125,7 @@ async fn client_parked_route_fails_fenced_requests_claims_and_attaches_during_wa
             cell_width: 8,
             cell_height: 16,
             take_control: false,
+            passive: false,
         }),
     )
     .await
@@ -5452,6 +5463,7 @@ async fn client_pre_sleep_blocked_send_and_stale_live_dispatch_return_sleeping_e
                     cell_width: 8,
                     cell_height: 16,
                     take_control: false,
+                    passive: false,
                 },
                 attach_tx,
             ),
@@ -6654,6 +6666,7 @@ mod lan_route_tests {
                 cell_width: 8,
                 cell_height: 16,
                 take_control: false,
+                passive: false,
             })
             .await
             .unwrap();
@@ -6817,6 +6830,7 @@ mod lan_route_tests {
                 cell_width: 8,
                 cell_height: 16,
                 take_control: false,
+                passive: false,
             })
             .await
             .unwrap();
@@ -9444,6 +9458,7 @@ mod lan_route_tests {
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();
@@ -9921,6 +9936,7 @@ mod lan_route_tests {
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();
@@ -10141,6 +10157,7 @@ mod lan_route_tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 })
                 .await
         });
@@ -11411,6 +11428,7 @@ mod lan_route_tests {
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();
@@ -11735,6 +11753,7 @@ mod lan_route_tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 })
                 .await
         });
@@ -11904,6 +11923,7 @@ mod lan_route_tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 })
                 .await
         });
@@ -12661,6 +12681,7 @@ mod lan_route_tests {
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();
@@ -12767,6 +12788,7 @@ mod lan_route_tests {
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();
@@ -13770,6 +13792,7 @@ mod lan_route_tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 })
                 .await
                 .unwrap();
@@ -14907,6 +14930,7 @@ mod lan_route_tests {
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();
@@ -15012,6 +15036,7 @@ mod lan_route_tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 })
                 .await
                 .unwrap();
@@ -15092,6 +15117,7 @@ mod lan_route_tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 })
                 .await
                 .unwrap();
@@ -15162,6 +15188,7 @@ mod lan_route_tests {
                             cell_width: 0,
                             cell_height: 0,
                             take_control: true,
+                            passive: false,
                         }),
                     )
                 })
@@ -16962,6 +16989,7 @@ mod lan_route_tests {
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();
@@ -18568,6 +18596,7 @@ mod lan_route_tests {
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();

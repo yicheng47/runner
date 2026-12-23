@@ -171,8 +171,10 @@ impl RemoteClient {
         if remote.pair_epoch != pair_epoch {
             remote.terminals.clear();
             remote.pending.clear();
+            remote.pending_takes.clear();
             remote.recovery.clear();
             remote.opened_tabs.clear();
+            remote.opened_missions.clear();
             remote.take_sessions.clear();
             remote.errors.clear();
             remote.last_overview = None;
@@ -199,6 +201,7 @@ impl RemoteClient {
             remote.take_sessions.clear();
             remote.terminals.clear();
             remote.pending.clear();
+            remote.pending_takes.clear();
             remote.errors.clear();
             remote.terminal_epoch = terminal_epoch;
             remote.attachment_generation = remote.attachment_generation.wrapping_add(1);
@@ -230,8 +233,10 @@ impl RemoteClient {
         if connection == Connection::Forgotten && remote.connection != connection {
             remote.terminals.clear();
             remote.pending.clear();
+            remote.pending_takes.clear();
             remote.recovery.clear();
             remote.opened_tabs.clear();
+            remote.opened_missions.clear();
             remote.take_sessions.clear();
             remote.errors.clear();
             remote.attachment_generation = remote.attachment_generation.wrapping_add(1);
@@ -340,6 +345,7 @@ impl RemoteClient {
                 remote.take_sessions.insert(id.clone());
                 remote.terminals.remove(&id);
                 remote.pending.remove(&id);
+                remote.pending_takes.remove(&id);
                 remote.recovery.remove(&id);
             }
         }
@@ -493,6 +499,7 @@ impl RemoteClient {
             remote.layout_hints.clear();
             remote.reopen_sessions.clear();
             remote.take_sessions.clear();
+            remote.pending_takes.clear();
             remote.clear_session_activation();
             remote.activate_tab = None;
             remote.activate_mission = None;
@@ -811,6 +818,7 @@ impl RemoteClient {
         let computer_id = remote.computer.id.clone();
         let front_page = remote.front_page.clone();
         let is_tab = matches!(remote.active, Some(Item::Tab(_)));
+        let is_mission = matches!(remote.active, Some(Item::Mission(_)));
         let sessions: Vec<(String, u64)> = {
             let state = clients.read(cx);
             let Some(overview) = state.overviews.get(&computer_id) else {
@@ -819,7 +827,10 @@ impl RemoteClient {
             remote
                 .visible_sessions(overview, cx)
                 .into_iter()
-                .filter(|id| !(is_tab && remote.secondaries.contains(id)))
+                .filter(|id| {
+                    !(is_tab && remote.secondaries.contains(id))
+                        && !(is_mission && remote.mission_secondary)
+                })
                 .filter(|id| {
                     overview.sessions.get(id).is_some_and(|session| {
                         super::super::model::ClientState::session_needs_viewed_ack(&session.status)
@@ -974,27 +985,75 @@ impl RemoteClient {
     }
 
     pub(crate) fn attach_remote_panes(&mut self, cx: &mut Context<NativeRoot>) {
+        let empty = HashMap::new();
+        self.attach_remote_panes_inner(&[], false, &empty, cx);
+    }
+
+    pub(super) fn attach_remote_group_sessions(
+        &mut self,
+        extra_ids: &[String],
+        force_take: bool,
+        explicit_sizes: &HashMap<String, runner_app::terminal_resize::TerminalGridSize>,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        self.attach_remote_panes_inner(extra_ids, force_take, explicit_sizes, cx);
+    }
+
+    fn attach_remote_panes_inner(
+        &mut self,
+        extra_ids: &[String],
+        force_take_extra: bool,
+        explicit_sizes: &HashMap<String, runner_app::terminal_resize::TerminalGridSize>,
+        cx: &mut Context<NativeRoot>,
+    ) {
         let clients = state(&self.app_store, cx);
         let Some(remote) = self.workspace.as_mut() else {
             return;
         };
         let overview = clients.read(cx).overviews.get(&remote.computer.id).cloned();
-        let is_tab = matches!(remote.active, Some(Item::Tab(_)));
-        let mut secondary_visible = HashSet::new();
-        let ids = overview
+        let active_tab_id = match remote.active.as_ref() {
+            Some(Item::Tab(tab_id)) => Some(tab_id.clone()),
+            _ => None,
+        };
+        let active_mission_id = match remote.active.as_ref() {
+            Some(Item::Mission(mission_id)) => Some(mission_id.clone()),
+            _ => None,
+        };
+        let is_tab = active_tab_id.is_some();
+        let is_mission = active_mission_id.is_some();
+        let active_tab_secondary = active_tab_id.as_deref().is_some_and(|tab_id| {
+            remote.layouts.get(tab_id).is_some_and(|layout| {
+                layout
+                    .all_session_ids()
+                    .iter()
+                    .any(|id| remote.secondaries.contains(id))
+            })
+        });
+        let active_mission_ids: Vec<String> = if is_mission {
+            remote
+                .mission_workspace
+                .read(cx)
+                .remote_all_control_sessions(cx)
+        } else {
+            Vec::new()
+        };
+        let mission_held_elsewhere =
+            is_mission && remote.mission_held_elsewhere(&active_mission_ids);
+        let mut mission_initial_entry = active_mission_id.as_deref().is_some_and(|mission_id| {
+            !remote.opened_missions.contains(mission_id)
+                && !active_mission_ids.iter().any(|mid| {
+                    remote.terminals.contains_key(mid) || remote.pending.contains_key(mid)
+                })
+        });
+        let mut ids = overview
             .as_ref()
             .map(|overview| remote.visible_sessions(overview, cx))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| {
-                if is_tab && remote.secondaries.contains(id) {
-                    secondary_visible.insert(id.clone());
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect::<Vec<_>>();
+            .unwrap_or_default();
+        for extra in extra_ids {
+            if !ids.contains(extra) {
+                ids.push(extra.clone());
+            }
+        }
         let running = overview
             .as_ref()
             .map(|overview| {
@@ -1013,9 +1072,9 @@ impl RemoteClient {
             .unwrap_or_default();
         let open = overview
             .as_ref()
-            .map(|overview| remote.open_sessions(overview))
+            .map(|overview| remote.open_sessions(overview, cx))
             .unwrap_or_default();
-        let mut retained = if matches!(
+        let retained = if matches!(
             remote.connection,
             Connection::Connected
                 | Connection::Reconnecting
@@ -1026,7 +1085,6 @@ impl RemoteClient {
         } else {
             HashSet::new()
         };
-        retained.retain(|id| !secondary_visible.contains(id));
         let retained_pending = if remote.connection == Connection::Connected {
             retained.clone()
         } else {
@@ -1044,9 +1102,6 @@ impl RemoteClient {
             .cloned()
             .collect::<Vec<_>>();
         remote.recovery.extend(dropped);
-        if remote.connection == Connection::Connected {
-            remote.recovery.extend(secondary_visible);
-        }
         if overview.is_some() {
             remote
                 .recovery
@@ -1066,11 +1121,15 @@ impl RemoteClient {
         remote.pending.retain(|id, _| {
             (ids.contains(id) && running.contains(id)) || retained_pending.contains(id)
         });
+        remote
+            .pending_takes
+            .retain(|id, _| remote.pending.contains_key(id));
         remote.errors.retain(|id| running.contains(id));
         remote.prune_opened_tabs();
         if remote.connection != Connection::Connected {
             return;
         }
+        let mut mission_marked_opened = false;
         for id in ids {
             if !running.contains(&id)
                 || remote.terminals.contains_key(&id)
@@ -1079,16 +1138,51 @@ impl RemoteClient {
             {
                 continue;
             }
-            let Some(&size) = remote.sizes.get(&id) else {
+            let is_passive = (is_tab && (active_tab_secondary || remote.secondaries.contains(&id)))
+                || (is_mission && remote.mission_secondary);
+            let is_extra = extra_ids.contains(&id);
+            let explicit_size = explicit_sizes.get(&id).copied();
+            let observe_navigation = is_mission
+                && !is_passive
+                && !(force_take_extra && is_extra)
+                && mission_held_elsewhere;
+            let wire_passive = is_passive || observe_navigation;
+            let size = if is_extra {
+                explicit_size.or_else(|| remote.sizes.get(&id).copied())
+            } else {
+                remote.sizes.get(&id).copied().or(explicit_size)
+            }
+            .or((wire_passive || is_extra).then_some(
+                runner_app::terminal_resize::TerminalGridSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                },
+            ));
+            let Some(size) = size else {
                 continue;
             };
-            let take_control = if is_tab {
+            let take_control = if wire_passive {
+                remote.take_sessions.remove(&id);
+                false
+            } else if force_take_extra && is_extra {
+                remote.take_sessions.remove(&id);
+                true
+            } else if is_tab {
                 remote.take_sessions.remove(&id) && !remote.recovery.contains(&id)
             } else {
-                !remote.recovery.contains(&id)
+                // Separate initial mission entry from subsequent member/drawer navigation:
+                // only the initial entry takes control automatically; navigating to a
+                // never-opened member or drawer afterwards never evicts the host.
+                let initial = mission_initial_entry && !remote.recovery.contains(&id);
+                mission_marked_opened = true;
+                initial
             };
+            if is_mission && !mission_marked_opened {
+                mission_marked_opened = true;
+            }
             let request = Arc::new(());
-            remote.pending.insert(id.clone(), request.clone());
             let config = RemoteTerminal {
                 computer: remote.computer.id.clone(),
                 session: id.clone(),
@@ -1097,6 +1191,7 @@ impl RemoteClient {
                 cell_width: size.cell_width,
                 cell_height: size.cell_height,
                 take_control,
+                passive: is_passive,
             };
             let address = config.address();
             let title = overview
@@ -1109,6 +1204,19 @@ impl RemoteClient {
                 config,
                 title,
                 remote.connected.clone(),
+            );
+            // Send `ControlMode::Observe` on the wire for this navigation attach
+            // without marking the primary window's transport locally passive, so
+            // explicit Take control still works once observed.
+            if observe_navigation {
+                transport.set_observe_first_attach(true);
+            }
+            remote.pending.insert(
+                id.clone(),
+                PendingRemoteAttach {
+                    token: request.clone(),
+                    transport: transport.clone(),
+                },
             );
             let window_handle = remote.window_handle;
             let epoch = remote.epoch;
@@ -1179,9 +1287,10 @@ impl RemoteClient {
                                 && remote
                                     .pending
                                     .get(&id)
-                                    .is_some_and(|pending| Arc::ptr_eq(pending, &request))
+                                    .is_some_and(|pending| Arc::ptr_eq(&pending.token, &request))
                             {
                                 remote.pending.remove(&id);
+                                remote.pending_takes.remove(&id);
                                 if result.is_err() {
                                     remote.errors.insert(id.clone());
                                 }
@@ -1191,6 +1300,14 @@ impl RemoteClient {
                 }
             })
             .detach();
+            if mission_marked_opened {
+                mission_initial_entry = false;
+            }
+        }
+        if mission_marked_opened {
+            if let Some(mission_id) = active_mission_id {
+                remote.opened_missions.insert(mission_id);
+            }
         }
     }
 
@@ -1218,36 +1335,61 @@ impl RemoteClient {
         if !remote
             .pending
             .get(id)
-            .is_some_and(|pending| Arc::ptr_eq(pending, request))
+            .is_some_and(|pending| Arc::ptr_eq(&pending.token, request))
         {
             return;
         }
         remote.pending.remove(id);
+        let pending_take = remote.pending_takes.remove(id);
         let clients = state(&root.app_store, cx);
-        let secondary_in_active_tab =
-            matches!(remote.active, Some(Item::Tab(_))) && remote.secondaries.contains(id);
-        let wanted = !secondary_in_active_tab
-            && clients
-                .read(cx)
-                .overviews
-                .get(&remote.computer.id)
-                .is_some_and(|overview| {
-                    (remote
-                        .visible_sessions(overview, cx)
-                        .iter()
-                        .any(|visible| visible == id)
-                        && overview.sessions.get(id).is_some_and(|session| {
-                            !matches!(
-                                session.status.status.effective(),
-                                Status::Stopped | Status::Error
-                            )
-                        }))
-                        || (remote.connection == Connection::Connected
-                            && remote.open_sessions(overview).contains(id))
-                });
+        let (is_active, is_secondary) = match remote.active.as_ref() {
+            Some(Item::Tab(tab_id)) => {
+                remote.layouts.get(tab_id).map_or((false, false), |layout| {
+                    let members = layout.all_session_ids();
+                    let active = members.iter().any(|member| member == id);
+                    let secondary = active
+                        && members
+                            .iter()
+                            .any(|member| remote.secondaries.contains(member));
+                    (active, secondary)
+                })
+            }
+            Some(Item::Mission(_)) => {
+                let members = remote
+                    .mission_workspace
+                    .read(cx)
+                    .remote_all_control_sessions(cx);
+                let active = members.iter().any(|member| member == id);
+                (active, active && remote.mission_secondary)
+            }
+            _ => (false, false),
+        };
+        let is_passive = !is_active || is_secondary;
+        transport.set_passive(is_passive);
+        let wanted = clients
+            .read(cx)
+            .overviews
+            .get(&remote.computer.id)
+            .is_some_and(|overview| {
+                (remote
+                    .visible_sessions(overview, cx)
+                    .iter()
+                    .any(|visible| visible == id)
+                    && overview.sessions.get(id).is_some_and(|session| {
+                        !matches!(
+                            session.status.status.effective(),
+                            Status::Stopped | Status::Error
+                        )
+                    }))
+                    || (remote.connection == Connection::Connected
+                        && remote.open_sessions(overview, cx).contains(id))
+            });
         if !wanted {
             return;
         }
+        let mut deferred_take_attached = None;
+        let mut deferred_take_reattach = None;
+        let connected = remote.connection == Connection::Connected;
         match result {
             Ok(terminal) => {
                 let input_address = runner_core::remote::terminal_address(&remote.computer.id, id);
@@ -1279,16 +1421,37 @@ impl RemoteClient {
                     auto_taken_epoch: 0,
                     control_failed: false,
                     auto_taken: false,
+                    was_secondary: is_secondary,
                 };
                 remote.recovery.remove(id);
                 remote.terminals.insert(id.to_owned(), pane);
-                if let Some(window) = window {
+                if let Some(explicit_size) = pending_take {
+                    if !is_passive && connected {
+                        deferred_take_attached = Some(explicit_size);
+                    }
+                }
+                if !is_passive && let Some(window) = window {
                     root.restore_remote_terminal_focus_if_eligible(id, window, cx);
                 }
             }
             Err(_) => {
-                remote.errors.insert(id.to_owned());
+                if let Some(explicit_size) = pending_take.filter(|_| !is_passive && connected) {
+                    deferred_take_reattach = Some(explicit_size);
+                } else {
+                    remote.errors.insert(id.to_owned());
+                }
             }
+        }
+        if let Some(explicit_size) = deferred_take_attached {
+            root.remote_client
+                .request_remote_control(id, true, explicit_size, cx);
+        } else if let Some(explicit_size) = deferred_take_reattach {
+            let mut sizes = HashMap::new();
+            if let Some(size) = explicit_size {
+                sizes.insert(id.to_owned(), size);
+            }
+            root.remote_client
+                .attach_remote_group_sessions(&[id.to_owned()], true, &sizes, cx);
         }
         root.remote_client.reconcile_auto_take(cx);
         cx.notify();
@@ -1337,8 +1500,21 @@ impl RemoteClient {
             return changed;
         }
         let is_tab = matches!(remote.active, Some(Item::Tab(_)));
+        let is_mission = matches!(remote.active, Some(Item::Mission(_)));
+        if is_mission && remote.mission_secondary {
+            return changed;
+        }
         if let Some(Item::Tab(tab_id)) = remote.active.as_ref() {
             if remote.tab_held_elsewhere(tab_id) {
+                return changed;
+            }
+        }
+        if is_mission {
+            let mission_ids = remote
+                .mission_workspace
+                .read(cx)
+                .remote_all_control_sessions(cx);
+            if remote.mission_held_elsewhere(&mission_ids) {
                 return changed;
             }
         }
@@ -1361,7 +1537,9 @@ impl RemoteClient {
                 })
                 .filter(|id| {
                     remote.terminals.get(id).is_some_and(|pane| {
-                        pane.attachment.terminal.control().controller == TerminalController::None
+                        !pane.transport.is_passive()
+                            && pane.attachment.terminal.control().controller
+                                == TerminalController::None
                             && !pane.auto_taken
                     })
                 })

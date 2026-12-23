@@ -17,6 +17,7 @@ impl AttachedChat {
         let terminal_focus = cx.focus_handle();
         let terminal_find = cx.new(|cx| {
             crate::terminal::TerminalFind::new(Arc::clone(&terminal), terminal_focus.clone(), cx)
+                .with_interaction(terminal_interaction.clone())
         });
         let terminal_input = cx.new(|_| TerminalInput::new(Arc::clone(&terminal)));
         let terminal_input_subscription = cx.observe(&terminal_input, move |this, input, cx| {

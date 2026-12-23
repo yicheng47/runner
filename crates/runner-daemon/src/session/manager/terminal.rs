@@ -77,6 +77,7 @@ impl ControlState {
 pub(super) enum ResizeControl {
     Desktop,
     TakeBack,
+    ReclaimIfFree,
     Browser {
         channel: u64,
         name: String,
@@ -92,6 +93,14 @@ impl ResizeControl {
                 *controller = Controller::Desktop;
                 true
             }
+            Self::ReclaimIfFree => match controller {
+                Controller::None => {
+                    *controller = Controller::Desktop;
+                    true
+                }
+                Controller::Desktop => true,
+                Controller::Browser { .. } => false,
+            },
             Self::Browser {
                 channel,
                 name,
@@ -1372,15 +1381,50 @@ impl SessionManager {
         // The sender also adopts the accepted size from the ordered frame stream.
         self.resize_with_cell_size(id, cols, rows, cell_width, cell_height, pool)
     }
+    fn mission_group_session_ids(
+        conn: &rusqlite::Connection,
+        mission_id: &str,
+        fallback_id: &str,
+    ) -> Result<Vec<String>> {
+        let mut ids: Vec<String> = crate::repo::session::roster_rows_for_mission(conn, mission_id)?
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        if let Some(mission_node) =
+            crate::repo::node::find_by_ref(conn, crate::repo::node::NodeType::Mission, mission_id)?
+        {
+            for shell_id in crate::repo::node::drawer_session_ids(&mission_node) {
+                if !ids.contains(&shell_id) {
+                    ids.push(shell_id);
+                }
+            }
+        }
+        if !fallback_id.is_empty() && !ids.iter().any(|existing| existing == fallback_id) {
+            ids.push(fallback_id.to_owned());
+        }
+        Ok(ids)
+    }
+
     pub(super) fn control_group_on_conn(
         conn: &rusqlite::Connection,
         id: &str,
     ) -> Result<(String, Vec<String>)> {
-        let tab = crate::repo::node::find_for_session(conn, id)?;
-        Ok(match tab {
-            Some(tab) => (tab.id.clone(), crate::repo::node::session_ids(&tab)),
-            None => (format!("session:{id}"), vec![id.to_owned()]),
-        })
+        if let Some(tab) = crate::repo::node::find_for_session(conn, id)? {
+            return Ok((tab.id.clone(), crate::repo::node::session_ids(&tab)));
+        }
+        if let Some(mission_id) =
+            crate::repo::session::get_row(conn, id)?.and_then(|row| row.mission_id)
+        {
+            let ids = Self::mission_group_session_ids(conn, &mission_id, id)?;
+            return Ok((format!("mission:{mission_id}"), ids));
+        }
+        if let Some(mission_node) = crate::repo::node::find_mission_for_drawer_session(conn, id)? {
+            if let Some(mission_id) = mission_node.ref_id.as_deref() {
+                let ids = Self::mission_group_session_ids(conn, mission_id, id)?;
+                return Ok((format!("mission:{mission_id}"), ids));
+            }
+        }
+        Ok((format!("session:{id}"), vec![id.to_owned()]))
     }
 
     fn control_group(&self, id: &str, pool: &DbPool) -> Result<(String, Vec<String>)> {
@@ -1425,6 +1469,35 @@ impl SessionManager {
         };
         let controller = control.groups.entry(tab.id.clone()).or_default().clone();
         let ids = crate::repo::node::session_ids(&tab);
+        for id in &ids {
+            control.groups.remove(&format!("session:{id}"));
+        }
+        self.set_group_controller(&ids, "", &controller, &mut control);
+        Ok(())
+    }
+
+    pub(crate) fn reconcile_mission_control(&self, mission_id: &str, pool: &DbPool) -> Result<()> {
+        let mut control = self.terminal_control.lock().unwrap();
+        self.control_group_revision.fetch_add(1, Ordering::AcqRel);
+        let conn = pool.get()?;
+        let group = format!("mission:{mission_id}");
+        let ids = Self::mission_group_session_ids(&conn, mission_id, "")?;
+        let controller = control
+            .groups
+            .entry(group)
+            .or_insert_with(|| {
+                ids.iter()
+                    .filter_map(|other| self.session_state(other))
+                    .find_map(|state| {
+                        let state = state.lock().unwrap();
+                        state
+                            .terminal_input
+                            .as_ref()
+                            .map(|_| state.controller.clone())
+                    })
+                    .unwrap_or_default()
+            })
+            .clone();
         for id in &ids {
             control.groups.remove(&format!("session:{id}"));
         }
@@ -1589,6 +1662,8 @@ impl SessionManager {
         let conn = pool.get()?;
         let ids = if let Some(tab) = crate::repo::node::get(&conn, &group)? {
             crate::repo::node::session_ids(&tab)
+        } else if let Some(mission_id) = group.strip_prefix("mission:") {
+            Self::mission_group_session_ids(&conn, mission_id, id)?
         } else if group == format!("session:{id}") {
             vec![id.to_owned()]
         } else {
@@ -1645,6 +1720,44 @@ impl SessionManager {
             ResizeControl::TakeBack,
             &mut control,
         )
+    }
+
+    pub fn reclaim_terminal_if_free(
+        &self,
+        id: &str,
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+        pool: &Arc<DbPool>,
+    ) -> Result<bool> {
+        let mut control = self.terminal_control.lock().unwrap();
+        let (group, ids) = self.control_group(id, pool)?;
+        if matches!(control.groups.get(&group), Some(Controller::Browser { .. })) {
+            return Ok(false);
+        }
+        let browser_owns_member = ids.iter().any(|member| {
+            self.session_state(member).is_some_and(|state| {
+                let state = state.lock().unwrap();
+                state.terminal.is_some() && matches!(state.controller, Controller::Browser { .. })
+            })
+        });
+        if browser_owns_member {
+            return Ok(false);
+        }
+        control.groups.insert(group, Controller::Desktop);
+        self.set_group_controller(&ids, id, &Controller::Desktop, &mut control);
+        self.resize_controlled(
+            id,
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            pool,
+            ResizeControl::ReclaimIfFree,
+            &mut control,
+        )?;
+        Ok(true)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn browser_resize(

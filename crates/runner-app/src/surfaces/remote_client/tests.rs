@@ -522,7 +522,8 @@ impl Transport for Fake {
             | Request::mark_focused { .. }
             | Request::mark_blurred { .. }
             | Request::unregister { .. }
-            | Request::window_set_mission { .. }) => {
+            | Request::window_set_mission { .. }
+            | Request::window_take_control { .. }) => {
                 let broadcasts = !matches!(
                     request,
                     Request::window_register { .. } | Request::window_snapshot {}
@@ -1061,6 +1062,7 @@ fn remote_terminal_uses_remote_address_discards_disconnected_input_and_cancels_o
         cell_width: 0,
         cell_height: 0,
         take_control: true,
+        passive: false,
     };
     let address = config.address();
     let connected = Arc::new(AtomicBool::new(true));
@@ -2853,10 +2855,7 @@ fn remote_window_and_picker_render_all_connection_states_and_preserve_local_tabs
             let temp = tempfile::tempdir().unwrap();
             let mut cx = TestAppContext::single();
             let (store, fake, clients) = fixture(&mut cx, temp.path());
-            *fake.controller.lock().unwrap() = TerminalController::Browser {
-                channel: 0,
-                name: "Host desktop".into(),
-            };
+            *fake.controller.lock().unwrap() = TerminalController::HostDesktop;
             let window = add_window(&mut cx, &store, temp.path(), "remote-ui");
             window.update(&mut cx, |root, _, _| {
                 let mut layout = PaneLayout::single(Some("local-only"), &["local-only".into()]);
@@ -2898,7 +2897,7 @@ fn remote_window_and_picker_render_all_connection_states_and_preserve_local_tabs
                     "SIDEBAR_HOST_BUTTON",
                     theme::with_alpha(theme::accent(), 0.4),
                 );
-                assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_some());
+                assert!(visual.debug_bounds("CONTROL_BAR").is_some());
                 assert!(visual.debug_bounds("REMOTE_RECONNECTING_PILL").is_none());
             }
             for (state, error, expected) in [
@@ -7055,10 +7054,7 @@ fn take_control_failure_is_visible_and_reselecting_current_computer_preserves_th
             let temp = tempfile::tempdir().unwrap();
             let mut cx = TestAppContext::single();
             let (store, fake, _) = fixture(&mut cx, temp.path());
-            *fake.controller.lock().unwrap() = TerminalController::Browser {
-                channel: 0,
-                name: "Host desktop".into(),
-            };
+            *fake.controller.lock().unwrap() = TerminalController::HostDesktop;
             let window = add_window(&mut cx, &store, temp.path(), "control");
             window
                 .update(&mut cx, |root, window, cx| {
@@ -7184,7 +7180,7 @@ fn take_control_failure_is_visible_and_reselecting_current_computer_preserves_th
                 })
                 .unwrap();
             assert!(
-                visual.debug_bounds("REMOTE_TAKEN_BACK").is_some(),
+                visual.debug_bounds("CONTROL_BAR").is_some(),
                 "switching back does not take control from the host desktop"
             );
             assert_eq!(fake.attaches.lock().unwrap().len(), attaches);
@@ -12422,7 +12418,7 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
     assert_eq!(fake.claims.lock().unwrap().len(), 1);
     assert!(fake.takes.lock().unwrap().is_empty());
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
-    assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
+    assert!(visual.debug_bounds("CONTROL_BAR").is_none());
     assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
     assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
     assert!(visual.debug_bounds("TOAST_ACTION").is_some());
@@ -12493,7 +12489,7 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
     assert!(mirror.control().desktop());
     assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
     assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
-    assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
+    assert!(visual.debug_bounds("CONTROL_BAR").is_none());
     window
         .read_with(&visual, |root, _| {
             assert!(!root.remote_client.workspace().unwrap().terminals["s"].control_failed);
@@ -12501,13 +12497,15 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
         .unwrap();
 
     // Deterministic race: client observes `None` and queues automatic `IfFree` claim, but before
-    // the request applies on the host, `Host desktop` or another `Browser` takes ownership.
-    for winner_name in ["Host desktop", "Other laptop"] {
-        let claims_before = fake.claims.lock().unwrap().len();
-        let winner = TerminalController::Browser {
+    // the request applies on the host, `HostDesktop` or another `Browser` takes ownership.
+    for winner in [
+        TerminalController::HostDesktop,
+        TerminalController::Browser {
             channel: 0,
-            name: winner_name.into(),
-        };
+            name: "Other laptop".into(),
+        },
+    ] {
+        let claims_before = fake.claims.lock().unwrap().len();
         let hook_winner = winner.clone();
         *fake.on_claim.lock().unwrap() = Some(Box::new(move |fake| {
             *fake.controller.lock().unwrap() = hook_winner.clone();
@@ -12531,7 +12529,7 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
             visual.run_until_parked();
             if fake.claims.lock().unwrap().len() > claims_before
                 && mirror.control().controller == winner
-                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
+                && visual.debug_bounds("CONTROL_BAR").is_some()
             {
                 break;
             }
@@ -12540,7 +12538,7 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
         assert_eq!(fake.claims.lock().unwrap().len(), claims_before + 1);
         assert_eq!(fake.controller.lock().unwrap().clone(), winner);
         assert_eq!(fake.takes.lock().unwrap().len(), 1);
-        assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_some());
+        assert!(visual.debug_bounds("CONTROL_BAR").is_some());
         window
             .read_with(&visual, |root, cx| {
                 assert!(!root.session_is_interactive("s", cx));
@@ -12570,7 +12568,7 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
         visual.run_until_parked();
         if fake.claims.lock().unwrap().len() > claims_before
             && mirror.control().desktop()
-            && visual.debug_bounds("REMOTE_TAKEN_BACK").is_none()
+            && visual.debug_bounds("CONTROL_BAR").is_none()
         {
             break;
         }
@@ -12580,7 +12578,7 @@ fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steal
     assert_eq!(fake.claims.lock().unwrap().len(), claims_before + 1);
     assert_eq!(fake.takes.lock().unwrap().len(), 1);
     assert!(mirror.control().desktop());
-    assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
+    assert!(visual.debug_bounds("CONTROL_BAR").is_none());
 }
 
 #[test]
@@ -12725,13 +12723,14 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
     vis_other.deactivate_window();
     vis_other.run_until_parked();
 
-    // `primary` owns `("host", "s")`; `secondary` detaches and renders `DuplicateSubjectOverlay`;
+    // `primary` owns `("host", "s")`; `secondary` attaches passively and renders `CONTROL_BAR`;
     // `other_host` on `("host-b", "s")` is unaffected and remains primary for its own computer.
-    assert!(vis_primary.debug_bounds("DUPLICATE_SUBJECT_CARD").is_none());
+    assert!(vis_primary.debug_bounds("CONTROL_BAR").is_none());
+    assert!(vis_secondary.debug_bounds("CONTROL_BAR").is_some());
     assert!(vis_secondary
-        .debug_bounds("DUPLICATE_SUBJECT_CARD")
+        .debug_bounds("CONTROL_BAR_FOCUS_WINDOW")
         .is_some());
-    assert!(vis_other.debug_bounds("DUPLICATE_SUBJECT_CARD").is_none());
+    assert!(vis_other.debug_bounds("CONTROL_BAR").is_none());
 
     primary
         .update(&mut vis_primary, |root, window, cx| {
@@ -12747,12 +12746,14 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
         .unwrap();
     secondary
         .read_with(&vis_secondary, |root, cx| {
-            assert!(!root
+            let pane = root
                 .remote_client
                 .workspace()
                 .unwrap()
                 .terminals
-                .contains_key("s"));
+                .get("s")
+                .expect("secondary keeps live passive mirror attached");
+            assert!(pane.transport.is_passive());
             assert!(!root.session_is_interactive("s", cx));
         })
         .unwrap();
@@ -12778,46 +12779,32 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
     vis_secondary.run_until_parked();
     assert!(fake.action_requests.lock().unwrap().is_empty());
 
-    // Dismissing with Stay here hides the card while keeping the secondary window detached.
-    secondary
-        .update(&mut vis_secondary, |root, _, cx| {
-            root.dismiss_duplicate_chat("s", cx);
-        })
-        .unwrap();
-    vis_secondary.run_until_parked();
-    assert!(vis_secondary
-        .debug_bounds("DUPLICATE_SUBJECT_CARD")
-        .is_none());
-    secondary
-        .read_with(&vis_secondary, |root, _| {
-            assert!(!root
-                .remote_client
-                .workspace()
-                .unwrap()
-                .terminals
-                .contains_key("s"));
-        })
-        .unwrap();
-
-    // Focusing `secondary` transfers ownership: `secondary` attaches with `IfFree`, claims free
-    // control via `remote_claim_control` (never `remote_take_control`), and focuses its terminal
-    // automatically so keystrokes route to `secondary` without an extra terminal click.
-    *fake.controller.lock().unwrap() = TerminalController::None;
-    let claims_before = fake.claims.lock().unwrap().len();
+    // Merely OS-focusing `secondary` does NOT steal ownership from `primary`.
     wait_strictly_later_focus(&store, &vis_primary, "remote-dup-primary");
     vis_primary.deactivate_window();
     vis_primary.run_until_parked();
     vis_secondary.update(|window, _| window.activate_window());
+    vis_secondary.run_until_parked();
+    vis_primary.run_until_parked();
+    assert!(
+        vis_primary.debug_bounds("CONTROL_BAR").is_none(),
+        "OS focus must not steal ownership from primary"
+    );
+    assert!(
+        vis_secondary.debug_bounds("CONTROL_BAR").is_some(),
+        "secondary stays passive on OS focus alone"
+    );
+
+    // Explicitly clicking Take control on `secondary` transfers ownership cleanly and locks out `primary`.
+    let take_btn = vis_secondary
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("Take control button");
+    vis_secondary.simulate_click(take_btn.center(), Default::default());
     wait_interactive_and_focused(secondary, &mut vis_secondary, "secondary");
     vis_primary.run_until_parked();
 
-    assert!(vis_secondary
-        .debug_bounds("DUPLICATE_SUBJECT_CARD")
-        .is_none());
-    assert!(vis_primary.debug_bounds("DUPLICATE_SUBJECT_CARD").is_some());
-    assert!(!fake.attaches.lock().unwrap().last().unwrap().take_control);
-    assert_eq!(fake.claims.lock().unwrap().len(), claims_before + 1);
-    assert!(fake.takes.lock().unwrap().is_empty());
+    assert!(vis_secondary.debug_bounds("CONTROL_BAR").is_none());
+    assert!(vis_primary.debug_bounds("CONTROL_BAR").is_some());
     fake.input.lock().unwrap().clear();
     vis_secondary.simulate_keystrokes("b");
     vis_primary.simulate_keystrokes("x");
@@ -12828,19 +12815,15 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
         &[("remote:host:s".into(), b"b".to_vec())]
     );
 
-    // Switching ownership back to `primary` restores terminal keyboard focus on `primary`
-    // without calling `focus_remote_terminal`, and `secondary` receives no keystrokes.
-    *fake.controller.lock().unwrap() = TerminalController::None;
-    wait_strictly_later_focus(&store, &vis_secondary, "remote-dup-secondary");
-    vis_secondary.deactivate_window();
-    vis_secondary.run_until_parked();
-    vis_primary.update(|window, _| window.activate_window());
+    // Explicitly clicking Take control on `primary` transfers ownership back cleanly.
+    let take_btn = vis_primary
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("Take control button on primary");
+    vis_primary.simulate_click(take_btn.center(), Default::default());
     wait_interactive_and_focused(primary, &mut vis_primary, "primary");
     vis_secondary.run_until_parked();
-    assert!(vis_primary.debug_bounds("DUPLICATE_SUBJECT_CARD").is_none());
-    assert!(vis_secondary
-        .debug_bounds("DUPLICATE_SUBJECT_CARD")
-        .is_some());
+    assert!(vis_primary.debug_bounds("CONTROL_BAR").is_none());
+    assert!(vis_secondary.debug_bounds("CONTROL_BAR").is_some());
     fake.input.lock().unwrap().clear();
     vis_primary.simulate_keystrokes("c");
     vis_secondary.simulate_keystrokes("y");
@@ -12851,8 +12834,9 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
         &[("remote:host:s".into(), b"c".to_vec())]
     );
 
-    // If another control holds focus in `secondary` when `primary` navigates away, asynchronous
-    // reattachment does not steal focus from that control.
+    // If another control holds focus in `secondary` when `primary` navigates away to a mission,
+    // `secondary` auto-promotes without stealing focus from that control, and `primary` reports
+    // `Subject::RemoteMission`.
     let other_control = vis_secondary.update(|window, cx| {
         let handle = cx.focus_handle();
         handle.focus(window, cx);
@@ -12861,22 +12845,28 @@ fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_fo
     primary
         .update(&mut vis_primary, |root, _, cx| {
             root.select_remote_item(workspace::Item::Mission("remote-mission".into()), cx);
-            assert!(root.current_subjects().is_empty());
+            assert_eq!(
+                root.current_subjects(),
+                vec![runner_core::protocol::window::Subject::RemoteMission {
+                    computer: "host".into(),
+                    mission: "remote-mission".into(),
+                }]
+            );
         })
         .unwrap();
     vis_primary.run_until_parked();
     vis_secondary.run_until_parked();
-    assert!(vis_secondary
-        .debug_bounds("DUPLICATE_SUBJECT_CARD")
-        .is_none());
+    assert!(vis_secondary.debug_bounds("CONTROL_BAR").is_none());
     secondary
         .read_with(&vis_secondary, |root, _| {
-            assert!(root
+            let pane = root
                 .remote_client
                 .workspace()
                 .unwrap()
                 .terminals
-                .contains_key("s"));
+                .get("s")
+                .unwrap();
+            assert!(!pane.transport.is_passive());
         })
         .unwrap();
     vis_secondary.update(|window, cx| {
@@ -12921,10 +12911,7 @@ fn host_split_after_take_back_attaches_new_panes_with_if_free_and_preserves_host
     // ownership frame has not arrived yet), while the host has already taken control back and
     // pushed a Split Right `Overview` adding `s2`. `s2` must attach with `IfFree` (`take_control:
     // false`) and never steal the tab back.
-    let host_owner = TerminalController::Browser {
-        channel: 0,
-        name: "Host desktop".into(),
-    };
+    let host_owner = TerminalController::HostDesktop;
     *fake.controller.lock().unwrap() = host_owner.clone();
     let mut data = fake.overview.lock().unwrap().clone();
     let mut shell = data.sessions["s"].clone();
@@ -12976,8 +12963,7 @@ fn host_split_after_take_back_attaches_new_panes_with_if_free_and_preserves_host
             .executor()
             .advance_clock(std::time::Duration::from_millis(4));
         visual.run_until_parked();
-        if mirror.control().controller == host_owner
-            && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
+        if mirror.control().controller == host_owner && visual.debug_bounds("CONTROL_BAR").is_some()
         {
             break;
         }
@@ -15587,10 +15573,7 @@ fn remote_terminal_wake_coalesces_bursts_and_only_notifies_root_on_label_or_cont
 
     // 4. Control change notifies `NativeRoot` and controller release triggers auto-take.
     let (cols, rows) = mirror.size();
-    let other_controller = TerminalController::Browser {
-        channel: 0,
-        name: "Host desktop".into(),
-    };
+    let other_controller = TerminalController::HostDesktop;
     root_notifies.store(0, Ordering::SeqCst);
     fake.frame_senders.lock().unwrap()[0]
         .send(Ok(TerminalFrame::Resized {
@@ -15602,17 +15585,13 @@ fn remote_terminal_wake_coalesces_bursts_and_only_notifies_root_on_label_or_cont
             controller: other_controller.clone(),
         }))
         .unwrap();
-    wait_until(
-        &mut visual,
-        "control loss shows taken-back banner",
-        |visual| {
-            visual.executor().advance_clock(Duration::from_millis(4));
-            visual.run_until_parked();
-            mirror.control().controller == other_controller
-                && root_notifies.load(Ordering::SeqCst) > 0
-                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
-        },
-    );
+    wait_until(&mut visual, "control loss shows ControlBar", |visual| {
+        visual.executor().advance_clock(Duration::from_millis(4));
+        visual.run_until_parked();
+        mirror.control().controller == other_controller
+            && root_notifies.load(Ordering::SeqCst) > 0
+            && visual.debug_bounds("CONTROL_BAR").is_some()
+    });
 
     let claims_before = fake.claims.lock().unwrap().len();
     root_notifies.store(0, Ordering::SeqCst);
@@ -15635,7 +15614,7 @@ fn remote_terminal_wake_coalesces_bursts_and_only_notifies_root_on_label_or_cont
             visual.run_until_parked();
             fake.claims.lock().unwrap().len() == claims_before + 1
                 && mirror.control().desktop()
-                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_none()
+                && visual.debug_bounds("CONTROL_BAR").is_none()
                 && window
                     .read_with(visual, |root, _| {
                         !root.remote_client.workspace().unwrap().terminals["s"].auto_taken
@@ -16145,7 +16124,7 @@ fn remote_auto_take_recovers_after_occupied_and_release_frames_coalesced_in_same
         .unwrap());
     assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
     assert!(visual.debug_bounds("GLOBAL_TOAST").is_none());
-    assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
+    assert!(visual.debug_bounds("CONTROL_BAR").is_none());
 
     // Advancing the 4 ms wake timer must recognize the intervening occupied episode, issue
     // exactly one new `IfFree` claim, never force-take, and restore interactive keyboard input.
@@ -16157,7 +16136,7 @@ fn remote_auto_take_recovers_after_occupied_and_release_frames_coalesced_in_same
             visual.run_until_parked();
             fake.claims.lock().unwrap().len() == 3
                 && mirror.control().desktop()
-                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_none()
+                && visual.debug_bounds("CONTROL_BAR").is_none()
                 && visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none()
                 && visual.debug_bounds("GLOBAL_TOAST").is_none()
                 && window
@@ -16798,10 +16777,10 @@ fn remote_shell_placement_and_control_failures_emit_actionable_toasts_without_bo
     visual.simulate_resize(size(px(1280.), px(800.)));
     visual.run_until_parked();
 
-    // 1. REMOTE_TAKEN_BACK renders as a quiet 34px themed pane strip.
+    // 1. ControlBar renders as a quiet 34px themed pane strip.
     let taken_back = visual
-        .debug_bounds("REMOTE_TAKEN_BACK")
-        .expect("REMOTE_TAKEN_BACK strip must render when host holds control");
+        .debug_bounds("CONTROL_BAR")
+        .expect("ControlBar strip must render when host holds control");
     assert_eq!(taken_back.size.height, px(34.));
     assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
 
@@ -20670,6 +20649,7 @@ fn remote_transport_updates_geometry_before_claim_and_take_back_dispatch_1679() 
         cell_width: 9,
         cell_height: 18,
         take_control: true,
+        passive: false,
     };
     let address = config.address();
     let reentrant = Arc::new(ReentrantTransport {
@@ -20853,7 +20833,7 @@ fn split_tab_two_pane_auto_take_recovery_converges_to_each_panes_exact_size_1679
                 && mirror_s2.size() == (52, 36)
                 && mirror_s.control().controller == phone
                 && mirror_s2.control().controller == phone
-                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
+                && visual.debug_bounds("CONTROL_BAR").is_some()
         },
     );
     fake.claims.lock().unwrap().clear();
@@ -20899,7 +20879,7 @@ fn split_tab_two_pane_auto_take_recovery_converges_to_each_panes_exact_size_1679
                 && mirror_s2.control().desktop()
                 && mirror_s.size() == expected_s
                 && mirror_s2.size() == expected_s2
-                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_none()
+                && visual.debug_bounds("CONTROL_BAR").is_none()
                 && window
                     .read_with(visual, |root, cx| {
                         root.session_is_interactive("s", cx)
@@ -20920,4 +20900,733 @@ fn split_tab_two_pane_auto_take_recovery_converges_to_each_panes_exact_size_1679
         claimed_sessions,
         std::collections::HashSet::from(["s".to_owned(), "s2".to_owned()])
     );
+}
+
+#[test]
+fn remote_offline_workspace_disables_control_bar_take_control() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-offline-control");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+
+    let clients = store.read_with(&cx, |store, _| store.remote_clients.clone());
+    // Transition host to Connection::Offline while the cached mirror remains visible.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "reconnecting"}),
+    );
+    wait_until(&mut visual, "reconnecting", |v| {
+        clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Reconnecting
+    });
+    let mut offline_computers = computers();
+    offline_computers[1].online = false;
+    *fake.computers.lock().unwrap() = offline_computers;
+    clients.read_with(&visual, |clients, _| clients.send(Command::Refresh));
+    wait_until(&mut visual, "offline", |v| {
+        v.refresh().unwrap();
+        clients.read_with(v, |clients, _| clients.connection("host")) == Connection::Offline
+    });
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+
+    assert!(
+        visual.debug_bounds("REMOTE_TERMINAL_SURFACE").is_some(),
+        "cached mirror remains visible when remote goes offline"
+    );
+    assert!(
+        visual.debug_bounds("CONTROL_BAR").is_some(),
+        "offline remote tab renders the unified ControlBar"
+    );
+    let take_btn = visual
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("disabled Take control action stays visible");
+    fake.takes.lock().unwrap().clear();
+    visual.simulate_click(take_btn.center(), Default::default());
+    visual.run_until_parked();
+    assert!(
+        fake.takes.lock().unwrap().is_empty(),
+        "clicking disabled Take control while offline must not issue take_control RPC"
+    );
+}
+
+#[test]
+fn remote_mission_group_control_covers_hidden_members_and_two_windows_1563() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    enable_missions(&fake);
+    *fake.controller.lock().unwrap() = TerminalController::HostDesktop;
+
+    let mut data = overview();
+    let mut coder_session = data.sessions["s"].clone();
+    coder_session.title = "Coder".into();
+    let mut reviewer_session = data.sessions["s"].clone();
+    reviewer_session.title = "Reviewer".into();
+    let mut shell_session = data.sessions["s"].clone();
+    shell_session.kind = runner_core::companion::SessionKind::Shell;
+    shell_session.title = "Mission Shell".into();
+    data.sessions.insert("m-coder".into(), coder_session);
+    data.sessions.insert("m-reviewer".into(), reviewer_session);
+    data.sessions.insert("m-shell".into(), shell_session);
+    data.missions[0].members = vec![
+        serde_json::from_value(serde_json::json!({
+            "handle": "coder",
+            "session": "m-coder",
+            "lead": true
+        }))
+        .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "handle": "reviewer",
+            "session": "m-reviewer",
+            "lead": false
+        }))
+        .unwrap(),
+    ];
+    data.missions[0].shells = vec!["m-shell".into()];
+    fake.set_overview(data);
+
+    let win1 = add_window(&mut cx, &store, temp.path(), "remote-mission-win-1");
+    win1.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    win1.update(&mut cx, |root, _, cx| {
+        root.select_remote_item(workspace::Item::Mission("remote-mission".into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut visual1 = VisualTestContext::from_window(win1.into(), &cx);
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+
+    // 1. On Mission Feed with drawer closed, Feed stays unlocked (no ControlBar).
+    assert!(
+        visual1.debug_bounds("CONTROL_BAR").is_none(),
+        "Mission Feed without open drawer must not show a ControlBar"
+    );
+
+    // 2. Select @coder member tab -> ControlBar shows; @reviewer and m-shell are still hidden/unattached.
+    win1.update(&mut visual1, |root, window, cx| {
+        let ws = root.remote_client.remote_mission_workspace().unwrap();
+        ws.update(cx, |ws, cx| {
+            ws.select_mission_session("m-coder", window, cx);
+        });
+    })
+    .unwrap();
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    assert!(
+        visual1.debug_bounds("CONTROL_BAR").is_some(),
+        "member tab held by HostDesktop shows ControlBar"
+    );
+    win1.read_with(&visual1, |root, _| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(ws.terminals.contains_key("m-coder"));
+        assert!(!ws.terminals.contains_key("m-reviewer"));
+        assert!(!ws.terminals.contains_key("m-shell"));
+    })
+    .unwrap();
+
+    // 3. Clicking Take control on @coder takes control of ALL running mission members & shells,
+    //    including hidden unattached @reviewer and m-shell!
+    fake.takes.lock().unwrap().clear();
+    fake.attaches.lock().unwrap().clear();
+    let take_btn = visual1.debug_bounds("CONTROL_BAR_TAKE_ACTION").unwrap();
+    visual1.simulate_click(take_btn.center(), Default::default());
+    visual1.run_until_parked();
+
+    assert!(
+        fake.takes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, session, _, _)| session == "m-coder"),
+        "already-attached @coder receives take_control"
+    );
+    let hidden_taken: std::collections::HashSet<String> = fake
+        .attaches
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|cfg| cfg.take_control && !cfg.passive)
+        .map(|cfg| cfg.session.clone())
+        .collect();
+    assert!(
+        hidden_taken.contains("m-reviewer") && hidden_taken.contains("m-shell"),
+        "hidden running mission member & drawer shell must be attached with take_control=true, got {hidden_taken:?}"
+    );
+
+    // 4. Switching @coder -> @reviewer -> Feed -> @coder preserves attachments.
+    win1.update(&mut visual1, |root, window, cx| {
+        let ws = root.remote_client.remote_mission_workspace().unwrap();
+        ws.update(cx, |ws, cx| {
+            ws.select_mission_session("m-reviewer", window, cx);
+            ws.focus_feed("remote-mission", window, cx);
+            ws.select_mission_session("m-coder", window, cx);
+        });
+    })
+    .unwrap();
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    win1.read_with(&visual1, |root, _| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(ws.terminals.contains_key("m-coder"));
+        assert!(ws.terminals.contains_key("m-reviewer"));
+        assert!(ws.terminals.contains_key("m-shell"));
+    })
+    .unwrap();
+
+    // 5. Open Window 2 on the same remote mission -> Subject::RemoteMission arbitration:
+    //    Window 2 attaches passively (passive=true, take_control=false), shows Focus window + Take control.
+    *fake.controller.lock().unwrap() = TerminalController::Desktop;
+    for (idx, cfg) in fake.attaches.lock().unwrap().iter().enumerate() {
+        if matches!(cfg.session.as_str(), "m-coder" | "m-reviewer" | "m-shell") {
+            let _ = fake.frame_senders.lock().unwrap()[idx].send(Ok(TerminalFrame::Resized {
+                seq: fake.next_seq(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                controller: TerminalController::Desktop,
+            }));
+        }
+    }
+    visual1.run_until_parked();
+    fake.attaches.lock().unwrap().clear();
+
+    let win2 = add_window(&mut cx, &store, temp.path(), "remote-mission-win-2");
+    win2.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    win2.update(&mut cx, |root, _, cx| {
+        root.select_remote_item(workspace::Item::Mission("remote-mission".into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut visual2 = VisualTestContext::from_window(win2.into(), &cx);
+    win2.update(&mut visual2, |root, window, cx| {
+        let ws = root.remote_client.remote_mission_workspace().unwrap();
+        ws.update(cx, |ws, cx| {
+            ws.select_mission_session("m-coder", window, cx);
+        });
+    })
+    .unwrap();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+
+    assert!(
+        fake.attaches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|cfg| cfg.session == "m-coder" && cfg.passive && !cfg.take_control),
+        "second window on same remote mission must attach passively"
+    );
+    assert!(
+        visual2.debug_bounds("CONTROL_BAR").is_some()
+            && visual2.debug_bounds("CONTROL_BAR_FOCUS_WINDOW").is_some(),
+        "passive remote mission window shows local duplicate ControlBar with Focus window"
+    );
+
+    // OS focusing win2 must NOT steal Subject::RemoteMission ownership from win1.
+    win2.update(&mut visual2, |root, window, cx| {
+        window.activate_window();
+        root.sync_window_activation(window, cx);
+    })
+    .unwrap();
+    visual2.run_until_parked();
+    win2.read_with(&visual2, |root, _| {
+        assert!(root.remote_client.workspace().unwrap().mission_secondary);
+    })
+    .unwrap();
+
+    // Clicking Take control on win2 transfers Subject::RemoteMission ownership to win2.
+    let take_btn2 = visual2.debug_bounds("CONTROL_BAR_TAKE_ACTION").unwrap();
+    visual2.simulate_click(take_btn2.center(), Default::default());
+    visual2.run_until_parked();
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    win2.read_with(&visual2, |root, _| {
+        assert!(!root.remote_client.workspace().unwrap().mission_secondary);
+    })
+    .unwrap();
+    win1.read_with(&visual1, |root, _| {
+        assert!(root.remote_client.workspace().unwrap().mission_secondary);
+    })
+    .unwrap();
+}
+
+#[test]
+fn remote_mission_navigation_after_host_takeback_never_evicts_host_and_feed_take_uses_separate_grids_1563(
+) {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    enable_missions(&fake);
+    *fake.controller.lock().unwrap() = TerminalController::Desktop;
+
+    let mut data = overview();
+    let mut coder = data.sessions["s"].clone();
+    coder.title = "Coder".into();
+    let mut reviewer = data.sessions["s"].clone();
+    reviewer.title = "Reviewer".into();
+    let mut shell = data.sessions["s"].clone();
+    shell.kind = runner_core::companion::SessionKind::Shell;
+    shell.title = "Drawer Shell".into();
+    data.sessions.insert("m-coder".into(), coder);
+    data.sessions.insert("m-reviewer".into(), reviewer);
+    data.sessions.insert("m-shell".into(), shell);
+    data.missions[0].members = vec![
+        serde_json::from_value(serde_json::json!({
+            "handle": "coder", "session": "m-coder", "lead": true
+        }))
+        .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "handle": "reviewer", "session": "m-reviewer", "lead": false
+        }))
+        .unwrap(),
+    ];
+    data.missions[0].shells = vec!["m-shell".into()];
+    fake.set_overview(data);
+
+    let win = add_window(&mut cx, &store, temp.path(), "remote-mission-nav-1563");
+    win.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    win.update(&mut cx, |root, _, cx| {
+        root.select_remote_item(workspace::Item::Mission("remote-mission".into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(win.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+
+    // 1. Initial mission member entry (@coder) takes control.
+    let before_entry = fake.attaches.lock().unwrap().len();
+    win.update(&mut visual, |root, window, cx| {
+        let ws = root.remote_client.remote_mission_workspace().unwrap();
+        ws.update(cx, |ws, cx| {
+            ws.select_mission_session("m-coder", window, cx)
+        });
+    })
+    .unwrap();
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    assert!(
+        fake.attaches.lock().unwrap()[before_entry..]
+            .iter()
+            .any(|cfg| cfg.session == "m-coder" && cfg.take_control && !cfg.passive),
+        "initial entry to @coder takes control"
+    );
+
+    // 2. Host takes back the mission -> @coder receives HostDesktop.
+    *fake.controller.lock().unwrap() = TerminalController::HostDesktop;
+    let coder_idx = fake
+        .attaches
+        .lock()
+        .unwrap()
+        .iter()
+        .rposition(|cfg| cfg.session == "m-coder")
+        .unwrap();
+    fake.frame_senders.lock().unwrap()[coder_idx]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols: 90,
+            rows: 30,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::HostDesktop,
+        }))
+        .unwrap();
+    wait_until(&mut visual, "coder shows HostDesktop", |v| {
+        v.executor()
+            .advance_clock(std::time::Duration::from_millis(4));
+        v.run_until_parked();
+        win.read_with(v, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["m-coder"]
+                .attachment
+                .terminal
+                .control()
+                .controller
+                == TerminalController::HostDesktop
+        })
+        .unwrap()
+    });
+
+    // 3. Navigating to never-opened @reviewer AND opening never-opened drawer m-shell MUST NOT
+    //    send take_control=true or evict the host!
+    let before_nav = fake.attaches.lock().unwrap().len();
+    fake.takes.lock().unwrap().clear();
+    win.update(&mut visual, |root, window, cx| {
+        let ws = root.remote_client.remote_mission_workspace().unwrap();
+        ws.update(cx, |ws, cx| {
+            ws.select_mission_session("m-reviewer", window, cx);
+            ws.toggle_terminal_drawer(window, cx);
+        });
+    })
+    .unwrap();
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    let nav_attaches = fake.attaches.lock().unwrap()[before_nav..].to_vec();
+    assert!(
+        nav_attaches
+            .iter()
+            .any(|cfg| cfg.session == "m-reviewer" && !cfg.take_control && cfg.passive),
+        "navigating to never-opened @reviewer after host take-back must observe, got {nav_attaches:?}"
+    );
+    assert!(
+        nav_attaches
+            .iter()
+            .any(|cfg| cfg.session == "m-shell" && !cfg.take_control && cfg.passive),
+        "opening drawer shell after host take-back must observe, got {nav_attaches:?}"
+    );
+    assert!(
+        fake.takes.lock().unwrap().is_empty(),
+        "navigation must not issue any take_control RPC"
+    );
+
+    // 4. Switch to Mission Feed with drawer open and clear m-coder/m-reviewer pane sizes,
+    //    then click explicit Take control from the drawer ControlBar:
+    //    hidden members MUST receive member-slot height, NOT drawer height!
+    win.update(&mut visual, |root, window, cx| {
+        let ws = root.remote_client.remote_mission_workspace().unwrap();
+        ws.update(cx, |ws, cx| ws.focus_feed("remote-mission", window, cx));
+        if let Some(remote) = root.remote_client.workspace.as_mut() {
+            for id in ["m-coder", "m-reviewer"] {
+                remote.sizes.remove(id);
+                if let Some(pane) = remote.terminals.get(id) {
+                    pane.attachment
+                        .terminal_interaction
+                        .update(cx, |i, _| i.pane_size = None);
+                }
+            }
+        }
+    })
+    .unwrap();
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    let expected_member_rows = win
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.read(cx)
+                .estimated_mission_terminal_size(window, cx)
+                .1
+                .max(8)
+        })
+        .unwrap();
+    let drawer_rows = win
+        .read_with(&visual, |root, cx| {
+            root.remote_client.workspace().unwrap().terminals["m-shell"]
+                .attachment
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap()
+                .rows
+        })
+        .unwrap();
+    assert_ne!(
+        expected_member_rows, drawer_rows,
+        "member height and drawer height must differ on Feed with open drawer"
+    );
+
+    fake.takes.lock().unwrap().clear();
+    let take_btn = visual
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("drawer ControlBar visible on Feed");
+    visual.simulate_click(take_btn.center(), Default::default());
+    visual.run_until_parked();
+
+    let takes = fake.takes.lock().unwrap().clone();
+    let coder_take = takes
+        .iter()
+        .find(|(_, s, _, _)| s == "m-coder")
+        .expect("m-coder taken");
+    let reviewer_take = takes
+        .iter()
+        .find(|(_, s, _, _)| s == "m-reviewer")
+        .expect("m-reviewer taken");
+    let shell_take = takes
+        .iter()
+        .find(|(_, s, _, _)| s == "m-shell")
+        .expect("m-shell taken");
+    assert_eq!(
+        coder_take.3, expected_member_rows,
+        "hidden member on Feed take must use member slot height, not drawer height"
+    );
+    assert_eq!(reviewer_take.3, expected_member_rows);
+    assert_eq!(
+        shell_take.3, drawer_rows,
+        "drawer shell must use drawer height, not member slot height"
+    );
+}
+
+#[test]
+fn remote_unequal_window_navigation_away_and_delayed_take_after_demotion_never_write_1563() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    // Two remote tabs: Tab A ("s" + drawer shell "d1") and Tab B ("b").
+    let mut data = overview();
+    let mut s_drawer = data.sessions["s"].clone();
+    s_drawer.kind = runner_core::companion::SessionKind::Shell;
+    s_drawer.title = "Tab A Drawer".into();
+    let mut s_b = data.sessions["s"].clone();
+    s_b.title = "Tab B".into();
+    data.sessions.insert("d1".into(), s_drawer);
+    data.sessions.insert("b".into(), s_b);
+    data.tabs[0].shells = vec!["d1".into()];
+    data.tabs.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "tab-b", "project": "p", "name": "Tab B", "pinned": false,
+            "panes": {"session": "b"}, "shells": []
+        }))
+        .unwrap(),
+    );
+    fake.set_overview(data);
+
+    // Window 1 (large: 1400x900) owns Tab A ("s" + drawer "d1").
+    let win1 = add_window(&mut cx, &store, temp.path(), "unequal-w1");
+    win1.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual1 = VisualTestContext::from_window(win1.into(), &cx);
+    visual1.simulate_resize(size(px(1400.), px(900.)));
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+
+    // Window 2 (small: 720x500) opens duplicate Tab A -> passive on BOTH "s" and drawer "d1".
+    let win2 = add_window(&mut cx, &store, temp.path(), "unequal-w2");
+    win2.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual2 = VisualTestContext::from_window(win2.into(), &cx);
+    visual2.simulate_resize(size(px(720.), px(500.)));
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+
+    win2.read_with(&visual2, |root, _| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(ws.secondaries.contains("s"));
+        assert!(
+            ws.secondaries.contains("d1"),
+            "drawer shell must be tracked in secondary set along with tab panes"
+        );
+        assert!(ws.terminals["s"].transport.is_passive());
+    })
+    .unwrap();
+
+    // 1. W2 navigates away from duplicate Tab A to Tab B while W1 still owns Tab A:
+    //    retained transport for "s" in W2 MUST STAY PASSIVE and send ZERO resize pushes for "s"!
+    fake.sizes.lock().unwrap().clear();
+    win2.update(&mut visual2, |root, _, cx| {
+        root.select_remote_item(workspace::Item::Tab("tab-b".into()), cx);
+    })
+    .unwrap();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+
+    let addr_s = runner_core::remote::terminal_address("host", "s");
+    assert!(
+        !fake
+            .sizes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(addr, _, _)| addr == &addr_s),
+        "W2 navigating away from duplicate Tab A to Tab B must never promote or resize A"
+    );
+    win2.read_with(&visual2, |root, _| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(
+            ws.terminals["s"].transport.is_passive(),
+            "retained hidden Tab A transport in W2 must remain passive"
+        );
+    })
+    .unwrap();
+
+    // 2. Delayed take_back after demotion: calling terminal_take_back on a passive RemoteTransport
+    //    must NOT clear passive state and must send ZERO remote_take_control RPC!
+    fake.takes.lock().unwrap().clear();
+    let (client, _life, transport) = transport::RemoteTransport::client_with_handle(
+        fake.client(),
+        RemoteTerminal {
+            computer: "host".into(),
+            session: "s".into(),
+            cols: 90,
+            rows: 30,
+            cell_width: 0,
+            cell_height: 0,
+            take_control: false,
+            passive: false,
+        },
+        "Remote".into(),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let epoch_before = transport.control_epoch();
+    transport.set_passive(true);
+    assert!(transport.control_epoch() > epoch_before);
+    client.terminal_take_back(&addr_s, 72, 22, 0, 0).unwrap();
+    assert!(
+        transport.is_passive(),
+        "stale terminal_take_back on demoted transport must not clear passive"
+    );
+    assert!(
+        fake.takes.lock().unwrap().is_empty(),
+        "stale terminal_take_back after demotion must send zero remote_take_control RPCs"
+    );
+}
+
+#[test]
+fn remote_pending_attachments_honor_deferred_take_and_block_demoted_first_take_1563() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    *fake.controller.lock().unwrap() = TerminalController::HostDesktop;
+    fake.set_overview(overview());
+
+    // Part A: Pending secondary Observe attachment receives explicit Take control BEFORE it completes.
+    //         Completing the pending attach must honor the deferred Take against the host owner!
+    let win1 = add_window(&mut cx, &store, temp.path(), "pending-w1");
+    win1.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual1 = VisualTestContext::from_window(win1.into(), &cx);
+    visual1.simulate_resize(size(px(1400.), px(900.)));
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+
+    let win2 = add_window(&mut cx, &store, temp.path(), "pending-w2");
+    win2.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual2 = VisualTestContext::from_window(win2.into(), &cx);
+    visual2.simulate_resize(size(px(900.), px(620.)));
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+    // Explicitly re-queue W2's passive attach so "s" sits in remote.pending while W2 is secondary,
+    // WITHOUT calling run_until_parked yet!
+    win2.update(&mut visual2, |root, window, cx| {
+        root.sync_subject_ownership(window, cx);
+        let ws = root.remote_client.workspace.as_mut().unwrap();
+        ws.terminals.remove("s");
+        ws.pending.remove("s");
+        ws.secondaries.insert("s".into());
+        root.remote_client.attach_remote_panes(cx);
+    })
+    .unwrap();
+    win2.read_with(&visual2, |root, _| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(
+            ws.pending.contains_key("s"),
+            "session 's' must be in remote.pending before completion"
+        );
+        assert!(
+            ws.pending["s"].transport.is_passive(),
+            "pending secondary attach must start passive"
+        );
+    })
+    .unwrap();
+
+    // User clicks Take control in W2 while "s" is STILL pending (LocalDuplicate button is active).
+    fake.takes.lock().unwrap().clear();
+    win2.update(&mut visual2, |root, window, cx| {
+        root.take_control_active_remote_group(window, cx);
+    })
+    .unwrap();
+    win2.read_with(&visual2, |root, _| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(
+            ws.pending_takes.contains_key("s"),
+            "explicit Take on a pending session must retain deferred take intent"
+        );
+    })
+    .unwrap();
+
+    // Now let the delayed attach complete -> finish_attach_remote_pane must honor pending_takes
+    // by issuing remote_take_control against the host owner!
+    visual2.run_until_parked();
+    assert!(
+        fake.takes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(computer, session, _, _)| computer == "host" && session == "s"),
+        "completing a pending attach after explicit Take must send remote_take_control, got {:?}",
+        fake.takes.lock().unwrap()
+    );
+
+    // Part B: Pending first-Take transport demoted BEFORE its background wire attach runs:
+    //         sync_transport_passiveness must flip the pending transport passive so its wire
+    //         attach downgrades to Observe (passive=true, take_control=false) and never steals!
+    let before_attaches = fake.attaches.lock().unwrap().len();
+    fake.takes.lock().unwrap().clear();
+    win1.update(&mut visual1, |root, window, cx| {
+        let ws = root.remote_client.workspace.as_mut().unwrap();
+        ws.terminals.remove("s");
+        ws.pending.remove("s");
+        ws.pending_takes.clear();
+        ws.secondaries.clear();
+        ws.take_sessions.insert("s".into());
+        // Queue first-Take attach without running background tasks yet.
+        root.remote_client.attach_remote_panes(cx);
+        assert!(
+            !root.remote_client.workspace().unwrap().pending["s"]
+                .transport
+                .is_passive(),
+            "first-Take pending transport starts active before demotion"
+        );
+        // Demote W1 to secondary before the background task executes its wire call!
+        root.remote_client
+            .workspace
+            .as_mut()
+            .unwrap()
+            .secondaries
+            .insert("s".into());
+        root.remote_client.sync_transport_passiveness(cx);
+        assert!(
+            root.remote_client.workspace().unwrap().pending["s"]
+                .transport
+                .is_passive(),
+            "sync_transport_passiveness must immediately mark pending first-Take transport passive"
+        );
+        let _ = window;
+    })
+    .unwrap();
+    visual1.run_until_parked();
+
+    let demoted_attaches = fake.attaches.lock().unwrap()[before_attaches..].to_vec();
+    assert!(
+        !demoted_attaches.is_empty(),
+        "pending attach should finish after demotion"
+    );
+    assert!(
+        demoted_attaches
+            .iter()
+            .all(|cfg| cfg.session == "s" && cfg.passive && !cfg.take_control),
+        "demoted pending first-Take transport must downgrade wire attach to passive Observe, got {demoted_attaches:?}"
+    );
+    assert!(
+        fake.takes.lock().unwrap().is_empty(),
+        "demoted pending attach must not trigger any remote_take_control"
+    );
+    win1.read_with(&visual1, |root, _| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(
+            ws.terminals["s"].transport.is_passive(),
+            "completed demoted pane must remain passive"
+        );
+    })
+    .unwrap();
 }

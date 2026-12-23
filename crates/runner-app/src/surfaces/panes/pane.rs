@@ -592,7 +592,51 @@ impl NativeRoot {
         };
 
         let header = self.render_titlebar_drag_area("island-header-drag", header, cx);
+        let tab_control_bar = self.tab_control_bar_spec(layout, cx);
         let is_session_pane = !start_surface_visible(Some(layout)) && entry.is_some();
+        let pane_passive = tab_control_bar.is_some()
+            && entry
+                .as_ref()
+                .is_some_and(|entry| entry.status == SessionStatus::Running);
+        let single_pane_control_bar = (!grouped && pane_passive)
+            .then(|| {
+                let session_id = entry.as_ref()?.session_id.clone();
+                let (kind, focus_label) = tab_control_bar.clone()?;
+                let meta = if self.remote_client.is_active() {
+                    self.remote_client.single_pane_control_meta(&session_id, cx)
+                } else {
+                    self.attached
+                        .get(&session_id)
+                        .map(|chat| crate::terminal::control::single_pane_meta(chat, cx))
+                };
+                let is_offline = matches!(
+                    kind,
+                    crate::terminal::control::ControlBarKind::Offline { .. }
+                );
+                let take_root = cx.entity();
+                let on_take = (!is_offline).then(|| {
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        take_root.update(cx, |this, cx| this.take_control_active_tab(window, cx));
+                    }) as runner_app::ui::PressHandler
+                });
+                let on_focus = focus_label.map(|label| {
+                    Rc::new(move |_: &mut Window, cx: &mut App| {
+                        focus_other_window(&label, cx);
+                    }) as runner_app::ui::PressHandler
+                });
+                Some(
+                    crate::terminal::control::ControlBar::new(
+                        format!("pane-control-bar-{session_id}"),
+                        kind,
+                        crate::terminal::control::ControlBarPlacement::Attached,
+                    )
+                    .meta(meta)
+                    .on_take_control(on_take)
+                    .on_focus_window(on_focus)
+                    .into_any_element(),
+                )
+            })
+            .flatten();
         let session_terminal_style = is_session_pane.then(|| self.terminal_style(cx));
         let pane_bg = session_terminal_style
             .as_ref()
@@ -624,7 +668,7 @@ impl NativeRoot {
                     .then(|| self.chat_lifecycle.exit_code(&session_id))
                     .flatten(),
             );
-            let interactive = self.cached_session_is_interactive(&session_id, cx);
+            let interactive = !pane_passive && self.cached_session_is_interactive(&session_id, cx);
             let scrollable = self.route == AppRoute::Chat
                 && transition.is_none()
                 && !self.sidebar_archiving_session(&session_id, cx);
@@ -633,23 +677,13 @@ impl NativeRoot {
                 crate::terminal::element::to_hsla(terminal_style.palette.background, 1.);
             let inner_radius = runner_app::ui::work_card::island_inner_corner_radius(window);
             let mut find_bar = None;
-            let terminal_surface = if secondary_state.secondary
-                && (self.remote_client.is_active()
-                    || self
-                        .attached
-                        .get(&session_id)
-                        .is_none_or(|chat| chat.terminal.control().desktop()))
-            {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_b(inner_radius)
-                    .bg(terminal_background)
-                    .into_any_element()
-            } else if self.remote_client.is_active() {
+            let terminal_surface = if self.remote_client.is_active() {
                 self.remote_client.render_remote_terminal_content(
                     &session_id,
-                    allow_resize,
+                    allow_resize && !secondary_state.secondary,
+                    pane_passive,
+                    grouped && pane_passive,
+                    secondary_state.secondary,
                     window,
                     cx,
                 )
@@ -662,6 +696,7 @@ impl NativeRoot {
                 let terminal_find = chat.terminal_find.clone();
                 let resize_owner = allow_resize
                     && scrollable
+                    && !pane_passive
                     && !secondary_state.secondary
                     && layout.is_resize_owner(&pane_id, &session_id);
                 let key_session_id = session_id.clone();
@@ -679,6 +714,8 @@ impl NativeRoot {
                     interactive,
                     resize_owner,
                     scrollable,
+                    passive_framing: pane_passive,
+                    show_margin_tag: grouped && pane_passive,
                     find: Some(terminal_find.clone()),
                     file_links: Some(self.file_link_route(&session_id, cx)),
                 };
@@ -693,34 +730,29 @@ impl NativeRoot {
                     .on_action(cx.listener(move |this, action: &Copy, window, cx| {
                         this.on_terminal_copy(&copy_session_id, action, window, cx);
                     }))
-                    .when(
-                        interactive
-                            || self
-                                .attached
-                                .get(&session_id)
-                                .is_some_and(|chat| !chat.terminal.control().desktop()),
-                        |surface| {
-                            surface
-                                .on_key_down(cx.listener(move |this, event, window, cx| {
-                                    this.on_key_down(&key_session_id, event, window, cx);
-                                }))
-                                .on_action(cx.listener(move |this, action, window, cx| {
-                                    this.on_paste(&paste_session_id, action, window, cx);
-                                }))
-                                .child(runner_app::ui::file_drop_target(
-                                    &session_id,
-                                    cx.listener(move |this, paths, window, cx| {
-                                        this.on_file_drop(
-                                            Some(&drop_pane_id),
-                                            &drop_session_id,
-                                            paths,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                        },
-                    );
+                    .when(interactive || pane_passive, |surface| {
+                        surface.on_key_down(cx.listener(move |this, event, window, cx| {
+                            this.on_key_down(&key_session_id, event, window, cx);
+                        }))
+                    })
+                    .when(interactive, |surface| {
+                        surface
+                            .on_action(cx.listener(move |this, action, window, cx| {
+                                this.on_paste(&paste_session_id, action, window, cx);
+                            }))
+                            .child(runner_app::ui::file_drop_target(
+                                &session_id,
+                                cx.listener(move |this, paths, window, cx| {
+                                    this.on_file_drop(
+                                        Some(&drop_pane_id),
+                                        &drop_session_id,
+                                        paths,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                    });
                 find_bar = Some(crate::terminal::find::find_bar(&terminal_find));
                 surface.into_any_element()
             } else {
@@ -740,52 +772,7 @@ impl NativeRoot {
                     })
                     .into_any_element()
             };
-            let group_control =
-                self.remote_client.is_local() && self.tab_control_covered(layout, cx);
-            let remote_card = self
-                .attached
-                .get(&session_id)
-                .filter(|_| self.remote_client.is_local())
-                .filter(|chat| {
-                    entry.status == SessionStatus::Running && !chat.terminal.control().desktop()
-                });
-            let overlay_element = if let Some(remote_card) = remote_card.filter(|_| !group_control)
-            {
-                Some(
-                    crate::terminal::control::cover(
-                        div().absolute().inset_0(),
-                        format!("take-back-{session_id}"),
-                        &[remote_card],
-                        crate::terminal::control::GroupKind::Tab,
-                    )
-                    .into_any_element(),
-                )
-            } else if secondary_state.secondary
-                && remote_card.is_none()
-                && !self.dismissed_duplicate_chats.contains(&session_id)
-            {
-                let focus_label = secondary_state.primary_label.clone();
-                let stay_root = cx.entity();
-                let stay_session_id = session_id.clone();
-                Some(
-                    DuplicateSubjectOverlay::new(
-                        SharedString::from(format!("duplicate-chat-{session_id}")),
-                        DuplicateSubjectKind::Chat,
-                        focus_label.is_some(),
-                        move |_, cx| {
-                            if let Some(label) = focus_label.as_deref() {
-                                focus_other_window(label, cx);
-                            }
-                        },
-                        move |_, cx| {
-                            stay_root.update(cx, |this, cx| {
-                                this.dismiss_duplicate_chat(&stay_session_id, cx)
-                            });
-                        },
-                    )
-                    .into_any_element(),
-                )
-            } else {
+            let overlay_element = {
                 match overlay {
                     PaneOverlayState::Archiving
                         if split_tab_archiving(layout, |session_id| {
@@ -1056,8 +1043,13 @@ impl NativeRoot {
             .min_h(px(0.))
             .flex()
             .flex_col()
-            .opacity(pane_body_opacity(grouped, focused))
+            .opacity(if pane_passive {
+                1.
+            } else {
+                pane_body_opacity(grouped, focused)
+            })
             .child(body);
+        let island_focused = focused && !pane_passive;
         let card = div()
             .id(SharedString::from(format!("pane-{pane_id}")))
             .debug_selector({
@@ -1074,12 +1066,13 @@ impl NativeRoot {
             .rounded(rems(runner_app::ui::work_card::ISLAND_CORNER_RADIUS / 16.))
             .border(runner_app::ui::work_card::island_hairline(window))
             .border_color(runner_app::ui::work_card::island_border_color(
-                focused, window,
+                island_focused,
+                window,
             ))
             .bg(pane_bg)
             .map(|island| {
                 #[cfg(test)]
-                let island = if focused {
+                let island = if island_focused {
                     crate::theme_snapshot::note_border(
                         "PANE_ISLAND_FOCUSED",
                         crate::theme_snapshot::note_fill("PANE_ISLAND_FOCUSED", island),
@@ -1099,9 +1092,13 @@ impl NativeRoot {
                     .flex()
                     .flex_col()
                     .child(header)
+                    .children(single_pane_control_bar)
                     .child(body_wrap),
             ),
-            None => card.child(header).child(body_wrap),
+            None => card
+                .child(header)
+                .children(single_pane_control_bar)
+                .child(body_wrap),
         };
         let element = card
             .children(preview.map(|side| {

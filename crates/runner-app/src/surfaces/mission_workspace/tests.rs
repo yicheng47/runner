@@ -4969,19 +4969,17 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
         root
     });
     let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
-    let overlay = visual
-        .debug_bounds("REMOTE_CONTROL_OVERLAY_take-back-mission")
-        .unwrap();
+    // Feed is active while the drawer is open: Mission Feed stays unlocked and the shared
+    // ControlBar sits inside the open drawer instead of covering Feed.
     let header = visual.debug_bounds("MISSION_HEADER").unwrap();
     let notice = visual.debug_bounds("WORKSPACE_BANNER").unwrap();
     let tabs = visual.debug_bounds("MISSION_TABS").unwrap();
+    let drawer = visual.debug_bounds("MISSION_DRAWER_ISLAND").unwrap();
     assert!(notice.top() >= header.bottom());
     assert!(tabs.top() >= notice.bottom());
-    assert!(overlay.top() >= tabs.bottom());
     assert!(left_host.sizes.lock().unwrap().is_empty());
     assert!(right_host.sizes.lock().unwrap().is_empty());
     assert!(drawer_host.sizes.lock().unwrap().is_empty());
-    let drawer = visual.debug_bounds("MISSION_DRAWER_ISLAND").unwrap();
     let inner_radius =
         visual.update(|window, _| runner_app::ui::work_card::island_inner_corner_radius(window));
     assert_eq!(
@@ -4992,13 +4990,31 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
         crate::theme_snapshot::recorded_bottom_corners("MISSION_DRAWER_TERMINAL_SURFACE"),
         Some((Some(inner_radius.into()), Some(inner_radius.into())))
     );
-    let drawer_cover = visual
-        .debug_bounds("REMOTE_CONTROL_OVERLAY_take-back-mission-drawer")
+    let drawer_bar = visual
+        .debug_bounds("CONTROL_BAR")
+        .expect("drawer shows shared ControlBar while Feed is active");
+    assert!(drawer_bar.top() >= drawer.top());
+    assert!(drawer_bar.bottom() <= drawer.bottom());
+    assert!((f32::from(drawer_bar.size.height) - 34.).abs() <= 1.);
+
+    // Switching to a member tab moves the single shared ControlBar directly below MISSION_TABS
+    // (never duplicated in the drawer).
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.mission_workspace.update(cx, |workspace, cx| {
+                workspace.active_tab = MissionTab::Session("mission-agent".into());
+                cx.notify();
+            });
+        })
         .unwrap();
-    assert!(overlay.bottom() <= drawer.top());
-    assert!(drawer_cover.top() >= drawer.top());
-    assert!(drawer_cover.bottom() <= drawer.bottom());
-    assert!((drawer_cover.size.height - drawer.size.height).abs() <= px(2.));
+    visual.run_until_parked();
+    let member_bar = visual
+        .debug_bounds("CONTROL_BAR")
+        .expect("member tab shows shared ControlBar below MISSION_TABS");
+    assert!(member_bar.top() >= tabs.bottom() - px(1.));
+    assert!(member_bar.bottom() <= drawer.top() + px(1.));
+
+    // Opening the header action menu with Enter does not trigger terminal take-back.
     window
         .update(&mut visual, |root, window, cx| {
             root.mission_workspace.update(cx, |workspace, cx| {
@@ -5036,7 +5052,7 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
             .update(&mut visual, |root, window, cx| {
                 root.set_zoom(zoom, window, cx);
                 root.mission_workspace.update(cx, |workspace, cx| {
-                    workspace.layout.drawer.set_height(600.);
+                    workspace.layout.drawer.set_height(320.);
                     cx.notify();
                 });
             })
@@ -5044,16 +5060,16 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
         visual.run_until_parked();
         let column = visual.debug_bounds("MISSION_COLUMN").unwrap();
         let tabs = visual.debug_bounds("MISSION_TABS").unwrap();
-        let card = visual.debug_bounds("REMOTE_CONTROL_CARD").unwrap();
-        let action = visual.debug_bounds("REMOTE_CONTROL_ACTION").unwrap();
+        let bar = visual.debug_bounds("CONTROL_BAR").unwrap();
+        let action = visual.debug_bounds("CONTROL_BAR_TAKE_ACTION").unwrap();
         assert!(
-            card.top() >= tabs.bottom(),
-            "card obscures tabs at zoom {zoom}"
+            bar.top() >= tabs.bottom() - px(1.),
+            "bar obscures tabs at zoom {zoom}"
         );
-        assert!(column.contains(&card.origin));
-        assert!(column.contains(&card.bottom_right()));
-        assert!(card.contains(&action.origin));
-        assert!(card.contains(&action.bottom_right()));
+        assert!(column.contains(&bar.origin));
+        assert!(column.contains(&bar.bottom_right()));
+        assert!(bar.contains(&action.origin));
+        assert!(bar.contains(&action.bottom_right()));
         let hosts = [&left_host, &right_host, &drawer_host];
         let before = hosts.map(|host| {
             host.calls
@@ -5095,19 +5111,8 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
         })
         .unwrap();
     visual.run_until_parked();
-    window
-        .update(&mut cx, |root, window, cx| {
-            root.mission_workspace.update(cx, |workspace, cx| {
-                workspace.composer.draft = "Keep this draft while covered".into();
-                workspace.composer_input.update(cx, |input, cx| {
-                    input.reset("Keep this draft while covered", cx)
-                });
-                workspace.on_mission_composer_key_down("enter", false, window, cx);
-                assert!(!workspace.composer.posting);
-                assert_eq!(workspace.composer.draft, "Keep this draft while covered");
-            })
-        })
-        .unwrap();
+    // All sessions transition to RemoteLeft (Controller::None): ControlBar stays visible while
+    // unfocused and pressing Enter in the drawer calls race-safe reclaim_if_free across the group.
     change(&left_tx, &left_ack, 1, TerminalController::None);
     change(&right_tx, &right_ack, 1, TerminalController::None);
     change(&drawer_tx, &drawer_ack, 1, TerminalController::None);
@@ -5117,12 +5122,7 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
         })
         .unwrap();
     cx.run_until_parked();
-    assert!(visual
-        .debug_bounds("REMOTE_CONTROL_OVERLAY_take-back-mission")
-        .is_some());
-    assert!(visual
-        .debug_bounds("REMOTE_CONTROL_OVERLAY_take-back-mission-drawer")
-        .is_some());
+    assert!(visual.debug_bounds("CONTROL_BAR").is_some());
     window
         .update(&mut visual, |root, window, cx| {
             root.mission_workspace.update(cx, |workspace, cx| {
@@ -5134,7 +5134,7 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
     for host in [&left_host, &right_host, &drawer_host] {
         assert!(host.calls.lock().unwrap().iter().any(|request| matches!(
             request,
-            runner_core::protocol::Request::terminal_take_back { .. }
+            runner_core::protocol::Request::terminal_reclaim_if_free { .. }
         )));
     }
     change(&left_tx, &left_ack, 2, TerminalController::Desktop);
@@ -5147,15 +5147,7 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
         })
         .unwrap();
     cx.run_until_parked();
-    assert!(visual
-        .debug_bounds("REMOTE_CONTROL_OVERLAY_take-back-mission")
-        .is_none());
-    assert!(visual
-        .debug_bounds("REMOTE_CONTROL_OVERLAY_take-back-slot-mission-shell")
-        .is_some());
-    assert!(visual
-        .debug_bounds("REMOTE_CONTROL_OVERLAY_take-back-mission-drawer")
-        .is_none());
+    assert!(visual.debug_bounds("CONTROL_BAR").is_some());
     change(&right_tx, &right_ack, 2, TerminalController::Desktop);
     change(&drawer_tx, &drawer_ack, 2, TerminalController::Desktop);
     store.update(&mut cx, |store, cx| {
@@ -5169,8 +5161,336 @@ fn remote_control_covers_the_mission_below_tabs_then_returns_to_pane_cards() {
         })
         .unwrap();
     cx.run_until_parked();
-    assert!(visual.debug_bounds("REMOTE_CONTROL_CARD").is_none());
+    assert!(visual.debug_bounds("CONTROL_BAR").is_none());
     assert!(!right_host.sizes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn primary_feed_posts_deliver_under_remote_control_while_secondary_stays_blocked_1563() {
+    use crate::terminal::control::tests::{attached, mirror_named, remote};
+    use runner_core::protocol::terminal::TerminalController;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store)
+    });
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let (_left_host, left, _left_tx, _) = mirror_named("mission-agent", remote());
+    let (_right_host, right, _right_tx, _) = mirror_named("mission-shell", remote());
+
+    let window = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "feed-remote-post".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.route = AppRoute::Mission("test-mission".into());
+        root.mission_workspace.update(cx, |workspace, cx| {
+            workspace.active = true;
+            workspace.mission_id = Some("test-mission".into());
+            workspace.mission =
+                Some(runner_daemon::ops::mission::mission_get(&core, "test-mission").unwrap());
+            workspace.roster =
+                runner_daemon::ops::mission::mission_roster(&core, "test-mission").unwrap();
+            workspace.sessions =
+                runner_daemon::ops::session::session_list(&core, "test-mission").unwrap();
+            workspace.open_tabs = vec!["mission-agent".into(), "mission-shell".into()];
+            workspace
+                .attached
+                .insert("mission-agent".into(), attached(left.clone(), cx, 100, 30));
+            workspace
+                .attached
+                .insert("mission-shell".into(), attached(right.clone(), cx, 100, 30));
+        });
+        root
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+    visual.refresh().unwrap();
+
+    let count_posts = || {
+        runner_daemon::ops::mission::mission_events_replay(&core, "test-mission")
+            .unwrap()
+            .into_iter()
+            .filter(|ev| ev.kind == runner_core::EventKind::Message)
+            .count()
+    };
+    let before = count_posts();
+
+    // 1. Primary window posts a broadcast message on Feed while all members are remote-controlled:
+    //    delivers into the mission feed without stealing or changing PTY controller!
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace.update(cx, |ws, cx| {
+                ws.post_mission_composer(
+                    crate::surfaces::mission_workspace::composer_model::ComposerPost {
+                        text: "hello team under remote control".into(),
+                        to: runner_core::Recipients::new(Vec::new()),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        count_posts(),
+        before + 1,
+        "primary window Feed broadcast must deliver while members are remote-controlled"
+    );
+    assert_eq!(left.control().controller, remote());
+    assert_eq!(right.control().controller, remote());
+
+    // 2. Primary window directed post to a remote-controlled member also delivers without changing PTY control.
+    let target_handle = window
+        .read_with(&visual, |root, cx| {
+            root.mission_workspace.read(cx).mission_composer_roster()[0]
+                .handle
+                .clone()
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace.update(cx, |ws, cx| {
+                ws.post_mission_composer(
+                    crate::surfaces::mission_workspace::composer_model::ComposerPost {
+                        text: "directed note".into(),
+                        to: runner_core::Recipients::new(vec![target_handle]),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        count_posts(),
+        before + 2,
+        "directed Feed post must deliver while recipient member is remote-controlled"
+    );
+    assert_ne!(left.control().controller, TerminalController::Desktop);
+
+    // 3. Local secondary window must still be blocked from posting.
+    let subject = runner_core::protocol::window::Subject::Mission("test-mission".into());
+    core.windows.register("other-owner");
+    core.windows
+        .set_subjects("other-owner", vec![subject.clone()]);
+    core.windows.register("feed-remote-post");
+    core.windows.set_subjects("feed-remote-post", vec![subject]);
+    let snap = core.windows.snapshot();
+    store.update(&mut visual, |store, cx| {
+        store.set_window_entries(snap, cx);
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace.update(cx, |ws, cx| {
+                ws.post_mission_composer(
+                    crate::surfaces::mission_workspace::composer_model::ComposerPost {
+                        text: "blocked secondary post".into(),
+                        to: runner_core::Recipients::new(Vec::new()),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        count_posts(),
+        before + 2,
+        "local secondary window must remain blocked from posting in Feed"
+    );
+}
+
+#[test]
+fn local_mission_take_control_refits_hidden_member_and_drawer_with_distinct_grids_1563() {
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use runner_core::protocol::terminal::TerminalController;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store)
+    });
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    // All three terminals start Desktop-controlled (purely local window-to-window transfer)
+    // at an old window's grid (52x36).
+    let (active_host, active_term, active_tx, active_ack) =
+        mirror_named("mission-agent", TerminalController::Desktop);
+    let (hidden_host, hidden_term, hidden_tx, hidden_ack) =
+        mirror_named("mission-shell", TerminalController::Desktop);
+    let (drawer_host, drawer_term, drawer_tx, drawer_ack) =
+        mirror_named("busy-shell", TerminalController::Desktop);
+    for (tx, ack) in [
+        (&active_tx, &active_ack),
+        (&hidden_tx, &hidden_ack),
+        (&drawer_tx, &drawer_ack),
+    ] {
+        tx.send(runner_core::protocol::terminal::TerminalFrame::Resized {
+            seq: 1,
+            cols: 52,
+            rows: 36,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        })
+        .unwrap();
+        ack.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    }
+
+    let subject = runner_core::protocol::window::Subject::Mission("test-mission".into());
+    core.windows.register("win-old-owner");
+    core.windows
+        .set_subjects("win-old-owner", vec![subject.clone()]);
+    core.windows.register("win-claimer");
+    core.windows.set_subjects("win-claimer", vec![subject]);
+    let snap = core.windows.snapshot();
+    store.update(&mut cx, |store, cx| {
+        store
+            .bridge
+            .test_insert_session("mission-shell".into(), hidden_term.clone());
+        store
+            .bridge
+            .test_insert_session("busy-shell".into(), drawer_term.clone());
+        store.set_window_entries(snap, cx);
+    });
+
+    let window = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "win-claimer".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.route = AppRoute::Mission("test-mission".into());
+        root.mission_workspace.update(cx, |workspace, cx| {
+            workspace.active = true;
+            workspace.secondary = true;
+            workspace.primary_label = Some("win-old-owner".into());
+            workspace.mission_id = Some("test-mission".into());
+            workspace.mission =
+                Some(runner_daemon::ops::mission::mission_get(&core, "test-mission").unwrap());
+            workspace.roster =
+                runner_daemon::ops::mission::mission_roster(&core, "test-mission").unwrap();
+            workspace.sessions =
+                runner_daemon::ops::session::session_list(&core, "test-mission").unwrap();
+            workspace.open_tabs = vec!["mission-agent".into(), "mission-shell".into()];
+            workspace.active_tab = MissionTab::Session("mission-agent".into());
+            workspace
+                .attached
+                .insert("mission-agent".into(), attached(active_term, cx, 118, 38));
+            workspace
+                .attached
+                .insert("mission-shell".into(), attached(hidden_term, cx, 118, 38));
+            workspace.layout.drawer.add("busy-shell".into());
+            workspace.layout.drawer.set_open(false);
+        });
+        root
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+
+    // Close the running member tab ("mission-shell") so it is removed from BOTH open_tabs and
+    // ws.attached (matching real closed-tab state while the mirror remains in store.bridge).
+    // Leave drawer shell ("busy-shell") unattached in ws.attached too.
+    let ws = window
+        .read_with(&visual, |root, _| root.mission_workspace.clone())
+        .unwrap();
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.close_mission_session_tab("mission-shell", window, cx)
+        });
+    });
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    ws.read_with(&visual, |ws, _| {
+        assert!(!ws.open_tabs.contains(&"mission-shell".to_string()));
+        assert!(!ws.attached.contains_key("mission-shell"));
+    });
+    // Also remove the hidden drawer shell from ws.attached to verify bridge fallback for drawers too.
+    ws.update(&mut visual, |ws, _| {
+        ws.attached.remove("busy-shell");
+    });
+    active_host.sizes.lock().unwrap().clear();
+    hidden_host.sizes.lock().unwrap().clear();
+    drawer_host.sizes.lock().unwrap().clear();
+
+    let (expected_member, expected_drawer) = window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.mission_workspace.read(cx);
+            let member = ws.attached["mission-agent"]
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap();
+            (
+                (member.cols, member.rows),
+                ws.estimated_mission_drawer_terminal_size(window, cx),
+            )
+        })
+        .unwrap();
+    assert_ne!(
+        expected_member.1, expected_drawer.1,
+        "member slot height and drawer height must be distinct"
+    );
+
+    // Purely local window-to-window Take control must immediately refit active member,
+    // hidden unmounted member (to member slot size, NOT 52x36 or drawer size), and hidden
+    // drawer shell (to drawer size, NOT member slot size)!
+    let ws = window
+        .read_with(&visual, |root, _| root.mission_workspace.clone())
+        .unwrap();
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| ws.take_control_mission(window, cx));
+    });
+    visual.run_until_parked();
+
+    let post_take_member = window
+        .read_with(&visual, |root, cx| {
+            let member = root.mission_workspace.read(cx).attached["mission-agent"]
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap();
+            (member.cols, member.rows)
+        })
+        .unwrap();
+    assert_eq!(
+        active_host.sizes.lock().unwrap().first().copied(),
+        Some(expected_member)
+    );
+    assert_eq!(
+        active_host.sizes.lock().unwrap().last().copied(),
+        Some(post_take_member)
+    );
+    assert_eq!(
+        hidden_host.sizes.lock().unwrap().last().copied(),
+        Some(expected_member),
+        "hidden local member must refit to current member slot grid, not previous owner 52x36"
+    );
+    assert_eq!(
+        drawer_host.sizes.lock().unwrap().last().copied(),
+        Some((expected_drawer.0.max(20), expected_drawer.1.max(8))),
+        "hidden drawer shell must refit to drawer grid, not member slot grid"
+    );
 }
 
 struct MissionEntryTrace {

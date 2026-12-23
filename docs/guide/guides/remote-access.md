@@ -28,11 +28,12 @@ You can also open paired computers from **Runner for iOS** ([TestFlight](https:/
 
 ## Take and return terminal control
 
-Remote control applies to an entire tab—including all panes in a split tab or the drawer in a mission. When another device opens a terminal, the host shows **Controlled from {computer}** with **Take back** so two clients never send competing input or resize commands.
+Terminal control applies to an entire tab—including all panes in a split tab—or an entire mission, including all running member terminals and drawer shells. While another device controls a terminal, every passive viewer continues streaming live output at full opacity behind a slim inline control bar (**Controlled on {device} · Read-only**) so two devices never send competing input or resize commands. Mission **Feed** stays unlocked and usable even while a remote device controls mission terminals.
 
-- Click **Take back** (or press **Enter** on the card) to reclaim the tab on the host desktop and refit each terminal to its pane.
-- When the remote viewer leaves or disconnects, the card updates to **{computer} has left** with **Continue here** to resume locally.
-- On the remote side, if the host or another client takes control, the terminal stays readable with a **Take control** button above it.
+- Click **Take control** (or press **Enter** while a passive pane has focus) to move control of the whole tab or mission to the current window and refit every pane to its measured size. While passive, you can still scroll, select and copy text, open file or URL links, and use **Find in terminal** (**⌘F** / **Ctrl+Shift+F**).
+- When the controlling terminal's grid differs from a passive pane's size, Runner frames the exact active grid cleanly—pinning smaller grids with a subtle inner border and diagonal hatch over unused margin space, and softening wider or taller grids with a smooth edge fade and hidden-column or hidden-row count.
+- When the remote viewer leaves or disconnects, Runner preserves the remote grid briefly so fast reconnects resume seamlessly; switching to the tab, clicking a pane, bringing the host window forward, or clicking **Fit here** automatically reclaims and refits the whole tab or mission on the host desktop.
+- While a remote connection is reconnecting, paused, or offline, cached panes remain visible at full opacity with an **Offline** control bar and **Take control** disabled until the connection recovers.
 
 Terminal images stay on the host computer; remote terminals display text only.
 

@@ -1486,6 +1486,71 @@ fn two_window_activation_preserves_causal_focus_order_and_snapshot_monotonicity_
     cx.run_until_parked();
 
     let shared_subject = runner_core::protocol::window::Subject::DirectChat("chat-shared".into());
+    // OS activation preserves causal focus order without stealing explicit ownership.
+    let assert_focus_order = |entries: &[runner_core::protocol::window::WindowEntry],
+                              label: &str| {
+        let a = entries.iter().find(|entry| entry.label == "win-a").unwrap();
+        let b = entries.iter().find(|entry| entry.label == "win-b").unwrap();
+        assert!(!a.focused, "{label}: win-a should be blurred");
+        assert!(
+            b.focused,
+            "{label}: win-b activated second and must be focused"
+        );
+        assert!(
+            b.focused_at >= a.focused_at,
+            "{label}: win-b focused_at must not precede win-a"
+        );
+        assert_eq!(
+            runner_core::protocol::window::is_secondary_for(entries, "win-b", &shared_subject)
+                .primary_label
+                .as_deref(),
+            Some("win-a"),
+            "{label}: OS focus must not steal ownership from win-a"
+        );
+    };
+    assert_focus_order(&core.windows.snapshot(), "runnerd");
+    store.read_with(&cx, |store, _| {
+        assert_focus_order(&store.window_entries, "store");
+    });
+    win_a
+        .read_with(&cx, |root, _| {
+            assert!(
+                !root.chat_secondaries.contains_key("chat-shared"),
+                "win-a keeps primary ownership after win-b OS focus"
+            );
+        })
+        .unwrap();
+    win_b
+        .read_with(&cx, |root, _| {
+            assert_eq!(
+                root.chat_secondaries.get("chat-shared").map(String::as_str),
+                Some("win-a"),
+                "win-b stays secondary until it explicitly takes control"
+            );
+        })
+        .unwrap();
+
+    // Explicit ownership transfer from win-b racing with a stale StoreRefreshKind::Windows
+    // must transfer primary ownership to win-b monotonically.
+    {
+        let mut hook_cx = cx.clone();
+        let store_for_hook = store.clone();
+        push_before_call_hook(
+            |req| matches!(req, Request::window_take_control { label, .. } if label == "win-b"),
+            move || {
+                store_for_hook.update(&mut hook_cx, |store, store_cx| {
+                    store.refresh(StoreRefreshKind::Windows, store_cx);
+                });
+            },
+        );
+    }
+    win_b
+        .update(&mut cx, |root, _, cx| {
+            root.take_local_window_control(vec![shared_subject.clone()], cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
     assert_eq!(
         runner_core::protocol::window::is_secondary_for(
             &core.windows.snapshot(),
@@ -1495,26 +1560,26 @@ fn two_window_activation_preserves_causal_focus_order_and_snapshot_monotonicity_
         .primary_label
         .as_deref(),
         Some("win-b"),
-        "win-b activated second and must hold primary ownership in runnerd"
+        "win-b explicit take_control must hold primary ownership in runnerd"
     );
     store.read_with(&cx, |store, _| {
-            assert_eq!(
-                runner_core::protocol::window::is_secondary_for(
-                    &store.window_entries,
-                    "win-a",
-                    &shared_subject,
-                )
-                .primary_label
-                .as_deref(),
-                Some("win-b"),
-                "stale StoreRefreshKind::Windows snapshot must not overwrite newer WindowCoordinator snapshot"
-            );
-        });
+        assert_eq!(
+            runner_core::protocol::window::is_secondary_for(
+                &store.window_entries,
+                "win-a",
+                &shared_subject,
+            )
+            .primary_label
+            .as_deref(),
+            Some("win-b"),
+            "stale StoreRefreshKind::Windows snapshot must not overwrite newer WindowCoordinator snapshot"
+        );
+    });
     win_b
         .read_with(&cx, |root, _| {
             assert!(
                 !root.chat_secondaries.contains_key("chat-shared"),
-                "active win-b must be primary"
+                "win-b must be primary after taking control"
             );
         })
         .unwrap();
@@ -1523,10 +1588,353 @@ fn two_window_activation_preserves_causal_focus_order_and_snapshot_monotonicity_
             assert_eq!(
                 root.chat_secondaries.get("chat-shared").map(String::as_str),
                 Some("win-b"),
-                "older win-a must yield to win-b as secondary"
+                "older win-a must yield to win-b as secondary after explicit handoff"
             );
         })
         .unwrap();
+}
+
+#[test]
+fn pending_window_take_control_resists_older_snapshot_and_blocks_stale_writer_1563() {
+    use gpui::TestAppContext;
+    use runner_core::protocol::Request;
+
+    let _hooks = HookGuard;
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let tab_shared = {
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, status, agent_runtime, agent_command)
+                 VALUES ('chat-held-claim', 'running', 'codex', 'codex')",
+            [],
+        )
+        .unwrap();
+        let events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("chat-held-claim", (80, 24), &core.db, &events)
+            .unwrap();
+        let layout = crate::pane_layout::PaneLayout::single(Some("chat-held-claim"), &[]);
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Held Claim Test",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap()
+        .id
+    };
+    store.update(&mut cx, |store, cx| {
+        store.nodes = runner_daemon::repo::node::list(&core.db.get().unwrap()).unwrap();
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let make_win = |cx: &mut TestAppContext, label: &str| {
+        let store = store.clone();
+        let logs = temp.path().join("logs");
+        let tab_shared = tab_shared.clone();
+        let label = label.to_owned();
+        cx.add_window(move |window, cx| {
+            let mut root = crate::NativeRoot::new(label, logs, None, None, store, window, cx);
+            root.apply_tab_rows(cx);
+            assert!(root.tabs.activate(&tab_shared));
+            root.route = crate::AppRoute::Chat;
+            root
+        })
+    };
+    let win_a = make_win(&mut cx, "win-a");
+    let win_b = make_win(&mut cx, "win-b");
+    cx.run_until_parked();
+
+    let shared_subject =
+        runner_core::protocol::window::Subject::DirectChat("chat-held-claim".into());
+    core.windows.register("win-a");
+    core.windows
+        .set_subjects("win-a", vec![shared_subject.clone()]);
+    core.windows.register("win-b");
+    core.windows
+        .set_subjects("win-b", vec![shared_subject.clone()]);
+    let initial = core.windows.snapshot();
+    store.update(&mut cx, |store, cx| {
+        store.set_window_entries(initial, cx);
+    });
+    win_a
+        .update(&mut cx, |root, window, cx| {
+            root.sync_subject_ownership(window, cx);
+        })
+        .unwrap();
+    win_b
+        .update(&mut cx, |root, window, cx| {
+            root.sync_subject_ownership(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Hold Batch #1 (an older pre-claim report_subjects batch) AND Batch #2 (the window_take_control
+    // batch) with staged gates so Batch #1 finishes while Batch #2 is still held!
+    let (gate_pre, release_pre) = crate::test_support::StagedReplyGate::pair();
+    let (gate_claim, release_claim) = crate::test_support::StagedReplyGate::pair();
+    store.update(&mut cx, |store, _| {
+        store.window_coordinator.batch_gates.push_back(gate_pre);
+        store.window_coordinator.batch_gates.push_back(gate_claim);
+    });
+
+    // Trigger pre-claim Batch #1 (win-a reporting subjects).
+    win_a
+        .update(&mut cx, |root, _, cx| {
+            root.report_current_subjects(cx);
+        })
+        .unwrap();
+    // While Batch #1 is in-flight, win-b explicitly takes control (optimistic flip + Batch #2 queued).
+    win_b
+        .update(&mut cx, |root, _, cx| {
+            root.take_local_window_control(vec![shared_subject.clone()], cx);
+        })
+        .unwrap();
+
+    // Release ONLY pre-claim Batch #1 while Batch #2 (window_take_control) stays held,
+    // AND also run an independent StoreRefreshKind::Windows refresh!
+    release_pre.release();
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::Windows, cx);
+    });
+    cx.run_until_parked();
+
+    // Pre-claim Batch #1 and StoreRefreshKind::Windows must NOT roll back ownership to win-a!
+    store.read_with(&cx, |store, _| {
+        assert_eq!(
+            runner_core::protocol::window::is_secondary_for(
+                &store.window_entries,
+                "win-a",
+                &shared_subject,
+            )
+            .primary_label
+            .as_deref(),
+            Some("win-b"),
+            "older pre-claim snapshot must not roll back pending window_take_control"
+        );
+    });
+    win_a
+        .read_with(&cx, |root, cx| {
+            assert!(
+                root.chat_secondary_state("chat-held-claim", cx).secondary,
+                "former owner win-a must stay secondary while claim RPC is in flight"
+            );
+            assert!(
+                !root.session_is_interactive("chat-held-claim", cx),
+                "former owner win-a must not send stale input/resize while claim RPC is in flight"
+            );
+        })
+        .unwrap();
+    win_b
+        .read_with(&cx, |root, cx| {
+            assert!(
+                !root.chat_secondary_state("chat-held-claim", cx).secondary,
+                "claiming win-b must stay primary while claim RPC is in flight"
+            );
+        })
+        .unwrap();
+
+    // Now release the claim batch and verify authoritative runnerd state matches win-b.
+    release_claim.release();
+    cx.run_until_parked();
+    assert_eq!(
+        runner_core::protocol::window::is_secondary_for(
+            &core.windows.snapshot(),
+            "win-a",
+            &shared_subject,
+        )
+        .primary_label
+        .as_deref(),
+        Some("win-b"),
+        "runnerd must reflect win-b ownership after claim batch completes"
+    );
+    let _ = Request::window_snapshot {};
+}
+
+#[test]
+fn local_tab_with_drawer_preserves_whole_tab_ownership_across_focus_blur_and_handoff_1563() {
+    use gpui::TestAppContext;
+    use runner_core::protocol::window::{is_secondary_for, Subject};
+
+    let _hooks = HookGuard;
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let tab_shared = {
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, status, agent_runtime, agent_command)
+                 VALUES ('chat-leaf-1563', 'running', 'codex', 'codex')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, status, agent_runtime, agent_command)
+                 VALUES ('chat-drawer-1563', 'running', 'shell', 'zsh')",
+            [],
+        )
+        .unwrap();
+        let events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("chat-leaf-1563", (80, 24), &core.db, &events)
+            .unwrap();
+        core.sessions
+            .prepare_unlisted_terminal("chat-drawer-1563", (80, 12), &core.db, &events)
+            .unwrap();
+        let layout = crate::pane_layout::PaneLayout::single(Some("chat-leaf-1563"), &[]);
+        let mut raw_layout: serde_json::Value =
+            serde_json::from_str(&layout.serialize().unwrap()).unwrap();
+        raw_layout["drawer"] = serde_json::json!({
+            "open": true,
+            "height": 240.0,
+            "shells": ["chat-drawer-1563"],
+            "active": 0
+        });
+        runner_daemon::repo::node::create_tab(&conn, None, "Drawer Tab", 0, &raw_layout.to_string())
+            .unwrap()
+            .id
+    };
+    store.update(&mut cx, |store, cx| {
+        store.nodes = runner_daemon::repo::node::list(&core.db.get().unwrap()).unwrap();
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let make_win = |cx: &mut TestAppContext, label: &str| {
+        let store = store.clone();
+        let logs = temp.path().join("logs");
+        let tab_shared = tab_shared.clone();
+        let label = label.to_owned();
+        cx.add_window(move |window, cx| {
+            let mut root = crate::NativeRoot::new(label, logs, None, None, store, window, cx);
+            root.apply_tab_rows(cx);
+            assert!(root.tabs.activate(&tab_shared));
+            root.route = crate::AppRoute::Chat;
+            root.report_current_subjects(cx);
+            root
+        })
+    };
+    let win_1 = make_win(&mut cx, "win-1");
+    cx.run_until_parked();
+    let win_2 = make_win(&mut cx, "win-2");
+    cx.run_until_parked();
+
+    let leaf_subject = Subject::DirectChat("chat-leaf-1563".into());
+    let drawer_subject = Subject::DirectChat("chat-drawer-1563".into());
+    let assert_whole_tab_owner = |cx: &mut TestAppContext, expected_owner: &str| {
+        let snap = core.windows.snapshot();
+        store.update(cx, |store, cx| {
+            store.set_window_entries(snap.clone(), cx);
+        });
+        cx.run_until_parked();
+        for subject in [&leaf_subject, &drawer_subject] {
+            let other = if expected_owner == "win-1" {
+                "win-2"
+            } else {
+                "win-1"
+            };
+            assert!(
+                !is_secondary_for(&snap, expected_owner, subject).secondary,
+                "{expected_owner} must own {subject:?}; snapshot={snap:?}"
+            );
+            let sec = is_secondary_for(&snap, other, subject);
+            assert!(
+                sec.secondary && sec.primary_label.as_deref() == Some(expected_owner),
+                "{other} must see {expected_owner} as owner for {subject:?}; snapshot={snap:?}"
+            );
+        }
+        let owner_is_w1 = expected_owner == "win-1";
+        win_1
+            .read_with(cx, |root, _| {
+                assert_eq!(
+                    root.tab_any_secondary(root.tabs.active().unwrap())
+                        .is_some(),
+                    !owner_is_w1
+                );
+            })
+            .unwrap();
+        win_2
+            .read_with(cx, |root, _| {
+                assert_eq!(
+                    root.tab_any_secondary(root.tabs.active().unwrap())
+                        .is_some(),
+                    owner_is_w1
+                );
+            })
+            .unwrap();
+    };
+
+    assert_whole_tab_owner(&mut cx, "win-1");
+
+    // 1. Focusing W1 runs sync_window_activation + mark_active_tab_viewed (node_mark_viewed):
+    //    must keep BOTH leaf and drawer subjects owned by W1, never splitting ownership to W2,
+    //    while only marking the focused leaf session viewed!
+    win_1
+        .update(&mut cx, |root, window, cx| {
+            window.activate_window();
+            root.sync_window_activation(window, cx);
+            root.mark_active_tab_viewed(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_whole_tab_owner(&mut cx, "win-1");
+    let snap = core.windows.snapshot();
+    let w1_entry = snap.iter().find(|e| e.label == "win-1").unwrap();
+    assert_eq!(
+        w1_entry.viewed_session_id.as_deref(),
+        Some("chat-leaf-1563"),
+        "only the focused leaf session should be marked read"
+    );
+
+    // 2. Focusing W2 (blur W1, activate W2) must not steal OR split ownership.
+    win_2
+        .update(&mut cx, |root, window, cx| {
+            window.activate_window();
+            root.sync_window_activation(window, cx);
+            root.mark_active_tab_viewed(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_whole_tab_owner(&mut cx, "win-1");
+
+    // 3. Re-focusing W1 again keeps the whole tab intact on W1.
+    win_1
+        .update(&mut cx, |root, window, cx| {
+            window.activate_window();
+            root.sync_window_activation(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_whole_tab_owner(&mut cx, "win-1");
+
+    // 4. Explicit handoff from W2 transfers BOTH leaf and drawer atomically to W2,
+    //    and subsequent focus/blur keeps W2 as whole-tab owner.
+    win_2
+        .update(&mut cx, |root, window, cx| {
+            root.take_control_active_tab(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_whole_tab_owner(&mut cx, "win-2");
+
+    win_1
+        .update(&mut cx, |root, window, cx| {
+            window.activate_window();
+            root.sync_window_activation(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_whole_tab_owner(&mut cx, "win-2");
 }
 
 #[test]

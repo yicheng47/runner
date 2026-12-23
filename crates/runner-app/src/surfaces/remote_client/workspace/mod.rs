@@ -43,6 +43,11 @@ pub(super) fn terminal_label(terminal: &TerminalMirror) -> TerminalLabel {
     )
 }
 
+pub(super) struct PendingRemoteAttach {
+    pub(super) token: Arc<()>,
+    pub(super) transport: Arc<transport::RemoteTransport>,
+}
+
 pub(super) struct RemotePane {
     _lifetime: transport::AttachmentLifetime,
     pub(super) transport: Arc<transport::RemoteTransport>,
@@ -52,6 +57,7 @@ pub(super) struct RemotePane {
     pub(super) auto_taken_epoch: u64,
     pub(in crate::surfaces::remote_client) control_failed: bool,
     pub(super) auto_taken: bool,
+    pub(super) was_secondary: bool,
 }
 
 pub(crate) struct RemoteWindow {
@@ -99,6 +105,7 @@ pub(crate) struct RemoteWindow {
     pub(super) activate_shell_focus: Option<crate::surfaces::front_page::actions::ShellFocus>,
     pub(crate) reopen_sessions: HashSet<String>,
     pub(in crate::surfaces::remote_client) opened_tabs: HashSet<String>,
+    pub(in crate::surfaces::remote_client) opened_missions: HashSet<String>,
     pub(in crate::surfaces::remote_client) take_sessions: HashSet<String>,
     pub(crate) activate_tab: Option<String>,
     pub(crate) activate_mission: Option<String>,
@@ -108,6 +115,8 @@ pub(crate) struct RemoteWindow {
     pub(crate) form_generation: u64,
     pub(super) terminals: HashMap<String, RemotePane>,
     pub(super) secondaries: HashSet<String>,
+    pub(super) mission_secondary: bool,
+    pub(super) mission_primary_label: Option<String>,
     pub(super) reported_subjects: Vec<runner_core::protocol::window::Subject>,
     pub(crate) window_handle: gpui::AnyWindowHandle,
     pub(crate) dropped_terminal_focuses: Vec<FocusHandle>,
@@ -115,8 +124,10 @@ pub(crate) struct RemoteWindow {
     terminal_epoch: u64,
     pair_epoch: u64,
     attachment_generation: u64,
-    pending: HashMap<String, Arc<()>>,
-    sizes: HashMap<String, runner_app::terminal_resize::TerminalGridSize>,
+    pub(super) pending: HashMap<String, PendingRemoteAttach>,
+    pub(super) pending_takes:
+        HashMap<String, Option<runner_app::terminal_resize::TerminalGridSize>>,
+    pub(super) sizes: HashMap<String, runner_app::terminal_resize::TerminalGridSize>,
     errors: HashSet<String>,
     connected: Arc<AtomicBool>,
     pub(super) connection: Connection,
@@ -142,9 +153,21 @@ impl RemoteWindow {
                 self.terminals.get(id).is_some_and(|pane| {
                     matches!(
                         pane.attachment.terminal.control().controller,
-                        TerminalController::Browser { .. }
+                        TerminalController::Browser { .. } | TerminalController::HostDesktop
                     )
                 })
+            })
+        })
+    }
+
+    pub(super) fn mission_held_elsewhere(&self, session_ids: &[String]) -> bool {
+        use runner_core::protocol::terminal::TerminalController;
+        session_ids.iter().any(|id| {
+            self.terminals.get(id).is_some_and(|pane| {
+                matches!(
+                    pane.attachment.terminal.control().controller,
+                    TerminalController::Browser { .. } | TerminalController::HostDesktop
+                )
             })
         })
     }
@@ -164,6 +187,12 @@ impl RemoteWindow {
                     })
                 })
         });
+        let active_mission = match self.active.as_ref() {
+            Some(Item::Mission(mission_id)) => Some(mission_id.as_str()),
+            _ => None,
+        };
+        self.opened_missions
+            .retain(|mission_id| active_mission == Some(mission_id.as_str()));
     }
 
     fn visible_sessions(&self, _overview: &Overview, cx: &App) -> Vec<String> {
@@ -186,12 +215,12 @@ impl RemoteWindow {
         }
     }
 
-    /// Running chats in open tabs keep their attachment while hidden and
-    /// connected, so switching back needs no attach, take or host resize, and
-    /// keep their recovery marker until they reattach. A hidden pane is not
-    /// drawn, so it sends no viewport or size.
-    fn open_sessions(&self, overview: &Overview) -> HashSet<String> {
-        self.layouts
+    /// Running chats in open tabs and the active mission keep their attachment
+    /// while hidden and connected, so switching back (or switching mission
+    /// members / visiting Feed) preserves group control and needs no re-attach.
+    fn open_sessions(&self, overview: &Overview, cx: &App) -> HashSet<String> {
+        let mut sessions: HashSet<String> = self
+            .layouts
             .values()
             .flat_map(PaneLayout::all_session_ids)
             .filter(|id| {
@@ -202,7 +231,24 @@ impl RemoteWindow {
                     )
                 })
             })
-            .collect()
+            .collect();
+        if matches!(self.active, Some(Item::Mission(_))) {
+            for id in self
+                .mission_workspace
+                .read(cx)
+                .remote_all_control_sessions(cx)
+            {
+                if overview.sessions.get(&id).is_some_and(|session| {
+                    !matches!(
+                        session.status.status.effective(),
+                        Status::Stopped | Status::Error
+                    )
+                }) {
+                    sessions.insert(id);
+                }
+            }
+        }
+        sessions
     }
 }
 
@@ -409,6 +455,7 @@ impl RemoteClient {
             }
             remote.terminals.clear();
             remote.pending.clear();
+            remote.pending_takes.clear();
             remote.recovery.clear();
             remote.attachment_generation = remote.attachment_generation.wrapping_add(1);
             remote.errors.clear();
@@ -549,6 +596,7 @@ impl RemoteClient {
             activate_shell_focus: None,
             reopen_sessions: HashSet::new(),
             opened_tabs: HashSet::new(),
+            opened_missions: HashSet::new(),
             take_sessions: HashSet::new(),
             activate_tab: None,
             activate_mission: None,
@@ -557,6 +605,8 @@ impl RemoteClient {
             form_generation: 0,
             terminals: HashMap::new(),
             secondaries: HashSet::new(),
+            mission_secondary: false,
+            mission_primary_label: None,
             reported_subjects: Vec::new(),
             window_handle: window.window_handle(),
             dropped_terminal_focuses: Vec::new(),
@@ -565,6 +615,7 @@ impl RemoteClient {
             pair_epoch,
             attachment_generation: 0,
             pending: HashMap::new(),
+            pending_takes: HashMap::new(),
             sizes: HashMap::new(),
             errors: HashSet::new(),
             connected: Arc::new(AtomicBool::new(false)),
@@ -665,25 +716,45 @@ impl RemoteClient {
         let Some(remote) = self.workspace.as_ref() else {
             return Vec::new();
         };
-        let Some(Item::Tab(tab_id)) = remote.active.as_ref() else {
-            return Vec::new();
-        };
-        let Some(layout) = remote.layouts.get(tab_id) else {
-            return Vec::new();
-        };
         let computer = remote.computer.id.clone();
-        layout
-            .root
-            .leaves()
-            .into_iter()
-            .filter_map(|leaf| leaf.session_id.clone())
-            .map(
-                |session| runner_core::protocol::window::Subject::RemoteChat {
-                    computer: computer.clone(),
-                    session,
-                },
-            )
-            .collect()
+        match remote.active.as_ref() {
+            Some(Item::Tab(tab_id)) => remote
+                .layouts
+                .get(tab_id)
+                .map(|layout| {
+                    layout
+                        .all_session_ids()
+                        .into_iter()
+                        .map(
+                            |session| runner_core::protocol::window::Subject::RemoteChat {
+                                computer: computer.clone(),
+                                session,
+                            },
+                        )
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Some(Item::Mission(mission_id)) => {
+                vec![runner_core::protocol::window::Subject::RemoteMission {
+                    computer,
+                    mission: mission_id.clone(),
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn active_remote_mission_subject(
+        &self,
+    ) -> Option<runner_core::protocol::window::Subject> {
+        let remote = self.workspace.as_ref()?;
+        let Some(Item::Mission(mission_id)) = remote.active.as_ref() else {
+            return None;
+        };
+        Some(runner_core::protocol::window::Subject::RemoteMission {
+            computer: remote.computer.id.clone(),
+            mission: mission_id.clone(),
+        })
     }
 
     pub(crate) fn set_secondaries(&mut self, secondaries: HashSet<String>) {
@@ -693,6 +764,233 @@ impl RemoteClient {
             }
             remote.secondaries = secondaries;
         }
+    }
+
+    pub(crate) fn set_mission_secondary(
+        &mut self,
+        secondary: bool,
+        primary_label: Option<String>,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        if let Some(remote) = self.workspace.as_mut() {
+            remote.mission_secondary = secondary;
+            remote.mission_primary_label = primary_label.clone();
+            let workspace = remote.mission_workspace.clone();
+            workspace.update(cx, |ws, cx| {
+                ws.set_remote_secondary(secondary, primary_label, cx)
+            });
+        }
+    }
+
+    pub(crate) fn sync_transport_passiveness(&mut self, cx: &mut Context<NativeRoot>) {
+        let Some(remote) = self.workspace.as_mut() else {
+            return;
+        };
+        let active_tab_ids: HashSet<String> = match remote.active.as_ref() {
+            Some(Item::Tab(tab_id)) => remote
+                .layouts
+                .get(tab_id)
+                .map(|layout| layout.all_session_ids().into_iter().collect())
+                .unwrap_or_default(),
+            _ => HashSet::new(),
+        };
+        let active_tab_secondary = active_tab_ids
+            .iter()
+            .any(|id| remote.secondaries.contains(id));
+        let active_mission_ids: HashSet<String> = if matches!(remote.active, Some(Item::Mission(_)))
+        {
+            remote
+                .mission_workspace
+                .read(cx)
+                .remote_all_control_sessions(cx)
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mut promoted = Vec::new();
+        for (id, pane) in &mut remote.terminals {
+            // Only sessions in the currently active, owned tab or mission may write;
+            // retained hidden tabs/missions remain passive so navigating away from a
+            // duplicate never promotes or resizes the primary window's terminal.
+            let (is_active, is_secondary) = if active_tab_ids.contains(id) {
+                (
+                    true,
+                    active_tab_secondary || remote.secondaries.contains(id),
+                )
+            } else if active_mission_ids.contains(id) {
+                (true, remote.mission_secondary)
+            } else {
+                (false, pane.was_secondary)
+            };
+            let passive = !is_active || is_secondary;
+            let was_secondary = pane.was_secondary;
+            pane.was_secondary = is_secondary;
+            let _ = pane.transport.set_passive(passive);
+            if is_active && !is_secondary && was_secondary {
+                pane.auto_taken = false;
+                promoted.push(id.clone());
+            }
+            if passive {
+                pane.attachment.terminal_input.update(cx, |input, _| {
+                    input.cancel_composition();
+                });
+            }
+        }
+        for (id, pending) in &remote.pending {
+            let (is_active, is_secondary) = if active_tab_ids.contains(id) {
+                (
+                    true,
+                    active_tab_secondary || remote.secondaries.contains(id),
+                )
+            } else if active_mission_ids.contains(id) {
+                (true, remote.mission_secondary)
+            } else {
+                (false, true)
+            };
+            let passive = !is_active || is_secondary;
+            let _ = pending.transport.set_passive(passive);
+            if passive {
+                remote.pending_takes.remove(id);
+            }
+        }
+        // A promoted window that inherits Desktop control from the closed/demoted
+        // primary immediately pushes its own measured grid geometry so the host
+        // refits without waiting for another resize event.
+        if remote.connection == Connection::Connected {
+            for id in promoted {
+                let fallback = remote.sizes.get(&id).copied();
+                if let Some(pane) = remote.terminals.get(&id) {
+                    if !pane.transport.is_passive() && pane.attachment.terminal.control().desktop()
+                    {
+                        if let Some(size) = pane
+                            .attachment
+                            .terminal_interaction
+                            .read(cx)
+                            .pane_size
+                            .or(fallback)
+                        {
+                            pane.attachment.terminal.resize(
+                                size.cols,
+                                size.rows,
+                                size.cell_width,
+                                size.cell_height,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn single_pane_control_meta(
+        &self,
+        session_id: &str,
+        cx: &App,
+    ) -> Option<crate::terminal::control::ControlBarMeta> {
+        let remote = self.workspace.as_ref()?;
+        let pane = remote.terminals.get(session_id)?;
+        let (cols, rows) = pane.attachment.terminal.size();
+        let pane_size = pane
+            .attachment
+            .terminal_interaction
+            .read(cx)
+            .pane_size
+            .or_else(|| remote.sizes.get(session_id).copied());
+        Some(crate::terminal::control::ControlBarMeta::SinglePane {
+            cols,
+            rows,
+            pane_cols: pane_size.map(|size| size.cols),
+            pane_rows: pane_size.map(|size| size.rows),
+        })
+    }
+
+    pub(crate) fn tab_control_bar_kind(
+        &self,
+        layout: &PaneLayout,
+        is_secondary: bool,
+        cx: &App,
+    ) -> Option<crate::terminal::control::ControlBarKind> {
+        let remote = self.workspace.as_ref()?;
+        let overview = state(&self.app_store, cx)
+            .read(cx)
+            .overviews
+            .get(&remote.computer.id)
+            .cloned()?;
+        let running_ids = layout
+            .all_session_ids()
+            .into_iter()
+            .filter(|id| {
+                overview.sessions.get(id).is_some_and(|session| {
+                    !matches!(
+                        session.status.status.effective(),
+                        Status::Stopped | Status::Error
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        self.remote_group_control_bar_kind(&running_ids, is_secondary)
+    }
+
+    pub(crate) fn mission_control_bar_kind(
+        &self,
+        running_ids: &[String],
+        is_secondary: bool,
+        _cx: &App,
+    ) -> Option<crate::terminal::control::ControlBarKind> {
+        self.remote_group_control_bar_kind(running_ids, is_secondary)
+    }
+
+    fn remote_group_control_bar_kind(
+        &self,
+        running_ids: &[String],
+        is_secondary: bool,
+    ) -> Option<crate::terminal::control::ControlBarKind> {
+        use crate::terminal::control::ControlBarKind;
+        use runner_core::protocol::terminal::TerminalController;
+
+        let remote = self.workspace.as_ref()?;
+        if running_ids.is_empty() {
+            return None;
+        }
+        let attached = running_ids
+            .iter()
+            .filter_map(|id| remote.terminals.get(id))
+            .collect::<Vec<_>>();
+        if matches!(
+            remote.connection,
+            Connection::Reconnecting | Connection::Paused | Connection::Offline
+        ) && !attached.is_empty()
+        {
+            let (name, host_desktop) = attached
+                .iter()
+                .find_map(
+                    |pane| match &pane.attachment.terminal.control().controller {
+                        TerminalController::Browser { name, .. } => Some((name.clone(), false)),
+                        TerminalController::HostDesktop => {
+                            Some((remote.computer.name.clone(), true))
+                        }
+                        _ => None,
+                    },
+                )
+                .unwrap_or_else(|| (remote.computer.name.clone(), true));
+            return Some(ControlBarKind::Offline { name, host_desktop });
+        }
+        if let Some((name, host_desktop)) =
+            attached.iter().find_map(
+                |pane| match &pane.attachment.terminal.control().controller {
+                    TerminalController::HostDesktop => Some((remote.computer.name.clone(), true)),
+                    TerminalController::Browser { name, .. } => Some((name.clone(), false)),
+                    TerminalController::Desktop | TerminalController::None => None,
+                },
+            )
+        {
+            return Some(ControlBarKind::Remote { name, host_desktop });
+        }
+        if is_secondary {
+            return Some(ControlBarKind::LocalDuplicate);
+        }
+        None
     }
 
     pub(crate) fn update_reported_subjects(

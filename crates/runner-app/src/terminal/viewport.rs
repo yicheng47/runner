@@ -135,6 +135,8 @@ impl Element for TerminalViewportElement {
                         || old.interactive != new.interactive
                         || old.scrollable != new.scrollable
                         || old.resize_owner != new.resize_owner
+                        || old.passive_framing != new.passive_framing
+                        || old.show_margin_tag != new.show_margin_tag
                         || old.style != new.style
                         || old.find != new.find
                         || link_root_changed

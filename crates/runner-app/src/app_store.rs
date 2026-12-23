@@ -1290,7 +1290,10 @@ impl AppStore {
         // of is_secondary_for can change which window may attach a terminal.
         if self.window_entries.len() != entries.len()
             || self.window_entries.iter().zip(&entries).any(|(a, b)| {
-                a.label != b.label || a.subjects != b.subjects || a.focused_at != b.focused_at
+                a.label != b.label
+                    || a.subjects != b.subjects
+                    || a.owned_subjects != b.owned_subjects
+                    || a.focused_at != b.focused_at
             })
         {
             self.revisions.window_ownership = self.revisions.window_ownership.wrapping_add(1);
@@ -1308,6 +1311,7 @@ impl AppStore {
                 .window_coordinator
                 .should_exclude_from_snapshot(&entry.label)
         });
+        self.window_coordinator.apply_pending_claims(&mut entries);
         self.window_entries_epoch = self.window_entries_epoch.wrapping_add(1);
         self.replace_window_entries(entries);
         self.revisions.activity = self.revisions.activity.wrapping_add(1);

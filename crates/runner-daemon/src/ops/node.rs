@@ -150,9 +150,9 @@ pub fn node_mission_layout_set(state: &AppCore, node_id: &str, layout: String) -
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mission_id = node
         .ref_id
-        .as_deref()
+        .clone()
         .ok_or_else(|| Error::msg(format!("mission node {node_id} has no mission")))?;
-    let project_id = repo::mission::get(&tx, mission_id)?
+    let project_id = repo::mission::get(&tx, &mission_id)?
         .ok_or_else(|| Error::msg(format!("mission not found: {mission_id}")))?
         .project_id;
     for session_id in repo::node::session_ids_from_layout(&layout) {
@@ -163,7 +163,9 @@ pub fn node_mission_layout_set(state: &AppCore, node_id: &str, layout: String) -
     let row = repo::node::get(&tx, node_id)?.ok_or_else(|| Error::msg("node disappeared"))?;
     tx.commit()?;
     drop(conn);
-    state.sessions.note_control_layout_changed();
+    state
+        .sessions
+        .reconcile_mission_control(&mission_id, &state.db)?;
     emit_layout_changed(state);
     emit_unlinked(state, unlinked);
     Ok(row)

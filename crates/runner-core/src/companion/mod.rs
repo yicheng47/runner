@@ -14,6 +14,7 @@ pub use status::*;
 
 pub const VERSION: u32 = 1;
 pub const TERMINAL_RESUME_FEATURE: &str = "terminalResume";
+pub const TERMINAL_OBSERVE_FEATURE: &str = "terminalObserve";
 pub const CREWLESS_MISSION_START_FEATURE: &str = "crewlessMissionStart";
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 pub const TERMINAL_CHUNK_SIZE: usize = 32 * 1024;

@@ -66,7 +66,6 @@ impl NativeRoot {
 
     fn clear_chat_secondaries(&mut self) {
         self.chat_secondaries.clear();
-        self.dismissed_duplicate_chats.clear();
         self.remote_client.set_secondaries(HashSet::new());
     }
 
@@ -260,6 +259,8 @@ impl NativeRoot {
                 self.report_current_subjects(cx);
             }
             self.refresh_chat_secondaries(cx);
+            self.refresh_remote_mission_secondary(cx);
+            self.remote_client.sync_transport_passiveness(cx);
             self.remote_client.attach_remote_panes(cx);
             self.remote_client.reconcile_auto_take(cx);
         }
@@ -315,6 +316,41 @@ impl NativeRoot {
         }
         self.sync_remote_state(cx);
         self.mark_remote_sessions_viewed_if_unobstructed(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn take_control_active_remote_group(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.remote_client.is_active() {
+            return;
+        }
+        let subjects = self.current_subjects();
+        let any_local_secondary = subjects.iter().any(|subject| {
+            runner_core::protocol::window::is_secondary_for(
+                &self.app_store.read(cx).window_entries,
+                &self.window_label,
+                subject,
+            )
+            .secondary
+        });
+        if any_local_secondary {
+            self.take_local_window_control(subjects, cx);
+            self.refresh_chat_secondaries(cx);
+            self.refresh_remote_mission_secondary(cx);
+        }
+        self.remote_client.sync_transport_passiveness(cx);
+        if self.remote_client.remote_mission_workspace().is_some() {
+            self.remote_client.take_remote_mission_control(window, cx);
+            if let Some(workspace) = self.remote_client.remote_mission_workspace() {
+                workspace.update(cx, |ws, cx| ws.focus_active_mission_terminal(window, cx));
+            }
+        } else {
+            self.remote_client.take_remote_tab_control(window, cx);
+            self.focus_active_terminal(window, cx);
+        }
         cx.notify();
     }
 

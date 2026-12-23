@@ -78,7 +78,7 @@ You can also link or unlink missions manually by dragging a mission onto an agen
 
 ## Use another window
 
-Press **⇧⌘N** / **Ctrl+Shift+N** to open another window. Only one window drives a given terminal at a time; if you open a chat or mission already active in another window, Runner shows an **Open in another window** overlay so you can focus or move it here cleanly.
+Press **⇧⌘N** / **Ctrl+Shift+N** to open another window. Only one window owns a terminal's keyboard input and PTY size at a time; if you open a local or remote chat, split tab, or mission already active in another window, the second window renders a live read-only mirror with an inline control bar (**Controlled in another window · Read-only**) offering **Focus window** and **Take control**. Merely focusing the second window never steals control; you can still scroll, select and copy text, open links, and search inside the mirror, click **Focus window** to jump to the owning window, or click **Take control** (or press **Enter**) to move control of the whole tab or mission here. Closing, hiding, or navigating away from the owning window automatically promotes the surviving window.
 
 Close a window with **⇧⌘W** / **Alt+F4** to save its layout without quitting Runner while other windows or macOS remain open. Quitting Runner (**⌘Q** on macOS, or closing the last window on Windows and Linux) follows **Settings → General → When Runner quits**. Configure desktop alerts for chats, missions, and usage limits in **Settings → Notifications**; clicking a notification jumps straight to the chat or mission that needs you.
 

@@ -602,6 +602,7 @@ async fn a_started_terminal_attaches_with_take_at_the_client_size_and_revocation
             cell_width: 0,
             cell_height: 0,
             take_control: true,
+            passive: false,
         })
         .await
         .unwrap();
@@ -1021,6 +1022,7 @@ async fn large_feed_pages_and_incremental_pushes_keep_the_shared_terminal_route_
             cell_width: 0,
             cell_height: 0,
             take_control: true,
+            passive: false,
         })
         .await
         .unwrap();
@@ -1903,6 +1905,7 @@ async fn claim_control_uses_if_free_and_never_steals_when_host_or_other_browser_
             cell_width: 0,
             cell_height: 0,
             take_control: true,
+            passive: false,
         })
         .await
         .unwrap();
@@ -2000,6 +2003,7 @@ async fn claim_control_uses_if_free_and_never_steals_when_host_or_other_browser_
                 cell_width: 0,
                 cell_height: 0,
                 take_control: false,
+                passive: false,
             })
             .await
             .unwrap();
@@ -2018,10 +2022,7 @@ async fn claim_control_uses_if_free_and_never_steals_when_host_or_other_browser_
                 );
                 assert_eq!(
                     attachment.snapshot.controller,
-                    TerminalController::Browser {
-                        channel: 0,
-                        name: "Host desktop".into(),
-                    }
+                    TerminalController::HostDesktop
                 );
             }
             "browser" => {
@@ -2237,6 +2238,7 @@ async fn remote_terminal_attach_viewport_take_control_and_claim_carry_cell_size(
             cell_width: 18,
             cell_height: 36,
             take_control: true,
+            passive: false,
         })
         .await
         .unwrap();
@@ -2371,6 +2373,7 @@ async fn remote_terminal_attach_viewport_take_control_and_claim_carry_cell_size(
             cell_width: 0,
             cell_height: 0,
             take_control: false,
+            passive: false,
         })
         .await
         .unwrap();
@@ -2935,6 +2938,7 @@ async fn two_client_handoff_through_server_socket_and_mirror_recovers_size_witho
         cell_width: 0,
         cell_height: 0,
         take_control: true,
+        passive: false,
     };
     let address_b = config_b.address();
     let transport_b = IpcRemoteMirrorTransport::new(ipc_b.clone(), config_b);
@@ -3033,6 +3037,7 @@ async fn two_client_handoff_through_server_socket_and_mirror_recovers_size_witho
                 cell_width: 0,
                 cell_height: 0,
                 take_control: true,
+                passive: false,
             })
             .await
             .unwrap();

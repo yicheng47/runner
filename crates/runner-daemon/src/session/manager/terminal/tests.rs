@@ -4056,3 +4056,276 @@ fn kitty_silent_stream_is_ordered_packed_and_unfenced() {
     assert_eq!(bytes.as_slice(), b"\x1b[?2026h\x1b[H\x1b[?2026lEND");
     core.sessions.discard_unlisted_terminal(id);
 }
+
+#[test]
+fn mission_members_and_drawer_shells_share_one_control_group() {
+    use runner_core::companion::Controller;
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let mission_node = {
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO crews (id, name, created_at, updated_at)
+             VALUES ('c-grp', 'Crew', '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO missions (id, crew_id, title, status, started_at)
+             VALUES ('m-grp', 'c-grp', 'Mission', 'running', '2026-07-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        for id in ["m-coder", "m-reviewer"] {
+            conn.execute(
+                "INSERT INTO sessions (id, mission_id, status, agent_runtime, agent_command)
+                 VALUES (?1, 'm-grp', 'running', 'codex', 'codex')",
+                [id],
+            )
+            .unwrap();
+        }
+        for id in ["m-drawer-1", "m-drawer-2"] {
+            conn.execute(
+                "INSERT INTO sessions (id, status, agent_runtime, agent_command)
+                 VALUES (?1, 'running', 'shell', '/bin/zsh')",
+                [id],
+            )
+            .unwrap();
+        }
+        let node = crate::repo::node::ensure_mission_node(&conn, "m-grp", None).unwrap();
+        crate::repo::node::set_layout(
+            &conn,
+            &node.id,
+            r#"{"drawer":{"open":true,"height":280,"shells":["m-drawer-1"],"active":0}}"#,
+        )
+        .unwrap();
+        node
+    };
+    for id in ["m-coder", "m-reviewer", "m-drawer-1"] {
+        core.sessions
+            .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
+            .unwrap();
+    }
+
+    // Taking one mission member takes every member and drawer shell in the mission.
+    core.sessions
+        .browser_attached("m-coder", 1, 7, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_attached("m-reviewer", 2, 7, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_resize(
+            "m-coder", 7, "MacBook", 100, 32, 0, 0, true, false, &core.db,
+        )
+        .unwrap();
+    for id in ["m-coder", "m-reviewer", "m-drawer-1"] {
+        assert_eq!(core.sessions.browser_controller(id, 7), Controller::You);
+    }
+
+    // Adding a second drawer shell via node_mission_layout_set reconciles it to the mission's controller.
+    core.sessions
+        .prepare_unlisted_terminal("m-drawer-2", (90, 20), &core.db, &events)
+        .unwrap();
+    crate::ops::node::node_mission_layout_set(
+        &core,
+        &mission_node.id,
+        r#"{"drawer":{"open":true,"height":280,"shells":["m-drawer-1","m-drawer-2"],"active":1}}"#
+            .into(),
+    )
+    .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("m-drawer-2", 7),
+        Controller::You
+    );
+
+    // Detaching one member while another remains attached preserves mission control.
+    core.sessions
+        .browser_detached("m-coder", 1, 7, true, &core.db)
+        .unwrap();
+    for id in ["m-coder", "m-reviewer", "m-drawer-1", "m-drawer-2"] {
+        assert_eq!(core.sessions.browser_controller(id, 7), Controller::You);
+    }
+
+    // Detaching the final stream releases the entire mission (members + drawer shells) to None.
+    core.sessions
+        .browser_detached("m-reviewer", 2, 7, true, &core.db)
+        .unwrap();
+    for id in ["m-coder", "m-reviewer", "m-drawer-1", "m-drawer-2"] {
+        assert_eq!(core.sessions.browser_controller(id, 7), Controller::None);
+    }
+
+    // Reclaim transfers the entire mission back to Desktop and resizes each pane cleanly.
+    assert!(core
+        .sessions
+        .reclaim_terminal_if_free("m-coder", 110, 36, 0, 0, &core.db)
+        .unwrap());
+    assert!(core
+        .sessions
+        .reclaim_terminal_if_free("m-drawer-1", 110, 16, 0, 0, &core.db)
+        .unwrap());
+    for id in ["m-coder", "m-reviewer", "m-drawer-1", "m-drawer-2"] {
+        assert_eq!(core.sessions.browser_controller(id, 7), Controller::Desktop);
+    }
+    assert_eq!(
+        core.sessions.terminal_model("m-coder").unwrap().size(),
+        (110, 36)
+    );
+    assert_eq!(
+        core.sessions.terminal_model("m-drawer-1").unwrap().size(),
+        (110, 16)
+    );
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
+fn reclaim_terminal_if_free_handles_both_orders_of_remote_reconnect_race() {
+    use runner_core::companion::Controller;
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    for id in ["race-left", "race-right"] {
+        core.sessions
+            .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
+            .unwrap();
+    }
+    crate::repo::node::create_tab(
+        &core.db.get().unwrap(),
+        None,
+        "Split",
+        0,
+        &serde_json::json!({"slots": ["race-left", "race-right"]}).to_string(),
+    )
+    .unwrap();
+
+    // Remote takes control, then leaves (Controller::None).
+    core.sessions
+        .browser_attached("race-left", 1, 5, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_resize("race-left", 5, "Phone", 72, 26, 0, 0, true, false, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_detached("race-left", 1, 5, true, &core.db)
+        .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("race-left", 5),
+        Controller::None
+    );
+
+    // Order 1: remote reconnects with IfFree BEFORE host auto-reclaim arrives.
+    core.sessions
+        .browser_attached("race-left", 2, 6, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_resize(
+            "race-left",
+            6,
+            "Phone",
+            74,
+            28,
+            0,
+            0,
+            false,
+            false,
+            &core.db,
+        )
+        .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("race-left", 6),
+        Controller::You
+    );
+    assert_eq!(
+        core.sessions.browser_controller("race-right", 6),
+        Controller::You
+    );
+
+    // Stale host auto-reclaim must fail (Ok(false)) and never evict or resize the remote.
+    assert!(!core
+        .sessions
+        .reclaim_terminal_if_free("race-left", 120, 40, 0, 0, &core.db)
+        .unwrap());
+    assert_eq!(
+        core.sessions.browser_controller("race-left", 6),
+        Controller::You
+    );
+    assert_eq!(
+        core.sessions.browser_controller("race-right", 6),
+        Controller::You
+    );
+    assert_eq!(
+        core.sessions.terminal_model("race-left").unwrap().size(),
+        (74, 28)
+    );
+
+    // Explicit take_back still overrides the active remote.
+    core.sessions
+        .take_back_terminal("race-left", 120, 40, 0, 0, &core.db)
+        .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("race-left", 6),
+        Controller::Desktop
+    );
+    assert_eq!(
+        core.sessions.terminal_model("race-left").unwrap().size(),
+        (120, 40)
+    );
+
+    // Order 2: remote takes and leaves again; host auto-reclaim wins FIRST, then remote IfFree arrives.
+    core.sessions
+        .browser_resize("race-left", 6, "Phone", 74, 28, 0, 0, true, false, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_detached("race-left", 2, 6, true, &core.db)
+        .unwrap();
+    assert!(core
+        .sessions
+        .reclaim_terminal_if_free("race-left", 118, 38, 0, 0, &core.db)
+        .unwrap());
+    assert!(core
+        .sessions
+        .reclaim_terminal_if_free("race-right", 96, 38, 0, 0, &core.db)
+        .unwrap());
+    assert_eq!(
+        core.sessions.browser_controller("race-left", 6),
+        Controller::Desktop
+    );
+    assert_eq!(
+        core.sessions.browser_controller("race-right", 6),
+        Controller::Desktop
+    );
+    assert_eq!(
+        core.sessions.terminal_model("race-left").unwrap().size(),
+        (118, 38)
+    );
+    assert_eq!(
+        core.sessions.terminal_model("race-right").unwrap().size(),
+        (96, 38)
+    );
+
+    // Late IfFree attach from remote must not steal Desktop control or alter geometry.
+    core.sessions
+        .browser_resize(
+            "race-left",
+            7,
+            "Phone",
+            70,
+            24,
+            0,
+            0,
+            false,
+            false,
+            &core.db,
+        )
+        .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("race-left", 7),
+        Controller::Desktop
+    );
+    assert_eq!(
+        core.sessions.terminal_model("race-left").unwrap().size(),
+        (118, 38)
+    );
+    core.sessions.drain_terminal_workers();
+}

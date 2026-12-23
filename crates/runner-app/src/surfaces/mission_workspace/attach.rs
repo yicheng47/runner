@@ -162,12 +162,11 @@ impl MissionWorkspace {
                         let active = this.is_active(cx);
                         this.sync_mission_subject_ownership(active, window, cx);
                         this.mark_active_session_viewed(window, cx);
-                        if active && !this.secondary {
+                        if active {
                             if let Err(error) = this.ensure_mission_terminals_attached(window, cx) {
                                 this.report_error(error.to_string(), cx);
                             }
-                        }
-                        if active {
+                            this.reclaim_mission_if_free(window, cx);
                             this.focus_active_mission_terminal(window, cx);
                         }
                         crate::notifications::view_changed(cx);
@@ -394,7 +393,6 @@ impl MissionWorkspace {
     pub(super) fn unattached_ready_mission_session_ids(&self, cx: &App) -> Vec<String> {
         #[cfg(test)]
         crate::render_counts::count_render("scan:mission", cx);
-        let secondary = self.secondary_state(cx).secondary;
         let store = self.app_store.read(cx);
         let mut ready = Vec::new();
         for session in &self.sessions {
@@ -406,9 +404,6 @@ impl MissionWorkspace {
             let Some(mirror) = store.bridge.session(&session.session.id) else {
                 continue;
             };
-            if secondary && mirror.control().desktop() {
-                continue;
-            }
             if !self.open_tabs.contains(&session.session.id) && mirror.control().desktop() {
                 continue;
             }
@@ -432,9 +427,6 @@ impl MissionWorkspace {
             let Some(mirror) = store.bridge.session(session_id) else {
                 continue;
             };
-            if secondary && mirror.control().desktop() {
-                continue;
-            }
             if self
                 .attached
                 .get(session_id)
@@ -570,16 +562,6 @@ impl MissionWorkspace {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if self.presentation.is_remote() {
-            return Ok(());
-        }
-        if self.secondary_state(cx).secondary
-            && self
-                .app_store
-                .read(cx)
-                .bridge
-                .session(session_id)
-                .is_none_or(|terminal| terminal.control().desktop())
-        {
             return Ok(());
         }
         if let Some(existing) = self.attached.get(session_id) {
@@ -730,13 +712,11 @@ impl MissionWorkspace {
         let became_primary = self.secondary && !secondary;
         if secondary != self.secondary || resumed {
             self.secondary = secondary;
-            self.duplicate_dismissed = false;
             self.primary_label = primary;
             if secondary {
                 self.last_grid_hint = None;
-                self.attached.clear();
-                window.focus(&self.root_focus, cx);
-            } else if let Err(error) = self.ensure_mission_terminals_attached(window, cx) {
+            }
+            if let Err(error) = self.ensure_mission_terminals_attached(window, cx) {
                 self.report_error(error.to_string(), cx);
             }
             cx.notify();
@@ -752,6 +732,7 @@ impl MissionWorkspace {
             }
             self.resync_mission_events(cx);
             self.schedule_mission_grid_hint(window, cx);
+            self.reclaim_mission_if_free(window, cx);
             self.focus_active_mission_terminal(window, cx);
         }
     }
@@ -839,11 +820,13 @@ impl MissionWorkspace {
             window.focus(&self.root_focus, cx);
             return;
         };
-        if self.mission_terminal_interactive(session_id, cx) {
-            if let Some(chat) = self.attached.get(session_id) {
-                chat.terminal_focus.focus(window, cx);
-                return;
-            }
+        if let Some(chat) = self
+            .attached
+            .get(session_id)
+            .filter(|_| self.terminal_status(session_id, cx) == Some(SessionStatus::Running))
+        {
+            chat.terminal_focus.focus(window, cx);
+            return;
         }
         window.focus(&self.root_focus, cx);
     }
@@ -858,11 +841,13 @@ impl MissionWorkspace {
             self.defer_remote_terminal_focus(session_id.to_owned(), true, window, cx);
             return;
         }
-        if self.mission_terminal_interactive(session_id, cx) {
-            if let Some(chat) = self.attached.get(session_id) {
-                chat.terminal_focus.focus(window, cx);
-                return;
-            }
+        if let Some(chat) = self
+            .attached
+            .get(session_id)
+            .filter(|_| self.terminal_status(session_id, cx) == Some(SessionStatus::Running))
+        {
+            chat.terminal_focus.focus(window, cx);
+            return;
         }
         self.drawer_focus.focus(window, cx);
     }

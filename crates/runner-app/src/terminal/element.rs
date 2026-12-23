@@ -13,16 +13,17 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    fill, outline, point, px, relative, AnyTooltip, AnyView, App, Bounds, ContentMask, Context,
-    CursorStyle, DispatchPhase, Element, Entity, EntityId, FocusHandle, Font, FontFallbacks,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, LineLayout,
-    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Task, TextAlign,
-    TextRun, UnderlineStyle, Window,
+    fill, linear_color_stop, linear_gradient, outline, point, px, relative, AnyTooltip, AnyView,
+    App, Bounds, ContentMask, Context, CursorStyle, DispatchPhase, Element, Entity, EntityId,
+    FocusHandle, Font, FontFallbacks, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, LayoutId, LineLayout, MouseButton as GpuiMouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine,
+    SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun, UnderlineStyle, Window,
 };
 
 use runner_app::terminal_ime::{TerminalInput, TerminalInputHandler};
@@ -97,6 +98,7 @@ enum DragKind {
         moved: bool,
     },
     Local {
+        selection_id: u64,
         initial: TerminalHit,
         alt_click: bool,
         moved: bool,
@@ -163,8 +165,31 @@ type HoverSignature = (
     Option<WslLinkContext>,
 );
 
+static NEXT_SELECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PassiveFramingSnapshot {
+    pub(crate) active: bool,
+    pub(crate) smaller_cols: bool,
+    pub(crate) smaller_rows: bool,
+    pub(crate) larger_cols: bool,
+    pub(crate) larger_rows: bool,
+    pub(crate) grid_bounds: Bounds<Pixels>,
+    pub(crate) pane_bounds: Bounds<Pixels>,
+    pub(crate) hatch_rects: Vec<Bounds<Pixels>>,
+    pub(crate) inner_edges: Vec<Bounds<Pixels>>,
+    pub(crate) right_fade: Option<Bounds<Pixels>>,
+    pub(crate) bottom_fade: Option<Bounds<Pixels>>,
+    pub(crate) fade_rgb: Rgb,
+    pub(crate) margin_tag: Option<String>,
+    pub(crate) cursor_painted: bool,
+}
+
 pub(crate) struct TerminalInteraction {
     session: Arc<TerminalMirror>,
+    selection_id: u64,
+    last_interactive: Option<bool>,
     pub(crate) pane_size: Option<TerminalGridSize>,
     remote_zero_cell: RemoteZeroCellState,
     scroll_accumulator: f32,
@@ -185,10 +210,13 @@ pub(crate) struct TerminalInteraction {
     link_tooltip: Option<LinkTooltip>,
     blink: CursorBlink,
     graphics_registration: Option<(Arc<TextureStore>, u64, EntityId)>,
+    #[cfg(test)]
+    last_passive_framing: Option<PassiveFramingSnapshot>,
 }
 
 impl Drop for TerminalInteraction {
     fn drop(&mut self) {
+        self.session.clear_selection_for(self.selection_id);
         if let Some((store, mirror_id, entity_id)) = self.graphics_registration.take() {
             store.unregister_pane(mirror_id, entity_id);
         }
@@ -199,6 +227,8 @@ impl TerminalInteraction {
     pub(crate) fn new(session: Arc<TerminalMirror>) -> Self {
         Self {
             session,
+            selection_id: NEXT_SELECTION_ID.fetch_add(1, Ordering::Relaxed),
+            last_interactive: None,
             pane_size: None,
             remote_zero_cell: RemoteZeroCellState::default(),
             scroll_accumulator: 0.,
@@ -219,7 +249,36 @@ impl TerminalInteraction {
             link_tooltip: None,
             blink: CursorBlink::default(),
             graphics_registration: None,
+            #[cfg(test)]
+            last_passive_framing: None,
         }
+    }
+
+    pub(crate) fn active_selection_id(&self) -> u64 {
+        if self.last_interactive != Some(false) && self.session.primary_selection_owner().is_none()
+        {
+            0
+        } else {
+            self.selection_id
+        }
+    }
+
+    fn sync_interactive_selection(&mut self, interactive: bool) -> u64 {
+        let current_owner = self.session.primary_selection_owner();
+        let needs_sync = self.last_interactive != Some(interactive)
+            || (interactive && current_owner != Some(self.selection_id))
+            || (!interactive && current_owner == Some(self.selection_id));
+        if needs_sync {
+            self.session
+                .sync_pane_selection_owner(self.selection_id, interactive);
+        }
+        self.last_interactive = Some(interactive);
+        self.selection_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn passive_framing_snapshot(&self) -> Option<PassiveFramingSnapshot> {
+        self.last_passive_framing.clone()
     }
 
     /// Whether this frame draws the cursor.
@@ -449,19 +508,7 @@ impl TerminalInteraction {
         let modifiers_changed =
             self.hover_modifiers.replace(modifier_signature) != Some(modifier_signature);
         self.link_modifier_held = link_modifier(modifiers);
-        if !interactive {
-            self.hover_signature = None;
-            self.hovered_link_signature = None;
-            self.hover_lookup_task = None;
-            self.hover_tooltip_task = None;
-            self.hover_tooltip_ready = false;
-            self.hover_since = None;
-            let had_link = self.hovered_link.take().is_some();
-            if had_link {
-                self.hover_link_generation = self.hover_link_generation.wrapping_add(1);
-            }
-            return had_link || modifiers_changed;
-        }
+        let _ = interactive;
 
         let point = hit_test(&self.session, geometry, position).point;
         let activity = self.session.output_activity();
@@ -601,7 +648,7 @@ impl TerminalInteraction {
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
 
-        if interactive && button == MouseButton::Left && link_modifier(event.modifiers) {
+        if button == MouseButton::Left && link_modifier(event.modifiers) {
             // Never run synchronous UNC `std::fs::metadata` on the GPUI foreground
             // thread: WSL links resolve asynchronously via `refresh_hovered_link` (#988 MF-3).
             let link = if Self::is_wsl_link_context(link_context) {
@@ -655,11 +702,14 @@ impl TerminalInteraction {
             return;
         }
 
+        let selection_id = self.sync_interactive_selection(interactive);
         match button {
             MouseButton::Left => {
                 let column_select = if event.modifiers.shift {
-                    let column_select = self.session.selection_type() == Some(SelectionType::Block);
-                    self.session.update_selection(hit.point, hit.side);
+                    let column_select =
+                        self.session.selection_type_for(selection_id) == Some(SelectionType::Block);
+                    self.session
+                        .update_selection_for(selection_id, hit.point, hit.side);
                     column_select
                 } else {
                     let ty = match event.click_count {
@@ -668,13 +718,15 @@ impl TerminalInteraction {
                         _ if event.modifiers.alt => SelectionType::Block,
                         _ => SelectionType::Simple,
                     };
-                    self.session.start_selection(ty, hit.point, hit.side);
+                    self.session
+                        .start_selection_for(selection_id, ty, hit.point, hit.side);
                     ty == SelectionType::Block
                 };
                 self.drag = Some(DragState {
                     generation,
                     button,
                     kind: DragKind::Local {
+                        selection_id,
                         initial: hit,
                         alt_click: event.modifiers.alt && interactive,
                         moved: false,
@@ -689,11 +741,15 @@ impl TerminalInteraction {
                 self.spawn_autoscroll(generation, cx);
             }
             MouseButton::Right => {
-                if !self.session.selection_contains(hit.point)
+                if !self.session.selection_contains_for(selection_id, hit.point)
                     && !self.session.cell_is_whitespace(hit.point)
                 {
-                    self.session
-                        .start_selection(SelectionType::Semantic, hit.point, hit.side);
+                    self.session.start_selection_for(
+                        selection_id,
+                        SelectionType::Semantic,
+                        hit.point,
+                        hit.side,
+                    );
                 }
             }
             MouseButton::Middle => {}
@@ -745,6 +801,7 @@ impl TerminalInteraction {
                 *last = current;
             }
             DragKind::Local {
+                selection_id,
                 initial,
                 moved,
                 column_select,
@@ -760,7 +817,8 @@ impl TerminalInteraction {
                 drag.endpoint_column = hit.point.column.0;
                 drag.endpoint_side = hit.side;
                 drag.rows = usize::from(geometry.grid.rows);
-                self.session.update_selection(hit.point, hit.side);
+                self.session
+                    .update_selection_for(*selection_id, hit.point, hit.side);
             }
         }
         self.drag = Some(drag);
@@ -825,7 +883,7 @@ impl TerminalInteraction {
                 target,
                 moved: false,
                 ..
-            } if interactive && link_modifier(event.modifiers) => {
+            } if link_modifier(event.modifiers) => {
                 if Self::is_wsl_link_context(link_context) {
                     if self
                         .current_hover_link_at(hit.point, link_context)
@@ -881,6 +939,7 @@ impl TerminalInteraction {
                 }
             }
             DragKind::Local {
+                selection_id,
                 alt_click: true,
                 moved: false,
                 started_at,
@@ -889,16 +948,16 @@ impl TerminalInteraction {
                 && started_at.elapsed() <= Duration::from_millis(500)
                 && self
                     .session
-                    .selection_text()
+                    .selection_text_for(selection_id)
                     .is_none_or(|selection| selection.chars().count() <= 1) =>
             {
-                self.session.clear_selection();
+                self.session.clear_selection_for(selection_id);
                 self.session
                     .move_cursor_to_viewport(hit.viewport_column, hit.viewport_row);
             }
-            DragKind::Local { .. } => {
+            DragKind::Local { selection_id, .. } => {
                 if copy_on_select {
-                    if let Some(text) = self.session.selection_text() {
+                    if let Some(text) = self.session.selection_text_for(selection_id) {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                     }
                 }
@@ -925,7 +984,10 @@ impl TerminalInteraction {
         let Some(drag) = self.drag.as_mut() else {
             return false;
         };
-        if drag.generation != generation || !matches!(drag.kind, DragKind::Local { .. }) {
+        let DragKind::Local { selection_id, .. } = drag.kind else {
+            return false;
+        };
+        if drag.generation != generation {
             return false;
         }
         if drag.autoscroll == 0 {
@@ -943,7 +1005,8 @@ impl TerminalInteraction {
             display_offset,
             ViewportPoint::new(row, Column(drag.endpoint_column)),
         );
-        self.session.update_selection(point, drag.endpoint_side);
+        self.session
+            .update_selection_for(selection_id, point, drag.endpoint_side);
         true
     }
 }
@@ -1353,6 +1416,8 @@ pub struct TerminalElement {
     pub(super) interactive: bool,
     pub(super) scrollable: bool,
     pub(super) resize_owner: bool,
+    pub(super) passive_framing: bool,
+    pub(super) show_margin_tag: bool,
     pub(super) style: TerminalStyle,
     pub(super) find: Option<Entity<super::TerminalFind>>,
     pub(super) file_links: Option<FileLinkRoute>,
@@ -1393,6 +1458,8 @@ impl TerminalElement {
             interactive,
             scrollable: false,
             resize_owner,
+            passive_framing: false,
+            show_margin_tag: false,
             style,
             find: None,
             file_links: None,
@@ -1401,6 +1468,16 @@ impl TerminalElement {
 
     pub fn scrollable(mut self, scrollable: bool) -> Self {
         self.scrollable = scrollable;
+        self
+    }
+
+    pub fn passive_framing(mut self, passive_framing: bool) -> Self {
+        self.passive_framing = passive_framing;
+        self
+    }
+
+    pub fn show_margin_tag(mut self, show_margin_tag: bool) -> Self {
+        self.show_margin_tag = show_margin_tag;
         self
     }
 
@@ -1832,6 +1909,23 @@ fn paint_single_cell_layout(
     }
 }
 
+struct PassiveMarginTag {
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    clip_bounds: Bounds<Pixels>,
+    line: ShapedLine,
+}
+
+#[derive(Default)]
+struct PassiveFraming {
+    clip_to_bounds: bool,
+    hatch_rects: Vec<Bounds<Pixels>>,
+    inner_edges: Vec<Bounds<Pixels>>,
+    right_fade: Option<Bounds<Pixels>>,
+    bottom_fade: Option<Bounds<Pixels>>,
+    margin_tag: Option<PassiveMarginTag>,
+}
+
 pub struct GridPrepaint {
     pane_background: Rgb,
     screen_lineage: u64,
@@ -1853,6 +1947,7 @@ pub struct GridPrepaint {
     cursor_text: Option<SingleCellText>,
     cursor_cell: Option<Bounds<Pixels>>,
     marked_text: Option<MarkedText>,
+    passive_framing: PassiveFraming,
     grid: DeviceGrid,
     mode: TermMode,
     hovered_link: Option<TerminalLink>,
@@ -1913,7 +2008,7 @@ impl Element for TerminalElement {
         let raw_line_height = self.style.raw_line_height();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        if !self.session.control().desktop() {
+        if !self.interactive || !self.session.control().desktop() {
             self.input.update(cx, |input, _| {
                 input.cancel_composition();
             });
@@ -2007,6 +2102,7 @@ impl Element for TerminalElement {
                     cursor_text: None,
                     cursor_cell: None,
                     marked_text: None,
+                    passive_framing: PassiveFraming::default(),
                     grid,
                     mode: TermMode::NONE,
                     hovered_link: None,
@@ -2015,6 +2111,9 @@ impl Element for TerminalElement {
                 };
             }
         }
+        let selection_id = self.interaction.update(cx, |interaction, _| {
+            interaction.sync_interactive_selection(self.interactive)
+        });
         let snapshot = self.session.viewport_snapshot();
         let (cols, rows) = (snapshot.cols() as u16, snapshot.rows() as u16);
         let grid = DeviceGrid::from_bounds(
@@ -2260,13 +2359,20 @@ impl Element for TerminalElement {
                 (Some(marked), Some(shift))
             })
             .unwrap_or((None, None));
+        let is_primary_selection_owner = snapshot.primary_selection_owner() == Some(selection_id)
+            || (self.interactive && snapshot.primary_selection_owner().is_none());
+        let pane_selection = (!is_primary_selection_owner)
+            .then(|| snapshot.pane_selection(selection_id))
+            .flatten();
         // Gate block-cursor span isolation on focus + block shape (independent
         // of blink phase) so ligatures never flicker on blink ticks. While IME
         // preedit is active, paint() draws the marked text instead of the
         // cursor, so keep trailing cells unisolated.
-        let focused_block_cursor_point =
-            (focused && renderable_cursor.shape == CursorShape::Block && marked_text.is_none())
-                .then_some(renderable_cursor.point);
+        let focused_block_cursor_point = (self.interactive
+            && focused
+            && renderable_cursor.shape == CursorShape::Block
+            && marked_text.is_none())
+        .then_some(renderable_cursor.point);
 
         for cell in view.visible_cells() {
             let (row, col) = (cell.viewport_row, cell.viewport_col);
@@ -2295,7 +2401,12 @@ impl Element for TerminalElement {
             } else {
                 0
             };
-            if cell.selected && !flags.contains(Flags::WIDE_CHAR_SPACER) {
+            let cell_selected = if is_primary_selection_owner {
+                cell.selected
+            } else {
+                pane_selection.is_some_and(|range| range.contains(cell.point))
+            };
+            if cell_selected && !flags.contains(Flags::WIDE_CHAR_SPACER) {
                 push_selection_cell(&mut selection_spans, row, col, cell_cols, x_offset_dp);
             }
 
@@ -2652,13 +2763,17 @@ impl Element for TerminalElement {
         if let Some(vp) = cursor_vp {
             let bounds = grid.cell_bounds(vp.line, vp.column.0, cursor_cols);
             cursor_cell = Some(bounds);
-            if renderable_cursor.shape != CursorShape::Hidden {
+            if self.interactive && renderable_cursor.shape != CursorShape::Hidden {
                 cursor = Some((bounds, renderable_cursor.shape));
                 cursor_blinks = renderable_cursor.blinking;
                 cursor_point = renderable_cursor.point;
             }
         }
-        let blinking = cursor_blinks && cursor.is_some() && focused && window.is_window_active();
+        let blinking = self.interactive
+            && cursor_blinks
+            && cursor.is_some()
+            && focused
+            && window.is_window_active();
         let restart = (
             self.session.output_activity().last_seq,
             self.session.typed_count(),
@@ -2669,6 +2784,167 @@ impl Element for TerminalElement {
         }) {
             cursor = None;
         }
+
+        let passive_framing = if self.passive_framing {
+            let pane_cols = measured.map(|size| size.cols);
+            let pane_rows = measured.map(|size| size.rows);
+            let smaller_cols = pane_cols.is_some_and(|pane_cols| cols < pane_cols);
+            let smaller_rows = pane_rows.is_some_and(|pane_rows| rows < pane_rows);
+            let larger_cols = pane_cols.is_some_and(|pane_cols| cols > pane_cols);
+            let larger_rows = pane_rows.is_some_and(|pane_rows| rows > pane_rows);
+            let grid_right = grid
+                .dp_to_px(grid.col_x_dp(cols as usize))
+                .min(bounds.right());
+            let grid_bottom = grid
+                .dp_to_px(grid.row_y_dp(rows as usize))
+                .min(bounds.bottom());
+            let border_w = px(1.);
+            let mut hatch_rects = Vec::new();
+            let mut inner_edges = Vec::new();
+            let right_margin_rect = (smaller_cols && grid_right < bounds.right()).then(|| {
+                let bottom = if smaller_rows {
+                    grid_bottom
+                } else {
+                    bounds.bottom()
+                };
+                Bounds::from_corners(
+                    point(grid_right, bounds.top()),
+                    point(bounds.right(), bottom),
+                )
+            });
+            let bottom_margin_rect = (smaller_rows && grid_bottom < bounds.bottom()).then(|| {
+                Bounds::from_corners(
+                    point(bounds.left(), grid_bottom),
+                    point(bounds.right(), bounds.bottom()),
+                )
+            });
+            if let Some(rect) = right_margin_rect {
+                hatch_rects.push(rect);
+                let edge_bottom = if smaller_rows {
+                    (grid_bottom + border_w).min(bounds.bottom())
+                } else {
+                    bounds.bottom()
+                };
+                inner_edges.push(Bounds::from_corners(
+                    point(grid_right, bounds.top()),
+                    point((grid_right + border_w).min(bounds.right()), edge_bottom),
+                ));
+            }
+            if let Some(rect) = bottom_margin_rect {
+                hatch_rects.push(rect);
+                let edge_right = if smaller_cols {
+                    grid_right
+                } else {
+                    bounds.right()
+                };
+                inner_edges.push(Bounds::from_corners(
+                    point(bounds.left(), grid_bottom),
+                    point(edge_right, (grid_bottom + border_w).min(bounds.bottom())),
+                ));
+            }
+            let right_fade = larger_cols.then(|| {
+                let fade_w = px(72. * self.style.app_zoom).min(bounds.size.width);
+                Bounds::from_corners(
+                    point(bounds.right() - fade_w, bounds.top()),
+                    point(bounds.right(), bounds.bottom()),
+                )
+            });
+            let bottom_fade = larger_rows.then(|| {
+                let fade_h = px(32. * self.style.app_zoom).min(bounds.size.height);
+                Bounds::from_corners(
+                    point(bounds.left(), bounds.bottom() - fade_h),
+                    point(bounds.right(), bounds.bottom()),
+                )
+            });
+            let margin_tag_text = (self.show_margin_tag && (smaller_cols || smaller_rows))
+                .then(|| format!("{cols}×{rows}"));
+            let margin_tag = margin_tag_text.as_ref().and_then(|label| {
+                let tag_font_size = px((10.5 * self.style.app_zoom).max(8.));
+                let tag_line_height = px((14. * self.style.app_zoom).max(10.));
+                let pad = px(8. * self.style.app_zoom);
+                let line = window.text_system().shape_line(
+                    SharedString::from(label.clone()),
+                    tag_font_size,
+                    &[TextRun {
+                        len: label.len(),
+                        font: base_font.clone(),
+                        color: theme::muted(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }],
+                    None,
+                );
+                if let Some(rect) = right_margin_rect {
+                    let avail_w = rect.size.width - border_w - pad * 2.;
+                    let avail_h = rect.size.height - pad * 2.;
+                    if avail_w >= line.width && avail_h >= tag_line_height {
+                        return Some(PassiveMarginTag {
+                            origin: point(rect.left() + border_w + pad, rect.top() + pad),
+                            line_height: tag_line_height,
+                            clip_bounds: rect,
+                            line,
+                        });
+                    }
+                }
+                if let Some(rect) = bottom_margin_rect {
+                    let avail_w = rect.size.width - pad * 2.;
+                    let avail_h = rect.size.height - border_w - pad * 2.;
+                    if avail_w >= line.width && avail_h >= tag_line_height {
+                        return Some(PassiveMarginTag {
+                            origin: point(rect.left() + pad, rect.top() + border_w + pad),
+                            line_height: tag_line_height,
+                            clip_bounds: rect,
+                            line,
+                        });
+                    }
+                }
+                None
+            });
+            #[cfg(test)]
+            {
+                let grid_bounds = Bounds::from_corners(
+                    bounds.origin,
+                    point(
+                        grid.dp_to_px(grid.col_x_dp(cols as usize)),
+                        grid.dp_to_px(grid.row_y_dp(rows as usize)),
+                    ),
+                );
+                let snapshot = PassiveFramingSnapshot {
+                    active: true,
+                    smaller_cols,
+                    smaller_rows,
+                    larger_cols,
+                    larger_rows,
+                    grid_bounds,
+                    pane_bounds: bounds,
+                    hatch_rects: hatch_rects.clone(),
+                    inner_edges: inner_edges.clone(),
+                    right_fade,
+                    bottom_fade,
+                    fade_rgb: marked_background,
+                    margin_tag: margin_tag.as_ref().and(margin_tag_text),
+                    cursor_painted: cursor.is_some(),
+                };
+                self.interaction.update(cx, |interaction, _| {
+                    interaction.last_passive_framing = Some(snapshot);
+                });
+            }
+            PassiveFraming {
+                clip_to_bounds: larger_cols || larger_rows,
+                hatch_rects,
+                inner_edges,
+                right_fade,
+                bottom_fade,
+                margin_tag,
+            }
+        } else {
+            #[cfg(test)]
+            self.interaction.update(cx, |interaction, _| {
+                interaction.last_passive_framing = None;
+            });
+            PassiveFraming::default()
+        };
 
         let ascii_spans: Vec<AsciiSpan> = ascii_span_builders
             .into_iter()
@@ -2780,6 +3056,7 @@ impl Element for TerminalElement {
             cursor_text,
             cursor_cell,
             marked_text,
+            passive_framing,
             grid,
             mode,
             hovered_link,
@@ -2813,108 +3090,132 @@ impl Element for TerminalElement {
             + prepaint.image_bands[1].len()
             + prepaint.image_bands[2].len();
         let mut paint_outcomes: Vec<PaintOutcome> = Vec::with_capacity(total_images);
-        paint_band(
-            0,
-            &prepaint.image_bands[0],
-            bounds,
-            window,
-            #[cfg(test)]
-            &prepaint.texture_store,
-            #[cfg(any(test, feature = "test-support"))]
-            cx,
-            &mut paint_outcomes,
-        );
-        for (quad_bounds, color) in &prepaint.backgrounds {
-            window.paint_quad(fill(*quad_bounds, *color));
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        if !prepaint.backgrounds.is_empty() {
-            super::graphics::record_paint_event(super::graphics::PaintEvent::CellBackgrounds, cx);
-        }
-        let highlight = theme::find_highlight();
-        let radius = px(2. * self.style.app_zoom);
-        for quad_bounds in &prepaint.find_matches {
-            window.paint_quad(fill(*quad_bounds, highlight.tint).corner_radii(radius));
-        }
-        for quad_bounds in &prepaint.find_current {
-            window.paint_quad(fill(*quad_bounds, highlight.current).corner_radii(radius));
-            window.paint_quad(
-                outline(
-                    quad_bounds.dilate(px(self.style.app_zoom)),
-                    highlight.outline,
-                    Default::default(),
-                )
-                .border_widths(px(self.style.app_zoom))
-                .corner_radii(radius + px(self.style.app_zoom)),
-            );
-        }
-        let selection_color = to_hsla(self.style.palette.selection, 1.);
-        for quad_bounds in &prepaint.selections {
-            window.paint_quad(fill(*quad_bounds, selection_color));
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        if !prepaint.selections.is_empty() {
-            super::graphics::record_paint_event(super::graphics::PaintEvent::Selections, cx);
-        }
-        paint_band(
-            1,
-            &prepaint.image_bands[1],
-            bounds,
-            window,
-            #[cfg(test)]
-            &prepaint.texture_store,
-            #[cfg(any(test, feature = "test-support"))]
-            cx,
-            &mut paint_outcomes,
-        );
-        for cell in &prepaint.procedural {
-            cell.paint(window);
-        }
-        let has_text = !prepaint.ascii_spans.is_empty()
-            || !prepaint.non_ascii_cells.is_empty()
-            || !prepaint.underlines.is_empty()
-            || !prepaint.strikethroughs.is_empty();
-        if has_text {
-            #[cfg(test)]
-            crate::render_counts::record_painted_text(
-                self.session.session_id(),
-                prepaint.ascii_spans.iter().map(|span| span.text.as_str()),
-                cx,
-            );
-            window.paint_layer(|window| {
-                for span in &prepaint.ascii_spans {
-                    paint_ascii_span(span, grid, font_size, window);
+        let paint_grid_content =
+            |window: &mut Window,
+             #[cfg(any(test, feature = "test-support"))] cx: &mut App,
+             #[cfg(not(any(test, feature = "test-support")))] _cx: &mut App,
+             paint_outcomes: &mut Vec<PaintOutcome>| {
+                paint_band(
+                    0,
+                    &prepaint.image_bands[0],
+                    bounds,
+                    window,
+                    #[cfg(test)]
+                    &prepaint.texture_store,
+                    #[cfg(any(test, feature = "test-support"))]
+                    cx,
+                    paint_outcomes,
+                );
+                for (quad_bounds, color) in &prepaint.backgrounds {
+                    window.paint_quad(fill(*quad_bounds, *color));
                 }
-                for cell in &prepaint.non_ascii_cells {
-                    paint_single_cell_layout(cell, grid, font_size, window);
-                }
-                for underline in &prepaint.underlines {
-                    window.paint_underline(underline.origin, underline.width, &underline.style);
-                }
-                for strikethrough in &prepaint.strikethroughs {
-                    window.paint_strikethrough(
-                        strikethrough.origin,
-                        strikethrough.width,
-                        &strikethrough.style,
+                #[cfg(any(test, feature = "test-support"))]
+                if !prepaint.backgrounds.is_empty() {
+                    super::graphics::record_paint_event(
+                        super::graphics::PaintEvent::CellBackgrounds,
+                        cx,
                     );
                 }
+                let highlight = theme::find_highlight();
+                let radius = px(2. * self.style.app_zoom);
+                for quad_bounds in &prepaint.find_matches {
+                    window.paint_quad(fill(*quad_bounds, highlight.tint).corner_radii(radius));
+                }
+                for quad_bounds in &prepaint.find_current {
+                    window.paint_quad(fill(*quad_bounds, highlight.current).corner_radii(radius));
+                    window.paint_quad(
+                        outline(
+                            quad_bounds.dilate(px(self.style.app_zoom)),
+                            highlight.outline,
+                            Default::default(),
+                        )
+                        .border_widths(px(self.style.app_zoom))
+                        .corner_radii(radius + px(self.style.app_zoom)),
+                    );
+                }
+                let selection_color = to_hsla(self.style.palette.selection, 1.);
+                for quad_bounds in &prepaint.selections {
+                    window.paint_quad(fill(*quad_bounds, selection_color));
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                if !prepaint.selections.is_empty() {
+                    super::graphics::record_paint_event(
+                        super::graphics::PaintEvent::Selections,
+                        cx,
+                    );
+                }
+                paint_band(
+                    1,
+                    &prepaint.image_bands[1],
+                    bounds,
+                    window,
+                    #[cfg(test)]
+                    &prepaint.texture_store,
+                    #[cfg(any(test, feature = "test-support"))]
+                    cx,
+                    paint_outcomes,
+                );
+                for cell in &prepaint.procedural {
+                    cell.paint(window);
+                }
+                let has_text = !prepaint.ascii_spans.is_empty()
+                    || !prepaint.non_ascii_cells.is_empty()
+                    || !prepaint.underlines.is_empty()
+                    || !prepaint.strikethroughs.is_empty();
+                if has_text {
+                    #[cfg(test)]
+                    crate::render_counts::record_painted_text(
+                        self.session.session_id(),
+                        prepaint.ascii_spans.iter().map(|span| span.text.as_str()),
+                        cx,
+                    );
+                    window.paint_layer(|window| {
+                        for span in &prepaint.ascii_spans {
+                            paint_ascii_span(span, grid, font_size, window);
+                        }
+                        for cell in &prepaint.non_ascii_cells {
+                            paint_single_cell_layout(cell, grid, font_size, window);
+                        }
+                        for underline in &prepaint.underlines {
+                            window.paint_underline(
+                                underline.origin,
+                                underline.width,
+                                &underline.style,
+                            );
+                        }
+                        for strikethrough in &prepaint.strikethroughs {
+                            window.paint_strikethrough(
+                                strikethrough.origin,
+                                strikethrough.width,
+                                &strikethrough.style,
+                            );
+                        }
+                    });
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                if has_text || !prepaint.procedural.is_empty() {
+                    super::graphics::record_paint_event(super::graphics::PaintEvent::Text, cx);
+                }
+                paint_band(
+                    2,
+                    &prepaint.image_bands[2],
+                    bounds,
+                    window,
+                    #[cfg(test)]
+                    &prepaint.texture_store,
+                    #[cfg(any(test, feature = "test-support"))]
+                    cx,
+                    paint_outcomes,
+                );
+            };
+        if prepaint.passive_framing.clip_to_bounds {
+            let clip = window.content_mask().bounds.intersect(&bounds);
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                paint_grid_content(window, cx, &mut paint_outcomes);
             });
+        } else {
+            paint_grid_content(window, cx, &mut paint_outcomes);
         }
-        #[cfg(any(test, feature = "test-support"))]
-        if has_text || !prepaint.procedural.is_empty() {
-            super::graphics::record_paint_event(super::graphics::PaintEvent::Text, cx);
-        }
-        paint_band(
-            2,
-            &prepaint.image_bands[2],
-            bounds,
-            window,
-            #[cfg(test)]
-            &prepaint.texture_store,
-            #[cfg(any(test, feature = "test-support"))]
-            cx,
-            &mut paint_outcomes,
-        );
         let painted_images = paint_outcomes.iter().any(|outcome| outcome.ok);
         let pane_key = (window.window_handle(), self.interaction.entity_id());
         let prepaint_guard = prepaint.prepaint_guard.take().unwrap_or_else(|| {
@@ -2990,14 +3291,125 @@ impl Element for TerminalElement {
                 CursorShape::Hidden => {}
             }
         }
-        let input_bounds = prepaint
-            .cursor_cell
-            .unwrap_or_else(|| grid.cell_bounds(0, 0, 1));
-        window.handle_input(
-            &self.focus_handle,
-            TerminalInputHandler::new(input_bounds, self.input.clone()),
-            cx,
-        );
+        let framing = &prepaint.passive_framing;
+        if !framing.hatch_rects.is_empty() {
+            let bg_rgb = [
+                prepaint.pane_background.r,
+                prepaint.pane_background.g,
+                prepaint.pane_background.b,
+            ];
+            let hatch_color = theme::terminal_hatch_line(bg_rgb);
+            let edge_color = theme::terminal_grid_edge(bg_rgb);
+            let step = (12. * self.style.app_zoom).max(4.);
+            let stroke_w = px((1. * self.style.app_zoom).max(1.));
+            for &rect in &framing.hatch_rects {
+                let clip = window.content_mask().bounds.intersect(&rect);
+                if clip.size.width <= px(0.) || clip.size.height <= px(0.) {
+                    continue;
+                }
+                let min_d =
+                    f32::from(rect.left() - bounds.left()) + f32::from(rect.top() - bounds.top());
+                let max_d = f32::from(rect.right() - bounds.left())
+                    + f32::from(rect.bottom() - bounds.top());
+                let first = (min_d / step).floor() as i32;
+                let last = (max_d / step).ceil() as i32;
+                let mut builder = PathBuilder::stroke(stroke_w);
+                for k in first..=last {
+                    let d = px(k as f32 * step);
+                    let y0 = bounds.top() + d - (rect.left() - bounds.left());
+                    let y1 = bounds.top() + d - (rect.right() - bounds.left());
+                    builder.move_to(point(rect.left(), y0));
+                    builder.line_to(point(rect.right(), y1));
+                }
+                if let Ok(path) = builder.build() {
+                    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                        window.paint_path(path, hatch_color);
+                    });
+                }
+            }
+            for &edge in &framing.inner_edges {
+                window.paint_quad(fill(edge, edge_color));
+            }
+            if let Some(tag) = &framing.margin_tag {
+                let clip = window.content_mask().bounds.intersect(&tag.clip_bounds);
+                window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                    let _ = tag.line.paint(
+                        tag.origin,
+                        tag.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+            }
+        }
+        if framing.right_fade.is_some() || framing.bottom_fade.is_some() {
+            let fade_clip = window.content_mask().bounds.intersect(&bounds);
+            let bg0 = to_hsla(prepaint.pane_background, 0.);
+            let bg80 = to_hsla(prepaint.pane_background, 0.8);
+            let bg100 = to_hsla(prepaint.pane_background, 1.);
+            window.with_content_mask(Some(ContentMask { bounds: fade_clip }), |window| {
+                if let Some(fade) = framing.right_fade {
+                    let mid_x = fade.left() + fade.size.width * 0.65;
+                    let seg1 = Bounds::from_corners(fade.origin, point(mid_x, fade.bottom()));
+                    let seg2 = Bounds::from_corners(
+                        point(mid_x, fade.top()),
+                        point(fade.right(), fade.bottom()),
+                    );
+                    window.paint_quad(fill(
+                        seg1,
+                        linear_gradient(
+                            90.,
+                            linear_color_stop(bg0, 0.),
+                            linear_color_stop(bg80, 1.),
+                        ),
+                    ));
+                    window.paint_quad(fill(
+                        seg2,
+                        linear_gradient(
+                            90.,
+                            linear_color_stop(bg80, 0.),
+                            linear_color_stop(bg100, 1.),
+                        ),
+                    ));
+                }
+                if let Some(fade) = framing.bottom_fade {
+                    let mid_y = fade.top() + fade.size.height * 0.65;
+                    let seg1 = Bounds::from_corners(fade.origin, point(fade.right(), mid_y));
+                    let seg2 = Bounds::from_corners(
+                        point(fade.left(), mid_y),
+                        point(fade.right(), fade.bottom()),
+                    );
+                    window.paint_quad(fill(
+                        seg1,
+                        linear_gradient(
+                            180.,
+                            linear_color_stop(bg0, 0.),
+                            linear_color_stop(bg80, 1.),
+                        ),
+                    ));
+                    window.paint_quad(fill(
+                        seg2,
+                        linear_gradient(
+                            180.,
+                            linear_color_stop(bg80, 0.),
+                            linear_color_stop(bg100, 1.),
+                        ),
+                    ));
+                }
+            });
+        }
+        if self.interactive {
+            let input_bounds = prepaint
+                .cursor_cell
+                .unwrap_or_else(|| grid.cell_bounds(0, 0, 1));
+            window.handle_input(
+                &self.focus_handle,
+                TerminalInputHandler::new(input_bounds, self.input.clone()),
+                cx,
+            );
+        }
         let cursor_style = if prepaint.hovered_link.is_some() && prepaint.link_modifier_held {
             CursorStyle::PointingHand
         } else if window.modifiers().alt

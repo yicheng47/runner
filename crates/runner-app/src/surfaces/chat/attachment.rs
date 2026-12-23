@@ -40,17 +40,8 @@ impl NativeRoot {
                 self.session_entry(id, cx)
                     .is_some_and(|entry| entry.status != SessionStatus::Running)
             });
-        let owned_ids = active_ids
+        let retained_ids = active_ids
             .iter()
-            .filter(|session_id| {
-                !self.chat_secondaries.contains_key(*session_id)
-                    || self
-                        .app_store
-                        .read(cx)
-                        .bridge
-                        .session(session_id)
-                        .is_some_and(|terminal| !terminal.control().desktop())
-            })
             .cloned()
             .chain(ended_ids)
             .collect::<HashSet<_>>();
@@ -62,7 +53,7 @@ impl NativeRoot {
             }
         }
         self.attached
-            .retain(|session_id, _| owned_ids.contains(session_id));
+            .retain(|session_id, _| retained_ids.contains(session_id));
         for session_id in active_ids {
             if let Err(error) = self.ensure_attached(&layout, &session_id, window, cx) {
                 errors.push(error.to_string());
@@ -133,16 +124,6 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if self.chat_secondary_state(session_id, cx).secondary
-            && self
-                .app_store
-                .read(cx)
-                .bridge
-                .session(session_id)
-                .is_none_or(|terminal| terminal.control().desktop())
-        {
-            return Ok(());
-        }
         let Some(status) = self.session_entry(session_id, cx).map(|entry| entry.status) else {
             if self.chat_lifecycle.has_exit_code(session_id)
                 || self.chat_lifecycle.is_stopping(session_id)
@@ -311,6 +292,146 @@ impl NativeRoot {
                 .any(|chat| !chat.terminal.control().desktop())
     }
 
+    pub(crate) fn tab_any_secondary(&self, layout: &PaneLayout) -> Option<Option<String>> {
+        layout
+            .all_session_ids()
+            .into_iter()
+            .find_map(|id| self.chat_secondaries.get(&id).cloned())
+            .map(Some)
+    }
+
+    pub(crate) fn tab_control_bar_spec(
+        &self,
+        layout: &PaneLayout,
+        cx: &App,
+    ) -> Option<(crate::terminal::control::ControlBarKind, Option<String>)> {
+        use crate::terminal::control::ControlBarKind;
+
+        if self.remote_client.is_active() {
+            let primary_label = self.tab_any_secondary(layout).flatten();
+            let is_secondary = primary_label.is_some();
+            return self
+                .remote_client
+                .tab_control_bar_kind(layout, is_secondary, cx)
+                .map(|kind| {
+                    let focus = matches!(kind, ControlBarKind::LocalDuplicate)
+                        .then_some(primary_label)
+                        .flatten();
+                    (kind, focus)
+                });
+        }
+
+        let running_ids = self.control_tab_session_ids(layout, cx);
+        if running_ids.is_empty() {
+            return None;
+        }
+        let controls = running_ids
+            .iter()
+            .filter_map(|id| self.attached.get(id))
+            .map(|chat| chat.terminal.control())
+            .collect::<Vec<_>>();
+        if let Some(remote) = crate::terminal::control::remote_control_state(&controls) {
+            let kind = if remote.left {
+                ControlBarKind::RemoteLeft { name: remote.name }
+            } else {
+                ControlBarKind::Remote {
+                    name: remote.name,
+                    host_desktop: remote.host_desktop,
+                }
+            };
+            return Some((kind, None));
+        }
+        if let Some(primary_label) = self.tab_any_secondary(layout) {
+            return Some((ControlBarKind::LocalDuplicate, primary_label));
+        }
+        None
+    }
+
+    pub(crate) fn reclaim_active_tab_if_free(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.remote_client.is_local() || self.route != AppRoute::Chat {
+            return false;
+        }
+        let Some(layout) = self.tabs.active().cloned() else {
+            return false;
+        };
+        if self.tab_any_secondary(&layout).is_some() {
+            return false;
+        }
+        let running_ids = self.control_tab_session_ids(&layout, cx);
+        let chats = running_ids
+            .iter()
+            .filter_map(|id| self.attached.get(id))
+            .collect::<Vec<_>>();
+        let has_active_remote = chats.iter().any(|chat| {
+            matches!(
+                chat.terminal.control().controller,
+                runner_core::protocol::terminal::TerminalController::Browser { .. }
+                    | runner_core::protocol::terminal::TerminalController::HostDesktop
+            )
+        });
+        if has_active_remote || !crate::terminal::control::any_remote_free(chats.iter().copied()) {
+            return false;
+        }
+        crate::terminal::control::reclaim_if_free(&chats, cx)
+    }
+
+    pub(crate) fn take_control_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote_client.is_active() {
+            self.take_control_active_remote_group(window, cx);
+            return;
+        }
+        let Some(layout) = self.tabs.active().cloned() else {
+            return;
+        };
+        let was_secondary = self.tab_any_secondary(&layout).is_some();
+        if was_secondary {
+            let subjects = layout
+                .all_session_ids()
+                .into_iter()
+                .map(runner_core::protocol::window::Subject::DirectChat)
+                .collect::<Vec<_>>();
+            self.take_local_window_control(subjects, cx);
+            self.refresh_chat_secondaries(cx);
+        }
+        let running_ids = self.control_tab_session_ids(&layout, cx);
+        let chats = running_ids
+            .iter()
+            .filter_map(|id| self.attached.get(id))
+            .collect::<Vec<_>>();
+        let controls = chats
+            .iter()
+            .map(|chat| chat.terminal.control())
+            .collect::<Vec<_>>();
+        if let Some(remote) = crate::terminal::control::remote_control_state(&controls) {
+            if remote.left {
+                crate::terminal::control::reclaim_if_free(&chats, cx);
+            } else {
+                crate::terminal::control::take_back(&chats, cx);
+            }
+        } else if was_secondary {
+            let drawer_shells = layout.drawer_shells();
+            let estimated_drawer = self.estimated_drawer_terminal_size(&layout, window, cx);
+            for id in &running_ids {
+                let Some(chat) = self.attached.get(id) else {
+                    continue;
+                };
+                if let Some(size) = chat.terminal_interaction.read(cx).pane_size {
+                    chat.terminal
+                        .resize(size.cols, size.rows, size.cell_width, size.cell_height);
+                } else if drawer_shells.iter().any(|shell| shell == id) {
+                    chat.terminal.resize(
+                        estimated_drawer.0.max(20),
+                        estimated_drawer.1.max(8),
+                        0,
+                        0,
+                    );
+                }
+            }
+        }
+        self.focus_active_terminal(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn active_focused_session_id(&self) -> Option<String> {
         self.front_page_layout()
             .and_then(PaneLayout::focused_session_id)
@@ -384,7 +505,6 @@ impl NativeRoot {
             if let Some(id) = self
                 .front_page_layout()
                 .and_then(PaneLayout::focused_session_id)
-                .filter(|id| !self.chat_secondary_state(id, cx).secondary)
             {
                 if !self.remote_client.focus_remote_terminal(id, window, cx) {
                     self.chat_focus.focus(window, cx);
@@ -399,11 +519,12 @@ impl NativeRoot {
             self.chat_focus.focus(window, cx);
             return;
         };
-        if self.session_is_interactive(&session_id, cx) {
-            if let Some(chat) = self.attached.get(&session_id) {
-                chat.terminal_focus.focus(window, cx);
-                return;
-            }
+        if let Some(chat) = self.attached.get(&session_id).filter(|_| {
+            self.session_entry(&session_id, cx)
+                .is_some_and(|entry| entry.status == SessionStatus::Running)
+        }) {
+            chat.terminal_focus.focus(window, cx);
+            return;
         }
         self.chat_focus.focus(window, cx);
     }
@@ -432,6 +553,7 @@ impl NativeRoot {
         self.sync_active_project_from_active_tab(cx);
         match self.ensure_active_tab_attached(window, cx) {
             Ok(()) => {
+                self.reclaim_active_tab_if_free(cx);
                 self.chat_restore_fallback = None;
                 self.remember_active_role(cx);
                 self.sync_active_chat_detail(cx);
@@ -483,6 +605,7 @@ impl NativeRoot {
             checkpoint_window_layout_deferred(cx);
             cx.notify();
         }
+        self.reclaim_active_tab_if_free(cx);
     }
 
     pub(crate) fn focus_previous_chat_pane(
@@ -549,10 +672,10 @@ impl NativeRoot {
     ) {
         if self.remote_client.is_active() {
             self.focus_pane(pane_id, cx);
-            if !self.chat_secondary_state(session_id, cx).secondary {
-                self.remote_client
-                    .focus_remote_terminal(session_id, window, cx);
-            } else {
+            if !self
+                .remote_client
+                .focus_remote_terminal(session_id, window, cx)
+            {
                 self.chat_focus.focus(window, cx);
             }
             return;
@@ -562,12 +685,11 @@ impl NativeRoot {
         self.last_focused_role_id = self
             .session_entry(session_id, cx)
             .and_then(|entry| entry.role_id.clone());
-        if self.session_is_interactive(session_id, cx) {
-            if let Some(chat) = self.attached.get(session_id) {
-                chat.terminal_focus.focus(window, cx);
-            } else {
-                self.chat_focus.focus(window, cx);
-            }
+        if let Some(chat) = self.attached.get(session_id).filter(|_| {
+            self.session_entry(session_id, cx)
+                .is_some_and(|entry| entry.status == SessionStatus::Running)
+        }) {
+            chat.terminal_focus.focus(window, cx);
         } else {
             self.chat_focus.focus(window, cx);
         }
@@ -587,12 +709,9 @@ impl NativeRoot {
             return;
         }
 
-        if self.session_is_interactive(session_id, cx) {
-            if let Some(chat) = self.attached.get(session_id) {
-                chat.terminal_focus.focus(window, cx);
-            } else {
-                self.drawer_focus.focus(window, cx);
-            }
+        self.reclaim_active_tab_if_free(cx);
+        if let Some(chat) = self.attached.get(session_id) {
+            chat.terminal_focus.focus(window, cx);
         } else {
             self.drawer_focus.focus(window, cx);
         }
@@ -602,34 +721,24 @@ impl NativeRoot {
         &mut self,
         session_id: &str,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .attached
-            .get(session_id)
-            .is_some_and(|chat| !chat.terminal.control().desktop())
-        {
-            cx.stop_propagation();
-            if event.keystroke.key == "enter" && !event.is_held {
-                let group = self
-                    .tabs
-                    .active()
-                    .map(|layout| self.control_tab_session_ids(layout, cx))
-                    .unwrap_or_default();
-                let chats = if self
-                    .tabs
-                    .active()
-                    .is_some_and(|layout| self.tab_control_covered(layout, cx))
-                {
-                    group
-                        .iter()
-                        .filter_map(|id| self.attached.get(id))
-                        .collect::<Vec<_>>()
-                } else {
-                    self.attached.get(session_id).into_iter().collect()
-                };
-                crate::terminal::control::take_back(&chats, cx);
+        let passive = !self.session_is_interactive(session_id, cx)
+            && self
+                .tabs
+                .active()
+                .is_some_and(|layout| self.tab_control_bar_spec(layout, cx).is_some());
+        if passive {
+            if crate::terminal::control::handle_passive_tab(event, window, cx) {
+                cx.notify();
+                return;
+            }
+            if crate::terminal::control::is_passive_enter(event) {
+                cx.stop_propagation();
+                self.take_control_active_tab(window, cx);
+            } else if crate::terminal::control::is_unmodified_text_or_control_key(event) {
+                cx.stop_propagation();
             }
             return;
         }
@@ -667,10 +776,10 @@ impl NativeRoot {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let copied = self
-            .attached
-            .get(session_id)
-            .is_some_and(|chat| crate::terminal::input::copy_selection(&chat.terminal, cx));
+        let copied = self.attached.get(session_id).is_some_and(|chat| {
+            let selection_id = chat.terminal_interaction.read(cx).active_selection_id();
+            crate::terminal::input::copy_selection_for(&chat.terminal, selection_id, cx)
+        });
         if !copied {
             #[cfg(any(windows, target_os = "linux"))]
             cx.propagate();

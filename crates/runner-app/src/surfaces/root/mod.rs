@@ -283,7 +283,6 @@ pub(crate) struct NativeRoot {
     pub(crate) drawer_resizing: bool,
     pub(crate) sidebar_resizing: bool,
     pub(crate) chat_secondaries: HashMap<String, String>,
-    pub(crate) dismissed_duplicate_chats: HashSet<String>,
     pub(crate) error: Option<crate::i18n::Text>,
     pub(crate) settings_page: SettingsState,
     pub(crate) route: AppRoute,

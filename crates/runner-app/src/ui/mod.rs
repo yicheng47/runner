@@ -2,7 +2,6 @@ pub mod agent_status;
 pub mod avatar;
 pub mod button;
 pub mod copy_value_button;
-pub mod duplicate_subject_overlay;
 pub mod field;
 pub mod file_drop;
 pub mod list;
@@ -38,7 +37,6 @@ pub use button::{
     IconButtonSize, PressHandler,
 };
 pub use copy_value_button::CopyValueButton;
-pub use duplicate_subject_overlay::{DuplicateSubjectKind, DuplicateSubjectOverlay};
 pub use field::{
     effective_working_dir, working_dir_placeholder, working_dir_text_field, BrowseField, Field,
     FieldError, FieldValidation, Label, TextField, TextFieldKind, WorkingDirField,

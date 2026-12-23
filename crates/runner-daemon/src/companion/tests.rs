@@ -6708,3 +6708,206 @@ async fn stalled_survivor_bounds_worktree_preview_and_list_without_blocking_subs
         .path_lookup
         .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
 }
+
+#[tokio::test]
+async fn attach_observe_never_claims_free_terminal_or_resizes_owned_channel_1563() {
+    struct ObserveLiveCore {
+        app: Arc<crate::AppCore>,
+        resize_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl core::Core for ObserveLiveCore {
+        fn overview(&self) -> core::Result<Overview> {
+            Err(Failure(ErrorCode::Failed, "unused", None))
+        }
+        fn statuses(&self) -> core::Result<BTreeMap<String, SessionStatus>> {
+            Ok(BTreeMap::new())
+        }
+        fn subscribe(&self) -> core::Result<broadcast::Receiver<AppEvent>> {
+            Ok(self.app.events.subscribe())
+        }
+        fn attach(
+            self: Arc<Self>,
+            session: &str,
+            history: usize,
+            channel: u64,
+        ) -> core::Result<core::Attachment> {
+            let (terminal, source) = self
+                .app
+                .sessions
+                .attach_companion_terminal(session, history)
+                .map_err(core::failed)?;
+            self.app
+                .sessions
+                .browser_attached(session, terminal.subscriber_id, channel, &self.app.db)
+                .map_err(core::failed)?;
+            let session = session.to_owned();
+            let app = self.app.clone();
+            Ok(core::Attachment {
+                terminal,
+                resync: Arc::new(move |channel| {
+                    let attachment = source.attach().map_err(core::failed)?;
+                    app.sessions
+                        .browser_attached(&session, attachment.subscriber_id, channel, &app.db)
+                        .map_err(core::failed)?;
+                    Ok(attachment)
+                }),
+            })
+        }
+        fn resize(
+            &self,
+            session: &str,
+            channel: u64,
+            name: &str,
+            size: (u16, u16),
+            cell_size: (u16, u16),
+            control: Control,
+        ) -> core::Result<()> {
+            self.resize_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if matches!(control, Control::Observe) {
+                return Ok(());
+            }
+            self.app
+                .sessions
+                .browser_resize(
+                    session,
+                    channel,
+                    name,
+                    size.0,
+                    size.1,
+                    cell_size.0,
+                    cell_size.1,
+                    matches!(control, Control::Take),
+                    matches!(control, Control::Viewport),
+                    &self.app.db,
+                )
+                .map_err(core::failed)
+        }
+        fn input(&self, session: &str, channel: u64, bytes: &[u8]) -> core::Result<()> {
+            self.app
+                .sessions
+                .browser_input(session, channel, bytes)
+                .map_err(core::failed)
+        }
+        fn detach(&self, session: &str, subscriber: u64, channel: u64, release: bool) {
+            self.app.sessions.detach_terminal(session, subscriber);
+            let _ = self.app.sessions.browser_detached(
+                session,
+                subscriber,
+                channel,
+                release,
+                &self.app.db,
+            );
+        }
+        fn closed_reason(&self, _: &str) -> ClosedReason {
+            ClosedReason::Unknown
+        }
+        fn release_channel(&self, channel: u64) {
+            self.app.sessions.release_browser_channel(channel);
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let app = Arc::new(crate::test_support::test_core_in(root.path().to_owned()));
+    let conn = app.db.get().unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, status, agent_runtime, agent_command)
+             VALUES ('obs-1', 'running', 'codex', 'codex'),
+                    ('obs-2', 'running', 'codex', 'codex')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let events: Arc<dyn crate::session::manager::SessionEvents> = Arc::new(app.session_events());
+    app.sessions
+        .prepare_unlisted_terminal("obs-1", (132, 42), &app.db, &events)
+        .unwrap();
+    app.sessions
+        .prepare_unlisted_terminal("obs-2", (110, 34), &app.db, &events)
+        .unwrap();
+
+    // Put obs-1 in Controller::None (remote detached, preserving 132x42).
+    app.sessions
+        .browser_resize("obs-1", 99, "Phone", 132, 42, 0, 0, true, false, &app.db)
+        .unwrap();
+    app.sessions.release_browser_channel(99);
+    assert_eq!(
+        app.sessions.browser_controller("obs-1", 1),
+        Controller::None
+    );
+
+    // Put obs-2 under channel 1 at 110x34.
+    app.sessions
+        .browser_resize("obs-2", 1, "MacBook", 110, 34, 0, 0, true, false, &app.db)
+        .unwrap();
+    assert_eq!(app.sessions.browser_controller("obs-2", 1), Controller::You);
+
+    // Defense-in-depth: DaemonCore::resize with Control::Observe is a no-op.
+    let daemon_core = crate::companion::core::DaemonCore::new(Arc::downgrade(&app));
+    core::Core::resize(
+        &daemon_core,
+        "obs-1",
+        1,
+        "MacBook",
+        (80, 24),
+        (0, 0),
+        Control::Observe,
+    )
+    .unwrap();
+    assert_eq!(
+        app.sessions.browser_controller("obs-1", 1),
+        Controller::None
+    );
+
+    let backend = Arc::new(ObserveLiveCore {
+        app: app.clone(),
+        resize_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut adapter = Adapter::new(backend.clone(), 1, "MacBook".into()).unwrap();
+
+    // 1. Observe on free Controller::None terminal with 80x24: must NOT claim and must NOT resize!
+    adapter
+        .request(request(serde_json::json!({
+            "type": "attach", "id": 1, "session": "obs-1", "cols": 80, "rows": 24,
+            "control": "observe", "history": 10
+        })))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut adapter).await["type"], "result");
+    let snap1 = recv_message(&mut adapter).await;
+    assert_eq!(snap1["type"], "snapshot");
+    assert_eq!(snap1["cols"], 132);
+    assert_eq!(snap1["rows"], 42);
+    let resized1 = recv_message(&mut adapter).await;
+    assert_eq!(resized1["type"], "resized");
+    assert_eq!(resized1["controller"]["kind"], "none");
+    assert_eq!(
+        app.sessions.browser_controller("obs-1", 1),
+        Controller::None
+    );
+
+    // 2. Observe on same-channel owned terminal obs-2 with 80x24: must NOT resize 110x34 -> 80x24!
+    adapter
+        .request(request(serde_json::json!({
+            "type": "attach", "id": 2, "session": "obs-2", "cols": 80, "rows": 24,
+            "control": "observe", "history": 10
+        })))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut adapter).await["type"], "result");
+    let snap2 = recv_message(&mut adapter).await;
+    assert_eq!(snap2["type"], "snapshot");
+    assert_eq!(snap2["cols"], 110);
+    assert_eq!(snap2["rows"], 34);
+    let resized2 = recv_message(&mut adapter).await;
+    assert_eq!(resized2["type"], "resized");
+    assert_eq!(resized2["controller"]["kind"], "you");
+    assert_eq!(app.sessions.browser_controller("obs-2", 1), Controller::You);
+    assert_eq!(
+        backend
+            .resize_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Adapter must skip core.resize entirely for ControlMode::Observe"
+    );
+}

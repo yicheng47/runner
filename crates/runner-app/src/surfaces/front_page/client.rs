@@ -309,6 +309,7 @@ impl FrontPageClient {
             cell_width: 0,
             cell_height: 0,
             take_control: true,
+            passive: false,
         };
         let address = config.address();
         let (client, lifetime) = crate::surfaces::remote_client::transport::RemoteTransport::client(

@@ -2139,6 +2139,7 @@ impl crate::companion::core::Core for GatedCore {
         let kind = match control {
             crate::companion::core::Control::Take => "take",
             crate::companion::core::Control::IfFree => "iffree",
+            crate::companion::core::Control::Observe => "observe",
             crate::companion::core::Control::Viewport => "viewport",
         };
         self.calls

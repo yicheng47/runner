@@ -320,6 +320,8 @@ pub struct RemoteTerminal {
     #[serde(default)]
     pub cell_height: u16,
     pub take_control: bool,
+    #[serde(default)]
+    pub passive: bool,
 }
 
 impl RemoteTerminal {
@@ -378,6 +380,7 @@ mod tests {
             cell_width: 16,
             cell_height: 32,
             take_control: true,
+            passive: false,
         };
         assert_eq!(
             terminal_target(&config.address()),
