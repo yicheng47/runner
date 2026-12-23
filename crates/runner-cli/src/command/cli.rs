@@ -18,6 +18,9 @@ pub struct Cli {
     /// Print only result IDs.
     #[arg(short = 'q', global = true, conflicts_with = "json")]
     pub(super) quiet: bool,
+    /// Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix.
+    #[arg(long, global = true, value_name = "NODE")]
+    pub(super) node: Option<String>,
     #[command(subcommand)]
     pub(super) command: Command,
 }
@@ -58,6 +61,12 @@ pub(super) enum Command {
     },
     /// Check whether Runner is running.
     Status,
+    /// List accessible nodes or inspect a node's projects, crews, roles, and runtimes.
+    #[command(visible_alias = "nodes")]
+    Node {
+        #[command(subcommand)]
+        command: Option<NodeCommand>,
+    },
     /// Manage projects.
     Project {
         #[command(subcommand)]
@@ -108,6 +117,18 @@ pub(super) enum Command {
 pub(super) enum DaemonCommand {
     Status,
     Stop,
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum NodeCommand {
+    /// List the current computer and paired remote computers.
+    List,
+    /// Show one node and its projects, crews, roles, and runtimes.
+    Show {
+        /// Node name, fingerprint, unique hex prefix, or `local`.
+        #[arg(value_name = "NODE")]
+        target: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]

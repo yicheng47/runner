@@ -21,6 +21,7 @@ mod daemon;
 mod feed;
 mod mission;
 mod msg;
+mod node;
 mod project;
 mod role;
 mod session;
@@ -37,6 +38,7 @@ use daemon::*;
 use feed::*;
 use mission::*;
 use msg::*;
+use node::*;
 use project::*;
 use role::*;
 use session::*;
@@ -59,12 +61,21 @@ pub fn parse_cli_from(args: &[std::ffi::OsString]) -> Result<Cli, i32> {
 fn write_subcommand_invocation(args: &[std::ffi::OsString]) -> Option<&'static str> {
     let mut positionals = [None, None];
     let mut count = 0usize;
+    let mut skip_next = false;
     for arg in args.iter().skip(1) {
         let token = arg.to_str()?;
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         if token == "--" {
             break;
         }
-        if matches!(token, "--json" | "-q") {
+        if token == "--node" {
+            skip_next = true;
+            continue;
+        }
+        if token.starts_with("--node=") || matches!(token, "--json" | "-q") {
             continue;
         }
         if token.starts_with('-') {
@@ -81,6 +92,90 @@ fn write_subcommand_invocation(args: &[std::ffi::OsString]) -> Option<&'static s
         [Some("session"), Some("send-key")] => Some("send-key"),
         _ => None,
     }
+}
+
+fn supports_node_flag(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Mission {
+            command: MissionCommand::List { .. }
+                | MissionCommand::Show { .. }
+                | MissionCommand::Start { .. }
+                | MissionCommand::AddRole { .. }
+                | MissionCommand::RemoveRole { .. }
+                | MissionCommand::Stop { .. }
+                | MissionCommand::Resume { .. }
+                | MissionCommand::Archive { .. }
+        }
+    )
+}
+
+fn command_label(command: &Command) -> &'static str {
+    match command {
+        Command::Remote { .. } => "remote",
+        Command::Hook { .. } => "hook",
+        Command::Daemon { .. } => "daemon",
+        Command::Status => "status",
+        Command::Node { .. } => "node",
+        Command::Project { .. } => "project",
+        Command::Worktree { .. } => "worktree",
+        Command::Role { .. } => "role",
+        Command::Crew { .. } => "crew",
+        Command::Mission { command } => match command {
+            MissionCommand::List { .. } => "mission list",
+            MissionCommand::Show { .. } => "mission show",
+            MissionCommand::Start { .. } => "mission start",
+            MissionCommand::AddRole { .. } => "mission add-role",
+            MissionCommand::RemoveRole { .. } => "mission remove-role",
+            MissionCommand::Stop { .. } => "mission stop",
+            MissionCommand::Resume { .. } => "mission resume",
+            MissionCommand::Archive { .. } => "mission archive",
+            MissionCommand::Unarchive { .. } => "mission unarchive",
+            MissionCommand::Rename { .. } => "mission rename",
+            MissionCommand::Pin { .. } => "mission pin",
+            MissionCommand::Unpin { .. } => "mission unpin",
+            MissionCommand::Move { .. } => "mission move",
+            MissionCommand::Link { .. } => "mission link",
+            MissionCommand::Unlink { .. } => "mission unlink",
+            MissionCommand::Feed { .. } => "mission feed",
+            MissionCommand::Wait { .. } => "mission wait",
+            MissionCommand::DismissQuestion { .. } => "mission dismiss-question",
+            MissionCommand::ReopenQuestion { .. } => "mission reopen-question",
+            MissionCommand::Answer { .. } => "mission answer",
+        },
+        Command::Session { .. } => "session",
+        Command::Msg { .. } => "msg",
+        Command::Ask(_) => "ask",
+        Command::Call { .. } => "call",
+        Command::Help { .. } => "help",
+    }
+}
+
+fn validate_node_flag(cli: &Cli, context: Option<&BusContext>) -> Result<(), CliError> {
+    let Some(raw) = cli.node.as_deref() else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage("runner: --node must not be empty"));
+    }
+    if matches!(cli.command, Command::Node { .. }) {
+        return Err(CliError::usage(
+            "runner node: --node is not used with `runner node`; pass the node as a positional argument to `runner node show <node>`",
+        ));
+    }
+    if !supports_node_flag(&cli.command) {
+        return Err(CliError::usage(format!(
+            "runner {}: --node currently supports only `mission list|show|start|add-role|remove-role|stop|resume|archive` (run `runner node list` to inspect nodes)",
+            command_label(&cli.command)
+        )));
+    }
+    if matches!(context, Some(BusContext::Mission(_))) && !trimmed.eq_ignore_ascii_case("local") {
+        return Err(CliError::usage(
+            "runner: targeting remote nodes with --node is not allowed inside a mission; ask the person or an external operator",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_cli_with_writers(
@@ -137,6 +232,15 @@ fn map_connect_error(command: &Command, error: ClientError) -> CliError {
 }
 
 pub fn run(cli: Cli) -> i32 {
+    if matches!(
+        cli.command,
+        Command::Remote { .. } | Command::Hook { .. } | Command::Help { .. }
+    ) {
+        if let Err(error) = validate_node_flag(&cli, None) {
+            eprintln!("{}", error.message);
+            return error.code;
+        }
+    }
     if let Command::Remote { command } = &cli.command {
         return crate::remote::run(command, cli.json);
     }
@@ -155,8 +259,10 @@ pub fn run(cli: Cli) -> i32 {
         );
         return 2;
     }
-    if let Some(code) = run_local(&cli, &context) {
-        return code;
+    if cli.node.is_none() {
+        if let Some(code) = run_local(&cli, &context) {
+            return code;
+        }
     }
     let session = env::session_id();
     if let Err(error) = validate_remote_with(
@@ -166,7 +272,14 @@ pub fn run(cli: Cli) -> i32 {
         runner_cli::client::mission_title,
     )
     .and_then(|()| match &cli.command {
-        Command::Mission { command } => require_chat(command, session.as_deref()),
+        Command::Mission { command }
+            if cli
+                .node
+                .as_deref()
+                .is_none_or(|n| n.trim().eq_ignore_ascii_case("local")) =>
+        {
+            require_chat(command, session.as_deref())
+        }
         _ => Ok(()),
     }) {
         eprintln!("{}", error.message);
@@ -357,6 +470,15 @@ fn validate_remote_with(
             missing.join(", ")
         )));
     }
+    validate_node_flag(cli, Some(context))?;
+    if let Command::Node {
+        command: Some(NodeCommand::Show { target }),
+    } = &cli.command
+    {
+        if target.trim().is_empty() {
+            return Err(CliError::usage("runner node show: node must not be empty"));
+        }
+    }
     if let Some((command, action, mission)) = cross_mission_write(cli, context) {
         let title = lookup_title(&mission.mission_id);
         return Err(cross_mission_error(
@@ -385,7 +507,15 @@ fn validate_remote_with(
                     "runner mission add-role is for the person; ask the person to add a role",
                 ));
             }
-            validate_target(*target)
+            if cli
+                .node
+                .as_deref()
+                .is_none_or(|n| n.trim().eq_ignore_ascii_case("local"))
+            {
+                validate_target(*target)
+            } else {
+                Ok(())
+            }
         }
         Command::Mission {
             command: MissionCommand::RemoveRole { .. },
@@ -633,11 +763,27 @@ async fn run_connected(
     match &cli.command {
         Command::Remote { .. } | Command::Daemon { .. } | Command::Hook { .. } => unreachable!(),
         Command::Status => unreachable!(),
+        Command::Node { command } => run_node(client, command.as_ref(), context).await,
         Command::Project { command } => run_project(client, command).await,
         Command::Worktree { command } => run_worktree(client, command).await,
         Command::Role { command } => run_role(client, command).await,
         Command::Crew { command } => run_crew(client, command).await,
-        Command::Mission { command } => run_mission(client, command, context, session).await,
+        Command::Mission { command } => {
+            if let Some(raw_node) = cli.node.as_deref() {
+                match resolve_target_node(client, raw_node, context).await? {
+                    ResolvedTarget::Local => run_mission(client, command, context, session).await,
+                    ResolvedTarget::Remote(node) => Err(CliError {
+                        code: 1,
+                        message: format!(
+                            "remote mission dispatch for {} is not wired yet",
+                            node.name
+                        ),
+                    }),
+                }
+            } else {
+                run_mission(client, command, context, session).await
+            }
+        }
         Command::Session { command } => run_session(client, command, context, session).await,
         Command::Msg { command } => run_msg(client, command, context).await,
         Command::Ask(args) => run_ask(client, args, context).await,

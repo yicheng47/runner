@@ -535,6 +535,7 @@ cli_cases! {
     crew_export => vec!["crew", "export", "Peer"],
     crew_import => vec!["crew", "import", "sample.crew.toml"],
     mission_list => vec!["mission", "list", "--crew", "Peer"],
+    mission_list_node_local => vec!["--node", "local", "mission", "list", "--crew", "Peer"],
     mission_show => vec!["mission", "show", MISSION],
     mission_start => vec!["mission", "start", "--crew", "Peer", "--title", "ship", "--goal", "ship", "--cwd", "not-a-directory"],
     mission_start_empty => vec!["mission", "start", "--title", "Empty mission"],
@@ -783,6 +784,7 @@ offline_goldens! {
     msg_post => vec!["msg", "post", "Direct message", "--to", "reviewer"],
     ask => vec!["ask", "Review?"],
     ask_human => vec!["ask", "--human", "Ship?", "--choices", "yes,no"],
+    node_remote_inside_mission => vec!["--node", "studio", "mission", "list"],
 }
 
 offline_goldens! {
@@ -797,6 +799,10 @@ offline_goldens! {
     mission_list_linked_here => vec!["mission", "list", "--linked-here"],
     mission_link_outside_a_chat => vec!["mission", "link", "mission-fixture"],
     mission_wait_invalid_timeout => vec!["mission", "wait", "mission-fixture", "--timeout", "0s"],
+    node_unsupported_role_list => vec!["--node", "studio", "role", "list"],
+    node_unsupported_mission_wait => vec!["--node", "studio", "mission", "wait", "mission-fixture"],
+    node_flag_on_node => vec!["--node", "studio", "node", "list"],
+    node_blank => vec!["--node", " ", "mission", "list"],
 }
 
 offline_goldens! {
@@ -820,6 +826,9 @@ offline_goldens! {
     remote_devices => vec!["remote", "devices", "--help"],
     remote_revoke => vec!["remote", "revoke", "--help"],
     remote_reset_identity => vec!["remote", "reset-identity", "--help"],
+    node => vec!["node", "--help"],
+    node_list => vec!["node", "list", "--help"],
+    node_show => vec!["node", "show", "--help"],
     project => vec!["project", "--help"],
     worktree => vec!["worktree", "--help"],
     role => vec!["role", "--help"],
@@ -2616,4 +2625,65 @@ fn built_cli_checked_write_connect_probe_failure_prefixes_refused() {
     }
 
     server.join().unwrap();
+}
+
+#[test]
+fn node_list_alias_and_show_local_match_current_host_info() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let expected = runner_core::remote::HostInfo::current();
+
+    let list_out = fixture
+        .command(false)
+        .args(["node", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let nodes: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let rows = nodes.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["current"], true);
+    assert_eq!(rows[0]["online"], true);
+    assert_eq!(rows[0]["platform"], expected.platform);
+    assert_eq!(rows[0]["arch"], expected.arch);
+    assert_eq!(rows[0]["runner_version"], expected.runner_version);
+
+    let alias_out = fixture.command(false).args(["nodes"]).output().unwrap();
+    assert!(alias_out.status.success());
+    let alias_text = String::from_utf8(alias_out.stdout).unwrap();
+    assert!(alias_text.contains("(current)"), "{alias_text}");
+    assert!(alias_text.contains("local"), "{alias_text}");
+
+    let show_out = fixture
+        .command(false)
+        .args(["node", "show", "local", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        show_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let shown: serde_json::Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(shown["node"]["current"], true);
+    assert_eq!(shown["node"]["arch"], expected.arch);
+    assert!(shown["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "Runner"));
+    assert!(shown["crews"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "Peer"));
+    assert!(shown["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["handle"] == "coder"));
 }

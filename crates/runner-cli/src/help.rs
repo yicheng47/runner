@@ -4,11 +4,12 @@ USAGE
   runner status
   runner daemon status|stop
   runner remote computers|pair|forget|overview|login|logout|status|pin|devices|revoke|reset-identity
+  runner node [list|show]                                            (alias: runner nodes)
   runner project list|show|create|update|rename|delete
   runner worktree create|list|remove
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|add-role|remove-role|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
+  runner [--node <node>] mission list|show|start|add-role|remove-role|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
   runner session start|list|show|capture|send|send-key|stop|resume|restart|archive|unarchive|rename|pin|unpin|fork
   runner msg post|read
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
@@ -16,9 +17,10 @@ USAGE
   runner ask <question> --replaces <id> --reason <text>
   runner call <tool> [<json>]
 
-OUTPUT
-  --json   print the JSON result
-  -q       print only result ids
+OUTPUT AND TARGETING
+  --json         print the JSON result
+  -q             print only result ids
+  --node <node>  target a paired remote node (or `local`) on supported mission commands
 
 CONTEXT
   Inside a mission, msg post/read and ask apply only to the caller's own mission
@@ -40,14 +42,15 @@ pub fn print(topic: Option<&str>) {
 
 #[cfg(test)]
 pub const AGENT_TOP_LEVEL_COMMANDS: &[&str] = &[
-    "status", "project", "worktree", "role", "crew", "mission", "session", "msg", "ask", "call",
-    "help", "daemon",
+    "status", "node", "project", "worktree", "role", "crew", "mission", "session", "msg", "ask",
+    "call", "help", "daemon",
 ];
 
 pub const AGENT_GUIDE: &str = r#"runner — version-matched guide for agents
 
 DISCOVER
   runner status
+  runner node --help
   runner project --help
   runner worktree --help
   runner role --help
@@ -205,6 +208,31 @@ IDENTITY
   Outside a mission, --as <handle> names a roster slot and is refused if that handle is not in the roster.
   Outside a mission with no --as, the caller is the person at the app.
   Do not use --as to speak as another agent's slot; it exists for a slot you hold.
+
+REMOTE NODES
+  Discover this computer and paired remote computers with:
+    runner node list       (aliases: runner nodes, runner node)
+    runner node show <node>
+  runner node list always shows the current computer first (`(current)` / `"current": true`),
+  followed by paired remote computers sorted online-first. Unpaired computers stay hidden until
+  paired in Settings -> Remote access. runner node show <node> prints that node's projects,
+  crews, roles, and runtimes in one call.
+  Target a paired remote node (or `local` / the current computer) by exact fingerprint, exact
+  name, or unique hex prefix with global `--node <node>`:
+    runner --node <node> mission list [--crew <id-or-name>]
+    runner --node <node> mission show <mission>
+    runner --node <node> mission start --title <title> [--crew <id-or-name>]
+      [--goal <text> | --goal-file <path|->] [--project <id-or-name>]
+      [--cwd <remote-path>] [--worktree <branch> [--base <ref>]]
+    runner --node <node> mission add-role <mission> <role>
+      [--handle <h>] [--runtime <rt>] [--model <m>] [--effort <e>]
+      [--speed <inherit|standard|fast>] [--task <text> | --task-file <path|->]
+    runner --node <node> mission remove-role <mission> <handle>
+    runner --node <node> mission stop|resume|archive <mission>
+  Remote `mission start` requires `--project` or `--cwd` and never inherits your local working
+  directory (`--cwd` is passed verbatim to the remote host).
+  Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is
+  refused with exit 2.
 "#;
 
 #[cfg(test)]
@@ -356,5 +384,25 @@ mod tests {
                 "watch contract remains: {watch}"
             );
         }
+    }
+
+    #[test]
+    fn agent_guide_documents_remote_nodes_without_exposing_person_only_remote() {
+        for rule in [
+            "REMOTE NODES",
+            "runner node --help",
+            "runner node list",
+            "runner node show <node>",
+            "runner --node <node> mission list",
+            "runner --node <node> mission start",
+            "runner --node <node> mission add-role",
+            "runner --node <node> mission remove-role",
+            "runner --node <node> mission stop|resume|archive <mission>",
+            "requires `--project` or `--cwd`",
+            "targeting remote nodes with `--node` or `runner node show <remote>`",
+        ] {
+            assert!(AGENT_GUIDE.contains(rule), "missing rule: {rule}");
+        }
+        assert!(!AGENT_GUIDE.contains("runner remote"));
     }
 }
