@@ -123,7 +123,7 @@ jobs:
       - name: Hash build settings
         id: cache-key
         shell: bash
-        run: echo "hash=$({ grep -v '^version = ' Cargo.toml; cat rust-toolchain.toml; } | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+        run: echo "hash=$({ grep -v '^version = ' Cargo.toml; cat rust-toolchain.toml; grep -E '^(MINIMUM_SYSTEM_VERSION|SPARKLE_VERSION)=|SPARKLE_FRAMEWORK_DIR=|export RUSTFLAGS=' script/bundle-mac; } | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2

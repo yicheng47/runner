@@ -525,6 +525,21 @@ gh() {
         self.assertIn('-${{ matrix.arch }}.dmg', upload['with']['path'])
         self.assertIn('/${{ matrix.appcast }}', upload['with']['path'])
 
+    def test_macos_bundle_uses_deterministic_sparkle_framework_dir_and_shared_cache_key(self):
+        bundle_mac = (ROOT / 'script/bundle-mac').read_text()
+        syntax = subprocess.run(['bash', '-n', str(ROOT / 'script/bundle-mac')], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        self.assertIn('SPARKLE_FRAMEWORK_DIR="$SPARKLE_CACHE_DIR/Sparkle-$SPARKLE_VERSION"', bundle_mac)
+        self.assertIn('-Lframework=$SPARKLE_FRAMEWORK_DIR', bundle_mac)
+        self.assertNotIn('SPARKLE_WORK_DIR', bundle_mac)
+
+        release_workflow = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
+        nightly_key_step = next(step for step in JOBS['build-macos']['steps'] if step.get('id') == 'cache-key')
+        release_key_step = next(step for step in release_workflow['jobs']['build-macos']['steps'] if step.get('id') == 'cache-key')
+        self.assertEqual(nightly_key_step['run'], release_key_step['run'])
+        self.assertIn('script/bundle-mac', nightly_key_step['run'])
+        self.assertIn('SPARKLE_FRAMEWORK_DIR=', nightly_key_step['run'])
+
     def test_versions_and_lockfile_agree(self):
         lock = tomllib.loads((ROOT / 'Cargo.lock').read_text())
         version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']

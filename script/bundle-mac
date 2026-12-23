@@ -373,20 +373,38 @@ DMG_PATH="$ROOT_DIR/target/release/$DMG_NAME"
 ICON_SOURCE="$ROOT_DIR/assets/icon.png"
 SPARKLE_CACHE_DIR="$ROOT_DIR/target/sparkle"
 SPARKLE_ARCHIVE="$SPARKLE_CACHE_DIR/Sparkle-$SPARKLE_VERSION.tar.xz"
+# Keep the framework search path deterministic across runs so RUSTFLAGS does
+# not invalidate Cargo's dependency cache.
+SPARKLE_FRAMEWORK_DIR="$SPARKLE_CACHE_DIR/Sparkle-$SPARKLE_VERSION"
+SPARKLE_STAMP_FILE="$SPARKLE_FRAMEWORK_DIR/.sha256"
 ICON_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/runner-icon.XXXXXX")"
-SPARKLE_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/runner-sparkle.XXXXXX")"
-trap 'rm -rf "$ICON_WORK_DIR" "$SPARKLE_WORK_DIR"' EXIT
+SPARKLE_STAGE_DIR=""
+DMG_WORK_DIR=""
+cleanup_work_dirs() {
+    rm -rf "$ICON_WORK_DIR" ${SPARKLE_STAGE_DIR:+"$SPARKLE_STAGE_DIR"} ${DMG_WORK_DIR:+"$DMG_WORK_DIR"}
+}
+trap cleanup_work_dirs EXIT
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks" "$SPARKLE_CACHE_DIR"
 
 if [[ ! -f "$SPARKLE_ARCHIVE" ]] || ! printf '%s  %s\n' "$SPARKLE_SHA256" "$SPARKLE_ARCHIVE" | shasum -a 256 -c - >/dev/null 2>&1; then
-    curl --fail --location --retry 5 --retry-delay 10 "$SPARKLE_URL" --output "$SPARKLE_WORK_DIR/Sparkle.tar.xz"
-    printf '%s  %s\n' "$SPARKLE_SHA256" "$SPARKLE_WORK_DIR/Sparkle.tar.xz" | shasum -a 256 -c -
-    install -m 644 "$SPARKLE_WORK_DIR/Sparkle.tar.xz" "$SPARKLE_ARCHIVE"
+    SPARKLE_STAGE_DIR="$(mktemp -d "$SPARKLE_CACHE_DIR/.download.XXXXXX")"
+    curl --fail --location --retry 5 --retry-delay 10 "$SPARKLE_URL" --output "$SPARKLE_STAGE_DIR/Sparkle.tar.xz"
+    printf '%s  %s\n' "$SPARKLE_SHA256" "$SPARKLE_STAGE_DIR/Sparkle.tar.xz" | shasum -a 256 -c -
+    install -m 644 "$SPARKLE_STAGE_DIR/Sparkle.tar.xz" "$SPARKLE_ARCHIVE"
+    rm -rf "$SPARKLE_STAGE_DIR"
+    SPARKLE_STAGE_DIR=""
 fi
-tar -xf "$SPARKLE_ARCHIVE" -C "$SPARKLE_WORK_DIR"
-ditto "$SPARKLE_WORK_DIR/Sparkle.framework" "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
+if [[ ! -f "$SPARKLE_FRAMEWORK_DIR/Sparkle.framework/Versions/B/Sparkle" ]] || [[ ! -f "$SPARKLE_STAMP_FILE" ]] || [[ "$(cat "$SPARKLE_STAMP_FILE")" != "$SPARKLE_SHA256" ]]; then
+    SPARKLE_STAGE_DIR="$(mktemp -d "$SPARKLE_CACHE_DIR/.extract.XXXXXX")"
+    tar -xf "$SPARKLE_ARCHIVE" -C "$SPARKLE_STAGE_DIR"
+    printf '%s\n' "$SPARKLE_SHA256" > "$SPARKLE_STAGE_DIR/.sha256"
+    rm -rf "$SPARKLE_FRAMEWORK_DIR"
+    mv "$SPARKLE_STAGE_DIR" "$SPARKLE_FRAMEWORK_DIR"
+    SPARKLE_STAGE_DIR=""
+fi
+ditto "$SPARKLE_FRAMEWORK_DIR/Sparkle.framework" "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 
 require_target_slice() {
     local binary_path="$1"
@@ -415,7 +433,7 @@ export RUNNER_BUILD_SHA="$BUILD_SHA"
 export RUNNER_MARKETING_VERSION="$MARKETING_VERSION"
 export RUNNER_RELEASE_CHANNEL="$CHANNEL"
 export MACOSX_DEPLOYMENT_TARGET="$MINIMUM_SYSTEM_VERSION"
-export RUSTFLAGS="${RUSTFLAGS:-} -Lframework=$SPARKLE_WORK_DIR -Clink-arg=-Wl,-rpath,@executable_path/../Frameworks"
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Lframework=$SPARKLE_FRAMEWORK_DIR -Clink-arg=-Wl,-rpath,@executable_path/../Frameworks"
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked --release --package runner-app --features updater --target "$TARGET_TRIPLE"
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked --release --package runner-cli --bins --target "$TARGET_TRIPLE"
 
@@ -484,7 +502,6 @@ stapler staple "$APP_BUNDLE"
 stapler validate "$APP_BUNDLE"
 
 DMG_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/runner-dmg.XXXXXX")"
-trap 'rm -rf "$ICON_WORK_DIR" "$SPARKLE_WORK_DIR" "$DMG_WORK_DIR"' EXIT
 ditto "$APP_BUNDLE" "$DMG_WORK_DIR/$APP_NAME.app"
 ln -s /Applications "$DMG_WORK_DIR/Applications"
 hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_WORK_DIR" -ov -format UDZO "$DMG_PATH"
