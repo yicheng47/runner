@@ -1,0 +1,65 @@
+name: Retry nightly runner allocation
+
+on:
+  workflow_run:
+    workflows: [Nightly]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt <= 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retry only builds that never acquired a hosted runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          jobs=$(gh api "$repo/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --jq '.jobs')
+          if ! jq -e '
+            any(.name == "publish" and .conclusion == "skipped") and
+            all(.conclusion == "success" or .conclusion == "skipped" or
+                ((.name | startswith("build-")) and (.conclusion == "cancelled" or .conclusion == "failure")
+                 and .runner_id == 0 and .steps == []))
+          ' <<< "$jobs" >/dev/null; then
+            echo "A job ran and failed or publication was not skipped."
+            exit 0
+          fi
+
+          ids=$(jq -r '[.[] | select(.conclusion == "cancelled" or .conclusion == "failure") | .id] | @tsv' <<< "$jobs")
+          if [[ -z "$ids" ]]; then exit 0; fi
+          read -r -a missed <<< "$ids"
+          for job in "${missed[@]}"; do
+            annotations=$(gh api "$repo/check-runs/$job/annotations")
+            if ! jq -e 'any(.annotation_level == "failure" and (.message | contains("The job was not acquired by Runner of type hosted")))' <<< "$annotations" >/dev/null; then
+              echo "Job $job has no hosted runner allocation error."
+              exit 0
+            fi
+          done
+
+          # A stale rerun can cancel a newer nightly in the shared concurrency group.
+          latest=$(gh api "$repo/actions/workflows/nightly.yml/runs?branch=main&per_page=1" \
+            --jq '.workflow_runs[0] | [.id, .run_attempt, .conclusion] | join("/")')
+          if [[ "$latest" != "$RUN_ID/$ATTEMPT/failure" ]]; then
+            echo "Nightly $RUN_ID attempt $ATTEMPT has been superseded."
+            exit 0
+          fi
+
+          echo "Retry $ATTEMPT of 3 for nightly $RUN_ID, jobs ${missed[*]}"
+          if (( ${#missed[@]} == 1 )); then
+            gh api --method POST "$repo/actions/jobs/${missed[0]}/rerun"
+          else
+            gh api --method POST "$repo/actions/runs/$RUN_ID/rerun-failed-jobs"
+          fi
