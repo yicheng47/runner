@@ -2517,7 +2517,7 @@ impl Session {
             .min()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(60))
     }
-    fn expire(&mut self, terminals: &mut terminal::Terminals, now: Instant) {
+    fn expire(&mut self, terminals: &mut terminal::Terminals, handle: &Handle, now: Instant) {
         let expired: Vec<_> = self
             .pending
             .iter()
@@ -2537,7 +2537,10 @@ impl Session {
             .collect();
         for id in expired {
             self.attachments.remove(&id);
-            terminals.refused(id, "Remote request timed out");
+            if let Some(pending) = self.pending.remove(&id) {
+                let _ = pending.reply.send(Err("Remote request timed out".into()));
+            }
+            terminals.refused(id, "Remote request timed out", false, handle);
         }
         let expired: Vec<_> = self
             .overviews
@@ -2596,6 +2599,26 @@ impl Session {
         message: c::ClientMessage,
         reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
     ) -> bool {
+        let delays_upgrade = delays_route_upgrade(&message);
+        self.request_with_upgrade_delay(message, reply, delays_upgrade)
+    }
+
+    pub(super) fn request_claim(
+        &mut self,
+        message: c::ClientMessage,
+        reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
+    ) -> bool {
+        let delays_upgrade =
+            matches!(message, c::ClientMessage::Viewport(_)) || delays_route_upgrade(&message);
+        self.request_with_upgrade_delay(message, reply, delays_upgrade)
+    }
+
+    fn request_with_upgrade_delay(
+        &mut self,
+        message: c::ClientMessage,
+        reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
+        delays_upgrade: bool,
+    ) -> bool {
         let Some(id) = message.id() else {
             let _ = reply.send(Err("Unsupported remote request".into()));
             return false;
@@ -2609,7 +2632,6 @@ impl Session {
             let _ = reply.send(Err(WORKTREE_UNSUPPORTED_ERROR.into()));
             return false;
         }
-        let delays_upgrade = delays_route_upgrade(&message);
         let subscription = match &message {
             c::ClientMessage::Follow(request) => Some((request.mission.clone(), true)),
             c::ClientMessage::Unfollow(request) => Some((request.mission.clone(), false)),
@@ -4639,6 +4661,12 @@ async fn run(
                 });
                 let deadline = session.deadline();
                 let liveness_deadline = probe.deadline(last_received);
+                if session.has_pending_write() && probe_guard.cancel_and_reset(&handle.cancel) {
+                    // Never park an in-flight or unread speculative candidate across a pending
+                    // write or claim-derived Viewport (a parked direct socket can miss its idle
+                    // heartbeat before the protected reply settles).
+                    next_higher_probe = Some(Instant::now());
+                }
                 let higher_probe_sleep = async {
                     match next_higher_probe {
                         Some(at) => tokio::time::sleep_until(at).await,
@@ -5069,7 +5097,7 @@ async fn run(
                             }
                         }
                     }
-                    _ = tokio::time::sleep_until(deadline) => session.expire(&mut terminals, Instant::now()),
+                    _ = tokio::time::sleep_until(deadline) => session.expire(&mut terminals, &handle, Instant::now()),
                     _ = tokio::time::sleep_until(relay_ping), if !answers_ping && !writer_full => {
                         if tx.try_send(Frame { message: Message::Ping(Vec::new().into()), input: None }).is_err() {
                             let snap = *power_rx.borrow_and_update();
@@ -5332,7 +5360,12 @@ async fn run(
                                                 let _ = reply.send(Err(client_error()));
                                             }
                                         }
-                                        terminals.refused(id, "The remote computer refused terminal attachment.");
+                                        terminals.refused(
+                                            id,
+                                            "The remote computer refused terminal attachment.",
+                                            error.code == c::ErrorCode::NotRunning,
+                                            &handle,
+                                        );
                                     } else { return SessionOutcome::Lost(RouteError::protocol("The remote computer refused the channel.")); }
                                 }
                                 c::HostMessage::FeedAppended(feed) => { client.0.events.emit("remote/feed", &serde_json::json!({"computer":computer.id,"feed":feed})); }
@@ -5361,7 +5394,7 @@ async fn run(
                                     if let c::HostMessage::Output(output) = &message {
                                         session.echo.output(&output.session, Instant::now());
                                     }
-                                    if let Err(err) = terminals.message(message, &handle) {
+                                    if let Err(err) = terminals.message(message, &mut session, &handle) {
                                         return SessionOutcome::Lost(err.into());
                                     }
                                 }
@@ -5838,7 +5871,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_timeout_fails_alone_and_late_or_unmatched_overviews_are_dropped() {
-        let (mut session, _) = session().await;
+        let (mut session, handle) = session().await;
         let (reply, receive) = oneshot::channel();
         session.request(
             c::ClientMessage::Overview(c::OverviewRequest { id: 1 }),
@@ -5852,6 +5885,7 @@ mod tests {
         session.pending.get_mut(&2).unwrap().deadline += Duration::from_secs(10);
         session.expire(
             &mut terminal::Terminals::default(),
+            &handle,
             Instant::now() + Duration::from_secs(30),
         );
         assert_eq!(
@@ -5919,7 +5953,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(30)).await;
         let (reply, _rx) = oneshot::channel();
         assert!(!session.explicit_overview(Some(7), 12, reply));
-        session.expire(&mut terminal::Terminals::default(), Instant::now());
+        session.expire(&mut terminal::Terminals::default(), &handle, Instant::now());
 
         // Terminal input clears sharing (Rule 3).
         session.overview(20, HashSet::from([7])).unwrap();
@@ -5992,7 +6026,11 @@ mod tests {
             )
             .unwrap();
         assert!(!terminals.is_empty());
-        session.expire(&mut terminals, Instant::now() + Duration::from_secs(30));
+        session.expire(
+            &mut terminals,
+            &handle,
+            Instant::now() + Duration::from_secs(30),
+        );
         assert_eq!(
             receive.await.unwrap().err().unwrap(),
             "Remote request timed out"
@@ -6148,6 +6186,7 @@ mod tests {
                     preceding_char: None,
                     unfinished_len: 0,
                 }),
+                &mut old,
                 &handle,
             )
             .unwrap();
@@ -6162,6 +6201,7 @@ mod tests {
                     cell_height: 0,
                     controller: c::Controller::You,
                 }),
+                &mut old,
                 &handle,
             )
             .unwrap();
@@ -6173,6 +6213,7 @@ mod tests {
                     seq: 8,
                     data: c::TerminalBytes(b" world".to_vec()),
                 }),
+                &mut old,
                 &handle,
             )
             .unwrap();
@@ -6245,6 +6286,7 @@ mod tests {
                     preceding_char: None,
                     unfinished_len: 0,
                 }),
+                &mut old,
                 &handle,
             )
             .unwrap();
@@ -6259,6 +6301,7 @@ mod tests {
                     cell_height: 0,
                     controller: c::Controller::You,
                 }),
+                &mut old,
                 &handle,
             )
             .unwrap();
@@ -6271,6 +6314,7 @@ mod tests {
                     seq: 8,
                     data: c::TerminalBytes(b" tail-A".to_vec()),
                 }),
+                &mut old,
                 &handle,
             )
             .unwrap();
@@ -6318,6 +6362,7 @@ mod tests {
                     preceding_char: None,
                     unfinished_len: 0,
                 }),
+                &mut s3,
                 &handle,
             )
             .unwrap();
@@ -6351,6 +6396,7 @@ mod tests {
                     preceding_char: None,
                     unfinished_len: 0,
                 }),
+                &mut s4,
                 &handle,
             )
             .unwrap();
@@ -6365,6 +6411,7 @@ mod tests {
                     cell_height: 0,
                     controller: c::Controller::You,
                 }),
+                &mut s4,
                 &handle,
             )
             .unwrap();
@@ -8222,7 +8269,7 @@ mod tests {
             );
         }
 
-        let (mut session, _) = session().await;
+        let (mut session, handle) = session().await;
         assert!(!session.has_pending_write());
 
         // Read requests never set the write guard.
@@ -8292,6 +8339,7 @@ mod tests {
         // Second write settles by timeout; guard clears and late result is ignored.
         session.expire(
             &mut terminal::Terminals::default(),
+            &handle,
             Instant::now() + Duration::from_secs(200),
         );
         assert!(!session.has_pending_write());
@@ -8511,5 +8559,2035 @@ mod tests {
             reply,
         ));
         assert!(legacy_session.has_pending(51));
+    }
+
+    struct DirectTerminalsTransport {
+        attachments: StdMutex<VecDeque<TerminalAttachment>>,
+        resync_gate: StdMutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+    impl runner_core::protocol::Transport for DirectTerminalsTransport {
+        fn call(
+            &self,
+            request: runner_core::protocol::Request,
+        ) -> std::result::Result<runner_core::protocol::Response, runner_core::protocol::ClientError>
+        {
+            match request {
+                runner_core::protocol::Request::terminal_metadata { .. } => {
+                    Ok(runner_core::protocol::Response::terminal_metadata(Ok(
+                        runner_core::protocol::terminal::TerminalMetadata::default(),
+                    )))
+                }
+                _ => Err(runner_core::protocol::ClientError::msg("unexpected")),
+            }
+        }
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            unreachable!()
+        }
+        fn attach(
+            &self,
+            _: &str,
+        ) -> std::result::Result<TerminalAttachment, runner_core::protocol::ClientError> {
+            let gate = self.resync_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            }
+            self.attachments
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| runner_core::protocol::ClientError::msg("no scripted attachment"))
+        }
+    }
+
+    async fn enqueue_test_input(
+        session: &mut Session,
+        handle: &Handle,
+        target: &str,
+        bytes: &[u8],
+    ) {
+        let permit = handle
+            .budget
+            .clone()
+            .acquire_many_owned(bytes.len() as u32)
+            .await
+            .unwrap();
+        session
+            .input(
+                Input {
+                    generation: handle.generation(),
+                    target: target.into(),
+                    bytes: bytes.to_vec(),
+                    queued: Instant::now(),
+                    delivered: true,
+                    events: handle.events.clone(),
+                    computer: "2".into(),
+                    _permit: permit,
+                },
+                handle,
+            )
+            .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_snapshot_on(
+        terminals: &mut terminal::Terminals,
+        session: &mut Session,
+        handle: &Handle,
+        target: &str,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        bytes: &[u8],
+        controller: c::Controller,
+    ) {
+        terminals
+            .message(
+                c::HostMessage::Snapshot(c::Snapshot {
+                    session: target.into(),
+                    seq,
+                    cols,
+                    rows,
+                    cell_width: 0,
+                    cell_height: 0,
+                    data: c::TerminalBytes(bytes.to_vec()),
+                    more: false,
+                    preceding_char: None,
+                    unfinished_len: 0,
+                }),
+                session,
+                handle,
+            )
+            .unwrap();
+        terminals
+            .message(
+                c::HostMessage::Resized(c::Resized {
+                    session: target.into(),
+                    seq,
+                    cols,
+                    rows,
+                    cell_width: 0,
+                    cell_height: 0,
+                    controller,
+                }),
+                session,
+                handle,
+            )
+            .unwrap();
+    }
+
+    fn drain_outgoing(session: &mut Session) -> Vec<c::ClientMessage> {
+        session
+            .outgoing
+            .drain(..)
+            .map(|out| {
+                session.queued = session.queued.saturating_sub(out.bytes.len());
+                serde_json::from_slice(&out.bytes).unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn deferred_claim_drains_on_snapshot_completion_preserves_resync_pending_and_survives_races_1679(
+    ) {
+        use runner_core::protocol::terminal::{TerminalController, TerminalFrame};
+
+        // Timing 1: deferred claim fires when Snapshot 1 settles None, L1 replaces BEFORE
+        // Snapshot 2 (getting Snapshot 1 immediately as live L2 with zero redundant Viewport),
+        // then Snapshot 2 upgrades L2 -> L3 and resync_pending returns cleanly to 0.
+        {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (reply, rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: true,
+                    },
+                    reply,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut session);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                1,
+                80,
+                24,
+                b"init",
+                c::Controller::You,
+            );
+            let mut l1 = rx.await.unwrap().unwrap();
+
+            // Simulate an in-flight attach/reattach (`requested == true`, then `assembling.is_some()`).
+            terminals.disconnected("transient");
+            terminals.reattach(&mut session, &handle, false).unwrap();
+            let _ = drain_outgoing(&mut session);
+
+            // First claim during `requested == true`, then superseded during `assembling.is_some()`.
+            let (claim1_tx, claim1_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 100, 30, 0, 0, claim1_tx, &mut session, &handle);
+            assert!(terminals.has_pending_attach());
+            assert!(drain_outgoing(&mut session).is_empty());
+
+            // Start assembling Snapshot 1 (`more: true`).
+            terminals
+                .message(
+                    c::HostMessage::Snapshot(c::Snapshot {
+                        session: "s1".into(),
+                        seq: 2,
+                        cols: 52,
+                        rows: 36,
+                        cell_width: 0,
+                        cell_height: 0,
+                        data: c::TerminalBytes(b"snap1-".to_vec()),
+                        more: true,
+                        preceding_char: None,
+                        unfinished_len: 0,
+                    }),
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let (claim2_tx, claim2_rx) = oneshot::channel();
+            terminals.claim(
+                "s1".into(),
+                120,
+                40,
+                9,
+                18,
+                claim2_tx,
+                &mut session,
+                &handle,
+            );
+            // Superseded claim resolves immediately with Ok(Null); newer claim stays pending.
+            assert_eq!(claim1_rx.await.unwrap().unwrap(), serde_json::Value::Null);
+            assert!(terminals.has_pending_attach());
+
+            // Non-take attach with stale geometry while pending_claim is active and resync_pending == 0
+            // must NOT clobber stream.config's newer (120, 40, 9, 18) geometry.
+            let (bystander_tx, bystander_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    bystander_tx,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let bystander_msgs = drain_outgoing(&mut session);
+            assert!(matches!(
+                bystander_msgs.as_slice(),
+                [c::ClientMessage::Viewport(v)]
+                    if v.cols == 120 && v.rows == 40 && v.cell_width == Some(9) && v.cell_height == Some(18)
+            ));
+
+            // Finish Snapshot 1 with Controller::None -> L1 gets Resync, bystander gets Snap1,
+            // and deferred Attach(IfFree, 120, 40, 9, 18) fires automatically!
+            terminals
+                .message(
+                    c::HostMessage::Snapshot(c::Snapshot {
+                        session: "s1".into(),
+                        seq: 2,
+                        cols: 52,
+                        rows: 36,
+                        cell_width: 0,
+                        cell_height: 0,
+                        data: c::TerminalBytes(b"free".to_vec()),
+                        more: false,
+                        preceding_char: None,
+                        unfinished_len: 0,
+                    }),
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            terminals
+                .message(
+                    c::HostMessage::Resized(c::Resized {
+                        session: "s1".into(),
+                        seq: 2,
+                        cols: 52,
+                        rows: 36,
+                        cell_width: 0,
+                        cell_height: 0,
+                        controller: c::Controller::None,
+                    }),
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let mut bystander = bystander_rx.await.unwrap().unwrap();
+            assert_eq!(bystander.snapshot.bytes, b"snap1-free");
+            assert!(matches!(l1.frames.recv().unwrap(), TerminalFrame::Resync));
+            let sent = drain_outgoing(&mut session);
+            let claim_attach_id = match sent.as_slice() {
+                [c::ClientMessage::Attach(req)] => {
+                    assert_eq!(req.control, c::ControlMode::IfFree);
+                    assert_eq!((req.cols, req.rows), (120, 40));
+                    assert_eq!((req.cell_width, req.cell_height), (Some(9), Some(18)));
+                    assert_eq!(req.resume, None);
+                    req.id
+                }
+                other => panic!("expected deferred Attach(IfFree), got {other:?}"),
+            };
+
+            // L1's resync replacement arrives BEFORE Snapshot 2 with stale (80, 24) and !take_control:
+            // must be served Snapshot 1 immediately as live L2 with zero outgoing Viewport!
+            let (l2_tx, l2_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    l2_tx,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            assert!(
+                drain_outgoing(&mut session).is_empty(),
+                "resync replacement while deferred claim is in flight must not queue Viewport"
+            );
+            let mut l2 = l2_rx.await.unwrap().unwrap();
+            assert_eq!(l2.snapshot.bytes, b"snap1-free");
+
+            // Host completes claim Result + Snapshot 2 (You, 120x40) BEFORE L1 drops.
+            terminals
+                .attach_result(
+                    claim_attach_id,
+                    &serde_json::Value::Null,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let mut feeds = HashSet::new();
+            session.result(
+                c::ResultMessage {
+                    id: claim_attach_id,
+                    result: serde_json::Value::Null,
+                },
+                &mut feeds,
+            );
+            assert_eq!(claim2_rx.await.unwrap().unwrap(), serde_json::Value::Null);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                3,
+                120,
+                40,
+                b"snap2-you",
+                c::Controller::You,
+            );
+            // Live L2 (and bystander) receive Resync; closed L1 does not increment resync_pending.
+            assert!(matches!(l2.frames.recv().unwrap(), TerminalFrame::Resync));
+            assert!(matches!(
+                bystander.frames.recv().unwrap(),
+                TerminalFrame::Resync
+            ));
+            // Drop old L1 and bystander; replace L2 -> L3.
+            terminals.remove("s1", l1.subscriber_id);
+            terminals.remove("s1", bystander.subscriber_id);
+            let (l3_tx, l3_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 120,
+                        rows: 40,
+                        cell_width: 9,
+                        cell_height: 18,
+                        take_control: false,
+                    },
+                    l3_tx,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            assert!(drain_outgoing(&mut session).is_empty());
+            let l3 = l3_rx.await.unwrap().unwrap();
+            assert_eq!(l3.snapshot.bytes, b"snap2-you");
+            assert_eq!(l3.snapshot.controller, TerminalController::Desktop);
+            assert_eq!((l3.snapshot.cols, l3.snapshot.rows), (120, 40));
+            terminals.remove("s1", l2.subscriber_id);
+
+            // Confirm resync_pending returned to 0: incremental Resized(None) + fresh non-take
+            // attach must send a real Attach(IfFree) rather than consuming a leaked resync_pending.
+            terminals
+                .message(
+                    c::HostMessage::Resized(c::Resized {
+                        session: "s1".into(),
+                        seq: 4,
+                        cols: 120,
+                        rows: 40,
+                        cell_width: 9,
+                        cell_height: 18,
+                        controller: c::Controller::None,
+                    }),
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let (probe_tx, _probe_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 120,
+                        rows: 40,
+                        cell_width: 9,
+                        cell_height: 18,
+                        take_control: false,
+                    },
+                    probe_tx,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            assert!(matches!(
+                drain_outgoing(&mut session).as_slice(),
+                [c::ClientMessage::Attach(req)] if req.control == c::ControlMode::IfFree
+            ));
+            let _ = l3;
+        }
+
+        // Timing 2: Snapshot 2 arrives BEFORE L1 calls attach_for_sync -> L1 gets Snapshot 2
+        // directly in one step and resync_pending returns to 0.
+        {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (reply, rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: true,
+                    },
+                    reply,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut session);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                1,
+                80,
+                24,
+                b"init",
+                c::Controller::You,
+            );
+            let mut l1 = rx.await.unwrap().unwrap();
+
+            terminals.disconnected("drop");
+            terminals.reattach(&mut session, &handle, false).unwrap();
+            let _ = drain_outgoing(&mut session);
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 132, 42, 0, 0, claim_tx, &mut session, &handle);
+
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                2,
+                52,
+                36,
+                b"snap1-none",
+                c::Controller::None,
+            );
+            assert!(matches!(l1.frames.recv().unwrap(), TerminalFrame::Resync));
+            let sent = drain_outgoing(&mut session);
+            let claim_id = match sent.as_slice() {
+                [c::ClientMessage::Attach(req)] if req.cols == 132 && req.rows == 42 => req.id,
+                other => panic!("expected deferred Attach(IfFree, 132x42), got {other:?}"),
+            };
+            terminals
+                .attach_result(claim_id, &serde_json::Value::Null, &mut session, &handle)
+                .unwrap();
+            let mut feeds = HashSet::new();
+            session.result(
+                c::ResultMessage {
+                    id: claim_id,
+                    result: serde_json::Value::Null,
+                },
+                &mut feeds,
+            );
+            assert_eq!(claim_rx.await.unwrap().unwrap(), serde_json::Value::Null);
+
+            // Snapshot 2 completes BEFORE L1 calls attach: closed L1 does not double-count.
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                3,
+                132,
+                42,
+                b"snap2-direct",
+                c::Controller::You,
+            );
+
+            let (l2_tx, l2_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    l2_tx,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            assert!(drain_outgoing(&mut session).is_empty());
+            let l2 = l2_rx.await.unwrap().unwrap();
+            assert_eq!(l2.snapshot.bytes, b"snap2-direct");
+            assert_eq!((l2.snapshot.cols, l2.snapshot.rows), (132, 42));
+            assert_eq!(l2.snapshot.controller, TerminalController::Desktop);
+            terminals.remove("s1", l1.subscriber_id);
+
+            // Verify resync_pending == 0 afterward.
+            terminals
+                .message(
+                    c::HostMessage::Resized(c::Resized {
+                        session: "s1".into(),
+                        seq: 4,
+                        cols: 132,
+                        rows: 42,
+                        cell_width: 0,
+                        cell_height: 0,
+                        controller: c::Controller::None,
+                    }),
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let (probe_tx, _probe_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 132,
+                        rows: 42,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    probe_tx,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            assert!(matches!(
+                drain_outgoing(&mut session).as_slice(),
+                [c::ClientMessage::Attach(req)] if req.control == c::ControlMode::IfFree
+            ));
+            let _ = l2;
+        }
+
+        // Aborted resync: closed listener detaches while another live open listener stays attached;
+        // resync_pending must clamp to 0 (closed_listeners), not 1 (listeners.len()).
+        {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r1, rx1) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: true,
+                    },
+                    r1,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut session);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                1,
+                80,
+                24,
+                b"snap1",
+                c::Controller::You,
+            );
+            let mut l1 = rx1.await.unwrap().unwrap();
+            // Trigger snapshot 2 so l1 becomes closed (`resync_pending == 1`), while a new waiter
+            // delivered at snapshot 2 becomes an open live listener `l2`.
+            terminals.disconnected("drop");
+            terminals.reattach(&mut session, &handle, false).unwrap();
+            let (r2, rx2) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    r2,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut session);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                2,
+                80,
+                24,
+                b"snap2",
+                c::Controller::None,
+            );
+            assert!(matches!(l1.frames.recv().unwrap(), TerminalFrame::Resync));
+            let l2 = rx2.await.unwrap().unwrap();
+            // L1 aborts without replacing; L2 stays open.
+            terminals.remove("s1", l1.subscriber_id);
+            let (r3, _rx3) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    r3,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    drain_outgoing(&mut session).as_slice(),
+                    [c::ClientMessage::Attach(req)] if req.control == c::ControlMode::IfFree
+                ),
+                "clamping resync_pending to closed_listeners must leave 0 pending resyncs"
+            );
+            let _ = l2;
+        }
+
+        // Settled Desktop (different size -> claim-protected Viewport; same size -> Ok(Null))
+        // and settled Browser (-> Ok(Null) without stealing).
+        for (settled_controller, settled_size, claim_size, expect_viewport) in [
+            (c::Controller::You, (120, 40), (140, 44), true),
+            (c::Controller::You, (120, 40), (120, 40), false),
+            (
+                c::Controller::Browser {
+                    name: "iPhone".into(),
+                },
+                (52, 36),
+                (140, 44),
+                false,
+            ),
+        ] {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, _rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    r,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut session);
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim(
+                "s1".into(),
+                claim_size.0,
+                claim_size.1,
+                0,
+                0,
+                claim_tx,
+                &mut session,
+                &handle,
+            );
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                1,
+                settled_size.0,
+                settled_size.1,
+                b"screen",
+                settled_controller,
+            );
+            let msgs = drain_outgoing(&mut session);
+            if expect_viewport {
+                assert!(matches!(
+                    msgs.as_slice(),
+                    [c::ClientMessage::Viewport(v)] if (v.cols, v.rows) == claim_size
+                ));
+                assert!(
+                    session.has_pending_write(),
+                    "claim-derived Viewport must set delays_upgrade = true"
+                );
+            } else {
+                assert!(msgs.is_empty());
+                assert!(!session.has_pending_write());
+                assert_eq!(claim_rx.await.unwrap().unwrap(), serde_json::Value::Null);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_claim_survives_disconnect_refusal_timeout_closed_and_queue_full_1679() {
+        use runner_core::protocol::terminal::TerminalFrame;
+
+        // 1. Disconnect before claim Result fails reply; disconnect after Result preserves Ok;
+        //    in both cases L2 stays live so reconnect reattaches cleanly.
+        for result_arrived in [false, true] {
+            let (mut old, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: true,
+                    },
+                    r,
+                    &mut old,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut old);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut old,
+                &handle,
+                "s1",
+                1,
+                80,
+                24,
+                b"snap0",
+                c::Controller::You,
+            );
+            let mut l1 = rx.await.unwrap().unwrap();
+            terminals.disconnected("prep");
+            terminals.reattach(&mut old, &handle, false).unwrap();
+            let _ = drain_outgoing(&mut old);
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 120, 40, 0, 0, claim_tx, &mut old, &handle);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut old,
+                &handle,
+                "s1",
+                2,
+                52,
+                36,
+                b"snap1",
+                c::Controller::None,
+            );
+            assert!(matches!(l1.frames.recv().unwrap(), TerminalFrame::Resync));
+            let claim_id = match drain_outgoing(&mut old).as_slice() {
+                [c::ClientMessage::Attach(req)] => req.id,
+                other => panic!("expected Attach(IfFree), got {other:?}"),
+            };
+            // Register L2 immediately before disconnect.
+            let (l2_tx, l2_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    l2_tx,
+                    &mut old,
+                    &handle,
+                )
+                .unwrap();
+            let mut l2 = l2_rx.await.unwrap().unwrap();
+            terminals.remove("s1", l1.subscriber_id);
+
+            if result_arrived {
+                terminals
+                    .attach_result(claim_id, &serde_json::Value::Null, &mut old, &handle)
+                    .unwrap();
+                let mut feeds = HashSet::new();
+                old.result(
+                    c::ResultMessage {
+                        id: claim_id,
+                        result: serde_json::Value::Null,
+                    },
+                    &mut feeds,
+                );
+            }
+
+            terminals.disconnected("route dropped");
+            old.fail_pending("route dropped");
+            if result_arrived {
+                assert_eq!(claim_rx.await.unwrap().unwrap(), serde_json::Value::Null);
+            } else {
+                assert!(claim_rx.await.unwrap().is_err());
+            }
+            // Stream stays alive for L2 -> reconnect reattaches and delivers fresh output.
+            assert!(!terminals.is_empty());
+            let (mut fresh, _) = session().await;
+            terminals.reattach(&mut fresh, &handle, true).unwrap();
+            assert!(matches!(
+                drain_outgoing(&mut fresh).as_slice(),
+                [c::ClientMessage::Attach(req)] if req.cols == 120 && req.rows == 40
+            ));
+            complete_snapshot_on(
+                &mut terminals,
+                &mut fresh,
+                &handle,
+                "s1",
+                3,
+                120,
+                40,
+                b"recovered",
+                c::Controller::You,
+            );
+            assert!(matches!(l2.frames.recv().unwrap(), TerminalFrame::Resync));
+            let (l3_tx, l3_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 120,
+                        rows: 40,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    l3_tx,
+                    &mut fresh,
+                    &handle,
+                )
+                .unwrap();
+            let mut l3 = l3_rx.await.unwrap().unwrap();
+            assert_eq!(l3.snapshot.bytes, b"recovered");
+            terminals
+                .message(
+                    c::HostMessage::Output(c::Output {
+                        session: "s1".into(),
+                        seq: 4,
+                        data: c::TerminalBytes(b"live".to_vec()),
+                    }),
+                    &mut fresh,
+                    &handle,
+                )
+                .unwrap();
+            assert!(matches!(
+                l3.frames.recv().unwrap(),
+                TerminalFrame::Output { ref bytes, .. } if bytes == b"live"
+            ));
+            // Verify fresh input also enqueues cleanly on the recovered session.
+            enqueue_test_input(&mut fresh, &handle, "s1", b"recovered-input").await;
+            assert!(matches!(
+                drain_outgoing(&mut fresh).as_slice(),
+                [c::ClientMessage::Input(req)]
+                    if req.session == "s1" && req.data.0 == b"recovered-input"
+            ));
+        }
+
+        // 2. Non-fatal refusal & timeout on a DEFERRED claim with live replacement L2 keep the
+        //    stream intact (output continues, TakeControl -> Resized(You) restores control, and
+        //    fresh input works); NotRunning tears down the stream.
+        for mode in ["nonfatal_error", "timeout", "not_running"] {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: true,
+                    },
+                    r,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut session);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                1,
+                80,
+                24,
+                b"snap0",
+                c::Controller::You,
+            );
+            let mut l1 = rx.await.unwrap().unwrap();
+            // Start a resync/reattach, queue a deferred claim while requested, then settle Snapshot 1
+            // with None so the deferred Attach(IfFree) fires and L1 replaces immediately with live L2.
+            terminals.disconnected("prep");
+            terminals.reattach(&mut session, &handle, false).unwrap();
+            let _ = drain_outgoing(&mut session);
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 120, 40, 0, 0, claim_tx, &mut session, &handle);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                2,
+                52,
+                36,
+                b"snap1",
+                c::Controller::None,
+            );
+            assert!(matches!(l1.frames.recv().unwrap(), TerminalFrame::Resync));
+            let claim_id = match drain_outgoing(&mut session).as_slice() {
+                [c::ClientMessage::Attach(req)] => req.id,
+                other => panic!("expected deferred claim Attach, got {other:?}"),
+            };
+            let (l2_tx, l2_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    l2_tx,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            assert!(drain_outgoing(&mut session).is_empty());
+            let mut l2 = l2_rx.await.unwrap().unwrap();
+            terminals.remove("s1", l1.subscriber_id);
+            // Queue a second coalesced pending_claim while the deferred claim Attach is in flight.
+            let (queued_tx, queued_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 124, 41, 0, 0, queued_tx, &mut session, &handle);
+
+            match mode {
+                "nonfatal_error" => {
+                    if let Some(pending) = session.pending.remove(&claim_id) {
+                        let _ = pending.reply.send(Err("refused".into()));
+                    }
+                    session.attachments.remove(&claim_id);
+                    terminals.refused(claim_id, "refused", false, &handle);
+                }
+                "timeout" => {
+                    session.expire(
+                        &mut terminals,
+                        &handle,
+                        Instant::now() + Duration::from_secs(31),
+                    );
+                }
+                "not_running" => {
+                    if let Some(pending) = session.pending.remove(&claim_id) {
+                        let _ = pending.reply.send(Err("not running".into()));
+                    }
+                    session.attachments.remove(&claim_id);
+                    terminals.refused(claim_id, "not running", true, &handle);
+                }
+                _ => unreachable!(),
+            }
+            assert!(claim_rx.await.unwrap().is_err());
+            assert!(queued_rx.await.unwrap().is_err());
+            if mode == "not_running" {
+                assert!(terminals.is_empty());
+                assert!(l2.frames.recv().is_err());
+            } else {
+                assert!(!terminals.is_empty());
+                assert!(!terminals.has_pending_attach());
+                terminals
+                    .message(
+                        c::HostMessage::Output(c::Output {
+                            session: "s1".into(),
+                            seq: 3,
+                            data: c::TerminalBytes(b"still-alive".to_vec()),
+                        }),
+                        &mut session,
+                        &handle,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    l2.frames.recv().unwrap(),
+                    TerminalFrame::Output { ref bytes, .. } if bytes == b"still-alive"
+                ));
+                // TakeControl recovery on the live stream succeeds, delivers Resized(You) to L2,
+                // and accepts fresh input afterward.
+                let take_id = handle.next_id();
+                let take_msg = c::ClientMessage::TakeControl(c::ViewportRequest {
+                    id: take_id,
+                    session: "s1".into(),
+                    cols: 124,
+                    rows: 41,
+                    cell_width: None,
+                    cell_height: None,
+                });
+                let (take_tx, take_rx) = oneshot::channel();
+                terminals.viewport(&take_msg);
+                session.request(take_msg, take_tx);
+                assert!(matches!(
+                    drain_outgoing(&mut session).as_slice(),
+                    [c::ClientMessage::TakeControl(v)]
+                        if v.id == take_id && v.cols == 124 && v.rows == 41
+                ));
+                let mut feeds = HashSet::new();
+                session.result(
+                    c::ResultMessage {
+                        id: take_id,
+                        result: serde_json::Value::Null,
+                    },
+                    &mut feeds,
+                );
+                assert_eq!(take_rx.await.unwrap().unwrap(), serde_json::Value::Null);
+                terminals
+                    .message(
+                        c::HostMessage::Resized(c::Resized {
+                            session: "s1".into(),
+                            seq: 4,
+                            cols: 124,
+                            rows: 41,
+                            cell_width: 0,
+                            cell_height: 0,
+                            controller: c::Controller::You,
+                        }),
+                        &mut session,
+                        &handle,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    l2.frames.recv().unwrap(),
+                    TerminalFrame::Resized {
+                        cols: 124,
+                        rows: 41,
+                        controller: runner_core::protocol::terminal::TerminalController::Desktop,
+                        ..
+                    }
+                ));
+                enqueue_test_input(&mut session, &handle, "s1", b"after-recovery").await;
+                assert!(matches!(
+                    drain_outgoing(&mut session).as_slice(),
+                    [c::ClientMessage::Input(req)]
+                        if req.session == "s1" && req.data.0 == b"after-recovery"
+                ));
+            }
+        }
+
+        // 3. HostMessage::Closed before Snapshot 2 delivers and renders valid final Snapshot 1
+        //    cleanly in a real TerminalMirror under BOTH timings (L2 already registered before
+        //    Closed, and L1 still awaiting replacement when Closed + NotRunning arrive).
+        for l2_registered_first in [true, false] {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: true,
+                    },
+                    r,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut session);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                1,
+                80,
+                24,
+                b"init-screen",
+                c::Controller::You,
+            );
+            let l1 = rx.await.unwrap().unwrap();
+            let l1_sub = l1.subscriber_id;
+
+            let (gate_entered_tx, gate_entered_rx) = std::sync::mpsc::channel();
+            let (gate_release_tx, gate_release_rx) = std::sync::mpsc::channel();
+            let transport = Arc::new(DirectTerminalsTransport {
+                attachments: StdMutex::new(VecDeque::from([l1])),
+                resync_gate: StdMutex::new(None),
+            });
+            let wake_notify = Arc::new(tokio::sync::Notify::new());
+            let wake = wake_notify.clone();
+            let mirror = {
+                let transport = transport.clone();
+                tokio::task::spawn_blocking(move || {
+                    runner_terminal::terminal::TerminalMirror::attach_remote(
+                        runner_core::protocol::DaemonClient::new(transport),
+                        "2/s1".into(),
+                        Arc::new(move || wake.notify_waiters()),
+                    )
+                    .unwrap()
+                })
+                .await
+                .unwrap()
+            };
+            let _view = mirror.view();
+            assert!(mirror
+                .viewport_snapshot()
+                .view()
+                .visible_lines()
+                .join("\n")
+                .contains("init-screen"));
+            *transport.resync_gate.lock().unwrap() = Some((gate_entered_tx, gate_release_rx));
+
+            // Trigger resync + deferred claim, then complete Snapshot 1 ("final-snap1", None).
+            terminals.disconnected("prep");
+            terminals.reattach(&mut session, &handle, false).unwrap();
+            let _ = drain_outgoing(&mut session);
+            let (claim_tx, _claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 120, 40, 0, 0, claim_tx, &mut session, &handle);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                2,
+                52,
+                36,
+                b"final-snap1",
+                c::Controller::None,
+            );
+            let claim_id = match drain_outgoing(&mut session).as_slice() {
+                [c::ClientMessage::Attach(req)] => req.id,
+                other => panic!("expected Attach(IfFree), got {other:?}"),
+            };
+            let (queued_tx, queued_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 122, 40, 0, 0, queued_tx, &mut session, &handle);
+
+            // Wait for MirrorActor::start_resync to enter attach_for_sync gate.
+            tokio::task::spawn_blocking(move || {
+                gate_entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("mirror resync must enter attach gate");
+            })
+            .await
+            .unwrap();
+
+            if l2_registered_first {
+                let (l2_tx, l2_rx) = oneshot::channel();
+                terminals
+                    .attach(
+                        RemoteTerminal {
+                            computer: "2".into(),
+                            session: "s1".into(),
+                            cols: 80,
+                            rows: 24,
+                            cell_width: 0,
+                            cell_height: 0,
+                            take_control: false,
+                        },
+                        l2_tx,
+                        &mut session,
+                        &handle,
+                    )
+                    .unwrap();
+                let l2 = l2_rx.await.unwrap().unwrap();
+                transport.attachments.lock().unwrap().push_back(l2);
+                gate_release_tx.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let notified = wake_notify.notified();
+                        if mirror
+                            .viewport_snapshot()
+                            .view()
+                            .visible_lines()
+                            .join("\n")
+                            .contains("final-snap1")
+                        {
+                            break;
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .expect("TerminalMirror must render final-snap1 once L2 registers");
+                terminals.remove("s1", l1_sub);
+
+                terminals
+                    .message(
+                        c::HostMessage::Closed(c::Closed {
+                            session: "s1".into(),
+                            reason: c::ClosedReason::Exited,
+                        }),
+                        &mut session,
+                        &handle,
+                    )
+                    .unwrap();
+                assert!(queued_rx.await.unwrap().is_err());
+                terminals.refused(claim_id, "not running", true, &handle);
+            } else {
+                // Closed + NotRunning arrive BEFORE L1 replaces itself.
+                terminals
+                    .message(
+                        c::HostMessage::Closed(c::Closed {
+                            session: "s1".into(),
+                            reason: c::ClosedReason::Exited,
+                        }),
+                        &mut session,
+                        &handle,
+                    )
+                    .unwrap();
+                assert!(queued_rx.await.unwrap().is_err());
+                terminals.refused(claim_id, "not running", true, &handle);
+
+                let (l2_tx, l2_rx) = oneshot::channel();
+                terminals
+                    .attach(
+                        RemoteTerminal {
+                            computer: "2".into(),
+                            session: "s1".into(),
+                            cols: 80,
+                            rows: 24,
+                            cell_width: 0,
+                            cell_height: 0,
+                            take_control: false,
+                        },
+                        l2_tx,
+                        &mut session,
+                        &handle,
+                    )
+                    .unwrap();
+                let l2 = l2_rx.await.unwrap().unwrap();
+                transport.attachments.lock().unwrap().push_back(l2);
+                gate_release_tx.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let notified = wake_notify.notified();
+                        if mirror
+                            .viewport_snapshot()
+                            .view()
+                            .visible_lines()
+                            .join("\n")
+                            .contains("final-snap1")
+                        {
+                            break;
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .expect(
+                    "TerminalMirror must still render final-snap1 when Closed precedes L1 replacement",
+                );
+            }
+
+            mirror.flush();
+            assert!(
+                mirror
+                    .viewport_snapshot()
+                    .view()
+                    .visible_lines()
+                    .join("\n")
+                    .contains("final-snap1"),
+                "TerminalMirror must retain rendered final-snap1 after Closed (l2_first={l2_registered_first})"
+            );
+            drop(mirror);
+        }
+
+        // 4. Queue-full during deferred claim drain in message() (both None->Attach and Desktop->Viewport)
+        //    and during attach_result()'s invalid-replay fallback fails waiters/claims locally and
+        //    returns Ok(()) without dropping the route.
+        for settled_controller in [c::Controller::None, c::Controller::You] {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, _rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    r,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut session);
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 120, 40, 0, 0, claim_tx, &mut session, &handle);
+            // Saturate outgoing queue so session.queue fails with queue-full.
+            session.queued = c::MAX_MESSAGE_SIZE;
+            complete_snapshot_on(
+                &mut terminals,
+                &mut session,
+                &handle,
+                "s1",
+                1,
+                80,
+                24,
+                b"snap",
+                settled_controller,
+            );
+            assert_eq!(
+                claim_rx.await.unwrap().unwrap_err().message,
+                "Remote request queue is full"
+            );
+            assert!(!terminals.has_pending_attach());
+        }
+
+        // Invalid-replay fallback in attach_result(resumed: true) hitting queue-full:
+        {
+            let (mut old, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: true,
+                    },
+                    r,
+                    &mut old,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut old);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut old,
+                &handle,
+                "s1",
+                1,
+                80,
+                24,
+                b"init",
+                c::Controller::You,
+            );
+            let _l1 = rx.await.unwrap().unwrap();
+            // Overflow replay buffer so replay_valid becomes false while resume_eligible stays true.
+            for seq in
+                2..=(runner_core::protocol::terminal::REMOTE_TERMINAL_QUEUE_CAPACITY as u64 + 3)
+            {
+                terminals
+                    .message(
+                        c::HostMessage::Output(c::Output {
+                            session: "s1".into(),
+                            seq,
+                            data: c::TerminalBytes(b"x".to_vec()),
+                        }),
+                        &mut old,
+                        &handle,
+                    )
+                    .unwrap();
+            }
+            terminals.disconnected("drop");
+            let (mut fresh, _) = session().await;
+            terminals.reattach(&mut fresh, &handle, true).unwrap();
+            let reattach_id = match drain_outgoing(&mut fresh).as_slice() {
+                [c::ClientMessage::Attach(req)] => {
+                    assert!(req.resume.is_some());
+                    req.id
+                }
+                other => panic!("expected resuming attach, got {other:?}"),
+            };
+            // Queue both a waiting attach and a pending_claim while reattach is in flight.
+            let (wait_tx, wait_rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    wait_tx,
+                    &mut fresh,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut fresh);
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 120, 40, 0, 0, claim_tx, &mut fresh, &handle);
+
+            // Saturate outgoing queue -> invalid-replay fallback must fail locally and return Ok(()).
+            fresh.queued = c::MAX_MESSAGE_SIZE;
+            terminals
+                .attach_result(
+                    reattach_id,
+                    &serde_json::json!({"resumed": true}),
+                    &mut fresh,
+                    &handle,
+                )
+                .expect("queue-full during invalid-replay fallback must not drop the route");
+            assert_eq!(
+                wait_rx.await.unwrap().err().unwrap(),
+                "Remote request queue is full"
+            );
+            assert_eq!(
+                claim_rx.await.unwrap().unwrap_err().message,
+                "Remote request queue is full"
+            );
+            assert!(!terminals.has_pending_attach());
+        }
+
+        // 5. disconnected(), refused() (initial attach before claim dispatch), close(), and
+        //    remove() all fail any queued pending_claim and waiter with error (never silent Ok).
+        {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    r,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 120, 40, 0, 0, claim_tx, &mut session, &handle);
+            terminals.disconnected("route lost before snapshot");
+            assert_eq!(
+                rx.await.unwrap().err().unwrap(),
+                "route lost before snapshot"
+            );
+            assert_eq!(
+                claim_rx.await.unwrap().unwrap_err().message,
+                "route lost before snapshot"
+            );
+            assert!(!terminals.has_pending_attach());
+        }
+        {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    r,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let attach_id = match drain_outgoing(&mut session).as_slice() {
+                [c::ClientMessage::Attach(req)] => req.id,
+                other => panic!("expected initial Attach, got {other:?}"),
+            };
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 120, 40, 0, 0, claim_tx, &mut session, &handle);
+            // Initial attach refusal is fatal even with terminal_gone = false and drains pending_claim.
+            terminals.refused(attach_id, "initial attach refused", false, &handle);
+            assert_eq!(rx.await.unwrap().err().unwrap(), "initial attach refused");
+            assert_eq!(
+                claim_rx.await.unwrap().unwrap_err().message,
+                "initial attach refused"
+            );
+            assert!(terminals.is_empty());
+        }
+        {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, _rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    r,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 120, 40, 0, 0, claim_tx, &mut session, &handle);
+            terminals.close();
+            assert!(claim_rx.await.unwrap().is_err());
+        }
+        {
+            let (mut session, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r, rx) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: false,
+                    },
+                    r,
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            drop(rx);
+            let (claim_tx, claim_rx) = oneshot::channel();
+            terminals.claim("s1".into(), 120, 40, 0, 0, claim_tx, &mut session, &handle);
+            terminals.remove("s1", 999);
+            assert!(claim_rx.await.unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn post_resume_claim_orderings_preserve_resume_and_clear_on_resized_1679() {
+        // Test BOTH orderings when pre-disconnect stream.controller == None:
+        //   Ordering A: Claim arrives BEFORE Result { resumed: true }
+        //   Ordering B: Claim arrives AFTER Result { resumed: true } and BEFORE replayed Resized
+        for claim_before_result in [true, false] {
+            for changed_size in [false, true] {
+                let (mut old, handle) = session().await;
+                let mut terminals = terminal::Terminals::default();
+                let (r, rx) = oneshot::channel();
+                terminals
+                    .attach(
+                        RemoteTerminal {
+                            computer: "2".into(),
+                            session: "s1".into(),
+                            cols: 120,
+                            rows: 40,
+                            cell_width: 9,
+                            cell_height: 18,
+                            take_control: false,
+                        },
+                        r,
+                        &mut old,
+                        &handle,
+                    )
+                    .unwrap();
+                let _ = drain_outgoing(&mut old);
+                complete_snapshot_on(
+                    &mut terminals,
+                    &mut old,
+                    &handle,
+                    "s1",
+                    7,
+                    120,
+                    40,
+                    b"free-screen",
+                    c::Controller::None,
+                );
+                let _l1 = rx.await.unwrap().unwrap();
+                terminals.disconnected("route lost");
+
+                let (mut fresh, _) = session().await;
+                terminals.reattach(&mut fresh, &handle, true).unwrap();
+                let reattach_id = match drain_outgoing(&mut fresh).as_slice() {
+                    [c::ClientMessage::Attach(req)] => {
+                        assert_eq!(req.resume, Some(7));
+                        assert_eq!((req.cols, req.rows), (120, 40));
+                        req.id
+                    }
+                    other => panic!("expected resuming attach, got {other:?}"),
+                };
+
+                let (target_cols, target_rows) = if changed_size { (136, 42) } else { (120, 40) };
+                let (claim_tx, claim_rx) = oneshot::channel();
+                if claim_before_result {
+                    terminals.claim(
+                        "s1".into(),
+                        target_cols,
+                        target_rows,
+                        0,
+                        0,
+                        claim_tx,
+                        &mut fresh,
+                        &handle,
+                    );
+                    assert!(drain_outgoing(&mut fresh).is_empty());
+                    terminals
+                        .attach_result(
+                            reattach_id,
+                            &serde_json::json!({"resumed": true}),
+                            &mut fresh,
+                            &handle,
+                        )
+                        .unwrap();
+                } else {
+                    terminals
+                        .attach_result(
+                            reattach_id,
+                            &serde_json::json!({"resumed": true}),
+                            &mut fresh,
+                            &handle,
+                        )
+                        .unwrap();
+                    terminals.claim(
+                        "s1".into(),
+                        target_cols,
+                        target_rows,
+                        0,
+                        0,
+                        claim_tx,
+                        &mut fresh,
+                        &handle,
+                    );
+                }
+
+                let sent = drain_outgoing(&mut fresh);
+                if changed_size {
+                    assert!(
+                        matches!(
+                            sent.as_slice(),
+                            [c::ClientMessage::Viewport(v)] if (v.cols, v.rows) == (136, 42)
+                        ),
+                        "changed post-resume geometry must send Viewport (never cold Attach), got {sent:?}"
+                    );
+                    assert!(
+                        fresh.has_pending_write(),
+                        "post-resume claim-derived Viewport must delay higher-route upgrades"
+                    );
+                    // A repeated claim at the updated (136, 42) before Resized must be a no-op.
+                    let (dup_tx, dup_rx) = oneshot::channel();
+                    terminals.claim("s1".into(), 136, 42, 0, 0, dup_tx, &mut fresh, &handle);
+                    assert!(drain_outgoing(&mut fresh).is_empty());
+                    assert_eq!(dup_rx.await.unwrap().unwrap(), serde_json::Value::Null);
+                } else {
+                    assert!(
+                        sent.is_empty(),
+                        "identical post-resume geometry must never fire cold Attach or Viewport, got {sent:?}"
+                    );
+                    assert_eq!(claim_rx.await.unwrap().unwrap(), serde_json::Value::Null);
+                }
+
+                // Once any HostMessage::Resized arrives (e.g., genuine release to None),
+                // resumed_geometry clears so the next claim sends Attach(IfFree) normally.
+                terminals
+                    .message(
+                        c::HostMessage::Resized(c::Resized {
+                            session: "s1".into(),
+                            seq: 8,
+                            cols: 52,
+                            rows: 36,
+                            cell_width: 0,
+                            cell_height: 0,
+                            controller: c::Controller::None,
+                        }),
+                        &mut fresh,
+                        &handle,
+                    )
+                    .unwrap();
+                let (next_tx, _next_rx) = oneshot::channel();
+                terminals.claim(
+                    "s1".into(),
+                    target_cols,
+                    target_rows,
+                    0,
+                    0,
+                    next_tx,
+                    &mut fresh,
+                    &handle,
+                );
+                assert!(
+                    matches!(
+                        drain_outgoing(&mut fresh).as_slice(),
+                        [c::ClientMessage::Attach(req)]
+                            if req.control == c::ControlMode::IfFree
+                                && req.resume.is_none()
+                                && (req.cols, req.rows) == (target_cols, target_rows)
+                    ),
+                    "after Resized(None) clears resumed_geometry, claim must send Attach(IfFree)"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_browser_snapshot_and_resized_none_replay_bumps_occupied_epoch_once_1679() {
+        use runner_core::protocol::terminal::TerminalController;
+        use runner_core::protocol::DaemonClient;
+
+        let (mut session, handle) = session().await;
+        let mut terminals = terminal::Terminals::default();
+        let (r1, rx1) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: false,
+                },
+                r1,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let _ = drain_outgoing(&mut session);
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "s1",
+            1,
+            80,
+            24,
+            b"initial-free",
+            c::Controller::None,
+        );
+        let initial = rx1.await.unwrap().unwrap();
+
+        let (gate_entered_tx, gate_entered_rx) = std::sync::mpsc::channel();
+        let (gate_release_tx, gate_release_rx) = std::sync::mpsc::channel();
+        let transport = Arc::new(DirectTerminalsTransport {
+            attachments: StdMutex::new(VecDeque::from([initial])),
+            resync_gate: StdMutex::new(None),
+        });
+        let occupied_epoch = Arc::new(AtomicU64::new(0));
+        let observed_controllers = Arc::new(StdMutex::new(Vec::<TerminalController>::new()));
+        let mirror_slot: Arc<
+            std::sync::OnceLock<std::sync::Weak<runner_terminal::terminal::TerminalMirror>>,
+        > = Arc::new(std::sync::OnceLock::new());
+        let wake_notify = Arc::new(tokio::sync::Notify::new());
+        let wake_mirror = mirror_slot.clone();
+        let wake_occupied = occupied_epoch.clone();
+        let wake_controllers = observed_controllers.clone();
+        let wake_n = wake_notify.clone();
+        let mirror = {
+            let transport = transport.clone();
+            tokio::task::spawn_blocking(move || {
+                let m = runner_terminal::terminal::TerminalMirror::attach_remote(
+                    DaemonClient::new(transport),
+                    "2/s1".into(),
+                    Arc::new(move || {
+                        if let Some(m) = wake_mirror.get().and_then(std::sync::Weak::upgrade) {
+                            let controller = m.control().controller;
+                            wake_controllers.lock().unwrap().push(controller.clone());
+                            if controller != TerminalController::None {
+                                wake_occupied.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                        wake_n.notify_waiters();
+                    }),
+                )
+                .unwrap();
+                let _ = mirror_slot.set(Arc::downgrade(&m));
+                m
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(mirror.control().controller, TerminalController::None);
+        let _view = mirror.view();
+        assert_eq!(occupied_epoch.load(Ordering::Acquire), 0);
+
+        // Uninterrupted None output must NOT bump occupied_epoch.
+        terminals
+            .message(
+                c::HostMessage::Output(c::Output {
+                    session: "s1".into(),
+                    seq: 2,
+                    data: c::TerminalBytes(b"-still-free".to_vec()),
+                }),
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = wake_notify.notified();
+                if mirror
+                    .viewport_snapshot()
+                    .view()
+                    .visible_lines()
+                    .join("\n")
+                    .contains("initial-free-still-free")
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(occupied_epoch.load(Ordering::Acquire), 0);
+
+        // Hold L1's resync replacement at the gate while a real Browser snapshot completes
+        // followed by an incremental Resized(None) in stream.replay BEFORE L1 replaces itself.
+        *transport.resync_gate.lock().unwrap() = Some((gate_entered_tx, gate_release_rx));
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "s1",
+            10,
+            52,
+            36,
+            b"browser-snap",
+            c::Controller::Browser {
+                name: "iPhone".into(),
+            },
+        );
+        // Wait for MirrorActor::start_resync to enter attach_for_sync before queuing Resized(None).
+        tokio::task::spawn_blocking(move || {
+            gate_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("resync replacement must enter attach gate");
+        })
+        .await
+        .unwrap();
+        terminals
+            .message(
+                c::HostMessage::Resized(c::Resized {
+                    session: "s1".into(),
+                    seq: 11,
+                    cols: 52,
+                    rows: 36,
+                    cell_width: 0,
+                    cell_height: 0,
+                    controller: c::Controller::None,
+                }),
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        // Produce L1's real replacement attachment from Terminals (carrying Browser snapshot +
+        // replayed incremental Resized(None) frame) and release the gate.
+        let (r2, rx2) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: false,
+                },
+                r2,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let replacement = rx2.await.unwrap().unwrap();
+        assert!(matches!(
+            replacement.snapshot.controller,
+            TerminalController::Browser { ref name, .. } if name == "iPhone"
+        ));
+        transport.attachments.lock().unwrap().push_back(replacement);
+        gate_release_tx.send(()).unwrap();
+
+        // Include occupied_epoch > 0 and observed_controllers.last() == Some(None) in the
+        // predicate because restore() publishes text before complete_resync() applies Browser,
+        // and apply_controller() publishes None just before the waker appends it to
+        // observed_controllers.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = wake_notify.notified();
+                let text = mirror.viewport_snapshot().view().visible_lines().join("\n");
+                if text.contains("browser-snap")
+                    && occupied_epoch.load(Ordering::Acquire) > 0
+                    && mirror.control().controller == TerminalController::None
+                    && observed_controllers.lock().unwrap().last() == Some(&TerminalController::None)
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect(
+            "mirror must apply Browser snapshot, bump occupied_epoch, then apply replayed Resized(None)",
+        );
+        // Verify exactly one occupied Browser episode transitioned to None.
+        let mut transitions = observed_controllers.lock().unwrap().clone();
+        transitions.dedup();
+        let browser_episodes = transitions
+            .iter()
+            .filter(|c| matches!(c, TerminalController::Browser { name, .. } if name == "iPhone"))
+            .count();
+        assert_eq!(
+            browser_episodes, 1,
+            "expected exactly one occupied Browser episode before None, got {transitions:?}"
+        );
+        assert_eq!(transitions.last(), Some(&TerminalController::None));
+        let settled_epoch = occupied_epoch.load(Ordering::Acquire);
+
+        // An uninterrupted None snapshot afterward must NOT bump occupied_epoch.
+        let (gate2_entered_tx, gate2_entered_rx) = std::sync::mpsc::channel();
+        let (gate2_release_tx, gate2_release_rx) = std::sync::mpsc::channel();
+        *transport.resync_gate.lock().unwrap() = Some((gate2_entered_tx, gate2_release_rx));
+        let (r3, rx3) = oneshot::channel();
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "s1",
+            20,
+            52,
+            36,
+            b"none-only-snap",
+            c::Controller::None,
+        );
+        tokio::task::spawn_blocking(move || {
+            gate2_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second resync replacement must enter attach gate");
+        })
+        .await
+        .unwrap();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: false,
+                },
+                r3,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let snap3 = rx3.await.unwrap().unwrap();
+        transport.attachments.lock().unwrap().push_back(snap3);
+        gate2_release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = wake_notify.notified();
+                let text = mirror.viewport_snapshot().view().visible_lines().join("\n");
+                if text.contains("none-only-snap") {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            occupied_epoch.load(Ordering::Acquire),
+            settled_epoch,
+            "uninterrupted None snapshot must not bump occupied_epoch"
+        );
+        drop(mirror);
     }
 }

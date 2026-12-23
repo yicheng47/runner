@@ -2908,3 +2908,338 @@ async fn worktree_remove_requires_both_preview_and_remove_capabilities_at_route_
         );
     }
 }
+
+#[tokio::test]
+async fn two_client_handoff_through_server_socket_and_mirror_recovers_size_without_detach_1679() {
+    let host = Host::new().await;
+    let session = host.start().await;
+    host.wait_live(&session).await;
+
+    // Wire Client B's real runnerd IPC server (`server.rs` + `SocketTransport`) + `TerminalMirror`.
+    let root_b = super::super::super::tests::socket_root();
+    let mut client_b_core = crate::test_support::test_core_in(root_b.path().into());
+    client_b_core.events = host.fixture.client.0.events.clone();
+    client_b_core.remote = super::super::super::RemoteHandle {
+        client: Some(host.fixture.client.clone()),
+        ..Default::default()
+    };
+    let server_b =
+        super::super::super::tests::SocketHarness::new(root_b.path(), client_b_core).await;
+    let ipc_b = server_b.client(Duration::from_secs(5)).await;
+
+    let config_b = RemoteTerminal {
+        computer: "2".into(),
+        session: session.clone(),
+        cols: 120,
+        rows: 40,
+        cell_width: 0,
+        cell_height: 0,
+        take_control: true,
+    };
+    let address_b = config_b.address();
+    let transport_b = IpcRemoteMirrorTransport::new(ipc_b.clone(), config_b);
+    let wake_notify = Arc::new(tokio::sync::Notify::new());
+    let wake = wake_notify.clone();
+    let mirror_b = tokio::task::spawn_blocking(move || {
+        runner_terminal::terminal::TerminalMirror::attach_remote(
+            runner_core::protocol::DaemonClient::new(transport_b),
+            address_b,
+            Arc::new(move || wake.notify_waiters()),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let _view_b = mirror_b.view();
+
+    assert_eq!(mirror_b.size(), (120, 40));
+    assert_eq!(mirror_b.control().controller, TerminalController::Desktop);
+    assert_eq!(
+        host.core.sessions.terminal_model(&session).unwrap().size(),
+        (120, 40)
+    );
+
+    // Helper: create and pair a real second remote client (Client A, simulating iPhone) on the
+    // same host `Channels` + `LingerStore` relay.
+    let make_client_a = || async {
+        let root_a = tempfile::tempdir().unwrap();
+        let saved_a = Saved {
+            version: 1,
+            origin: "https://relay.invalid".into(),
+            host_id: "1".into(),
+            relay_url: "wss://relay.invalid/relay/host".into(),
+            account: Default::default(),
+            host_name: "iPhone".into(),
+            fingerprint: "iphone-local".into(),
+            activated: true,
+            claim_expires_at: chrono::Utc::now(),
+            paused: true,
+            stopped: None,
+        };
+        saved_a.save(root_a.path()).unwrap();
+        let store_a = Arc::new(MemoryStore::default());
+        store_a
+            .put(
+                &saved_a.origin,
+                &serde_json::to_vec(&Secrets {
+                    v: 2,
+                    key: None,
+                    credential: Secret("iphone-credential".into()),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let (status_a, status_rx_a) = watch::channel(RemoteStatus {
+            state: RemoteState::Paused,
+            origin: saved_a.origin.clone(),
+            host_id: Some(saved_a.host_id.clone()),
+            ..Default::default()
+        });
+        let cancel_a = CancellationToken::new();
+        let signal_a = Arc::new(liveness::Signal::default());
+        let (wake_a, wake_rx_a) = watch::channel(0u64);
+        let client_a = Client::new(
+            root_a.path().into(),
+            store_a,
+            status_rx_a,
+            crate::events::EventChannel::new(),
+            cancel_a.clone(),
+            transport::HttpClient::new(),
+            signal_a.subscribe_power(),
+            wake_rx_a,
+            Clock {
+                wall: Some(host.fixture.wall.clone()),
+                disable_native_watch: true,
+            },
+        );
+        assert!(client_a.0.service.set(host.fixture.relay.clone()).is_ok());
+        client_a
+            .pair_link(host.fixture.open_pairing_link())
+            .await
+            .unwrap();
+        (root_a, status_a, wake_a, cancel_a, client_a)
+    };
+
+    // Round 1: Client A takes control at (52, 36), then sends explicit `Detach`.
+    // Round 2: Client A takes control at (52, 36), then drops its channel into `LingerStore`.
+    for drop_into_linger in [false, true] {
+        let (_root_a, _status_a, _wake_a, cancel_a, client_a) = make_client_a().await;
+        let attach_a = client_a
+            .attach(RemoteTerminal {
+                computer: "2".into(),
+                session: session.clone(),
+                cols: 52,
+                rows: 36,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(attach_a.snapshot.controller, TerminalController::Desktop);
+
+        // Client B's TerminalMirror observes iPhone's (52, 36) size and Browser controller.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = wake_notify.notified();
+                if mirror_b.size() == (52, 36)
+                    && matches!(
+                        mirror_b.control().controller,
+                        TerminalController::Browser { ref name, .. } if name == "iPhone"
+                    )
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("Client B mirror must observe iPhone taking control at (52, 36)");
+
+        // Client A leaves via explicit Detach (round 1) or channel drop into LingerStore (round 2).
+        // On channel drop, keep `attach_a` alive until `LingerStore` parking is confirmed so
+        // dropping `attach_a` cannot schedule `ClientMessage::Detach`.
+        let detaches_before_exit = host.fixture.core.detach_calls.lock().unwrap().len();
+        let _held_attach_a = if drop_into_linger {
+            cancel_a.cancel();
+            Some(attach_a)
+        } else {
+            drop(attach_a);
+            None
+        };
+
+        // Wait for Client B's TerminalMirror to observe Controller::None (and LingerStore parking
+        // on the channel-loss round).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = wake_notify.notified();
+                let parked_ready = !drop_into_linger || host.fixture.linger.len() == 1;
+                if mirror_b.control().controller == TerminalController::None && parked_ready {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("Client B mirror must observe Controller::None after Client A leaves");
+
+        let client_a_explicit_detaches: Vec<_> = host
+            .fixture
+            .core
+            .detach_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(detaches_before_exit)
+            .filter(|(_, ch, release)| *ch != 1 && *release)
+            .cloned()
+            .collect();
+        if drop_into_linger {
+            assert_eq!(
+                host.fixture.linger.len(),
+                1,
+                "channel drop must park Client A's terminal in LingerStore"
+            );
+            assert!(
+                client_a_explicit_detaches.is_empty(),
+                "channel drop must release via LingerStore/channel lease, not ClientMessage::Detach: {client_a_explicit_detaches:?}"
+            );
+        } else {
+            assert_eq!(
+                host.fixture.linger.len(),
+                0,
+                "explicit Detach must not park in LingerStore"
+            );
+            assert!(
+                !client_a_explicit_detaches.is_empty(),
+                "round 1 must release via explicit ClientMessage::Detach"
+            );
+        }
+
+        let epoch_before = mirror_b.attach_epoch();
+        let attaches_before = host.fixture.core.attaches.load(Ordering::Relaxed);
+        let detaches_before = host.fixture.core.detach_calls.lock().unwrap().len();
+        let sizes_before = host.fixture.core.sizes.lock().unwrap().len();
+
+        // Client B claims control at (120, 40) through real IPC server + SocketTransport.
+        let ipc_call = ipc_b.clone();
+        let target = session.clone();
+        tokio::task::spawn_blocking(move || {
+            ipc_call
+                .remote_claim_control("2".into(), target, 120, 40, 0, 0)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+
+        // MirrorActor::start_resync() processes wire::RESYNC while keeping active_subscription
+        // alive until complete_resync() runs restore() (+1) and install_subscription() (+1),
+        // advancing attach_epoch by +2.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = wake_notify.notified();
+                if mirror_b.attach_epoch() >= epoch_before + 2
+                    && mirror_b.size() == (120, 40)
+                    && mirror_b.control().controller == TerminalController::Desktop
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("Client B mirror must complete resync replacement and restore (120, 40)");
+        mirror_b.flush();
+
+        // Barrier through the same IPC connection (ordered after wire::DETACH from dropping the
+        // old subscription inside complete_resync) + live input + host route flush.
+        let ipc_barrier = ipc_b.clone();
+        let input_addr = runner_core::remote::terminal_address("2", &session);
+        let probe_bytes = if drop_into_linger {
+            b"post-linger-ok".to_vec()
+        } else {
+            b"post-detach-ok".to_vec()
+        };
+        let expected_input = probe_bytes.clone();
+        tokio::task::spawn_blocking(move || {
+            ipc_barrier.remote_overview("2".into()).unwrap();
+            ipc_barrier.input(&input_addr, &probe_bytes).unwrap();
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = host.runtime.input_ready.notified();
+                if host
+                    .runtime
+                    .inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(id, bytes)| id == &session && bytes == &expected_input)
+                {
+                    break;
+                }
+                ready.await;
+            }
+        })
+        .await
+        .expect("recovered Client B stream must deliver live input to host");
+        host.fixture.client.overview("2".into()).await.unwrap();
+
+        assert_eq!(
+            mirror_b.attach_epoch(),
+            epoch_before + 2,
+            "claim + resync must replace the mirror subscription exactly once (linger={drop_into_linger})"
+        );
+        assert_eq!(
+            host.core.sessions.terminal_model(&session).unwrap().size(),
+            (120, 40)
+        );
+        assert_eq!(
+            host.core.sessions.browser_controller(&session, 1),
+            c::Controller::You
+        );
+        assert_eq!(
+            host.fixture.core.attaches.load(Ordering::Relaxed),
+            attaches_before + 1,
+            "claim + resync must perform exactly one host Attach(IfFree), never a detach + cold attach (linger={drop_into_linger})"
+        );
+        let new_if_free_sizes: Vec<_> = host
+            .fixture
+            .core
+            .sizes
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(sizes_before)
+            .filter(|(_, _, mode)| *mode == "ifFree")
+            .copied()
+            .collect();
+        assert_eq!(
+            new_if_free_sizes,
+            vec![(120, 40, "ifFree")],
+            "host must observe exactly one IfFree resize at (120, 40) (linger={drop_into_linger})"
+        );
+        let new_client_b_detaches: Vec<_> = host
+            .fixture
+            .core
+            .detach_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(detaches_before)
+            .filter(|(_, ch, release)| *ch == 1 && *release)
+            .cloned()
+            .collect();
+        assert!(
+            new_client_b_detaches.is_empty(),
+            "Client B must send zero ClientMessage::Detach frames during claim/resync (linger={drop_into_linger}): {new_client_b_detaches:?}"
+        );
+        drop(_held_attach_a);
+        cancel_a.cancel();
+    }
+
+    drop(mirror_b);
+    crate::ops::session::session_stop(&host.core, &session).unwrap();
+}

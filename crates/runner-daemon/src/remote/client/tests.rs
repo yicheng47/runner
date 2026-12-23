@@ -543,6 +543,7 @@ struct TestCore {
     fake: crate::companion::tests::Fake,
     streams: StdMutex<Vec<std::sync::mpsc::Sender<TerminalFrame>>>,
     sizes: StdMutex<Vec<(u16, u16, &'static str)>>,
+    detach_calls: StdMutex<Vec<(String, u64, bool)>>,
     attaches: AtomicU32,
     resumes: AtomicU32,
     overviews: AtomicU32,
@@ -553,6 +554,7 @@ struct TestCore {
     feed_gate: StdMutex<Option<ActionGate>>,
     attach_gate: StdMutex<Option<ActionGate>>,
     reattach_gate: StdMutex<Option<ActionGate>>,
+    viewport_gate: StdMutex<Option<ActionGate>>,
     overview_gate: StdMutex<Option<ActionGate>>,
     overview_capture_before_gate: AtomicBool,
     overview_error: StdMutex<Option<crate::companion::core::Failure>>,
@@ -736,10 +738,10 @@ impl crate::companion::core::Core for TestCore {
         history: usize,
         channel: u64,
     ) -> crate::companion::core::Result<crate::companion::core::Attachment> {
+        self.attaches.fetch_add(1, Ordering::Relaxed);
         if let Some(core) = self.backend.get() {
             return core.clone().attach(target, history, channel);
         }
-        self.attaches.fetch_add(1, Ordering::Relaxed);
         let gate = self.attach_gate.lock().unwrap().take();
         if let Some(gate) = gate {
             let _ = gate.entered.send(());
@@ -791,15 +793,22 @@ impl crate::companion::core::Core for TestCore {
         cell_size: (u16, u16),
         control: crate::companion::core::Control,
     ) -> crate::companion::core::Result<()> {
-        if let Some(core) = self.backend.get() {
-            return core.resize(session, channel, name, size, cell_size, control);
-        }
         let mode = match control {
             crate::companion::core::Control::Take => "take",
             crate::companion::core::Control::IfFree => "ifFree",
             crate::companion::core::Control::Viewport => "viewport",
         };
         self.sizes.lock().unwrap().push((size.0, size.1, mode));
+        if matches!(control, crate::companion::core::Control::Viewport) {
+            let gate = self.viewport_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.release.recv();
+            }
+        }
+        if let Some(core) = self.backend.get() {
+            return core.resize(session, channel, name, size, cell_size, control);
+        }
         Ok(())
     }
     fn input(
@@ -817,6 +826,10 @@ impl crate::companion::core::Core for TestCore {
         res
     }
     fn detach(&self, session: &str, subscriber: u64, channel: u64, release: bool) {
+        self.detach_calls
+            .lock()
+            .unwrap()
+            .push((session.to_owned(), channel, release));
         if let Some(core) = self.backend.get() {
             core.detach(session, subscriber, channel, release);
         }
@@ -2804,6 +2817,106 @@ async fn ipc_slow_resync_keeps_the_final_snapshot_after_the_host_terminal_closes
             .unwrap()
     );
     assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+}
+
+struct IpcRemoteMirrorTransport {
+    client: runner_core::protocol::DaemonClient,
+    config: StdMutex<RemoteTerminal>,
+    first_attach: AtomicBool,
+}
+impl IpcRemoteMirrorTransport {
+    fn new(client: runner_core::protocol::DaemonClient, config: RemoteTerminal) -> Arc<Self> {
+        let take = config.take_control;
+        Arc::new(Self {
+            client,
+            config: StdMutex::new(config),
+            first_attach: AtomicBool::new(take),
+        })
+    }
+}
+impl runner_core::protocol::Transport for IpcRemoteMirrorTransport {
+    fn call(
+        &self,
+        request: runner_core::protocol::Request,
+    ) -> std::result::Result<runner_core::protocol::Response, runner_core::protocol::ClientError>
+    {
+        match request {
+            runner_core::protocol::Request::terminal_metadata { .. } => {
+                let config = self.config.lock().unwrap().clone();
+                Ok(runner_core::protocol::Response::terminal_metadata(Ok(
+                    TerminalMetadata {
+                        cols: config.cols,
+                        rows: config.rows,
+                        ..Default::default()
+                    },
+                )))
+            }
+            _ => Err(runner_core::protocol::ClientError::msg("unexpected")),
+        }
+    }
+    fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+        self.client.subscribe()
+    }
+    fn attach(
+        &self,
+        _: &str,
+    ) -> std::result::Result<TerminalAttachment, runner_core::protocol::ClientError> {
+        let mut config = self.config.lock().unwrap().clone();
+        config.take_control = self.first_attach.swap(false, Ordering::AcqRel);
+        self.client.attach_remote(config)
+    }
+}
+
+#[tokio::test]
+async fn ipc_slow_resync_through_terminal_mirror_keeps_the_final_snapshot_after_host_closes_1679() {
+    use runner_core::protocol::wire;
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    let (_root, _server, ipc) = ipc_fixture(&fixture).await;
+    let config = terminal_config();
+    let address = config.address();
+    let transport = IpcRemoteMirrorTransport::new(ipc.clone(), config);
+    let wake_notify = Arc::new(tokio::sync::Notify::new());
+    let wake = wake_notify.clone();
+    let mirror = tokio::task::spawn_blocking(move || {
+        runner_terminal::terminal::TerminalMirror::attach_remote(
+            runner_core::protocol::DaemonClient::new(transport),
+            address,
+            Arc::new(move || wake.notify_waiters()),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let _view = mirror.view();
+    let mut events = ipc.subscribe();
+    *fixture.core.fake.bytes.lock().unwrap() = b"final screen and exit output".to_vec();
+    fixture.core.stopped.store(true, Ordering::Relaxed);
+    fixture.core.streams.lock().unwrap()[0]
+        .send(TerminalFrame::Resync)
+        .unwrap();
+    fixture.core.closed.notified().await;
+    fixture.client.overview("2".into()).await.unwrap();
+    written(&mut *events, &[wire::RESYNC], 1).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notified = wake_notify.notified();
+            let text = mirror.viewport_snapshot().view().visible_lines().join("\n");
+            if text.contains("final screen and exit output") {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("TerminalMirror must retain and render final snapshot across slow resync");
+    assert_eq!(
+        fixture.core.attaches.load(Ordering::Relaxed),
+        1,
+        "TerminalMirror resync must consume retained snapshot locally without a second host attach"
+    );
+    drop(mirror);
 }
 
 #[path = "action_tests.rs"]
@@ -18382,5 +18495,196 @@ mod lan_route_tests {
             .await
             .unwrap();
         assert_eq!(fixture.core.overviews.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn claim_derived_viewport_defers_ready_higher_route_upgrade_until_reply_1679() {
+        let fixture = DualFixture::new(true).await;
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::EnableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        let link = fixture.open_link_tri(true, true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        let mut events = fixture.client.0.events.subscribe();
+        let term = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+            })
+            .await
+            .unwrap();
+        // Move client stream controller to None (seq=11 after Fake's initial snapshot seq=10)
+        // so Relay's #1263 resume settles with `resumed_geometry = Some((80, 24, None, None))`
+        // and the subsequent `claim_control(120, 40)` emits a claim-derived `Viewport`.
+        fixture.core.streams.lock().unwrap()[0]
+            .send(TerminalFrame::Resized {
+                seq: 11,
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                controller: TerminalController::None,
+            })
+            .unwrap();
+        let (term, frame) = receive_terminal(term).await;
+        assert!(matches!(
+            frame,
+            TerminalFrame::Resized {
+                controller: TerminalController::None,
+                ..
+            }
+        ));
+        while events.try_recv().is_ok() {}
+
+        // Switch onto Relay while Tailscale connects 650ms later; hold Relay's #1263 resume so
+        // Tailscale completes IK + Welcome and sits unread in probe_guard, then admit a claim
+        // whose post-resume Viewport is held past 15s (the 10s idle + 5s pong direct deadline).
+        let (res_in, mut res_ready) = mpsc::unbounded_channel();
+        let (res_rel, res_gate) = std::sync::mpsc::channel();
+        *fixture.core.reattach_gate.lock().unwrap() = Some(ActionGate {
+            fork_only: false,
+            entered: res_in,
+            release: res_gate,
+        });
+        *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
+        *fixture.service.tailscale_behavior.lock().unwrap() =
+            DirectBehavior::DelayedLive(Duration::from_millis(650));
+        *fixture.service.relay_open_behavior.lock().unwrap() =
+            RelayOpenBehavior::DelayedLive(Duration::from_millis(20));
+        let ts_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        let relay_before = fixture.service.relay_opens.load(Ordering::Relaxed);
+
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+        rx.await.unwrap();
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.tailscale_opens.load(Ordering::Relaxed) > ts_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            if fixture.service.relay_opens.load(Ordering::Relaxed) > relay_before {
+                break;
+            }
+        }
+        tokio::time::advance(Duration::from_millis(30)).await;
+        fixture.wait_connected(&mut events, RouteKind::Relay).await;
+        let handle = fixture.client.active_route(&fixture.host_fp).unwrap();
+        let relay_gen = handle.generation();
+
+        tokio::time::timeout(Duration::from_secs(5), res_ready.recv())
+            .await
+            .expect("Relay #1263 resume must reach host reattach_channel")
+            .unwrap();
+
+        // Advance past 650ms so Tailscale finishes IK + Welcome while Relay's resume is held
+        // (leaving a ready speculative Tailscale candidate sitting unread in probe_guard).
+        let ts_ready = Arc::new(tokio::sync::Notify::new());
+        *fixture
+            .client
+            .0
+            .hooks
+            .tailscale_connected_notify
+            .lock()
+            .unwrap() = Some(ts_ready.clone());
+        let ts_ready_wait = ts_ready.notified();
+        tokio::time::advance(Duration::from_millis(160)).await;
+        tokio::time::timeout(Duration::from_secs(5), ts_ready_wait)
+            .await
+            .expect("Tailscale candidate must complete while Relay resume defers switching");
+        let ts_after_completed = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        assert_eq!(handle.active_route(), Some(RouteKind::Relay));
+
+        // Arm viewport_gate, queue a claim while resume is in flight, then release resume so
+        // attach_result(resumed: true) drains PendingClaim into a claim-derived Viewport.
+        let (vp_entered_tx, mut vp_entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (vp_release_tx, vp_release_rx) = std::sync::mpsc::channel();
+        *fixture.core.viewport_gate.lock().unwrap() = Some(ActionGate {
+            fork_only: false,
+            entered: vp_entered_tx,
+            release: vp_release_rx,
+        });
+        let (claim_reply_tx, mut claim_reply_rx) = oneshot::channel();
+        handle
+            .send(route::Command::Claim {
+                session: "session".into(),
+                cols: 120,
+                rows: 40,
+                cell_width: 0,
+                cell_height: 0,
+                reply: claim_reply_tx,
+            })
+            .await
+            .unwrap();
+        // Ordered barrier on the route command channel: once overview completes,
+        // the preceding Command::Claim has been dequeued and recorded as PendingClaim
+        // while Relay's #1263 resume is still gated.
+        handle
+            .overview(None)
+            .await
+            .expect("overview barrier must succeed on Relay while resume is gated");
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
+        res_rel.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), vp_entered_rx.recv())
+            .await
+            .expect("post-resume claim-derived Viewport must reach host TestCore::resize")
+            .unwrap();
+
+        // Hold the claim-derived Viewport past 15s (20s via advance_live): the stale unread
+        // Tailscale candidate must have been cancelled/discarded immediately, Relay stays active
+        // through settlement, and no fresh dial starts until the Viewport settles.
+        advance_live(20).await;
+        assert_eq!(handle.generation(), relay_gen);
+        assert_eq!(handle.active_route(), Some(RouteKind::Relay));
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_after_completed,
+            "must not dial or switch while claim-derived Viewport is still pending"
+        );
+        assert!(
+            matches!(
+                claim_reply_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "ready Tailscale upgrade must not fail in-flight claim-derived Viewport"
+        );
+
+        // Release the Viewport reply: claim succeeds Ok(()), a FRESH Tailscale dial replaces the
+        // discarded candidate, and the new Tailscale route serves traffic cleanly!
+        vp_release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), claim_reply_rx)
+            .await
+            .expect("claim-derived Viewport must finish")
+            .expect("claim reply channel must stay open")
+            .expect("claim-derived Viewport must succeed cleanly without route-switch failure");
+        fixture
+            .wait_connected(&mut events, RouteKind::Tailscale)
+            .await;
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_after_completed + 1,
+            "stale unread speculative candidate must be discarded and replaced by a fresh dial"
+        );
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .expect("fresh Tailscale route must serve traffic cleanly");
+        drop(term);
     }
 }
