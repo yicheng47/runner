@@ -482,9 +482,49 @@ impl NativeRoot {
                 }
             }
         }
-        let group_control = self.remote_client.is_local() && self.tab_control_covered(&layout, cx);
+        let tab_control_bar = self.tab_control_bar_spec(&layout, cx);
         let show_start = start_surface_visible(Some(&layout));
         let grouped = layout.root.leaves().len() > 1;
+        let split_control_bar = grouped
+            .then(|| {
+                tab_control_bar.clone().map(|(kind, focus_label)| {
+                    let is_offline = matches!(
+                        kind,
+                        crate::terminal::control::ControlBarKind::Offline { .. }
+                    );
+                    let take_root = cx.entity();
+                    let on_take = (!is_offline).then(|| {
+                        Rc::new(move |window: &mut Window, cx: &mut App| {
+                            take_root
+                                .update(cx, |this, cx| this.take_control_active_tab(window, cx));
+                        }) as runner_app::ui::PressHandler
+                    });
+                    let on_focus = focus_label.map(|label| {
+                        Rc::new(move |_: &mut Window, cx: &mut App| {
+                            focus_other_window(&label, cx);
+                        }) as runner_app::ui::PressHandler
+                    });
+                    div().flex_none().mb(rems(6. / 16.)).child(
+                        crate::terminal::control::ControlBar::new(
+                            format!("tab-control-bar-{}", layout.id),
+                            kind,
+                            crate::terminal::control::ControlBarPlacement::SplitBanner,
+                        )
+                        .meta(Some(crate::terminal::control::ControlBarMeta::SplitTab {
+                            count: layout.root.leaves().len(),
+                        }))
+                        .on_take_control(on_take)
+                        .on_focus_window(on_focus)
+                        .into_any_element(),
+                    )
+                })
+            })
+            .flatten();
+        let tab_has_control_bar = tab_control_bar.is_some()
+            && !matches!(
+                tab_control_bar.as_ref().map(|(kind, _)| kind),
+                Some(crate::terminal::control::ControlBarKind::Offline { .. })
+            );
         if self.remote_client.is_local() {
             self.prune_pane_state(&layout);
         }
@@ -525,6 +565,7 @@ impl NativeRoot {
             .min_h(px(0.))
             .flex()
             .flex_col()
+            .children(split_control_bar)
             .child(
                 div()
                     .relative()
@@ -543,20 +584,6 @@ impl NativeRoot {
                     SessionOverlayKind::Archiving,
                 ))
             });
-        let tab_body = if group_control {
-            crate::terminal::control::cover(
-                tab_body,
-                "take-back-tab",
-                &self
-                    .control_tab_session_ids(&layout, cx)
-                    .iter()
-                    .filter_map(|id| self.attached.get(id))
-                    .collect::<Vec<_>>(),
-                crate::terminal::control::GroupKind::Tab,
-            )
-        } else {
-            tab_body
-        };
         let mut tab_banners = Vec::new();
         if self.route != AppRoute::Settings {
             if let Some(daemon_banner) = self.render_daemon_banner(cx) {
@@ -724,6 +751,11 @@ impl NativeRoot {
                     this.set_chat_panel_open(false, cx);
                     this.focus_active_terminal(window, cx);
                     cx.notify();
+                    return;
+                }
+                if tab_has_control_bar && crate::terminal::control::is_passive_enter(event) {
+                    cx.stop_propagation();
+                    this.take_control_active_tab(window, cx);
                 }
             }))
             .flex_1()

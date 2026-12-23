@@ -30,13 +30,15 @@ impl MissionWorkspace {
             crate::terminal::element::to_hsla(self.terminal_style(cx).palette.background, 1.);
         let inner_radius = runner_app::ui::work_card::island_inner_corner_radius(window);
         if self.presentation.is_remote() {
+            let passive = self.mission_control_bar_spec(cx).is_some()
+                && session.session.status == SessionStatus::Running;
             let mut pane = div()
                 .absolute()
                 .inset_0()
                 .overflow_hidden()
                 .rounded_b(inner_radius)
                 .bg(terminal_background)
-                .child(self.remote_terminal_content(&session_id, window, cx));
+                .child(self.remote_terminal_content(&session_id, passive, window, cx));
             pane = match overlay {
                 SlotOverlayState::Stopped => {
                     pane.child(self.render_stopped_slot_overlay(&session, cx))
@@ -95,12 +97,20 @@ impl MissionWorkspace {
         let terminal_scrollbar = chat.terminal_scrollbar.clone();
         let terminal_find = chat.terminal_find.clone();
         let open_find = terminal_find.clone();
-        let interactive = self.cached_mission_terminal_interactive(&session_id, cx);
+        let mission_bar = self.mission_control_bar_spec(cx);
+        let passive = mission_bar.is_some() && session.session.status == SessionStatus::Running;
+        let interactive = !passive && self.cached_mission_terminal_interactive(&session_id, cx);
+        let scrollable = self.is_active(cx)
+            && !matches!(
+                overlay,
+                SlotOverlayState::Starting | SlotOverlayState::Resuming
+            );
         let key_id = session_id.clone();
         let copy_id = session_id.clone();
         let paste_id = session_id.clone();
         let root = cx.entity();
         let copy_root = root.clone();
+        let click_root = root.clone();
         let mut terminal_surface = div()
             .id(SharedString::from(format!("mission-terminal-{session_id}")))
             .absolute()
@@ -117,6 +127,11 @@ impl MissionWorkspace {
                 SlotOverlayState::Starting | SlotOverlayState::Resuming => 0.,
                 SlotOverlayState::Stopped => 0.45,
                 SlotOverlayState::Archiving | SlotOverlayState::None => 1.,
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                click_root.update(cx, |this, cx| {
+                    this.reclaim_mission_if_free(window, cx);
+                });
             })
             .on_action(move |action: &Copy, window, cx| {
                 copy_root.update(cx, |this, cx| {
@@ -140,10 +155,11 @@ impl MissionWorkspace {
                             terminal_input,
                             terminal_focus,
                             interactive,
-                            true,
+                            interactive && !self.secondary,
                             self.terminal_style(cx),
                         )
-                        .scrollable(interactive)
+                        .scrollable(scrollable)
+                        .passive_framing(passive)
                         .find(terminal_find.clone())
                         .file_links(Some(
                             self.file_link_route_for_session(Some(&session_id), cx),
@@ -152,17 +168,19 @@ impl MissionWorkspace {
                     )
                     .child(terminal_scrollbar),
             );
-        if interactive || !chat.terminal.control().desktop() {
+        if interactive || passive {
             let key_root = root.clone();
+            terminal_surface = terminal_surface.on_key_down(move |event, window, cx| {
+                key_root.update(cx, |this, cx| {
+                    this.on_mission_key_down(&key_id, event, window, cx)
+                });
+            });
+        }
+        if interactive {
             let paste_root = root.clone();
             let drop_root = root.clone();
             let drop_id = session_id.clone();
             terminal_surface = terminal_surface
-                .on_key_down(move |event, window, cx| {
-                    key_root.update(cx, |this, cx| {
-                        this.on_mission_key_down(&key_id, event, window, cx)
-                    });
-                })
                 .on_action(move |action: &Paste, window, cx| {
                     paste_root.update(cx, |this, cx| {
                         this.on_mission_paste(&paste_id, action, window, cx)
@@ -206,40 +224,293 @@ impl MissionWorkspace {
             SlotOverlayState::Stopped => pane.child(self.render_stopped_slot_overlay(&session, cx)),
             SlotOverlayState::Archiving | SlotOverlayState::None => pane,
         };
-        if session.session.status == SessionStatus::Running
-            && !crate::terminal::control::mission_covered(
-                self.control_session_ids(cx)
-                    .iter()
-                    .map(|id| self.attached.get(id)),
-            )
-        {
-            pane = crate::terminal::control::cover(
-                pane,
-                format!("take-back-slot-{session_id}"),
-                &[chat],
-                crate::terminal::control::GroupKind::Tab,
-            );
-        }
         pane.into_any_element()
     }
 
-    pub(super) fn control_session_ids(&self, cx: &App) -> Vec<String> {
-        self.members()
+    pub(super) fn mission_control_bar_spec(
+        &self,
+        cx: &App,
+    ) -> Option<(crate::terminal::control::ControlBarKind, Option<String>)> {
+        use crate::terminal::control::ControlBarKind;
+
+        let running_ids = self.control_session_ids(cx);
+        if running_ids.is_empty() {
+            return None;
+        }
+        if self.presentation.is_remote() {
+            let shell = self.shell.upgrade()?;
+            let kind = shell.read(cx).remote_client.mission_control_bar_kind(
+                &running_ids,
+                self.secondary,
+                cx,
+            )?;
+            let focus = matches!(kind, ControlBarKind::LocalDuplicate)
+                .then(|| self.primary_label.clone())
+                .flatten();
+            return Some((kind, focus));
+        }
+        let controls = running_ids
+            .iter()
+            .filter_map(|id| self.attached.get(id))
+            .map(|chat| chat.terminal.control())
+            .collect::<Vec<_>>();
+        if let Some(remote) = crate::terminal::control::remote_control_state(&controls) {
+            let kind = if remote.left {
+                ControlBarKind::RemoteLeft { name: remote.name }
+            } else {
+                ControlBarKind::Remote {
+                    name: remote.name,
+                    host_desktop: remote.host_desktop,
+                }
+            };
+            return Some((kind, None));
+        }
+        if self.secondary {
+            return Some((ControlBarKind::LocalDuplicate, self.primary_label.clone()));
+        }
+        None
+    }
+
+    pub(super) fn render_mission_control_bar(
+        &self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (kind, focus_label) = self.mission_control_bar_spec(cx)?;
+        let is_offline = matches!(
+            kind,
+            crate::terminal::control::ControlBarKind::Offline { .. }
+        );
+        let take_workspace = cx.entity();
+        let take_shell = self.shell.clone();
+        let is_remote = self.presentation.is_remote();
+        let on_take = (!is_offline).then(|| {
+            std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                if is_remote {
+                    if let Some(shell) = take_shell.upgrade() {
+                        shell.update(cx, |root, cx| {
+                            root.take_control_active_remote_group(window, cx);
+                        });
+                    }
+                } else {
+                    take_workspace.update(cx, |this, cx| this.take_control_mission(window, cx));
+                }
+            }) as runner_app::ui::PressHandler
+        });
+        let on_focus = focus_label.map(|label| {
+            std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+                focus_other_window(&label, cx);
+            }) as runner_app::ui::PressHandler
+        });
+        Some(
+            crate::terminal::control::ControlBar::new(
+                id.to_owned(),
+                kind,
+                crate::terminal::control::ControlBarPlacement::Attached,
+            )
+            .meta(Some(crate::terminal::control::ControlBarMeta::Mission))
+            .on_take_control(on_take)
+            .on_focus_window(on_focus)
+            .into_any_element(),
+        )
+    }
+
+    fn mission_control_sized_targets(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<(
+        Arc<runner_terminal::terminal::TerminalMirror>,
+        u16,
+        u16,
+        u16,
+        u16,
+    )> {
+        let (member_ids, drawer_ids) = self.split_control_session_ids(cx);
+        let active_member = self.active_member_session_id();
+        let active_drawer = self.layout.drawer.active_shell();
+        let drawer_visible = self.drawer_visible();
+        let estimated_member = self.estimated_mission_terminal_size(window, cx);
+        let estimated_drawer = self.estimated_mission_drawer_terminal_size(window, cx);
+        let active_member_size = active_member
+            .and_then(|id| self.attached.get(id))
+            .and_then(|chat| chat.terminal_interaction.read(cx).pane_size)
+            .map(|size| (size.cols, size.rows, size.cell_width, size.cell_height));
+        let member_fallback = active_member_size.unwrap_or((
+            estimated_member.0.max(20),
+            estimated_member.1.max(8),
+            0,
+            0,
+        ));
+        let active_drawer_size = drawer_visible
+            .then(|| {
+                active_drawer
+                    .and_then(|id| self.attached.get(id))
+                    .and_then(|chat| chat.terminal_interaction.read(cx).pane_size)
+                    .map(|size| (size.cols, size.rows, size.cell_width, size.cell_height))
+            })
+            .flatten();
+        let drawer_fallback = active_drawer_size.unwrap_or((
+            estimated_drawer.0.max(20),
+            estimated_drawer.1.max(8),
+            0,
+            0,
+        ));
+        let bridge = self.app_store.read(cx).bridge.clone();
+        let mut out = Vec::with_capacity(member_ids.len() + drawer_ids.len());
+        for id in member_ids {
+            let (terminal, (cols, rows, cw, ch)) = if let Some(chat) = self.attached.get(&id) {
+                let size = if active_member == Some(id.as_str()) {
+                    chat.terminal_interaction
+                        .read(cx)
+                        .pane_size
+                        .map(|size| (size.cols, size.rows, size.cell_width, size.cell_height))
+                        .unwrap_or(member_fallback)
+                } else {
+                    member_fallback
+                };
+                (Arc::clone(&chat.terminal), size)
+            } else if let Some(terminal) = bridge.session(&id) {
+                (terminal, member_fallback)
+            } else {
+                continue;
+            };
+            out.push((terminal, cols, rows, cw, ch));
+        }
+        for id in drawer_ids {
+            let (terminal, (cols, rows, cw, ch)) = if let Some(chat) = self.attached.get(&id) {
+                let size = if drawer_visible && active_drawer == Some(id.as_str()) {
+                    chat.terminal_interaction
+                        .read(cx)
+                        .pane_size
+                        .map(|size| (size.cols, size.rows, size.cell_width, size.cell_height))
+                        .unwrap_or(drawer_fallback)
+                } else {
+                    drawer_fallback
+                };
+                (Arc::clone(&chat.terminal), size)
+            } else if let Some(terminal) = bridge.session(&id) {
+                (terminal, drawer_fallback)
+            } else {
+                continue;
+            };
+            out.push((terminal, cols, rows, cw, ch));
+        }
+        out
+    }
+
+    pub(crate) fn reclaim_mission_if_free(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.presentation.is_remote()
+            || !self.active
+            || self.archived()
+            || self.secondary_state(cx).secondary
+        {
+            return false;
+        }
+        let targets = self.mission_control_sized_targets(window, cx);
+        let has_active_remote = targets.iter().any(|(terminal, ..)| {
+            matches!(
+                terminal.control().controller,
+                runner_core::protocol::terminal::TerminalController::Browser { .. }
+                    | runner_core::protocol::terminal::TerminalController::HostDesktop
+            )
+        });
+        let has_free = targets.iter().any(|(terminal, ..)| {
+            matches!(
+                terminal.control().controller,
+                runner_core::protocol::terminal::TerminalController::None
+            )
+        });
+        if has_active_remote || !has_free {
+            return false;
+        }
+        crate::terminal::control::reclaim_if_free_sized(&targets, cx)
+    }
+
+    pub(crate) fn take_control_mission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.presentation.is_remote() {
+            if let Some(shell) = self.shell.upgrade() {
+                cx.defer_in(window, move |_, window, cx| {
+                    shell.update(cx, |root, cx| {
+                        root.take_control_active_remote_group(window, cx);
+                    });
+                });
+            }
+            return;
+        }
+        let was_secondary = self.secondary_state(cx).secondary;
+        if was_secondary {
+            if let (Some(mission_id), Some(shell)) = (self.mission_id.clone(), self.shell.upgrade())
+            {
+                shell.update(cx, |root, cx| {
+                    root.take_local_window_control(
+                        vec![runner_core::protocol::window::Subject::Mission(mission_id)],
+                        cx,
+                    );
+                });
+                self.secondary = false;
+                self.primary_label = None;
+            }
+        }
+        let targets = self.mission_control_sized_targets(window, cx);
+        let controls = targets
+            .iter()
+            .map(|(terminal, ..)| terminal.control())
+            .collect::<Vec<_>>();
+        if let Some(remote) = crate::terminal::control::remote_control_state(&controls) {
+            if remote.left {
+                crate::terminal::control::reclaim_if_free_sized(&targets, cx);
+            } else {
+                crate::terminal::control::take_back_sized(&targets, cx);
+            }
+        } else if was_secondary {
+            // Purely local window-to-window handoff: refit every running member and
+            // drawer shell immediately to this window's slot and drawer grids.
+            for (terminal, cols, rows, cw, ch) in &targets {
+                terminal.resize(*cols, *rows, *cw, *ch);
+            }
+        }
+        if self.drawer_was_focused {
+            if let Some(shell_id) = self.layout.drawer.active_shell().map(str::to_owned) {
+                self.focus_mission_drawer_terminal(&shell_id, window, cx);
+            } else {
+                self.focus_active_mission_terminal(window, cx);
+            }
+        } else {
+            self.focus_active_mission_terminal(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn split_control_session_ids(&self, cx: &App) -> (Vec<String>, Vec<String>) {
+        let members = self
+            .members()
             .iter()
             .filter(|session| session.session.status == SessionStatus::Running)
             .map(|session| session.session.id.clone())
-            .chain(
-                self.layout
-                    .drawer
-                    .shells()
-                    .iter()
-                    .filter(|id| {
-                        self.drawer_session_entry(id, cx)
-                            .is_some_and(|entry| entry.status == SessionStatus::Running)
-                    })
-                    .cloned(),
-            )
-            .collect()
+            .collect();
+        let drawers = self
+            .layout
+            .drawer
+            .shells()
+            .iter()
+            .filter(|id| {
+                self.drawer_session_entry(id, cx)
+                    .is_some_and(|entry| entry.status == SessionStatus::Running)
+            })
+            .cloned()
+            .collect();
+        (members, drawers)
+    }
+
+    pub(super) fn control_session_ids(&self, cx: &App) -> Vec<String> {
+        let (mut members, drawers) = self.split_control_session_ids(cx);
+        members.extend(drawers);
+        members
     }
 
     fn render_stopped_slot_overlay(
@@ -380,28 +651,6 @@ impl MissionWorkspace {
         .mission_paused()
         .actions_visible(!all_unavailable, true)
         .title(title)
-        .into_any_element()
-    }
-
-    pub(super) fn render_duplicate_mission_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        let stay_root = cx.entity();
-        let primary_label = self.primary_label.clone();
-        DuplicateSubjectOverlay::new(
-            "duplicate-mission",
-            DuplicateSubjectKind::Mission,
-            primary_label.is_some(),
-            move |_, cx| {
-                if let Some(label) = primary_label.as_deref() {
-                    focus_other_window(label, cx);
-                }
-            },
-            move |_, cx| {
-                stay_root.update(cx, |this, cx| {
-                    this.duplicate_dismissed = true;
-                    cx.notify();
-                });
-            },
-        )
         .into_any_element()
     }
 }

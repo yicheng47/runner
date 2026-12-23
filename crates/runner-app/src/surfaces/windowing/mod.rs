@@ -18,9 +18,8 @@ impl NativeRoot {
             AppRoute::Chat => self
                 .tabs
                 .active()
-                .into_iter()
-                .flat_map(|layout| subjects_for_pane_tree(&layout.root))
-                .collect(),
+                .map(subjects_for_pane_layout)
+                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -89,11 +88,43 @@ impl NativeRoot {
         crate::notifications::view_changed(cx);
     }
 
+    pub(crate) fn take_local_window_control(
+        &mut self,
+        subjects: Vec<Subject>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing || subjects.is_empty() {
+            return;
+        }
+        let current_subjects = self.current_subjects();
+        self.remote_client
+            .record_reported_subjects(current_subjects.clone());
+        let focused_session_id = self
+            .tabs
+            .active()
+            .filter(|_| self.route == AppRoute::Chat && self.remote_client.is_local())
+            .and_then(PaneLayout::focused_session_id)
+            .map(str::to_owned);
+        let label = self.window_label.clone();
+        self.app_store.update(cx, |store, store_cx| {
+            store.enqueue_window_take_control(
+                &label,
+                current_subjects,
+                focused_session_id,
+                subjects,
+                store_cx,
+            );
+        });
+        checkpoint_window_layout_deferred(cx);
+        crate::notifications::view_changed(cx);
+    }
+
     pub(crate) fn sync_window_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _turn = crate::stall_watchdog::enter_turn("window.sync_activation");
         if self.closing {
             return;
         }
+        let was_active = self.window_active;
         let active = window.is_window_active();
         self.window_active = active;
         let viewed_tab = if active && self.remote_client.is_local() && self.route == AppRoute::Chat
@@ -101,7 +132,7 @@ impl NativeRoot {
             self.tabs.active().map(|layout| {
                 (
                     layout.id.clone(),
-                    layout.session_ids(),
+                    layout.all_session_ids(),
                     layout.focused_session_id().map(str::to_owned),
                 )
             })
@@ -119,6 +150,19 @@ impl NativeRoot {
         }
         crate::notifications::view_changed(cx);
         self.sync_subject_ownership(window, cx);
+        if !was_active && active && self.remote_client.is_local() {
+            match &self.route {
+                AppRoute::Chat => {
+                    self.reclaim_active_tab_if_free(cx);
+                }
+                AppRoute::Mission(_) => {
+                    self.mission_workspace.update(cx, |workspace, cx| {
+                        workspace.reclaim_mission_if_free(window, cx);
+                    });
+                }
+                _ => {}
+            }
+        }
         if active && self.remote_client.is_active() {
             self.mark_remote_sessions_viewed_if_unobstructed(cx);
         }
@@ -194,6 +238,8 @@ impl NativeRoot {
     fn sync_chat_subject_ownership(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.remote_client.is_active() {
             self.refresh_chat_secondaries(cx);
+            self.refresh_remote_mission_secondary(cx);
+            self.remote_client.sync_transport_passiveness(cx);
             self.release_demoted_remote_terminal_focus(window, cx);
             self.remote_client.attach_remote_panes(cx);
             if let Some(focused_id) = self
@@ -220,6 +266,22 @@ impl NativeRoot {
             self.attached.clear();
         }
         cx.notify();
+    }
+
+    pub(crate) fn refresh_remote_mission_secondary(&mut self, cx: &mut Context<Self>) {
+        let state = self
+            .remote_client
+            .active_remote_mission_subject()
+            .map(|subject| {
+                runner_core::protocol::window::is_secondary_for(
+                    &self.app_store.read(cx).window_entries,
+                    &self.window_label,
+                    &subject,
+                )
+            })
+            .unwrap_or_default();
+        self.remote_client
+            .set_mission_secondary(state.secondary, state.primary_label, cx);
     }
 
     fn release_demoted_remote_terminal_focus(&mut self, window: &mut Window, cx: &mut App) {
@@ -324,13 +386,13 @@ impl NativeRoot {
         let active_ids = if self.remote_client.is_active() {
             self.remote_client
                 .active_tab_layout()
-                .map(PaneLayout::session_ids)
+                .map(PaneLayout::all_session_ids)
                 .unwrap_or_default()
         } else {
             self.tabs
                 .active()
                 .filter(|_| self.route == AppRoute::Chat)
-                .map(PaneLayout::session_ids)
+                .map(PaneLayout::all_session_ids)
                 .unwrap_or_default()
         };
         let remote_computer = self.remote_client.computer_id().map(str::to_owned);
@@ -356,13 +418,6 @@ impl NativeRoot {
             })
             .collect::<HashMap<_, _>>();
         if next != self.chat_secondaries {
-            self.dismissed_duplicate_chats
-                .retain(|session_id| next.contains_key(session_id));
-            for session_id in next.keys() {
-                if !self.chat_secondaries.contains_key(session_id) {
-                    self.dismissed_duplicate_chats.remove(session_id);
-                }
-            }
             self.chat_secondaries = next;
         }
         self.remote_client
@@ -398,11 +453,6 @@ impl NativeRoot {
             secondary: primary_label.is_some(),
             primary_label,
         }
-    }
-
-    pub(crate) fn dismiss_duplicate_chat(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        self.dismissed_duplicate_chats.insert(session_id.to_owned());
-        cx.notify();
     }
 
     pub(crate) fn persisted_window_route(&self) -> Option<String> {
@@ -457,10 +507,10 @@ impl NativeRoot {
     }
 }
 
-fn subjects_for_pane_tree(root: &PaneNode) -> Vec<Subject> {
-    root.leaves()
+fn subjects_for_pane_layout(layout: &PaneLayout) -> Vec<Subject> {
+    layout
+        .all_session_ids()
         .into_iter()
-        .filter_map(|leaf| leaf.session_id.clone())
         .map(Subject::DirectChat)
         .collect()
 }
@@ -474,11 +524,13 @@ mod tests {
         let mut layout = PaneLayout::single(Some("chat-a"), &["chat-a".into()]);
         let empty = layout.split("p1", SplitOrientation::Row).unwrap();
         layout.assign_session(&empty, "chat-b").unwrap();
+        layout.add_drawer_shell("shell-c".into());
         assert_eq!(
-            subjects_for_pane_tree(&layout.root),
+            subjects_for_pane_layout(&layout),
             vec![
                 Subject::DirectChat("chat-a".into()),
                 Subject::DirectChat("chat-b".into()),
+                Subject::DirectChat("shell-c".into()),
             ]
         );
     }

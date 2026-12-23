@@ -563,6 +563,16 @@ pub fn find_for_session(conn: &Connection, session_id: &str) -> rusqlite::Result
         .find(|row| session_ids(row).iter().any(|id| id == session_id)))
 }
 
+pub fn find_mission_for_drawer_session(
+    conn: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<Option<NodeRow>> {
+    Ok(list(conn)?
+        .into_iter()
+        .filter(|row| row.node_type == NodeType::Mission)
+        .find(|row| drawer_session_ids(row).iter().any(|id| id == session_id)))
+}
+
 fn max_timestamp(values: &[Option<&str>], now: chrono::DateTime<Utc>) -> String {
     values
         .iter()

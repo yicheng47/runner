@@ -330,7 +330,7 @@ pub struct PostRequest {
     pub text: String,
 }
 
-wire_enum!(ControlMode, IfFree, { Take => "take", IfFree => "ifFree" });
+wire_enum!(ControlMode, IfFree, { Take => "take", IfFree => "ifFree", Observe => "observe" });
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

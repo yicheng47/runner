@@ -3433,6 +3433,33 @@ impl Terminal {
         })
     }
 
+    pub(crate) fn selection_from_points(
+        &self,
+        tag: GridPointTag,
+        start: (u16, u32),
+        end: (u16, u32),
+        rectangle: bool,
+    ) -> Result<Selection<'_>> {
+        let mut start_ref = sys::GhosttyGridRef::default();
+        let mut end_ref = sys::GhosttyGridRef::default();
+        check(unsafe {
+            sys::ghostty_terminal_grid_ref(
+                self.raw,
+                make_point(tag, start.0, start.1),
+                &mut start_ref,
+            )
+        })?;
+        check(unsafe {
+            sys::ghostty_terminal_grid_ref(self.raw, make_point(tag, end.0, end.1), &mut end_ref)
+        })?;
+        let sel = sys::GhosttySelection {
+            start: start_ref,
+            end: end_ref,
+            rectangle,
+        };
+        Ok(unsafe { self.wrap_selection(sel) })
+    }
+
     pub(crate) fn select_and_set_word(
         &mut self,
         tag: GridPointTag,

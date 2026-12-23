@@ -161,6 +161,7 @@ fn start_claim_attach(
 ) {
     let id = handle.next_id();
     stream.requested = true;
+    stream.observe_attach = false;
     stream.resuming = false;
     stream.reattaching = false;
     stream.request = id;
@@ -193,8 +194,20 @@ fn start_claim_attach(
     }
 }
 
+struct Listener {
+    queue: Arc<Queue>,
+    passive: bool,
+}
+
+struct Waiter {
+    reply: oneshot::Sender<Result<TerminalAttachment>>,
+    passive: bool,
+}
+
 struct Stream {
     config: RemoteTerminal,
+    has_active_config: bool,
+    promoted_active: bool,
     request: u64,
     snapshot: Option<TerminalSnapshot>,
     seq: u64,
@@ -205,6 +218,7 @@ struct Stream {
     assembling: Option<TerminalSnapshot>,
     complete: bool,
     requested: bool,
+    observe_attach: bool,
     resume_eligible: bool,
     resuming: bool,
     reattaching: bool,
@@ -216,8 +230,15 @@ struct Stream {
     claim_request: Option<u64>,
     scanner: runner_terminal::kitty::Scanner,
     boundary: VtBoundaryState,
-    listeners: BTreeMap<u64, Arc<Queue>>,
-    waiting: Vec<oneshot::Sender<Result<TerminalAttachment>>>,
+    listeners: BTreeMap<u64, Listener>,
+    waiting: Vec<Waiter>,
+}
+impl Stream {
+    fn has_active_interest(&self) -> bool {
+        self.promoted_active
+            || self.listeners.values().any(|listener| !listener.passive)
+            || self.waiting.iter().any(|waiter| !waiter.passive)
+    }
 }
 #[derive(Default)]
 pub(super) struct Terminals {
@@ -244,12 +265,23 @@ impl Terminals {
         handle: &route::Handle,
     ) -> Result<()> {
         let target = config.session.clone();
-        let take_control = config.take_control;
+        let passive = config.passive;
+        let take_control = !passive && config.take_control;
+        let can_observe = session.supports(c::TERMINAL_OBSERVE_FEATURE);
+        let existed = self.streams.contains_key(&target);
+        if passive && !existed && !can_observe {
+            let _ = reply.send(Err(
+                "Remote terminal observation requires an updated host.".into()
+            ));
+            return Ok(());
+        }
         let stream = self
             .streams
             .entry(target.clone())
             .or_insert_with(|| Stream {
                 config: config.clone(),
+                has_active_config: !passive,
+                promoted_active: false,
                 request: 0,
                 snapshot: None,
                 seq: 0,
@@ -260,6 +292,7 @@ impl Terminals {
                 assembling: None,
                 complete: false,
                 requested: false,
+                observe_attach: false,
                 resume_eligible: false,
                 resuming: false,
                 reattaching: false,
@@ -275,61 +308,108 @@ impl Terminals {
                 listeners: BTreeMap::new(),
                 waiting: Vec::new(),
             });
-        let preserve_geometry = !take_control
-            && (stream.pending_claim.is_some()
-                || stream.claim_request.is_some()
-                || stream.resync_pending > 0);
-        if preserve_geometry {
+        if existed {
+            if passive {
+                if !stream.has_active_config
+                    && stream.listeners.is_empty()
+                    && stream.waiting.is_empty()
+                {
+                    stream.config = config;
+                    stream.config.take_control = false;
+                }
+            } else {
+                let preserve_geometry = !take_control
+                    && stream.has_active_config
+                    && (stream.pending_claim.is_some()
+                        || stream.claim_request.is_some()
+                        || stream.resync_pending > 0);
+                if preserve_geometry {
+                    stream.config.take_control = false;
+                } else {
+                    stream.config = config;
+                    stream.config.passive = false;
+                }
+                stream.has_active_config = true;
+            }
+        } else if passive {
             stream.config.take_control = false;
-        } else {
-            stream.config = config;
         }
         if stream.closed && !stream.replay_valid {
             let _ = reply.send(Err("Remote terminal closed".into()));
             return Ok(());
         }
-        stream.waiting.push(reply);
+        stream.waiting.push(Waiter { reply, passive });
         if stream.closed {
             stream.deliver(handle);
             return Ok(());
         }
-        if !take_control
-            && stream.resync_pending > 0
-            && stream.replay_valid
-            && stream.snapshot.is_some()
-            && !stream.reattaching
-        {
-            stream.resync_pending -= 1;
-            stream.deliver(handle);
-            return Ok(());
-        }
-        if stream.requested
-            || stream.assembling.is_some()
-            || (stream.replay_valid
-                && (take_control || stream.controller != TerminalController::None))
-        {
-            let (cell_width, cell_height) =
-                super::wire_cell_size(stream.config.cell_width, stream.config.cell_height);
-            let viewport = c::ViewportRequest {
-                id: handle.next_id(),
-                session: target,
-                cols: stream.config.cols,
-                rows: stream.config.rows,
-                cell_width,
-                cell_height,
-            };
-            session.queue(if take_control {
-                c::ClientMessage::TakeControl(viewport)
-            } else {
-                c::ClientMessage::Viewport(viewport)
-            })?;
-            if !stream.requested && stream.assembling.is_none() {
-                stream.deliver(handle);
+        if passive {
+            if stream.requested || stream.assembling.is_some() {
+                return Ok(());
             }
-            return Ok(());
+            if stream.replay_valid && stream.snapshot.is_some() && !stream.reattaching {
+                stream.deliver(handle);
+                return Ok(());
+            }
+            if !can_observe {
+                if let Some(waiter) = stream.waiting.pop() {
+                    let _ = waiter.reply.send(Err(
+                        "Remote terminal observation requires an updated host.".into(),
+                    ));
+                }
+                if stream.listeners.is_empty()
+                    && stream.waiting.is_empty()
+                    && !stream.requested
+                    && stream.assembling.is_none()
+                {
+                    self.streams.remove(&target);
+                }
+                return Ok(());
+            }
+        } else {
+            if !take_control
+                && stream.resync_pending > 0
+                && stream.replay_valid
+                && stream.snapshot.is_some()
+                && !stream.reattaching
+            {
+                stream.resync_pending -= 1;
+                stream.deliver(handle);
+                return Ok(());
+            }
+            if stream.requested
+                || stream.assembling.is_some()
+                || (stream.replay_valid
+                    && (take_control || stream.controller != TerminalController::None))
+            {
+                let send_viewport = take_control || !stream.observe_attach;
+                if send_viewport {
+                    let (cell_width, cell_height) =
+                        super::wire_cell_size(stream.config.cell_width, stream.config.cell_height);
+                    let viewport = c::ViewportRequest {
+                        id: handle.next_id(),
+                        session: target,
+                        cols: stream.config.cols,
+                        rows: stream.config.rows,
+                        cell_width,
+                        cell_height,
+                    };
+                    session.queue(if take_control {
+                        c::ClientMessage::TakeControl(viewport)
+                    } else {
+                        c::ClientMessage::Viewport(viewport)
+                    })?;
+                }
+                if !stream.requested && stream.assembling.is_none() {
+                    stream.deliver(handle);
+                }
+                return Ok(());
+            }
         }
-        // Only attach can claim a free terminal without stealing its controller.
+        // Only attach can claim a free terminal without stealing its controller;
+        // passive attachments use `Observe` so they neither claim nor resize.
         stream.requested = true;
+        stream.observe_attach = passive;
         stream.resume_eligible = false;
         stream.resuming = false;
         stream.reattaching = false;
@@ -348,7 +428,9 @@ impl Terminals {
             rows: stream.config.rows,
             cell_width,
             cell_height,
-            control: if take_control {
+            control: if passive {
+                c::ControlMode::Observe
+            } else if take_control {
                 c::ControlMode::Take
             } else {
                 c::ControlMode::IfFree
@@ -357,7 +439,8 @@ impl Terminals {
             resume: None,
         };
         let (clamped_cols, clamped_rows) = attach.clamped_size();
-        stream.requested_geometry = Some((clamped_cols, clamped_rows, cell_width, cell_height));
+        stream.requested_geometry =
+            (!passive).then_some((clamped_cols, clamped_rows, cell_width, cell_height));
         session.queue(c::ClientMessage::Attach(attach))
     }
     #[allow(clippy::too_many_arguments)]
@@ -394,6 +477,9 @@ impl Terminals {
         let (wire_cw, wire_ch) = super::wire_cell_size(cell_width, cell_height);
         stream.config.cell_width = wire_cw.unwrap_or(0);
         stream.config.cell_height = wire_ch.unwrap_or(0);
+        stream.config.passive = false;
+        stream.has_active_config = true;
+        stream.promoted_active = true;
         if stream.requested || stream.assembling.is_some() {
             if let Some(previous) = stream.pending_claim.replace(PendingClaim {
                 cols,
@@ -461,8 +547,15 @@ impl Terminals {
         handle: &route::Handle,
         can_resume: bool,
     ) -> Result<()> {
+        let can_observe = session.supports(c::TERMINAL_OBSERVE_FEATURE);
+        let mut unsupported_passive = Vec::new();
         for (target, stream) in &mut self.streams {
             if stream.closed {
+                continue;
+            }
+            let passive_only = !stream.has_active_interest() && !stream.has_active_config;
+            if passive_only && !can_observe {
+                unsupported_passive.push(target.clone());
                 continue;
             }
             let resume = (can_resume && stream.resume_eligible).then_some(stream.seq);
@@ -473,6 +566,7 @@ impl Terminals {
                 stream.boundary.reset();
             }
             stream.requested = true;
+            stream.observe_attach = passive_only;
             stream.resuming = resume.is_some();
             stream.reattaching = true;
             stream.claim_request = None;
@@ -490,13 +584,30 @@ impl Terminals {
                 rows: stream.config.rows,
                 cell_width,
                 cell_height,
-                control: c::ControlMode::IfFree,
+                control: if passive_only {
+                    c::ControlMode::Observe
+                } else {
+                    c::ControlMode::IfFree
+                },
                 history: None,
                 resume,
             };
             let (clamped_cols, clamped_rows) = attach.clamped_size();
-            stream.requested_geometry = Some((clamped_cols, clamped_rows, cell_width, cell_height));
+            stream.requested_geometry =
+                (!passive_only).then_some((clamped_cols, clamped_rows, cell_width, cell_height));
             session.queue(c::ClientMessage::Attach(attach))?;
+        }
+        for target in unsupported_passive {
+            if let Some(mut stream) = self.streams.remove(&target) {
+                for waiter in stream.waiting.drain(..) {
+                    let _ = waiter.reply.send(Err(
+                        "Remote terminal observation requires an updated host.".into(),
+                    ));
+                }
+                for listener in stream.listeners.values() {
+                    listener.queue.close();
+                }
+            }
         }
         Ok(())
     }
@@ -523,55 +634,76 @@ impl Terminals {
             stream.reattaching = false;
             stream.claim_request = None;
             let sent_geometry = stream.requested_geometry.take();
+            stream.waiting.retain(|waiter| !waiter.reply.is_closed());
             if !stream.waiting.is_empty() && !stream.replay_valid {
-                let target = target.clone();
-                let id = handle.next_id();
-                let (cell_width, cell_height) =
-                    super::wire_cell_size(stream.config.cell_width, stream.config.cell_height);
-                let attach = c::AttachRequest {
-                    id,
-                    session: target,
-                    cols: stream.config.cols,
-                    rows: stream.config.rows,
-                    cell_width,
-                    cell_height,
-                    control: if stream.config.take_control {
-                        c::ControlMode::Take
-                    } else {
-                        c::ControlMode::IfFree
-                    },
-                    history: None,
-                    resume: None,
-                };
-                let (clamped_cols, clamped_rows) = attach.clamped_size();
-                match session.queue(c::ClientMessage::Attach(attach)) {
-                    Ok(()) => {
-                        stream.requested = true;
-                        stream.resume_eligible = false;
-                        stream.request = id;
-                        stream.requested_geometry =
-                            Some((clamped_cols, clamped_rows, cell_width, cell_height));
-                        stream.resumed_geometry = None;
-                        stream.assembling = None;
-                        stream.complete = false;
-                        stream.resync_pending = 0;
+                let passive_waiters_only = stream.waiting.iter().all(|waiter| waiter.passive);
+                if passive_waiters_only && !session.supports(c::TERMINAL_OBSERVE_FEATURE) {
+                    for waiter in stream.waiting.drain(..) {
+                        let _ = waiter.reply.send(Err(
+                            "Remote terminal observation requires an updated host.".into(),
+                        ));
                     }
-                    Err(err) => {
-                        stream.requested = false;
-                        stream.request = 0;
-                        stream.requested_geometry = None;
-                        stream.claim_request = None;
-                        stream.resumed_geometry = None;
-                        stream.resume_eligible = false;
-                        if let Some(pending) = stream.pending_claim.take() {
-                            let _ = pending.reply.send(Err(err.clone().into()));
+                } else {
+                    let target = target.clone();
+                    let id = handle.next_id();
+                    let (cell_width, cell_height) =
+                        super::wire_cell_size(stream.config.cell_width, stream.config.cell_height);
+                    let attach = c::AttachRequest {
+                        id,
+                        session: target,
+                        cols: stream.config.cols,
+                        rows: stream.config.rows,
+                        cell_width,
+                        cell_height,
+                        control: if passive_waiters_only {
+                            c::ControlMode::Observe
+                        } else if stream.config.take_control && !stream.config.passive {
+                            c::ControlMode::Take
+                        } else {
+                            c::ControlMode::IfFree
+                        },
+                        history: None,
+                        resume: None,
+                    };
+                    let (clamped_cols, clamped_rows) = attach.clamped_size();
+                    match session.queue(c::ClientMessage::Attach(attach)) {
+                        Ok(()) => {
+                            stream.requested = true;
+                            stream.observe_attach = passive_waiters_only;
+                            stream.resume_eligible = passive_waiters_only;
+                            stream.request = id;
+                            stream.requested_geometry = (!passive_waiters_only).then_some((
+                                clamped_cols,
+                                clamped_rows,
+                                cell_width,
+                                cell_height,
+                            ));
+                            stream.resumed_geometry =
+                                passive_waiters_only.then_some(sent_geometry).flatten();
+                            stream.assembling = None;
+                            stream.complete = false;
+                            stream.resync_pending = 0;
+                            return Ok(());
                         }
-                        for reply in stream.waiting.drain(..) {
-                            let _ = reply.send(Err(err.clone()));
+                        Err(err) => {
+                            for waiter in stream.waiting.drain(..) {
+                                let _ = waiter.reply.send(Err(err.clone()));
+                            }
+                            if !passive_waiters_only {
+                                stream.requested = false;
+                                stream.request = 0;
+                                stream.requested_geometry = None;
+                                stream.claim_request = None;
+                                stream.resumed_geometry = None;
+                                stream.resume_eligible = false;
+                                if let Some(pending) = stream.pending_claim.take() {
+                                    let _ = pending.reply.send(Err(err.into()));
+                                }
+                                return Ok(());
+                            }
                         }
                     }
                 }
-                return Ok(());
             }
             stream.resume_eligible = true;
             if !stream.waiting.is_empty() {
@@ -625,31 +757,43 @@ impl Terminals {
         Ok(())
     }
     pub fn viewport(&mut self, message: &c::ClientMessage) {
+        let is_take = matches!(message, c::ClientMessage::TakeControl(_));
         if let c::ClientMessage::Viewport(viewport) | c::ClientMessage::TakeControl(viewport) =
             message
         {
             if let Some(stream) = self.streams.get_mut(&viewport.session) {
+                let promote_from_passive = is_take || !stream.has_active_interest();
                 (stream.config.cols, stream.config.rows) = viewport.clamped_size();
                 let (cw, ch) = viewport.clamped_cell_size();
                 if cw > 0 && ch > 0 {
                     stream.config.cell_width = cw;
                     stream.config.cell_height = ch;
                 }
+                stream.config.passive = false;
+                stream.has_active_config = true;
+                if promote_from_passive {
+                    stream.promoted_active = true;
+                }
             }
         }
     }
     pub fn remove(&mut self, target: &str, subscriber: u64) {
         if let Some(stream) = self.streams.get_mut(target) {
-            stream.waiting.retain(|reply| !reply.is_closed());
-            if let Some(queue) = stream.listeners.remove(&subscriber) {
-                queue.close();
+            stream.waiting.retain(|waiter| !waiter.reply.is_closed());
+            if let Some(listener) = stream.listeners.remove(&subscriber) {
+                listener.queue.close();
             }
-            let closed_listeners = stream
+            if !stream.has_active_interest() {
+                stream.has_active_config = false;
+            }
+            let closed_active_listeners = stream
                 .listeners
                 .values()
-                .filter(|queue| queue.is_closed())
+                .filter(|listener| {
+                    (!listener.passive || stream.promoted_active) && listener.queue.is_closed()
+                })
                 .count();
-            stream.resync_pending = stream.resync_pending.min(closed_listeners);
+            stream.resync_pending = stream.resync_pending.min(closed_active_listeners);
             if stream.listeners.is_empty() && stream.waiting.is_empty() {
                 if let Some(mut stream) = self.streams.remove(target) {
                     if let Some(pending) = stream.pending_claim.take() {
@@ -693,7 +837,7 @@ impl Terminals {
             return;
         };
         let keep_live = self.streams.get(&target).is_some_and(|stream| {
-            stream.claim_request == Some(request)
+            (stream.claim_request == Some(request) || stream.observe_attach)
                 && !stream.reattaching
                 && !terminal_gone
                 && !stream.listeners.is_empty()
@@ -701,6 +845,7 @@ impl Terminals {
         if keep_live {
             let stream = self.streams.get_mut(&target).unwrap();
             stream.requested = false;
+            stream.observe_attach = false;
             stream.request = 0;
             stream.claim_request = None;
             stream.requested_geometry = None;
@@ -712,8 +857,8 @@ impl Terminals {
             if stream.replay_valid && stream.snapshot.is_some() {
                 stream.deliver(handle);
             } else {
-                for reply in stream.waiting.drain(..) {
-                    let _ = reply.send(Err(error.into()));
+                for waiter in stream.waiting.drain(..) {
+                    let _ = waiter.reply.send(Err(error.into()));
                 }
             }
             return;
@@ -722,11 +867,11 @@ impl Terminals {
             if let Some(pending) = stream.pending_claim.take() {
                 let _ = pending.reply.send(Err(error.into()));
             }
-            for reply in stream.waiting.drain(..) {
-                let _ = reply.send(Err(error.into()));
+            for waiter in stream.waiting.drain(..) {
+                let _ = waiter.reply.send(Err(error.into()));
             }
-            for queue in stream.listeners.values() {
-                queue.close();
+            for listener in stream.listeners.values() {
+                listener.queue.close();
             }
         }
     }
@@ -735,6 +880,7 @@ impl Terminals {
             stream.assembling = None;
             stream.complete = false;
             stream.requested = false;
+            stream.observe_attach = false;
             stream.request = 0;
             stream.claim_request = None;
             stream.requested_geometry = None;
@@ -752,8 +898,8 @@ impl Terminals {
                     stream.replay_valid = false;
                 }
             }
-            for reply in stream.waiting.drain(..) {
-                let _ = reply.send(Err(error.into()));
+            for waiter in stream.waiting.drain(..) {
+                let _ = waiter.reply.send(Err(error.into()));
             }
         }
     }
@@ -765,11 +911,11 @@ impl Terminals {
             if let Some(pending) = stream.pending_claim.take() {
                 let _ = pending.reply.send(Err("Remote channel closed".into()));
             }
-            for queue in stream.listeners.values() {
-                queue.close();
+            for listener in stream.listeners.values() {
+                listener.queue.close();
             }
-            for reply in stream.waiting.drain(..) {
-                let _ = reply.send(Err("Remote channel closed".into()));
+            for waiter in stream.waiting.drain(..) {
+                let _ = waiter.reply.send(Err("Remote channel closed".into()));
             }
         }
         self.streams.clear();
@@ -884,16 +1030,27 @@ impl Terminals {
                             joined
                         };
                     }
+                    let preserve_live = stream.observe_attach
+                        && !stream.reattaching
+                        && stream.snapshot.is_some()
+                        && snapshot.seq == stream.seq;
                     let mut newly_resynced = 0usize;
-                    for queue in stream.listeners.values() {
-                        if queue.push(TerminalFrame::Resync) {
-                            newly_resynced += 1;
+                    if !preserve_live {
+                        for listener in stream.listeners.values() {
+                            if listener.queue.push(TerminalFrame::Resync)
+                                && (!listener.passive || stream.promoted_active)
+                            {
+                                newly_resynced += 1;
+                            }
                         }
                     }
-                    let closed_listeners = stream
+                    let closed_active_listeners = stream
                         .listeners
                         .values()
-                        .filter(|queue| queue.is_closed())
+                        .filter(|listener| {
+                            (!listener.passive || stream.promoted_active)
+                                && listener.queue.is_closed()
+                        })
                         .count();
                     let snapshot_geometry = {
                         let (cw, ch) =
@@ -908,6 +1065,7 @@ impl Terminals {
                     stream.replay_valid = true;
                     stream.complete = false;
                     stream.requested = false;
+                    stream.observe_attach = false;
                     stream.request = 0;
                     stream.claim_request = None;
                     stream.requested_geometry = None;
@@ -918,7 +1076,7 @@ impl Terminals {
                     stream.resync_pending = stream
                         .resync_pending
                         .saturating_add(newly_resynced)
-                        .min(closed_listeners);
+                        .min(closed_active_listeners);
                     stream.deliver(handle);
                     if let Some(pending) = stream.pending_claim.take() {
                         if stream.closed {
@@ -1007,6 +1165,7 @@ impl Terminals {
                     stream.closed = true;
                     stream.resume_eligible = false;
                     stream.requested = false;
+                    stream.observe_attach = false;
                     stream.request = 0;
                     stream.claim_request = None;
                     stream.requested_geometry = None;
@@ -1018,11 +1177,11 @@ impl Terminals {
                     if let Some(pending) = stream.pending_claim.take() {
                         let _ = pending.reply.send(Err("Remote terminal closed".into()));
                     }
-                    for queue in stream.listeners.values() {
-                        queue.close();
+                    for listener in stream.listeners.values() {
+                        listener.queue.close();
                     }
-                    for reply in stream.waiting.drain(..) {
-                        let _ = reply.send(Err("Remote terminal closed".into()));
+                    for waiter in stream.waiting.drain(..) {
+                        let _ = waiter.reply.send(Err("Remote terminal closed".into()));
                     }
                     if stream.listeners.is_empty() {
                         self.streams.remove(&closed.session);
@@ -1042,8 +1201,8 @@ fn frame_size(frame: &TerminalFrame) -> usize {
 }
 impl Stream {
     fn push(&mut self, frame: TerminalFrame) {
-        for queue in self.listeners.values() {
-            queue.push(frame.clone());
+        for listener in self.listeners.values() {
+            listener.queue.push(frame.clone());
         }
         if self.replay_valid {
             self.replay_bytes += frame_size(&frame);
@@ -1060,8 +1219,8 @@ impl Stream {
     }
     fn deliver(&mut self, handle: &route::Handle) {
         let snapshot = self.snapshot.as_ref().unwrap();
-        for reply in self.waiting.drain(..) {
-            if reply.is_closed() {
+        for waiter in self.waiting.drain(..) {
+            if waiter.reply.is_closed() {
                 continue;
             }
             let subscriber = handle.next_id();
@@ -1088,8 +1247,14 @@ impl Stream {
                     let _ = route.send(route::Command::Detach(target, subscriber)).await;
                 });
             });
-            self.listeners.insert(subscriber, queue.clone());
-            let _ = reply.send(Ok(TerminalAttachment {
+            self.listeners.insert(
+                subscriber,
+                Listener {
+                    queue: queue.clone(),
+                    passive: waiter.passive,
+                },
+            );
+            let _ = waiter.reply.send(Ok(TerminalAttachment {
                 subscriber_id: subscriber,
                 snapshot: snapshot.clone(),
                 frames: Box::new(Frames { queue, cancel }),
@@ -1101,10 +1266,7 @@ impl Stream {
 fn controller(controller: c::Controller) -> TerminalController {
     match controller {
         c::Controller::You => TerminalController::Desktop,
-        c::Controller::Desktop => TerminalController::Browser {
-            channel: 0,
-            name: "Host desktop".into(),
-        },
+        c::Controller::Desktop => TerminalController::HostDesktop,
         c::Controller::Browser { name } => TerminalController::Browser { channel: 0, name },
         _ => TerminalController::None,
     }

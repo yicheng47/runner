@@ -98,7 +98,7 @@ impl MissionWorkspace {
                     feed_root.update(cx, |this, cx| this.select_mission_feed(window, cx));
                 }),
             );
-        if !self.archived() && !self.secondary {
+        if !self.archived() {
             let members = self.members();
             for session_id in &self.open_tabs {
                 let Some(session) = members

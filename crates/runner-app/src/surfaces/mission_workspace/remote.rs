@@ -381,6 +381,35 @@ impl MissionWorkspace {
         ids
     }
 
+    pub(crate) fn remote_all_control_sessions(&self, cx: &App) -> Vec<String> {
+        if !self.active {
+            return Vec::new();
+        }
+        self.control_session_ids(cx)
+    }
+
+    pub(crate) fn remote_split_control_sessions(&self, cx: &App) -> (Vec<String>, Vec<String>) {
+        if !self.active {
+            return (Vec::new(), Vec::new());
+        }
+        self.split_control_session_ids(cx)
+    }
+
+    pub(crate) fn active_member_session_id(&self) -> Option<&str> {
+        match &self.active_tab {
+            MissionTab::Session(id) => Some(id.as_str()),
+            MissionTab::Feed => None,
+        }
+    }
+
+    pub(crate) fn active_drawer_shell_id(&self) -> Option<&str> {
+        self.layout.drawer.active_shell()
+    }
+
+    pub(crate) fn is_drawer_visible(&self) -> bool {
+        self.drawer_visible()
+    }
+
     fn sync_remote_feed(&mut self, cx: &mut Context<Self>) {
         let prev_history_loaded = self.remote_feed_history_loaded;
         self.remote_feed_history_loaded = self
@@ -454,16 +483,24 @@ impl MissionWorkspace {
     pub(super) fn remote_terminal_content(
         &self,
         id: &str,
+        passive_framing: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let secondary = self.secondary;
         self.shell
             .upgrade()
             .map(|shell| {
                 shell.update(cx, |shell, cx| {
-                    shell
-                        .remote_client
-                        .render_remote_terminal_content(id, true, window, cx)
+                    shell.remote_client.render_remote_terminal_content(
+                        id,
+                        !secondary,
+                        passive_framing,
+                        false,
+                        secondary,
+                        window,
+                        cx,
+                    )
                 })
             })
             .unwrap_or_else(|| div().into_any_element())

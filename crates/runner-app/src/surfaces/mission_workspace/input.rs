@@ -103,7 +103,7 @@ impl MissionWorkspace {
         cx: &mut Context<Self>,
     ) {
         let mut tabs = vec![MissionTab::Feed];
-        if !self.archived() && !self.secondary {
+        if !self.archived() {
             tabs.extend(
                 self.open_tabs
                     .iter()
@@ -162,7 +162,7 @@ impl MissionWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.archived() || self.secondary {
+        if self.archived() {
             return;
         }
         let valid = self
@@ -181,15 +181,17 @@ impl MissionWorkspace {
         if !self.open_tabs.iter().any(|open| open == session_id) {
             self.open_tabs.push(session_id.to_owned());
         }
-        if let Some(mission_id) = &self.mission_id {
-            let mission_id = mission_id.clone();
-            let session_id = session_id.to_owned();
-            self.update_app_settings(cx, true, move |settings| {
-                settings
-                    .last_mission_terminal_ids
-                    .insert(mission_id, session_id);
-                true
-            });
+        if !self.secondary {
+            if let Some(mission_id) = &self.mission_id {
+                let mission_id = mission_id.clone();
+                let session_id = session_id.to_owned();
+                self.update_app_settings(cx, true, move |settings| {
+                    settings
+                        .last_mission_terminal_ids
+                        .insert(mission_id, session_id);
+                    true
+                });
+            }
         }
         self.feed_list.scrollbar_drag_ended();
         let next = MissionTab::Session(session_id.to_owned());
@@ -208,6 +210,7 @@ impl MissionWorkspace {
         if let Err(error) = self.ensure_mission_terminals_attached(window, cx) {
             self.report_error(error.to_string(), cx);
         }
+        self.reclaim_mission_if_free(window, cx);
         self.focus_active_mission_terminal(window, cx);
         cx.notify();
     }
@@ -268,27 +271,21 @@ impl MissionWorkspace {
         &mut self,
         session_id: &str,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .attached
-            .get(session_id)
-            .is_some_and(|chat| !chat.terminal.control().desktop())
+        if !self.mission_terminal_interactive(session_id, cx)
+            && self.mission_control_bar_spec(cx).is_some()
         {
-            cx.stop_propagation();
-            if event.keystroke.key == "enter" && !event.is_held {
-                let ids = self.control_session_ids(cx);
-                let chats = if crate::terminal::control::mission_covered(
-                    ids.iter().map(|id| self.attached.get(id)),
-                ) {
-                    ids.iter()
-                        .filter_map(|id| self.attached.get(id))
-                        .collect::<Vec<_>>()
-                } else {
-                    self.attached.get(session_id).into_iter().collect()
-                };
-                crate::terminal::control::take_back(&chats, cx);
+            if crate::terminal::control::handle_passive_tab(event, window, cx) {
+                cx.notify();
+                return;
+            }
+            if crate::terminal::control::is_passive_enter(event) {
+                cx.stop_propagation();
+                self.take_control_mission(window, cx);
+            } else if crate::terminal::control::is_unmodified_text_or_control_key(event) {
+                cx.stop_propagation();
             }
             return;
         }
@@ -326,10 +323,10 @@ impl MissionWorkspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let copied = self
-            .attached
-            .get(session_id)
-            .is_some_and(|chat| crate::terminal::input::copy_selection(&chat.terminal, cx));
+        let copied = self.attached.get(session_id).is_some_and(|chat| {
+            let selection_id = chat.terminal_interaction.read(cx).active_selection_id();
+            crate::terminal::input::copy_selection_for(&chat.terminal, selection_id, cx)
+        });
         if !copied {
             #[cfg(any(windows, target_os = "linux"))]
             cx.propagate();

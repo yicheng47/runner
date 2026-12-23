@@ -2396,6 +2396,10 @@ pub(super) struct Session {
     ping_ms: Option<u64>,
 }
 impl Session {
+    pub(super) fn supports(&self, feature: &str) -> bool {
+        self.features.contains(feature)
+    }
+
     pub(super) fn queue(&mut self, message: c::ClientMessage) -> Result<()> {
         let bytes = serde_json::to_vec(&message).map_err(|_| "Could not encode remote request")?;
         if self.queued + self.records.queued_bytes() + bytes.len() > c::MAX_MESSAGE_SIZE {
@@ -6040,6 +6044,7 @@ mod tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 },
                 reply,
                 &mut session,
@@ -6142,6 +6147,7 @@ mod tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 },
                 reply,
                 &mut old,
@@ -6187,6 +6193,7 @@ mod tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 },
                 reply,
                 &mut old,
@@ -6287,6 +6294,7 @@ mod tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: true,
+                    passive: false,
                 },
                 reply,
                 &mut old,
@@ -6451,6 +6459,7 @@ mod tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: false,
+                    passive: false,
                 },
                 reply_b,
                 &mut s4,
@@ -6487,6 +6496,7 @@ mod tests {
                             cell_width: 0,
                             cell_height: 0,
                             take_control: true,
+                            passive: false,
                         },
                         reply,
                     ))
@@ -8730,6 +8740,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: true,
+                        passive: false,
                     },
                     reply,
                     &mut session,
@@ -8808,6 +8819,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     bystander_tx,
                     &mut session,
@@ -8884,6 +8896,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     l2_tx,
                     &mut session,
@@ -8946,6 +8959,7 @@ mod tests {
                         cell_width: 9,
                         cell_height: 18,
                         take_control: false,
+                        passive: false,
                     },
                     l3_tx,
                     &mut session,
@@ -8987,6 +9001,7 @@ mod tests {
                         cell_width: 9,
                         cell_height: 18,
                         take_control: false,
+                        passive: false,
                     },
                     probe_tx,
                     &mut session,
@@ -9016,6 +9031,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: true,
+                        passive: false,
                     },
                     reply,
                     &mut session,
@@ -9096,6 +9112,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     l2_tx,
                     &mut session,
@@ -9136,6 +9153,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     probe_tx,
                     &mut session,
@@ -9165,6 +9183,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: true,
+                        passive: false,
                     },
                     r1,
                     &mut session,
@@ -9199,6 +9218,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     r2,
                     &mut session,
@@ -9232,6 +9252,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     r3,
                     &mut session,
@@ -9275,6 +9296,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     r,
                     &mut session,
@@ -9342,6 +9364,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: true,
+                        passive: false,
                     },
                     r,
                     &mut old,
@@ -9394,6 +9417,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     l2_tx,
                     &mut old,
@@ -9455,6 +9479,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     l3_tx,
                     &mut fresh,
@@ -9504,6 +9529,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: true,
+                        passive: false,
                     },
                     r,
                     &mut session,
@@ -9557,6 +9583,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     l2_tx,
                     &mut session,
@@ -9695,6 +9722,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: true,
+                        passive: false,
                     },
                     r,
                     &mut session,
@@ -9791,6 +9819,7 @@ mod tests {
                             cell_width: 0,
                             cell_height: 0,
                             take_control: false,
+                            passive: false,
                         },
                         l2_tx,
                         &mut session,
@@ -9857,6 +9886,7 @@ mod tests {
                             cell_width: 0,
                             cell_height: 0,
                             take_control: false,
+                            passive: false,
                         },
                         l2_tx,
                         &mut session,
@@ -9917,6 +9947,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     r,
                     &mut session,
@@ -9961,6 +9992,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: true,
+                        passive: false,
                     },
                     r,
                     &mut old,
@@ -10018,6 +10050,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     wait_tx,
                     &mut fresh,
@@ -10065,6 +10098,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     r,
                     &mut session,
@@ -10098,6 +10132,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     r,
                     &mut session,
@@ -10133,6 +10168,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     r,
                     &mut session,
@@ -10158,6 +10194,7 @@ mod tests {
                         cell_width: 0,
                         cell_height: 0,
                         take_control: false,
+                        passive: false,
                     },
                     r,
                     &mut session,
@@ -10192,6 +10229,7 @@ mod tests {
                             cell_width: 9,
                             cell_height: 18,
                             take_control: false,
+                            passive: false,
                         },
                         r,
                         &mut old,
@@ -10353,6 +10391,7 @@ mod tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: false,
+                    passive: false,
                 },
                 r1,
                 &mut session,
@@ -10500,6 +10539,7 @@ mod tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: false,
+                    passive: false,
                 },
                 r2,
                 &mut session,
@@ -10583,6 +10623,7 @@ mod tests {
                     cell_width: 0,
                     cell_height: 0,
                     take_control: false,
+                    passive: false,
                 },
                 r3,
                 &mut session,
@@ -10720,5 +10761,1043 @@ mod tests {
         let (reply, _rx) = oneshot::channel();
         assert!(modern_session.request(crewless_worktree(), reply));
         assert!(modern_session.has_pending(61));
+    }
+
+    #[tokio::test]
+    async fn passive_attachment_preserves_primary_geometry_subscription_promotion_and_reconnect_1563(
+    ) {
+        use runner_core::protocol::terminal::{TerminalController, TerminalFrame};
+
+        let (mut session, handle) = session().await;
+        let mut terminals = terminal::Terminals::default();
+
+        // 1. Primary attaches active at 120x40 (cell 16x32).
+        let (r1, rx1) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 120,
+                    rows: 40,
+                    cell_width: 16,
+                    cell_height: 32,
+                    take_control: true,
+                    passive: false,
+                },
+                r1,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let sent = drain_outgoing(&mut session);
+        assert!(matches!(
+            sent.as_slice(),
+            [c::ClientMessage::Attach(req)]
+                if req.cols == 120 && req.rows == 40 && req.control == c::ControlMode::Take
+        ));
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "s1",
+            1,
+            120,
+            40,
+            b"primary-screen",
+            c::Controller::You,
+        );
+        let mut primary = rx1.await.unwrap().unwrap();
+        assert_eq!(primary.snapshot.controller, TerminalController::Desktop);
+        assert_eq!((primary.snapshot.cols, primary.snapshot.rows), (120, 40));
+
+        // 2. Secondary attaches passive at unequal size 80x24 -> immediate cached snapshot, ZERO wire messages.
+        let (r2, rx2) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 14,
+                    cell_height: 28,
+                    take_control: false,
+                    passive: true,
+                },
+                r2,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(
+            drain_outgoing(&mut session).is_empty(),
+            "passive attach must not send Viewport, TakeControl, or Attach"
+        );
+        let mut secondary = rx2.await.unwrap().unwrap();
+        assert_eq!(secondary.snapshot.bytes, b"primary-screen");
+        assert_eq!(
+            (secondary.snapshot.cols, secondary.snapshot.rows),
+            (120, 40)
+        );
+
+        // Live output reaches both listeners.
+        terminals
+            .message(
+                c::HostMessage::Output(c::Output {
+                    session: "s1".into(),
+                    seq: 2,
+                    data: c::TerminalBytes(b"live".to_vec()),
+                }),
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(matches!(
+            primary.frames.recv().unwrap(),
+            TerminalFrame::Output { seq: 2, ref bytes } if bytes == b"live"
+        ));
+        assert!(matches!(
+            secondary.frames.recv().unwrap(),
+            TerminalFrame::Output { seq: 2, ref bytes } if bytes == b"live"
+        ));
+
+        // 3. Even when stream transitions to Controller::None, passive attach sends ZERO Attach(IfFree).
+        terminals
+            .message(
+                c::HostMessage::Resized(c::Resized {
+                    session: "s1".into(),
+                    seq: 3,
+                    cols: 120,
+                    rows: 40,
+                    cell_width: 16,
+                    cell_height: 32,
+                    controller: c::Controller::None,
+                }),
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let _ = primary.frames.recv().unwrap();
+        let _ = secondary.frames.recv().unwrap();
+        let (r3, rx3) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 70,
+                    rows: 20,
+                    cell_width: 12,
+                    cell_height: 24,
+                    take_control: false,
+                    passive: true,
+                },
+                r3,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(
+            drain_outgoing(&mut session).is_empty(),
+            "passive attach during Controller::None must not send Attach(IfFree)"
+        );
+        let extra_passive = rx3.await.unwrap().unwrap();
+        terminals
+            .detach("s1", extra_passive.subscriber_id, &mut session, &handle)
+            .unwrap();
+        assert!(
+            drain_outgoing(&mut session).is_empty(),
+            "closing a passive listener must not send Detach while primary remains"
+        );
+
+        // 4. Snapshot resync: passive resyncing with 80x24 sends ZERO wire messages and does not consume primary's resync_pending.
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "s1",
+            10,
+            120,
+            40,
+            b"resync-snap",
+            c::Controller::Desktop,
+        );
+        assert!(matches!(
+            primary.frames.recv().unwrap(),
+            TerminalFrame::Resync
+        ));
+        assert!(matches!(
+            secondary.frames.recv().unwrap(),
+            TerminalFrame::Resync
+        ));
+        let (rp, rxp) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 14,
+                    cell_height: 28,
+                    take_control: false,
+                    passive: true,
+                },
+                rp,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(drain_outgoing(&mut session).is_empty());
+        let secondary_resynced = rxp.await.unwrap().unwrap();
+        assert_eq!(
+            secondary_resynced.snapshot.controller,
+            TerminalController::HostDesktop
+        );
+        let (ra, rxa) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s1".into(),
+                    cols: 120,
+                    rows: 40,
+                    cell_width: 16,
+                    cell_height: 32,
+                    take_control: false,
+                    passive: false,
+                },
+                ra,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(
+            drain_outgoing(&mut session).is_empty(),
+            "primary resync after passive resync must still satisfy resync_pending with zero redundant Viewport"
+        );
+        let primary_resynced = rxa.await.unwrap().unwrap();
+        terminals.remove("s1", primary.subscriber_id);
+        terminals.remove("s1", secondary.subscriber_id);
+
+        // 5. #1679 reconnect recovery preserves primary's 120x40 (16x32), never passive's 80x24.
+        terminals.disconnected("route lost");
+        terminals.reattach(&mut session, &handle, true).unwrap();
+        let reattach_sent = drain_outgoing(&mut session);
+        assert!(
+            matches!(
+                reattach_sent.as_slice(),
+                [c::ClientMessage::Attach(req)]
+                    if req.cols == 120
+                        && req.rows == 40
+                        && req.cell_width == Some(16)
+                        && req.cell_height == Some(32)
+                        && req.control == c::ControlMode::IfFree
+            ),
+            "reattach must preserve primary geometry, got {reattach_sent:?}"
+        );
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "s1",
+            11,
+            120,
+            40,
+            b"post-reconnect",
+            c::Controller::You,
+        );
+
+        // 6a. Promotion order 1 (close primary THEN secondary takes):
+        //     Before W2 promotes, closing W1 leaves a genuine passive-only stream, so reconnect
+        //     sends Observe. After W2 claims/promotes, reconnect sends IfFree with W2's 80x24.
+        terminals
+            .detach("s1", primary_resynced.subscriber_id, &mut session, &handle)
+            .unwrap();
+        assert!(
+            drain_outgoing(&mut session).is_empty(),
+            "closing primary while passive remains must keep stream subscribed"
+        );
+        terminals.disconnected("route lost while genuine passive-only");
+        terminals.reattach(&mut session, &handle, false).unwrap();
+        let genuine_passive_reattach = drain_outgoing(&mut session);
+        assert!(
+            matches!(
+                genuine_passive_reattach.as_slice(),
+                [c::ClientMessage::Attach(req)] if req.control == c::ControlMode::Observe
+            ),
+            "closing primary without W2 taking leaves genuine passive-only Observe, got {genuine_passive_reattach:?}"
+        );
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "s1",
+            12,
+            120,
+            40,
+            b"still-primary-grid",
+            c::Controller::You,
+        );
+
+        let (claim_tx, _claim_rx) = oneshot::channel();
+        terminals.claim("s1".into(), 80, 24, 14, 28, claim_tx, &mut session, &handle);
+        let promoted_sent = drain_outgoing(&mut session);
+        assert!(
+            matches!(
+                promoted_sent.as_slice(),
+                [c::ClientMessage::Viewport(vp)]
+                    if vp.cols == 80 && vp.rows == 24 && vp.cell_width == Some(14) && vp.cell_height == Some(28)
+            ),
+            "promoted secondary must resize stream to its own geometry, got {promoted_sent:?}"
+        );
+        // Reconnect after close-then-Take now uses IfFree and promoted 80x24.
+        terminals.disconnected("route lost after close-then-take promotion");
+        terminals.reattach(&mut session, &handle, false).unwrap();
+        let post_promo_reattach = drain_outgoing(&mut session);
+        assert!(
+            matches!(
+                post_promo_reattach.as_slice(),
+                [c::ClientMessage::Attach(req)]
+                    if req.cols == 80
+                        && req.rows == 24
+                        && req.cell_width == Some(14)
+                        && req.cell_height == Some(28)
+                        && req.control == c::ControlMode::IfFree
+            ),
+            "reconnect after close-then-Take must send IfFree at 80x24, got {post_promo_reattach:?}"
+        );
+
+        // Closing the last surviving listener sends Detach and clears the stream.
+        terminals
+            .detach(
+                "s1",
+                secondary_resynced.subscriber_id,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(matches!(
+            drain_outgoing(&mut session).as_slice(),
+            [c::ClientMessage::Detach(req)] if req.session == "s1"
+        ));
+        assert!(terminals.is_empty());
+
+        // 6b. Promotion order 2 (W2 Takes BEFORE W1 closes, then reconnects e.g. from Feed):
+        //     Removing W1 after W2 took control must NOT wipe W2's promoted active interest;
+        //     reconnect must send IfFree at W2's 80x24 (never Observe).
+        let (r_w1, rx_w1) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s2".into(),
+                    cols: 120,
+                    rows: 40,
+                    cell_width: 16,
+                    cell_height: 32,
+                    take_control: true,
+                    passive: false,
+                },
+                r_w1,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let _ = drain_outgoing(&mut session);
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "s2",
+            1,
+            120,
+            40,
+            b"w1-owner",
+            c::Controller::You,
+        );
+        let w1 = rx_w1.await.unwrap().unwrap();
+        let (r_w2, rx_w2) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "s2".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 14,
+                    cell_height: 28,
+                    take_control: false,
+                    passive: true,
+                },
+                r_w2,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let w2 = rx_w2.await.unwrap().unwrap();
+        // W2 explicitly takes control at 80x24 while W1 is still attached.
+        let take_msg = c::ClientMessage::TakeControl(c::ViewportRequest {
+            id: handle.next_id(),
+            session: "s2".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: Some(14),
+            cell_height: Some(28),
+        });
+        terminals.viewport(&take_msg);
+        // Former owner W1 closes after W2 took control.
+        terminals
+            .detach("s2", w1.subscriber_id, &mut session, &handle)
+            .unwrap();
+        assert!(drain_outgoing(&mut session).is_empty());
+        // Route drops and reconnects (no visible pane repair needed, e.g. Mission Feed active):
+        // must reconnect with IfFree and W2's 80x24, NOT Observe!
+        terminals.disconnected("route lost after take-then-close");
+        terminals.reattach(&mut session, &handle, false).unwrap();
+        let take_then_close_reattach = drain_outgoing(&mut session);
+        assert!(
+            matches!(
+                take_then_close_reattach.as_slice(),
+                [c::ClientMessage::Attach(req)]
+                    if req.session == "s2"
+                        && req.cols == 80
+                        && req.rows == 24
+                        && req.cell_width == Some(14)
+                        && req.cell_height == Some(28)
+                        && req.control == c::ControlMode::IfFree
+            ),
+            "reconnect after Take-then-close must send IfFree at W2's 80x24, got {take_then_close_reattach:?}"
+        );
+        terminals
+            .detach("s2", w2.subscriber_id, &mut session, &handle)
+            .unwrap();
+        let _ = drain_outgoing(&mut session);
+        assert!(terminals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn passive_observe_negotiates_feature_and_fails_safely_on_older_hosts_1563() {
+        let (mut session, handle) = session().await;
+        // Simulate an older companion v1 host that does NOT advertise "terminalObserve".
+        session.features.remove(c::TERMINAL_OBSERVE_FEATURE);
+        let mut terminals = terminal::Terminals::default();
+
+        // 1. Cold passive attach fails safely with zero wire Attach sent (never sends Observe/IfFree).
+        let (rc, rxc) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "legacy".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: false,
+                    passive: true,
+                },
+                rc,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(
+            drain_outgoing(&mut session).is_empty(),
+            "unsupported host must not receive Attach on cold passive request"
+        );
+        assert!(
+            rxc.await.unwrap().is_err(),
+            "cold passive attach on host without terminalObserve must fail safely"
+        );
+        assert!(terminals.is_empty());
+
+        // 2. Explicit active Take still succeeds on the active v1 path.
+        let (rt, rxt) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "legacy".into(),
+                    cols: 120,
+                    rows: 40,
+                    cell_width: 16,
+                    cell_height: 32,
+                    take_control: true,
+                    passive: false,
+                },
+                rt,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let take_sent = drain_outgoing(&mut session);
+        assert!(matches!(
+            take_sent.as_slice(),
+            [c::ClientMessage::Attach(req)]
+                if req.session == "legacy"
+                    && req.cols == 120
+                    && req.rows == 40
+                    && req.control == c::ControlMode::Take
+        ));
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "legacy",
+            1,
+            120,
+            40,
+            b"primary-live",
+            c::Controller::You,
+        );
+        let primary = rxt.await.unwrap().unwrap();
+
+        // 3. While replay is valid, a secondary passive attach STILL succeeds read-only
+        //    with zero wire messages even without terminalObserve.
+        let (rs, rxs) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "legacy".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: false,
+                    passive: true,
+                },
+                rs,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(drain_outgoing(&mut session).is_empty());
+        let secondary = rxs.await.unwrap().unwrap();
+        assert_eq!(
+            (secondary.snapshot.cols, secondary.snapshot.rows),
+            (120, 40)
+        );
+
+        // 4. When replay overflows (!replay_valid), a new passive attach fails ONLY that
+        //    passive request safely with zero wire messages, leaving primary intact.
+        let chunk = vec![b'x'; 600 * 1024];
+        for seq in 2..=3 {
+            terminals
+                .message(
+                    c::HostMessage::Output(c::Output {
+                        session: "legacy".into(),
+                        seq,
+                        data: c::TerminalBytes(chunk.clone()),
+                    }),
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+        }
+        let (re, rxe) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "legacy".into(),
+                    cols: 70,
+                    rows: 20,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: false,
+                    passive: true,
+                },
+                re,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(
+            drain_outgoing(&mut session).is_empty(),
+            "expired-replay passive attach on unsupported host must send no wire Attach"
+        );
+        assert!(rxe.await.unwrap().is_err());
+
+        // Primary reconnect still uses primary's 120x40 with IfFree!
+        terminals.disconnected("transient");
+        terminals.reattach(&mut session, &handle, false).unwrap();
+        let active_reattach = drain_outgoing(&mut session);
+        assert!(matches!(
+            active_reattach.as_slice(),
+            [c::ClientMessage::Attach(req)]
+                if req.cols == 120 && req.rows == 40 && req.control == c::ControlMode::IfFree
+        ));
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "legacy",
+            10,
+            120,
+            40,
+            b"reconnected",
+            c::Controller::You,
+        );
+
+        // 5. If primary closes leaving only passive secondary without promotion, reconnect
+        //    on an unsupported host must NOT send Attach(IfFree) or Attach(Observe).
+        terminals
+            .detach("legacy", primary.subscriber_id, &mut session, &handle)
+            .unwrap();
+        let _ = drain_outgoing(&mut session);
+        terminals.disconnected("passive-only drop");
+        terminals.reattach(&mut session, &handle, false).unwrap();
+        assert!(
+            drain_outgoing(&mut session).is_empty(),
+            "passive-only reconnect on unsupported host must not send Attach"
+        );
+        assert!(terminals.is_empty());
+        drop(secondary);
+    }
+
+    #[tokio::test]
+    async fn passive_duplicate_joining_during_expired_replay_resume_uses_observe_or_preserves_w1_1563(
+    ) {
+        use runner_core::protocol::terminal::TerminalFrame;
+
+        // Exercise BOTH feature states: host WITH terminalObserve and legacy host WITHOUT it.
+        // In both cases W1 starts with take_control=true, overflows its replay cache while
+        // staying resume_eligible, reconnects with terminalResume, and passive W2 is the only
+        // live waiter joining before attach_result(resumed: true).
+        for supports_observe in [true, false] {
+            let (mut old, handle) = session().await;
+            let mut terminals = terminal::Terminals::default();
+            let (r1, rx1) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 120,
+                        rows: 40,
+                        cell_width: 16,
+                        cell_height: 32,
+                        take_control: true,
+                        passive: false,
+                    },
+                    r1,
+                    &mut old,
+                    &handle,
+                )
+                .unwrap();
+            let _ = drain_outgoing(&mut old);
+            complete_snapshot_on(
+                &mut terminals,
+                &mut old,
+                &handle,
+                "s1",
+                1,
+                120,
+                40,
+                b"w1-initial",
+                c::Controller::You,
+            );
+            let mut w1 = rx1.await.unwrap().unwrap();
+            let overflow_end =
+                runner_core::protocol::terminal::REMOTE_TERMINAL_QUEUE_CAPACITY as u64 + 3;
+            for seq in 2..=overflow_end {
+                terminals
+                    .message(
+                        c::HostMessage::Output(c::Output {
+                            session: "s1".into(),
+                            seq,
+                            data: c::TerminalBytes(b"x".to_vec()),
+                        }),
+                        &mut old,
+                        &handle,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    w1.frames.recv().unwrap(),
+                    TerminalFrame::Output { seq: s, .. } if s == seq
+                ));
+            }
+            terminals.disconnected("transient drop");
+
+            let (mut fresh, _) = session().await;
+            if !supports_observe {
+                fresh.features.remove(c::TERMINAL_OBSERVE_FEATURE);
+            }
+            terminals.reattach(&mut fresh, &handle, true).unwrap();
+            let reattach_id = match drain_outgoing(&mut fresh).as_slice() {
+                [c::ClientMessage::Attach(req)] => {
+                    assert_eq!(req.resume, Some(overflow_end));
+                    assert_eq!(req.control, c::ControlMode::IfFree);
+                    req.id
+                }
+                other => panic!("expected resuming attach, got {other:?}"),
+            };
+
+            // Passive W2 joins during the in-flight reconnect (the only live waiter).
+            let (r2, rx2) = oneshot::channel();
+            terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "2".into(),
+                        session: "s1".into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 14,
+                        cell_height: 28,
+                        take_control: false,
+                        passive: true,
+                    },
+                    r2,
+                    &mut fresh,
+                    &handle,
+                )
+                .unwrap();
+            assert!(
+                drain_outgoing(&mut fresh).is_empty(),
+                "passive W2 joining in-flight reconnect must send no wire traffic"
+            );
+
+            // Also queue a pending claim for W1 on the legacy-host path so we verify W1's
+            // resume completion preserves pending_claim, geometry, and resume_eligible.
+            let pending_claim_rx = if !supports_observe {
+                let (claim_tx, claim_rx) = oneshot::channel();
+                terminals.claim("s1".into(), 132, 44, 16, 32, claim_tx, &mut fresh, &handle);
+                assert!(drain_outgoing(&mut fresh).is_empty());
+                Some(claim_rx)
+            } else {
+                None
+            };
+
+            terminals
+                .attach_result(
+                    reattach_id,
+                    &serde_json::json!({"resumed": true}),
+                    &mut fresh,
+                    &handle,
+                )
+                .unwrap();
+            let after_resume = drain_outgoing(&mut fresh);
+
+            if supports_observe {
+                // Must send Attach(Observe) — NEVER Take or IfFree!
+                assert!(
+                    matches!(
+                        after_resume.as_slice(),
+                        [c::ClientMessage::Attach(req)]
+                            if req.session == "s1"
+                                && req.control == c::ControlMode::Observe
+                                && req.resume.is_none()
+                                && req.cols == 120
+                                && req.rows == 40
+                    ),
+                    "passive waiter on expired-replay resume must fall back to Observe, got {after_resume:?}"
+                );
+                // Host completes the Observe snapshot at overflow_end -> W2 attaches cleanly and
+                // W1 receives ZERO Resync frames.
+                complete_snapshot_on(
+                    &mut terminals,
+                    &mut fresh,
+                    &handle,
+                    "s1",
+                    overflow_end,
+                    120,
+                    40,
+                    b"observe-snap",
+                    c::Controller::Desktop,
+                );
+                let mut w2 = rx2.await.unwrap().unwrap();
+                assert_eq!((w2.snapshot.cols, w2.snapshot.rows), (120, 40));
+
+                // Subsequent live output continues straight to BOTH W1 and W2 without Resync.
+                terminals
+                    .message(
+                        c::HostMessage::Output(c::Output {
+                            session: "s1".into(),
+                            seq: overflow_end + 1,
+                            data: c::TerminalBytes(b"live-after-observe".to_vec()),
+                        }),
+                        &mut fresh,
+                        &handle,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    w1.frames.recv().unwrap(),
+                    TerminalFrame::Output { seq, bytes }
+                        if seq == overflow_end + 1 && bytes == b"live-after-observe"
+                ));
+                assert!(matches!(
+                    w2.frames.recv().unwrap(),
+                    TerminalFrame::Output { seq, bytes }
+                        if seq == overflow_end + 1 && bytes == b"live-after-observe"
+                ));
+            } else {
+                // Legacy host without terminalObserve: fail ONLY W2's passive waiter, send ZERO
+                // Attach(Take/IfFree/Observe), and finish W1's successful resume including its
+                // pending claim viewport (132x44)!
+                assert!(
+                    rx2.await.unwrap().is_err(),
+                    "legacy host must fail only W2's passive waiter"
+                );
+                assert!(
+                    !after_resume
+                        .iter()
+                        .any(|msg| matches!(msg, c::ClientMessage::Attach(_))),
+                    "legacy host must send zero follow-up Attach(Take/IfFree/Observe), got {after_resume:?}"
+                );
+                assert!(
+                    matches!(
+                        after_resume.as_slice(),
+                        [c::ClientMessage::Viewport(vp)]
+                            if vp.session == "s1" && vp.cols == 132 && vp.rows == 44
+                    ),
+                    "W1's pending claim must still be flushed on resumed=true, got {after_resume:?}"
+                );
+                drop(pending_claim_rx);
+
+                // W1 still receives live output frames immediately.
+                terminals
+                    .message(
+                        c::HostMessage::Output(c::Output {
+                            session: "s1".into(),
+                            seq: overflow_end + 1,
+                            data: c::TerminalBytes(b"w1-still-live".to_vec()),
+                        }),
+                        &mut fresh,
+                        &handle,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    w1.frames.recv().unwrap(),
+                    TerminalFrame::Output { seq, bytes }
+                        if seq == overflow_end + 1 && bytes == b"w1-still-live"
+                ));
+
+                // W1 also preserved resume_eligible and its updated 132x44 geometry on a later reconnect.
+                terminals.disconnected("second drop");
+                terminals.reattach(&mut fresh, &handle, true).unwrap();
+                let second_reattach = drain_outgoing(&mut fresh);
+                assert!(
+                    matches!(
+                        second_reattach.as_slice(),
+                        [c::ClientMessage::Attach(req)]
+                            if req.resume == Some(overflow_end + 1)
+                                && req.cols == 132
+                                && req.rows == 44
+                                && req.control == c::ControlMode::IfFree
+                    ),
+                    "W1 must preserve resume_eligible and geometry after failing W2 on legacy host, got {second_reattach:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_observe_handles_cold_expired_replay_and_passive_only_reconnect_1563() {
+        use runner_core::protocol::terminal::{TerminalController, TerminalFrame};
+
+        let (mut session, handle) = session().await;
+        let mut terminals = terminal::Terminals::default();
+
+        // 1. Cold passive attach (no primary stream exists): sends Attach(Observe), never IfFree/Take.
+        let (rc, rxc) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "cold".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 0,
+                    cell_height: 0,
+                    take_control: false,
+                    passive: true,
+                },
+                rc,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let cold_sent = drain_outgoing(&mut session);
+        assert!(
+            matches!(
+                cold_sent.as_slice(),
+                [c::ClientMessage::Attach(req)]
+                    if req.session == "cold" && req.control == c::ControlMode::Observe
+            ),
+            "cold passive attach must send ControlMode::Observe, got {cold_sent:?}"
+        );
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "cold",
+            1,
+            132,
+            42,
+            b"host-grid",
+            c::Controller::None,
+        );
+        let cold_att = rxc.await.unwrap().unwrap();
+        assert_eq!((cold_att.snapshot.cols, cold_att.snapshot.rows), (132, 42));
+        assert_eq!(cold_att.snapshot.controller, TerminalController::None);
+
+        // 2. Passive-only reconnect: sends Attach(Observe) (never IfFree), preserving non-claiming mode.
+        terminals.disconnected("route lost");
+        terminals.reattach(&mut session, &handle, true).unwrap();
+        let passive_reattach = drain_outgoing(&mut session);
+        assert!(
+            matches!(
+                passive_reattach.as_slice(),
+                [c::ClientMessage::Attach(req)]
+                    if req.session == "cold" && req.control == c::ControlMode::Observe
+            ),
+            "passive-only reconnect must send ControlMode::Observe, got {passive_reattach:?}"
+        );
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "cold",
+            2,
+            132,
+            42,
+            b"still-host-grid",
+            c::Controller::None,
+        );
+        terminals
+            .detach("cold", cold_att.subscriber_id, &mut session, &handle)
+            .unwrap();
+        let _ = drain_outgoing(&mut session);
+
+        // 3. Expired replay (cache miss after > 1 MiB output) while primary is live:
+        //    passive attach sends Observe with primary's 120x40 config, preserves primary's
+        //    live subscription (zero Resync when seq matches), and delivers fresh snapshot to passive.
+        let (rp, rxp) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "live".into(),
+                    cols: 120,
+                    rows: 40,
+                    cell_width: 16,
+                    cell_height: 32,
+                    take_control: true,
+                    passive: false,
+                },
+                rp,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let _ = drain_outgoing(&mut session);
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "live",
+            1,
+            120,
+            40,
+            b"initial",
+            c::Controller::You,
+        );
+        let mut primary = rxp.await.unwrap().unwrap();
+
+        // Push > 1 MiB of output to invalidate the replay buffer while primary stays live.
+        let chunk = vec![b'a'; 600 * 1024];
+        for seq in 2..=3 {
+            terminals
+                .message(
+                    c::HostMessage::Output(c::Output {
+                        session: "live".into(),
+                        seq,
+                        data: c::TerminalBytes(chunk.clone()),
+                    }),
+                    &mut session,
+                    &handle,
+                )
+                .unwrap();
+            assert!(matches!(
+                primary.frames.recv().unwrap(),
+                TerminalFrame::Output { seq: s, .. } if s == seq
+            ));
+        }
+
+        // Now passive W2 (80x24) attaches on the expired-replay stream.
+        let (rs, rxs) = oneshot::channel();
+        terminals
+            .attach(
+                RemoteTerminal {
+                    computer: "2".into(),
+                    session: "live".into(),
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 12,
+                    cell_height: 24,
+                    take_control: false,
+                    passive: true,
+                },
+                rs,
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        let miss_sent = drain_outgoing(&mut session);
+        assert!(
+            matches!(
+                miss_sent.as_slice(),
+                [c::ClientMessage::Attach(req)]
+                    if req.session == "live"
+                        && req.control == c::ControlMode::Observe
+                        && req.cols == 120
+                        && req.rows == 40
+            ),
+            "cache-miss passive attach must send Observe without replacing primary geometry, got {miss_sent:?}"
+        );
+        complete_snapshot_on(
+            &mut terminals,
+            &mut session,
+            &handle,
+            "live",
+            3,
+            120,
+            40,
+            b"fresh-snap-at-3",
+            c::Controller::You,
+        );
+        let mut secondary = rxs.await.unwrap().unwrap();
+        assert_eq!(secondary.snapshot.bytes, b"fresh-snap-at-3");
+        assert_eq!(
+            (secondary.snapshot.cols, secondary.snapshot.rows),
+            (120, 40)
+        );
+
+        // Next output seq 4 arrives directly on primary WITHOUT any Resync disruption!
+        terminals
+            .message(
+                c::HostMessage::Output(c::Output {
+                    session: "live".into(),
+                    seq: 4,
+                    data: c::TerminalBytes(b"after-miss".to_vec()),
+                }),
+                &mut session,
+                &handle,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                primary.frames.recv().unwrap(),
+                TerminalFrame::Output { seq: 4, ref bytes } if bytes == b"after-miss"
+            ),
+            "primary live stream must remain uninterrupted across passive cache-miss Observe"
+        );
+        assert!(matches!(
+            secondary.frames.recv().unwrap(),
+            TerminalFrame::Output { seq: 4, ref bytes } if bytes == b"after-miss"
+        ));
     }
 }

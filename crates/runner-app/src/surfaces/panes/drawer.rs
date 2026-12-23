@@ -138,6 +138,8 @@ pub(crate) struct TerminalSurface {
     pub(crate) interactive: bool,
     pub(crate) resize_owner: bool,
     pub(crate) scrollable: bool,
+    pub(crate) passive_framing: bool,
+    pub(crate) show_margin_tag: bool,
     pub(crate) find: Option<Entity<crate::terminal::TerminalFind>>,
     pub(crate) file_links: Option<crate::file_links::FileLinkRoute>,
 }
@@ -184,6 +186,8 @@ impl TerminalSurface {
                             self.style,
                         )
                         .scrollable(self.scrollable)
+                        .passive_framing(self.passive_framing)
+                        .show_margin_tag(self.show_margin_tag)
                         .file_links(self.file_links)
                         .map(|element| match self.find {
                             Some(find) => element.find(find),

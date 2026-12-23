@@ -620,6 +620,7 @@ pub enum InputEvent {
 pub enum TerminalController {
     #[default]
     Desktop,
+    HostDesktop,
     Browser {
         channel: u64,
         name: String,

@@ -8,7 +8,7 @@ use runner_core::{
     remote::RemoteTerminal,
 };
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 
@@ -37,6 +37,9 @@ pub(crate) struct RemoteTransport {
     #[cfg(test)]
     test_metadata: Mutex<Option<(String, Option<std::path::PathBuf>)>>,
     first_attach: AtomicBool,
+    observe_first_attach: AtomicBool,
+    passive: AtomicBool,
+    control_epoch: AtomicU64,
     pub(crate) connected: Arc<AtomicBool>,
 }
 impl RemoteTransport {
@@ -56,7 +59,8 @@ impl RemoteTransport {
         title: String,
         connected: Arc<AtomicBool>,
     ) -> (DaemonClient, AttachmentLifetime, Arc<Self>) {
-        let take_control = config.take_control;
+        let passive = config.passive;
+        let take_control = !passive && config.take_control;
         let attachment = Arc::new(Mutex::new(AttachmentState::default()));
         let lifetime = AttachmentLifetime(attachment.clone());
         let transport = Arc::new(Self {
@@ -67,9 +71,38 @@ impl RemoteTransport {
             #[cfg(test)]
             test_metadata: Mutex::new(None),
             first_attach: AtomicBool::new(take_control),
+            observe_first_attach: AtomicBool::new(false),
+            passive: AtomicBool::new(passive),
+            control_epoch: AtomicU64::new(0),
             connected,
         });
         (DaemonClient::new(transport.clone()), lifetime, transport)
+    }
+
+    pub(crate) fn set_observe_first_attach(&self, observe: bool) {
+        self.observe_first_attach.store(observe, Ordering::Release);
+    }
+
+    /// Updates whether this transport is a passive secondary viewer. Returns
+    /// `true` when transitioning from passive to active (promotion).
+    pub(crate) fn set_passive(&self, passive: bool) -> bool {
+        let was_passive = self.passive.swap(passive, Ordering::AcqRel);
+        self.config.lock().unwrap().passive = passive;
+        if passive {
+            self.first_attach.store(false, Ordering::Release);
+            if !was_passive {
+                self.control_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        was_passive && !passive
+    }
+
+    pub(crate) fn is_passive(&self) -> bool {
+        self.passive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn control_epoch(&self) -> u64 {
+        self.control_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn claim_if_free(
@@ -79,6 +112,9 @@ impl RemoteTransport {
         cell_width: u16,
         cell_height: u16,
     ) -> Result<(), ClientError> {
+        if self.passive.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let cols = cols.clamp(20, 512);
         let rows = rows.clamp(8, 256);
         let (computer, session, cell_width, cell_height) = {
@@ -149,6 +185,9 @@ impl Transport for RemoteTransport {
                 cell_width,
                 cell_height,
             } => {
+                if self.passive.load(Ordering::Acquire) {
+                    return Ok(Response::terminal_take_back(Ok(())));
+                }
                 let cols = cols.clamp(20, 512);
                 let rows = rows.clamp(8, 256);
                 let (computer, session, cell_width, cell_height) = {
@@ -175,6 +214,9 @@ impl Transport for RemoteTransport {
                         cell_height,
                     )
                 };
+                if self.passive.load(Ordering::Acquire) {
+                    return Ok(Response::terminal_take_back(Ok(())));
+                }
                 let result = if self.connected.load(Ordering::Acquire) {
                     self.client.remote_take_control(
                         computer,
@@ -211,7 +253,10 @@ impl Transport for RemoteTransport {
     }
     fn attach(&self, address: &str) -> Result<TerminalAttachment, ClientError> {
         let mut config = self.check(address)?;
-        config.take_control = self.first_attach.swap(false, Ordering::AcqRel);
+        let observe_once = self.observe_first_attach.swap(false, Ordering::AcqRel);
+        let passive = self.passive.load(Ordering::Acquire);
+        config.passive = passive || observe_once;
+        config.take_control = !config.passive && self.first_attach.swap(false, Ordering::AcqRel);
         let mut attachment = self.client.attach_remote(config)?;
         let raw_cancel = attachment.frames.cancellation();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -234,7 +279,7 @@ impl Transport for RemoteTransport {
     }
     fn input(&self, address: &str, bytes: &[u8]) -> Result<(), ClientError> {
         self.check(address)?;
-        if !self.connected.load(Ordering::Acquire) {
+        if self.passive.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire) {
             return Ok(());
         }
         self.client.input(address, bytes)
@@ -248,7 +293,10 @@ impl Transport for RemoteTransport {
         cell_width: u16,
         cell_height: u16,
     ) {
-        if self.check(address).is_err() || !self.connected.load(Ordering::Acquire) {
+        if self.passive.load(Ordering::Acquire)
+            || self.check(address).is_err()
+            || !self.connected.load(Ordering::Acquire)
+        {
             return;
         }
         let (cols, rows) = (cols.clamp(20, 512), rows.clamp(8, 256));

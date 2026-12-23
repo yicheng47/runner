@@ -501,7 +501,6 @@ pub(crate) struct MissionWorkspace {
     resuming: bool,
     archiving: bool,
     secondary: bool,
-    duplicate_dismissed: bool,
     primary_label: Option<String>,
     rail_surfaces: crate::surfaces::side_panel::PanelSurfaces,
     rail_open: Option<bool>,

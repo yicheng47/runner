@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// Serialized adjacently-tagged as
 /// `{ "type": "Mission", "value": "<id>" }` so the shape survives in
 /// persisted window state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value")]
 pub enum Subject {
     Mission(String),
@@ -17,16 +17,25 @@ pub enum Subject {
         computer: String,
         session: String,
     },
+    /// The in-memory registry scopes a remote mission to its host fingerprint.
+    RemoteMission {
+        computer: String,
+        mission: String,
+    },
 }
 
-/// One window's row in the registry. `focused_at` is the tiebreak that
-/// decides primary ownership: among windows holding the same subject, the
-/// largest `focused_at` wins. `subjects` is every subject the window has on
-/// screen — one for a single-pane surface, one per pane in a split tab.
+/// One window's row in the registry. `owned_subjects` records the explicit
+/// control owners chosen by the daemon (`WindowRegistry`), while `focused_at`
+/// records OS focus recency for attention/cascade and serves only as a legacy
+/// fallback when no entry explicitly owns `subject`. `subjects` is every
+/// subject the window has on screen — one for a single-pane surface, one per
+/// pane in a split tab.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowEntry {
     pub label: String,
     pub subjects: Vec<Subject>,
+    #[serde(default)]
+    pub owned_subjects: Vec<Subject>,
     #[serde(default)]
     pub viewed_session_id: Option<String>,
     pub focused_at: DateTime<Utc>,
@@ -55,6 +64,22 @@ pub fn is_secondary_for(
     my_label: &str,
     subject: &Subject,
 ) -> SecondaryState {
+    if entries
+        .iter()
+        .any(|entry| entry.label == my_label && entry.owned_subjects.contains(subject))
+    {
+        return SecondaryState::default();
+    }
+    if let Some(owner) = entries
+        .iter()
+        .find(|entry| entry.label != my_label && entry.owned_subjects.contains(subject))
+    {
+        return SecondaryState {
+            secondary: true,
+            primary_label: Some(owner.label.clone()),
+        };
+    }
+
     let mut primary_focus = entries
         .iter()
         .find(|entry| entry.label == my_label)

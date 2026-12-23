@@ -46,9 +46,6 @@ impl NativeRoot {
         self.drop_role_edit_for_route(&route);
         self.drop_crew_edit_for_route(&route);
         self.route = route;
-        if route_changed {
-            self.dismissed_duplicate_chats.clear();
-        }
         if self.route != AppRoute::Chat {
             self.attached.clear();
             self.panes.clear_transition();

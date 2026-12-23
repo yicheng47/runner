@@ -369,7 +369,6 @@ impl MissionWorkspace {
             resuming: false,
             archiving: false,
             secondary: false,
-            duplicate_dismissed: false,
             primary_label: None,
             rail_surfaces: crate::surfaces::side_panel::PanelSurfaces::new(Default::default()),
             rail_open: None,
@@ -514,7 +513,6 @@ impl MissionWorkspace {
         self.resuming = false;
         self.archiving = false;
         self.secondary = false;
-        self.duplicate_dismissed = false;
         self.primary_label = None;
         self.rename_modal = None;
         self.session_key_copies.clear();
@@ -568,17 +566,38 @@ impl MissionWorkspace {
         &self,
         cx: &App,
     ) -> runner_core::protocol::window::SecondaryState {
-        if self.presentation.is_remote() {
-            return Default::default();
-        }
         let Some(mission_id) = self.mission_id.as_ref() else {
             return runner_core::protocol::window::SecondaryState::default();
         };
+        let subject = match &self.client.target {
+            crate::surfaces::front_page::FrontPageTarget::Remote { computer, .. } => {
+                Subject::RemoteMission {
+                    computer: computer.clone(),
+                    mission: mission_id.clone(),
+                }
+            }
+            crate::surfaces::front_page::FrontPageTarget::Local => {
+                Subject::Mission(mission_id.clone())
+            }
+        };
         runner_core::protocol::window::is_secondary_for(
-            &self.app_store.read(cx).window_entries.clone(),
+            &self.app_store.read(cx).window_entries,
             &self.window_label,
-            &Subject::Mission(mission_id.clone()),
+            &subject,
         )
+    }
+
+    pub(crate) fn set_remote_secondary(
+        &mut self,
+        secondary: bool,
+        primary_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.secondary != secondary || self.primary_label != primary_label {
+            self.secondary = secondary;
+            self.primary_label = primary_label;
+            cx.notify();
+        }
     }
 
     pub(super) fn transition_kind(&self, session_id: &str) -> Option<MissionTransitionKind> {

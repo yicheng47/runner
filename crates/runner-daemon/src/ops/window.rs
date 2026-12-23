@@ -43,6 +43,11 @@ pub fn unregister(core: &AppCore, label: &str) {
     core.broadcast_focus_map();
 }
 
+pub fn take_control(core: &AppCore, label: &str, subjects: &[Subject]) {
+    core.windows.claim_subjects(label, subjects);
+    core.broadcast_focus_map();
+}
+
 pub use runner_core::protocol::window::is_secondary_for;
 
 #[cfg(test)]
@@ -55,6 +60,7 @@ mod tests {
         WindowEntry {
             label: label.to_owned(),
             subjects,
+            owned_subjects: Vec::new(),
             viewed_session_id: None,
             focused_at: Utc.timestamp_opt(seconds, 0).single().unwrap(),
             focused: true,

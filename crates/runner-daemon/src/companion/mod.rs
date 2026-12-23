@@ -126,6 +126,7 @@ pub const FEATURES: &[&str] = &[
     "detach",
     "ping",
     TERMINAL_RESUME_FEATURE,
+    TERMINAL_OBSERVE_FEATURE,
 ];
 
 pub fn classify_input(bytes: &[u8]) -> InputEvent {
@@ -551,7 +552,7 @@ impl Stream {
     }
     fn controller(&self, controller: TerminalController) -> Controller {
         match controller {
-            TerminalController::Desktop => Controller::Desktop,
+            TerminalController::Desktop | TerminalController::HostDesktop => Controller::Desktop,
             TerminalController::None => Controller::None,
             TerminalController::Browser { channel, .. } if channel == self.channel => {
                 Controller::You
@@ -1459,7 +1460,9 @@ impl Adapter {
                                 let history = request.history_lines() as usize;
                                 let size = request.clamped_size();
                                 let cell_size = request.clamped_cell_size();
-                                let control = if request.resume.is_some() {
+                                let control = if request.control.effective() == ControlMode::Observe {
+                                    Control::Observe
+                                } else if request.resume.is_some() {
                                     Control::IfFree
                                 } else if request.control.effective() == ControlMode::Take {
                                     Control::Take
@@ -1482,14 +1485,16 @@ impl Adapter {
                                         if let Some(mut lingering) = lingering {
                                             if lingering.can_resume(resume_seq) {
                                                 core.release_channel(lingering.old_channel);
-                                                core.resize(
-                                                    &work_session,
-                                                    channel,
-                                                    &name,
-                                                    size,
-                                                    cell_size,
-                                                    control,
-                                                )?;
+                                                if control != Control::Observe {
+                                                    core.resize(
+                                                        &work_session,
+                                                        channel,
+                                                        &name,
+                                                        size,
+                                                        cell_size,
+                                                        control,
+                                                    )?;
+                                                }
                                                 let cutoff =
                                                     core.controller_cutoff_seq(&work_session);
                                                 let reattached = match core.reattach_channel(
@@ -1557,14 +1562,16 @@ impl Adapter {
                                     } else {
                                         drop(lingering);
                                     }
-                                    core.resize(
-                                        &work_session,
-                                        channel,
-                                        &name,
-                                        size,
-                                        cell_size,
-                                        control,
-                                    )?;
+                                    if control != Control::Observe {
+                                        core.resize(
+                                            &work_session,
+                                            channel,
+                                            &name,
+                                            size,
+                                            cell_size,
+                                            control,
+                                        )?;
+                                    }
                                     let attachment = match core.clone().attach(
                                         &work_session,
                                         history,

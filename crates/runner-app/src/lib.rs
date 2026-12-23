@@ -90,9 +90,9 @@ use runner_app::pane_layout::{
 };
 use runner_app::terminal_ime::TerminalInput;
 use runner_app::ui::{
-    Button, ButtonSize, ConfirmDialog, ContextMenu, CopyValueButton, DuplicateSubjectKind,
-    DuplicateSubjectOverlay, IconButton, IconButtonSize, MenuItem as UiMenuItem, PopoverMenu,
-    Scrollbar, SessionControlKind, Tooltip, WorkspaceHeader, WORKSPACE_HEADER_HEIGHT,
+    Button, ButtonSize, ConfirmDialog, ContextMenu, CopyValueButton, IconButton, IconButtonSize,
+    MenuItem as UiMenuItem, PopoverMenu, Scrollbar, SessionControlKind, Tooltip, WorkspaceHeader,
+    WORKSPACE_HEADER_HEIGHT,
 };
 use runner_core::protocol::model::SessionStatus;
 use runner_core::protocol::session::DirectSessionEntry;

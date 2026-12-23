@@ -67,6 +67,7 @@ pub(crate) struct TerminalFind {
     find_session_id: u64,
     terminal: Arc<TerminalMirror>,
     terminal_focus: FocusHandle,
+    interaction: Option<Entity<super::TerminalInteraction>>,
     field: Entity<TextField>,
     open: bool,
     query: String,
@@ -151,6 +152,7 @@ impl TerminalFind {
             find_session_id: NEXT_FIND_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             terminal,
             terminal_focus,
+            interaction: None,
             field,
             open: false,
             query: String::new(),
@@ -173,12 +175,27 @@ impl TerminalFind {
         }
     }
 
+    pub(crate) fn with_interaction(
+        mut self,
+        interaction: Entity<super::TerminalInteraction>,
+    ) -> Self {
+        self.interaction = Some(interaction);
+        self
+    }
+
+    fn selection_id(&self, cx: &App) -> u64 {
+        self.interaction
+            .as_ref()
+            .map_or(0, |interaction| interaction.read(cx).active_selection_id())
+    }
+
     /// Opens the bar with any terminal selection as its query, or with the
     /// bar already open selects the query.
     pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let opening = !self.open;
+        let selection_id = self.selection_id(cx);
         let (seed, seed_after_hold) = if opening {
-            match self.terminal.selection_text_if_published() {
+            match self.terminal.selection_text_if_published_for(selection_id) {
                 SelectionSeed::Ready(text) => (
                     Some(text.and_then(find_seed_from_selection).unwrap_or_default()),
                     false,
@@ -337,7 +354,8 @@ impl TerminalFind {
             cx.notify();
         }
         if self.seed_after_hold {
-            match self.terminal.selection_text_if_published() {
+            let selection_id = self.selection_id(cx);
+            match self.terminal.selection_text_if_published_for(selection_id) {
                 SelectionSeed::Held => {}
                 SelectionSeed::Ready(text) => {
                     self.seed_after_hold = false;

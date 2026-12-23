@@ -961,6 +961,7 @@ variant!(WaitReason => Self::Approval);
 record!(WindowEntry {
     label,
     subjects,
+    owned_subjects,
     viewed_session_id,
     focused_at,
     focused
@@ -1995,10 +1996,45 @@ fn window_subjects_preserve_adjacently_tagged_shapes_across_local_and_remote_var
                 "value": {"computer": "host-a", "session": "s1"}
             }),
         ),
+        (
+            Subject::RemoteMission {
+                computer: "host-a".into(),
+                mission: "m1".into(),
+            },
+            serde_json::json!({
+                "type": "RemoteMission",
+                "value": {"computer": "host-a", "mission": "m1"}
+            }),
+        ),
     ] {
         assert_eq!(serde_json::to_value(&subject).unwrap(), expected);
         round_trip(subject);
     }
+
+    round_trip(TerminalController::HostDesktop);
+    assert_eq!(
+        serde_json::to_value(&TerminalController::HostDesktop).unwrap(),
+        serde_json::json!({"kind": "hostDesktop"})
+    );
+
+    let legacy_remote: crate::remote::RemoteTerminal = serde_json::from_value(serde_json::json!({
+        "computer": "host-a",
+        "session": "s1",
+        "cols": 80,
+        "rows": 24,
+        "take_control": false
+    }))
+    .unwrap();
+    assert!(!legacy_remote.passive);
+
+    let legacy_entry: WindowEntry = serde_json::from_value(serde_json::json!({
+        "label": "main",
+        "subjects": [{"type": "Mission", "value": "m1"}],
+        "focused_at": "2026-12-23T00:00:00Z",
+        "focused": true
+    }))
+    .unwrap();
+    assert!(legacy_entry.owned_subjects.is_empty());
 }
 
 #[test]

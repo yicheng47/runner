@@ -1854,7 +1854,9 @@ impl SessionManager {
             runner_core::protocol::terminal::normalize_cell_size(cell_width, cell_height);
         if matches!(
             control,
-            terminal::ResizeControl::Desktop | terminal::ResizeControl::TakeBack
+            terminal::ResizeControl::Desktop
+                | terminal::ResizeControl::TakeBack
+                | terminal::ResizeControl::ReclaimIfFree
         ) {
             if let Some(cell) = incoming_cell {
                 self.remember_desktop_cell_size(cell);

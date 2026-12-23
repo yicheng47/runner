@@ -501,7 +501,6 @@ impl NativeRoot {
             drawer_resizing: false,
             sidebar_resizing: false,
             chat_secondaries: HashMap::new(),
-            dismissed_duplicate_chats: HashSet::new(),
             error: startup_error,
             settings_page,
             route: initial_route.clone(),

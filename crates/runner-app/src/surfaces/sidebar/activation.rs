@@ -176,7 +176,7 @@ impl NativeRoot {
             return;
         };
         let tab_id = layout.id.clone();
-        let member_ids = layout.session_ids();
+        let member_ids = layout.all_session_ids();
         let viewed_session_id = layout.focused_session_id().map(str::to_owned);
         if !window.is_window_active() {
             self.report_current_subjects_and_focus(Some(false), None, cx);

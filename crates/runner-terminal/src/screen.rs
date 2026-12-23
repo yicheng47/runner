@@ -479,6 +479,8 @@ impl ScreenData {
 pub struct ViewportSnapshot {
     pub(crate) data: Arc<ScreenData>,
     pub(crate) find_highlights: Arc<HashMap<u64, Arc<[FindMatch]>>>,
+    pub(crate) primary_selection_owner: Option<u64>,
+    pub(crate) pane_selections: Arc<HashMap<u64, SelectionRange>>,
     pub(crate) session_cell_size: CellSize,
     pub(crate) screen_lineage: u64,
     pub(crate) image_placements: Arc<[RenderImagePlacement]>,
@@ -501,6 +503,8 @@ impl ViewportSnapshot {
         Self {
             data,
             find_highlights,
+            primary_selection_owner: None,
+            pane_selections: Arc::default(),
             session_cell_size: CellSize::ZERO,
             screen_lineage: 0,
             image_placements: Arc::from([]),
@@ -532,12 +536,37 @@ impl ViewportSnapshot {
         Self {
             data: Arc::clone(&self.data),
             find_highlights,
+            primary_selection_owner: self.primary_selection_owner,
+            pane_selections: Arc::clone(&self.pane_selections),
             session_cell_size: self.session_cell_size,
             screen_lineage: self.screen_lineage,
             image_placements: Arc::clone(&self.image_placements),
             image_placements_generation: self.image_placements_generation,
             render_hold: self.render_hold,
         }
+    }
+
+    pub(crate) fn with_pane_selections(
+        &self,
+        primary_selection_owner: Option<u64>,
+        pane_selections: Arc<HashMap<u64, SelectionRange>>,
+    ) -> Self {
+        Self {
+            data: Arc::clone(&self.data),
+            find_highlights: Arc::clone(&self.find_highlights),
+            primary_selection_owner,
+            pane_selections,
+            session_cell_size: self.session_cell_size,
+            screen_lineage: self.screen_lineage,
+            image_placements: Arc::clone(&self.image_placements),
+            image_placements_generation: self.image_placements_generation,
+            render_hold: self.render_hold,
+        }
+    }
+
+    #[inline]
+    pub fn primary_selection_owner(&self) -> Option<u64> {
+        self.primary_selection_owner
     }
 
     /// Session cell size in device pixels (`0x0` when unknown).
@@ -616,6 +645,15 @@ impl ViewportSnapshot {
     #[inline]
     pub fn selection(&self) -> Option<SelectionRange> {
         self.data.selection
+    }
+
+    #[inline]
+    pub fn pane_selection(&self, pane_id: u64) -> Option<SelectionRange> {
+        if pane_id == 0 || self.primary_selection_owner == Some(pane_id) {
+            self.data.selection
+        } else {
+            self.pane_selections.get(&pane_id).copied()
+        }
     }
 }
 

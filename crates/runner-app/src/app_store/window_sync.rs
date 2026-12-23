@@ -40,6 +40,7 @@ struct WindowQueueEntry {
     pending_unregister: bool,
     needs_register: bool,
     subjects: Option<(Vec<Subject>, Option<String>)>,
+    take_control: Option<(u64, Vec<Subject>)>,
     focus: Option<bool>,
     focus_seq: u64,
     viewed_tab: Option<PendingWindowTabViewed>,
@@ -54,6 +55,7 @@ impl Default for WindowQueueEntry {
             pending_unregister: false,
             needs_register: false,
             subjects: None,
+            take_control: None,
             focus: None,
             focus_seq: 0,
             viewed_tab: None,
@@ -66,6 +68,8 @@ impl Default for WindowQueueEntry {
 pub(crate) struct WindowCoordinator {
     entries: HashMap<String, WindowQueueEntry>,
     next_focus_seq: u64,
+    next_claim_id: u64,
+    pending_claims: Vec<(u64, String, Vec<Subject>)>,
     refresh_windows_pending: bool,
     pub(crate) in_flight: bool,
     task: Option<Task<()>>,
@@ -79,6 +83,7 @@ struct WindowBatchOp {
     focus_seq: u64,
     needs_register: bool,
     subjects: Option<(Vec<Subject>, Option<String>)>,
+    take_control: Option<(u64, Vec<Subject>)>,
     focus: Option<bool>,
     viewed_tab: Option<PendingWindowTabViewed>,
 }
@@ -93,6 +98,7 @@ struct WindowBatchResult {
     errors: Vec<(String, String)>,
     viewed_outcomes: Vec<ViewedBatchOutcome>,
     window_entries: Option<Vec<WindowEntry>>,
+    completed_claims: Vec<u64>,
 }
 
 impl WindowCoordinator {
@@ -103,6 +109,7 @@ impl WindowCoordinator {
                     || (!entry.closed
                         && (entry.needs_register
                             || entry.subjects.is_some()
+                            || entry.take_control.is_some()
                             || entry.focus.is_some()
                             || entry.viewed_tab.is_some()))
             })
@@ -112,6 +119,51 @@ impl WindowCoordinator {
         self.entries
             .get(label)
             .is_some_and(|entry| entry.closed || entry.pending_unregister)
+    }
+
+    pub(crate) fn apply_pending_claims(&self, entries: &mut Vec<WindowEntry>) -> bool {
+        let mut changed = false;
+        for (_, label, subjects) in &self.pending_claims {
+            if self.should_exclude_from_snapshot(label) {
+                continue;
+            }
+            let mut found_claimer = false;
+            for existing in entries.iter_mut() {
+                if existing.label == *label {
+                    found_claimer = true;
+                    for subject in subjects {
+                        if !existing.subjects.contains(subject) {
+                            existing.subjects.push(subject.clone());
+                            changed = true;
+                        }
+                        if !existing.owned_subjects.contains(subject) {
+                            existing.owned_subjects.push(subject.clone());
+                            changed = true;
+                        }
+                    }
+                } else {
+                    let before = existing.owned_subjects.len();
+                    existing
+                        .owned_subjects
+                        .retain(|owned| !subjects.contains(owned));
+                    if existing.owned_subjects.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+            if !found_claimer {
+                entries.push(WindowEntry {
+                    label: label.clone(),
+                    subjects: subjects.clone(),
+                    owned_subjects: subjects.clone(),
+                    viewed_session_id: None,
+                    focused: true,
+                    focused_at: chrono::Utc::now(),
+                });
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -231,7 +283,63 @@ impl AppStore {
         }
     }
 
+    pub(crate) fn enqueue_window_take_control(
+        &mut self,
+        label: &str,
+        current_subjects: Vec<Subject>,
+        focused_session_id: Option<String>,
+        subjects: Vec<Subject>,
+        cx: &mut Context<Self>,
+    ) {
+        if subjects.is_empty() {
+            return;
+        }
+        let next_focus_seq = &mut self.window_coordinator.next_focus_seq;
+        let next_claim_id = &mut self.window_coordinator.next_claim_id;
+        let entry = self
+            .window_coordinator
+            .entries
+            .entry(label.to_owned())
+            .or_default();
+        if entry.closed {
+            return;
+        }
+        *next_focus_seq = next_focus_seq.wrapping_add(1);
+        entry.focus_seq = *next_focus_seq;
+        *next_claim_id = next_claim_id.wrapping_add(1);
+        let claim_id = *next_claim_id;
+        entry.subjects = Some((current_subjects, focused_session_id));
+        if let Some((prev_id, _)) = entry.take_control.replace((claim_id, subjects.clone())) {
+            self.window_coordinator
+                .pending_claims
+                .retain(|(id, _, _)| *id != prev_id);
+        }
+        self.window_coordinator
+            .pending_claims
+            .push((claim_id, label.to_owned(), subjects));
+        self.window_coordinator.refresh_windows_pending = true;
+
+        // Optimistically apply pending claims before the RPC round-trip so the previous
+        // owner immediately flips passive and older snapshots cannot roll handoff back.
+        let mut updated = self.window_entries.clone();
+        if self.window_coordinator.apply_pending_claims(&mut updated) {
+            self.window_entries = updated;
+            self.window_entries_epoch = self.window_entries_epoch.wrapping_add(1);
+            self.revisions.window_ownership = self.revisions.window_ownership.wrapping_add(1);
+            self.revisions.activity = self.revisions.activity.wrapping_add(1);
+            cx.notify();
+            cx.defer(|cx| sync_open_windows_after_snapshot(Vec::new(), cx));
+        }
+
+        if !self.window_coordinator.in_flight {
+            self.start_next_window_batch(cx);
+        }
+    }
+
     pub(crate) fn close_window_queue(&mut self, label: &str, cx: &mut Context<Self>) {
+        self.window_coordinator
+            .pending_claims
+            .retain(|(_, claim_label, _)| claim_label != label);
         let entry = self
             .window_coordinator
             .entries
@@ -242,6 +350,7 @@ impl AppStore {
         entry.pending_unregister = true;
         entry.needs_register = false;
         entry.subjects = None;
+        entry.take_control = None;
         entry.focus = None;
         entry.tab_viewed_generation = entry.tab_viewed_generation.wrapping_add(1);
         entry.viewed_tab = None;
@@ -266,6 +375,7 @@ impl AppStore {
     fn start_next_window_batch(&mut self, cx: &mut Context<Self>) {
         let mut unregisters = Vec::new();
         let mut ops = Vec::new();
+        let mut completed_claims = Vec::new();
         for (label, entry) in &mut self.window_coordinator.entries {
             if entry.pending_unregister {
                 entry.pending_unregister = false;
@@ -274,15 +384,21 @@ impl AppStore {
             if !entry.closed
                 && (entry.needs_register
                     || entry.subjects.is_some()
+                    || entry.take_control.is_some()
                     || entry.focus.is_some()
                     || entry.viewed_tab.is_some())
             {
+                let take_control = entry.take_control.take();
+                if let Some((claim_id, _)) = &take_control {
+                    completed_claims.push(*claim_id);
+                }
                 ops.push(WindowBatchOp {
                     label: label.clone(),
                     cancelled: Arc::clone(&entry.cancelled),
                     focus_seq: entry.focus_seq,
                     needs_register: std::mem::replace(&mut entry.needs_register, false),
                     subjects: entry.subjects.take(),
+                    take_control,
                     focus: entry.focus.take(),
                     viewed_tab: entry.viewed_tab.take(),
                 });
@@ -341,6 +457,14 @@ impl AppStore {
                 if op.cancelled.load(Ordering::Acquire) {
                     continue;
                 }
+                if let Some((_, subjects)) = op.take_control {
+                    if let Err(error) = client.window_take_control(&op.label, subjects) {
+                        errors.push((op.label.clone(), error.to_string()));
+                    }
+                }
+                if op.cancelled.load(Ordering::Acquire) {
+                    continue;
+                }
                 if let Some(active) = op.focus {
                     if active {
                         if let Err(error) = client.mark_focused(&op.label) {
@@ -373,12 +497,18 @@ impl AppStore {
                 errors,
                 viewed_outcomes,
                 window_entries,
+                completed_claims,
             }
         });
         self.window_coordinator.task = Some(cx.spawn(async move |weak, cx| {
             let mut batch = bg.await;
             let _ = weak.update(cx, |this, cx| {
                 let _turn = crate::stall_watchdog::enter_turn("store.window_sync_apply");
+                if !batch.completed_claims.is_empty() {
+                    this.window_coordinator
+                        .pending_claims
+                        .retain(|(id, _, _)| !batch.completed_claims.contains(id));
+                }
                 for outcome in batch.viewed_outcomes {
                     match outcome.result {
                         Ok(Some(updated)) => {

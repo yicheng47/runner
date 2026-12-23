@@ -135,9 +135,10 @@ impl MissionWorkspace {
             self.report_error(error.to_string(), cx);
         }
         if self.layout.drawer.open() {
-            if let Some(session_id) = self.layout.drawer.active_shell() {
+            if let Some(session_id) = self.layout.drawer.active_shell().map(str::to_owned) {
                 self.drawer_was_focused = true;
-                self.focus_mission_drawer_terminal(session_id, window, cx);
+                self.reclaim_mission_if_free(window, cx);
+                self.focus_mission_drawer_terminal(&session_id, window, cx);
             }
         } else {
             self.focus_active_mission_terminal(window, cx);
@@ -748,6 +749,11 @@ impl MissionWorkspace {
 
     pub(super) fn mission_terminal_interactive(&self, session_id: &str, cx: &App) -> bool {
         self.is_active(cx)
+            && !self
+                .control_session_ids(cx)
+                .iter()
+                .filter_map(|id| self.attached.get(id))
+                .any(|chat| !chat.terminal.control().desktop())
             && self
                 .attached
                 .get(session_id)
@@ -760,6 +766,11 @@ impl MissionWorkspace {
 
     pub(super) fn cached_mission_terminal_interactive(&self, session_id: &str, cx: &App) -> bool {
         self.is_active(cx)
+            && !self
+                .control_session_ids(cx)
+                .iter()
+                .filter_map(|id| self.attached.get(id))
+                .any(|chat| !chat.terminal.control().desktop())
             && self
                 .attached
                 .get(session_id)
