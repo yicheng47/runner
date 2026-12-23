@@ -26,6 +26,7 @@ pub struct Counts {
     overlap: bool,
     resyncs: usize,
     pub observations: usize,
+    pub typed_inputs: usize,
 }
 
 impl Counts {
@@ -92,6 +93,7 @@ impl Counters {
             total.metadata += s.counts.metadata;
             total.lifecycle += s.counts.lifecycle;
             total.observations += s.counts.observations;
+            total.typed_inputs += s.counts.typed_inputs;
             total.resyncs += s.counts.resyncs;
             total.overlap |= s.counts.overlap;
         }
@@ -239,6 +241,15 @@ impl Transport for CountingTransport {
 
     fn input(&self, id: &str, bytes: &[u8]) -> Result<(), ClientError> {
         self.socket.input(id, bytes)
+    }
+    fn typed_input(&self, id: &str, input: InputEvent, bytes: &[u8]) -> Result<(), ClientError> {
+        self.socket.typed_input(id, input, bytes)?;
+        self.counters.update(id, |s| {
+            if s.measuring {
+                s.counts.typed_inputs += 1;
+            }
+        });
+        Ok(())
     }
     fn resize(&self, id: &str, sub: u64, cols: u16, rows: u16, width: u16, height: u16) {
         self.socket.resize(id, sub, cols, rows, width, height);

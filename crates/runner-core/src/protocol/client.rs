@@ -99,6 +99,18 @@ pub trait Transport: Send + Sync {
     fn input(&self, _session_id: &str, _bytes: &[u8]) -> Result<(), ClientError> {
         Err(ClientError::msg("terminal input is unavailable"))
     }
+    fn typed_input(
+        &self,
+        session_id: &str,
+        input: super::terminal::InputEvent,
+        bytes: &[u8],
+    ) -> Result<(), ClientError> {
+        let _ = self.call(Request::terminal_observe_input {
+            session_id: session_id.to_owned(),
+            input,
+        });
+        self.input(session_id, bytes)
+    }
     fn observe_terminals(
         &self,
         _observer: std::sync::Weak<dyn super::terminal::TerminalLifecycle>,
@@ -153,6 +165,14 @@ impl DaemonClient {
     }
     pub fn input(&self, session_id: &str, bytes: &[u8]) -> Result<(), ClientError> {
         self.transport.input(session_id, bytes)
+    }
+    pub fn typed_input(
+        &self,
+        session_id: &str,
+        input: super::terminal::InputEvent,
+        bytes: &[u8],
+    ) -> Result<(), ClientError> {
+        self.transport.typed_input(session_id, input, bytes)
     }
     pub fn observe_terminals(
         &self,

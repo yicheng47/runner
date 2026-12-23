@@ -2467,6 +2467,52 @@ async fn remote_protocol_accepts_the_fingerprint_and_legacy_id_on_one_route() {
 }
 
 #[tokio::test]
+async fn typed_input_for_remote_target_forwards_only_the_encoded_bytes() {
+    use runner_core::protocol::terminal::InputEvent;
+
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+    let _attachment = fixture
+        .client
+        .attach(RemoteTerminal {
+            computer: "2".into(),
+            session: "session".into(),
+            cols: 100,
+            rows: 40,
+            cell_width: 0,
+            cell_height: 0,
+            take_control: true,
+        })
+        .await
+        .unwrap();
+    let (_root, _server, ipc) = ipc_fixture(&fixture).await;
+    let mut events = fixture.client.0.events.subscribe();
+    let address = remote::terminal_address("2", "session");
+    ipc.typed_input(
+        &address,
+        InputEvent::Paste {
+            text: "plain".into(),
+        },
+        b"\x1b[200~plain\x1b[201~",
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.core.fake.input.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture.core.fake.input.lock().unwrap()[0].1,
+        b"\x1b[200~plain\x1b[201~"
+    );
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event.name, "session/input-error", "{:?}", event.payload);
+    }
+}
+
+#[tokio::test]
 async fn queued_input_rejections_and_teardown_reach_the_scoped_ipc_error_event() {
     for failure in ["bytes", "teardown"] {
         let fixture = Fixture::without_ping().await;

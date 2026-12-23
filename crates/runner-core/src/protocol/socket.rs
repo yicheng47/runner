@@ -1026,9 +1026,13 @@ impl Transport for SocketTransport {
         self.attach_terminal(&config.address(), Some(&config), false, 0)
     }
     fn input(&self, session_id: &str, bytes: &[u8]) -> Result<(), ClientError> {
-        let _ordered = self.one_way.lock().unwrap();
         let prefix = wire::session_payload(session_id).map_err(client_error)?;
-        for chunk in bytes.chunks(wire::TERMINAL_CHUNK - prefix.len()) {
+        let chunk_cap = wire::TERMINAL_CHUNK
+            .checked_sub(prefix.len())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| ClientError::msg("session id exceeds terminal chunk size"))?;
+        let _ordered = self.one_way.lock().unwrap();
+        for chunk in bytes.chunks(chunk_cap) {
             let mut payload = prefix.clone();
             payload.extend_from_slice(chunk);
             self.send(Frame {
@@ -1037,6 +1041,21 @@ impl Transport for SocketTransport {
             })?;
         }
         Ok(())
+    }
+    fn typed_input(
+        &self,
+        session_id: &str,
+        input: InputEvent,
+        bytes: &[u8],
+    ) -> Result<(), ClientError> {
+        if matches!(input, InputEvent::Composing { .. }) {
+            return Err(ClientError::msg(
+                "composition events must use terminal_observe_input",
+            ));
+        }
+        let frame = wire::typed_input(session_id, &input, bytes).map_err(client_error)?;
+        let _ordered = self.one_way.lock().unwrap();
+        self.send(frame)
     }
     fn resize(
         &self,
@@ -1175,6 +1194,83 @@ impl EventSubscription for Events {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_input_writer_rejects_atomically_when_full_closed_or_invalid() {
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+            Frame::json(
+                wire::WELCOME,
+                &wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+            stream
+        });
+        let socket = SocketTransport::connect(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+        )
+        .unwrap();
+        let mut peer = peer.join().unwrap();
+        peer.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        for len in [
+            wire::TERMINAL_CHUNK - 2,
+            wire::TERMINAL_CHUNK - 1,
+            wire::TERMINAL_CHUNK,
+        ] {
+            assert!(socket.input(&"a".repeat(len), b"x").is_err());
+        }
+        let paste = || InputEvent::Paste { text: "x".into() };
+        assert!(socket
+            .typed_input("s", InputEvent::Composing { composing: true }, b"x")
+            .is_err());
+        assert!(socket
+            .typed_input("s", paste(), &vec![0; wire::MAX_FRAME])
+            .is_err());
+
+        // Leave the peer unread until the socket buffer and writer queue fill.
+        let bytes = vec![1; wire::TERMINAL_CHUNK + 1];
+        let mut accepted = 0;
+        loop {
+            if let Err(error) = socket.typed_input("s", paste(), &bytes) {
+                assert!(error.message.contains("full"), "{error}");
+                break;
+            }
+            accepted += 1;
+            assert!(accepted < 1024);
+        }
+        assert!(accepted > 0);
+        for _ in 0..accepted {
+            let frame = Frame::read(&mut peer).unwrap();
+            assert_eq!(frame.kind, wire::TYPED_INPUT);
+            let mut binary = Binary(&frame.payload);
+            assert_eq!(binary.string().unwrap(), "s");
+            assert_eq!(
+                serde_json::from_slice::<InputEvent>(binary.input_event().unwrap()).unwrap(),
+                paste()
+            );
+            assert_eq!(binary.0, bytes);
+        }
+        socket.input("s", b"end").unwrap();
+        assert_eq!(Frame::read(&mut peer).unwrap().kind, wire::INPUT);
+        socket.disconnect("reader", "fixture closed");
+        assert!(socket.typed_input("s", paste(), b"x").is_err());
+    }
+
     #[test]
     fn oversized_request_fails_without_disconnecting_or_queueing() {
         let root = tempfile::tempdir().unwrap();

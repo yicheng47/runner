@@ -8,7 +8,9 @@ use runner_core::app_paths::IpcEndpoint;
 use runner_core::daemon_process::{
     self, NativePaths, RESUME_SHUTDOWN_TIMEOUT, RUNTIME_SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT,
 };
-use runner_core::protocol::terminal::{TerminalAttachment, TerminalFrame, TerminalSubscription};
+use runner_core::protocol::terminal::{
+    InputEvent, TerminalAttachment, TerminalFrame, TerminalSubscription,
+};
 use runner_core::protocol::wire::{self, Binary, Frame};
 use runner_core::protocol::{ClientError, Request, Response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -652,6 +654,7 @@ impl Drop for CancelOnDrop {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DispatchStage {
+    WaitingForInput,
     Queued,
     Submitted,
     Entered,
@@ -818,7 +821,13 @@ impl Default for ConnectionRequestLimits {
     }
 }
 
+enum InputWork {
+    Frame(Frame, Option<crate::session::manager::PendingDesktopInput>),
+    Barrier(tokio::sync::oneshot::Sender<()>),
+}
+
 struct QueuedCall {
+    input_barrier: Option<tokio::sync::oneshot::Receiver<()>>,
     call: wire::Call,
     timeout: Option<Duration>,
     deadline: Option<tokio::time::Instant>,
@@ -1481,7 +1490,24 @@ fn spawn_connection_request_with_timer<F>(
         if cancel.is_cancelled() {
             return;
         }
-        let frame = if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+        tokio::pin!(timer);
+        // Wait before dispatch takes owners. A stopped input worker drops the
+        // sender, leaving no preceding frames to wait for.
+        let timed_out = if let Some(barrier) = queued.input_barrier {
+            #[cfg(test)]
+            if let Some(obs) = observer.as_ref() {
+                obs(id, DispatchStage::WaitingForInput);
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = &mut timer, if deadline.is_some() => true,
+                _ = barrier => false,
+            }
+        } else {
+            false
+        };
+        let frame = if timed_out || deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
             timeout_frame_and_log(
                 windows.id,
                 id,
@@ -1525,7 +1551,6 @@ fn spawn_connection_request_with_timer<F>(
             if let Some(obs) = submitted_observer.as_ref() {
                 obs(id, DispatchStage::Submitted);
             }
-            tokio::pin!(timer);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -1786,8 +1811,7 @@ async fn connection_with_limits_inner(
             }
         }
     });
-    let (input_tx, input_rx) =
-        std::sync::mpsc::channel::<(Frame, Option<crate::session::manager::PendingDesktopInput>)>();
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<InputWork>();
     let input_core = core.clone();
     let input_cancel = local.clone();
     #[cfg(test)]
@@ -1805,12 +1829,19 @@ async fn connection_with_limits_inner(
         }
         #[cfg(test)]
         let _exit_signal = InputExitSignal(input_handoff_gate.clone());
-        while let Ok((frame, _pending_input)) = input_rx.recv() {
+        while let Ok(work) = input_rx.recv() {
             if input_cancel.is_cancelled() {
                 break;
             }
+            let (frame, _pending_input) = match work {
+                InputWork::Frame(frame, pending) => (frame, pending),
+                InputWork::Barrier(tx) => {
+                    let _ = tx.send(());
+                    continue;
+                }
+            };
             #[cfg(test)]
-            if frame.kind == wire::INPUT {
+            if matches!(frame.kind, wire::INPUT | wire::TYPED_INPUT) {
                 if let Some(gate) = input_handoff_gate.as_ref() {
                     gate.wait_blocking(&input_cancel);
                     if input_cancel.is_cancelled() {
@@ -1823,27 +1854,54 @@ async fn connection_with_limits_inner(
                 Ok(session) => session,
                 Err(_) => break,
             };
-            let mut apply = || -> Result<()> {
-                if frame.kind == wire::INPUT {
-                    if let Some((computer, target)) = runner_core::remote::terminal_target(&session)
-                    {
-                        super::block_on(input_core.remote.remote_input(
-                            computer.into(),
-                            target.into(),
-                            binary.0.into(),
-                        ))
-                        .map_err(anyhow::Error::msg)?;
-                    } else {
-                        input_core.sessions.desktop_input(&session, binary.0)?;
+            let remote = runner_core::remote::terminal_target(&session);
+            let remote_input = |computer: &str, target: &str, bytes: &[u8]| {
+                super::block_on(input_core.remote.remote_input(
+                    computer.into(),
+                    target.into(),
+                    bytes.into(),
+                ))
+                .map_err(anyhow::Error::msg)
+            };
+            let result = match frame.kind {
+                wire::TYPED_INPUT => (|| -> Result<()> {
+                    let event = binary.input_event()?;
+                    if let Some((computer, target)) = remote {
+                        if binary.0.is_empty() {
+                            return Ok(());
+                        }
+                        return remote_input(computer, target, binary.0);
                     }
-                } else {
+                    let input = match serde_json::from_slice(event) {
+                        Ok(InputEvent::Composing { .. }) => {
+                            log::debug!("ignoring composition on typed input for {session}");
+                            None
+                        }
+                        Ok(input) => Some(input),
+                        Err(error) => {
+                            log::debug!("invalid typed input event for {session}: {error}");
+                            None
+                        }
+                    };
+                    input_core
+                        .sessions
+                        .desktop_typed_input(&session, input, binary.0)?;
+                    Ok(())
+                })(),
+                wire::INPUT => match remote {
+                    Some((computer, target)) => remote_input(computer, target, binary.0),
+                    None => input_core
+                        .sessions
+                        .desktop_input(&session, binary.0)
+                        .map_err(Into::into),
+                },
+                wire::RESIZE => (|| -> Result<()> {
                     let origin = binary.u64()?;
                     let cols = binary.u16()?;
                     let rows = binary.u16()?;
                     let cell_width = binary.u16()?;
                     let cell_height = binary.u16()?;
-                    if let Some((computer, target)) = runner_core::remote::terminal_target(&session)
-                    {
+                    if let Some((computer, target)) = remote {
                         super::block_on(input_core.remote.remote_resize(
                             computer.into(),
                             target.into(),
@@ -1864,10 +1922,11 @@ async fn connection_with_limits_inner(
                             &input_core.db,
                         )?;
                     }
-                }
-                Ok(())
+                    Ok(())
+                })(),
+                _ => break,
             };
-            if let Err(error) = apply() {
+            if let Err(error) = result {
                 input_core.events.emit(
                     "session/input-error",
                     &serde_json::json!({"session_id": session, "message": error.to_string()}),
@@ -1894,7 +1953,7 @@ async fn connection_with_limits_inner(
             let frame = read_frame_or_eof(&mut read, wire::MAX_FRAME).await;
             let arrived = tokio::time::Instant::now();
             let pending_input = match &frame {
-                Ok(Some(frame)) if frame.kind == wire::INPUT => {
+                Ok(Some(frame)) if matches!(frame.kind, wire::INPUT | wire::TYPED_INPUT) => {
                     let mut binary = Binary(&frame.payload);
                     binary.string().ok().and_then(|session| {
                         runner_core::remote::terminal_target(&session)
@@ -2132,7 +2191,13 @@ async fn connection_with_limits_inner(
                                 }
                                 continue;
                             }
+                            let input_barrier = matches!(call.request, Request::terminal_observe_input { .. }).then(|| {
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let _ = input_tx.send(InputWork::Barrier(tx));
+                                rx
+                            });
                             let queued = QueuedCall {
+                                input_barrier,
                                 call,
                                 timeout,
                                 deadline,
@@ -2295,7 +2360,7 @@ async fn connection_with_limits_inner(
                                 tokio::task::spawn_blocking(move || core.sessions.graphics_ack(&session, ack));
                             }
                         }
-                        wire::INPUT | wire::RESIZE => { input_tx.send((frame, pending_input))?; }
+                        wire::INPUT | wire::TYPED_INPUT | wire::RESIZE => { input_tx.send(InputWork::Frame(frame, pending_input))?; }
                         _ => anyhow::bail!("unexpected client frame"),
                     }
                 }

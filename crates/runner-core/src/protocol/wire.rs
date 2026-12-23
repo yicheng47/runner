@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use super::terminal::TerminalSnapshot;
+use super::terminal::{InputEvent, TerminalSnapshot};
 use super::{ClientEvent, Request, Response};
 
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -26,9 +26,10 @@ pub const ATTACH_ERROR: u8 = 16;
 pub const DETACH: u8 = 17;
 pub const SNAPSHOT_DATA: u8 = 18;
 pub const REQUEST_ERROR: u8 = 19;
+pub const TYPED_INPUT: u8 = 20;
+pub const SNAPSHOT_ERROR: u8 = 21;
 pub const GRAPHICS_SYNC: u8 = 22;
 pub const GRAPHICS_ACK: u8 = 23;
-pub const SNAPSHOT_ERROR: u8 = 21;
 pub const PROTOCOL_MISMATCH: &str =
     "Runner CLI and daemon use different client protocols. Restart Runner and retry.";
 
@@ -102,7 +103,9 @@ impl Frame {
         Ok(serde_json::from_slice(&self.payload)?)
     }
     pub fn check_size(&self) -> io::Result<usize> {
-        let len = self.payload.len() + 1;
+        Self::check_len(self.payload.len() + 1)
+    }
+    fn check_len(len: usize) -> io::Result<usize> {
         if len > MAX_FRAME {
             return Err(invalid(&format!(
                 "frame too large ({:.1} MB, limit {} MB)",
@@ -161,6 +164,10 @@ impl<'a> Binary<'a> {
     pub fn u16(&mut self) -> io::Result<u16> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
+    pub fn input_event(&mut self) -> io::Result<&'a [u8]> {
+        let len = self.u32()? as usize;
+        self.take(len)
+    }
     pub fn string(&mut self) -> io::Result<String> {
         let len = self.u16()? as usize;
         String::from_utf8(self.take(len)?.to_vec()).map_err(|_| invalid("invalid session id"))
@@ -171,6 +178,21 @@ pub fn session_payload(id: &str) -> io::Result<Vec<u8>> {
     let mut payload = len.to_le_bytes().to_vec();
     payload.extend_from_slice(id.as_bytes());
     Ok(payload)
+}
+pub fn typed_input(id: &str, input: &InputEvent, bytes: &[u8]) -> io::Result<Frame> {
+    let mut payload = session_payload(id)?;
+    let base = Frame::check_len(1 + payload.len() + 4 + bytes.len())?;
+    let event = serde_json::to_vec(input)?;
+    Frame::check_len(base.saturating_add(event.len()))?;
+    let len = u32::try_from(event.len()).map_err(|_| invalid("input event too large"))?;
+    payload.reserve(4 + event.len() + bytes.len());
+    payload.extend_from_slice(&len.to_le_bytes());
+    payload.extend_from_slice(&event);
+    payload.extend_from_slice(bytes);
+    Ok(Frame {
+        kind: TYPED_INPUT,
+        payload,
+    })
 }
 pub fn numbered(kind: u8, id: u64) -> Frame {
     Frame {
@@ -243,6 +265,47 @@ pub fn snapshot_header(id: u64, subscriber: u64, snapshot: &TerminalSnapshot) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_input_keeps_encoded_bytes_separate_and_rejects_truncation() {
+        for bytes in [b"\x1b[200~\x00\xff\x1b[201~".as_slice(), b""] {
+            let event = InputEvent::Paste {
+                text: "\x1b".into(),
+            };
+            let frame = typed_input("α", &event, bytes).unwrap();
+            assert_eq!(frame.kind, TYPED_INPUT);
+            let mut binary = Binary(&frame.payload);
+            assert_eq!(binary.string().unwrap(), "α");
+            assert_eq!(
+                serde_json::from_slice::<InputEvent>(binary.input_event().unwrap()).unwrap(),
+                event
+            );
+            assert_eq!(binary.0, bytes);
+            for end in 0..frame.payload.len() - bytes.len() {
+                let mut truncated = Binary(&frame.payload[..end]);
+                assert!(truncated
+                    .string()
+                    .and_then(|_| truncated.input_event())
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn typed_input_limit_includes_kind_session_and_event() {
+        let event = InputEvent::Paste { text: "x".into() };
+        let overhead = typed_input("id", &event, &[]).unwrap().payload.len() + 1;
+        let bytes = vec![0; MAX_FRAME - overhead + 1];
+        assert_eq!(
+            typed_input("id", &event, &bytes[1..])
+                .unwrap()
+                .check_size()
+                .unwrap(),
+            MAX_FRAME
+        );
+        assert!(typed_input("id", &event, &bytes).is_err());
+    }
+
     #[test]
     fn frame_size_limit_includes_kind_and_excludes_length_prefix() {
         let mut frame = Frame {

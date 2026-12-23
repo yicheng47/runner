@@ -819,8 +819,8 @@ impl PendingMissionSpawn {
     }
 }
 
-/// RAII count of desktop `wire::INPUT` frames accepted by runnerd's connection
-/// reader until `desktop_input` hands them off to `TerminalInput` (or exits).
+/// Counts local `wire::INPUT` and `wire::TYPED_INPUT` frames from reader
+/// acceptance through observation and handoff to `TerminalInput` (or rejection).
 pub(crate) struct PendingDesktopInput {
     map: Arc<Mutex<HashMap<String, usize>>>,
     session_id: String,

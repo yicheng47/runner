@@ -708,6 +708,9 @@ impl Transport for ManagedTransport {
     fn input(&self, id: &str, bytes: &[u8]) -> Result<(), ClientError> {
         self.connected()?.input(id, bytes)
     }
+    fn typed_input(&self, id: &str, input: InputEvent, bytes: &[u8]) -> Result<(), ClientError> {
+        self.connected()?.typed_input(id, input, bytes)
+    }
     fn resize(
         &self,
         id: &str,

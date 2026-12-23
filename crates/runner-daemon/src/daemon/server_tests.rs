@@ -2003,9 +2003,11 @@ fn forward_terminal_propagates_mid_stream_snapshot_reader_failure_in_wire_order(
         .contains("injected spill read error"));
 }
 
+type WriteHook = Box<dyn Fn(&[u8]) + Send>;
 type SpawnHook = Box<dyn FnOnce() + Send>;
 
 struct RecordingLaunchRuntime {
+    write_hook: Mutex<Option<WriteHook>>,
     spawned: Mutex<Vec<String>>,
     stopped: Mutex<Vec<String>>,
     streams:
@@ -2020,6 +2022,7 @@ struct RecordingLaunchRuntime {
 impl RecordingLaunchRuntime {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            write_hook: Mutex::default(),
             spawned: Mutex::new(Vec::new()),
             stopped: Mutex::new(Vec::new()),
             streams: Mutex::new(HashMap::new()),
@@ -2163,8 +2166,11 @@ impl crate::session::runtime::SessionRuntime for RecordingLaunchRuntime {
     fn send_bytes(
         &self,
         _: &crate::session::runtime::RuntimeSession,
-        _: &[u8],
+        bytes: &[u8],
     ) -> crate::session::runtime::RuntimeResult<()> {
+        if let Some(hook) = self.write_hook.lock().unwrap().as_ref() {
+            hook(bytes);
+        }
         Ok(())
     }
 
@@ -4451,7 +4457,7 @@ async fn eight_stalled_requests_time_out_free_slots_and_discard_late_replies_151
     let dispatched_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
     let observer_dispatched = dispatched_ids.clone();
     let observer: DispatchObserver = Arc::new(move |id, stage| match stage {
-        DispatchStage::Queued | DispatchStage::Submitted => {}
+        DispatchStage::WaitingForInput | DispatchStage::Queued | DispatchStage::Submitted => {}
         DispatchStage::Entered => {
             observer_dispatched.lock().unwrap().push(id);
             let _ = entered_tx.send(id);
@@ -4784,6 +4790,7 @@ fn blocking_worker_starting_after_expiry_emits_timeout_error_1511() {
         let timeout = Duration::from_millis(120);
         let deadline = tokio::time::Instant::now() + timeout;
         let queued = QueuedCall {
+            input_barrier: None,
             call: wire::Call {
                 id: 42,
                 request: Request::window_register {
@@ -4900,6 +4907,7 @@ fn late_completed_reply_after_deadline_emits_timeout_error_1511() {
         let timeout = Duration::from_millis(120);
         let deadline = tokio::time::Instant::now() + timeout;
         let queued = QueuedCall {
+            input_barrier: None,
             call: wire::Call {
                 id: 43,
                 request: Request::window_register {
@@ -7377,4 +7385,616 @@ async fn desktop_input_paused_in_server_handoff_blocks_cli_writes_and_cleans_up_
 
     crate::ops::session::session_stop(&core, &shell).unwrap();
     core.sessions.drain_terminal_workers();
+}
+
+mod typed_input {
+    use super::*;
+    use crate::ops::session;
+    use runner_core::protocol::session::{
+        SessionCaller, SessionOpError, SessionSendArgs, SessionSendKeyArgs, SessionSendPayload,
+    };
+    use runner_core::protocol::terminal::InputKind;
+    use runner_core::protocol::ProjectScope;
+    use runner_terminal::input_state::InputState;
+    use std::sync::mpsc as channel;
+    use std::time::Instant;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn welcome() -> wire::Welcome {
+        wire::Welcome {
+            exe_sha256: "hash".into(),
+            pid: 1,
+            started_at: "now".into(),
+            app_clients: 0,
+        }
+    }
+
+    fn hello() -> wire::Hello {
+        wire::Hello {
+            exe_sha256: "hash".into(),
+            client: "test".into(),
+        }
+    }
+
+    fn content(text: &str) -> InputEvent {
+        InputEvent::Key {
+            kind: InputKind::Content { text: text.into() },
+        }
+    }
+
+    fn enter() -> InputEvent {
+        InputEvent::Key {
+            kind: InputKind::Submit,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socket_and_managed_send_only_one_frame_per_key_or_paste() {
+        use runner_core::protocol::{managed::ManagedTransport, socket::SocketTransport};
+        for managed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (endpoint, mcp_endpoint) = test_daemon_endpoints(root.path(), "typed");
+            let mut listener = IpcListener::bind(&endpoint).unwrap();
+            let launch = daemon_process::Launch {
+                paths: NativePaths {
+                    home_dir: None,
+                    app_data_dir: root.path().into(),
+                    log_dir: root.path().into(),
+                },
+                daemon_endpoint: endpoint,
+                mcp_endpoint,
+                source: Default::default(),
+                app: false,
+                isolated: true,
+            };
+            let bytes = vec![b'x'; wire::TERMINAL_CHUNK + 1];
+            let inputs = [
+                (content("a"), b"a".to_vec()),
+                (
+                    InputEvent::Paste {
+                        text: "x".repeat(bytes.len()),
+                    },
+                    bytes,
+                ),
+                (
+                    InputEvent::Paste {
+                        text: "\x1b".into(),
+                    },
+                    vec![],
+                ),
+            ];
+            let sent = inputs.clone();
+            let (release, done) = channel::channel();
+            let client = tokio::task::spawn_blocking(move || {
+                let transport = managed
+                    .then(|| ManagedTransport::connect(launch.clone(), "hash".into()).unwrap());
+                let client = match &transport {
+                    Some(managed) => managed.client(),
+                    None => SocketTransport::connect(&launch.daemon_endpoint, hello())
+                        .unwrap()
+                        .client(),
+                };
+                for (event, bytes) in sent {
+                    client.typed_input("id", event, &bytes).unwrap();
+                }
+                client.input("id", b"end").unwrap();
+                done.recv_timeout(WAIT).unwrap();
+                if let Some(managed) = transport {
+                    managed.disconnect();
+                }
+            });
+            let mut stream = listener.accept().await.unwrap();
+            assert_eq!(read_frame(&mut stream).await.unwrap().kind, wire::HELLO);
+            write_frame(&mut stream, Frame::json(wire::WELCOME, &welcome()).unwrap())
+                .await
+                .unwrap();
+            for (event, bytes) in inputs {
+                let frame = tokio::time::timeout(WAIT, read_frame(&mut stream))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame.kind, wire::TYPED_INPUT);
+                let mut binary = Binary(&frame.payload);
+                assert_eq!(binary.string().unwrap(), "id");
+                assert_eq!(
+                    serde_json::from_slice::<InputEvent>(binary.input_event().unwrap()).unwrap(),
+                    event
+                );
+                assert_eq!(binary.0, bytes);
+            }
+            assert_eq!(read_frame(&mut stream).await.unwrap().kind, wire::INPUT);
+            release.send(()).unwrap();
+            client.await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    type Peer = tokio::net::UnixStream;
+    #[cfg(windows)]
+    type Peer = tokio::net::windows::named_pipe::NamedPipeClient;
+
+    async fn connect(
+        core: &AppCore,
+        limits: ConnectionRequestLimits,
+    ) -> (Peer, Arc<ConnectionWindows>, tokio::task::JoinHandle<()>) {
+        let (endpoint, _) = test_daemon_endpoints(&core.app_data_dir, "typed");
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let windows = Arc::new(ConnectionWindows {
+            core: core.clone(),
+            owners: Arc::default(),
+            id: 81,
+            closed: CancellationToken::new(),
+        });
+        let server_windows = windows.clone();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let (_report, resume_report) = tokio::sync::watch::channel(None);
+            let _ = connection_with_limits(
+                stream,
+                server_windows.core.clone(),
+                welcome(),
+                Default::default(),
+                CancellationToken::new(),
+                true,
+                server_windows,
+                resume_report,
+                limits,
+            )
+            .await;
+        });
+        #[cfg(unix)]
+        let mut peer = Peer::connect(&endpoint.0).await.unwrap();
+        #[cfg(windows)]
+        let mut peer = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&endpoint.0)
+            .unwrap();
+        write_frame(&mut peer, Frame::json(wire::HELLO, &hello()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(read_frame(&mut peer).await.unwrap().kind, wire::WELCOME);
+        (peer, windows, server)
+    }
+
+    fn start(core: &AppCore, runtime: &RecordingLaunchRuntime, agent: bool) -> String {
+        if !agent {
+            return session::session_start_shell_in(
+                core,
+                ProjectScope::Root,
+                None,
+                Some(80),
+                Some(24),
+                None,
+            )
+            .unwrap()
+            .id;
+        }
+        crate::test_support::insert_test_role(
+            &core.db.get().unwrap(),
+            "role",
+            "coder",
+            "codex",
+            std::env::current_exe().unwrap().to_str().unwrap(),
+        );
+        let id = session::session_start_direct(
+            core,
+            session::DirectLaunch {
+                role_id: Some("role".into()),
+                scope: ProjectScope::Root,
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .session
+        .id;
+        use crate::session::state::agent::AgentEvent;
+        for event in [AgentEvent::ProgramTurnFinished, AgentEvent::Ready] {
+            let (tx, rx) = channel::channel();
+            runtime.streams.lock().unwrap()[&id]
+                .send(crate::session::runtime::RuntimeOutput::AgentEvent {
+                    event,
+                    feedback: Some(tx),
+                })
+                .unwrap();
+            rx.recv_timeout(WAIT).unwrap();
+        }
+        id
+    }
+
+    fn assert_refused(core: &AppCore, id: &str, reason: &str) {
+        let caller = SessionCaller::Operator { session_id: None };
+        let target = session::session_resolve_live(core, caller.clone(), id)
+            .unwrap()
+            .unwrap();
+        let send = session::session_send(
+            core,
+            SessionSendArgs {
+                caller: caller.clone(),
+                session_id: id.into(),
+                started_at: target.started_at,
+                payload: SessionSendPayload::Text("blocked".into()),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        let key = session::session_send_key(
+            core,
+            SessionSendKeyArgs {
+                caller,
+                session_id: id.into(),
+                started_at: target.started_at,
+                key: "Enter".into(),
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        for err in [send, key] {
+            assert!(
+                matches!(err,SessionOpError::Refused(ref msg) if msg.contains(reason)),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_is_excluded_across_both_handoffs_and_observation_precedes_pty_echo() {
+        for agent in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = RecordingLaunchRuntime::new();
+            let core =
+                crate::test_support::test_core_in_with_runtime(root.path().into(), runtime.clone());
+            let id = start(&core, &runtime, agent);
+            let model = core.sessions.terminal_model(&id).unwrap();
+            model.feed_output(1, b"> ");
+            let revision = model.input_reset_guard();
+            let (writes, received) = channel::channel();
+            let weak = Arc::downgrade(&model);
+            *runtime.write_hook.lock().unwrap() = Some(Box::new(move |bytes| {
+                let model = weak.upgrade().unwrap();
+                let guard = model.input_reset_guard();
+                model.feed_output(2, bytes);
+                writes.send((guard, bytes.to_vec())).unwrap();
+            }));
+            let (gate, entered, _) = InputHandoffGate::new();
+            let (mut peer, _, server) = connect(
+                &core,
+                ConnectionRequestLimits {
+                    input_handoff_gate: Some(gate.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let (paused, waiting) = channel::channel();
+            let (release, resume) = channel::channel();
+            core.sessions.before_input_write(&id, move || {
+                paused.send(()).unwrap();
+                resume.recv_timeout(WAIT).unwrap();
+            });
+            let event = if agent {
+                InputEvent::Paste {
+                    text: "draft".into(),
+                }
+            } else {
+                content("draft")
+            };
+            write_frame(&mut peer, wire::typed_input(&id, &event, b"draft").unwrap())
+                .await
+                .unwrap();
+            entered.recv_timeout(WAIT).unwrap();
+            assert!(core.sessions.has_pending_desktop_input(&id));
+            let refused = || assert_refused(&core, &id, "desktop input");
+            refused();
+            crate::session::clock::at(Instant::now() + Duration::from_secs(3), 3000, refused);
+            gate.release();
+            waiting.recv_timeout(WAIT).unwrap();
+            assert!(wait_until_cond(WAIT, || !core
+                .sessions
+                .has_pending_desktop_input(&id)));
+            assert!(core.sessions.has_pending_terminal_input(&id));
+            crate::session::clock::at(Instant::now() + Duration::from_secs(3), 3000, refused);
+            release.send(()).unwrap();
+            assert_eq!(
+                received.recv_timeout(WAIT).unwrap(),
+                (revision + 1, b"draft".to_vec())
+            );
+            assert!(wait_until_cond(WAIT, || !core
+                .sessions
+                .has_pending_terminal_input(&id)));
+            assert_eq!(
+                model.try_input_snapshot().unwrap().observation.state,
+                InputState::Drafting
+            );
+            drop(peer);
+            tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+            core.sessions.kill(&id).unwrap();
+            core.sessions.drain_terminal_workers();
+        }
+    }
+
+    async fn compose(peer: &mut Peer, id: &str, composing: bool) {
+        let request = Request::terminal_observe_input {
+            session_id: id.into(),
+            input: InputEvent::Composing { composing },
+        };
+        write_frame(
+            peer,
+            Frame::json(wire::REQUEST, &wire::Call { id: 1, request }).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn reply(peer: &mut Peer) -> Frame {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let frame = read_frame(peer).await.unwrap();
+                if frame.kind != wire::EVENT {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn composition_waits_outside_owners_for_submit_or_disconnect() {
+        for disconnect in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = RecordingLaunchRuntime::new();
+            let core =
+                crate::test_support::test_core_in_with_runtime(root.path().into(), runtime.clone());
+            let id = start(&core, &runtime, false);
+            let model = core.sessions.terminal_model(&id).unwrap();
+            model.feed_output(1, b"> ");
+            model.observe_input(&content("draft"));
+            model.feed_output(2, b"draft");
+            assert_eq!(
+                model.try_input_snapshot().unwrap().observation.state,
+                InputState::Drafting
+            );
+            let revision = model.input_reset_guard();
+            let queue = core.sessions.record_terminal_input(&id);
+            let (gate, entered, exited) = InputHandoffGate::new();
+            let (stage, wait) = channel::channel();
+            let (mut peer, windows, server) = connect(
+                &core,
+                ConnectionRequestLimits {
+                    input_handoff_gate: Some(gate.clone()),
+                    dispatch_observer: Some(Arc::new(move |_, s| {
+                        let _ = stage.send(s);
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await;
+            write_frame(&mut peer, wire::typed_input(&id, &enter(), b"\r").unwrap())
+                .await
+                .unwrap();
+            entered.recv_timeout(WAIT).unwrap();
+            compose(&mut peer, &id, true).await;
+            assert_eq!(
+                wait.recv_timeout(WAIT).unwrap(),
+                DispatchStage::WaitingForInput
+            );
+            assert!(windows.owners.try_lock().is_ok());
+            assert_eq!(model.input_reset_guard(), revision);
+            assert!(core.sessions.has_pending_desktop_input(&id));
+            if !disconnect {
+                gate.release();
+                let result: wire::Reply = reply(&mut peer).await.decode().unwrap();
+                assert!(matches!(
+                    result.response,
+                    Response::terminal_observe_input(Ok(()))
+                ));
+                assert_eq!(queue.recv_timeout(WAIT).unwrap(), b"\r");
+                assert!(model.try_input_snapshot().unwrap().observation.composing);
+                assert_refused(&core, &id, "active input composition");
+            }
+            drop(peer);
+            tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+            exited.recv_timeout(WAIT).unwrap();
+            assert!(!core.sessions.has_pending_desktop_input(&id));
+            assert!(wait_until_cond(WAIT, || !model
+                .try_input_snapshot()
+                .unwrap()
+                .observation
+                .composing));
+            let snapshot = model.try_input_snapshot().unwrap();
+            assert!(!snapshot.observation.composing);
+            if disconnect {
+                assert_eq!(snapshot.reset_guard, revision);
+                assert!(queue.try_recv().is_err());
+            } else {
+                assert_eq!(snapshot.observation.state, InputState::Submitted);
+            }
+            core.sessions.kill(&id).unwrap();
+            core.sessions.drain_terminal_workers();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_queue_and_lost_control_reject_before_mutating_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = RecordingLaunchRuntime::new();
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().into(), runtime.clone());
+        let id = start(&core, &runtime, false);
+        let model = core.sessions.terminal_model(&id).unwrap();
+        let queue = core.sessions.record_terminal_input(&id);
+        let (mut peer, _, server) = connect(&core, Default::default()).await;
+        let mut events = core.events.subscribe();
+        let paste = vec![b'x'; 1024 * 1024 + 1];
+        let revision = model.input_reset_guard();
+        write_frame(
+            &mut peer,
+            wire::typed_input(
+                &id,
+                &InputEvent::Paste {
+                    text: "draft".into(),
+                },
+                &paste,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(queue.recv_timeout(WAIT).unwrap(), paste);
+        assert_eq!(model.input_reset_guard(), revision + 1);
+        for expected in ["is full", "controlled elsewhere"] {
+            if expected == "controlled elsewhere" {
+                core.sessions
+                    .browser_resize(&id, 9, "Remote", 80, 24, 0, 0, true, false, &core.db)
+                    .unwrap();
+                write_frame(
+                    &mut peer,
+                    wire::typed_input(
+                        &id,
+                        &InputEvent::Paste {
+                            text: String::new(),
+                        },
+                        b"",
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            write_frame(&mut peer, wire::typed_input(&id, &enter(), b"\r").unwrap())
+                .await
+                .unwrap();
+            let error = tokio::time::timeout(WAIT, async {
+                loop {
+                    let ev = events.recv().await.unwrap();
+                    if ev.name == "session/input-error" {
+                        break ev.payload;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(error["session_id"], id);
+            assert!(
+                error["message"].as_str().unwrap().contains(expected),
+                "{error}"
+            );
+            assert_eq!(model.input_reset_guard(), revision + 1);
+            assert!(queue.try_recv().is_err());
+        }
+        drop(peer);
+        tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+        core.sessions.kill(&id).unwrap();
+        core.sessions.drain_terminal_workers();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_pastes_and_invalid_observations_preserve_bytes_without_input_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let core = crate::test_support::test_core_in(root.path().into());
+        let events: Arc<dyn crate::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("id", (80, 24), &core.db, &events)
+            .unwrap();
+        let model = core.sessions.terminal_model("id").unwrap();
+        let revision = model.input_reset_guard();
+        let mut events = core.events.subscribe();
+        let queue = core.sessions.record_terminal_input("id");
+        let (mut peer, _, server) = connect(&core, Default::default()).await;
+        for (id, text) in [
+            ("id", ""),
+            ("id", "\x1b"),
+            ("missing", ""),
+            ("remote:computer:target", ""),
+        ] {
+            let frame =
+                wire::typed_input(id, &InputEvent::Paste { text: text.into() }, b"").unwrap();
+            write_frame(&mut peer, frame).await.unwrap();
+        }
+        let mut invalid = wire::typed_input("id", &enter(), b"raw").unwrap();
+        invalid.payload[wire::session_payload("id").unwrap().len() + 4] = b'!';
+        write_frame(&mut peer, invalid).await.unwrap();
+        write_frame(
+            &mut peer,
+            wire::typed_input("id", &InputEvent::Composing { composing: true }, b"key").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(queue.recv_timeout(WAIT).unwrap(), b"raw");
+        assert_eq!(queue.recv_timeout(WAIT).unwrap(), b"key");
+        assert!(wait_until_cond(WAIT, || !core
+            .sessions
+            .has_pending_desktop_input("id")));
+        let snapshot = model.try_input_snapshot().unwrap();
+        assert!(!snapshot.observation.composing);
+        assert_eq!(snapshot.reset_guard, revision + 2);
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(event.name, "session/input-error", "{:?}", event.payload);
+        }
+        drop(peer);
+        tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+        core.sessions.drain_terminal_workers();
+    }
+
+    #[tokio::test]
+    async fn barrier_timeout_replies_and_dropped_sender_still_dispatches() {
+        let root = tempfile::tempdir().unwrap();
+        let core = crate::test_support::test_core_in(root.path().into());
+        let windows = Arc::new(ConnectionWindows {
+            core,
+            owners: Arc::default(),
+            id: 1,
+            closed: CancellationToken::new(),
+        });
+        let permits = Arc::new(Semaphore::new(1));
+        let (tx, mut replies) = mpsc::channel(1);
+        for timeout in [true, false] {
+            let (barrier, rx) = tokio::sync::oneshot::channel();
+            let request = Request::terminal_observe_input {
+                session_id: "gone".into(),
+                input: InputEvent::Composing { composing: true },
+            };
+            let queued = QueuedCall {
+                input_barrier: Some(rx),
+                call: wire::Call { id: 42, request },
+                timeout: Some(WAIT),
+                deadline: Some(tokio::time::Instant::now() + WAIT),
+            };
+            spawn_connection_request_with_timer(
+                queued,
+                permits.clone().acquire_owned().await.unwrap(),
+                tx.clone().reserve_owned().await.unwrap(),
+                windows.clone(),
+                CancellationToken::new(),
+                None,
+                async move {
+                    if !timeout {
+                        std::future::pending::<()>().await;
+                    }
+                },
+            );
+            if !timeout {
+                drop(barrier);
+            }
+            let frame = tokio::time::timeout(WAIT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if timeout {
+                assert_eq!(frame.kind, wire::REQUEST_ERROR);
+                assert!(frame
+                    .decode::<wire::RequestError>()
+                    .unwrap()
+                    .message
+                    .contains("timed out"));
+            } else {
+                let reply: wire::Reply = frame.decode().unwrap();
+                assert!(
+                    matches!(reply.response,Response::terminal_observe_input(Err(e)) if e.message=="terminal not found")
+                );
+            }
+        }
+    }
 }
