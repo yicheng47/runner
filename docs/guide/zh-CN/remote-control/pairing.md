@@ -1,0 +1,76 @@
+# 配对电脑与手机
+
+通过局域网、Tailscale 或 Runner 中继（包括通过 SSH 在终端中），将 Mac、Windows、Linux 电脑或 iPhone、Android 手机与主机电脑配对。配对为单向授权；如需双向互访，请在两台电脑上分别配对。
+
+## 选择配对方式
+
+| 方式 | 支持线路 | 需要 Runner 账号 | 适用场景 |
+| --- | --- | --- | --- |
+| **一次性二维码或 `runner://pair` 链接** | 局域网、Tailscale 或 Runner 中继 | 否（局域网 / Tailscale） | 手机扫码、同局域网或 Tailscale 电脑、SSH 远程主机 |
+| **6 位中继 PIN** | 仅 Runner 中继 | 是（同一账号） | 外出时无需在主机打开配对窗口即可配对新设备 |
+
+每次配对都会生成独立密钥并固定主机指纹。在批准或重新配对前，请务必核对两端显示的指纹一致。
+
+## 通过局域网或 Tailscale 配对（无需账号）
+
+1. **在主机电脑上：** 打开 **设置 → 远程访问（Settings → Remote access）**，在 **允许其他设备访问本机** 下开启 **局域网** 和/或 **Tailscale**，然后点击 **配对设备（Pair a device）**。窗口会打开一个 5 分钟、一次性有效的配对会话，显示二维码、`runner://pair` 链接与主机指纹。
+2. **配对手机或另一台电脑**（窗口为一次性有效；要继续配对另一台设备时，点击 **重新生成（New link）** 用新窗口替换旧链接）：
+   - **在 iPhone 或 Android 手机上：** 打开 Runner（[iOS TestFlight](https://testflight.apple.com/join/CRdfZzmS) 或 [Android APK](https://github.com/yicheng47/runner-android/releases/latest)），选择添加电脑并扫描二维码。
+   - **在另一台电脑上：** 打开 **设置 → 远程访问**，点击 **+ 添加电脑（+ Add computer）**，粘贴 `runner://pair` 链接，核对主机名与指纹后点击 **连接并配对（Connect & pair）**。
+
+关闭配对弹窗、点击 **重新生成（New link）**、超过 5 分钟或完成一次配对都会立即结束当前配对窗口，不影响已配对设备。
+
+> [!TIP]
+> 要为已配对电脑补充或更新局域网 / Tailscale 直连地址，可在 **设置 → 远程访问** 中点进该电脑页面，点击 **粘贴配对链接（Paste pairing link）**（或展开 **局域网** / **Tailscale** 手动输入地址并点击 **测试并保存**）。
+
+## 通过 Runner 中继配对（6 位 PIN）
+
+1. **在两端登录账号：** 打开 **设置 → 账户（Settings → Account）**（或 **设置 → 远程访问** 中的 **Runner 中继** 卡片），点击 **登录（Sign in）**，在浏览器核对指纹并批准这台电脑。（Runner 中继目前为中国大陆邀请制内测。）
+2. **在主机设置中继 PIN：** 在 **Runner 中继** 卡片点击 **设置 PIN（Set PIN）**（或 **更改 PIN**），设置 6 位数字。Runner 绝不会将 PIN 发送给中继服务器。
+3. **在另一台设备配对：** 打开 **设置 → 远程访问**（或底部 **电脑** 弹出列表），选择未配对的电脑，核对指纹并输入 6 位 PIN 完成配对。
+
+连续五次输错 PIN 会在主机上锁定 PIN 输入，直到你在 **Runner 中继** 卡片上点击 **解锁（Unlock）**（已配对设备与一次性链接不受影响）。
+
+## 从终端配对（SSH 与无界面主机）
+
+SSH 只是在无界面或远程主机上运行 CLI 的方式；配对本身仍要求主机已开启至少一条可用线路（**局域网**、**Tailscale** 或 **Runner 中继**）。请在自己的交互式终端中运行以下命令（Runner 会拒绝在智能体会话内执行登录与配对）；在未打开桌面应用的 Linux 主机上，请先运行 `systemctl --user start runnerd` 启动用户服务。
+
+在主机打开配对窗口，并从客户端完成配对：
+
+```sh
+# On the host computer: open a 5-minute pairing window (prints QR, runner://pair link, and fingerprint)
+runner remote pair
+
+# On the client computer: pair with the link from the host
+runner remote pair '<runner://pair?...>'
+```
+
+为无界面主机登录 Runner 中继并设置 6 位中继 PIN：
+
+```sh
+runner remote login
+runner remote pin
+runner remote status
+```
+
+查看已配对设备、撤销访问权限、忘记出站主机，或将本机从 Runner 中继断开（删除其注册凭据）：
+
+```sh
+runner remote computers
+runner remote devices
+runner remote revoke <fingerprint>
+runner remote forget <computer-id>
+runner remote logout
+```
+
+## 防火墙与网络检查清单
+
+如果局域网直连超时或被拒绝：
+
+- **macOS：** 同意系统的 **本地网络（Local Network）** 权限提示；若此前拒绝过，请前往 **系统设置 → 隐私与安全性 → 本地网络** 重新开启 Runner。
+- **Linux：** 在防火墙中放行 **局域网** 卡片显示的 TCP 端口（默认为 `41920`），例如 `sudo ufw allow 41920/tcp`。
+- **Windows：** 在提示时允许 Runner 在专用网络上通过 **Windows Defender 防火墙**。
+
+点击 **局域网** 卡片上的 **正在监听（Listening）** 可复制地址，或在 `41920` 被占用时更换端口（`1024`–`65535`）。更多排障见[故障排查](../guides/troubleshooting.md#远程连接超时或无法配对)。
+
+返回[远程控制概览](../guides/remote-access.md)。

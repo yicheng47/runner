@@ -1,6 +1,10 @@
 # 安装 Runner
 
-安装 Runner 并登录智能体 CLI，即可开始工作。Runner 提供工作区和终端；智能体 CLI 提供模型连接，并使用自己的账号。
+安装 Runner 并连接智能体 CLI，即可开始独立聊天与多智能体小队协作。Runner 提供原生工作区、终端和协作消息总线；各个智能体 CLI 保留自己的模型连接和订阅账号。
+
+[![观看 Runner 概览：独立聊天、小队协作、差异审阅与手机远程控制](https://runnersh.dev/videos/docs/overview-zh.webp)](https://runnersh.dev/videos/docs/overview-zh.mp4)
+
+![快速开始流程：安装 Runner、配置智能体 CLI、启动聊天或小队任务](https://runnersh.dev/diagrams/docs/quick-start-zh.svg)
 
 ## 下载应用
 
@@ -8,59 +12,45 @@
 
 | 平台 | 安装包 | 系统要求 |
 | --- | --- | --- |
-| macOS | 已签名并公证的 `…-arm64.dmg` 或 `…-x64.dmg` | macOS 12 或更高版本，Apple Silicon 或 Intel Mac |
+| macOS | 已签名并公证的 `…-arm64.dmg`（Apple Silicon）或 `…-x64.dmg`（Intel） | macOS 12 或更高版本 |
 | Windows | 已签名的 `Runner-Setup-…-x64.exe` | Windows 10 1809 或更高版本，x64 |
-| Linux（测试版） | 已签名的 `Runner_…_linux-….deb` 或 `.tar.gz` | glibc 2.35 或更高版本（Ubuntu 22.04 或更高版本），内核 5.3 或更高版本，ARM64 或 x86_64 |
+| Linux（测试版） | 已签名的 `Runner_…_linux-….deb` 或 `.tar.gz` | glibc 2.35+（Ubuntu 22.04+），内核 5.3+，ARM64 或 x86_64 |
 
-在 macOS 上，Apple Silicon Mac 下载 `Runner-<version>-arm64.dmg`，Intel Mac 下载 `Runner-<version>-x64.dmg`；**苹果菜单 → 关于本机（Apple menu → About This Mac）** 会显示芯片。Intel 版本尚未在 Intel 硬件上验证。不支持 Windows ARM64。Linux 支持仍处于测试阶段：已在 Ubuntu 26.04 ARM64 虚拟机中试用，原生硬件、x86_64 和其他发行版尚未验证。在 Debian 或 Ubuntu 上，使用 `sudo apt install ./Runner_<version>_linux-<arm64|x64>.deb` 安装；在其他发行版上，解压 tarball 并运行其中的 `install.sh`。前置依赖、本地安装包与当前验证缺口见 `main` 上的 [Linux 构建与安装说明](https://github.com/yicheng47/runner/blob/main/docs/arch/linux.md)。
-
-在 macOS 上，打开磁盘映像，将 Runner 拖入“应用程序”并启动。在 Windows 上，运行安装程序，再从开始菜单启动 Runner。新发布的 Windows 版本可能触发 SmartScreen 提示；确认下载的是官方安装程序后，选择 **更多信息 → 仍要运行（More info → Run anyway）** 继续安装。
-
-Linux 本地安装包会注册应用菜单项和图标。从该菜单项启动 Runner；运行中的窗口使用相同桌面标识，使程序坞显示 Runner 名称和图标。
+- **macOS：** 打开磁盘映像，将 Runner 拖入“应用程序”并启动。如果不确定芯片类型，可在 **苹果菜单 → 关于本机** 查看（Intel 构建尚未在 Intel 硬件上实机验证）。
+- **Windows：** 运行安装程序并从开始菜单启动 Runner。暂不支持 Windows ARM64。
+- **Linux（测试版）：** 在 Debian 或 Ubuntu 上运行 `sudo apt install ./Runner_<version>_linux-<arm64|x64>.deb`；在其他发行版上解压 tarball 并运行 `install.sh`。Linux 支持已在 Ubuntu 26.04 ARM64 虚拟机上验证，原生硬件、x86_64 与其他发行版仍处于测试阶段。详情见 `main` 上的 [Linux 构建与安装说明](https://github.com/yicheng47/runner/blob/main/docs/arch/linux.md)。
 
 ## 设置智能体
 
-首次启动时，**设置引导（Setup）** 会列出 Runner 检测到的智能体。你可以从 **设置 → 智能体 → 打开引导** 重新打开它。至少有一个可用智能体就绪后，引导页会提议创建 **Pair coding** 起步小队。
+首次启动时，**设置引导（Setup）** 会检测已安装的智能体 CLI，并在至少有一个可用智能体就绪时提议创建 **Pair coding** 起步小队。你随时可以从 **设置 → 智能体 → 打开引导** 重新打开它。
 
-1. 在 **设置引导** 或 **设置 → 智能体** 中查看未安装智能体旁的命令。点击 **安装（Install）**，Runner 会打开终端并将焦点移到终端，运行提供商的安装程序。请自行回答有关依赖项或修改 shell 配置的问题。点击 **隐藏** 后安装会继续。可在智能体所在行或[后台任务](../guides/chats-and-windows.md#后台任务)中点击 **显示输出** 或 **回答** 返回终端。
-2. 打开常用终端（或在引导页面点击 **打开终端（Open terminal）**）并运行智能体。完成登录或提供商配置，确认它能回答提示。
-3. Runner 会自动检查已安装的版本并重新检测智能体。手动安装后，在引导页点击 **重新检查**，或在 **设置 → 智能体** 中点击 **刷新**。确认智能体已启用。如果命令不在 `PATH` 中，点击 **浏览** 选择可执行文件。
+1. 在 **设置引导** 或 **设置 → 智能体** 中点击未安装智能体旁的 **安装（Install）**，在 Runner 终端中运行提供商的安装脚本（或点击 **指南（Guide）** 按手动步骤安装）。
+2. 在终端中运行该智能体（或在引导页点击 **打开终端（Open terminal）**），完成登录或模型提供商配置。
+3. 若为手动安装，请在引导页点击 **重新检查**（或在 **设置 → 智能体** 中点击 **刷新**），确认该智能体已启用。若可执行文件不在 `PATH` 中，点击 **浏览** 指定路径。
 
-在 Windows 上，智能体默认原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows；通过 npm 安装的 CLI 还需要 Node.js。PowerShell 7 为可选项。你也可以在默认 **WSL2** 发行版中运行四个一级智能体（**Codex**、**Claude Code**、**Antigravity CLI** 与 **pi**）：打开 **设置 → 智能体（Settings → Agents）**，查看 **WSL2** 卡片（若发行版已停止，点击 **唤醒并刷新（Wake & refresh）**），并在对应智能体的 **运行环境（Environment）** 中切换为 **WSL2**。WSL2 运行要求默认发行版为 WSL2（`wsl --set-version <distro> 2`）且已启用 Windows 互操作（`/etc/wsl.conf` 中的 `[interop] enabled=true`）。
-
-如果 **安装** 不可用，请查看智能体旁是否提示缺少工具。**复制** 可复制命令或指南链接，**指南** 会打开提供商的说明。各平台要求见[支持的智能体](../reference/supported-agents.md)。Runner 不提供智能体订阅。**更新** 会在后台运行智能体自带的更新程序。
-
-用量弹出面板中 **智能体设置（Agent settings）** 齿轮上的圆点表示某个智能体 CLI 有更新。打开用量面板或 **设置 → 智能体** 会刷新已安装版本；所有已启用智能体都更新后，圆点消失。更新 Runner 不会更新这些独立安装的 CLI。
+在 Windows 上，智能体默认原生运行，无需 WSL（Claude Code 与 pi 的 bash 工具需要 Git for Windows；通过 npm 安装的 CLI 需要 Node.js）。在启用 WSL2 与 Windows 互操作后，你也可以在 **设置 → 智能体** 中将四个一级智能体（**Codex**、**Claude Code**、**Antigravity CLI**、**pi**）切换至默认 **WSL2** 发行版运行。各平台与智能体要求见[支持的智能体](../reference/supported-agents.md)。
 
 ## 启用 runner 命令
 
-打开 **设置 → 通用 → 命令行（Settings → General → Command line）** 。第一次聊天不强制需要此命令，但从 Shell 工作或让另一个智能体操作 Runner 时很有用。
+打开 **设置 → 通用 → 命令行（Settings → General → Command line）** 检查 `runner` CLI。对于交互式聊天它是可选的；如果要从 Shell、脚本或其他智能体操作 Runner，则需要它。
 
-- **macOS：** 如果 `~/.local/bin` 或可写的 `/usr/local/bin` 已在登录 `PATH` 中，Runner 会自动安装链接。未安装时点击 **安装（Install）** 。设置页会显示目标路径及是否需要管理员密码。
-- **Linux 本地安装包：** 安装程序会在打开 GUI 前提供 `runner`、`runnerd` 和 `runner-app`。tarball 安装需将 `~/.local/bin` 加入 PATH；系统包使用 `/usr/bin`。设置会将其识别为包管理的命令；请通过包安装程序移除。可选的 systemd 用户服务默认不启用。
-- **Windows：** Runner 会将命令目录加入用户 `PATH`。请打开新终端以读取更改。
+- **macOS：** 若 `~/.local/bin` 或可写的 `/usr/local/bin` 已在登录 `PATH` 中，Runner 会自动安装链接；否则点击 **安装（Install）**。
+- **Windows：** Runner 会将命令目录加入用户 `PATH`；重新打开一个终端即可生效。
+- **Linux：** 安装包会直接提供 `runner`、`runnerd` 与 `runner-app`（tarball 安装使用 `~/.local/bin`，`.deb` 包使用 `/usr/bin`）。
 
-在该终端中检查命令：
+在新终端中验证命令：
 
 ```sh
 runner --version
 runner help
 ```
 
-同一区域的 **供智能体使用的 Runner 技能（Runner skill for agents）** 开关会为检测到的智能体安装一份简短指南。它引导智能体读取与已安装 CLI 版本匹配的 `runner help agents`。
+在同一区域保持开启 **供智能体使用的 Runner 技能（Runner skill for agents）**，检测到的智能体就会自动知道如何阅读 `runner help agents` 并通过 CLI 协作。
 
 ## 更新
 
-打包构建会在启动时检查更新，并在 Runner 运行期间每 6 小时检查一次。在 macOS 上，检查由 **自动检查更新（Automatically check for updates）** 设置控制。
+打包构建会自动检查更新并原位升级，保留所有设置、聊天和任务。有可用更新时，点击左侧边栏 Runner 名称旁的更新图标（或打开 **设置 → 更新**）。选择 **重启以更新（Restart to update）** 会切换到新版本并自动恢复此前运行中的会话。
 
-Runner 原位更新，并保留设置、聊天和任务。有可用更新时，左侧边栏 Runner 名称旁会出现一个图标。点击它即可下载更新，图标上的圆环显示下载进度。更新就绪后，点击图标会打开一个小弹窗，其中有 **重启以更新（Restart to update）** 、 **新功能（What's new）** 和 **稍后（Later）** ；如果下载是你发起的，弹窗会自动打开，并且不会移动键盘焦点。在下载、校验或安装期间，点击图标不会有任何反应，其工具提示会显示进度。如果下载失败或该更新只能手动下载，点击图标会打开 **设置 → 更新（Settings → Updates）** 。该页面在每个阶段都显示相同的状态，并提供 **取消（Cancel）** 、 **重试（Retry）** 、 **跳过此版本（Skip this version）** 和 **查看下载（View downloads）** 。在命令面板中， **显示 Runner 更新（Show Runner update）** 会在更新就绪时打开弹窗，其他情况下打开“设置 → 更新”，它不会开始下载。 **Runner → 检查更新（Check for Updates）** 会打开“设置 → 更新”并开始检查。
+稳定版、Nightly 与 Preview Nightly 共用同一数据目录，切换通道时设置与历史记录都会保留。如果更新失败，或需要查看 SmartScreen、Linux 与 SSH 相关说明，请参阅[故障排查](../guides/troubleshooting.md)。
 
-在 macOS 上，Runner 在后台检查，点击图标或“设置 → 更新”中的 **下载（Download）** 之前不会下载任何内容。每个 Mac 版本只会更新到相同架构；要在 Apple Silicon 和 Intel 版本之间切换，请手动安装另一个 DMG。仍在 Runner 0.6.0 或 0.6.1 的 Intel Mac 不会收到后续更新，需要手动安装一次 x64 DMG。在 Windows 和 Linux 上， **自动下载更新（Automatically download updates）** 默认开启；关闭后只通知你。 “设置 → 更新”中的 **跳过此版本（Skip this version）** 会隐藏该版本的图标，直到你下次手动检查。
-
-**重启以更新（Restart to update）** 会关闭 Runner 并以新版本重新打开，不显示安装程序窗口。它会重启运行中的智能体，使其恢复已保存的对话；弹窗和“设置 → 更新”会在你选择前显示有多少智能体正在工作。 **稍后（Later）** 只关闭弹窗，图标会保留到更新安装完成。在 macOS 上，更新就绪时退出 Runner 也可能安装该更新。
-
-Linux 构建使用正式版或 nightly 包标识，稳定版和 nightly 有各自的更新源。Linux 的 **设置 → 更新** 会下载并验证适合当前架构和安装格式的包。 **重启以更新（Restart to update）** 会原子替换受管理的用户 tar 安装，或请求系统授权通过 APT 安装 deb。系统安装需要 polkit（`pkexec`）。若 Runner 运行时外部安装程序或 APT 已替换可执行文件，请先重启 Runner 再检查或安装下一次更新；旧进程会显示重启错误并保持打开。取消授权或安装失败会保持 Runner 打开并显示错误； **设置 → 关于（Settings → About）** 列出安装日志。用户数据会保留。历史未签名版本只提供下载页，不会自动安装。通过 SSH 使用 CLI 前，请运行 `systemctl --user start runnerd` 显式启动 `runnerd`。[Linux 服务生命周期与 WSL 设置](https://github.com/yicheng47/runner/blob/main/docs/arch/linux.md#optional-systemd-user-service)介绍了持久运行和关闭行为。
-
-Preview Nightly 构建是尚未进入常规 nightly 的开发中功能的测试构建。它们面向 macOS、Windows 和 Linux 发布到单独的 [`preview-nightly` 预发布版本](https://github.com/yicheng47/runner/releases/tag/preview-nightly)，显示为 **Preview Nightly** 加上其短提交号，并且只从该版本更新。所有渠道使用同一应用和数据，因此切换时设置、聊天和任务都会保留。要离开 Preview Nightly，请手动安装 nightly 或稳定版构建；在 Linux 上，在 preview deb 之上安装同一版本的 nightly deb 会被 APT 视为降级。
-
-接下来：[第一次聊天](first-chat.md)。
+接下来：[第一次聊天](first-chat.md)或[第一个任务](first-mission.md)。

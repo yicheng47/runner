@@ -2,12 +2,17 @@
 
 The user guide lives in [`guide/`](guide/README.md). It describes shipped application behavior for people using Runner; architecture, feature specs and validation records remain outside it.
 
+## Scope and editorial bar
+
+`docs/guide/` covers user mental models, workflows, and outcomes—never UI pixel measurements, pagination batch sizes, internal timers or retry/backoff heuristics, wire/crypto protocol internals, or PR implementation specs. Keep architecture, state machines, layout math, and feature specs in `docs/arch/` and `docs/features/` instead. When updating a guide page for a PR, describe what the person sees and can do in plain terms rather than copying internal constants or edge-case guards from the spec.
+
 ## Format and navigation
 
 - Use plain GitHub-flavored Markdown: no front matter, MDX or raw HTML. Code fences may contain literal command placeholders.
 - Start each page with one `#` title and a summary paragraph. The website uses these as the page title and description.
+- Place visual media embeds as standalone paragraphs using localized `-en` (English) and `-zh` (Simplified Chinese) URLs under `https://runnersh.dev/`: `[![Caption](https://runnersh.dev/videos/docs/<name>-{en,zh}.webp)](https://runnersh.dev/videos/docs/<name>-{en,zh}.mp4)` for videos and `![Caption](https://runnersh.dev/diagrams/docs/<name>-{en,zh}.svg)` for diagrams.
 - Keep one prose paragraph per line, separated by blank lines. Preserve the structure of lists, tables, alerts and code fences.
-- Maintain the four-section nested link lists in `guide/README.md` and `guide/zh-CN/README.md`. They define publication and navigation order; add every public page once in each locale, in the same order.
+- Maintain the six-section nested link lists in `guide/README.md` and `guide/zh-CN/README.md` (Getting started, Orchestration, Remote control, Concepts, Guides, Reference). They define publication and navigation order; add every public page once in each locale, in the same order.
 - Link between guide pages with relative `.md` paths, including heading fragments when useful. The website rewrites these to routes. Link outside the guide with an absolute URL so a website build does not need contributor docs or example files; state when an example link points to `main`.
 - Use GitHub alerts for material notes, tips or warnings. Both locales use the same alert markers such as `[!WARNING]`; translate the alert prose.
 - Use the app's labels and vocabulary. Give macOS shortcuts first, then Windows, and state differences where the action is described.

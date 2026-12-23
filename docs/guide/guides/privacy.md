@@ -32,10 +32,10 @@ Signed release and nightly builds send an HTTPS `POST` request to `https://runne
 | `channel` | Release channel: `production`, `nightly`, or `preview-nightly`. |
 | `os` | Operating system: `macos`, `windows`, or `linux`. |
 | `arch` | CPU architecture: `aarch64` or `x86_64`. |
-| `remote_enabled` | Whether Remote Access is currently enabled (Local network or Runner relay is on, or this computer has a paired remote computer). |
+| `remote_enabled` | Whether Remote Access is currently enabled (Local network, Tailscale, or Runner relay is on, or this computer has a paired remote computer). |
 | `meta.active_runtimes` | Allowlisted coding-agent runtime keys started locally in the past 7 days (for example, `claude-code`, `codex`, `pi`). |
 | `meta.used_mission_7d` | Whether at least one multi-agent mission ran locally in the past 7 days (`true` or `false`). |
-| `meta.remote_routes_enabled` | Sorted allowlisted remote route types currently enabled on this computer (subset of `lan`, `relay`). Never includes IP addresses, hostnames, fingerprints, or counts. |
+| `meta.remote_routes_enabled` | Sorted allowlisted remote route types currently enabled on this computer (subset of `lan`, `tailscale`, `relay`). Never includes IP addresses, hostnames, fingerprints, or counts. |
 | `meta.remote_routes_used_7d` | Sorted allowlisted remote route types that carried an authenticated remote session on this computer (as host or client) in the past 7 days. |
 | `country` (edge-derived) | Two-letter country code derived in memory at the Cloudflare edge from the incoming request; your IP address is never stored or logged. |
 
