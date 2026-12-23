@@ -1493,7 +1493,7 @@ impl FrontPageClient {
             "startMission",
             ActionRequest::StartMission {
                 id: 0,
-                crew,
+                crew: Some(crew),
                 title,
                 goal,
                 project,

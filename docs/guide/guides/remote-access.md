@@ -38,9 +38,13 @@ Terminal images stay on the host computer; remote terminals display text only.
 
 ## Remote worktrees and missions
 
-From a remote desktop window you can start, split, stop, resume, fork, rename, and archive chats; open and close shells; browse the host's folders; start and steer crew missions; link or unlink missions; answer or dismiss feed questions; and add or remove mission roles. Remote mission starts require a saved crew (**Empty mission** is local only).
+From a remote desktop window you can start, split, stop, resume, fork, rename, and archive chats; open and close shells; browse the host's folders; start and steer crew missions; link or unlink missions; answer or dismiss feed questions; and add or remove mission roles. The remote desktop launcher uses a saved crew, while the CLI (`runner --node <node> mission start`) supports both saved crews and crewless missions on hosts that advertise support.
 
 On a capable host, the launcher also exposes **Checkout** inside Git repositories so you can pick an existing worktree or create **New worktree…** remotely, and archiving offers clean worktree removal while keeping the branch. Creating or editing roles and crews, **Settings**, **Archived**, **Files**, and **Changes** stay on the host computer.
+
+## Operate remote missions from the CLI
+
+Once computers are paired, scripts and agents outside a mission can discover accessible nodes with `runner node list` (alias `runner nodes`) and inspect a remote computer's projects, crews, roles, and runtimes with `runner node show <node>`. Pass the global `--node <node>` flag (by name, fingerprint, unique hex prefix, or `local`) to `runner mission list`, `show`, `start` (including `--worktree [--base]`), `add-role`, `remove-role`, `stop`, `resume`, and `archive`—see [Drive Runner from agents](drive-runner-from-agents.md#operate-paired-remote-nodes).
 
 ## Pause, revoke, or reset
 

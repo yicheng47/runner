@@ -468,6 +468,45 @@ impl SocketClient {
         .await
     }
 
+    pub async fn remote_status(&self) -> Result<runner_core::remote::RemoteStatus, ClientError> {
+        self.invoke_protocol(|daemon| daemon.remote_status()).await
+    }
+
+    pub async fn remote_trust(&self) -> Result<runner_core::remote::RemoteTrust, ClientError> {
+        self.invoke_protocol(|daemon| daemon.remote_trust()).await
+    }
+
+    pub async fn remote_computers(
+        &self,
+    ) -> Result<Vec<runner_core::remote::Computer>, ClientError> {
+        self.invoke_protocol(|daemon| daemon.remote_computers())
+            .await
+    }
+
+    pub async fn remote_overview(
+        &self,
+        computer: String,
+    ) -> Result<runner_core::companion::Overview, ClientError> {
+        self.invoke_protocol(move |daemon| daemon.remote_overview(computer).map(|o| o.0))
+            .await
+    }
+
+    pub async fn remote_request(
+        &self,
+        computer: String,
+        request: runner_core::companion::ClientMessage,
+    ) -> Result<runner_core::remote::RemoteResult, ClientError> {
+        self.invoke_protocol(move |daemon| daemon.remote_request(computer, request))
+            .await
+    }
+
+    pub async fn runtime_catalog(
+        &self,
+    ) -> Result<Vec<runner_core::protocol::RuntimeCatalogEntry>, ClientError> {
+        self.invoke_protocol(|daemon| daemon.runtime_catalog())
+            .await
+    }
+
     async fn invoke_checked_write(
         &self,
         request: runner_core::protocol::Request,
@@ -1192,6 +1231,7 @@ mod remote_tests {
         for name in [
             "remote_request",
             "remote_overview",
+            "remote_computers",
             "remote_follow",
             "remote_take_control",
             "remote_claim_control",

@@ -219,6 +219,51 @@ pub(super) trait Caller {
             message: "refused  session_send_key is not implemented for this caller".into(),
         })
     }
+    async fn remote_status(&self) -> Result<runner_core::remote::RemoteStatus, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "remote_status is not implemented for this caller".into(),
+        })
+    }
+    async fn remote_trust(&self) -> Result<runner_core::remote::RemoteTrust, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "remote_trust is not implemented for this caller".into(),
+        })
+    }
+    async fn remote_computers(&self) -> Result<Vec<runner_core::remote::Computer>, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "remote_computers is not implemented for this caller".into(),
+        })
+    }
+    async fn remote_overview(
+        &self,
+        _computer: &str,
+    ) -> Result<runner_core::companion::Overview, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "remote_overview is not implemented for this caller".into(),
+        })
+    }
+    async fn remote_request(
+        &self,
+        _computer: &str,
+        _request: runner_core::companion::ClientMessage,
+    ) -> Result<runner_core::remote::RemoteResult, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "remote_request is not implemented for this caller".into(),
+        })
+    }
+    async fn runtime_catalog(
+        &self,
+    ) -> Result<Vec<runner_core::protocol::RuntimeCatalogEntry>, CliError> {
+        Err(CliError {
+            code: 1,
+            message: "runtime_catalog is not implemented for this caller".into(),
+        })
+    }
 }
 
 pub(super) struct ClosedSubscription;
@@ -403,6 +448,45 @@ impl Caller for SocketClient {
             .map_err(CliError::from)?
             .map_err(CliError::from_session_write_op)
     }
+    async fn remote_status(&self) -> Result<runner_core::remote::RemoteStatus, CliError> {
+        SocketClient::remote_status(self)
+            .await
+            .map_err(CliError::from)
+    }
+    async fn remote_trust(&self) -> Result<runner_core::remote::RemoteTrust, CliError> {
+        SocketClient::remote_trust(self)
+            .await
+            .map_err(CliError::from)
+    }
+    async fn remote_computers(&self) -> Result<Vec<runner_core::remote::Computer>, CliError> {
+        SocketClient::remote_computers(self)
+            .await
+            .map_err(CliError::from)
+    }
+    async fn remote_overview(
+        &self,
+        computer: &str,
+    ) -> Result<runner_core::companion::Overview, CliError> {
+        SocketClient::remote_overview(self, computer.to_owned())
+            .await
+            .map_err(CliError::from)
+    }
+    async fn remote_request(
+        &self,
+        computer: &str,
+        request: runner_core::companion::ClientMessage,
+    ) -> Result<runner_core::remote::RemoteResult, CliError> {
+        SocketClient::remote_request(self, computer.to_owned(), request)
+            .await
+            .map_err(CliError::from)
+    }
+    async fn runtime_catalog(
+        &self,
+    ) -> Result<Vec<runner_core::protocol::RuntimeCatalogEntry>, CliError> {
+        SocketClient::runtime_catalog(self)
+            .await
+            .map_err(CliError::from)
+    }
 }
 
 pub(super) fn output_view(command: &Command) -> output::View {
@@ -411,6 +495,10 @@ pub(super) fn output_view(command: &Command) -> output::View {
     match command {
         Command::Remote { .. } | Command::Daemon { .. } | Command::Hook { .. } => View::Generic,
         Command::Status => View::Status,
+        Command::Node { command } => match command.as_ref().unwrap_or(&NodeCommand::List) {
+            NodeCommand::List => View::NodeList,
+            NodeCommand::Show { .. } => View::NodeShow,
+        },
         Command::Project { command } => match command {
             ProjectCommand::List => View::ProjectList,
             ProjectCommand::Show { .. }

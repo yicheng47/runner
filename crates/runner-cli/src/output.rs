@@ -8,6 +8,8 @@ const MAX_KEY_VALUE_WIDTH: usize = 96;
 pub enum View {
     Generic,
     Status,
+    NodeList,
+    NodeShow,
     ProjectList,
     Project,
     WorktreeCreate,
@@ -82,6 +84,10 @@ fn machine_lines(
                 .as_str()
                 .unwrap_or_default()
                 .to_owned()],
+            View::NodeShow => vec![response.value["node"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()],
             View::WorktreeCreate | View::WorktreeRemove => vec![response.value["path"]
                 .as_str()
                 .unwrap_or_default()
@@ -135,6 +141,8 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
     match view {
         View::Generic => render_generic(value),
         View::Status => render_status(value),
+        View::NodeList => render_node_list(value),
+        View::NodeShow => render_node_show(value),
         View::ProjectList => render_project_list(value),
         View::Project => render_project(value),
         View::WorktreeCreate => vec![text(value.get("path"))],
@@ -166,6 +174,234 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
         View::RoleChange(action) => vec![format!("{action} {}", cell(value.get("handle")))],
         View::Confirmation(action) => render_confirmation(action, value),
     }
+}
+
+fn short_node_route_label(route: &str) -> Option<&'static str> {
+    match route {
+        "lan" => Some("LAN"),
+        "tailscale" => Some("Tailscale"),
+        "relay" => Some("Relay"),
+        _ => None,
+    }
+}
+
+fn format_node_platform(node: &Value) -> String {
+    let platform = node
+        .get("platform")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let arch = node
+        .get("arch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (platform, arch) {
+        (Some(p), Some(a)) => format!("{p}/{a}"),
+        (Some(p), None) => p.to_owned(),
+        _ => "-".to_owned(),
+    }
+}
+
+fn format_node_status(node: &Value) -> &'static str {
+    if node
+        .get("turned_off")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "off"
+    } else if node.get("online").and_then(Value::as_bool).unwrap_or(false) {
+        "online"
+    } else {
+        "offline"
+    }
+}
+
+fn format_node_route(node: &Value) -> String {
+    if node
+        .get("current")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return "local".to_owned();
+    }
+    if node
+        .get("turned_off")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return "-".to_owned();
+    }
+    if let Some(active) = node
+        .get("active_route")
+        .and_then(Value::as_str)
+        .and_then(short_node_route_label)
+    {
+        if let Some(rtt) = node.get("active_rtt_ms").and_then(Value::as_u64) {
+            return format!("{active} · {rtt} ms");
+        }
+        return active.to_owned();
+    }
+    let available: Vec<&str> = node
+        .get("available_routes")
+        .and_then(Value::as_array)
+        .map(|routes| {
+            routes
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(short_node_route_label)
+                .collect()
+        })
+        .unwrap_or_default();
+    if available.is_empty() {
+        "-".to_owned()
+    } else {
+        available.join(" / ")
+    }
+}
+
+fn format_node_list_name(row: &Value) -> String {
+    let current = row.get("current").and_then(Value::as_bool).unwrap_or(false);
+    if !current {
+        return cell(row.get("name"));
+    }
+    const SUFFIX: &str = " (current)";
+    let max_name_width = MAX_TABLE_CELL_WIDTH.saturating_sub(SUFFIX.chars().count());
+    format!("{}{SUFFIX}", cell_width(row.get("name"), max_name_width))
+}
+
+fn render_node_list(value: &Value) -> Vec<String> {
+    let rows = array(value)
+        .iter()
+        .map(|row| {
+            vec![
+                format_node_list_name(row),
+                cell(row.get("id")),
+                format_node_platform(row),
+                format_node_status(row).to_owned(),
+                format_node_route(row),
+            ]
+        })
+        .collect();
+    table(&["NAME", "ID", "PLATFORM", "STATUS", "ROUTE"], rows)
+}
+
+fn render_node_show(value: &Value) -> Vec<String> {
+    let node = value.get("node").unwrap_or(&Value::Null);
+    let current = Value::String(
+        if node
+            .get("current")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "yes"
+        } else {
+            "no"
+        }
+        .to_owned(),
+    );
+    let platform = Value::String(format_node_platform(node));
+    let status = Value::String(format_node_status(node).to_owned());
+    let route = Value::String(format_node_route(node));
+
+    let mut lines = key_values(&[
+        ("NAME", node.get("name")),
+        ("ID", node.get("id")),
+        ("CURRENT", Some(&current)),
+        ("PLATFORM", Some(&platform)),
+        ("VERSION", node.get("runner_version")),
+        ("STATUS", Some(&status)),
+        ("ROUTE", Some(&route)),
+    ]);
+
+    let projects = array(value.get("projects").unwrap_or(&Value::Null))
+        .iter()
+        .map(|row| {
+            let path = project_path_value(row.get("path"));
+            vec![
+                cell(row.get("name")),
+                cell(row.get("id")),
+                cell(Some(&path)),
+            ]
+        })
+        .collect::<Vec<_>>();
+    if !projects.is_empty() {
+        lines.push(String::new());
+        lines.push("PROJECTS".to_owned());
+        lines.extend(table(&["NAME", "ID", "PATH"], projects));
+    }
+
+    let crews = array(value.get("crews").unwrap_or(&Value::Null))
+        .iter()
+        .map(|row| {
+            let slots = row
+                .get("slots")
+                .and_then(Value::as_array)
+                .map(|slots| {
+                    slots
+                        .iter()
+                        .map(|slot| text(slot.get("handle")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|slots| !slots.is_empty())
+                .unwrap_or_else(|| "-".to_owned());
+            vec![cell(row.get("name")), cell(row.get("id")), slots]
+        })
+        .collect::<Vec<_>>();
+    if !crews.is_empty() {
+        lines.push(String::new());
+        lines.push("CREWS".to_owned());
+        lines.extend(table(&["NAME", "ID", "SLOTS"], crews));
+    }
+
+    let roles = array(value.get("roles").unwrap_or(&Value::Null))
+        .iter()
+        .map(|row| {
+            vec![
+                cell(row.get("handle")),
+                cell(row.get("name")),
+                cell(row.get("runtime")),
+                cell(row.get("model")),
+                cell(row.get("effort")),
+            ]
+        })
+        .collect::<Vec<_>>();
+    if !roles.is_empty() {
+        lines.push(String::new());
+        lines.push("ROLES".to_owned());
+        lines.extend(table(
+            &["HANDLE", "NAME", "RUNTIME", "MODEL", "EFFORT"],
+            roles,
+        ));
+    }
+
+    let runtimes = array(value.get("runtimes").unwrap_or(&Value::Null))
+        .iter()
+        .map(|row| {
+            let available = if row
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "yes"
+            } else {
+                "no"
+            };
+            vec![
+                cell(row.get("name")),
+                available.to_owned(),
+                cell(row.get("default_model")),
+            ]
+        })
+        .collect::<Vec<_>>();
+    if !runtimes.is_empty() {
+        lines.push(String::new());
+        lines.push("RUNTIMES".to_owned());
+        lines.extend(table(&["NAME", "AVAILABLE", "DEFAULT MODEL"], runtimes));
+    }
+
+    lines
 }
 
 fn project_path_value(value: Option<&Value>) -> Value {
@@ -2336,5 +2572,141 @@ mod role_change_tests {
                 goal == Some("one\ntwo")
             );
         }
+    }
+
+    #[test]
+    fn node_list_and_show_render_human_json_and_quiet_formats() {
+        let nodes = serde_json::json!([
+            {
+                "id": "1111 2222 3333 4444 5555",
+                "name": "MacBook",
+                "current": true,
+                "online": true,
+                "turned_off": false,
+                "platform": "macos",
+                "arch": "arm64",
+                "runner_version": "0.22.2",
+                "active_route": null,
+                "active_rtt_ms": null,
+                "available_routes": []
+            },
+            {
+                "id": "a1b2 c3d4 e5f6 7890 abcd",
+                "name": "Mac Studio",
+                "current": false,
+                "online": true,
+                "turned_off": false,
+                "platform": "macos",
+                "arch": "arm64",
+                "runner_version": "0.22.2",
+                "active_route": "lan",
+                "active_rtt_ms": 2,
+                "available_routes": ["lan", "tailscale", "relay"]
+            },
+            {
+                "id": "dead beef 0000 1111 2222",
+                "name": "Linux Box",
+                "current": false,
+                "online": false,
+                "turned_off": true,
+                "platform": "linux",
+                "arch": "x86_64",
+                "runner_version": "0.22.2",
+                "active_route": null,
+                "active_rtt_ms": null,
+                "available_routes": ["tailscale"]
+            }
+        ]);
+        let list_lines = render_default(View::NodeList, &nodes);
+        assert!(list_lines[0].contains("NAME") && list_lines[0].contains("ROUTE"));
+        assert!(list_lines[1].contains("MacBook (current)"));
+        assert!(list_lines[1].contains("local"));
+        assert!(list_lines[2].contains("Mac Studio"));
+        assert!(list_lines[2].contains("LAN · 2 ms"));
+        assert!(list_lines[3].contains("off"));
+
+        let list_resp = ToolResponse {
+            raw_json: nodes.to_string(),
+            value: nodes,
+        };
+        assert_eq!(
+            machine_lines(&list_resp, false, true, View::NodeList).unwrap(),
+            vec![
+                "1111 2222 3333 4444 5555",
+                "a1b2 c3d4 e5f6 7890 abcd",
+                "dead beef 0000 1111 2222",
+            ]
+        );
+
+        let show = serde_json::json!({
+            "node": {
+                "id": "a1b2 c3d4 e5f6 7890 abcd",
+                "name": "Mac Studio",
+                "current": false,
+                "online": true,
+                "turned_off": false,
+                "platform": "macos",
+                "arch": "arm64",
+                "runner_version": "0.22.2",
+                "active_route": "tailscale",
+                "active_rtt_ms": 18,
+                "available_routes": ["tailscale"]
+            },
+            "projects": [{"id": "p1", "name": "Runner", "path": "/Users/me/runner"}],
+            "crews": [{"id": "c1", "name": "Duo", "slots": [{"handle": "coder", "role": "r1", "lead": true}]}],
+            "roles": [{"id": "r1", "handle": "coder", "name": "Coder", "runtime": "codex", "model": "gpt-5", "effort": "high", "speed": null}],
+            "runtimes": [{"name": "codex", "label": "Codex", "available": true, "default_model": "gpt-5", "default_effort": "high", "models": [], "efforts": [], "speeds": ["standard", "fast"]}],
+            "recent_folders": []
+        });
+        let show_lines = render_default(View::NodeShow, &show).join("\n");
+        assert!(show_lines.contains("NAME      Mac Studio"), "{show_lines}");
+        assert!(show_lines.contains("CURRENT   no"), "{show_lines}");
+        assert!(
+            show_lines.contains("ROUTE     Tailscale · 18 ms"),
+            "{show_lines}"
+        );
+        assert!(show_lines.contains("PROJECTS"), "{show_lines}");
+        assert!(show_lines.contains("CREWS"), "{show_lines}");
+        assert!(show_lines.contains("Duo   c1  coder"), "{show_lines}");
+        assert!(!show_lines.contains("coder (codex)"), "{show_lines}");
+        assert!(show_lines.contains("ROLES"), "{show_lines}");
+        assert!(show_lines.contains("RUNTIMES"), "{show_lines}");
+
+        let show_resp = ToolResponse {
+            raw_json: show.to_string(),
+            value: show,
+        };
+        assert_eq!(
+            machine_lines(&show_resp, false, true, View::NodeShow).unwrap(),
+            vec!["a1b2 c3d4 e5f6 7890 abcd"]
+        );
+    }
+
+    #[test]
+    fn node_list_preserves_current_suffix_for_long_hostnames() {
+        let long_name = "a-very-long-mac-studio-workstation-hostname-in-engineering-lab";
+        assert!(long_name.chars().count() > MAX_TABLE_CELL_WIDTH);
+        let nodes = serde_json::json!([
+            {
+                "id": "1111 2222 3333 4444 5555",
+                "name": long_name,
+                "current": true,
+                "online": true,
+                "turned_off": false,
+                "platform": "macos",
+                "arch": "arm64",
+                "runner_version": "0.22.2",
+                "active_route": null,
+                "active_rtt_ms": null,
+                "available_routes": []
+            }
+        ]);
+        let lines = render_default(View::NodeList, &nodes);
+        let name_col = lines[1].split("  ").next().unwrap();
+        assert!(
+            name_col.ends_with("… (current)"),
+            "expected truncated hostname keeping current suffix, got {name_col:?}"
+        );
+        assert_eq!(name_col.chars().count(), MAX_TABLE_CELL_WIDTH);
     }
 }

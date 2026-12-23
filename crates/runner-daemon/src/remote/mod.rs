@@ -507,6 +507,7 @@ struct Inbox {
     signal: Arc<liveness::Signal>,
     host_gate: Arc<HostSleepGate>,
     wake_released_rx: watch::Receiver<u64>,
+    test_host_name: Option<String>,
     #[cfg(test)]
     hooks: TestHooks,
 }
@@ -892,6 +893,26 @@ pub fn spawn(root: PathBuf, events: crate::events::EventChannel, isolated: bool)
     };
     spawn_with_store(root, store, events)
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn spawn_loopback_for_test(
+    root: PathBuf,
+    events: crate::events::EventChannel,
+    host_name: Option<String>,
+) -> RemoteHandle {
+    spawn_with_signal_and_options(
+        root,
+        Arc::new(store::MemoryStore::default()),
+        events,
+        Clock::default(),
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        host_name,
+        #[cfg(test)]
+        TestHooks::default(),
+    )
+}
 fn spawn_with_store(
     root: PathBuf,
     store: Arc<dyn SecretStore>,
@@ -933,6 +954,32 @@ fn spawn_with_signal(
     clock: Clock,
     http: transport::HttpClient,
     signal: Arc<liveness::Signal>,
+    #[cfg(test)] hooks: TestHooks,
+) -> RemoteHandle {
+    spawn_with_signal_and_options(
+        root,
+        store,
+        events,
+        clock,
+        http,
+        signal,
+        false,
+        None,
+        #[cfg(test)]
+        hooks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_with_signal_and_options(
+    root: PathBuf,
+    store: Arc<dyn SecretStore>,
+    events: crate::events::EventChannel,
+    clock: Clock,
+    http: transport::HttpClient,
+    signal: Arc<liveness::Signal>,
+    loopback_lan: bool,
+    test_host_name: Option<String>,
     #[cfg(test)] hooks: TestHooks,
 ) -> RemoteHandle {
     let (tx, rx) = mpsc::channel(16);
@@ -978,6 +1025,7 @@ fn spawn_with_signal(
             route_priority: initial_direct.route_priority.clone(),
         })
         .unwrap_or_else(|| RemoteStatus {
+            host_name: test_host_name.clone(),
             direct_port: initial_direct.direct_port,
             route_priority: initial_direct.route_priority.clone(),
             ..RemoteStatus::default()
@@ -996,8 +1044,7 @@ fn spawn_with_signal(
     let host_gate = HostSleepGate::new();
     let direct_sleep_gate = direct_listener::DirectSleepGate::new();
     let cancel = CancellationToken::new();
-    #[cfg(test)]
-    let (direct_listener_handle, direct_accepted_rx) = if hooks.tailscale_disconnected_override {
+    let (direct_listener_handle, direct_accepted_rx) = if loopback_lan {
         direct_listener::spawn_with_providers(
             direct_listener::ListenerTarget {
                 lan_enabled: false,
@@ -1008,12 +1055,47 @@ fn spawn_with_signal(
             wake_released_rx.clone(),
             direct_sleep_gate.clone(),
             cancel.clone(),
+            Arc::new(|| {
+                Ok(vec![direct_listener::InterfaceCandidate {
+                    interface: "lo0".into(),
+                    ipv4: std::net::Ipv4Addr::LOCALHOST,
+                }])
+            }),
             Arc::new(|| Ok(Vec::new())),
-            Arc::new(|| Ok(Vec::new())),
-            Arc::new(|| Box::pin(async { direct_listener::TailscaleCliProbe::Disconnected })),
+            Arc::new(|| Box::pin(async { direct_listener::TailscaleCliProbe::NotInstalled })),
         )
     } else {
-        direct_listener::spawn(
+        #[cfg(test)]
+        let pair = if hooks.tailscale_disconnected_override {
+            direct_listener::spawn_with_providers(
+                direct_listener::ListenerTarget {
+                    lan_enabled: false,
+                    tailscale_enabled: false,
+                    port: initial_direct.direct_port,
+                },
+                signal.clone(),
+                wake_released_rx.clone(),
+                direct_sleep_gate.clone(),
+                cancel.clone(),
+                Arc::new(|| Ok(Vec::new())),
+                Arc::new(|| Ok(Vec::new())),
+                Arc::new(|| Box::pin(async { direct_listener::TailscaleCliProbe::Disconnected })),
+            )
+        } else {
+            direct_listener::spawn(
+                direct_listener::ListenerTarget {
+                    lan_enabled: false,
+                    tailscale_enabled: false,
+                    port: initial_direct.direct_port,
+                },
+                signal.clone(),
+                wake_released_rx.clone(),
+                direct_sleep_gate.clone(),
+                cancel.clone(),
+            )
+        };
+        #[cfg(not(test))]
+        let pair = direct_listener::spawn(
             direct_listener::ListenerTarget {
                 lan_enabled: false,
                 tailscale_enabled: false,
@@ -1023,20 +1105,9 @@ fn spawn_with_signal(
             wake_released_rx.clone(),
             direct_sleep_gate.clone(),
             cancel.clone(),
-        )
+        );
+        pair
     };
-    #[cfg(not(test))]
-    let (direct_listener_handle, direct_accepted_rx) = direct_listener::spawn(
-        direct_listener::ListenerTarget {
-            lan_enabled: false,
-            tailscale_enabled: false,
-            port: initial_direct.direct_port,
-        },
-        signal.clone(),
-        wake_released_rx.clone(),
-        direct_sleep_gate.clone(),
-        cancel.clone(),
-    );
     #[cfg(test)]
     let handle_direct_listener = Some(direct_listener_handle.clone());
     let rx = Arc::new(Inbox {
@@ -1052,6 +1123,7 @@ fn spawn_with_signal(
         signal: signal.clone(),
         host_gate: host_gate.clone(),
         wake_released_rx: wake_released_rx.clone(),
+        test_host_name,
         #[cfg(test)]
         hooks: hooks.clone(),
     });
@@ -1595,6 +1667,12 @@ async fn run(
     machine.set_identity(identity);
     machine.trust = trust;
     machine.host = remote::HostInfo::current();
+    if let Some(name) = &inbox.test_host_name {
+        machine.host.hostname = name.clone();
+        if machine.status.host_name.is_none() {
+            machine.status.host_name = Some(name.clone());
+        }
+    }
     machine.status.direct_port = direct_config.direct_port;
     machine.status.route_priority = direct_config.route_priority.clone();
     inbox

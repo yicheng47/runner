@@ -5433,3 +5433,171 @@ async fn bus_context_isolation_and_legacy_call_guards_enforce_mission_boundaries
         );
     }
 }
+
+#[tokio::test]
+async fn node_flag_parsing_sanitization_guardrails_and_local_passthrough() {
+    // Global `--node` parses identically before and after subcommands.
+    for argv in [
+        vec!["runner", "--node", "studio", "mission", "list"],
+        vec!["runner", "mission", "--node", "studio", "list"],
+        vec!["runner", "mission", "list", "--node", "studio"],
+        vec!["runner", "--node=studio", "mission", "list"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        assert_eq!(cli.node.as_deref(), Some("studio"), "{argv:?}");
+        validate_remote(&cli, &BusContext::OffBus).unwrap();
+    }
+
+    // `runner node`, `runner nodes`, `runner node list`, `runner node show <node>` parse cleanly.
+    for argv in [
+        vec!["runner", "node"],
+        vec!["runner", "nodes"],
+        vec!["runner", "node", "list"],
+        vec!["runner", "nodes", "show", "local"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        validate_remote(&cli, &BusContext::OffBus).unwrap();
+    }
+
+    // `write_subcommand_invocation` skips `--node <VAL>` and `--node=<VAL>` without leaking secrets.
+    for argv in [
+        vec![
+            "runner",
+            "--node",
+            "studio",
+            "session",
+            "send",
+            "s1",
+            "--super-secret-flag",
+        ],
+        vec![
+            "runner",
+            "--node=studio",
+            "session",
+            "send",
+            "s1",
+            "--super-secret-flag",
+        ],
+        vec![
+            "runner",
+            "session",
+            "--node",
+            "studio",
+            "send-key",
+            "s1",
+            "--super-secret-flag",
+        ],
+    ] {
+        let os_args: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = parse_cli_with_writers(&os_args, &mut stdout, &mut stderr).unwrap_err();
+        assert_eq!(code, 2, "{argv:?}");
+        let err_text = String::from_utf8(stderr).unwrap();
+        assert!(
+            !err_text.contains("super-secret-flag"),
+            "{argv:?}: {err_text}"
+        );
+    }
+
+    // Blank `--node` and `--node` on unsupported commands (including remote/hook/help/node) exit 2.
+    for argv in [
+        vec!["runner", "--node", "  ", "mission", "list"],
+        vec!["runner", "--node", "studio", "node", "list"],
+        vec!["runner", "--node", "studio", "remote", "status"],
+        vec!["runner", "--node", "studio", "help"],
+        vec!["runner", "--node", "studio", "status"],
+        vec!["runner", "--node", "studio", "role", "list"],
+        vec!["runner", "--node", "studio", "crew", "list"],
+        vec!["runner", "--node", "studio", "project", "list"],
+        vec!["runner", "--node", "studio", "worktree", "list"],
+        vec!["runner", "--node", "studio", "daemon", "status"],
+        vec!["runner", "--node", "studio", "call", "role_list"],
+        vec!["runner", "--node", "studio", "session", "list"],
+        vec!["runner", "--node", "studio", "session", "capture", "01S1"],
+        vec![
+            "runner",
+            "--node",
+            "studio",
+            "msg",
+            "post",
+            "--mission",
+            "m1",
+            "hi",
+        ],
+        vec![
+            "runner",
+            "--node",
+            "studio",
+            "ask",
+            "--mission",
+            "m1",
+            "--as",
+            "coder",
+            "ok?",
+        ],
+        vec!["runner", "--node", "studio", "mission", "wait", "m1"],
+        vec!["runner", "--node", "studio", "mission", "feed", "m1"],
+        vec![
+            "runner", "--node", "studio", "mission", "answer", "m1", "q1", "yes",
+        ],
+        vec!["runner", "--node", "studio", "mission", "unarchive", "m1"],
+        vec![
+            "runner", "--node", "studio", "mission", "rename", "m1", "New",
+        ],
+        vec!["runner", "--node", "studio", "mission", "pin", "m1"],
+        vec!["runner", "--node", "studio", "mission", "unpin", "m1"],
+        vec![
+            "runner", "--node", "studio", "mission", "move", "m1", "--unfile",
+        ],
+        vec![
+            "runner", "--node", "studio", "mission", "link", "m1", "--chat", "s1",
+        ],
+        vec!["runner", "--node", "studio", "mission", "unlink", "m1"],
+        vec![
+            "runner",
+            "--node",
+            "studio",
+            "mission",
+            "dismiss-question",
+            "m1",
+            "q1",
+        ],
+        vec![
+            "runner",
+            "--node",
+            "studio",
+            "mission",
+            "reopen-question",
+            "m1",
+            "q1",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        let err = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+        assert_eq!(err.code, 2, "{argv:?}: {err:?}");
+    }
+
+    // Inside a mission, `--node <remote>` is refused with exit 2 while `--node local` passes through.
+    let mission_ctx = BusContext::Mission(MissionEnv {
+        crew_id: Some("crew-1".into()),
+        mission_id: "01M00000000000000000000000".into(),
+        handle: "coder".into(),
+        event_log: PathBuf::from("/tmp/events.ndjson"),
+    });
+    let remote_in_mission =
+        Cli::try_parse_from(["runner", "--node", "studio", "mission", "list"]).unwrap();
+    let err = validate_remote(&remote_in_mission, &mission_ctx).unwrap_err();
+    assert_eq!(err.code, 2);
+
+    let local_in_mission =
+        Cli::try_parse_from(["runner", "--node", "local", "mission", "show"]).unwrap();
+    validate_remote(&local_in_mission, &mission_ctx).unwrap();
+    let client = RecordingClient::default();
+    run_connected(&client, &local_in_mission, &mission_ctx, None)
+        .await
+        .unwrap();
+    let calls = client.calls.into_inner().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "mission_status");
+}

@@ -104,6 +104,7 @@ pub const FEATURES: &[&str] = &[
     "deleteProject",
     "keepProjectMembers",
     "startMission",
+    CREWLESS_MISSION_START_FEATURE,
     "stopMission",
     "resumeMission",
     "linkMission",

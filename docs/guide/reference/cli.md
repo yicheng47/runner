@@ -24,6 +24,9 @@ Every public `runner` command and option below comes from the CLI shipped with t
 - [runner daemon status](#runner-daemon-status)
 - [runner daemon stop](#runner-daemon-stop)
 - [runner status](#runner-status)
+- [runner node](#runner-node)
+- [runner node list](#runner-node-list)
+- [runner node show](#runner-node-show)
 - [runner project](#runner-project)
 - [runner project list](#runner-project-list)
 - [runner project show](#runner-project-show)
@@ -108,11 +111,12 @@ USAGE
   runner status
   runner daemon status|stop
   runner remote computers|pair|forget|overview|login|logout|status|pin|devices|revoke|reset-identity
+  runner node [list|show]                                            (alias: runner nodes)
   runner project list|show|create|update|rename|delete
   runner worktree create|list|remove
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
-  runner mission list|show|start|add-role|remove-role|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
+  runner [--node <node>] mission list|show|start|add-role|remove-role|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
   runner session start|list|show|capture|send|send-key|stop|resume|restart|archive|unarchive|rename|pin|unpin|fork
   runner msg post|read
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
@@ -120,9 +124,10 @@ USAGE
   runner ask <question> --replaces <id> --reason <text>
   runner call <tool> [<json>]
 
-OUTPUT
-  --json   print the JSON result
-  -q       print only result ids
+OUTPUT AND TARGETING
+  --json         print the JSON result
+  -q             print only result ids
+  --node <node>  target a paired remote node (or `local`) on supported mission commands
 
 CONTEXT
   Inside a mission, msg post/read and ask apply only to the caller's own mission
@@ -138,6 +143,7 @@ runner — version-matched guide for agents
 
 DISCOVER
   runner status
+  runner node --help
   runner project --help
   runner worktree --help
   runner role --help
@@ -295,6 +301,31 @@ IDENTITY
   Outside a mission, --as <handle> names a roster slot and is refused if that handle is not in the roster.
   Outside a mission with no --as, the caller is the person at the app.
   Do not use --as to speak as another agent's slot; it exists for a slot you hold.
+
+REMOTE NODES
+  Discover this computer and paired remote computers with:
+    runner node list       (aliases: runner nodes, runner node)
+    runner node show <node>
+  runner node list always shows the current computer first (`(current)` / `"current": true`),
+  followed by paired remote computers sorted online-first. Unpaired computers stay hidden until
+  paired in Settings -> Remote access. runner node show <node> prints that node's projects,
+  crews, roles, and runtimes in one call.
+  Target a paired remote node (or `local` / the current computer) by exact fingerprint, exact
+  name, or unique hex prefix with global `--node <node>`:
+    runner --node <node> mission list [--crew <id-or-name>]
+    runner --node <node> mission show <mission>
+    runner --node <node> mission start --title <title> [--crew <id-or-name>]
+      [--goal <text> | --goal-file <path|->] [--project <id-or-name>]
+      [--cwd <remote-path>] [--worktree <branch> [--base <ref>]]
+    runner --node <node> mission add-role <mission> <role>
+      [--handle <h>] [--runtime <rt>] [--model <m>] [--effort <e>]
+      [--speed <inherit|standard|fast>] [--task <text> | --task-file <path|->]
+    runner --node <node> mission remove-role <mission> <handle>
+    runner --node <node> mission stop|resume|archive <mission>
+  Remote `mission start` requires `--project` or `--cwd` and never inherits your local working
+  directory (`--cwd` is passed verbatim to the remote host).
+  Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is
+  refused with exit 2.
 ```
 
 ## runner
@@ -308,6 +339,7 @@ Commands:
   remote    Connect this computer to your remote access account
   daemon    Inspect or stop the local daemon
   status    Check whether Runner is running
+  node      List accessible nodes or inspect a node's projects, crews, roles, and runtimes [aliases: nodes]
   project   Manage projects
   worktree  Manage git worktrees
   role      Manage reusable agent roles
@@ -320,10 +352,11 @@ Commands:
   help      Print the command reference
 
 Options:
-      --json     Print the tool result as exact JSON
-  -q             Print only result IDs
-  -h, --help     Print help
-  -V, --version  Print version
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
+  -V, --version      Print version
 ```
 
 ## runner remote
@@ -347,9 +380,10 @@ Commands:
   reset-identity  Disconnect, unpair every device and create a new identity (interactive terminal required)
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote computers
@@ -360,9 +394,10 @@ List paired and account computers, their pairing status, and routes
 Usage: runner remote computers [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote pair
@@ -376,9 +411,10 @@ Arguments:
   [LINK]  Pairing link from another computer (`runner://pair?...`). Omit to open a pairing window on this computer
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote forget
@@ -392,9 +428,10 @@ Arguments:
   <COMPUTER>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote overview
@@ -408,9 +445,10 @@ Arguments:
   <COMPUTER>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote login
@@ -424,6 +462,7 @@ Options:
       --json             Print the tool result as exact JSON
       --server <SERVER>
   -q                     Print only result IDs
+      --node <NODE>      Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help             Print help
 ```
 
@@ -435,9 +474,10 @@ Disconnect this computer and delete its enrollment credential
 Usage: runner remote logout [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote status
@@ -448,9 +488,10 @@ Show remote access status, direct listeners (LAN and Tailscale), and route prior
 Usage: runner remote status [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote pin
@@ -461,9 +502,10 @@ Set or change the 6-digit relay pairing PIN (interactive terminal required)
 Usage: runner remote pin [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote devices
@@ -474,9 +516,10 @@ List devices paired with this computer and their active route
 Usage: runner remote devices [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote revoke
@@ -490,9 +533,10 @@ Arguments:
   <FINGERPRINT>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner remote reset-identity
@@ -503,9 +547,10 @@ Disconnect, unpair every device and create a new identity (interactive terminal 
 Usage: runner remote reset-identity [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner daemon
@@ -520,9 +565,10 @@ Commands:
   stop
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner daemon status
@@ -531,9 +577,10 @@ Options:
 Usage: runner daemon status [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner daemon stop
@@ -542,9 +589,10 @@ Options:
 Usage: runner daemon stop [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner status
@@ -555,9 +603,59 @@ Check whether Runner is running
 Usage: runner status [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
+```
+
+## runner node
+
+```text
+List accessible nodes or inspect a node's projects, crews, roles, and runtimes
+
+Usage: runner node [OPTIONS] [COMMAND]
+
+Commands:
+  list  List the current computer and paired remote computers
+  show  Show one node and its projects, crews, roles, and runtimes
+
+Options:
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
+```
+
+## runner node list
+
+```text
+List the current computer and paired remote computers
+
+Usage: runner node list [OPTIONS]
+
+Options:
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
+```
+
+## runner node show
+
+```text
+Show one node and its projects, crews, roles, and runtimes
+
+Usage: runner node show [OPTIONS] <NODE>
+
+Arguments:
+  <NODE>  Node name, fingerprint, unique hex prefix, or `local`
+
+Options:
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner project
@@ -576,9 +674,10 @@ Commands:
   delete  Delete a project, archiving its members or moving them to Recents
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner project list
@@ -589,9 +688,10 @@ List projects
 Usage: runner project list [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner project show
@@ -605,9 +705,10 @@ Arguments:
   <PROJECT>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner project create
@@ -624,6 +725,7 @@ Options:
       --json         Print the tool result as exact JSON
       --path <PATH>  Optional default directory for the project
   -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help         Print help
 ```
 
@@ -643,6 +745,7 @@ Options:
       --path <PATH>  Set or change the project's default directory
   -q                 Print only result IDs
       --clear-path   Remove the project's default directory
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help         Print help
 ```
 
@@ -658,9 +761,10 @@ Arguments:
   <NAME>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner project delete
@@ -678,6 +782,7 @@ Options:
       --keep-members  Move member tabs and missions to Recents without stopping them
       --force         Allow deletion when the project has running members
   -q                  Print only result IDs
+      --node <NODE>   Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help          Print help
 ```
 
@@ -694,9 +799,10 @@ Commands:
   remove  Remove a linked git worktree under .worktrees/
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner worktree create
@@ -715,6 +821,7 @@ Options:
       --cwd <CWD>          Directory inside the repository; defaults to the current directory
   -q                       Print only result IDs
       --base <BASE>        Base ref for a new branch; defaults to origin/HEAD or the main checkout's HEAD
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help               Print help
 ```
 
@@ -730,6 +837,7 @@ Options:
       --project <PROJECT>  Project ID or exact name whose repository to inspect
       --cwd <CWD>          Directory inside the repository; defaults to the current directory
   -q                       Print only result IDs
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help               Print help
 ```
 
@@ -748,6 +856,7 @@ Options:
       --project <PROJECT>  Project ID or exact name whose repository holds the worktree
       --cwd <CWD>          Directory inside the repository; defaults to the current directory
   -q                       Print only result IDs
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help               Print help
 ```
 
@@ -768,9 +877,10 @@ Commands:
   import  Import a standalone `.role.toml` template offline
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner role list
@@ -781,9 +891,10 @@ List reusable roles
 Usage: runner role list [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner role show
@@ -797,9 +908,10 @@ Arguments:
   <HANDLE>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner role create
@@ -818,6 +930,7 @@ Options:
   -q                               Print only result IDs
       --runtime <RUNTIME>          Agent runtime registry name
       --model <MODEL>              Model override; pass an empty value to clear it
+      --node <NODE>                Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --effort <EFFORT>            Reasoning effort; pass an empty value to clear it
       --speed <SPEED>              Codex Speed: inherit, standard, or fast [possible values: inherit, standard, fast]
       --permission <PERMISSION>    Permission mode: default, accept_edits, auto, or bypass
@@ -844,6 +957,7 @@ Options:
   -q                               Print only result IDs
       --runtime <RUNTIME>          Agent runtime registry name
       --model <MODEL>              Model override; pass an empty value to clear it
+      --node <NODE>                Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --effort <EFFORT>            Reasoning effort; pass an empty value to clear it
       --speed <SPEED>              Codex Speed: inherit, standard, or fast [possible values: inherit, standard, fast]
       --permission <PERMISSION>    Permission mode: default, accept_edits, auto, or bypass
@@ -865,9 +979,10 @@ Arguments:
   <HANDLE>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner role export
@@ -884,6 +999,7 @@ Options:
       --json             Print the tool result as exact JSON
   -o, --output <OUTPUT>  Write the template atomically to this file instead of stdout
   -q                     Print only result IDs
+      --node <NODE>      Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help             Print help
 ```
 
@@ -903,6 +1019,7 @@ Options:
   -q                       Print only result IDs
       --runtime <RUNTIME>  Replace the template runtime; resets model, effort, and speed when changed
       --dry-run            Print the import plan without creating anything
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help               Print help
 ```
 
@@ -927,9 +1044,10 @@ Commands:
   import  Import a `.crew.toml` template offline, creating all roles fresh
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner crew list
@@ -940,9 +1058,10 @@ List crews
 Usage: runner crew list [OPTIONS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner crew show
@@ -956,9 +1075,10 @@ Arguments:
   <CREW>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner crew create
@@ -972,10 +1092,16 @@ Arguments:
   <NAME>
 
 Options:
-      --conventions-file <CONVENTIONS_FILE>  Read crew conventions from a file, or - for stdin
-      --json                                 Print the tool result as exact JSON
-  -q                                         Print only result IDs
-  -h, --help                                 Print help
+      --conventions-file <CONVENTIONS_FILE>
+          Read crew conventions from a file, or - for stdin
+      --json
+          Print the tool result as exact JSON
+  -q
+          Print only result IDs
+      --node <NODE>
+          Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help
+          Print help
 ```
 
 ## runner crew update
@@ -989,11 +1115,18 @@ Arguments:
   <CREW>
 
 Options:
-      --json                                 Print the tool result as exact JSON
-      --name <NAME>                          New crew name
-      --conventions-file <CONVENTIONS_FILE>  Read crew conventions from a file, or - for stdin
-  -q                                         Print only result IDs
-  -h, --help                                 Print help
+      --json
+          Print the tool result as exact JSON
+      --name <NAME>
+          New crew name
+      --conventions-file <CONVENTIONS_FILE>
+          Read crew conventions from a file, or - for stdin
+  -q
+          Print only result IDs
+      --node <NODE>
+          Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help
+          Print help
 ```
 
 ## runner crew delete
@@ -1007,9 +1140,10 @@ Arguments:
   <CREW>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner crew add
@@ -1029,6 +1163,7 @@ Options:
   -q                       Print only result IDs
       --runtime <RUNTIME>  Override the role runtime for this slot
       --model <MODEL>      Override the role model for this slot
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --effort <EFFORT>    Override the role effort for this slot
       --speed <SPEED>      Codex Speed override: inherit, standard, or fast [possible values: inherit, standard, fast]
   -h, --help               Print help
@@ -1051,6 +1186,7 @@ Options:
   -q                       Print only result IDs
       --runtime <RUNTIME>  Override the runtime; pass an empty value to inherit
       --model <MODEL>      Override the model; pass an empty value to inherit
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --effort <EFFORT>    Override the effort; pass an empty value to inherit
       --speed <SPEED>      Codex Speed override: inherit, standard, or fast [possible values: inherit, standard, fast]
   -h, --help               Print help
@@ -1068,9 +1204,10 @@ Arguments:
   <HANDLE>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner crew order
@@ -1085,9 +1222,10 @@ Arguments:
   <HANDLES>...
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner crew export
@@ -1104,6 +1242,7 @@ Options:
       --json             Print the tool result as exact JSON
   -o, --output <OUTPUT>  Write the template atomically to this file instead of stdout
   -q                     Print only result IDs
+      --node <NODE>      Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help             Print help
 ```
 
@@ -1123,6 +1262,7 @@ Options:
       --map-runtime <FROM=TO>  Map a runtime (<from>=<to>); repeat as needed
   -q                           Print only result IDs
       --dry-run                Print the import plan without creating anything
+      --node <NODE>            Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help                   Print help
 ```
 
@@ -1156,9 +1296,10 @@ Commands:
   answer            Answer a pending person question
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission list
@@ -1173,6 +1314,7 @@ Options:
       --json         Print the tool result as exact JSON
       --linked-here  List the missions linked to this chat
   -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help         Print help
 ```
 
@@ -1187,9 +1329,10 @@ Arguments:
   [MISSION]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission start
@@ -1205,6 +1348,7 @@ Options:
       --goal <GOAL>            Mission goal text
   -q                           Print only result IDs
       --goal-file <GOAL_FILE>  Read the mission goal from a file, or - for stdin
+      --node <NODE>            Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --title <TITLE>          Mission title
       --project <PROJECT>      Project ID or exact name to file the mission under
       --cwd <CWD>              Mission directory; defaults to --project's directory or the current directory
@@ -1244,6 +1388,9 @@ Options:
       --model <MODEL>
 
 
+      --node <NODE>
+          Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+
       --effort <EFFORT>
 
 
@@ -1279,9 +1426,10 @@ Arguments:
   <HANDLE>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission stop
@@ -1295,9 +1443,10 @@ Arguments:
   [MISSION]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission resume
@@ -1311,9 +1460,10 @@ Arguments:
   [MISSION]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission archive
@@ -1327,9 +1477,10 @@ Arguments:
   [MISSION]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission unarchive
@@ -1343,9 +1494,10 @@ Arguments:
   [MISSION]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission rename
@@ -1360,9 +1512,10 @@ Arguments:
   <TITLE>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission pin
@@ -1376,9 +1529,10 @@ Arguments:
   [MISSION]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission unpin
@@ -1392,9 +1546,10 @@ Arguments:
   [MISSION]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission move
@@ -1412,6 +1567,7 @@ Options:
       --project <PROJECT>  Destination project ID or exact name
   -q                       Print only result IDs
       --unfile             Remove the mission from its project
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help               Print help
 ```
 
@@ -1430,6 +1586,7 @@ Options:
       --json         Print the tool result as exact JSON
       --no-report    Link without typing reports into the chat
   -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help         Print help
 ```
 
@@ -1444,9 +1601,10 @@ Arguments:
   <MISSION>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission feed
@@ -1478,6 +1636,9 @@ Options:
       --limit <LIMIT>
           Maximum events to return
 
+      --node <NODE>
+          Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+
       --oldest-first
           Ask the backend for chronological order
 
@@ -1508,6 +1669,7 @@ Options:
       --json                Print the tool result as exact JSON
       --timeout <DURATION>  Maximum duration to wait (for example 30s, 5m, 1h30m, 500ms)
   -q                        Print only result IDs
+      --node <NODE>         Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help                Print help
 ```
 
@@ -1523,9 +1685,10 @@ Arguments:
   <QUESTION_ID>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission reopen-question
@@ -1540,9 +1703,10 @@ Arguments:
   <QUESTION_ID>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner mission answer
@@ -1562,6 +1726,7 @@ Options:
       --note <NOTE>            A condition the choice does not carry, delivered with the answer
       --note-file <NOTE_FILE>  Read the note from a file, or from stdin with `-`
   -q                           Print only result IDs
+      --node <NODE>            Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help                   Print help
 ```
 
@@ -1590,9 +1755,10 @@ Commands:
   fork       Fork an unarchived forkable direct chat into a new tab
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner session start
@@ -1621,6 +1787,9 @@ Options:
 
       --model <MODEL>
           Model override (agent chats only)
+
+      --node <NODE>
+          Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
 
       --effort <EFFORT>
           Reasoning effort override (agent chats only)
@@ -1671,6 +1840,7 @@ Options:
       --live                    Show only sessions with a live process
       --kind <KIND>             Filter by session kind: chat, member, or shell [possible values: chat, member, shell]
   -q                            Print only result IDs
+      --node <NODE>             Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --project <ID_OR_NAME>    Filter by project ID or exact project name
       --mission <ID_OR_PREFIX>  Filter by mission ID or unique nonempty prefix
       --tab <TAB_ID>            Filter by saved tab ID, or `here` for the calling chat's tab
@@ -1690,9 +1860,10 @@ Arguments:
   [SESSION]  Session ID or unique prefix; defaults to this session
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner session capture
@@ -1711,6 +1882,7 @@ Options:
       --lines <ROWS>     Keep only the last N physical rows of the selected range (must be greater than zero)
   -q                     Print only result IDs
       --format <FORMAT>  Output format (redirect `vt` to a file or prepared consumer) [default: plain] [possible values: plain, vt, html]
+      --node <NODE>      Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --trim             Strip trailing spaces on populated rows
       --unwrap           Join soft-wrapped lines inside the captured range
   -h, --help             Print help
@@ -1730,11 +1902,12 @@ Arguments:
   [TEXT]     UTF-8 text to paste (use `--` before text starting with `-`; conflicts with `--stdin`)
 
 Options:
-      --json   Print the tool result as exact JSON
-      --stdin  Read input through EOF from stdin instead of a positional argument
-  -q           Print only result IDs
-      --raw    Send exact bytes from stdin without UTF-8 validation or bracketed-paste framing (requires `--stdin`)
-  -h, --help   Print help
+      --json         Print the tool result as exact JSON
+      --stdin        Read input through EOF from stdin instead of a positional argument
+  -q                 Print only result IDs
+      --raw          Send exact bytes from stdin without UTF-8 validation or bracketed-paste framing (requires `--stdin`)
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 
 Examples:
   runner session send <session> "Read the last error"
@@ -1757,9 +1930,10 @@ Arguments:
   <KEY>      Logical key chord (for example Enter, Shift+Enter, Up, Ctrl+C)
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 
 Supported keys (case-insensitive): Enter, Escape, Tab, Backspace, Delete, Insert, Up, Down, Left, Right, Home, End, PageUp, PageDown, F1-F12, and modified ASCII letters (for example Ctrl+C, Alt+B, Shift+A, Ctrl+Shift+C).
 Modifiers: Ctrl, Alt, Shift joined with `+` in any order with no duplicates.
@@ -1783,9 +1957,10 @@ Arguments:
   <SESSION>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner session resume
@@ -1799,9 +1974,10 @@ Arguments:
   <SESSION>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner session restart
@@ -1815,9 +1991,10 @@ Arguments:
   <SESSION>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner session archive
@@ -1834,6 +2011,7 @@ Options:
       --json           Print the tool result as exact JSON
       --with-missions  Stop and archive unarchived missions linked to this chat too
   -q                   Print only result IDs
+      --node <NODE>    Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help           Print help
 ```
 
@@ -1848,9 +2026,10 @@ Arguments:
   <SESSION>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner session rename
@@ -1865,9 +2044,10 @@ Arguments:
   <TITLE>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner session pin
@@ -1881,9 +2061,10 @@ Arguments:
   <SESSION>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner session unpin
@@ -1897,9 +2078,10 @@ Arguments:
   <SESSION>
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner session fork
@@ -1916,6 +2098,7 @@ Options:
       --json           Print the tool result as exact JSON
       --title <TITLE>  Optional title for the forked chat
   -q                   Print only result IDs
+      --node <NODE>    Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help           Print help
 ```
 
@@ -1931,9 +2114,10 @@ Commands:
   read  Read new inbox messages; --all shows crew history since joining
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner msg post
@@ -1951,6 +2135,7 @@ Options:
       --json               Print the tool result as exact JSON
       --file <PATH>        Link a local file or save a supported image. Repeat to add more.
   -q                       Print only result IDs
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --to <TO>            Address a roster handle; repeat for several recipients
       --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
       --as <FROM>          Attribute the message to this roster handle
@@ -1970,6 +2155,7 @@ Options:
   -q                       Print only result IDs
       --since <SINCE>      Return messages after this event ID without marking them read
       --from <FROM>        Filter by sender handle without marking messages read
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --mission <MISSION>  Mission reference; only the caller's mission is supported
   -h, --help               Print help
 ```
@@ -1990,6 +2176,7 @@ Options:
       --choices <CHOICES>  Comma-separated choices for the person
   -q                       Print only result IDs
       --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
+      --node <NODE>        Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
       --withdraw <ID>      Withdraw your own pending question
       --replaces <ID>      Replace your own pending question with this one
       --reason <REASON>    Why the earlier question no longer applies
@@ -2009,9 +2196,10 @@ Arguments:
   [ARGUMENTS]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```
 
 ## runner help
@@ -2025,7 +2213,8 @@ Arguments:
   [TOPIC]
 
 Options:
-      --json  Print the tool result as exact JSON
-  -q          Print only result IDs
-  -h, --help  Print help
+      --json         Print the tool result as exact JSON
+  -q                 Print only result IDs
+      --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help         Print help
 ```

@@ -6,6 +6,8 @@ A plan is written on its feature's branch and lands in the pull request with the
 
 ## Active
 
+[Discover nodes and operate remote missions from the CLI](1537-remote-cli.md) ([#1537](https://github.com/yicheng47/runner/issues/1537)): Slice 1 (`runner node list|show`, global `--node`, crewless companion `StartMission`, and remote mission launch/lifecycle); follow-ups tracked in [#1806](https://github.com/yicheng47/runner/issues/1806), [#1807](https://github.com/yicheng47/runner/issues/1807), and [#1808](https://github.com/yicheng47/runner/issues/1808).
+
 [Terminal round trips](818-terminal-round-trips.md) ([#818](https://github.com/yicheng47/runner/issues/818)) covers the cross-platform socket benchmark and event-driven metadata in PR A, followed by typed input and conditional worker changes in PR B.
 
 [Remote control's 0.22 program](remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)): terminal resume, direct connections over Tailscale, instant typing, remote polish and SSH hosts, in that order. Its [plan](remote-control/plan.md) has each step's detail.

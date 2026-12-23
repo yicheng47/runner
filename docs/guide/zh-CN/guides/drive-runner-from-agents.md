@@ -122,6 +122,30 @@ runner mission add-role <returned-mission-id> reviewer --task "Review the coder'
 
 在 Runner 聊天中启动且未通过 `--project` 指定其他项目时，空任务默认同样关联到该聊天。添加和移除角色属于操作者权限，任务内成员不能增减队友。
 
+## 操作已配对的远程节点
+
+使用 `runner node list`（别名 `runner nodes`，始终将本机排在首位并标记为 `(current)`）发现本机与已配对的远程电脑，并用 `runner node show <node>` 一次性查看目标节点的项目、小队、角色与运行时：
+
+```sh
+runner node list
+runner node show "Mac Studio" --json
+```
+
+通过全局 `--node <node>` 标志（可放在子命令前后）按完整指纹、精确名称或唯一十六进制前缀指定已配对远程节点（或 `local` / 本机名称），执行远程 `mission list`、`show`、`start`、`add-role`、`remove-role`、`stop`、`resume` 与 `archive`：
+
+```sh
+mission=$(runner --node "Mac Studio" mission start --crew "Pair coding" --project "My app" --title "Build release" --goal-file brief.md -q)
+runner --node "Mac Studio" mission list --json
+runner --node "Mac Studio" mission show "$mission"
+runner --node "Mac Studio" mission add-role "$mission" reviewer --task "Review the changes."
+runner --node "Mac Studio" mission remove-role "$mission" reviewer
+runner --node "Mac Studio" mission stop "$mission"
+runner --node "Mac Studio" mission resume "$mission"
+runner --node "Mac Studio" mission archive "$mission"
+```
+
+远程启动任务必须指定 `--project` 或 `--cwd`，绝不会继承本机当前工作目录（`--cwd` 会原样传给远程主机）；在支持该功能的主机上省略 `--crew` 可启动空任务，配合 `--worktree <branch> [--base <ref>]` 可在远程主机上创建或复用工作树。未配对的电脑在通过设置或 `runner remote pair` 配对前不会出现在节点列表中。在任务成员会话内部，使用 `--node` 指向远程节点或运行 `runner node show <remote>` 会以退出码 `2` 被拒绝。
+
 ## 查找并抓取活动会话
 
 通过 CLI 启动、列出、查看并抓取本机实时会话（直接聊天、Shell 与任务成员）：

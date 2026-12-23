@@ -122,6 +122,30 @@ runner mission add-role <returned-mission-id> reviewer --task "Review the coder'
 
 Started from a Runner chat without targeting another project via `--project`, the mission links to that chat by default. Adding and removing roles is an operator action—mission members cannot add or remove teammates.
 
+## Operate paired remote nodes
+
+Discover this computer and any paired remote computers with `runner node list` (alias `runner nodes`, always showing the current computer first as `(current)`), then inspect a node's projects, crews, roles, and runtimes in one call with `runner node show <node>`:
+
+```sh
+runner node list
+runner node show "Mac Studio" --json
+```
+
+Target a paired remote node—or `local` / the current computer—by exact fingerprint, exact name, or unique hex prefix using the global `--node <node>` flag (accepted before or after subcommands) on `mission list`, `show`, `start`, `add-role`, `remove-role`, `stop`, `resume`, and `archive`:
+
+```sh
+mission=$(runner --node "Mac Studio" mission start --crew "Pair coding" --project "My app" --title "Build release" --goal-file brief.md -q)
+runner --node "Mac Studio" mission list --json
+runner --node "Mac Studio" mission show "$mission"
+runner --node "Mac Studio" mission add-role "$mission" reviewer --task "Review the changes."
+runner --node "Mac Studio" mission remove-role "$mission" reviewer
+runner --node "Mac Studio" mission stop "$mission"
+runner --node "Mac Studio" mission resume "$mission"
+runner --node "Mac Studio" mission archive "$mission"
+```
+
+Remote mission starts require `--project` or `--cwd` and never inherit your local working directory (`--cwd` is sent verbatim to the remote host); omitting `--crew` starts a crewless remote mission when the host supports it, and `--worktree <branch> [--base <ref>]` creates or reuses a worktree on the remote host. Unpaired computers stay hidden until paired through Settings or `runner remote pair`. Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is refused with exit `2`.
+
 ## Find and capture a live session
 
 Start, list, inspect, and capture live local sessions (direct chats, shells, and mission members) from the CLI:
