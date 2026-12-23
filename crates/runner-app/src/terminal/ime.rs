@@ -335,9 +335,13 @@ impl TerminalInput {
             self.cancel_composition();
             return;
         }
+        let was_composing = self.is_composing();
         self.composition
             .replace_and_mark(range_utf16, new_text, new_selected_range_utf16);
-        self.session.set_composing(self.is_composing());
+        let is_composing = self.is_composing();
+        if was_composing || is_composing {
+            self.session.set_composing(is_composing);
+        }
         self.session.scroll_to_bottom();
     }
 
@@ -350,8 +354,7 @@ impl TerminalInput {
     }
 
     pub fn commit_text(&mut self, text: &str) -> runner_core::protocol::ClientResult<()> {
-        self.composition.clear();
-        self.session.set_composing(false);
+        self.cancel_composition();
         if !self.session.control().desktop() {
             return Ok(());
         }
@@ -769,18 +772,24 @@ mod tests {
     }
 
     #[gpui::test]
-    fn terminal_input_disables_apple_press_and_hold(cx: &mut TestAppContext) {
+    fn terminal_input_disables_apple_press_and_hold_and_only_observes_active_ime(
+        cx: &mut TestAppContext,
+    ) {
         use runner_core::protocol::terminal::{
-            TerminalAttachment, TerminalController, TerminalFrame, TerminalSnapshot,
-            TerminalSubscription,
+            InputEvent, InputKind, TerminalAttachment, TerminalController, TerminalFrame,
+            TerminalSnapshot, TerminalSubscription,
         };
         use runner_core::protocol::{
             ClientError, DaemonClient, EventSubscription, Request, Response, Transport,
         };
         use runner_terminal::terminal::TerminalMirror;
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
 
-        struct Stub;
+        #[derive(Default)]
+        struct Stub {
+            observations: Mutex<Vec<InputEvent>>,
+            typed: Mutex<Vec<(InputEvent, Vec<u8>)>>,
+        }
         struct Closed;
         impl TerminalSubscription for Closed {
             fn recv(&mut self) -> Result<TerminalFrame, ClientError> {
@@ -791,8 +800,30 @@ mod tests {
             }
         }
         impl Transport for Stub {
-            fn call(&self, _: Request) -> Result<Response, ClientError> {
-                Err(ClientError::msg("unexpected"))
+            fn call(&self, request: Request) -> Result<Response, ClientError> {
+                match request {
+                    Request::terminal_observe_input { input, .. } => {
+                        let mut observations = self.observations.lock().unwrap();
+                        observations.push(input);
+                        if observations.len() == 1 {
+                            return Err(ClientError::msg("first preedit refused"));
+                        }
+                        Ok(Response::terminal_observe_input(Ok(())))
+                    }
+                    Request::terminal_metadata { .. } => {
+                        Ok(Response::terminal_metadata(Ok(Default::default())))
+                    }
+                    _ => Err(ClientError::msg("unexpected")),
+                }
+            }
+            fn typed_input(
+                &self,
+                _: &str,
+                input: InputEvent,
+                bytes: &[u8],
+            ) -> Result<(), ClientError> {
+                self.typed.lock().unwrap().push((input, bytes.to_vec()));
+                Ok(())
             }
             fn subscribe(&self) -> Box<dyn EventSubscription> {
                 unreachable!()
@@ -825,8 +856,9 @@ mod tests {
             }
         }
 
+        let host = Arc::new(Stub::default());
         let terminal = TerminalMirror::attach(
-            DaemonClient::new(Arc::new(Stub)),
+            DaemonClient::new(host.clone()),
             "ime".into(),
             Arc::new(|| {}),
         )
@@ -838,14 +870,40 @@ mod tests {
                 assert!(!input.read(cx).apple_press_and_hold_enabled());
                 let mut handler = TerminalInputHandler::new(
                     Bounds::new(Default::default(), size(px(10.), px(10.))),
-                    input,
+                    input.clone(),
                 );
                 assert!(!handler.apple_press_and_hold_enabled());
                 assert!(handler.prefers_ime_for_printable_keys(window, cx));
+                for text in ["a", "b", "文"] {
+                    handler.replace_text_in_range(None, text, window, cx);
+                }
+                handler.unmark_text(window, cx);
+                handler.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert!(host.observations.lock().unwrap().is_empty());
+                assert_eq!(
+                    *host.typed.lock().unwrap(),
+                    ["a", "b", "文"].map(|text| (
+                        InputEvent::Key {
+                            kind: InputKind::Content { text: text.into() }
+                        },
+                        text.as_bytes().to_vec(),
+                    ))
+                );
+                handler.replace_and_mark_text_in_range(None, "n", None, window, cx);
                 handler.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
                 assert_eq!(handler.marked_text_range(window, cx), Some(0..2));
                 handler.unmark_text(window, cx);
                 assert_eq!(handler.marked_text_range(window, cx), None);
+                handler.replace_and_mark_text_in_range(None, "x", None, window, cx);
+                assert!(input.update(cx, |input, _| input.cancel_composition()));
+                handler.replace_and_mark_text_in_range(None, "y", None, window, cx);
+                handler.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(
+                    *host.observations.lock().unwrap(),
+                    [true, true, false, true, false, true, false]
+                        .map(|composing| InputEvent::Composing { composing })
+                );
+                assert_eq!(host.typed.lock().unwrap()[3].1, b"ni");
             })
             .unwrap();
     }

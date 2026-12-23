@@ -1953,3 +1953,129 @@ fn windows_spawned_daemon_delivers_ctrl_c_to_conpty_child() {
     transport.shutdown(true).unwrap();
     daemon.stopped();
 }
+
+#[test]
+fn typed_input_echo_and_draft_hold_over_socket_and_managed_transport() {
+    use runner_core::protocol::managed::ManagedTransport;
+    use runner_core::protocol::session::{
+        SessionCaller, SessionOpError, SessionSendArgs, SessionSendPayload,
+    };
+    use runner_core::protocol::terminal::{InputEvent, InputKind};
+    use serde_json::json;
+
+    let mut daemon = Daemon::new();
+    let socket = daemon.start();
+    let managed = ManagedTransport::connect(daemon.launch.clone(), daemon.hash.clone()).unwrap();
+    let client = socket.client();
+    // A local line editor with a Codex prompt. Wait for attachment before drawing it.
+    #[cfg(unix)]
+    let (command, args) = {
+        let script = daemon.root.path().join("editor.sh");
+        std::fs::write(
+            &script,
+            "read start\nprintf '\\033]7501;state=idle:app=codex\\007> '\nread draft\n",
+        )
+        .unwrap();
+        ("/bin/sh", vec!["editor.sh"])
+    };
+    #[cfg(windows)]
+    let (command, args) = {
+        std::fs::write(
+            daemon.root.path().join("editor.cmd"),
+            "@echo off\r\nset /p start=\r\nset /p \"draft=> \"\r\n",
+        )
+        .unwrap();
+        (
+            r"C:\Windows\System32\cmd.exe",
+            vec!["/d", "/c", "editor.cmd"],
+        )
+    };
+    let role = client.role_create(serde_json::from_value(json!({
+        "handle":"editor", "display_name":"Editor", "runtime":"codex", "command":command, "args":args, "env":{},
+    })).unwrap()).unwrap();
+    let mut ids = Vec::new();
+    for transport in [client.clone(), managed.client()] {
+        let id = transport
+            .session_start_direct(
+                role.id.clone(),
+                None,
+                None,
+                None,
+                ProjectScope::Root,
+                Some(daemon.root.path().to_string_lossy().into_owned()),
+                Some(80),
+                Some(24),
+            )
+            .unwrap()
+            .id;
+        let mut terminal = transport.attach(&id).unwrap();
+        transport.input(&id, b"start\r").unwrap();
+        output_until(&mut terminal.frames, b">");
+        let before = transport.terminal_input_reset_guard(&id).unwrap();
+        transport
+            .typed_input(
+                &id,
+                InputEvent::Key {
+                    kind: InputKind::Content { text: "k".into() },
+                },
+                b"k",
+            )
+            .unwrap();
+        output_until(&mut terminal.frames, b"k");
+        assert_eq!(
+            transport.terminal_input_reset_guard(&id).unwrap(),
+            before + 1
+        );
+        transport
+            .typed_input(
+                &id,
+                InputEvent::Paste {
+                    text: "paste".into(),
+                },
+                b"paste",
+            )
+            .unwrap();
+        output_until(&mut terminal.frames, b"paste");
+        assert_eq!(
+            transport.terminal_input_reset_guard(&id).unwrap(),
+            before + 2
+        );
+        ids.push(id);
+    }
+    for id in ids {
+        let caller = SessionCaller::Operator { session_id: None };
+        let target = client
+            .session_resolve_live(caller.clone(), &id)
+            .unwrap()
+            .unwrap();
+        // The Windows fixture has no idle OSC, so allow the 10 s startup grace and its next poll.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            let result = client
+                .session_send(SessionSendArgs {
+                    caller: caller.clone(),
+                    session_id: id.clone(),
+                    started_at: target.started_at,
+                    payload: SessionSendPayload::Text("blocked".into()),
+                })
+                .unwrap();
+            match result {
+                Err(SessionOpError::Refused(reason)) if reason.contains("unsent draft") => break,
+                Err(SessionOpError::Refused(reason)) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "draft refusal deadline: {reason}, {:?}",
+                        client.session_get_with_status(&id)
+                    );
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(100));
+                }
+                other => panic!("expected draft refusal, got {other:?}"),
+            }
+        }
+    }
+    managed.disconnect();
+    socket.shutdown(true).unwrap();
+    daemon.stopped();
+}

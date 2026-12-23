@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, OnceLock};
 
 use runner_core::protocol::terminal::{
-    GraphicsAck, TerminalAttachment, TerminalFrame, TerminalMetadata, TerminalPalette,
+    GraphicsAck, InputEvent, TerminalAttachment, TerminalFrame, TerminalMetadata, TerminalPalette,
     TerminalSubscription, TERMINAL_QUEUE_MAX_BYTES,
 };
 use runner_core::protocol::ClientError;
@@ -257,11 +257,16 @@ impl TerminalSubscription for Frames {
     }
 }
 
+#[cfg(test)]
+type BeforeInputWrite = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 /// Input waiting for a session's terminal input worker, bounded like the PTY input behind it.
 pub(super) struct TerminalInput {
     tx: mpsc::Sender<Vec<u8>>,
     queued: Arc<AtomicUsize>,
     queued_frames: Arc<AtomicUsize>,
+    #[cfg(test)]
+    before_write: BeforeInputWrite,
 }
 impl TerminalInput {
     fn new(tx: mpsc::Sender<Vec<u8>>) -> Self {
@@ -269,17 +274,22 @@ impl TerminalInput {
             tx,
             queued: Arc::default(),
             queued_frames: Arc::default(),
+            #[cfg(test)]
+            before_write: Arc::default(),
         }
     }
     pub(super) fn has_pending(&self) -> bool {
         self.queued.load(Ordering::Acquire) != 0 || self.queued_frames.load(Ordering::Acquire) != 0
     }
-    /// Senders hold terminal control, so the check and the count cannot interleave.
-    fn send(&self, id: &str, bytes: &[u8]) -> Result<()> {
+    fn check_capacity(&self, id: &str, len: usize) -> Result<()> {
         let queued = self.queued.load(Ordering::Acquire);
-        if queued > 0 && queued + bytes.len() > super::input_writer::INPUT_QUEUE_LIMIT {
+        if queued > 0 && queued + len > super::input_writer::INPUT_QUEUE_LIMIT {
             return Err(Error::msg(format!("input queue of session {id} is full")));
         }
+        Ok(())
+    }
+    fn send(&self, id: &str, bytes: &[u8]) -> Result<()> {
+        self.check_capacity(id, bytes.len())?;
         self.queued.fetch_add(bytes.len(), Ordering::AcqRel);
         self.queued_frames.fetch_add(1, Ordering::AcqRel);
         self.tx.send(bytes.to_vec()).map_err(|_| {
@@ -1134,13 +1144,65 @@ impl SessionManager {
         self.queue_terminal_input(id, bytes)
     }
 
+    pub(crate) fn desktop_typed_input(
+        &self,
+        id: &str,
+        input: Option<InputEvent>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let _control = self.terminal_control.lock().unwrap();
+        let state = self.session_state(id);
+        let Some(mut state) = state
+            .as_ref()
+            .map(|s| s.lock().unwrap())
+            .filter(|s| s.controller == Controller::Desktop)
+        else {
+            if bytes.is_empty() {
+                log::debug!("ignoring empty paste without desktop control for {id}");
+                return Ok(());
+            }
+            return Err(Error::msg("terminal is controlled elsewhere"));
+        };
+        // All senders hold terminal_control. Capacity can only improve between
+        // this check and enqueue, so a rejected Enter cannot submit a draft.
+        if !bytes.is_empty() {
+            state
+                .terminal_input
+                .as_ref()
+                .ok_or_else(|| Error::msg(format!("terminal input unavailable: {id}")))?
+                .check_capacity(id, bytes.len())?;
+        }
+        if state.handle.is_some()
+            && matches!(
+                input,
+                Some(InputEvent::Key { .. } | InputEvent::Paste { .. })
+            )
+        {
+            state
+                .model
+                .note_local_input_observed(crate::session::clock::now());
+        }
+        let model = state.terminal.clone();
+        drop(state);
+        #[cfg(test)]
+        assert!(self.has_pending_desktop_input(id));
+        if let (Some(model), Some(input)) = (model, input) {
+            model.observe_input(&input);
+        }
+        if !bytes.is_empty() {
+            self.queue_terminal_input(id, bytes)?;
+        }
+        #[cfg(test)]
+        assert!(self.has_pending_desktop_input(id));
+        Ok(())
+    }
+
     pub fn observe_terminal_input(
         &self,
         id: &str,
         connection: u64,
-        input: runner_core::protocol::terminal::InputEvent,
+        input: InputEvent,
     ) -> Result<()> {
-        use runner_core::protocol::terminal::InputEvent;
         let mut control = self.terminal_control.lock().unwrap();
         let model = {
             let state = self
@@ -1249,6 +1311,19 @@ impl SessionManager {
             .ok_or_else(|| Error::msg(format!("terminal input unavailable: {id}")))?
             .send(id, bytes)
     }
+    #[cfg(test)]
+    pub(crate) fn before_input_write(&self, id: &str, hook: impl FnOnce() + Send + 'static) {
+        let state = self.session_state(id).unwrap();
+        let state = state.lock().unwrap();
+        *state
+            .terminal_input
+            .as_ref()
+            .unwrap()
+            .before_write
+            .lock()
+            .unwrap() = Some(Box::new(hook));
+    }
+
     pub(super) fn start_terminal_input(
         &self,
         id: &str,
@@ -1259,11 +1334,17 @@ impl SessionManager {
         let input = TerminalInput::new(tx);
         let queued = Arc::clone(&input.queued);
         let queued_frames = Arc::clone(&input.queued_frames);
+        #[cfg(test)]
+        let before_write = input.before_write.clone();
         let id = id.to_owned();
         let worker = thread::Builder::new()
             .name(format!("native-term-input-{id}"))
             .spawn(move || {
                 while let Ok(bytes) = rx.recv() {
+                    #[cfg(test)]
+                    if let Some(hook) = before_write.lock().unwrap().take() {
+                        hook();
+                    }
                     if let Err(error) = model.write_input(&bytes) {
                         events.input_error(&id, &error.to_string());
                     }

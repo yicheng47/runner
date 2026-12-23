@@ -191,7 +191,8 @@ impl Bench<'_> {
         self.counters.begin(&ids);
         let timing = self.echo(&echo, 10_000);
         let counts = self.counters.end(&ids);
-        assert_eq!(counts.observations, 10_000);
+        assert_eq!(counts.observations, 0);
+        assert_eq!(counts.typed_inputs, 10_000);
         format!("{timing} {}", counts.metrics())
     }
 
@@ -312,7 +313,8 @@ impl Bench<'_> {
             consumed += value("inputs_consumed=");
         }
         assert_eq!(sent, consumed);
-        assert_eq!(counts.observations, 2_000 + sent);
+        assert_eq!(counts.observations, 0);
+        assert_eq!(counts.typed_inputs, 2_000 + sent);
         format!("{timing} {} streamed_bytes={} stream_bytes={} busy_inputs_sent={sent} busy_inputs_consumed={consumed}",
             counts.metrics(), bytes.iter().sum::<usize>(), bytes.iter().map(usize::to_string).collect::<Vec<_>>().join(","))
     }

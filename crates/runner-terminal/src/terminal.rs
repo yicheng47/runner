@@ -5267,8 +5267,7 @@ impl TerminalMirror {
         bytes: &[u8],
         kind: crate::mappings::InputKind,
     ) -> std::result::Result<(), ClientError> {
-        self.observe_input(&InputEvent::Key { kind });
-        self.write_typed_bytes(bytes)
+        self.send_typed(InputEvent::Key { kind }, bytes)
     }
 
     pub fn send_key(
@@ -5294,12 +5293,10 @@ impl TerminalMirror {
         if text.is_empty() {
             return Ok(());
         }
-        self.observe_input(&InputEvent::Key {
-            kind: crate::mappings::InputKind::Content {
-                text: text.to_owned(),
-            },
-        });
-        self.write_typed_bytes(text.as_bytes())
+        let kind = crate::mappings::InputKind::Content {
+            text: text.to_owned(),
+        };
+        self.send_typed(InputEvent::Key { kind }, text.as_bytes())
     }
 
     pub fn set_composing(self: &Arc<Self>, composing: bool) {
@@ -5338,34 +5335,30 @@ impl TerminalMirror {
 
     pub fn paste(&self, text: &str) -> std::result::Result<(), ClientError> {
         let bracketed = self.mode().contains(TerminalModeFlags::BRACKETED_PASTE);
-        self.observe_input(&InputEvent::Paste {
-            text: text.to_owned(),
-        });
-        self.write_typed_bytes(&crate::mappings::encode_paste(text, bracketed))
+        self.send_typed(
+            InputEvent::Paste {
+                text: text.to_owned(),
+            },
+            &crate::mappings::encode_paste(text, bracketed),
+        )
     }
 
-    fn write_typed_bytes(&self, bytes: &[u8]) -> std::result::Result<(), ClientError> {
-        self.write_user_bytes(bytes)?;
-        if self.control().desktop() {
-            self.typed.fetch_add(1, Ordering::Relaxed);
-            (self.shared.waker)();
+    fn send_typed(&self, input: InputEvent, bytes: &[u8]) -> std::result::Result<(), ClientError> {
+        if !self.control().desktop() {
+            return Ok(());
         }
+        self.clear_selection();
+        self.shared
+            .client
+            .typed_input(&self.shared.session_id, input, bytes)?;
+        self.typed.fetch_add(1, Ordering::Relaxed);
+        (self.shared.waker)();
         Ok(())
     }
 
     /// How many keys, typed texts and pastes this mirror has sent.
     pub fn typed_count(&self) -> u64 {
         self.typed.load(Ordering::Relaxed)
-    }
-
-    fn observe_input(&self, input: &InputEvent) {
-        if !self.control().desktop() {
-            return;
-        }
-        let _ = self
-            .shared
-            .client
-            .terminal_observe_input(&self.shared.session_id, input.clone());
     }
 
     pub fn input_reset_guard(&self) -> u64 {
