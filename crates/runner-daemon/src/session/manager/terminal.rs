@@ -17,6 +17,11 @@ const FRAME_CAPACITY: usize = runner_core::protocol::terminal::TERMINAL_QUEUE_CA
 static NEXT_FENCE_ID: AtomicU64 = AtomicU64::new(1);
 // A closed stream can detach after its session state was pruned and recreated.
 static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TERMINAL_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_terminal_instance_id() -> u64 {
+    NEXT_TERMINAL_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) enum Controller {
@@ -711,6 +716,7 @@ impl SessionManager {
         }
         state.last_exit_was_killed = false;
         control.set_session_controller(id, &mut state, controller);
+        state.terminal_instance_id = next_terminal_instance_id();
         state.terminal = Some(model);
         state.terminal_started_at = Some(started_at);
         state.terminal_input = Some(input);
@@ -1570,6 +1576,225 @@ impl SessionManager {
         };
         model.observe_input(&crate::companion::classify_input(bytes));
         self.queue_terminal_input(id, bytes)
+    }
+
+    fn is_running_for_paste(state: &SessionState) -> bool {
+        state.handle.is_some()
+            && !state.killed
+            && state.terminal.is_some()
+            && state.terminal_input.is_some()
+    }
+
+    pub(crate) fn capture_browser_terminal_binding(
+        &self,
+        id: &str,
+        channel: u64,
+    ) -> crate::companion::core::Result<crate::companion::uploads::TerminalBinding> {
+        use crate::companion::core::Failure;
+        use crate::companion::uploads::{
+            TerminalBinding, ERR_CONTROL_LOST, ERR_NOT_ATTACHED, ERR_TERMINAL_NOT_RUNNING,
+        };
+        use runner_core::companion::ErrorCode;
+
+        let control = self.terminal_control.lock().unwrap();
+        let Some(state) = self.session_state(id) else {
+            return Err(Failure(
+                ErrorCode::NotRunning,
+                ERR_TERMINAL_NOT_RUNNING,
+                None,
+            ));
+        };
+        let state = state.lock().unwrap();
+        if !Self::is_running_for_paste(&state) {
+            return Err(Failure(
+                ErrorCode::NotRunning,
+                ERR_TERMINAL_NOT_RUNNING,
+                None,
+            ));
+        }
+        let attached = control
+            .attachments
+            .keys()
+            .any(|(owner, member, _)| *owner == channel && member == id);
+        if !attached {
+            return Err(Failure(ErrorCode::BadRequest, ERR_NOT_ATTACHED, None));
+        }
+        if !matches!(state.controller, Controller::Browser { channel: owner, .. } if owner == channel)
+        {
+            return Err(Failure(ErrorCode::Failed, ERR_CONTROL_LOST, None));
+        }
+        Ok(TerminalBinding {
+            session_id: id.to_owned(),
+            terminal_instance_id: state.terminal_instance_id,
+            controller_revision: state.controller_revision,
+        })
+    }
+
+    pub(crate) fn verify_browser_terminal_binding(
+        &self,
+        id: &str,
+        channel: u64,
+        expected: &crate::companion::uploads::TerminalBinding,
+    ) -> crate::companion::core::Result<()> {
+        let current = self.capture_browser_terminal_binding(id, channel)?;
+        if current != *expected {
+            return Err(crate::companion::core::Failure(
+                runner_core::companion::ErrorCode::Failed,
+                crate::companion::uploads::ERR_CONTROL_LOST,
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_browser_terminal_paste(
+        &self,
+        id: &str,
+        channel: u64,
+        expected: &crate::companion::uploads::TerminalBinding,
+        formatted: &str,
+        begin_admit: impl FnOnce() -> crate::companion::core::Result<()>,
+        finish_admit: impl FnOnce(),
+        abort_admit: impl FnOnce(),
+    ) -> crate::companion::core::Result<()> {
+        use crate::companion::core::Failure;
+        use crate::companion::uploads::{
+            ERR_CONTROL_LOST, ERR_INPUT_QUEUE_FULL, ERR_NOT_ATTACHED, ERR_TERMINAL_NOT_RUNNING,
+        };
+        use runner_core::companion::ErrorCode;
+        use runner_terminal::TerminalModeFlags;
+
+        let control = self.terminal_control.lock().unwrap();
+        let model = {
+            let Some(state) = self.session_state(id) else {
+                return Err(Failure(
+                    ErrorCode::NotRunning,
+                    ERR_TERMINAL_NOT_RUNNING,
+                    None,
+                ));
+            };
+            let state = state.lock().unwrap();
+            if !Self::is_running_for_paste(&state) {
+                return Err(Failure(
+                    ErrorCode::NotRunning,
+                    ERR_TERMINAL_NOT_RUNNING,
+                    None,
+                ));
+            }
+            let Some(model) = state.terminal.clone() else {
+                return Err(Failure(
+                    ErrorCode::NotRunning,
+                    ERR_TERMINAL_NOT_RUNNING,
+                    None,
+                ));
+            };
+            if !control
+                .attachments
+                .keys()
+                .any(|(owner, member, _)| *owner == channel && member == id)
+            {
+                return Err(Failure(ErrorCode::Failed, ERR_NOT_ATTACHED, None));
+            }
+            if !matches!(state.controller, Controller::Browser { channel: owner, .. } if owner == channel)
+                || state.terminal_instance_id != expected.terminal_instance_id
+                || state.controller_revision != expected.controller_revision
+            {
+                return Err(Failure(ErrorCode::Failed, ERR_CONTROL_LOST, None));
+            }
+            model
+        };
+
+        let bracketed = model.mode().contains(TerminalModeFlags::BRACKETED_PASTE);
+        let bytes = runner_terminal::mappings::encode_paste(formatted, bracketed);
+
+        {
+            let Some(state) = self.session_state(id) else {
+                return Err(Failure(
+                    ErrorCode::NotRunning,
+                    ERR_TERMINAL_NOT_RUNNING,
+                    None,
+                ));
+            };
+            let state = state.lock().unwrap();
+            if !Self::is_running_for_paste(&state) {
+                return Err(Failure(
+                    ErrorCode::NotRunning,
+                    ERR_TERMINAL_NOT_RUNNING,
+                    None,
+                ));
+            }
+            let Some(input_queue) = state.terminal_input.as_ref() else {
+                return Err(Failure(
+                    ErrorCode::NotRunning,
+                    ERR_TERMINAL_NOT_RUNNING,
+                    None,
+                ));
+            };
+            if state.terminal_instance_id != expected.terminal_instance_id
+                || state.controller_revision != expected.controller_revision
+                || !matches!(state.controller, Controller::Browser { channel: owner, .. } if owner == channel)
+            {
+                return Err(Failure(ErrorCode::Failed, ERR_CONTROL_LOST, None));
+            }
+            input_queue
+                .check_capacity(id, bytes.len())
+                .map_err(|_| Failure(ErrorCode::Failed, ERR_INPUT_QUEUE_FULL, None))?;
+            begin_admit()?;
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = self.before_paste_observe_hooks.lock().unwrap().remove(id) {
+            hook();
+        }
+        model.observe_input(&InputEvent::Paste {
+            text: formatted.to_owned(),
+        });
+        let queued = self.session_state(id).is_some_and(|state| {
+            let state = state.lock().unwrap();
+            if !Self::is_running_for_paste(&state) {
+                return false;
+            }
+            state
+                .terminal_input
+                .as_ref()
+                .is_some_and(|queue| queue.send(id, &bytes).is_ok())
+        });
+        if queued {
+            finish_admit();
+            Ok(())
+        } else {
+            abort_admit();
+            Err(Failure(
+                ErrorCode::NotRunning,
+                ERR_TERMINAL_NOT_RUNNING,
+                None,
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_paste_observe_hook(
+        &self,
+        id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.before_paste_observe_hooks
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_kill_control_lock_hook(
+        &self,
+        id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.before_kill_control_lock_hooks
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), Box::new(hook));
     }
 
     pub fn browser_attached(

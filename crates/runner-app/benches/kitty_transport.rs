@@ -135,11 +135,15 @@ fn main() {
             Arc::clone(&runtime) as Arc<dyn SessionRuntime>,
         );
         sessions.set_runtime_events(events.clone());
+        let uploads = Arc::new(runner_daemon::companion::uploads::UploadStore::new(
+            &app_data_dir,
+        ));
         let core = AppCore {
             files: Arc::new(runner_daemon::files::FilesService::new(
                 runtime_shell_env.clone(),
                 events.clone(),
             )),
+            uploads,
             remote: Default::default(),
             db: pool,
             app_data_dir,

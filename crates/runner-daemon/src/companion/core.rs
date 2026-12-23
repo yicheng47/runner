@@ -98,6 +98,48 @@ pub trait Core: Send + Sync {
     }
     fn closed_reason(&self, session: &str) -> ClosedReason;
     fn release_channel(&self, channel: u64);
+    fn upload_start(
+        &self,
+        _channel: u64,
+        _request: UploadStartRequest,
+    ) -> Result<UploadStartResult> {
+        Err(Failure(
+            ErrorCode::UnknownRequest,
+            "The host does not serve that request.",
+            None,
+        ))
+    }
+    fn upload_chunk(&self, _channel: u64, _request: UploadChunkRequest) -> Result<()> {
+        Err(Failure(
+            ErrorCode::UnknownRequest,
+            "The host does not serve that request.",
+            None,
+        ))
+    }
+    fn upload_cancel(&self, _channel: u64, _request: UploadCancelRequest) -> Result<()> {
+        Err(Failure(
+            ErrorCode::UnknownRequest,
+            "The host does not serve that request.",
+            None,
+        ))
+    }
+    fn terminal_paste_uploads(
+        &self,
+        _channel: u64,
+        _request: TerminalPasteUploadsRequest,
+        _received_at: Duration,
+    ) -> Result<TerminalPasteUploadsResult> {
+        Err(Failure(
+            ErrorCode::UnknownRequest,
+            "The host does not serve that request.",
+            None,
+        ))
+    }
+    fn upload_clock_mono(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn cancel_channel_uploads(&self, _channel: u64) {}
+    fn cancel_all_uploads(&self) {}
     fn sync_overview_watches(
         &self,
         _channel: u64,
@@ -322,9 +364,156 @@ impl Core for DaemonCore {
     }
     fn release_channel(&self, channel: u64) {
         if let Ok(core) = self.core() {
+            core.uploads.cancel_channel(channel);
             core.sessions.release_browser_channel(channel);
             core.files.client_gone(companion_watch_client(channel));
         }
+    }
+    fn upload_clock_mono(&self) -> Duration {
+        self.core()
+            .map(|core| core.uploads.now().mono)
+            .unwrap_or_default()
+    }
+    fn cancel_channel_uploads(&self, channel: u64) {
+        if let Ok(core) = self.core() {
+            let paths = core.uploads.cancel_channel_detach(channel);
+            if !paths.is_empty() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        for path in paths {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    });
+                } else {
+                    for path in paths {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+    }
+    fn cancel_all_uploads(&self) {
+        if let Ok(core) = self.core() {
+            core.uploads.cancel_all_staging();
+        }
+    }
+    fn upload_start(&self, channel: u64, request: UploadStartRequest) -> Result<UploadStartResult> {
+        let core = self.core()?;
+        let binding = match request.terminal_session.as_deref() {
+            Some(session) => {
+                self.terminal(session)?;
+                Some(
+                    core.sessions
+                        .capture_browser_terminal_binding(session, channel)?,
+                )
+            }
+            None => None,
+        };
+        core.uploads.start(channel, request, binding)
+    }
+    fn upload_chunk(&self, channel: u64, request: UploadChunkRequest) -> Result<()> {
+        self.core()?.uploads.chunk(channel, request)
+    }
+    fn upload_cancel(&self, channel: u64, request: UploadCancelRequest) -> Result<()> {
+        self.core()?.uploads.cancel(channel, request)
+    }
+    fn terminal_paste_uploads(
+        &self,
+        channel: u64,
+        request: TerminalPasteUploadsRequest,
+        received_at: Duration,
+    ) -> Result<TerminalPasteUploadsResult> {
+        let core = self.core()?;
+        let claimed =
+            core.uploads
+                .claim_paste_batch(channel, &request.session, &request.uploads)?;
+        let count = claimed.items.len() as u32;
+        let mut created_destinations = Vec::new();
+        let mut admitted = false;
+        let mut post_admit = None;
+
+        let commit_result: Result<()> = (|| {
+            core.sessions.verify_browser_terminal_binding(
+                &request.session,
+                channel,
+                &claimed.binding,
+            )?;
+            core.uploads
+                .is_batch_cancelled_or_expired(claimed.batch_id, received_at)?;
+
+            let execution_target = {
+                let conn = core.db.get().map_err(failed)?;
+                repo::session::get_row(&conn, &request.session)
+                    .map_err(failed)?
+                    .map(|row| row.execution_target())
+                    .unwrap_or(runner_core::wsl_paths::ExecutionTarget::Native)
+            };
+            let automount_root = match &execution_target {
+                runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, .. } => {
+                    core.wsl.cached_automount_root(distro)
+                }
+                runner_core::wsl_paths::ExecutionTarget::Native => {
+                    runner_core::wsl_paths::DEFAULT_AUTOMOUNT_ROOT.to_owned()
+                }
+            };
+
+            let prepared = core.uploads.prepare_paste_files(
+                &claimed,
+                received_at,
+                &execution_target,
+                &automount_root,
+                &mut created_destinations,
+            )?;
+            let mut committed_records = Some(prepared.committed_records);
+            let session_id = request.session.clone();
+            let batch_id = claimed.batch_id;
+            let uploads = Arc::clone(&core.uploads);
+            core.sessions.admit_browser_terminal_paste(
+                &request.session,
+                channel,
+                &claimed.binding,
+                &prepared.formatted_paths,
+                || uploads.begin_admit(batch_id, received_at),
+                || {
+                    admitted = true;
+                    post_admit = Some(uploads.finish_admit(
+                        batch_id,
+                        &session_id,
+                        committed_records.take().unwrap_or_default(),
+                    ));
+                },
+                || uploads.abort_admit(batch_id),
+            )
+        })();
+
+        if let Some(post) = post_admit {
+            core.uploads.complete_admit_io(&request.session, post);
+        }
+
+        if let Err(error) = commit_result {
+            if !admitted {
+                core.uploads.rollback_paste_batch(
+                    claimed.batch_id,
+                    &request.session,
+                    &created_destinations,
+                );
+            }
+            return Err(error);
+        }
+
+        let status = core.sessions.agent_status(&request.session);
+        if status.unread_since.is_some() || status.error_since.is_some() {
+            if let Err(error) = crate::ops::node::mark_direct_sessions_viewed(
+                &core,
+                std::slice::from_ref(&request.session),
+            ) {
+                log::warn!(
+                    "clear attention after remote paste for {}: {error}",
+                    request.session
+                );
+            }
+        }
+        Ok(TerminalPasteUploadsResult { count })
     }
     fn sync_overview_watches(
         &self,

@@ -2,6 +2,7 @@ mod actions;
 pub mod core;
 pub(crate) mod feed;
 pub mod linger;
+pub mod uploads;
 
 pub use linger::{LingerStore, LingerToken, LINGER_TIMEOUT, RESUME_BUFFER_SIZE};
 
@@ -31,6 +32,9 @@ pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TERMINAL_WORKERS: usize = 4;
 const MAX_TERMINAL_PENDING: usize = 128;
 const MAX_MISSION_WRITES: usize = 8;
+const MAX_UPLOAD_WORKERS: usize = 4;
+const MAX_UPLOAD_PENDING: usize = 64;
+const MAX_UPLOAD_QUEUED_BYTES: usize = 2 * 1024 * 1024;
 
 // A shutting-down blocking pool drops a rejected task while holding its own lock, so a cleanup
 // dropped unrun moves to its own thread: dropping its captures there could offload again and
@@ -127,6 +131,8 @@ pub const FEATURES: &[&str] = &[
     "ping",
     TERMINAL_RESUME_FEATURE,
     TERMINAL_OBSERVE_FEATURE,
+    UPLOAD_FEATURE,
+    TERMINAL_PASTE_UPLOADS_FEATURE,
 ];
 
 pub fn classify_input(bytes: &[u8]) -> InputEvent {
@@ -839,6 +845,38 @@ impl MissionWriteJob {
         }
     }
 }
+enum UploadJob {
+    Start(UploadStartRequest),
+    Chunk(UploadChunkRequest),
+    Cancel(UploadCancelRequest),
+}
+impl UploadJob {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Start(request) => request.id,
+            Self::Chunk(request) => request.id,
+            Self::Cancel(request) => request.id,
+        }
+    }
+    fn key(&self) -> String {
+        match self {
+            Self::Start(request) => format!("start:{}", request.id),
+            Self::Chunk(request) => format!("chunk:{}", request.upload_id),
+            Self::Cancel(request) => format!("cancel:{}", request.id),
+        }
+    }
+    fn cost(&self) -> usize {
+        match self {
+            Self::Chunk(request) => request.data.0.len() + 64,
+            _ => 64,
+        }
+    }
+}
+struct UploadCompletion {
+    id: u64,
+    key: String,
+    result: core::Result<serde_json::Value>,
+}
 enum TerminalJob {
     Attach(AttachRequest),
     Input(InputRequest),
@@ -847,6 +885,10 @@ enum TerminalJob {
         take: bool,
     },
     Detach(SessionRequest),
+    PasteUploads {
+        request: TerminalPasteUploadsRequest,
+        received_at: Duration,
+    },
 }
 impl TerminalJob {
     fn id(&self) -> u64 {
@@ -855,6 +897,7 @@ impl TerminalJob {
             Self::Input(request) => request.id,
             Self::Viewport { request, .. } => request.id,
             Self::Detach(request) => request.id,
+            Self::PasteUploads { request, .. } => request.id,
         }
     }
     fn session(&self) -> &str {
@@ -863,11 +906,13 @@ impl TerminalJob {
             Self::Input(request) => &request.session,
             Self::Viewport { request, .. } => &request.session,
             Self::Detach(request) => &request.session,
+            Self::PasteUploads { request, .. } => &request.session,
         }
     }
     fn cost(&self) -> usize {
         match self {
             Self::Input(request) => request.data.0.len() + 64,
+            Self::PasteUploads { request, .. } => request.uploads.len() * 64 + 64,
             _ => 64,
         }
     }
@@ -882,6 +927,7 @@ enum ActiveTerminalOp {
 enum TerminalOutcome {
     Attach(core::Result<(Box<Stream>, bool)>),
     Unit(core::Result<()>),
+    Value(core::Result<serde_json::Value>),
     Detach,
 }
 struct TerminalCompletion {
@@ -948,9 +994,19 @@ pub struct Adapter {
     terminal_work: tokio::task::JoinSet<TerminalCompletion>,
     terminal_pending: usize,
     terminal_queued_bytes: usize,
+    upload_queues: BTreeMap<String, VecDeque<UploadJob>>,
+    upload_ready: VecDeque<String>,
+    upload_active: BTreeSet<String>,
+    upload_slots: Arc<Semaphore>,
+    upload_work: tokio::task::JoinSet<UploadCompletion>,
+    upload_pending: usize,
+    upload_queued_bytes: usize,
 }
 impl Drop for Adapter {
     fn drop(&mut self) {
+        // Invalidate pending uploads independently of `Lease::drop`, which may be delayed
+        // by an in-flight blocking paste worker or lingering streams.
+        self.core.cancel_channel_uploads(self.channel);
         if self.streams.is_empty() {
             return;
         }
@@ -1039,6 +1095,13 @@ impl Adapter {
             terminal_work: tokio::task::JoinSet::new(),
             terminal_pending: 0,
             terminal_queued_bytes: 0,
+            upload_queues: BTreeMap::new(),
+            upload_ready: VecDeque::new(),
+            upload_active: BTreeSet::new(),
+            upload_slots: Arc::new(Semaphore::new(MAX_UPLOAD_WORKERS)),
+            upload_work: tokio::task::JoinSet::new(),
+            upload_pending: 0,
+            upload_queued_bytes: 0,
         })
     }
     pub(crate) fn set_initialize_timeout(&mut self, timeout: Duration) {
@@ -1279,6 +1342,86 @@ impl Adapter {
             }
         }
     }
+    fn schedule_upload_key(&mut self, key: &str) {
+        if !self.upload_active.contains(key)
+            && !self.upload_ready.iter().any(|queued| queued == key)
+        {
+            self.upload_ready.push_back(key.to_owned());
+        }
+    }
+    fn enqueue_upload(&mut self, job: UploadJob) -> Result<(), &'static str> {
+        let cost = job.cost();
+        if self.upload_pending >= MAX_UPLOAD_PENDING
+            || self.upload_queued_bytes + cost > MAX_UPLOAD_QUEUED_BYTES
+        {
+            return self.reply(
+                job.id(),
+                Err(Failure(ErrorCode::Failed, uploads::ERR_HOST_BUSY, None)),
+            );
+        }
+        let key = job.key();
+        self.upload_pending += 1;
+        self.upload_queued_bytes += cost;
+        self.upload_queues
+            .entry(key.clone())
+            .or_default()
+            .push_back(job);
+        self.schedule_upload_key(&key);
+        self.start_upload_work();
+        Ok(())
+    }
+    fn start_upload_work(&mut self) {
+        while let Some(key) = self.upload_ready.pop_front() {
+            if self.upload_active.contains(&key) {
+                continue;
+            }
+            if self.upload_queues.get(&key).is_none_or(VecDeque::is_empty) {
+                self.upload_queues.remove(&key);
+                continue;
+            }
+            let Ok(permit) = self.upload_slots.clone().try_acquire_owned() else {
+                self.upload_ready.push_front(key);
+                return;
+            };
+            let job = self
+                .upload_queues
+                .get_mut(&key)
+                .unwrap()
+                .pop_front()
+                .unwrap();
+            self.upload_queued_bytes -= job.cost();
+            if self.upload_queues.get(&key).is_some_and(VecDeque::is_empty) {
+                self.upload_queues.remove(&key);
+            }
+            self.upload_active.insert(key.clone());
+            let core = self.core.clone();
+            let channel = self.channel;
+            let lease = self.lease.clone();
+            let id = job.id();
+            self.upload_work.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let _lease = lease;
+                    match job {
+                        UploadJob::Start(request) => core
+                            .upload_start(channel, request)
+                            .and_then(|res| serde_json::to_value(res).map_err(core::failed)),
+                        UploadJob::Chunk(request) => core
+                            .upload_chunk(channel, request)
+                            .map(|()| serde_json::Value::Null),
+                        UploadJob::Cancel(request) => core
+                            .upload_cancel(channel, request)
+                            .map(|()| serde_json::Value::Null),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Failure(ErrorCode::Failed, "The host worker failed.", None))
+                });
+                UploadCompletion { id, key, result }
+            });
+        }
+    }
     fn schedule_terminal_session(&mut self, session: &str) {
         if !self.terminal_active.contains_key(session)
             && !self.terminal_ready.iter().any(|queued| queued == session)
@@ -1336,6 +1479,18 @@ impl Adapter {
                         store.drop_stream(fingerprint, &request.session);
                     }
                     return self.reply(request.id, Ok(serde_json::Value::Null));
+                }
+                TerminalJob::PasteUploads { request, .. }
+                    if !self.streams.iter().any(|s| s.session == request.session) =>
+                {
+                    return self.reply(
+                        request.id,
+                        Err(Failure(
+                            ErrorCode::BadRequest,
+                            uploads::ERR_NOT_ATTACHED,
+                            None,
+                        )),
+                    );
                 }
                 _ => {}
             }
@@ -1397,6 +1552,14 @@ impl Adapter {
                         }
                         Some((request.id, Ok(serde_json::Value::Null)))
                     }
+                    TerminalJob::PasteUploads { request, .. } if !attached => Some((
+                        request.id,
+                        Err(Failure(
+                            ErrorCode::BadRequest,
+                            uploads::ERR_NOT_ATTACHED,
+                            None,
+                        )),
+                    )),
                     _ => None,
                 };
                 if let Some((id, reply)) = unattached_immediate {
@@ -1432,7 +1595,9 @@ impl Adapter {
                 let active_op = match &job {
                     TerminalJob::Attach(_) => ActiveTerminalOp::Attach,
                     TerminalJob::Detach(_) => ActiveTerminalOp::Detach,
-                    TerminalJob::Input(_) | TerminalJob::Viewport { .. } => ActiveTerminalOp::Other,
+                    TerminalJob::Input(_)
+                    | TerminalJob::Viewport { .. }
+                    | TerminalJob::PasteUploads { .. } => ActiveTerminalOp::Other,
                 };
                 self.terminal_active.insert(session.clone(), active_op);
                 let core = self.core.clone();
@@ -1624,6 +1789,18 @@ impl Adapter {
                                     stream.detach_sync();
                                 }
                                 TerminalOutcome::Detach
+                            }
+                            TerminalJob::PasteUploads {
+                                request,
+                                received_at,
+                            } => {
+                                let _lease = lease;
+                                TerminalOutcome::Value(
+                                    core.terminal_paste_uploads(channel, request, received_at)
+                                        .and_then(|res| {
+                                            serde_json::to_value(res).map_err(core::failed)
+                                        }),
+                                )
                             }
                         }
                     })
@@ -1898,6 +2075,22 @@ impl Adapter {
             ClientMessage::Detach(request) => {
                 return self.enqueue_terminal(TerminalJob::Detach(request))
             }
+            ClientMessage::UploadStart(request) => {
+                return self.enqueue_upload(UploadJob::Start(request))
+            }
+            ClientMessage::UploadChunk(request) => {
+                return self.enqueue_upload(UploadJob::Chunk(request))
+            }
+            ClientMessage::UploadCancel(request) => {
+                return self.enqueue_upload(UploadJob::Cancel(request))
+            }
+            ClientMessage::TerminalPasteUploads(request) => {
+                let received_at = self.core.upload_clock_mono();
+                return self.enqueue_terminal(TerminalJob::PasteUploads {
+                    request,
+                    received_at,
+                });
+            }
             ClientMessage::Answer(request) => {
                 return self.enqueue_mission_write(MissionWriteJob::Answer(request))
             }
@@ -1913,6 +2106,10 @@ impl Adapter {
             | ClientMessage::Attach(_)
             | ClientMessage::Input(_)
             | ClientMessage::Detach(_)
+            | ClientMessage::UploadStart(_)
+            | ClientMessage::UploadChunk(_)
+            | ClientMessage::UploadCancel(_)
+            | ClientMessage::TerminalPasteUploads(_)
             | ClientMessage::Answer(_)
             | ClientMessage::Post(_)
             | ClientMessage::Ping(_)
@@ -2377,6 +2574,12 @@ impl Adapter {
                         }
                         self.reply(completion.id, result.map(|()| serde_json::Value::Null))?;
                     }
+                    TerminalOutcome::Value(result) => {
+                        if result.is_ok() {
+                            self.drain_events()?;
+                        }
+                        self.reply(completion.id, result)?;
+                    }
                     TerminalOutcome::Detach => {
                         self.reply(completion.id, Ok(serde_json::Value::Null))?;
                     }
@@ -2389,6 +2592,20 @@ impl Adapter {
                     self.schedule_terminal_session(&completion.session);
                 }
                 self.start_terminal_work()?;
+            }
+            result = self.upload_work.join_next(), if !self.upload_work.is_empty() => {
+                let completion = result.ok_or("host worker failed")?.map_err(|_| "host worker failed")?;
+                self.upload_active.remove(&completion.key);
+                self.upload_pending -= 1;
+                self.reply(completion.id, completion.result)?;
+                if self
+                    .upload_queues
+                    .get(&completion.key)
+                    .is_some_and(|queue| !queue.is_empty())
+                {
+                    self.schedule_upload_key(&completion.key);
+                }
+                self.start_upload_work();
             }
             result = self.forks.join_next(), if !self.forks.is_empty() => {
                 let (id, result) = result.ok_or("host worker failed")?.map_err(|_| "host worker failed")?;

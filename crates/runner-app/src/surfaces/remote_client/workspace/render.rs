@@ -254,6 +254,24 @@ impl RemoteClient {
         let input = pane.attachment.terminal_input.clone();
         let terminal_find = pane.attachment.terminal_find.clone();
         let interactive = connected && controlled && running && !is_secondary && !passive_framing;
+        let supports_upload = remote.front_page.supports(&[
+            runner_core::companion::UPLOAD_FEATURE,
+            runner_core::companion::TERMINAL_PASTE_UPLOADS_FEATURE,
+        ]);
+        let features_discovered = remote.front_page.features_discovered();
+        let upload_guards = clients.read(cx).upload_guards.clone();
+        let key_guards = upload_guards.clone();
+        let paste_guards = upload_guards;
+        let computer_id = remote.computer.id.clone();
+        let key_computer = computer_id.clone();
+        let key_session = id.to_owned();
+        let key_root = cx.weak_entity();
+        let paste_computer = computer_id;
+        let paste_session = id.to_owned();
+        let paste_root = cx.weak_entity();
+        let paste_client = self.app_store.read(cx).client.clone();
+        let drop_root = cx.weak_entity();
+        let drop_session = id.to_owned();
         let option_as_meta = self.settings(cx).option_as_meta;
         let take_root = cx.weak_entity();
         surface
@@ -303,9 +321,34 @@ impl RemoteClient {
                                 return;
                             }
                             let option_is_meta = option_as_meta.is_meta(cx);
+                            let composing = input.read(cx).is_composing();
+                            if runner_app::terminal_ime::terminal_key_route(
+                                composing,
+                                &event.keystroke,
+                                option_is_meta,
+                            ) == runner_app::terminal_ime::TerminalKeyRoute::Raw
+                                && key_guards
+                                    .note_blocked_input(&key_computer, &key_session)
+                                    .is_some()
+                            {
+                                cx.stop_propagation();
+                                if let Some(batch_id) =
+                                    key_guards.take_wait_toast_pending(&key_computer, &key_session)
+                                {
+                                    let _ = key_root.update(cx, |root, cx| {
+                                        root.show_remote_upload_wait_toast(
+                                            key_computer.clone(),
+                                            key_session.clone(),
+                                            batch_id,
+                                            cx,
+                                        );
+                                    });
+                                }
+                                return;
+                            }
                             let _ = crate::terminal::input::handle_key(
                                 &key_terminal,
-                                input.read(cx).is_composing(),
+                                composing,
                                 &event.keystroke,
                                 option_is_meta,
                                 cx,
@@ -322,16 +365,113 @@ impl RemoteClient {
                                 cx.propagate();
                             }
                         })
-                        .on_action(move |_: &Paste, _, cx| {
-                            if interactive {
+                        .on_action(move |_: &Paste, window, cx| {
+                            cx.stop_propagation();
+                            if !interactive {
+                                return;
+                            }
+                            let clipboard = cx.read_from_clipboard();
+                            let items =
+                                crate::surfaces::mission_workspace::attachments::clipboard_items(
+                                    clipboard.as_ref(),
+                                    || {
+                                        if cfg!(test) || !cfg!(any(windows, target_os = "macos")) {
+                                            return Vec::new();
+                                        }
+                                        paste_client
+                                            .session_clipboard_file_paths()
+                                            .unwrap_or_default()
+                                    },
+                                );
+                            if items.is_empty() {
+                                if paste_guards
+                                    .note_blocked_input(&paste_computer, &paste_session)
+                                    .is_some()
+                                {
+                                    if let Some(batch_id) = paste_guards
+                                        .take_wait_toast_pending(&paste_computer, &paste_session)
+                                    {
+                                        let _ = paste_root.update(cx, |root, cx| {
+                                            root.show_remote_upload_wait_toast(
+                                                paste_computer.clone(),
+                                                paste_session.clone(),
+                                                batch_id,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    return;
+                                }
                                 let _ = crate::terminal::input::paste_text_from_clipboard(
                                     &paste_terminal,
                                     cx,
                                 );
+                                return;
                             }
-                            cx.stop_propagation();
+                            let _ = paste_root.update(cx, |root, cx| {
+                                if !supports_upload && features_discovered {
+                                    root.show_remote_upload_error_toast(
+                                        paste_computer.clone(),
+                                        paste_session.clone(),
+                                        &runner_core::attachments::RemoteUploadError::HostUpdateRequired,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                root.start_remote_terminal_upload(&paste_session, items, window, cx);
+                            });
                         }),
                     )
+                    .when(interactive && supports_upload, |el| {
+                        el.child(runner_app::ui::file_drop_target(
+                            id,
+                            move |paths, window, cx| {
+                                cx.stop_propagation();
+                                let items: Vec<_> = paths
+                                    .paths()
+                                    .iter()
+                                    .cloned()
+                                    .map(
+                                        crate::surfaces::mission_workspace::attachments::Incoming::File,
+                                    )
+                                    .collect();
+                                if items.is_empty() {
+                                    return;
+                                }
+                                let _ = drop_root.update(cx, |root, cx| {
+                                    if let Some(remote) = root.remote_client.workspace.as_mut() {
+                                        if let Some(Item::Tab(tab_id)) = remote.active.clone() {
+                                            if let Some(layout) = remote.layouts.get_mut(&tab_id) {
+                                                if let Some(pane_id) = layout
+                                                    .root
+                                                    .leaves()
+                                                    .into_iter()
+                                                    .find(|leaf| {
+                                                        leaf.session_id.as_deref()
+                                                            == Some(drop_session.as_str())
+                                                    })
+                                                    .map(|leaf| leaf.id.clone())
+                                                {
+                                                    layout.focus_pane(&pane_id);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    root.remote_client.focus_terminal_and_clear_dropped(
+                                        &drop_session,
+                                        window,
+                                        cx,
+                                    );
+                                    root.start_remote_terminal_upload(
+                                        &drop_session,
+                                        items,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                    })
                     .child(crate::terminal::find::find_bar(&terminal_find)),
             )
             .into_any_element()
@@ -809,4 +949,433 @@ impl RemoteClient {
         });
         palette.update(cx, |palette, cx| palette.set_remote_data(data, cx));
     }
+}
+
+const REMOTE_UPLOAD_PROGRESS_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+fn remote_upload_progress_label(
+    items: &[crate::surfaces::mission_workspace::attachments::Incoming],
+) -> runner_app::i18n::Text {
+    use crate::surfaces::mission_workspace::attachments::Incoming;
+    if items.len() == 1 {
+        let is_image = match &items[0] {
+            Incoming::Pixels(_) => true,
+            Incoming::File(path) => {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "png" | "jpg" | "jpeg" | "gif" | "webp"
+                        )
+                    })
+            }
+        };
+        if is_image {
+            crate::i18n::message("client.upload_progress_image")
+        } else {
+            crate::i18n::message("client.upload_progress_file")
+        }
+    } else {
+        crate::i18n::messagef(
+            "client.upload_progress_files",
+            &[("count", items.len().to_string())],
+        )
+    }
+}
+
+struct UploadGuardLease {
+    guards: Arc<transport::RemoteUploadGuards>,
+    computer: String,
+    session: String,
+    batch_id: u64,
+    released: bool,
+}
+
+impl UploadGuardLease {
+    fn release(&mut self) -> bool {
+        if self.released {
+            return false;
+        }
+        self.released = true;
+        self.guards
+            .release(&self.computer, &self.session, self.batch_id)
+    }
+}
+
+impl Drop for UploadGuardLease {
+    fn drop(&mut self) {
+        if !self.released {
+            self.guards
+                .release(&self.computer, &self.session, self.batch_id);
+        }
+    }
+}
+
+impl NativeRoot {
+    pub(crate) fn start_remote_terminal_upload(
+        &mut self,
+        session_id: &str,
+        items: Vec<crate::surfaces::mission_workspace::attachments::Incoming>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty()
+            || !self
+                .remote_client
+                .remote_terminal_interactive(session_id, cx)
+        {
+            return;
+        }
+        let upload_guards = state(&self.app_store, cx).read(cx).upload_guards.clone();
+        let (
+            computer_id,
+            origin_epoch,
+            origin_attachment_generation,
+            origin_control_epoch,
+            origin_terminal,
+            terminal_input,
+        ) = {
+            let Some(remote) = self.remote_client.workspace.as_ref() else {
+                return;
+            };
+            let Some(pane) = remote.terminals.get(session_id) else {
+                return;
+            };
+            (
+                remote.computer.id.clone(),
+                remote.epoch,
+                remote.attachment_generation,
+                pane.transport.control_epoch(),
+                Arc::clone(&pane.attachment.terminal),
+                pane.attachment.terminal_input.clone(),
+            )
+        };
+        let batch_id = match upload_guards.try_reserve(&computer_id, session_id) {
+            Ok(batch_id) => batch_id,
+            Err(_) => {
+                if let Some(active_batch_id) =
+                    upload_guards.take_wait_toast_pending(&computer_id, session_id)
+                {
+                    self.show_remote_upload_wait_toast(
+                        computer_id,
+                        session_id.to_owned(),
+                        active_batch_id,
+                        cx,
+                    );
+                }
+                return;
+            }
+        };
+        if let Some(pane) = self
+            .remote_client
+            .workspace
+            .as_mut()
+            .and_then(|remote| remote.terminals.get_mut(session_id))
+        {
+            pane.active_upload_batch = Some(batch_id);
+        }
+
+        let cancelled_ime = terminal_input.update(cx, |input, cx| {
+            let changed = input.cancel_composition();
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if cancelled_ime {
+            window.invalidate_character_coordinates();
+        }
+
+        let progress_label = remote_upload_progress_label(&items);
+        let session_owned = session_id.to_owned();
+        let daemon = self.app_store.read(cx).client.clone();
+
+        let timer_guards = upload_guards.clone();
+        let timer_computer = computer_id.clone();
+        let timer_session = session_owned.clone();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(REMOTE_UPLOAD_PROGRESS_DELAY)
+                .await;
+            let _ = weak.update(cx, |root, cx| {
+                let still_origin_pane =
+                    root.remote_client.workspace.as_ref().is_some_and(|remote| {
+                        remote.computer.id == timer_computer
+                            && remote.epoch == origin_epoch
+                            && remote
+                                .terminals
+                                .get(&timer_session)
+                                .is_some_and(|pane| pane.active_upload_batch == Some(batch_id))
+                    });
+                if still_origin_pane
+                    && timer_guards.is_batch_active(&timer_computer, &timer_session, batch_id)
+                {
+                    root.show_remote_upload_progress_toast(
+                        timer_computer,
+                        timer_session,
+                        batch_id,
+                        progress_label,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+
+        cx.spawn(async move |weak, cx| {
+            let mut lease = UploadGuardLease {
+                guards: upload_guards.clone(),
+                computer: computer_id.clone(),
+                session: session_owned.clone(),
+                batch_id,
+                released: false,
+            };
+            let (stage_tx, stage_rx) = futures::channel::oneshot::channel();
+            #[cfg(test)]
+            let preflight_guards = upload_guards.clone();
+            let staged_result = match std::thread::Builder::new()
+                .name("remote-upload-preflight".into())
+                .spawn(move || {
+                    #[cfg(test)]
+                    preflight_guards.wait_preflight_gate();
+                    let _ = stage_tx.send(
+                        crate::surfaces::mission_workspace::attachments::stage_remote_upload_batch(
+                            items,
+                        ),
+                    );
+                }) {
+                Ok(_) => stage_rx.await.unwrap_or_else(|_| {
+                    Err(runner_core::attachments::RemoteUploadError::Failed {
+                        detail: "Upload preflight worker exited unexpectedly.".into(),
+                    })
+                }),
+                Err(error) => Err(runner_core::attachments::RemoteUploadError::Failed {
+                    detail: format!("Could not start upload preflight worker: {error}"),
+                }),
+            };
+
+            let ready = match weak.update(cx, |root, cx| {
+                let invalidated =
+                    upload_guards.take_invalidation(&computer_id, &session_owned, batch_id);
+                let (same_pane_present, current_connected, current_controlled) = root
+                    .remote_client
+                    .workspace
+                    .as_ref()
+                    .filter(|remote| {
+                        remote.computer.id == computer_id && remote.epoch == origin_epoch
+                    })
+                    .map_or((false, false, false), |remote| {
+                        let pane = remote.terminals.get(&session_owned);
+                        (
+                            pane.is_some(),
+                            remote.connection == Connection::Connected,
+                            pane.is_some_and(|p| {
+                                !p.transport.is_passive()
+                                    && p.transport.control_epoch() == origin_control_epoch
+                                    && p.attachment.terminal.control().desktop()
+                            }),
+                        )
+                    });
+                let same_attachment = root.remote_client.workspace.as_ref().is_some_and(|remote| {
+                    remote.computer.id == computer_id
+                        && remote.epoch == origin_epoch
+                        && remote.attachment_generation == origin_attachment_generation
+                        && remote.connection == Connection::Connected
+                        && remote.terminals.get(&session_owned).is_some_and(|pane| {
+                            Arc::ptr_eq(&pane.attachment.terminal, &origin_terminal)
+                                && !pane.transport.is_passive()
+                                && pane.transport.control_epoch() == origin_control_epoch
+                                && pane.attachment.terminal.control().desktop()
+                        })
+                }) && root
+                    .remote_client
+                    .remote_terminal_interactive(&session_owned, cx);
+
+                let still_ours = invalidated.is_none()
+                    && same_attachment
+                    && upload_guards.is_batch_active(&computer_id, &session_owned, batch_id);
+                if !still_ours {
+                    let released = lease.release();
+                    if let Some(pane) = root
+                        .remote_client
+                        .workspace
+                        .as_mut()
+                        .and_then(|remote| remote.terminals.get_mut(&session_owned))
+                    {
+                        if pane.active_upload_batch == Some(batch_id) {
+                            pane.active_upload_batch = None;
+                        }
+                    }
+                    root.dismiss_remote_upload_toasts(&computer_id, &session_owned, batch_id, cx);
+                    if same_pane_present
+                        && (released || invalidated.is_some())
+                        && upload_guards
+                            .is_active(&computer_id, &session_owned)
+                            .is_none()
+                    {
+                        let reason = invalidated.unwrap_or(if !current_connected {
+                            runner_core::attachments::RemoteUploadError::Disconnected
+                        } else if !current_controlled {
+                            runner_core::attachments::RemoteUploadError::ControlLost
+                        } else {
+                            runner_core::attachments::RemoteUploadError::TerminalNotRunning
+                        });
+                        root.show_remote_upload_error_toast(
+                            computer_id.clone(),
+                            session_owned.clone(),
+                            &reason,
+                            cx,
+                        );
+                    }
+                    return None;
+                }
+                match staged_result {
+                    Ok(staged) => Some(staged),
+                    Err(error) => {
+                        lease.release();
+                        if let Some(pane) = root
+                            .remote_client
+                            .workspace
+                            .as_mut()
+                            .and_then(|remote| remote.terminals.get_mut(&session_owned))
+                        {
+                            if pane.active_upload_batch == Some(batch_id) {
+                                pane.active_upload_batch = None;
+                            }
+                        }
+                        root.dismiss_remote_upload_toasts(
+                            &computer_id,
+                            &session_owned,
+                            batch_id,
+                            cx,
+                        );
+                        root.show_remote_upload_error_toast(
+                            computer_id.clone(),
+                            session_owned.clone(),
+                            &error,
+                            cx,
+                        );
+                        None
+                    }
+                }
+            }) {
+                Ok(Some(staged)) => staged,
+                _ => {
+                    lease.release();
+                    dismiss_remote_upload_toasts_in_open_windows(
+                        &computer_id,
+                        &session_owned,
+                        batch_id,
+                        cx,
+                    );
+                    #[cfg(test)]
+                    upload_guards.note_completed(batch_id);
+                    return;
+                }
+            };
+
+            let rpc_computer = computer_id.clone();
+            let rpc_session = session_owned.clone();
+            let (rpc_tx, rpc_rx) = futures::channel::oneshot::channel();
+            let rpc_result = match std::thread::Builder::new()
+                .name("remote-upload-rpc".into())
+                .spawn(move || {
+                    let _temporaries = ready._temporaries;
+                    let result = daemon.remote_terminal_paste_files(
+                        rpc_computer,
+                        rpc_session,
+                        ready.sources,
+                    );
+                    drop(_temporaries);
+                    let _ = rpc_tx.send(result);
+                }) {
+                Ok(_) => rpc_rx.await.unwrap_or_else(|_| {
+                    Err(runner_core::protocol::ClientError::upload(
+                        runner_core::attachments::RemoteUploadError::Failed {
+                            detail: "Upload worker exited unexpectedly.".into(),
+                        },
+                    ))
+                }),
+                Err(error) => Err(runner_core::protocol::ClientError::upload(
+                    runner_core::attachments::RemoteUploadError::Failed {
+                        detail: format!("Could not start upload worker: {error}"),
+                    },
+                )),
+            };
+
+            let released = lease.release();
+            let _ = weak.update(cx, |root, cx| {
+                if let Some(pane) = root
+                    .remote_client
+                    .workspace
+                    .as_mut()
+                    .and_then(|remote| remote.terminals.get_mut(&session_owned))
+                {
+                    if pane.active_upload_batch == Some(batch_id) {
+                        pane.active_upload_batch = None;
+                    }
+                }
+                root.dismiss_remote_upload_toasts(&computer_id, &session_owned, batch_id, cx);
+                let same_attachment = root.remote_client.workspace.as_ref().is_some_and(|remote| {
+                    remote.computer.id == computer_id
+                        && remote.epoch == origin_epoch
+                        && remote.attachment_generation == origin_attachment_generation
+                        && remote.terminals.get(&session_owned).is_some_and(|pane| {
+                            Arc::ptr_eq(&pane.attachment.terminal, &origin_terminal)
+                        })
+                });
+                if !released
+                    || !same_attachment
+                    || upload_guards
+                        .is_active(&computer_id, &session_owned)
+                        .is_some()
+                {
+                    return;
+                }
+                if let Err(error) = rpc_result {
+                    let upload_err = error.upload_error().cloned().unwrap_or(
+                        runner_core::attachments::RemoteUploadError::Failed {
+                            detail: error.message,
+                        },
+                    );
+                    root.show_remote_upload_error_toast(
+                        computer_id.clone(),
+                        session_owned.clone(),
+                        &upload_err,
+                        cx,
+                    );
+                }
+            });
+            dismiss_remote_upload_toasts_in_open_windows(
+                &computer_id,
+                &session_owned,
+                batch_id,
+                cx,
+            );
+            #[cfg(test)]
+            upload_guards.note_completed(batch_id);
+        })
+        .detach();
+    }
+}
+
+fn dismiss_remote_upload_toasts_in_open_windows(
+    computer_id: &str,
+    session_id: &str,
+    batch_id: u64,
+    cx: &mut gpui::AsyncApp,
+) {
+    cx.update(|cx| {
+        for handle in cx.windows() {
+            let Some(root_handle) = handle.downcast::<NativeRoot>() else {
+                continue;
+            };
+            let _ = root_handle.update(cx, |root, _, cx| {
+                if !root.closing {
+                    root.dismiss_remote_upload_toasts(computer_id, session_id, batch_id, cx);
+                }
+            });
+        }
+    });
 }

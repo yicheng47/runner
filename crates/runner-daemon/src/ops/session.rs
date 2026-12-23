@@ -571,6 +571,7 @@ pub fn session_archive(state: &AppCore, session_id: &str) -> Result<()> {
     tx.commit()?;
     drop(conn);
     drop(_publish_guard);
+    state.uploads.remove_session_uploads(session_id);
     state.sessions.forget_session_state(session_id);
     state.session_events().archived(&SessionUpdatedEvent {
         session_id: session_id.to_owned(),
@@ -940,6 +941,7 @@ pub fn session_delete(state: &AppCore, session_id: &str) -> Result<()> {
     };
     delete_rows(&tx, &[session_id.to_owned()])?;
     tx.commit()?;
+    state.uploads.remove_session_uploads(session_id);
     remove_deleted_captures(state, &[capture]);
     Ok(())
 }
@@ -1009,8 +1011,9 @@ pub(crate) fn close_shell_row(conn: &mut rusqlite::Connection, session_id: &str)
     Ok(())
 }
 
-pub(crate) fn retire_chat_drawers(conn: &mut rusqlite::Connection) -> Result<()> {
+pub(crate) fn retire_chat_drawers(conn: &mut rusqlite::Connection) -> Result<Vec<String>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut removed = Vec::new();
     for row in repo::node::list(&tx)?
         .into_iter()
         .filter(|row| row.node_type == repo::node::NodeType::Tab)
@@ -1036,6 +1039,7 @@ pub(crate) fn retire_chat_drawers(conn: &mut rusqlite::Connection) -> Result<()>
             if repo::session::effective_runtime(&tx, id)?.as_deref() == Some("shell") {
                 repo::node::remove_session(&tx, id)?;
                 delete_rows(&tx, &[id.to_owned()])?;
+                removed.push(id.to_owned());
             }
         }
         if repo::node::get(&tx, &row.id)?.is_some() {
@@ -1046,19 +1050,19 @@ pub(crate) fn retire_chat_drawers(conn: &mut rusqlite::Connection) -> Result<()>
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(removed)
 }
 
-pub(crate) fn close_exited_shells(conn: &mut rusqlite::Connection) -> Result<()> {
+pub(crate) fn close_exited_shells(conn: &mut rusqlite::Connection) -> Result<Vec<String>> {
     let ids = {
         let mut stmt = conn.prepare("SELECT id FROM sessions WHERE mission_id IS NULL AND agent_runtime = 'shell' AND status != 'running' AND resume_on_launch = 0")?;
         stmt.query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for id in ids {
-        close_shell_row(conn, &id)?;
+    for id in &ids {
+        close_shell_row(conn, id)?;
     }
-    Ok(())
+    Ok(ids)
 }
 
 /// Permanently close a shell-backed terminal session. A running child is
@@ -1108,6 +1112,7 @@ pub fn session_close(state: &AppCore, session_id: &str) -> Result<()> {
         close_shell_row(&mut conn, session_id)?;
         break;
     }
+    state.uploads.remove_session_uploads(session_id);
     state.sessions.forget_session_state(session_id);
     state.events.emit(
         "session/updated",

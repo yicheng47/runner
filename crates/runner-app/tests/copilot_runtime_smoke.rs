@@ -28,6 +28,9 @@ fn core_at(app_data_dir: PathBuf, db: Arc<runner_daemon::db::DbPool>) -> AppCore
     let runtime_discovery = Arc::new(RwLock::new(
         runner_daemon::shell_path::DiscoveryState::startup(None, None),
     ));
+    let uploads = Arc::new(runner_daemon::companion::uploads::UploadStore::new(
+        &app_data_dir,
+    ));
     AppCore {
         remote: Default::default(),
         sessions: SessionManager::new(
@@ -37,6 +40,7 @@ fn core_at(app_data_dir: PathBuf, db: Arc<runner_daemon::db::DbPool>) -> AppCore
         ),
         db,
         app_data_dir,
+        uploads,
         runtime_shell_env,
         runtime_discovery,
         wsl: Arc::new(runner_daemon::wsl::WslService::new()),

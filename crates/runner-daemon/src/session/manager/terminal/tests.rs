@@ -294,10 +294,12 @@ fn test_core_with_runtime(root: &std::path::Path, runtime: Arc<dyn SessionRuntim
     let runtime_discovery = Arc::new(std::sync::RwLock::new(
         crate::shell_path::DiscoveryState::startup(None, None),
     ));
+    let uploads = Arc::new(crate::companion::uploads::UploadStore::new(&app_data_dir));
     AppCore {
         remote: Default::default(),
         db: pool,
         app_data_dir,
+        uploads,
         sessions: crate::session::SessionManager::new(
             Arc::clone(&runtime_shell_env),
             Arc::clone(&runtime_discovery),

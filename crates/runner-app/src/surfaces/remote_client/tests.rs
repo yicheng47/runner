@@ -1,5 +1,6 @@
 use super::workspace::Item;
 use super::*;
+use crate::toast::ToastTone;
 use gpui::{EntityInputHandler, TestAppContext, VisualTestContext};
 use runner_app::i18n::{testing::with_locale, Locale};
 use runner_core::{
@@ -81,6 +82,7 @@ pub(crate) struct Fake {
     input_sent: Mutex<Option<InputSentSender>>,
     sizes: Mutex<Vec<(String, u16, u16)>>,
     takes: Mutex<Vec<(String, String, u16, u16)>>,
+    window_takes: Mutex<Vec<String>>,
     claims: Mutex<Vec<(String, String, u16, u16)>>,
     frame_seq: AtomicUsize,
     on_claim: Mutex<Option<ClaimHook>>,
@@ -110,7 +112,12 @@ pub(crate) struct Fake {
         Mutex<HashMap<String, std::collections::VecDeque<Result<serde_json::Value, ClientError>>>>,
     on_mark_viewed: Mutex<Option<MarkViewedHook>>,
     model_session_removal: AtomicBool,
+    upload_calls: Mutex<Vec<RecordedUploadCall>>,
+    upload_gates: Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    upload_results: Mutex<std::collections::VecDeque<Result<u32, ClientError>>>,
 }
+type RecordedUploadCall = (String, String, Vec<(String, std::path::PathBuf, bool)>);
+
 impl Fake {
     fn model_action(
         &self,
@@ -516,6 +523,32 @@ impl Transport for Fake {
                 }
                 Response::remote_claim_control(Ok(()))
             }
+            Request::remote_terminal_paste_files {
+                computer,
+                session,
+                files,
+            } => {
+                let recorded: Vec<_> = files
+                    .iter()
+                    .map(|f| (f.name.clone(), f.path.clone(), f.path.exists()))
+                    .collect();
+                self.upload_calls
+                    .lock()
+                    .unwrap()
+                    .push((computer, session, recorded));
+                let gate = self.upload_gates.lock().unwrap().pop_front();
+                let result = self
+                    .upload_results
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Ok(files.len() as u32));
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                Response::remote_terminal_paste_files(result)
+            }
             request @ (Request::window_register { .. }
             | Request::window_snapshot {}
             | Request::report_subjects { .. }
@@ -524,6 +557,9 @@ impl Transport for Fake {
             | Request::unregister { .. }
             | Request::window_set_mission { .. }
             | Request::window_take_control { .. }) => {
+                if let Request::window_take_control { ref label, .. } = request {
+                    self.window_takes.lock().unwrap().push(label.clone());
+                }
                 let broadcasts = !matches!(
                     request,
                     Request::window_register { .. } | Request::window_snapshot {}
@@ -758,6 +794,7 @@ pub(crate) fn fixture(
         input_sent: Mutex::default(),
         sizes: Mutex::default(),
         takes: Mutex::default(),
+        window_takes: Mutex::default(),
         claims: Mutex::default(),
         frame_seq: AtomicUsize::new(2),
         on_claim: Mutex::default(),
@@ -787,6 +824,9 @@ pub(crate) fn fixture(
         action_results: Mutex::new(HashMap::new()),
         on_mark_viewed: Mutex::new(None),
         model_session_removal: AtomicBool::new(false),
+        upload_calls: Mutex::new(Vec::new()),
+        upload_gates: Mutex::new(std::collections::VecDeque::new()),
+        upload_results: Mutex::new(std::collections::VecDeque::new()),
     });
     let clients = cx.new(|cx| model::ClientState::new(fake.client(), store.downgrade(), cx));
     store.update(cx, |store, _| {
@@ -10711,6 +10751,7 @@ pub(crate) fn update_gate_error() -> ClientError {
             min_version: "0.149.0".into(),
         }),
         worktree_error: None,
+        upload_error: None,
         wsl_settings_hint: false,
     }
 }
@@ -21629,4 +21670,1891 @@ fn remote_pending_attachments_honor_deferred_take_and_block_demoted_first_take_1
         );
     })
     .unwrap();
+}
+
+fn enable_upload_features(fake: &Fake) {
+    enable_front_page(fake);
+    let mut features = fake.features.lock().unwrap();
+    features.push(runner_core::companion::UPLOAD_FEATURE.into());
+    features.push(runner_core::companion::TERMINAL_PASTE_UPLOADS_FEATURE.into());
+}
+
+#[test]
+fn remote_upload_clipboard_precedence_stages_temp_pngs_and_cleans_up_on_every_exit() {
+    use crate::surfaces::mission_workspace::attachments::{
+        clipboard_items, stage_remote_upload_batch, Incoming,
+    };
+    use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat};
+    use runner_core::attachments::RemoteUploadError;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let img_path = temp.path().join("photo.png");
+    std::fs::write(&img_path, runner_core::attachments::test_png()).unwrap();
+    let png = Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        runner_core::attachments::test_png(),
+    ));
+
+    // 1. Precedence: native files > bitmap > plain text.
+    // Clipboard carrying BOTH a file list AND a preview bitmap AND text chooses the file list once!
+    let combined = ClipboardItem {
+        entries: vec![
+            ClipboardEntry::ExternalPaths(ExternalPaths(smallvec::smallvec![img_path.clone()])),
+            ClipboardEntry::Image((*png).clone()),
+            ClipboardEntry::String(gpui::ClipboardString::new("photo.png".into())),
+        ],
+    };
+    assert_eq!(
+        clipboard_items(Some(&combined), Vec::new),
+        vec![Incoming::File(img_path.clone())]
+    );
+
+    // Fallback native files win over bitmap too.
+    let bitmap_with_fallback = ClipboardItem {
+        entries: vec![
+            ClipboardEntry::Image((*png).clone()),
+            ClipboardEntry::String(gpui::ClipboardString::new("ignored".into())),
+        ],
+    };
+    assert_eq!(
+        clipboard_items(Some(&bitmap_with_fallback), || vec![img_path
+            .to_string_lossy()
+            .into_owned()]),
+        vec![Incoming::File(img_path.clone())]
+    );
+
+    // Bitmap wins over plain text when no files exist.
+    assert!(matches!(
+        clipboard_items(Some(&bitmap_with_fallback), Vec::new).as_slice(),
+        [Incoming::Pixels(_)]
+    ));
+
+    // Plain text yields empty Incoming list so normal text paste runs unchanged.
+    let plain_text = ClipboardItem::new_string("/tmp/not-probed.png".into());
+    assert!(clipboard_items(Some(&plain_text), Vec::new).is_empty());
+
+    // 2. Temp PNG staging & cleanup on preflight failure (1 valid bitmap + 1 invalid bitmap ->
+    // first temp PNG is deleted on error!).
+    let bad_png = Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        b"\x89PNG\r\n\x1a\ncorrupt".to_vec(),
+    ));
+    let staged_ok = stage_remote_upload_batch(vec![Incoming::Pixels(png.clone())]).unwrap();
+    let staged_temp_path = staged_ok.sources[0].path.clone();
+    assert_eq!(staged_ok.sources[0].name, "Screenshot-1.png");
+    assert!(staged_temp_path.exists());
+    drop(staged_ok);
+    assert!(
+        !staged_temp_path.exists(),
+        "dropping StagedRemoteBatch must remove temporary PNG immediately"
+    );
+    assert!(matches!(
+        stage_remote_upload_batch(vec![
+            Incoming::Pixels(png.clone()),
+            Incoming::Pixels(bad_png)
+        ]),
+        Err(RemoteUploadError::InvalidImage { .. })
+    ));
+
+    // 3. End-to-end GPUI remote terminal paste: temp PNG exists during RPC and is deleted after
+    // BOTH success AND RPC failure; plain text paste keeps working unchanged!
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_upload_features(&fake);
+    let window = add_window(&mut cx, &store, temp.path(), "remote-upload-precedence");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    wait_until(&mut visual, "remote pane attached and capable", |visual| {
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, cx| {
+                root.remote_client.remote_terminal_interactive("s", cx)
+                    && root.remote_client.workspace().is_some_and(|w| {
+                        w.front_page.supports(&[
+                            runner_core::companion::UPLOAD_FEATURE,
+                            runner_core::companion::TERMINAL_PASTE_UPLOADS_FEATURE,
+                        ])
+                    })
+            })
+            .unwrap()
+    });
+    assert!(
+        visual.debug_bounds("TERMINAL_FILE_DROP s").is_some(),
+        "capable interactive remote pane must mount file_drop_target"
+    );
+
+    // Focus terminal and paste plain text first -> unchanged plain text paste!
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("hello plain".into()));
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(fake.upload_calls.lock().unwrap().is_empty());
+    assert!(
+        fake.input
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, bytes)| String::from_utf8_lossy(bytes).contains("hello plain")),
+        "plain text paste must continue sending text bytes directly"
+    );
+
+    // Paste clipboard screenshot -> RPC succeeds, temp PNG existed during RPC & removed after!
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image((*png).clone())],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "screenshot upload RPC completes", |visual| {
+        visual.executor().advance_clock(Duration::from_millis(5));
+        visual.run_until_parked();
+        fake.upload_calls.lock().unwrap().len() == 1
+            && window
+                .read_with(visual, |root, cx| {
+                    root.app_store
+                        .read(cx)
+                        .remote_clients
+                        .read(cx)
+                        .upload_guards
+                        .is_active("host", "s")
+                        .is_none()
+                })
+                .unwrap()
+    });
+    let (computer, session, files) = fake.upload_calls.lock().unwrap()[0].clone();
+    assert_eq!((computer.as_str(), session.as_str()), ("host", "s"));
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].0, "Screenshot-1.png");
+    assert!(files[0].2, "temp PNG must exist while daemon reads it");
+    assert!(
+        !files[0].1.exists(),
+        "temp PNG must be deleted after successful RPC"
+    );
+
+    // Paste screenshot again with injected RPC failure -> temp PNG cleaned up AND error toast shown!
+    fake.upload_results
+        .lock()
+        .unwrap()
+        .push_back(Err(ClientError::upload(
+            RemoteUploadError::PasteUnconfirmed,
+        )));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image((*png).clone())],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "failed upload RPC cleans up and shows PasteUnconfirmed toast",
+        |visual| {
+            visual.executor().advance_clock(Duration::from_millis(5));
+            visual.run_until_parked();
+            fake.upload_calls.lock().unwrap().len() == 2
+                && window
+                    .read_with(visual, |root, cx| {
+                        root.toasts.active().is_some_and(|t| {
+                            t.tone == ToastTone::Error
+                                && t.message
+                                    == "Paste unconfirmed. Check the terminal before trying again."
+                        }) && root
+                            .app_store
+                            .read(cx)
+                            .remote_clients
+                            .read(cx)
+                            .upload_guards
+                            .is_active("host", "s")
+                            .is_none()
+                    })
+                    .unwrap()
+        },
+    );
+    let failed_temp = fake.upload_calls.lock().unwrap()[1].2[0].1.clone();
+    assert!(
+        !failed_temp.exists(),
+        "temp PNG must be deleted after failed RPC"
+    );
+}
+
+#[test]
+fn remote_upload_older_host_hides_drop_target_keeps_text_paste_and_shows_localized_update_toast() {
+    use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    // Older host: standard front-page features WITHOUT `upload` or `terminalPasteUploads`.
+    enable_front_page(&fake);
+    let window = add_window(&mut cx, &store, temp.path(), "remote-upload-older-host");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    wait_until(
+        &mut visual,
+        "older host pane attached and features discovered",
+        |visual| {
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            window
+                .read_with(visual, |root, cx| {
+                    root.remote_client.remote_terminal_interactive("s", cx)
+                        && root
+                            .remote_client
+                            .workspace()
+                            .is_some_and(|w| w.front_page.features_discovered())
+                })
+                .unwrap()
+        },
+    );
+
+    // Drop target MUST be hidden on older host.
+    assert!(
+        visual.debug_bounds("TERMINAL_FILE_DROP s").is_none(),
+        "older host without upload capability must not mount file_drop_target"
+    );
+
+    // Plain text paste still works!
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("older host text".into()));
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(fake
+        .input
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, b)| String::from_utf8_lossy(b).contains("older host text")));
+    fake.input.lock().unwrap().clear();
+
+    // Pasting screenshot on older host shows localized update toast (EN + zh-hans), sends ZERO
+    // upload RPCs, and NEVER falls back to pasting local paths!
+    let png = Image::from_bytes(ImageFormat::Png, runner_core::attachments::test_png());
+    for (locale, expected) in [
+        (
+            Locale::English,
+            "Update Runner on the remote computer to paste images or files.",
+        ),
+        (
+            Locale::SimplifiedChinese,
+            "请更新远程电脑上的 Runner 以粘贴图片或文件。",
+        ),
+    ] {
+        with_locale(locale, || {
+            window
+                .update(&mut visual, |root, window, cx| {
+                    root.remote_client
+                        .focus_terminal_and_clear_dropped("s", window, cx);
+                    cx.write_to_clipboard(ClipboardItem {
+                        entries: vec![ClipboardEntry::Image(png.clone())],
+                    });
+                    window.dispatch_action(Box::new(Paste), cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            window
+                .read_with(&visual, |root, _| {
+                    let toast = root.toasts.active().expect("update toast must show");
+                    assert_eq!(toast.tone, ToastTone::Error);
+                    assert_eq!(toast.message, expected);
+                })
+                .unwrap();
+        });
+    }
+    assert!(fake.upload_calls.lock().unwrap().is_empty());
+    assert!(
+        fake.input.lock().unwrap().is_empty(),
+        "older host must never fall back to pasting local paths"
+    );
+}
+
+#[test]
+fn remote_upload_300ms_progress_threshold_input_blocking_and_sibling_pane_responsiveness() {
+    use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_upload_features(&fake);
+
+    // 2-pane split tab ("s" and sibling "s2").
+    let mut ov = fake.overview.lock().unwrap().clone();
+    let mut s2 = ov.sessions["s"].clone();
+    s2.title = "Sibling".into();
+    ov.sessions.insert("s2".into(), s2);
+    ov.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "column",
+        "sizes": [0.5, 0.5],
+        "a": { "session": "s" },
+        "b": { "session": "s2" }
+    }))
+    .unwrap();
+    let window = add_window(&mut cx, &store, temp.path(), "remote-upload-blocking");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    fake.set_overview(ov);
+    wait_until(&mut visual, "both split panes interactive", |visual| {
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, cx| {
+                root.remote_client.remote_terminal_interactive("s", cx)
+                    && root.remote_client.remote_terminal_interactive("s2", cx)
+            })
+            .unwrap()
+    });
+
+    // 1. Fast upload (< 300 ms) must NEVER show progress toast!
+    let png = Image::from_bytes(ImageFormat::Png, runner_core::attachments::test_png());
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(png.clone())],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "fast upload completes before 300ms",
+        |visual| {
+            visual.run_until_parked();
+            fake.upload_calls.lock().unwrap().len() == 1
+                && window
+                    .read_with(visual, |root, cx| {
+                        root.app_store
+                            .read(cx)
+                            .remote_clients
+                            .read(cx)
+                            .upload_guards
+                            .is_active("host", "s")
+                            .is_none()
+                    })
+                    .unwrap()
+        },
+    );
+    visual.executor().advance_clock(Duration::from_millis(350));
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                root.toasts.active().is_none(),
+                "fast upload (<300ms) must not show progress toast"
+            );
+        })
+        .unwrap();
+
+    // 2. Slow upload: arm gate so upload stays active across 300 ms threshold!
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    fake.upload_gates
+        .lock()
+        .unwrap()
+        .push_back((entered_tx, release_rx));
+    fake.input.lock().unwrap().clear();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(png.clone())],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "slow upload enters gated RPC", |visual| {
+        visual.run_until_parked();
+        entered_rx.try_recv().is_ok()
+    });
+
+    // At 299 ms: NO progress toast yet.
+    visual.executor().advance_clock(Duration::from_millis(299));
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.toasts.active().is_none(), "no progress toast at 299ms");
+        })
+        .unwrap();
+
+    // At 300 ms: ToastTone::Info progress toast appears!
+    visual.executor().advance_clock(Duration::from_millis(1));
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            let toast = root
+                .toasts
+                .active()
+                .expect("progress toast must appear at 300ms");
+            assert_eq!(toast.tone, ToastTone::Info);
+            assert_eq!(toast.message, "Uploading image…");
+        })
+        .unwrap();
+
+    // During upload, attempt Enter, raw key, IME commit, plain text paste, and a second upload in
+    // pane "s": ZERO bytes reach daemon, ONE coalesced wait notice is shown!
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+        })
+        .unwrap();
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    let first_wait_toast_id = window
+        .read_with(&visual, |root, _| {
+            let toast = root.toasts.active().expect("wait notice must appear");
+            assert_eq!(toast.tone, ToastTone::Info);
+            assert_eq!(toast.message, "Wait for the upload to finish.");
+            toast.id
+        })
+        .unwrap();
+
+    // Try printable IME commit, plain text paste, and a second upload on the same terminal:
+    window
+        .update(&mut visual, |root, window, cx| {
+            let input = root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal_input
+                .clone();
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "typed-ime", window, cx);
+            });
+            cx.write_to_clipboard(ClipboardItem::new_string("blocked paste".into()));
+            window.dispatch_action(Box::new(Paste), cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(png.clone())],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        fake.upload_calls.lock().unwrap().len(),
+        2,
+        "second upload in same terminal must be rejected without starting RPC"
+    );
+    assert!(
+        fake.input
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(addr, _)| addr != "remote:host:s"),
+        "zero blocked keys/IME/pastes may reach target session during upload"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(
+                root.toasts.active().map(|t| t.id),
+                Some(first_wait_toast_id),
+                "wait notice must coalesce to one toast per batch"
+            );
+        })
+        .unwrap();
+
+    // Sibling pane "s2" MUST remain completely responsive while "s" is uploading!
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s2", window, cx);
+            let input = root.remote_client.workspace().unwrap().terminals["s2"]
+                .attachment
+                .terminal_input
+                .clone();
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "sibling-ok", window, cx);
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        fake.input
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(addr, bytes)| addr == "remote:host:s2" && bytes == b"sibling-ok"),
+        "sibling pane must stay responsive while another pane uploads"
+    );
+
+    // Release slow upload -> toasts dismissed, guard cleared, NO blocked input replayed, and
+    // normal typing into "s" works immediately afterward!
+    release_tx.send(()).unwrap();
+    wait_until(
+        &mut visual,
+        "slow upload settles and clears toast",
+        |visual| {
+            visual.run_until_parked();
+            window
+                .read_with(visual, |root, cx| {
+                    root.toasts.active().is_none()
+                        && root
+                            .app_store
+                            .read(cx)
+                            .remote_clients
+                            .read(cx)
+                            .upload_guards
+                            .is_active("host", "s")
+                            .is_none()
+                })
+                .unwrap()
+        },
+    );
+    assert!(
+        fake.input
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(addr, _)| addr != "remote:host:s"),
+        "blocked input must never be replayed after upload finishes"
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            let input = root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal_input
+                .clone();
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "after-ok", window, cx);
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(fake
+        .input
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(addr, bytes)| addr == "remote:host:s" && bytes == b"after-ok"));
+}
+
+#[test]
+fn remote_upload_stale_completion_after_reattachment_leaves_new_batch_alone() {
+    use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+    use runner_core::attachments::RemoteUploadError;
+    use std::time::Duration;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_upload_features(&fake);
+    let window = add_window(&mut cx, &store, temp.path(), "remote-upload-stale-reattach");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    wait_until(&mut visual, "initial remote pane attached", |visual| {
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, cx| {
+                root.remote_client.remote_terminal_interactive("s", cx)
+            })
+            .unwrap()
+    });
+
+    // Start batch 1 on attachment 1 (held behind gate 1, configured to fail late).
+    let (e1_tx, e1_rx) = mpsc::channel();
+    let (r1_tx, r1_rx) = mpsc::channel();
+    fake.upload_gates.lock().unwrap().push_back((e1_tx, r1_rx));
+    fake.upload_results
+        .lock()
+        .unwrap()
+        .push_back(Err(ClientError::upload(RemoteUploadError::Disconnected)));
+
+    let png = Image::from_bytes(ImageFormat::Png, runner_core::attachments::test_png());
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(png.clone())],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "batch 1 enters RPC", |visual| {
+        visual.run_until_parked();
+        e1_rx.try_recv().is_ok()
+    });
+    let batch_1_id = window
+        .read_with(&visual, |root, cx| {
+            root.app_store
+                .read(cx)
+                .remote_clients
+                .read(cx)
+                .upload_guards
+                .is_active("host", "s")
+                .expect("batch 1 guard must be active")
+        })
+        .unwrap();
+
+    // Simulate reattachment (`terminal_epoch` bump -> old RemotePane drops & releases batch 1's
+    // guard, new attachment attaches cleanly).
+    let old_terminal = window
+        .read_with(&visual, |root, _| {
+            Arc::clone(
+                &root.remote_client.workspace().unwrap().terminals["s"]
+                    .attachment
+                    .terminal,
+            )
+        })
+        .unwrap();
+    clients.update(&mut visual, |state, cx| {
+        state.terminal_epoch = state.terminal_epoch.wrapping_add(1);
+        cx.notify();
+    });
+    wait_until(&mut visual, "new attachment reattaches", |visual| {
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, cx| {
+                root.remote_client.remote_terminal_interactive("s", cx)
+                    && root.remote_client.workspace().is_some_and(|w| {
+                        w.terminals
+                            .get("s")
+                            .is_some_and(|p| !Arc::ptr_eq(&p.attachment.terminal, &old_terminal))
+                    })
+            })
+            .unwrap()
+    });
+
+    // Start batch 2 on the new attachment (held behind gate 2) and advance 300 ms so batch 2's
+    // progress toast is visible!
+    let (e2_tx, e2_rx) = mpsc::channel();
+    let (r2_tx, r2_rx) = mpsc::channel();
+    fake.upload_gates.lock().unwrap().push_back((e2_tx, r2_rx));
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(png.clone())],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "batch 2 enters RPC", |visual| {
+        visual.run_until_parked();
+        e2_rx.try_recv().is_ok()
+    });
+    let batch_2_id = window
+        .read_with(&visual, |root, cx| {
+            root.app_store
+                .read(cx)
+                .remote_clients
+                .read(cx)
+                .upload_guards
+                .is_active("host", "s")
+                .expect("batch 2 guard must be active")
+        })
+        .unwrap();
+    visual.executor().advance_clock(Duration::from_millis(300));
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(
+                root.toasts.active().map(|t| (t.tone, t.message.as_str())),
+                Some((ToastTone::Info, "Uploading image…"))
+            );
+        })
+        .unwrap();
+
+    // Now release STALE batch 1 (which fails with Disconnected): wait until batch 1's UI
+    // completion callback has actually executed, then verify batch 2's guard and progress
+    // toast stayed completely intact!
+    r1_tx.send(()).unwrap();
+    wait_until(
+        &mut visual,
+        "stale batch 1 completion callback ran",
+        |visual| {
+            visual.run_until_parked();
+            window
+                .read_with(visual, |root, cx| {
+                    root.app_store
+                        .read(cx)
+                        .remote_clients
+                        .read(cx)
+                        .upload_guards
+                        .is_completed(batch_1_id)
+                })
+                .unwrap()
+        },
+    );
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(
+                root.app_store
+                    .read(cx)
+                    .remote_clients
+                    .read(cx)
+                    .upload_guards
+                    .is_active("host", "s"),
+                Some(batch_2_id),
+                "stale completion from previous attachment must leave new batch guard alone"
+            );
+            assert_eq!(
+                root.toasts.active().map(|t| (t.tone, t.message.as_str())),
+                Some((ToastTone::Info, "Uploading image…")),
+                "stale completion must not dismiss or clobber new batch progress toast"
+            );
+        })
+        .unwrap();
+
+    // Release batch 2 -> finishes cleanly and clears guard & toast.
+    r2_tx.send(()).unwrap();
+    wait_until(&mut visual, "batch 2 finishes cleanly", |visual| {
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, cx| {
+                root.toasts.active().is_none()
+                    && root
+                        .app_store
+                        .read(cx)
+                        .remote_clients
+                        .read(cx)
+                        .upload_guards
+                        .is_active("host", "s")
+                        .is_none()
+            })
+            .unwrap()
+    });
+}
+
+#[test]
+fn remote_upload_error_messages_localize_in_english_and_simplified_chinese() {
+    use crate::surfaces::app_shell::notices::remote_upload_error_message;
+    use runner_core::attachments::RemoteUploadError;
+
+    let errors = [
+        RemoteUploadError::TooManyFiles { max: 8 },
+        RemoteUploadError::FileTooLarge {
+            name: "big.bin".into(),
+            max_bytes: 10 * 1024 * 1024,
+        },
+        RemoteUploadError::BatchTooLarge {
+            max_bytes: 32 * 1024 * 1024,
+        },
+        RemoteUploadError::NotRegularFile {
+            name: "folder".into(),
+        },
+        RemoteUploadError::InvalidImage {
+            name: "bad.png".into(),
+        },
+        RemoteUploadError::ImageDimensions {
+            name: "huge.png".into(),
+        },
+        RemoteUploadError::UnreadableFile {
+            name: "secret.txt".into(),
+        },
+        RemoteUploadError::HostUpdateRequired,
+        RemoteUploadError::HostBusy,
+        RemoteUploadError::ControlLost,
+        RemoteUploadError::TerminalNotRunning,
+        RemoteUploadError::TerminalNotAttached,
+        RemoteUploadError::Disconnected,
+        RemoteUploadError::TimedOut,
+        RemoteUploadError::Cancelled,
+        RemoteUploadError::PasteUnconfirmed,
+        RemoteUploadError::UploadInProgress,
+        RemoteUploadError::Failed {
+            detail: "boom".into(),
+        },
+    ];
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            for error in &errors {
+                let resolved = remote_upload_error_message(error).resolve();
+                assert!(
+                    !resolved.starts_with("client.upload_"),
+                    "missing translation key for {error:?} in {locale:?}: {resolved}"
+                );
+                assert!(!resolved.is_empty());
+            }
+            if locale == Locale::English {
+                assert_eq!(
+                    remote_upload_error_message(&RemoteUploadError::PasteUnconfirmed).resolve(),
+                    "Paste unconfirmed. Check the terminal before trying again."
+                );
+                assert_eq!(
+                    remote_upload_error_message(&RemoteUploadError::UploadInProgress).resolve(),
+                    "Wait for the upload to finish."
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn remote_upload_preflight_invalidated_by_transient_control_loss_or_disconnect() {
+    use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_upload_features(&fake);
+    let window = add_window(&mut cx, &store, temp.path(), "remote-upload-preflight-loss");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    wait_until(&mut visual, "remote pane interactive", |visual| {
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, cx| {
+                root.remote_client.remote_terminal_interactive("s", cx)
+            })
+            .unwrap()
+    });
+
+    let guards = clients.read_with(&visual, |state, _| state.upload_guards.clone());
+    let png = Image::from_bytes(ImageFormat::Png, runner_core::attachments::test_png());
+
+    // 1. Pause preflight, transiently take control back AND reclaim it on the same pane
+    //    without changing attachment_generation -> old gesture MUST abort with ZERO RPC calls
+    //    and show localized ControlLost feedback on the still-current pane!
+    let (e1_tx, e1_rx) = mpsc::channel();
+    let (r1_tx, r1_rx) = mpsc::channel();
+    guards.push_preflight_gate(e1_tx, r1_rx);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(png.clone())],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "preflight 1 paused", |visual| {
+        visual.run_until_parked();
+        e1_rx.try_recv().is_ok()
+    });
+    let batch_1_id = guards
+        .is_active("host", "s")
+        .expect("preflight 1 guard must be active");
+    let (cols, rows) = window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal
+                .size()
+        })
+        .unwrap();
+    // Transiently lose control to Host desktop and immediately reclaim control on the same pane!
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Browser {
+                channel: 0,
+                name: "Host desktop".into(),
+            },
+        }))
+        .unwrap();
+    wait_until(&mut visual, "mirror observes control loss", |visual| {
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, _| {
+                !root.remote_client.workspace().unwrap().terminals["s"]
+                    .attachment
+                    .terminal
+                    .control()
+                    .desktop()
+            })
+            .unwrap()
+    });
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        }))
+        .unwrap();
+    wait_until(&mut visual, "mirror observes reclaimed control", |visual| {
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, _| {
+                root.remote_client.workspace().unwrap().terminals["s"]
+                    .attachment
+                    .terminal
+                    .control()
+                    .desktop()
+            })
+            .unwrap()
+    });
+    r1_tx.send(()).unwrap();
+    wait_until(&mut visual, "preflight 1 settles invalidated", |visual| {
+        visual.run_until_parked();
+        guards.is_completed(batch_1_id)
+    });
+    assert!(
+        fake.upload_calls.lock().unwrap().is_empty(),
+        "invalidated preflight must start zero reservations"
+    );
+    assert!(guards.is_active("host", "s").is_none());
+    window
+        .read_with(&visual, |root, _| {
+            let toast = root
+                .toasts
+                .active()
+                .expect("still-current pane must show localized control-loss feedback");
+            assert_eq!(toast.tone, ToastTone::Error);
+            assert_eq!(
+                toast.message,
+                "Lost terminal control before the paste finished."
+            );
+        })
+        .unwrap();
+
+    // 2. Pause preflight, transiently disconnect AND recover the same pane -> old gesture MUST
+    //    abort with ZERO RPC calls and show localized Disconnected feedback!
+    let (e2_tx, e2_rx) = mpsc::channel();
+    let (r2_tx, r2_rx) = mpsc::channel();
+    guards.push_preflight_gate(e2_tx, r2_rx);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(png.clone())],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "preflight 2 paused", |visual| {
+        visual.run_until_parked();
+        e2_rx.try_recv().is_ok()
+    });
+    let batch_2_id = guards
+        .is_active("host", "s")
+        .expect("preflight 2 guard must be active");
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"reconnecting","error":""}),
+    );
+    wait_until(
+        &mut visual,
+        "pane observes transient disconnect",
+        |visual| {
+            visual.run_until_parked();
+            window
+                .read_with(visual, |root, _| {
+                    root.remote_client.workspace().unwrap().connection == Connection::Reconnecting
+                })
+                .unwrap()
+        },
+    );
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer":"host","state":"connected","error":""}),
+    );
+    wait_until(&mut visual, "pane recovers connection", |visual| {
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, _| {
+                root.remote_client.workspace().unwrap().connection == Connection::Connected
+            })
+            .unwrap()
+    });
+    r2_tx.send(()).unwrap();
+    wait_until(&mut visual, "preflight 2 settles invalidated", |visual| {
+        visual.run_until_parked();
+        guards.is_completed(batch_2_id)
+    });
+    assert!(
+        fake.upload_calls.lock().unwrap().is_empty(),
+        "disconnect-invalidated preflight must start zero reservations"
+    );
+    assert!(guards.is_active("host", "s").is_none());
+    window
+        .read_with(&visual, |root, _| {
+            let toast = root
+                .toasts
+                .active()
+                .expect("still-current pane must show localized disconnect feedback");
+            assert_eq!(toast.tone, ToastTone::Error);
+            assert_eq!(toast.message, "Lost connection before the paste completed.");
+        })
+        .unwrap();
+
+    // 3. A fresh gesture afterward succeeds cleanly.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s", window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(png)],
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "fresh paste succeeds after recovery",
+        |visual| {
+            visual.run_until_parked();
+            fake.upload_calls.lock().unwrap().len() == 1 && guards.is_active("host", "s").is_none()
+        },
+    );
+}
+
+#[test]
+fn remote_upload_two_window_owner_departure_keeps_guard_through_rpc_settlement() {
+    use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+    use std::sync::mpsc;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_upload_features(&fake);
+
+    // W1 opens remote Tab A ("s") as primary owner; W2 opens the same remote tab as secondary.
+    let win1 = add_window(&mut cx, &store, temp.path(), "upload-dep-w1");
+    win1.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual1 = VisualTestContext::from_window(win1.into(), &cx);
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+
+    let win2 = add_window(&mut cx, &store, temp.path(), "upload-dep-w2");
+    win2.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual2 = VisualTestContext::from_window(win2.into(), &cx);
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+
+    let guards = store.read_with(&cx, |s, cx| s.remote_clients.read(cx).upload_guards.clone());
+    let png = Image::from_bytes(ImageFormat::Png, runner_core::attachments::test_png());
+
+    // Passive W2 suppresses image paste completely (zero upload calls, zero guard reservation).
+    win2.read_with(&visual2, |root, cx| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(ws.terminals["s"].transport.is_passive());
+        assert!(!root.remote_client.remote_terminal_interactive("s", cx));
+    })
+    .unwrap();
+    win2.update(&mut visual2, |root, window, cx| {
+        root.remote_client
+            .focus_terminal_and_clear_dropped("s", window, cx);
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(png.clone())],
+        });
+        window.dispatch_action(Box::new(Paste), cx);
+    })
+    .unwrap();
+    visual2.run_until_parked();
+    assert!(
+        fake.upload_calls.lock().unwrap().is_empty(),
+        "passive secondary window must suppress remote image paste"
+    );
+    assert!(guards.is_active("host", "s").is_none());
+
+    // Gate W1's upload RPC so it remains in flight across W1's departure.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    fake.upload_gates
+        .lock()
+        .unwrap()
+        .push_back((entered_tx, release_rx));
+
+    win1.update(&mut visual1, |root, window, cx| {
+        root.remote_client
+            .focus_terminal_and_clear_dropped("s", window, cx);
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(png.clone())],
+        });
+        window.dispatch_action(Box::new(Paste), cx);
+    })
+    .unwrap();
+    wait_until(&mut visual1, "W1 upload RPC enters gate", |visual| {
+        visual.run_until_parked();
+        entered_rx.try_recv().is_ok()
+    });
+    let batch_id = guards
+        .is_active("host", "s")
+        .expect("W1 upload guard must be active while RPC is gated");
+
+    // Return W1 to This Computer (updating WindowRegistry & dropping W1's RemotePane) while W1's
+    // RPC is still running; W2 is promoted to primary owner of the shared stream.
+    win1.update(&mut visual1, |root, window, cx| {
+        root.return_to_this_computer(window, cx);
+    })
+    .unwrap();
+    visual1.run_until_parked();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+    wait_until(&mut visual2, "W2 promoted to primary owner", |visual| {
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        win2.read_with(visual, |root, cx| {
+            let ws = root.remote_client.workspace().unwrap();
+            !ws.terminals["s"].transport.is_passive()
+                && root.remote_client.remote_terminal_interactive("s", cx)
+        })
+        .unwrap()
+    });
+
+    // Shared guard must still be held while W1's RPC has not settled: W2 must block Enter and
+    // reject a second upload!
+    assert_eq!(
+        guards.is_active("host", "s"),
+        Some(batch_id),
+        "dropping W1's RemotePane must not release the shared guard while W1's RPC is in flight"
+    );
+    fake.input.lock().unwrap().clear();
+    win2.update(&mut visual2, |root, window, cx| {
+        root.remote_client
+            .focus_terminal_and_clear_dropped("s", window, cx);
+    })
+    .unwrap();
+    visual2.simulate_keystrokes("enter");
+    visual2.run_until_parked();
+    assert!(
+        fake.input.lock().unwrap().is_empty(),
+        "promoted W2 must block early Enter while W1's RPC is still in flight"
+    );
+    win2.read_with(&visual2, |root, _| {
+        assert_eq!(
+            root.toasts.active().map(|t| t.message.as_str()),
+            Some("Wait for the upload to finish.")
+        );
+    })
+    .unwrap();
+
+    // A second upload attempt in W2 is also rejected while W1's RPC is in flight.
+    win2.update(&mut visual2, |_root, window, cx| {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(png)],
+        });
+        window.dispatch_action(Box::new(Paste), cx);
+    })
+    .unwrap();
+    visual2.run_until_parked();
+    assert_eq!(
+        fake.upload_calls.lock().unwrap().len(),
+        1,
+        "promoted W2 must not start a second upload while W1's RPC is still in flight"
+    );
+
+    // Release W1's RPC -> shared guard clears, and W2 immediately accepts fresh input!
+    release_tx.send(()).unwrap();
+    wait_until(
+        &mut visual2,
+        "W1 upload settles and frees guard",
+        |visual| {
+            visual.run_until_parked();
+            guards.is_completed(batch_id) && guards.is_active("host", "s").is_none()
+        },
+    );
+
+    visual2.simulate_keystrokes("enter");
+    visual2.run_until_parked();
+    assert!(
+        !fake.input.lock().unwrap().is_empty(),
+        "promoted W2 must accept fresh Enter once W1's RPC settles"
+    );
+}
+
+#[test]
+fn remote_upload_two_window_passive_observer_return_preserves_owner_preflight_and_blocks_local_take_control(
+) {
+    use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+    use std::sync::mpsc;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_upload_features(&fake);
+
+    // Two remote tabs: Tab A ("s") and Tab B ("b").
+    let mut data = overview();
+    let mut s_b = data.sessions["s"].clone();
+    s_b.title = "Tab B".into();
+    data.sessions.insert("b".into(), s_b);
+    data.tabs.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "tab-b", "project": "p", "name": "Tab B", "pinned": false,
+            "panes": {"session": "b"}, "shells": []
+        }))
+        .unwrap(),
+    );
+    fake.set_overview(data);
+
+    // 1. W1 opens Tab A ("s", primary, was_secondary = false), then navigates to Tab B ("b"),
+    //    leaving "s" retained in W1 with was_secondary = false.
+    let win1 = add_window(&mut cx, &store, temp.path(), "upload-obs-w1");
+    win1.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual1 = VisualTestContext::from_window(win1.into(), &cx);
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+
+    win1.update(&mut visual1, |root, _, cx| {
+        root.select_remote_item(workspace::Item::Tab("tab-b".into()), cx);
+    })
+    .unwrap();
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+
+    // 2. W2 opens Tab A ("s") and becomes primary owner of "s".
+    let win2 = add_window(&mut cx, &store, temp.path(), "upload-obs-w2");
+    win2.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual2 = VisualTestContext::from_window(win2.into(), &cx);
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+    win2.read_with(&visual2, |root, cx| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(!ws.terminals["s"].transport.is_passive());
+        assert!(root.remote_client.remote_terminal_interactive("s", cx));
+    })
+    .unwrap();
+
+    let guards = store.read_with(&cx, |s, cx| s.remote_clients.read(cx).upload_guards.clone());
+    let png = Image::from_bytes(ImageFormat::Png, runner_core::attachments::test_png());
+
+    // Gate W2's preflight, then bring W1 back to Tab A as a passive read-only observer
+    // (`was_secondary: false -> is_secondary: true`). W2's preflight MUST NOT be invalidated!
+    let (pre1_in_tx, pre1_in_rx) = mpsc::channel();
+    let (pre1_rel_tx, pre1_rel_rx) = mpsc::channel();
+    guards.push_preflight_gate(pre1_in_tx, pre1_rel_rx);
+
+    win2.update(&mut visual2, |root, window, cx| {
+        root.remote_client
+            .focus_terminal_and_clear_dropped("s", window, cx);
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(png.clone())],
+        });
+        window.dispatch_action(Box::new(Paste), cx);
+    })
+    .unwrap();
+    wait_until(&mut visual2, "W2 enters preflight", |visual| {
+        visual.run_until_parked();
+        pre1_in_rx.try_recv().is_ok()
+    });
+    let batch1 = guards
+        .is_active("host", "s")
+        .expect("W2 batch must be active during preflight");
+
+    // W1 returns to Tab A as passive secondary observer.
+    win1.update(&mut visual1, |root, _, cx| {
+        root.select_remote_item(workspace::Item::Tab("remote-tab".into()), cx);
+    })
+    .unwrap();
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+
+    win1.read_with(&visual1, |root, _| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(
+            ws.terminals["s"].transport.is_passive(),
+            "W1 returning to W2-owned Tab A must be passive"
+        );
+    })
+    .unwrap();
+    win2.read_with(&visual2, |root, _| {
+        let ws = root.remote_client.workspace().unwrap();
+        assert!(
+            !ws.terminals["s"].transport.is_passive(),
+            "W2 must remain active primary owner"
+        );
+    })
+    .unwrap();
+
+    pre1_rel_tx.send(()).unwrap();
+    wait_until(
+        &mut visual2,
+        "W2 preflight finishes and reaches RPC once",
+        |visual| {
+            visual.run_until_parked();
+            guards.is_completed(batch1)
+                && guards.is_active("host", "s").is_none()
+                && fake.upload_calls.lock().unwrap().len() == 1
+        },
+    );
+
+    // 3. Approved Option A: explicit Take control (button or passive Enter) in W1 while W2 has a
+    //    pending paste in preflight OR in flight keeps W2 as owner, shows the existing wait notice
+    //    in W1, sends zero local/remote control requests, never queues the handoff, and requires a
+    //    fresh click after W2's paste settles.
+    fake.upload_calls.lock().unwrap().clear();
+    fake.takes.lock().unwrap().clear();
+    fake.window_takes.lock().unwrap().clear();
+    let (pre2_in_tx, pre2_in_rx) = mpsc::channel();
+    let (pre2_rel_tx, pre2_rel_rx) = mpsc::channel();
+    guards.push_preflight_gate(pre2_in_tx, pre2_rel_rx);
+    let (rpc_in_tx, rpc_in_rx) = mpsc::channel();
+    let (rpc_rel_tx, rpc_rel_rx) = mpsc::channel();
+    fake.upload_gates
+        .lock()
+        .unwrap()
+        .push_back((rpc_in_tx, rpc_rel_rx));
+
+    win2.update(&mut visual2, |root, window, cx| {
+        root.remote_client
+            .focus_terminal_and_clear_dropped("s", window, cx);
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(png)],
+        });
+        window.dispatch_action(Box::new(Paste), cx);
+    })
+    .unwrap();
+    wait_until(&mut visual2, "W2 enters second preflight", |visual| {
+        visual.run_until_parked();
+        pre2_in_rx.try_recv().is_ok()
+    });
+    let batch2 = guards
+        .is_active("host", "s")
+        .expect("W2 batch 2 must be active during preflight");
+
+    // During preflight: W1 clicks ControlBar Take control -> blocked with wait notice, W2 stays owner.
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    let take_w1 = visual1
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("passive W1 must render ControlBar Take control button");
+    visual1.simulate_click(take_w1.center(), Default::default());
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+
+    win1.read_with(&visual1, |root, _| {
+        assert!(
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .transport
+                .is_passive(),
+            "W1 must remain passive when Take control is blocked during preflight"
+        );
+        let toast = root
+            .toasts
+            .active()
+            .expect("blocked W1 must show coalesced wait notice");
+        assert_eq!(toast.tone, ToastTone::Info);
+        assert_eq!(toast.message, "Wait for the upload to finish.");
+    })
+    .unwrap();
+    win2.read_with(&visual2, |root, _| {
+        assert!(
+            !root.remote_client.workspace().unwrap().terminals["s"]
+                .transport
+                .is_passive(),
+            "W2 must remain active owner when W1's Take control is blocked during preflight"
+        );
+    })
+    .unwrap();
+    assert!(fake.window_takes.lock().unwrap().is_empty());
+    assert!(fake.takes.lock().unwrap().is_empty());
+
+    // Passive Enter in W1 during preflight is also blocked without taking control.
+    win1.update(&mut visual1, |root, window, cx| {
+        root.remote_client
+            .focus_terminal_and_clear_dropped("s", window, cx);
+    })
+    .unwrap();
+    visual1.simulate_keystrokes("enter");
+    visual1.run_until_parked();
+    assert!(fake.window_takes.lock().unwrap().is_empty());
+    assert!(fake.takes.lock().unwrap().is_empty());
+
+    // Release preflight -> W2 enters in-flight RPC; button AND passive Enter in W1 remain blocked.
+    pre2_rel_tx.send(()).unwrap();
+    wait_until(&mut visual2, "W2 enters in-flight upload RPC", |visual| {
+        visual.run_until_parked();
+        rpc_in_rx.try_recv().is_ok()
+    });
+    let take_w1 = visual1
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("passive W1 must still render ControlBar Take control button");
+    visual1.simulate_click(take_w1.center(), Default::default());
+    visual1.simulate_keystrokes("enter");
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+    win1.read_with(&visual1, |root, _| {
+        assert!(
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .transport
+                .is_passive(),
+            "W1 must remain passive when Take control is blocked in flight"
+        );
+    })
+    .unwrap();
+    win2.read_with(&visual2, |root, _| {
+        assert!(
+            !root.remote_client.workspace().unwrap().terminals["s"]
+                .transport
+                .is_passive(),
+            "W2 must remain active owner while upload RPC is in flight"
+        );
+    })
+    .unwrap();
+    assert!(fake.window_takes.lock().unwrap().is_empty());
+    assert!(fake.takes.lock().unwrap().is_empty());
+
+    // Release W2's RPC -> paste succeeds cleanly, W1's wait toast clears, and W1 stays passive
+    // (handoff was NOT queued).
+    rpc_rel_tx.send(()).unwrap();
+    wait_until(&mut visual2, "W2 upload RPC settles cleanly", |visual| {
+        visual.run_until_parked();
+        guards.is_completed(batch2) && guards.is_active("host", "s").is_none()
+    });
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    assert_eq!(
+        fake.upload_calls.lock().unwrap().len(),
+        1,
+        "W2 upload must complete once without cancellation"
+    );
+    win1.read_with(&visual1, |root, _| {
+        assert!(
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .transport
+                .is_passive(),
+            "blocked Take control must never queue or auto-transfer after upload settles"
+        );
+        assert!(
+            root.toasts.active().is_none(),
+            "wait notice in W1 must clear once W2's batch settles"
+        );
+    })
+    .unwrap();
+    win2.read_with(&visual2, |root, _| {
+        assert!(
+            !root.remote_client.workspace().unwrap().terminals["s"]
+                .transport
+                .is_passive(),
+            "W2 must remain owner until W1 makes a fresh click"
+        );
+    })
+    .unwrap();
+    assert!(fake.window_takes.lock().unwrap().is_empty());
+    assert!(fake.takes.lock().unwrap().is_empty());
+
+    // Fresh Take control click in W1 after settlement now succeeds and transfers control W2 -> W1.
+    let take_w1 = visual1
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("passive W1 must still offer ControlBar Take control for fresh retry");
+    visual1.simulate_click(take_w1.center(), Default::default());
+    wait_until(
+        &mut visual1,
+        "fresh Take control click transfers control to W1",
+        |visual| {
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            win1.read_with(visual, |root, _| {
+                !root.remote_client.workspace().unwrap().terminals["s"]
+                    .transport
+                    .is_passive()
+            })
+            .unwrap()
+        },
+    );
+    wait_until(
+        &mut visual2,
+        "W2 flips passive after fresh retry",
+        |visual| {
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            win2.read_with(visual, |root, _| {
+                root.remote_client.workspace().unwrap().terminals["s"]
+                    .transport
+                    .is_passive()
+            })
+            .unwrap()
+        },
+    );
+    assert_eq!(
+        fake.window_takes.lock().unwrap().as_slice(),
+        &["upload-obs-w1".to_owned()]
+    );
+    assert!(fake
+        .takes
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, session, _, _)| session == "s"));
+}
+
+#[test]
+fn remote_upload_two_window_take_control_blocking_scopes_to_tab_drawer_mission_and_unrelated_groups(
+) {
+    use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+    use std::sync::mpsc;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    enable_missions(&fake);
+    enable_upload_features(&fake);
+
+    let mut data = overview();
+    let mut s_drawer = data.sessions["s"].clone();
+    s_drawer.kind = runner_core::companion::SessionKind::Shell;
+    s_drawer.title = "Tab A Drawer".into();
+    let mut s_b = data.sessions["s"].clone();
+    s_b.title = "Tab B".into();
+    let mut m1_coder = data.sessions["s"].clone();
+    m1_coder.title = "M1 Coder".into();
+    let mut m1_shell = data.sessions["s"].clone();
+    m1_shell.kind = runner_core::companion::SessionKind::Shell;
+    m1_shell.title = "M1 Drawer".into();
+    let mut m2_coder = data.sessions["s"].clone();
+    m2_coder.title = "M2 Coder".into();
+
+    data.sessions.insert("s-drawer".into(), s_drawer);
+    data.sessions.insert("b".into(), s_b);
+    data.sessions.insert("m1-coder".into(), m1_coder);
+    data.sessions.insert("m1-shell".into(), m1_shell);
+    data.sessions.insert("m2-coder".into(), m2_coder);
+    data.tabs[0].shells = vec!["s-drawer".into()];
+    data.tabs.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "tab-b", "project": "p", "name": "Tab B", "pinned": false,
+            "panes": {"session": "b"}, "shells": []
+        }))
+        .unwrap(),
+    );
+    data.missions[0].members = vec![serde_json::from_value(serde_json::json!({
+        "handle": "coder", "session": "m1-coder", "lead": true
+    }))
+    .unwrap()];
+    data.missions[0].shells = vec!["m1-shell".into()];
+    let mut m2 = data.missions[0].clone();
+    m2.id = "remote-mission-2".into();
+    m2.title = "Mission 2".into();
+    m2.members = vec![serde_json::from_value(serde_json::json!({
+        "handle": "coder", "session": "m2-coder", "lead": true
+    }))
+    .unwrap()];
+    m2.shells = Vec::new();
+    data.missions.push(m2);
+    fake.set_overview(data);
+
+    let guards = store.read_with(&cx, |s, cx| s.remote_clients.read(cx).upload_guards.clone());
+
+    // 1. Tab A drawer shell upload blocks W2's Take control on Tab A, while W2 switching to
+    //    unrelated Tab B (owned by W3) takes control of Tab B immediately.
+    let win1 = add_window(&mut cx, &store, temp.path(), "scope-w1");
+    win1.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual1 = VisualTestContext::from_window(win1.into(), &cx);
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+
+    let win2 = add_window(&mut cx, &store, temp.path(), "scope-w2");
+    win2.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual2 = VisualTestContext::from_window(win2.into(), &cx);
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+
+    let win3 = add_window(&mut cx, &store, temp.path(), "scope-w3");
+    win3.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual3 = VisualTestContext::from_window(win3.into(), &cx);
+    win3.update(&mut visual3, |root, _, cx| {
+        root.select_remote_item(workspace::Item::Tab("tab-b".into()), cx);
+    })
+    .unwrap();
+    visual3.refresh().unwrap();
+    visual3.run_until_parked();
+
+    let drawer_batch = guards
+        .try_reserve("host", "s-drawer")
+        .expect("reserve Tab A drawer shell upload");
+    fake.takes.lock().unwrap().clear();
+    fake.window_takes.lock().unwrap().clear();
+
+    let take_tab_a = visual2
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("passive W2 on Tab A must render ControlBar Take control button");
+    visual2.simulate_click(take_tab_a.center(), Default::default());
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+
+    win2.read_with(&visual2, |root, _| {
+        assert!(
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .transport
+                .is_passive(),
+            "Tab A drawer shell upload must block W2's Take control on Tab A"
+        );
+        let toast = root
+            .toasts
+            .active()
+            .expect("W2 must receive wait notice when Tab A drawer shell is uploading");
+        assert_eq!(toast.tone, ToastTone::Info);
+        assert_eq!(toast.message, "Wait for the upload to finish.");
+    })
+    .unwrap();
+    assert!(fake.window_takes.lock().unwrap().is_empty());
+
+    // Switch W2 to unrelated Tab B (owned by W3) while Tab A's drawer upload is STILL active:
+    // Take control on Tab B must succeed immediately.
+    win2.update(&mut visual2, |root, _, cx| {
+        root.select_remote_item(workspace::Item::Tab("tab-b".into()), cx);
+    })
+    .unwrap();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+    let take_tab_b = visual2
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("passive W2 on Tab B must render ControlBar Take control button");
+    visual2.simulate_click(take_tab_b.center(), Default::default());
+    wait_until(
+        &mut visual2,
+        "unrelated Tab B Take control succeeds despite Tab A drawer upload",
+        |visual| {
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            win2.read_with(visual, |root, _| {
+                !root.remote_client.workspace().unwrap().terminals["b"]
+                    .transport
+                    .is_passive()
+            })
+            .unwrap()
+        },
+    );
+    assert!(guards.release("host", "s-drawer", drawer_batch));
+
+    // 2. Remote Mission M1 drawer shell upload blocks W2's Take control (button + passive Enter)
+    //    on M1, does NOT block unrelated Mission M2 on the same host, and fresh click works after.
+    win1.update(&mut visual1, |root, window, cx| {
+        root.select_remote_item(workspace::Item::Mission("remote-mission".into()), cx);
+        if let Some(ws) = root.remote_client.remote_mission_workspace() {
+            ws.update(cx, |ws, cx| {
+                ws.select_mission_session("m1-coder", window, cx);
+            });
+        }
+    })
+    .unwrap();
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+
+    win2.update(&mut visual2, |root, window, cx| {
+        root.select_remote_item(workspace::Item::Mission("remote-mission".into()), cx);
+        if let Some(ws) = root.remote_client.remote_mission_workspace() {
+            ws.update(cx, |ws, cx| {
+                ws.select_mission_session("m1-coder", window, cx);
+            });
+        }
+    })
+    .unwrap();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+
+    win3.update(&mut visual3, |root, window, cx| {
+        root.select_remote_item(workspace::Item::Mission("remote-mission-2".into()), cx);
+        if let Some(ws) = root.remote_client.remote_mission_workspace() {
+            ws.update(cx, |ws, cx| {
+                ws.select_mission_session("m2-coder", window, cx);
+            });
+        }
+    })
+    .unwrap();
+    visual3.refresh().unwrap();
+    visual3.run_until_parked();
+
+    let mission_batch = guards
+        .try_reserve("host", "m1-shell")
+        .expect("reserve M1 drawer shell upload");
+    fake.takes.lock().unwrap().clear();
+    fake.window_takes.lock().unwrap().clear();
+
+    let take_m1 = visual2
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("passive W2 on M1 must render ControlBar Take control button");
+    visual2.simulate_click(take_m1.center(), Default::default());
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+    win2.read_with(&visual2, |root, _| {
+        assert!(
+            root.remote_client.workspace().unwrap().mission_secondary,
+            "M1 drawer shell upload must keep W2 secondary on M1"
+        );
+        let toast = root
+            .toasts
+            .active()
+            .expect("W2 must receive wait notice on blocked M1 Take control");
+        assert_eq!(toast.tone, ToastTone::Info);
+        assert_eq!(toast.message, "Wait for the upload to finish.");
+    })
+    .unwrap();
+    assert!(fake.window_takes.lock().unwrap().is_empty());
+
+    // Passive Enter on M1 is also blocked while M1's drawer shell upload is active.
+    win2.update(&mut visual2, |root, window, cx| {
+        root.remote_client
+            .focus_terminal_and_clear_dropped("m1-coder", window, cx);
+    })
+    .unwrap();
+    visual2.simulate_keystrokes("enter");
+    visual2.run_until_parked();
+    assert!(fake.window_takes.lock().unwrap().is_empty());
+
+    // Unrelated Mission M2 on the same host can still be taken immediately by W2.
+    win2.update(&mut visual2, |root, window, cx| {
+        root.select_remote_item(workspace::Item::Mission("remote-mission-2".into()), cx);
+        if let Some(ws) = root.remote_client.remote_mission_workspace() {
+            ws.update(cx, |ws, cx| {
+                ws.select_mission_session("m2-coder", window, cx);
+            });
+        }
+    })
+    .unwrap();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+    let take_m2 = visual2
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("passive W2 on M2 must render ControlBar Take control button");
+    visual2.simulate_click(take_m2.center(), Default::default());
+    wait_until(
+        &mut visual2,
+        "unrelated Mission M2 Take control succeeds despite M1 drawer upload",
+        |visual| {
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            win2.read_with(visual, |root, _| {
+                !root.remote_client.workspace().unwrap().mission_secondary
+            })
+            .unwrap()
+        },
+    );
+
+    // Release M1 drawer upload, return W2 to M1 -> fresh Take control succeeds.
+    assert!(guards.release("host", "m1-shell", mission_batch));
+    win2.update(&mut visual2, |root, window, cx| {
+        root.select_remote_item(workspace::Item::Mission("remote-mission".into()), cx);
+        if let Some(ws) = root.remote_client.remote_mission_workspace() {
+            ws.update(cx, |ws, cx| {
+                ws.select_mission_session("m1-coder", window, cx);
+            });
+        }
+    })
+    .unwrap();
+    visual2.refresh().unwrap();
+    visual2.run_until_parked();
+    let take_m1_retry = visual2
+        .debug_bounds("CONTROL_BAR_TAKE_ACTION")
+        .expect("passive W2 back on M1 must render ControlBar Take control button");
+    visual2.simulate_click(take_m1_retry.center(), Default::default());
+    wait_until(
+        &mut visual2,
+        "fresh Take control on M1 succeeds after M1 upload settles",
+        |visual| {
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            win2.read_with(visual, |root, _| {
+                !root.remote_client.workspace().unwrap().mission_secondary
+            })
+            .unwrap()
+        },
+    );
+
+    // 3. Progress timer origin check: returning to this computer before 300 ms suppresses a
+    //    stray progress toast from the originating window's in-flight RPC.
+    win1.update(&mut visual1, |root, _, cx| {
+        root.select_remote_item(workspace::Item::Tab("remote-tab".into()), cx);
+    })
+    .unwrap();
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    let (rpc_in_tx, rpc_in_rx) = mpsc::channel();
+    let (rpc_rel_tx, rpc_rel_rx) = mpsc::channel();
+    fake.upload_gates
+        .lock()
+        .unwrap()
+        .push_back((rpc_in_tx, rpc_rel_rx));
+    let png = Image::from_bytes(ImageFormat::Png, runner_core::attachments::test_png());
+    win1.update(&mut visual1, |root, window, cx| {
+        root.remote_client
+            .focus_terminal_and_clear_dropped("s", window, cx);
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(png)],
+        });
+        window.dispatch_action(Box::new(Paste), cx);
+    })
+    .unwrap();
+    wait_until(&mut visual1, "W1 enters RPC before 300 ms", |visual| {
+        visual.run_until_parked();
+        rpc_in_rx.try_recv().is_ok()
+    });
+    let leave_batch = guards
+        .is_active("host", "s")
+        .expect("W1 batch active during RPC");
+    win1.update(&mut visual1, |root, window, cx| {
+        root.return_to_this_computer(window, cx);
+    })
+    .unwrap();
+    visual1.refresh().unwrap();
+    visual1.run_until_parked();
+    visual1
+        .background_executor
+        .advance_clock(std::time::Duration::from_millis(350));
+    visual1.run_until_parked();
+    win1.read_with(&visual1, |root, _| {
+        assert!(
+            root.toasts.active().is_none(),
+            "300 ms progress timer must not show a stray toast after leaving the remote computer"
+        );
+    })
+    .unwrap();
+    rpc_rel_tx.send(()).unwrap();
+    wait_until(&mut visual1, "departed W1 upload settles", |visual| {
+        visual.run_until_parked();
+        guards.is_completed(leave_batch) && guards.is_active("host", "s").is_none()
+    });
 }

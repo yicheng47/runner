@@ -46,6 +46,16 @@ pub enum ToastOwner {
         computer_id: String,
         session_id: String,
     },
+    RemoteUploadProgress {
+        computer_id: String,
+        session_id: String,
+        batch_id: u64,
+    },
+    RemoteUploadWait {
+        computer_id: String,
+        session_id: String,
+        batch_id: u64,
+    },
     MissionAction {
         computer_id: Option<String>,
         mission_id: String,
@@ -64,6 +74,8 @@ impl ToastOwner {
             Self::RemoteAction { .. }
                 | Self::RemoteInput { .. }
                 | Self::RemoteControl { .. }
+                | Self::RemoteUploadProgress { .. }
+                | Self::RemoteUploadWait { .. }
                 | Self::MissionAction {
                     computer_id: Some(_),
                     ..

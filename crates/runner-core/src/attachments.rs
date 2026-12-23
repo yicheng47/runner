@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
@@ -9,8 +9,225 @@ use crate::{Error, Event, EventDraft, EventLog, Result};
 
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_UPLOAD_FILES: usize = MAX_ATTACHMENTS;
+pub const MAX_UPLOAD_FILE_BYTES: u64 = MAX_IMAGE_BYTES;
+pub const MAX_UPLOAD_BATCH_BYTES: u64 = 32 * 1024 * 1024;
+pub const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_SIDE: u32 = 16_384;
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RemoteUploadError {
+    TooManyFiles { max: usize },
+    FileTooLarge { name: String, max_bytes: u64 },
+    BatchTooLarge { max_bytes: u64 },
+    NotRegularFile { name: String },
+    InvalidImage { name: String },
+    ImageDimensions { name: String },
+    UnreadableFile { name: String },
+    HostUpdateRequired,
+    HostBusy,
+    ControlLost,
+    TerminalNotRunning,
+    TerminalNotAttached,
+    Disconnected,
+    TimedOut,
+    Cancelled,
+    PasteUnconfirmed,
+    UploadInProgress,
+    Failed { detail: String },
+}
+
+impl std::fmt::Display for RemoteUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyFiles { max } => write!(f, "Up to {max} files can be uploaded at once."),
+            Self::FileTooLarge { name, max_bytes } => write!(
+                f,
+                "{name} exceeds the {} MiB file size limit.",
+                max_bytes / (1024 * 1024)
+            ),
+            Self::BatchTooLarge { max_bytes } => write!(
+                f,
+                "Selected files exceed the {} MiB batch limit.",
+                max_bytes / (1024 * 1024)
+            ),
+            Self::NotRegularFile { name } => write!(f, "{name} is not a regular file."),
+            Self::InvalidImage { name } => write!(f, "{name} is a corrupt or unsupported image."),
+            Self::ImageDimensions { name } => write!(f, "{name} image dimensions are too large."),
+            Self::UnreadableFile { name } => write!(f, "Cannot read {name}."),
+            Self::HostUpdateRequired => {
+                f.write_str("Update Runner on the remote computer to paste images or files.")
+            }
+            Self::HostBusy => {
+                f.write_str("The remote computer is busy with other uploads. Try again shortly.")
+            }
+            Self::ControlLost => {
+                f.write_str("Terminal control was lost before the paste finished.")
+            }
+            Self::TerminalNotRunning => f.write_str("The remote terminal is no longer running."),
+            Self::TerminalNotAttached => f.write_str("The remote terminal is not attached."),
+            Self::Disconnected => {
+                f.write_str("The remote connection dropped before the paste completed.")
+            }
+            Self::TimedOut => f.write_str("The remote file upload timed out."),
+            Self::Cancelled => f.write_str("The remote file upload was cancelled."),
+            Self::PasteUnconfirmed => {
+                f.write_str("Paste unconfirmed. Check the terminal before trying again.")
+            }
+            Self::UploadInProgress => f.write_str("Wait for the upload to finish."),
+            Self::Failed { detail } => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for RemoteUploadError {}
+
+pub fn sniff_image_extension(bytes: &[u8]) -> Option<&'static str> {
+    match image::guess_format(bytes).ok()? {
+        ImageFormat::Png => Some("png"),
+        ImageFormat::Jpeg => Some("jpg"),
+        ImageFormat::Gif => Some("gif"),
+        ImageFormat::WebP => Some("webp"),
+        _ => None,
+    }
+}
+
+pub struct ValidatedUploadFile {
+    pub file: File,
+    pub name: String,
+    pub size: u64,
+    pub media_type: Option<String>,
+    pub is_image: bool,
+}
+
+fn source_display_name(source: &AttachmentSource) -> String {
+    if !source.name.is_empty() {
+        return source.name.clone();
+    }
+    source
+        .path
+        .file_name()
+        .unwrap_or(source.path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn inspect_upload_source(
+    source: &AttachmentSource,
+) -> std::result::Result<ValidatedUploadFile, RemoteUploadError> {
+    let name = source_display_name(source);
+    if !source.path.is_absolute() || source.path.to_str().is_none() {
+        return Err(RemoteUploadError::UnreadableFile { name });
+    }
+    let meta = source
+        .path
+        .metadata()
+        .map_err(|_| RemoteUploadError::UnreadableFile { name: name.clone() })?;
+    if !meta.is_file() {
+        return Err(RemoteUploadError::NotRegularFile { name });
+    }
+    let mut file = File::open(&source.path)
+        .map_err(|_| RemoteUploadError::UnreadableFile { name: name.clone() })?;
+    let mut header = Vec::new();
+    (&mut file)
+        .take(32)
+        .read_to_end(&mut header)
+        .map_err(|_| RemoteUploadError::UnreadableFile { name: name.clone() })?;
+    let detected = image::guess_format(&header).ok().and_then(image_format);
+    let claims_image = source.require_image
+        || ImageFormat::from_path(&source.path)
+            .ok()
+            .and_then(image_format)
+            .is_some()
+        || ImageFormat::from_path(&name)
+            .ok()
+            .and_then(image_format)
+            .is_some();
+
+    if meta.len() > MAX_UPLOAD_FILE_BYTES {
+        return Err(RemoteUploadError::FileTooLarge {
+            name,
+            max_bytes: MAX_UPLOAD_FILE_BYTES,
+        });
+    }
+
+    if let Some(format) = detected {
+        let mut data = header;
+        (&mut file)
+            .take(MAX_UPLOAD_FILE_BYTES + 1 - data.len() as u64)
+            .read_to_end(&mut data)
+            .map_err(|_| RemoteUploadError::UnreadableFile { name: name.clone() })?;
+        if data.len() as u64 > MAX_UPLOAD_FILE_BYTES {
+            return Err(RemoteUploadError::FileTooLarge {
+                name,
+                max_bytes: MAX_UPLOAD_FILE_BYTES,
+            });
+        }
+        decode(&data, format).map_err(|error| match error {
+            AttachmentError::Dimensions => {
+                RemoteUploadError::ImageDimensions { name: name.clone() }
+            }
+            AttachmentError::Size => RemoteUploadError::FileTooLarge {
+                name: name.clone(),
+                max_bytes: MAX_UPLOAD_FILE_BYTES,
+            },
+            _ => RemoteUploadError::InvalidImage { name: name.clone() },
+        })?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| RemoteUploadError::UnreadableFile { name: name.clone() })?;
+        return Ok(ValidatedUploadFile {
+            file,
+            name,
+            size: data.len() as u64,
+            media_type: Some(format.to_mime_type().to_owned()),
+            is_image: true,
+        });
+    }
+
+    if claims_image {
+        return Err(RemoteUploadError::InvalidImage { name });
+    }
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| RemoteUploadError::UnreadableFile { name: name.clone() })?;
+    Ok(ValidatedUploadFile {
+        file,
+        name,
+        size: meta.len(),
+        media_type: None,
+        is_image: false,
+    })
+}
+
+pub fn validate_upload_batch(
+    sources: &[AttachmentSource],
+) -> std::result::Result<Vec<ValidatedUploadFile>, RemoteUploadError> {
+    if sources.is_empty() {
+        return Err(RemoteUploadError::Failed {
+            detail: "No files were provided to upload.".into(),
+        });
+    }
+    if sources.len() > MAX_UPLOAD_FILES {
+        return Err(RemoteUploadError::TooManyFiles {
+            max: MAX_UPLOAD_FILES,
+        });
+    }
+    let mut validated = Vec::with_capacity(sources.len());
+    let mut total_bytes: u64 = 0;
+    for source in sources {
+        let item = inspect_upload_source(source)?;
+        total_bytes = total_bytes.saturating_add(item.size);
+        if total_bytes > MAX_UPLOAD_BATCH_BYTES {
+            return Err(RemoteUploadError::BatchTooLarge {
+                max_bytes: MAX_UPLOAD_BATCH_BYTES,
+            });
+        }
+        validated.push(item);
+    }
+    Ok(validated)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -393,5 +610,118 @@ mod tests {
             payload["attachments"][0]["path"] = "attachments/other.png".into();
             assert!(items(&payload).next().unwrap().path(root).is_none());
         }
+    }
+
+    #[test]
+    fn upload_batch_validation_enforces_count_file_batch_and_type_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let small_txt = root.join("small.txt");
+        fs::write(&small_txt, b"hello").unwrap();
+        let small_png = root.join("ok.png");
+        fs::write(&small_png, test_png()).unwrap();
+
+        // 8 items accepted; 9 items rejected.
+        let eight = vec![AttachmentSource::new(small_txt.clone(), false); MAX_UPLOAD_FILES];
+        assert_eq!(validate_upload_batch(&eight).unwrap().len(), 8);
+        let nine = vec![AttachmentSource::new(small_txt.clone(), false); MAX_UPLOAD_FILES + 1];
+        assert_eq!(
+            validate_upload_batch(&nine).err(),
+            Some(RemoteUploadError::TooManyFiles {
+                max: MAX_UPLOAD_FILES
+            })
+        );
+
+        // Exact 10 MiB regular file accepted; 10 MiB + 1 B rejected.
+        let ten_mib = root.join("ten.bin");
+        File::create(&ten_mib)
+            .unwrap()
+            .set_len(MAX_UPLOAD_FILE_BYTES)
+            .unwrap();
+        let validated_ten =
+            validate_upload_batch(&[AttachmentSource::new(ten_mib.clone(), false)]).unwrap();
+        assert_eq!(validated_ten[0].size, MAX_UPLOAD_FILE_BYTES);
+        assert!(!validated_ten[0].is_image);
+
+        let ten_plus_one = root.join("ten_plus_one.bin");
+        File::create(&ten_plus_one)
+            .unwrap()
+            .set_len(MAX_UPLOAD_FILE_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            validate_upload_batch(&[AttachmentSource::new(ten_plus_one, false)]),
+            Err(RemoteUploadError::FileTooLarge { .. })
+        ));
+
+        // Exact 32 MiB mixed batch (3x 10 MiB + 1x 2 MiB PNG-padded or regular) accepted;
+        // 32 MiB + 1 B and 4x 10 MiB rejected.
+        let two_mib = root.join("two.bin");
+        let two_mib_bytes = MAX_UPLOAD_BATCH_BYTES - 3 * MAX_UPLOAD_FILE_BYTES;
+        File::create(&two_mib)
+            .unwrap()
+            .set_len(two_mib_bytes)
+            .unwrap();
+        let two_mib_plus_one = root.join("two_plus_one.bin");
+        File::create(&two_mib_plus_one)
+            .unwrap()
+            .set_len(two_mib_bytes + 1)
+            .unwrap();
+        let mixed_exact_png = root.join("padded.png");
+        let mut png_bytes = test_png();
+        png_bytes.resize(two_mib_bytes as usize, 0);
+        fs::write(&mixed_exact_png, &png_bytes).unwrap();
+        let exact_batch = vec![
+            AttachmentSource::new(ten_mib.clone(), false),
+            AttachmentSource::new(ten_mib.clone(), false),
+            AttachmentSource::new(ten_mib.clone(), false),
+            AttachmentSource::new(mixed_exact_png, false),
+        ];
+        let validated_exact = validate_upload_batch(&exact_batch).unwrap();
+        assert_eq!(
+            validated_exact.iter().map(|item| item.size).sum::<u64>(),
+            MAX_UPLOAD_BATCH_BYTES
+        );
+        assert!(validated_exact[3].is_image);
+        assert_eq!(validated_exact[3].media_type.as_deref(), Some("image/png"));
+
+        let over_by_one = vec![
+            AttachmentSource::new(ten_mib.clone(), false),
+            AttachmentSource::new(ten_mib.clone(), false),
+            AttachmentSource::new(ten_mib.clone(), false),
+            AttachmentSource::new(two_mib_plus_one, false),
+        ];
+        assert_eq!(
+            validate_upload_batch(&over_by_one).err(),
+            Some(RemoteUploadError::BatchTooLarge {
+                max_bytes: MAX_UPLOAD_BATCH_BYTES
+            })
+        );
+
+        let four_tens = vec![AttachmentSource::new(ten_mib, false); 4];
+        assert_eq!(
+            validate_upload_batch(&four_tens).err(),
+            Some(RemoteUploadError::BatchTooLarge {
+                max_bytes: MAX_UPLOAD_BATCH_BYTES
+            })
+        );
+
+        // Directory, missing/unreadable file, and corrupt image rejected.
+        assert!(matches!(
+            validate_upload_batch(&[AttachmentSource::new(root.to_owned(), false)]),
+            Err(RemoteUploadError::NotRegularFile { .. })
+        ));
+        assert!(matches!(
+            validate_upload_batch(&[AttachmentSource::new(root.join("missing.txt"), false)]),
+            Err(RemoteUploadError::UnreadableFile { .. })
+        ));
+        let bad_png = root.join("bad.png");
+        fs::write(&bad_png, b"not a valid png").unwrap();
+        assert!(matches!(
+            validate_upload_batch(&[AttachmentSource::new(bad_png, false)]),
+            Err(RemoteUploadError::InvalidImage { .. })
+        ));
+        let ok_batch = validate_upload_batch(&[AttachmentSource::new(small_png, false)]).unwrap();
+        assert!(ok_batch[0].is_image);
     }
 }

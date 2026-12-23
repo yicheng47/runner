@@ -517,6 +517,9 @@ pub fn role_delete(state: &AppCore, id: &str) -> Result<()> {
     state.sessions.kill_all_for_role(id)?;
     let mut conn = state.db.get()?;
     let captures = delete_returning_captures(&mut conn, id)?;
+    for capture in &captures {
+        state.uploads.remove_session_uploads(&capture.session_id);
+    }
     super::session::remove_deleted_captures(state, &captures);
     Ok(())
 }

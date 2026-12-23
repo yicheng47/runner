@@ -58,6 +58,7 @@ pub(super) struct RemotePane {
     pub(in crate::surfaces::remote_client) control_failed: bool,
     pub(super) auto_taken: bool,
     pub(super) was_secondary: bool,
+    pub(super) active_upload_batch: Option<u64>,
 }
 
 pub(crate) struct RemoteWindow {
@@ -337,10 +338,9 @@ impl RemoteClient {
     pub(crate) fn remote_terminal_interactive(&self, id: &str, cx: &App) -> bool {
         self.workspace.as_ref().is_some_and(|remote| {
             remote.connection == Connection::Connected
-                && remote
-                    .terminals
-                    .get(id)
-                    .is_some_and(|pane| pane.attachment.terminal.control().desktop())
+                && remote.terminals.get(id).is_some_and(|pane| {
+                    !pane.transport.is_passive() && pane.attachment.terminal.control().desktop()
+                })
                 && self
                     .app_store
                     .read(cx)
@@ -710,6 +710,64 @@ impl RemoteClient {
             return None;
         };
         remote.layouts.get(id)
+    }
+
+    pub(crate) fn active_group_upload_target(&self, cx: &App) -> Option<(String, Vec<String>)> {
+        let remote = self.workspace.as_ref()?;
+        let computer = remote.computer.id.clone();
+        let overview = state(&self.app_store, cx)
+            .read(cx)
+            .overviews
+            .get(&computer)
+            .cloned();
+        let mut sessions = Vec::new();
+        let mut push_unique = |id: String| {
+            if !sessions.contains(&id) {
+                sessions.push(id);
+            }
+        };
+        match remote.active.as_ref()? {
+            Item::Tab(tab_id) => {
+                if let Some(layout) = remote.layouts.get(tab_id) {
+                    for id in layout.all_session_ids() {
+                        push_unique(id);
+                    }
+                }
+                if let Some(tab) = overview
+                    .as_ref()
+                    .and_then(|overview| overview.tabs.iter().find(|tab| &tab.id == tab_id))
+                {
+                    collect_overview_pane_sessions(&tab.panes, &mut push_unique);
+                    for shell in &tab.shells {
+                        push_unique(shell.clone());
+                    }
+                }
+            }
+            Item::Mission(mission_id) => {
+                for id in remote
+                    .mission_workspace
+                    .read(cx)
+                    .remote_all_control_sessions(cx)
+                {
+                    push_unique(id);
+                }
+                if let Some(mission) = overview.as_ref().and_then(|overview| {
+                    overview
+                        .missions
+                        .iter()
+                        .find(|mission| &mission.id == mission_id)
+                }) {
+                    for member in &mission.members {
+                        push_unique(member.session.clone());
+                    }
+                    for shell in &mission.shells {
+                        push_unique(shell.clone());
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some((computer, sessions))
     }
 
     pub(crate) fn current_subjects(&self) -> Vec<runner_core::protocol::window::Subject> {
@@ -1320,5 +1378,22 @@ impl NativeRoot {
         } else if !shell_titles_changed.is_empty() {
             self.publish_or_coalesce_remote_titles(epoch, shell_titles_changed, cx);
         }
+    }
+}
+
+fn collect_overview_pane_sessions(
+    pane: &runner_core::companion::Pane,
+    push: &mut impl FnMut(String),
+) {
+    match pane {
+        runner_core::companion::Pane::Leaf {
+            session: Some(session),
+        } => push(session.clone()),
+        runner_core::companion::Pane::Split { a, b, .. } => {
+            collect_overview_pane_sessions(a, push);
+            collect_overview_pane_sessions(b, push);
+        }
+        runner_core::companion::Pane::Leaf { session: None }
+        | runner_core::companion::Pane::Unknown(_) => {}
     }
 }

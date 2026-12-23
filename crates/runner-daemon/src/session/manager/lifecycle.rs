@@ -242,7 +242,19 @@ impl SessionManager {
         let Some(state) = self.session_state(session_id) else {
             return self.stop_retained_late_handles_for_session(session_id);
         };
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_kill_control_lock_hooks
+            .lock()
+            .unwrap()
+            .remove(session_id)
+        {
+            hook();
+        }
         let (rt_session, gen_stop) = {
+            // Serialize the killed-state transition with terminal admission in the established
+            // control-then-state lock order, releasing both locks before runtime.stop or joins.
+            let _control = self.terminal_control.lock().unwrap();
             let mut state = state.lock().unwrap();
             match state
                 .handle
@@ -257,6 +269,7 @@ impl SessionManager {
                 None => {
                     // Already gone from live map; still retry any retained late handle.
                     drop(state);
+                    drop(_control);
                     return self.stop_retained_late_handles_for_session(session_id);
                 }
             }

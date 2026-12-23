@@ -1,5 +1,5 @@
 mod actions;
-mod notices;
+pub(crate) mod notices;
 mod sidebar;
 mod switcher;
 mod team_sidebar;

@@ -37,6 +37,16 @@ Terminal control applies to an entire tab—including all panes in a split tab�
 
 Terminal images stay on the host computer; remote terminals display text only.
 
+## Paste images and files into remote terminals
+
+Paste screenshots (**⌘V** on macOS, **Ctrl+V** on Windows and Linux, or **Edit → Paste**), paste copied files, or drag local files onto any interactive remote terminal—including direct chats, split panes, mission member terminals, and drawer shells. Runner uploads the files over the encrypted remote channel to the host, leaves the host clipboard untouched, and pastes the quoted host paths in order as one paste (translating paths for WSL2 sessions on Windows hosts) without pressing Enter for you.
+
+- **Limits:** Up to 8 items per paste or drop, 10 MiB per file, and 32 MiB per batch. Clipboard images are encoded as PNG and regular files keep their original bytes; invalid images, directories, and oversized batches are rejected before anything is uploaded.
+- **While uploading:** If an upload runs past 300 ms, Runner shows a progress toast until it finishes. Typing, Enter, IME commits, text pastes, and a second upload in that terminal—as well as explicit **Take control** (button or passive Enter) from another local window on the same remote tab or mission—are rejected immediately with one wait notice and never queued or replayed, so click **Take control** again after the paste settles. Selection, copy, scrolling, resizing, sibling panes, unrelated tabs or missions, host takeover, and automatic handoff if the owning window leaves keep working.
+- **Uncertain outcomes:** If the connection drops or times out after the commit may have reached the host, Runner reports *Paste unconfirmed. Check the terminal before trying again.* and never retries automatically.
+- **Retention and cleanup:** Uploaded files are stored privately on the host under `<app_data_dir>/remote-uploads/terminal/<session_id>/` (`0600` on Unix) so they survive turns and resumes for up to 24 hours, subject to a 256 MiB oldest-first cap across terminal uploads. Archiving or deleting a session removes its uploads immediately.
+- **Agent file access and older hosts:** Agents read the staged path with their existing session permissions; sandboxed runtimes keep their normal rules and may prompt for approval or be unable to read outside the workspace. Against an older host without upload support, plain text paste keeps working while image or file paste asks you to update the host instead of pasting local paths.
+
 ## Remote worktrees and missions
 
 From a remote desktop window you can start, split, stop, resume, fork, rename, and archive chats; open and close shells; browse the host's folders; start and steer crew missions; link or unlink missions; answer or dismiss feed questions; and add or remove mission roles. The remote desktop launcher uses a saved crew, while the CLI (`runner --node <node> mission start`) supports both saved crews and crewless missions on hosts that advertise support.

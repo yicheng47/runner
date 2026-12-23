@@ -382,6 +382,7 @@ pub(crate) async fn project_delete_impl(state: &AppCore, id: &str) -> Result<Pro
         removed
     };
     for session_id in archived_ids.iter().chain(&deleted_ids) {
+        state.uploads.remove_session_uploads(session_id);
         state.sessions.forget_session_state(session_id);
     }
     Ok(ProjectDeleteOutcome {

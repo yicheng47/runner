@@ -1,6 +1,7 @@
 mod directory;
 mod route;
 mod terminal;
+mod upload;
 
 #[cfg(test)]
 use super::TestGate;
@@ -377,6 +378,14 @@ pub(super) struct ClientTestHooks {
     pub shared_overview_joined: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     pub explicit_overview_sent: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     pub request_sent: StdMutex<Option<Arc<tokio::sync::Notify>>>,
+    pub upload_after_start_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub upload_between_chunks_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub upload_before_commit_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub remote_input_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub route_before_commit_drain_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub upload_batch_timeout_override: StdMutex<Option<Duration>>,
+    pub upload_request_timeout_override: StdMutex<Option<Duration>>,
+    pub hold_commit_dispatch: Arc<AtomicBool>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -1057,6 +1066,41 @@ impl Client {
                 _ = wait_for_power_change(&mut power_rx) => {}
                 _ = wait_for_u64_change(&mut wake_released_rx) => {}
             }
+        }
+    }
+
+    pub(super) fn snapshot_shutdown_routes(
+        &self,
+    ) -> Vec<(Option<super::WriterCloseHandle>, watch::Receiver<bool>)> {
+        let routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());
+        routes
+            .values()
+            .map(|route| {
+                let close_handle = route
+                    .handoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .close_handle
+                    .clone();
+                (close_handle, route.subscribe_exited())
+            })
+            .collect()
+    }
+
+    pub(super) async fn finish_shutdown_routes(
+        routes: Vec<(Option<super::WriterCloseHandle>, watch::Receiver<bool>)>,
+    ) {
+        if routes.is_empty() {
+            return;
+        }
+        let close_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        for (close_handle, _) in &routes {
+            if let Some(handle) = close_handle {
+                handle.trigger_close(None, CloseCode::Normal, close_deadline, None);
+            }
+        }
+        for (_, mut exited) in routes {
+            let _ = tokio::time::timeout_at(close_deadline, exited.wait_for(|done| *done)).await;
         }
     }
 
@@ -3977,6 +4021,15 @@ impl Client {
         ) {
             return Err("Use the terminal client path for terminal requests; the channel manages its handshake.".into());
         }
+        if matches!(
+            request,
+            c::ClientMessage::UploadStart(_)
+                | c::ClientMessage::UploadChunk(_)
+                | c::ClientMessage::UploadCancel(_)
+                | c::ClientMessage::TerminalPasteUploads(_)
+        ) {
+            return Err("Upload requests must use the dedicated remote upload path.".into());
+        }
         let route = self.route(&computer).await?;
         let result = route
             .request(move |id| {
@@ -3986,6 +4039,16 @@ impl Client {
             .await?;
         let features = route.features.lock().unwrap().clone();
         Ok(remote::RemoteResult { result, features })
+    }
+    pub async fn remote_terminal_paste_files(
+        &self,
+        computer: String,
+        session: String,
+        files: Vec<runner_core::attachments::AttachmentSource>,
+        cancel: CancellationToken,
+        started_at: Option<Instant>,
+    ) -> std::result::Result<u32, runner_core::attachments::RemoteUploadError> {
+        upload::paste_terminal_files(self, computer, session, files, cancel, started_at).await
     }
     pub async fn overview_for(&self, id: String, owner: Option<u64>) -> Result<c::Overview> {
         let route = self.route(&id).await?;
@@ -4124,6 +4187,19 @@ impl Client {
         result
     }
     pub async fn input(&self, computer: String, session: String, bytes: Vec<u8>) -> Result<()> {
+        #[cfg(test)]
+        {
+            let gate = self
+                .0
+                .hooks
+                .remote_input_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+        }
         // Input uses an existing ready route only. Opening or reconnecting must never queue keystrokes.
         let (route, generation) = {
             let route = self

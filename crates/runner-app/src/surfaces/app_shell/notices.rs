@@ -350,6 +350,114 @@ impl NativeRoot {
         );
     }
 
+    pub(crate) fn show_remote_upload_progress_toast(
+        &mut self,
+        computer_id: String,
+        session_id: String,
+        batch_id: u64,
+        message: impl Into<runner_app::i18n::Text>,
+        cx: &mut Context<Self>,
+    ) {
+        let already_showing_wait = self.toasts.active().is_some_and(|toast| {
+            matches!(
+                &toast.owner,
+                Some(crate::toast::ToastOwner::RemoteUploadWait {
+                    computer_id: active_computer,
+                    session_id: active_session,
+                    batch_id: active_batch,
+                }) if active_computer == &computer_id
+                    && active_session == &session_id
+                    && *active_batch == batch_id
+            )
+        });
+        if already_showing_wait {
+            return;
+        }
+        self.show_toast_inner(
+            message,
+            ToastTone::Info,
+            None,
+            None,
+            Some(crate::toast::ToastOwner::RemoteUploadProgress {
+                computer_id,
+                session_id,
+                batch_id,
+            }),
+            cx,
+        );
+    }
+
+    pub(crate) fn show_remote_upload_wait_toast(
+        &mut self,
+        computer_id: String,
+        session_id: String,
+        batch_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast_inner(
+            crate::i18n::message("client.upload_wait"),
+            ToastTone::Info,
+            Some(ToastTone::Info.default_duration_ms()),
+            None,
+            Some(crate::toast::ToastOwner::RemoteUploadWait {
+                computer_id,
+                session_id,
+                batch_id,
+            }),
+            cx,
+        );
+    }
+
+    pub(crate) fn dismiss_remote_upload_toasts(
+        &mut self,
+        computer_id: &str,
+        session_id: &str,
+        batch_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self.toasts.active().is_some_and(|toast| {
+            matches!(
+                &toast.owner,
+                Some(
+                    crate::toast::ToastOwner::RemoteUploadProgress {
+                        computer_id: active_computer,
+                        session_id: active_session,
+                        batch_id: active_batch,
+                    } | crate::toast::ToastOwner::RemoteUploadWait {
+                        computer_id: active_computer,
+                        session_id: active_session,
+                        batch_id: active_batch,
+                    }
+                ) if active_computer == computer_id
+                    && active_session == session_id
+                    && *active_batch == batch_id
+            )
+        });
+        if matches {
+            self.dismiss_toast(cx);
+        }
+    }
+
+    pub(crate) fn show_remote_upload_error_toast(
+        &mut self,
+        computer_id: String,
+        session_id: String,
+        error: &runner_core::attachments::RemoteUploadError,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast_inner(
+            remote_upload_error_message(error),
+            ToastTone::Error,
+            Some(crate::toast::ERROR_TOAST_DURATION_MS),
+            None,
+            Some(crate::toast::ToastOwner::RemoteInput {
+                computer_id,
+                session_id,
+            }),
+            cx,
+        );
+    }
+
     pub(crate) fn show_remote_control_failed(
         &mut self,
         computer_id: String,
@@ -719,5 +827,58 @@ impl NativeRoot {
         })
         .detach();
         cx.notify();
+    }
+}
+
+pub(crate) fn remote_upload_error_message(
+    error: &runner_core::attachments::RemoteUploadError,
+) -> runner_app::i18n::Text {
+    use runner_core::attachments::RemoteUploadError;
+    match error {
+        RemoteUploadError::TooManyFiles { max } => {
+            crate::i18n::messagef("client.upload_too_many_files", &[("max", max.to_string())])
+        }
+        RemoteUploadError::FileTooLarge { name, max_bytes } => crate::i18n::messagef(
+            "client.upload_file_too_large",
+            &[
+                ("name", name.clone()),
+                ("limit", (max_bytes / (1024 * 1024)).to_string()),
+            ],
+        ),
+        RemoteUploadError::BatchTooLarge { max_bytes } => crate::i18n::messagef(
+            "client.upload_batch_too_large",
+            &[("limit", (max_bytes / (1024 * 1024)).to_string())],
+        ),
+        RemoteUploadError::NotRegularFile { name } => {
+            crate::i18n::messagef("client.upload_not_regular_file", &[("name", name.clone())])
+        }
+        RemoteUploadError::InvalidImage { name } => {
+            crate::i18n::messagef("client.upload_invalid_image", &[("name", name.clone())])
+        }
+        RemoteUploadError::ImageDimensions { name } => {
+            crate::i18n::messagef("client.upload_image_dimensions", &[("name", name.clone())])
+        }
+        RemoteUploadError::UnreadableFile { name } => {
+            crate::i18n::messagef("client.upload_unreadable_file", &[("name", name.clone())])
+        }
+        RemoteUploadError::HostUpdateRequired => {
+            crate::i18n::message("client.upload_host_update_required")
+        }
+        RemoteUploadError::HostBusy => crate::i18n::message("client.upload_host_busy"),
+        RemoteUploadError::ControlLost => crate::i18n::message("client.upload_control_lost"),
+        RemoteUploadError::TerminalNotRunning => {
+            crate::i18n::message("client.upload_terminal_not_running")
+        }
+        RemoteUploadError::TerminalNotAttached => {
+            crate::i18n::message("client.upload_terminal_not_attached")
+        }
+        RemoteUploadError::Disconnected => crate::i18n::message("client.upload_disconnected"),
+        RemoteUploadError::TimedOut => crate::i18n::message("client.upload_timed_out"),
+        RemoteUploadError::Cancelled => crate::i18n::message("client.upload_cancelled"),
+        RemoteUploadError::PasteUnconfirmed => {
+            crate::i18n::message("client.upload_paste_unconfirmed")
+        }
+        RemoteUploadError::UploadInProgress => crate::i18n::message("client.upload_wait"),
+        RemoteUploadError::Failed { .. } => crate::i18n::message("client.upload_failed"),
     }
 }
