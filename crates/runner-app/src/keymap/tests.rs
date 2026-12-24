@@ -2036,3 +2036,57 @@ fn find_in_settings_binds_cmd_or_ctrl_f_only_inside_settings_and_suspends_during
         &Keystroke::parse_with_os("cmd-f", host_os()).unwrap()
     ));
 }
+
+#[test]
+fn ctrl_insert_binds_copy_keep_selection_only_in_windows_terminals() {
+    let cx = gpui::TestAppContext::single();
+    cx.update(|cx| {
+        for mode in [
+            TerminalCtrlKeys::RunnerFirst,
+            TerminalCtrlKeys::TerminalFirst,
+        ] {
+            install_bindings(cx, &KeymapOverrides::new(), mode, false);
+            #[cfg(windows)]
+            {
+                assert_fires(cx, "ctrl-insert", TERMINAL, Some(&crate::CopyKeepSelection));
+                assert_fires(
+                    cx,
+                    "ctrl-insert",
+                    MISSION_TERMINAL,
+                    Some(&crate::CopyKeepSelection),
+                );
+                assert_fires(cx, "ctrl-c", TERMINAL, Some(&Copy));
+                for outside in [
+                    SIDEBAR,
+                    &["Root", "TextInput"][..],
+                    &["Root", "FileViewer"][..],
+                    &["Root", "MissionFeed"][..],
+                    &["Root", "Settings"][..],
+                ] {
+                    assert_fires(cx, "ctrl-insert", outside, None);
+                }
+                for other_insert in [
+                    "insert",
+                    "shift-insert",
+                    "alt-insert",
+                    "ctrl-shift-insert",
+                    "ctrl-alt-insert",
+                ] {
+                    assert_fires(cx, other_insert, TERMINAL, None);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                assert_fires(cx, "ctrl-insert", TERMINAL, None);
+                assert_fires(cx, "ctrl-insert", MISSION_TERMINAL, None);
+                assert_eq!(
+                    cx.key_bindings()
+                        .borrow()
+                        .bindings_for_action(&crate::CopyKeepSelection)
+                        .count(),
+                    0
+                );
+            }
+        }
+    });
+}

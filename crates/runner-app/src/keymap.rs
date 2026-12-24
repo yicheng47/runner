@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use gpui::{App, KeyBinding, Keystroke};
 use serde::{Deserialize, Deserializer, Serialize};
 
+#[cfg(windows)]
+use crate::CopyKeepSelection;
 #[cfg(target_os = "macos")]
 use crate::{Hide, HideOthers, Minimize, Quit, QuitAndStopSessions};
 
@@ -1317,6 +1319,8 @@ pub(crate) fn install_bindings(
     cx.clear_key_bindings();
     cx.bind_keys([
         load_binding(&platform_default("cmd-c"), Copy, Some("Terminal"), cx),
+        #[cfg(windows)]
+        load_binding("ctrl-insert", CopyKeepSelection, Some("Terminal"), cx),
         #[cfg(target_os = "macos")]
         load_binding(&platform_default("cmd-c"), Copy, Some("MissionFeed"), cx),
         #[cfg(any(windows, target_os = "linux"))]

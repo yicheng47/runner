@@ -12,7 +12,7 @@ use gpui::{
 use runner_app::terminal_ime::TerminalInput;
 use runner_app::ui::button::spinner;
 use runner_app::ui::{Button, ButtonSize, ButtonVariant, Scrollbar};
-use runner_app::{Copy, Paste};
+use runner_app::{Copy, CopyKeepSelection, Paste};
 use runner_core::protocol::{ClientEvent, DaemonClient, Runtime};
 use runner_terminal::terminal::{TerminalMirror, TerminalView};
 
@@ -469,6 +469,20 @@ impl AgentUpdateDialog {
         }
     }
 
+    fn on_terminal_copy_preserving_selection(&mut self, cx: &mut Context<Self>) {
+        let copied = self.terminal.as_ref().is_some_and(|attached| {
+            let selection_id = attached.interaction.read(cx).active_selection_id();
+            crate::terminal::input::copy_selection_preserving_for(
+                &attached.terminal,
+                selection_id,
+                cx,
+            )
+        });
+        if !copied {
+            cx.propagate();
+        }
+    }
+
     fn render_terminal(&self, style: TerminalStyle, cx: &mut Context<Self>) -> AnyElement {
         let background = crate::terminal::element::to_hsla(style.palette.background, 1.);
         let Some(attached) = &self.terminal else {
@@ -488,6 +502,9 @@ impl AgentUpdateDialog {
             .pr_1()
             .bg(background)
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.on_terminal_copy(cx)))
+            .on_action(cx.listener(|this, _: &CopyKeepSelection, _, cx| {
+                this.on_terminal_copy_preserving_selection(cx);
+            }))
             .when(running, |surface| {
                 surface
                     .on_key_down(cx.listener(|this, event, _, cx| this.on_terminal_key(event, cx)))

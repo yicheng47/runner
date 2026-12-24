@@ -1040,9 +1040,11 @@ impl MissionWorkspace {
             let open_find = terminal_find.clone();
             let key_id = session_id.clone();
             let copy_id = session_id.clone();
+            let copy_keep_id = session_id.clone();
             let paste_id = session_id.clone();
             let root = cx.entity();
             let copy_root = root.clone();
+            let copy_keep_root = root.clone();
             let mut surface = div()
                 .id(SharedString::from(format!(
                     "mission-drawer-terminal-{session_id}"
@@ -1076,6 +1078,15 @@ impl MissionWorkspace {
                 .on_action(move |action: &Copy, window, cx| {
                     copy_root.update(cx, |this, cx| {
                         this.on_mission_terminal_copy(&copy_id, action, window, cx)
+                    });
+                })
+                .on_action(move |_: &crate::CopyKeepSelection, window, cx| {
+                    copy_keep_root.update(cx, |this, cx| {
+                        this.on_mission_terminal_copy_preserving_selection(
+                            &copy_keep_id,
+                            window,
+                            cx,
+                        )
                     });
                 })
                 .on_action(move |_: &crate::FindInTerminal, window, cx| {

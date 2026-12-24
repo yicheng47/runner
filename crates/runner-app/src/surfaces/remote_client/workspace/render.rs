@@ -250,6 +250,8 @@ impl RemoteClient {
         let key_terminal = terminal.clone();
         let copy_terminal = terminal.clone();
         let copy_interaction = pane.attachment.terminal_interaction.clone();
+        let copy_keep_terminal = terminal.clone();
+        let copy_keep_interaction = pane.attachment.terminal_interaction.clone();
         let paste_terminal = terminal.clone();
         let input = pane.attachment.terminal_input.clone();
         let terminal_find = pane.attachment.terminal_find.clone();
@@ -362,6 +364,16 @@ impl RemoteClient {
                                 cx,
                             ) {
                                 #[cfg(any(windows, target_os = "linux"))]
+                                cx.propagate();
+                            }
+                        })
+                        .on_action(move |_: &crate::CopyKeepSelection, _, cx| {
+                            let selection_id = copy_keep_interaction.read(cx).active_selection_id();
+                            if !crate::terminal::input::copy_selection_preserving_for(
+                                &copy_keep_terminal,
+                                selection_id,
+                                cx,
+                            ) {
                                 cx.propagate();
                             }
                         })

@@ -701,6 +701,7 @@ impl NativeRoot {
                     && layout.is_resize_owner(&pane_id, &session_id);
                 let key_session_id = session_id.clone();
                 let copy_session_id = session_id.clone();
+                let copy_keep_session_id = session_id.clone();
                 let paste_session_id = session_id.clone();
                 let drop_session_id = session_id.clone();
                 let drop_pane_id = pane_id.clone();
@@ -729,6 +730,13 @@ impl NativeRoot {
                     })
                     .on_action(cx.listener(move |this, action: &Copy, window, cx| {
                         this.on_terminal_copy(&copy_session_id, action, window, cx);
+                    }))
+                    .on_action(cx.listener(move |this, _: &CopyKeepSelection, window, cx| {
+                        this.on_terminal_copy_preserving_selection(
+                            &copy_keep_session_id,
+                            window,
+                            cx,
+                        );
                     }))
                     .when(interactive || pane_passive, |surface| {
                         surface.on_key_down(cx.listener(move |this, event, window, cx| {

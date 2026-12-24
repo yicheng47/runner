@@ -786,6 +786,21 @@ impl NativeRoot {
         }
     }
 
+    pub(crate) fn on_terminal_copy_preserving_selection(
+        &mut self,
+        session_id: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let copied = self.attached.get(session_id).is_some_and(|chat| {
+            let selection_id = chat.terminal_interaction.read(cx).active_selection_id();
+            crate::terminal::input::copy_selection_preserving_for(&chat.terminal, selection_id, cx)
+        });
+        if !copied {
+            cx.propagate();
+        }
+    }
+
     pub(crate) fn on_paste(
         &mut self,
         session_id: &str,

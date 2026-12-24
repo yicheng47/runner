@@ -9414,3 +9414,152 @@ fn runner_light_session_pane_blends_with_cream_terminal_while_launcher_stays_coo
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn local_chat_pane_ctrl_insert_copies_scrollback_selection_without_scrolling_on_windows() {
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{ClipboardItem, TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::TabSet;
+    use runner_core::protocol::terminal::TerminalController;
+    use runner_terminal::{Column, GridPoint as Point, Line, SelectionKind as SelectionType, Side};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.settings.show_side_panel = false;
+    });
+    let (host_mirror, mirror, _tx, _ack) =
+        mirror_named("direct-agent", TerminalController::Desktop);
+    let mut lines = String::new();
+    for i in 1..=120 {
+        lines.push_str(&format!("line-{i:03}\r\n"));
+    }
+    mirror.test_feed(1, lines.as_bytes());
+    let layout = PaneLayout::single(Some("direct-agent"), &[]);
+    let row = store.read_with(&cx, |store, _| {
+        store
+            .client
+            .node_tab_upsert(runner_core::protocol::NodeTabUpsertInput {
+                id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+                parent_id: None,
+                name: String::new(),
+                layout: layout.serialize().unwrap(),
+            })
+            .unwrap()
+    });
+    store.update(&mut cx, |store, cx| {
+        store.replace_nodes(vec![row.clone()], cx);
+    });
+    let window = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "local-ctrl-insert".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.route = crate::AppRoute::Chat;
+        root.tabs = TabSet::from_rows(&[row]);
+        root.attached
+            .insert("direct-agent".into(), attached(mirror.clone(), cx, 80, 24));
+        root.focus_active_terminal(window, cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1200.), px(700.)));
+    visual.run_until_parked();
+
+    mirror.scroll_local(10);
+    let offset = mirror.scroll_state().display_offset;
+    assert!(offset >= 10, "expected scrollback offset, got {offset}");
+    let scroll_line = Line(-(offset as i32));
+    mirror.start_selection(
+        SelectionType::Simple,
+        Point::new(scroll_line, Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection(Point::new(scroll_line, Column(7)), Side::Right);
+    let expected = mirror.selection_text().unwrap();
+    assert!(
+        expected.starts_with("line-"),
+        "unexpected selection {expected:?}"
+    );
+
+    host_mirror.inputs.lock().unwrap().clear();
+    visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
+
+    visual.simulate_keystrokes("ctrl-insert");
+    visual.run_until_parked();
+
+    if cfg!(windows) {
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some(expected.clone())
+        );
+        assert_eq!(mirror.scroll_state().display_offset, offset);
+        assert_eq!(mirror.selection_text().as_deref(), Some(expected.as_str()));
+        assert!(host_mirror.inputs.lock().unwrap().is_empty());
+
+        // Ctrl+C still copies and clears the selection, then interrupts on a second press.
+        visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("stale".into())));
+        visual.simulate_keystrokes("ctrl-c");
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some(expected)
+        );
+        assert_eq!(mirror.selection_text(), None);
+        assert_eq!(mirror.scroll_state().display_offset, offset);
+        assert!(host_mirror.inputs.lock().unwrap().is_empty());
+
+        visual.simulate_keystrokes("ctrl-c");
+        visual.run_until_parked();
+        assert_eq!(*host_mirror.inputs.lock().unwrap(), vec![b"\x03".to_vec()]);
+        assert_eq!(mirror.scroll_state().display_offset, 0);
+
+        // Without a selection, Ctrl+Insert still forwards to the PTY.
+        host_mirror.inputs.lock().unwrap().clear();
+        mirror.scroll_local(10);
+        visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("keep".into())));
+        visual.simulate_keystrokes("ctrl-insert");
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("keep".into())
+        );
+        assert_eq!(
+            *host_mirror.inputs.lock().unwrap(),
+            vec![b"\x1b[2;5~".to_vec()]
+        );
+        assert_eq!(mirror.scroll_state().display_offset, 0);
+    } else {
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("before".into())
+        );
+        assert_eq!(
+            *host_mirror.inputs.lock().unwrap(),
+            vec![b"\x1b[2;5~".to_vec()]
+        );
+        assert_eq!(mirror.selection_text(), None);
+        assert_eq!(mirror.scroll_state().display_offset, 0);
+    }
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

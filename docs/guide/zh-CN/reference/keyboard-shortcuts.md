@@ -50,10 +50,10 @@ macOS 终端窗格中， **设置 → 终端 → 将 Option 用作 Meta 键（Se
 | 恢复焦点已停止聊天或任务成员 | ⇧⌘R | Ctrl+Shift+R |
 | 上一个任务消息流/会话标签页 | ⌘[ | Ctrl+[ |
 | 下一个任务消息流/会话标签页 | ⌘] | Ctrl+] |
-| 复制终端选区 | ⌘C | Ctrl+C |
+| 复制终端选区 | ⌘C | Ctrl+C（Windows 上也可使用 Ctrl+Insert） |
 | 粘贴 | ⌘V | Ctrl+V |
 
-Windows 和 Linux 上，终端有选区时 **Ctrl+C** 复制并清除选区，因此下一次 **Ctrl+C** 会作为中断送入终端；没有选区时直接作为中断。 **Ctrl+W**、 **Ctrl+D**、 **Ctrl+K**、 **Ctrl+S** 和 **Ctrl+M** 留给终端程序：Runner 使用 **Ctrl+Shift+W** 关闭窗格或标签页，使用 **Ctrl+Shift+D** 和 **Alt+Shift+D** 拆分，使用 **Ctrl+Shift+K** 打开搜索、**Ctrl+Shift+P** 打开根级命令，使用 **Ctrl+B** 切换左侧边栏。
+Windows 和 Linux 上，终端有选区时 **Ctrl+C** 复制并清除选区，因此下一次 **Ctrl+C** 会作为中断送入终端；没有选区时直接作为中断。Windows 上，终端有选区时 **Ctrl+Insert** 也会复制所选文本，且不清除选区、不滚动视图；没有选区时照常送入终端。 **Ctrl+W**、 **Ctrl+D**、 **Ctrl+K**、 **Ctrl+S** 和 **Ctrl+M** 留给终端程序：Runner 使用 **Ctrl+Shift+W** 关闭窗格或标签页，使用 **Ctrl+Shift+D** 和 **Alt+Shift+D** 拆分，使用 **Ctrl+Shift+K** 打开搜索、**Ctrl+Shift+P** 打开根级命令，使用 **Ctrl+B** 切换左侧边栏。
 
 ## 右侧边栏
 
