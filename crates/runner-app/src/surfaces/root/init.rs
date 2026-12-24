@@ -445,6 +445,7 @@ impl NativeRoot {
             log_dir,
             closing: false,
             window_active: window.is_window_active(),
+            last_remote_visibility: None,
             app_store: app_store.clone(),
             store_revisions,
             terminal_title_revisions: app_store.read(cx).terminal_title_revisions.clone(),

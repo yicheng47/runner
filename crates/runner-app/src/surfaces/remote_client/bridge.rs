@@ -130,6 +130,7 @@ impl NativeRoot {
             self.remote_client.record_reported_subjects(subjects);
             self.report_current_subjects(cx);
             self.sync_remote_state(cx);
+            self.sync_remote_visibility(window, cx);
         }
     }
 

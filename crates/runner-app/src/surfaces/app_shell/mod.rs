@@ -119,6 +119,7 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.sync_theme(window, cx);
+        self.sync_remote_visibility(window, cx);
         if self.command_palette.read(cx).is_open() {
             let palette = self.command_palette.read(cx);
             if self.right_sidebar_availability(cx) != palette.right_sidebar_availability()

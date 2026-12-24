@@ -34,6 +34,13 @@ impl PendingWindowTabViewed {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteVisibilityUpdate {
+    pub(crate) computer: Option<String>,
+    pub(crate) focused: Option<String>,
+    pub(crate) visible: Vec<String>,
+}
+
 struct WindowQueueEntry {
     closed: bool,
     cancelled: Arc<AtomicBool>,
@@ -45,6 +52,7 @@ struct WindowQueueEntry {
     focus_seq: u64,
     viewed_tab: Option<PendingWindowTabViewed>,
     tab_viewed_generation: u64,
+    remote_visibility: Option<RemoteVisibilityUpdate>,
 }
 
 impl Default for WindowQueueEntry {
@@ -60,6 +68,7 @@ impl Default for WindowQueueEntry {
             focus_seq: 0,
             viewed_tab: None,
             tab_viewed_generation: 0,
+            remote_visibility: None,
         }
     }
 }
@@ -86,6 +95,7 @@ struct WindowBatchOp {
     take_control: Option<(u64, Vec<Subject>)>,
     focus: Option<bool>,
     viewed_tab: Option<PendingWindowTabViewed>,
+    remote_visibility: Option<RemoteVisibilityUpdate>,
 }
 
 struct ViewedBatchOutcome {
@@ -111,7 +121,8 @@ impl WindowCoordinator {
                             || entry.subjects.is_some()
                             || entry.take_control.is_some()
                             || entry.focus.is_some()
-                            || entry.viewed_tab.is_some()))
+                            || entry.viewed_tab.is_some()
+                            || entry.remote_visibility.is_some()))
             })
     }
 
@@ -264,6 +275,26 @@ impl AppStore {
         );
     }
 
+    pub(crate) fn enqueue_window_remote_visibility(
+        &mut self,
+        label: &str,
+        update: RemoteVisibilityUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self
+            .window_coordinator
+            .entries
+            .entry(label.to_owned())
+            .or_default();
+        if entry.closed {
+            return;
+        }
+        entry.remote_visibility = Some(update);
+        if !self.window_coordinator.in_flight {
+            self.start_next_window_batch(cx);
+        }
+    }
+
     pub(crate) fn enqueue_window_focus_event(
         &mut self,
         label: &str,
@@ -354,6 +385,7 @@ impl AppStore {
         entry.focus = None;
         entry.tab_viewed_generation = entry.tab_viewed_generation.wrapping_add(1);
         entry.viewed_tab = None;
+        entry.remote_visibility = None;
         self.window_coordinator.refresh_windows_pending = true;
 
         self.window_entries_epoch = self.window_entries_epoch.wrapping_add(1);
@@ -376,18 +408,19 @@ impl AppStore {
         let mut unregisters = Vec::new();
         let mut ops = Vec::new();
         let mut completed_claims = Vec::new();
+        let mut has_ownership_ops = false;
         for (label, entry) in &mut self.window_coordinator.entries {
             if entry.pending_unregister {
                 entry.pending_unregister = false;
                 unregisters.push(label.clone());
             }
-            if !entry.closed
-                && (entry.needs_register
-                    || entry.subjects.is_some()
-                    || entry.take_control.is_some()
-                    || entry.focus.is_some()
-                    || entry.viewed_tab.is_some())
-            {
+            let ownership_op = entry.needs_register
+                || entry.subjects.is_some()
+                || entry.take_control.is_some()
+                || entry.focus.is_some()
+                || entry.viewed_tab.is_some();
+            if !entry.closed && (ownership_op || entry.remote_visibility.is_some()) {
+                has_ownership_ops |= ownership_op;
                 let take_control = entry.take_control.take();
                 if let Some((claim_id, _)) = &take_control {
                     completed_claims.push(*claim_id);
@@ -401,13 +434,14 @@ impl AppStore {
                     take_control,
                     focus: entry.focus.take(),
                     viewed_tab: entry.viewed_tab.take(),
+                    remote_visibility: entry.remote_visibility.take(),
                 });
             }
         }
         let refresh_windows =
             std::mem::replace(&mut self.window_coordinator.refresh_windows_pending, false)
                 || !unregisters.is_empty()
-                || !ops.is_empty();
+                || has_ownership_ops;
         if unregisters.is_empty() && ops.is_empty() && !refresh_windows {
             self.window_coordinator.in_flight = false;
             self.window_coordinator.task = None;
@@ -420,7 +454,9 @@ impl AppStore {
         });
 
         self.window_coordinator.in_flight = true;
-        self.window_entries_epoch = self.window_entries_epoch.wrapping_add(1);
+        if refresh_windows {
+            self.window_entries_epoch = self.window_entries_epoch.wrapping_add(1);
+        }
         let client = self.client.clone();
         #[cfg(test)]
         let batch_gate = self.window_coordinator.batch_gates.pop_front();
@@ -485,10 +521,21 @@ impl AppStore {
                         viewed.viewed_session_id.as_deref(),
                     );
                     viewed_outcomes.push(ViewedBatchOutcome {
-                        label: op.label,
+                        label: op.label.clone(),
                         generation: viewed.generation,
                         result,
                     });
+                }
+                if op.cancelled.load(Ordering::Acquire) {
+                    continue;
+                }
+                if let Some(visibility) = op.remote_visibility {
+                    let _ = client.remote_report_visibility(
+                        &op.label,
+                        visibility.computer.as_deref(),
+                        visibility.focused.as_deref(),
+                        visibility.visible,
+                    );
                 }
             }
             let window_entries =
@@ -530,11 +577,14 @@ impl AppStore {
                         }
                     }
                 }
+                let notify_windows = batch.window_entries.is_some() || !batch.errors.is_empty();
                 if let Some(entries) = batch.window_entries {
                     this.set_window_entries(entries, cx);
                 }
-                let errors = batch.errors;
-                cx.defer(move |cx| sync_open_windows_after_snapshot(errors, cx));
+                if notify_windows {
+                    let errors = batch.errors;
+                    cx.defer(move |cx| sync_open_windows_after_snapshot(errors, cx));
+                }
                 this.window_coordinator.in_flight = false;
                 this.start_next_window_batch(cx);
             });

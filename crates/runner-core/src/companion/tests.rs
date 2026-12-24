@@ -68,6 +68,7 @@ const CLIENT_FIXTURES: &[&str] = &[
     "take_control",
     "viewport",
     "detach",
+    "stream_priority",
     "ping",
     "upload_start",
     "upload_start_unbound",
@@ -2520,4 +2521,91 @@ fn upload_messages_validate_fields_and_full_chunk_fits_max_message_size() {
     // Chunk debug must never leak raw bytes.
     let debug = format!("{:?}", full_chunk);
     assert!(!debug.contains("171"));
+}
+
+#[test]
+fn stream_priority_validates_fields_ids_and_list_caps() {
+    assert_eq!(TERMINAL_PRIORITY_FEATURE, "terminalPriority");
+    assert_eq!(STREAM_PRIORITY_MAX_SESSIONS, 256);
+
+    let mut message = ClientMessage::StreamPriority(StreamPriorityRequest {
+        id: 42,
+        focused: vec!["s-focused".into()],
+        visible: vec!["s-focused".into(), "s-split".into()],
+    });
+    assert_eq!(message.id(), Some(42));
+    message.set_id(99);
+    assert_eq!(message.id(), Some(99));
+    let encoded = serde_json::to_vec(&message).unwrap();
+    assert_eq!(ClientMessage::decode(&encoded).unwrap(), message);
+
+    // Exact 256-entry boundary succeeds.
+    let max_list: Vec<String> = (0..STREAM_PRIORITY_MAX_SESSIONS)
+        .map(|i| format!("s-{i}"))
+        .collect();
+    let max_msg = ClientMessage::StreamPriority(StreamPriorityRequest {
+        id: 7,
+        focused: max_list.clone(),
+        visible: max_list.clone(),
+    });
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&max_msg).unwrap()).unwrap(),
+        max_msg
+    );
+
+    // Malformed fields and >256 entries fail with BadRequest preserving numeric id.
+    let over_cap: Vec<String> = (0..=STREAM_PRIORITY_MAX_SESSIONS)
+        .map(|i| format!("s-{i}"))
+        .collect();
+    for (bad, expected_id, expected_substring) in [
+        (
+            json!({"type": "streamPriority", "focused": [], "visible": []}),
+            None,
+            "numeric id",
+        ),
+        (
+            json!({"type": "streamPriority", "id": "42", "focused": [], "visible": []}),
+            None,
+            "numeric id",
+        ),
+        (
+            json!({"type": "streamPriority", "id": 1, "visible": []}),
+            Some(1),
+            "missing field focused",
+        ),
+        (
+            json!({"type": "streamPriority", "id": 2, "focused": []}),
+            Some(2),
+            "missing field visible",
+        ),
+        (
+            json!({"type": "streamPriority", "id": 3, "focused": "s1", "visible": []}),
+            Some(3),
+            "field focused must be an array of strings",
+        ),
+        (
+            json!({"type": "streamPriority", "id": 4, "focused": [], "visible": [123]}),
+            Some(4),
+            "field visible must be an array of strings",
+        ),
+        (
+            json!({"type": "streamPriority", "id": 5, "focused": over_cap, "visible": []}),
+            Some(5),
+            "at most 256 entries",
+        ),
+        (
+            json!({"type": "streamPriority", "id": 6, "focused": [], "visible": over_cap}),
+            Some(6),
+            "at most 256 entries",
+        ),
+    ] {
+        let err = ClientMessage::decode(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+        assert_eq!(err.id, expected_id, "{bad}");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{bad}");
+        assert!(
+            err.message.contains(expected_substring),
+            "got {:?} for {bad}",
+            err.message
+        );
+    }
 }

@@ -70,9 +70,18 @@ struct CommitDispatchGuard {
     commit_state: Arc<AtomicU8>,
 }
 
+struct StreamPriorityGuard {
+    target: super::MergedStreamPriority,
+    #[cfg(test)]
+    generation: u64,
+    #[cfg(test)]
+    sent_hook: Option<super::StreamPrioritySentTx>,
+}
+
 enum OutgoingGuard {
     UploadRequest(UploadRequestGuard),
     Commit(CommitDispatchGuard),
+    StreamPriority(StreamPriorityGuard),
 }
 
 struct Outgoing {
@@ -461,6 +470,7 @@ pub(super) struct Handle {
     wake_released_rx: watch::Receiver<u64>,
     viewports: Arc<std::sync::Mutex<std::collections::BTreeMap<String, c::ViewportRequest>>>,
     viewport_ready: Arc<tokio::sync::Notify>,
+    pub(super) priority_ready: Arc<tokio::sync::Notify>,
     generation: Arc<AtomicU64>,
     next: Arc<AtomicU64>,
     failure: Arc<std::sync::Mutex<Option<String>>>,
@@ -1005,6 +1015,7 @@ pub(super) fn spawn(
         wake_released_rx: client.subscribe_wake_released(),
         viewports: Default::default(),
         viewport_ready: Default::default(),
+        priority_ready: Default::default(),
         generation: Arc::new(AtomicU64::new(0)),
         next: Arc::new(AtomicU64::new(1)),
         failure: Default::default(),
@@ -2479,6 +2490,7 @@ fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
         | c::ClientMessage::TakeControl(_)
         | c::ClientMessage::Viewport(_)
         | c::ClientMessage::Detach(_)
+        | c::ClientMessage::StreamPriority(_)
         | c::ClientMessage::Ping(_) => false,
     }
 }
@@ -2575,6 +2587,7 @@ pub(super) struct Session {
     active_uploads_notify: Arc<tokio::sync::Notify>,
     outgoing_bytes_tx: watch::Sender<usize>,
     session_closed: CancellationToken,
+    dispatched_priority: Option<super::MergedStreamPriority>,
     latency: Latency,
     echo: Echo,
     ping_ms: Option<u64>,
@@ -2607,9 +2620,12 @@ impl Session {
             self.attachments
                 .insert(request.id, Instant::now() + Duration::from_secs(30));
         }
-        // Any non-ping request queued after a follower overview can change host state or order
-        // ahead of a later read, so it ends sharing for that follower overview.
-        if !matches!(message, c::ClientMessage::Ping(_)) {
+        // Any non-ping/non-priority request queued after a follower overview can change host state
+        // or order ahead of a later read, so it ends sharing for that follower overview.
+        if !matches!(
+            message,
+            c::ClientMessage::Ping(_) | c::ClientMessage::StreamPriority(_)
+        ) {
             self.shareable_overview = None;
         }
         self.queued += bytes.len();
@@ -2640,6 +2656,79 @@ impl Session {
             }
         }
         Ok(())
+    }
+    fn queue_stream_priority(
+        &mut self,
+        handle: &Handle,
+        client: &Client,
+        fingerprint: &str,
+        relay_host_id: Option<&str>,
+        relay_host_aliases: &[String],
+    ) {
+        if !self.supports(c::TERMINAL_PRIORITY_FEATURE) {
+            return;
+        }
+        let desired =
+            client.desired_stream_priority(fingerprint, relay_host_id, relay_host_aliases);
+        let target = match (desired, self.dispatched_priority.as_ref()) {
+            (Some(next), Some(prev)) if &next == prev => None,
+            (Some(next), _) => Some(next),
+            (None, Some(prev)) if !prev.is_empty() => Some(super::MergedStreamPriority::default()),
+            (None, _) => None,
+        };
+        let old_pos = self
+            .outgoing
+            .iter()
+            .position(|outgoing| matches!(outgoing.guard, Some(OutgoingGuard::StreamPriority(_))));
+        if let Some(pos) = old_pos {
+            let matches_target = matches!(
+                (&self.outgoing[pos].guard, target.as_ref()),
+                (Some(OutgoingGuard::StreamPriority(guard)), Some(next)) if &guard.target == next
+            );
+            if matches_target {
+                return;
+            }
+            // Discard any superseded unsent hint even if its replacement must wait on queue
+            // headroom or visibility reverted back to the already-dispatched value.
+            let removed = self.outgoing.remove(pos).unwrap();
+            self.queued -= removed.bytes.len();
+            self.publish_outgoing_bytes();
+        }
+        let Some(target) = target else {
+            return;
+        };
+        let message = c::ClientMessage::StreamPriority(c::StreamPriorityRequest {
+            id: handle.next_id(),
+            focused: target.focused.clone(),
+            visible: target.visible.clone(),
+        });
+        let Ok(bytes) = serde_json::to_vec(&message) else {
+            return;
+        };
+        if self.queued + self.records.queued_bytes() + bytes.len() > c::MAX_MESSAGE_SIZE {
+            return;
+        }
+        #[cfg(test)]
+        let sent_hook = client
+            .0
+            .hooks
+            .stream_priority_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.queued += bytes.len();
+        self.outgoing.push_back(Outgoing {
+            bytes,
+            input: None,
+            guard: Some(OutgoingGuard::StreamPriority(StreamPriorityGuard {
+                target,
+                #[cfg(test)]
+                generation: handle.generation(),
+                #[cfg(test)]
+                sent_hook,
+            })),
+        });
+        self.publish_outgoing_bytes();
     }
     fn frame(&mut self) -> Result<Option<Frame>> {
         if self.records.has_pending_credit_frame() || self.records.sending() {
@@ -2744,11 +2833,27 @@ impl Session {
                         continue;
                     }
                 }
-                None => {}
+                Some(OutgoingGuard::StreamPriority(_))
+                    if !self.records.can_emit_data_frame(front.bytes.len()) =>
+                {
+                    return Ok(None);
+                }
+                Some(OutgoingGuard::StreamPriority(_)) | None => {}
             }
             let outgoing = self.outgoing.pop_front().unwrap();
             self.queued -= outgoing.bytes.len();
             self.records.queue(outgoing.bytes).map_err(bad_handshake)?;
+            if let Some(OutgoingGuard::StreamPriority(guard)) = outgoing.guard {
+                #[cfg(test)]
+                if let Some(tx) = guard.sent_hook {
+                    let _ = tx.send((
+                        guard.generation,
+                        guard.target.focused.clone(),
+                        guard.target.visible.clone(),
+                    ));
+                }
+                self.dispatched_priority = Some(guard.target);
+            }
             self.writing = outgoing.input;
             self.publish_outgoing_bytes();
             break;
@@ -5236,6 +5341,7 @@ async fn run(
             active_uploads_notify: Arc::new(tokio::sync::Notify::new()),
             outgoing_bytes_tx: watch::channel(0).0,
             session_closed: CancellationToken::new(),
+            dispatched_priority: None,
             latency: Latency::new(Instant::now()),
             echo: Echo::default(),
             ping_ms: None,
@@ -5251,6 +5357,13 @@ async fn run(
         handle.set_active_route(Some(active_route_kind), active_direct_ep);
         handle.set_active_rtt_ms(None);
         let channel_gen = handle.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        session.queue_stream_priority(
+            &handle,
+            &client,
+            &computer.fingerprint,
+            computer.relay_host_id.as_deref(),
+            &computer.relay_host_aliases,
+        );
         if let Err(error) = terminals.reattach(&mut session, &handle, can_resume) {
             log::warn!(
                 "{}",
@@ -5353,6 +5466,13 @@ async fn run(
                             if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
                                 return SessionOutcome::Lost(err.into());
                             }
+                            session.queue_stream_priority(
+                                &handle,
+                                &client,
+                                &computer.fingerprint,
+                                computer.relay_host_id.as_deref(),
+                                &computer.relay_host_aliases,
+                            );
                             match session.frame() {
                                 Ok(Some(frame)) => {
                                     permit.send(frame);
@@ -5821,6 +5941,13 @@ async fn run(
                             if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
                                 return SessionOutcome::Lost(err.into());
                             }
+                            session.queue_stream_priority(
+                                &handle,
+                                &client,
+                                &computer.fingerprint,
+                                computer.relay_host_id.as_deref(),
+                                &computer.relay_host_aliases,
+                            );
                             match session.frame() {
                                 Ok(Some(frame)) => permit.send(frame),
                                 Ok(None) => {}
@@ -5872,6 +5999,7 @@ async fn run(
                         }
                     }
                     _ = handle.viewport_ready.notified() => {},
+                    _ = handle.priority_ready.notified(), if !writer_full => {},
                     _ = session.active_uploads_notify.notified() => {},
                     queued = next_command(&mut pending_wake_commands, &mut commands) => {
                         last_use = Instant::now();
@@ -6741,6 +6869,7 @@ mod tests {
             wake_released_rx,
             viewports: Default::default(),
             viewport_ready: Default::default(),
+            priority_ready: Default::default(),
             generation: Arc::new(AtomicU64::new(1)),
             next: Arc::new(AtomicU64::new(100)),
             failure: Default::default(),
@@ -6773,6 +6902,7 @@ mod tests {
                 active_uploads_notify: Arc::new(tokio::sync::Notify::new()),
                 outgoing_bytes_tx: watch::channel(0).0,
                 session_closed: CancellationToken::new(),
+                dispatched_priority: None,
                 latency: Latency::new(Instant::now()),
                 echo: Echo::default(),
                 ping_ms: None,
@@ -9065,6 +9195,11 @@ mod tests {
             c::ClientMessage::Detach(c::SessionRequest {
                 id: 18,
                 session: "s1".into(),
+            }),
+            c::ClientMessage::StreamPriority(c::StreamPriorityRequest {
+                id: 185,
+                focused: vec!["s1".into()],
+                visible: vec!["s1".into(), "s2".into()],
             }),
             c::ClientMessage::Ping(c::PingRequest { id: 19 }),
             c::ClientMessage::Action(Box::new(c::ActionRequest::Role {
@@ -12741,6 +12876,7 @@ mod tests {
             wake_released_rx,
             viewports: Default::default(),
             viewport_ready: Default::default(),
+            priority_ready: Default::default(),
             generation: Arc::new(AtomicU64::new(1)),
             next: Arc::new(AtomicU64::new(100)),
             failure: Default::default(),
@@ -12772,6 +12908,7 @@ mod tests {
             active_uploads_notify: Arc::new(tokio::sync::Notify::new()),
             outgoing_bytes_tx: watch::channel(0).0,
             session_closed: CancellationToken::new(),
+            dispatched_priority: None,
             latency: Latency::new(Instant::now()),
             echo: Echo::default(),
             ping_ms: None,
@@ -13180,5 +13317,384 @@ mod tests {
             tx2,
         ));
         assert!(matches!(rx2.await.unwrap(), UploadAdmit::Admitted(_)));
+    }
+
+    #[tokio::test]
+    async fn stream_priority_gates_per_welcome_generation_and_retries_latest_after_queue_pressure()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let store: Arc<dyn crate::remote::store::SecretStore> =
+            Arc::new(crate::remote::store::MemoryStore::default());
+        let (_, status_rx) = watch::channel(runner_core::remote::RemoteStatus::default());
+        let (_, power_rx) = watch::channel(liveness::PowerSnapshot::awake());
+        let (_, wake_rx) = watch::channel(0u64);
+        let client = Client::new(
+            root.path().to_path_buf(),
+            store,
+            status_rx,
+            crate::events::EventChannel::new(),
+            CancellationToken::new(),
+            crate::remote::transport::HttpClient::new(),
+            power_rx,
+            wake_rx,
+            crate::remote::Clock::default(),
+        );
+
+        let (mut session, handle, mut host_records) = session_with_host_records().await;
+        client.report_window_visibility(
+            "main".into(),
+            Some("fp-a".into()),
+            Some("s1".into()),
+            vec!["s1".into(), "s2".into()],
+        );
+
+        // 1. Without `terminalPriority` in Welcome.features, nothing is queued.
+        assert!(!session.supports(c::TERMINAL_PRIORITY_FEATURE));
+        session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+        assert!(session.outgoing.is_empty());
+        assert!(session.dispatched_priority.is_none());
+
+        // 2. Enable `terminalPriority` (new Welcome generation) and fill outgoing queue near 1 MiB.
+        session
+            .features
+            .insert(c::TERMINAL_PRIORITY_FEATURE.to_owned());
+        let mut fill_count = 0u64;
+        while session.queued + 80 * 1024 <= c::MAX_MESSAGE_SIZE {
+            session
+                .queue(c::ClientMessage::Input(c::InputRequest {
+                    id: 10_000 + fill_count,
+                    session: "fill".into(),
+                    data: c::TerminalBytes(vec![b'a'; 54 * 1024]),
+                }))
+                .unwrap();
+            fill_count += 1;
+        }
+        // Top off remaining headroom so even a small StreamPriority exceeds MAX_MESSAGE_SIZE.
+        let remaining = c::MAX_MESSAGE_SIZE.saturating_sub(session.queued);
+        if remaining > 96 {
+            let raw_pad = ((remaining - 64) / 4) * 3;
+            session
+                .queue(c::ClientMessage::Input(c::InputRequest {
+                    id: 20_000,
+                    session: "fill".into(),
+                    data: c::TerminalBytes(vec![b'b'; raw_pad]),
+                }))
+                .unwrap();
+        }
+        session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+        assert!(
+            session.dispatched_priority.is_none(),
+            "queue pressure must leave priority unsent for retry instead of dropping it"
+        );
+
+        // While queue is full, update visibility to a newer state — retry must send only the latest!
+        client.report_window_visibility(
+            "main".into(),
+            Some("fp-a".into()),
+            Some("s3".into()),
+            vec!["s3".into()],
+        );
+
+        // Drain frames until capacity clears (granting credit from host_records as needed).
+        let mut received_priorities = Vec::new();
+        for _ in 0..128 {
+            session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+            let Some(frame) = session.frame().unwrap() else {
+                break;
+            };
+            let Message::Binary(bytes) = frame.message else {
+                continue;
+            };
+            if let Some(plain) = host_records.receive(&bytes).unwrap() {
+                let msg = c::ClientMessage::decode(&plain).unwrap();
+                if let c::ClientMessage::StreamPriority(req) = msg {
+                    received_priorities.push((req.focused, req.visible));
+                }
+                host_records.handled();
+            }
+            while let Some(credit) = host_records.next_frame().unwrap() {
+                session.records.receive(&credit).unwrap();
+            }
+        }
+        assert_eq!(
+            received_priorities,
+            vec![(vec!["s3".into()], vec!["s3".into()])],
+            "retry after queue pressure must deliver the latest coalesced priority"
+        );
+        assert!(
+            session.pending.is_empty(),
+            "StreamPriority must not await a reply in Session::pending"
+        );
+
+        // 3. Clearing the last window viewing fp-a queues an empty StreamPriority once.
+        client.clear_window_visibility("main");
+        session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+        while let Some(frame) = session.frame().unwrap() {
+            let Message::Binary(bytes) = frame.message else {
+                continue;
+            };
+            if let Some(plain) = host_records.receive(&bytes).unwrap() {
+                let msg = c::ClientMessage::decode(&plain).unwrap();
+                if let c::ClientMessage::StreamPriority(req) = msg {
+                    received_priorities.push((req.focused, req.visible));
+                }
+                host_records.handled();
+            }
+        }
+        assert_eq!(
+            received_priorities,
+            vec![
+                (vec!["s3".into()], vec!["s3".into()]),
+                (Vec::new(), Vec::new()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_priority_stays_replaceable_at_zero_credit_and_discards_superseded_hint_when_larger_waits(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let store: Arc<dyn crate::remote::store::SecretStore> =
+            Arc::new(crate::remote::store::MemoryStore::default());
+        let (_status_tx, status_rx) = watch::channel(crate::remote::RemoteStatus::default());
+        let (_power_tx, power_rx) = watch::channel(crate::remote::liveness::PowerSnapshot::awake());
+        let (_wake_tx, wake_rx) = watch::channel(0u64);
+        let client = Client::new(
+            root.path().to_path_buf(),
+            store,
+            status_rx,
+            crate::events::EventChannel::new(),
+            CancellationToken::new(),
+            crate::remote::transport::HttpClient::new(),
+            power_rx,
+            wake_rx,
+            crate::remote::Clock::default(),
+        );
+
+        let (mut session, handle, mut host_records) = session_with_host_records().await;
+        session
+            .features
+            .insert(c::TERMINAL_PRIORITY_FEATURE.to_owned());
+
+        // 1. Exhaust send_credit to 0 with `!session.records.sending()`, holding client frames.
+        let mut held_wires = Vec::new();
+        let mut msg_id = 100u64;
+        while session.records.send_credit() > 0 {
+            let remaining = session.records.send_credit();
+            let raw_msg = if remaining <= 32 * 1024 {
+                vec![b'e'; remaining]
+            } else {
+                let msg = c::ClientMessage::Input(c::InputRequest {
+                    id: msg_id,
+                    session: "s1".into(),
+                    data: c::TerminalBytes(vec![b'z'; 16 * 1024]),
+                });
+                msg_id += 1;
+                serde_json::to_vec(&msg).unwrap()
+            };
+            session.records.queue(raw_msg).unwrap();
+            while let Some(wire) = session.records.next_frame().unwrap() {
+                held_wires.push(wire);
+            }
+        }
+        assert_eq!(session.records.send_credit(), 0);
+        assert!(!session.records.sending());
+
+        // Queue hint A at zero credit and call frame(): A must stay in `outgoing`, not `records`.
+        client.report_window_visibility(
+            "main".into(),
+            Some("fp-a".into()),
+            Some("a".into()),
+            vec!["a".into()],
+        );
+        session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+        assert_eq!(session.outgoing.len(), 1);
+        assert!(session.frame().unwrap().is_none());
+        assert_eq!(
+            session.outgoing.len(),
+            1,
+            "zero credit must keep StreamPriority replaceable in outgoing"
+        );
+        assert!(!session.records.sending());
+        assert!(session.dispatched_priority.is_none());
+
+        // Replace A -> B while credit is still 0, then return credit: ONLY B reaches the peer.
+        client.report_window_visibility(
+            "main".into(),
+            Some("fp-a".into()),
+            Some("b".into()),
+            vec!["b".into()],
+        );
+        session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+        assert_eq!(session.outgoing.len(), 1);
+
+        // Deliver held filler frames to host_records so it grants credit back to session.records.
+        for wire in held_wires {
+            if host_records.receive(&wire).unwrap().is_some() {
+                host_records.handled();
+            }
+            while let Some(credit) = host_records.next_frame().unwrap() {
+                session.records.receive(&credit).unwrap();
+            }
+        }
+        assert!(session.records.send_credit() > 0);
+
+        let mut received = Vec::new();
+        while let Some(frame) = session.frame().unwrap() {
+            let Message::Binary(bytes) = frame.message else {
+                continue;
+            };
+            if let Some(plain) = host_records.receive(&bytes).unwrap() {
+                if let Ok(c::ClientMessage::StreamPriority(req)) = c::ClientMessage::decode(&plain)
+                {
+                    received.push((req.focused, req.visible));
+                }
+                host_records.handled();
+            }
+            while let Some(credit) = host_records.next_frame().unwrap() {
+                session.records.receive(&credit).unwrap();
+            }
+        }
+        assert_eq!(
+            received,
+            vec![(vec!["b".into()], vec!["b".into()])],
+            "only B must reach the peer after A -> B at zero credit"
+        );
+
+        // 2. Reverting back to dispatched B before an unsent C leaves outgoing discards C and
+        //    emits zero frames; changing B -> D -> B after D dispatches sends B again.
+        // Exhaust credit again so C stays unsent in outgoing.
+        let mut held_wires_2 = Vec::new();
+        while session.records.send_credit() > 0 {
+            let remaining = session.records.send_credit();
+            let raw_msg = if remaining <= 32 * 1024 {
+                vec![b'f'; remaining]
+            } else {
+                let msg = c::ClientMessage::Input(c::InputRequest {
+                    id: msg_id,
+                    session: "s1".into(),
+                    data: c::TerminalBytes(vec![b'y'; 16 * 1024]),
+                });
+                msg_id += 1;
+                serde_json::to_vec(&msg).unwrap()
+            };
+            session.records.queue(raw_msg).unwrap();
+            while let Some(wire) = session.records.next_frame().unwrap() {
+                held_wires_2.push(wire);
+            }
+        }
+        client.report_window_visibility(
+            "main".into(),
+            Some("fp-a".into()),
+            Some("c".into()),
+            vec!["c".into()],
+        );
+        session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+        assert_eq!(session.outgoing.len(), 1);
+        // Revert back to already-dispatched B -> discards unsent C without queueing redundant B.
+        client.report_window_visibility(
+            "main".into(),
+            Some("fp-a".into()),
+            Some("b".into()),
+            vec!["b".into()],
+        );
+        session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+        assert!(
+            session.outgoing.is_empty(),
+            "reverting to already-dispatched priority must drop unsent replacement cleanly"
+        );
+        for wire in held_wires_2 {
+            if host_records.receive(&wire).unwrap().is_some() {
+                host_records.handled();
+            }
+            while let Some(credit) = host_records.next_frame().unwrap() {
+                session.records.receive(&credit).unwrap();
+            }
+        }
+        assert!(session.frame().unwrap().is_none());
+
+        // 3. Larger replacement under a full queue discards stale unsent A immediately so draining
+        //    earlier messages never dispatches A, and ONLY larger B reaches the peer once space opens.
+        let mut fill_count = 0u64;
+        while session.queued + 80 * 1024 <= c::MAX_MESSAGE_SIZE {
+            session
+                .queue(c::ClientMessage::Input(c::InputRequest {
+                    id: 30_000 + fill_count,
+                    session: "fill".into(),
+                    data: c::TerminalBytes(vec![b'a'; 54 * 1024]),
+                }))
+                .unwrap();
+            fill_count += 1;
+        }
+        // Leave enough room (~512 B) for small hint `a`, but NOT for a large 120-session hint `b`.
+        let remaining = c::MAX_MESSAGE_SIZE.saturating_sub(session.queued);
+        if remaining > 640 {
+            let raw_pad = ((remaining - 560) / 4) * 3;
+            session
+                .queue(c::ClientMessage::Input(c::InputRequest {
+                    id: 40_000,
+                    session: "fill".into(),
+                    data: c::TerminalBytes(vec![b'b'; raw_pad]),
+                }))
+                .unwrap();
+        }
+        client.report_window_visibility(
+            "main".into(),
+            Some("fp-a".into()),
+            Some("a".into()),
+            vec!["a".into()],
+        );
+        session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+        assert!(
+            session
+                .outgoing
+                .iter()
+                .any(|o| matches!(o.guard, Some(OutgoingGuard::StreamPriority(_)))),
+            "small hint A should fit in the remaining headroom"
+        );
+
+        let large_visible: Vec<String> = (0..120).map(|i| format!("session-{i:04}")).collect();
+        let mut expected_large_visible = large_visible.clone();
+        expected_large_visible.sort();
+        client.report_window_visibility(
+            "main".into(),
+            Some("fp-a".into()),
+            Some("session-0000".into()),
+            large_visible,
+        );
+        session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+        assert!(
+            !session
+                .outgoing
+                .iter()
+                .any(|o| matches!(o.guard, Some(OutgoingGuard::StreamPriority(_)))),
+            "superseding with a larger hint that cannot fit yet must still discard stale unsent A"
+        );
+
+        received.clear();
+        for _ in 0..256 {
+            session.queue_stream_priority(&handle, &client, "fp-a", None, &[]);
+            let Some(frame) = session.frame().unwrap() else {
+                break;
+            };
+            let Message::Binary(bytes) = frame.message else {
+                continue;
+            };
+            if let Some(plain) = host_records.receive(&bytes).unwrap() {
+                if let Ok(c::ClientMessage::StreamPriority(req)) = c::ClientMessage::decode(&plain)
+                {
+                    received.push((req.focused, req.visible));
+                }
+                host_records.handled();
+            }
+            while let Some(credit) = host_records.next_frame().unwrap() {
+                session.records.receive(&credit).unwrap();
+            }
+        }
+        assert_eq!(
+            received,
+            vec![(vec!["session-0000".into()], expected_large_visible)],
+            "only the larger replacement B must reach the peer after queue headroom clears"
+        );
     }
 }

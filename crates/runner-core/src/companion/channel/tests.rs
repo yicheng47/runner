@@ -551,3 +551,49 @@ fn pair_link_uses_distinct_opener_and_prologue_from_pin() {
         Err(Reject::WrongPin)
     ));
 }
+
+#[test]
+fn in_flight_cost_tracks_sent_frames_and_releases_on_cost_credit() {
+    let (bt, ht) = transports();
+    let mut sender = Records::new(bt);
+    let mut receiver = Records::new(ht);
+    assert_eq!(sender.in_flight_cost(), 0);
+
+    // Two (32 KiB - 1 B) payloads stay below CREDIT_THRESHOLD (64 KiB) in raw payload bytes,
+    // while their framed in_flight_cost crosses CREDIT_THRESHOLD and must trigger a cost-only grant.
+    let payload = vec![b'a'; 32 * 1024 - 1];
+    sender.queue(payload.clone()).unwrap();
+    let frame1 = sender.next_frame().unwrap().unwrap();
+    let cost1 = frame1.len() + 64;
+    assert_eq!(sender.in_flight_cost(), cost1);
+
+    sender.queue(payload.clone()).unwrap();
+    let frame2 = sender.next_frame().unwrap().unwrap();
+    let cost2 = frame2.len() + 64;
+    assert_eq!(sender.in_flight_cost(), cost1 + cost2);
+    assert!(
+        payload.len() * 2 < CREDIT_THRESHOLD,
+        "total raw payload ({}) must remain strictly below CREDIT_THRESHOLD ({CREDIT_THRESHOLD})",
+        payload.len() * 2
+    );
+    assert!(
+        sender.in_flight_cost() >= CREDIT_THRESHOLD,
+        "framed in_flight_cost ({}) must cross CREDIT_THRESHOLD ({CREDIT_THRESHOLD})",
+        sender.in_flight_cost()
+    );
+
+    // Receiver handles frame1 (below 64 KiB) -> no credit frame yet.
+    assert!(receiver.receive(&frame1).unwrap().is_some());
+    receiver.handled();
+    assert!(receiver.next_frame().unwrap().is_none());
+
+    // Receiver handles frame2 -> owed_cost >= CREDIT_THRESHOLD emits cost-only credit grant.
+    assert!(receiver.receive(&frame2).unwrap().is_some());
+    receiver.handled();
+    let credit = receiver
+        .next_frame()
+        .unwrap()
+        .expect("receiver must grant credit once handled cost crosses threshold");
+    assert!(sender.receive(&credit).unwrap().is_none());
+    assert_eq!(sender.in_flight_cost(), 0);
+}

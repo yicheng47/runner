@@ -9,6 +9,40 @@ use crate::*;
 use runner_core::protocol::window::Subject;
 
 impl NativeRoot {
+    pub(crate) fn compute_remote_visibility(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> crate::app_store::RemoteVisibilityUpdate {
+        if self.closing {
+            return crate::app_store::RemoteVisibilityUpdate {
+                computer: None,
+                focused: None,
+                visible: Vec::new(),
+            };
+        }
+        self.remote_client
+            .remote_visibility(&self.route, &self.panes, window, cx)
+    }
+
+    pub(crate) fn sync_remote_visibility(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        let next = self.compute_remote_visibility(window, cx);
+        if next.computer.is_none() && self.last_remote_visibility.is_none() {
+            return;
+        }
+        if self.last_remote_visibility.as_ref() == Some(&next) {
+            return;
+        }
+        let label = self.window_label.clone();
+        self.last_remote_visibility = next.computer.is_some().then(|| next.clone());
+        self.app_store.update(cx, |store, store_cx| {
+            store.enqueue_window_remote_visibility(&label, next, store_cx);
+        });
+    }
+
     pub(crate) fn current_subjects(&self) -> Vec<Subject> {
         if self.remote_client.is_active() {
             return self.remote_client.current_subjects();
@@ -145,6 +179,7 @@ impl NativeRoot {
             });
         }
         self.report_current_subjects_and_focus(Some(active), viewed_tab, cx);
+        self.sync_remote_visibility(window, cx);
         if active {
             crate::notifications::refresh_permission(cx);
         }
@@ -213,6 +248,7 @@ impl NativeRoot {
                             store.enqueue_window_focus_event(&label, reconnected, store_cx);
                         });
                         if reconnected {
+                            this.last_remote_visibility = None;
                             this.sync_window_activation(window, cx);
                         }
                     })
@@ -230,6 +266,7 @@ impl NativeRoot {
             return;
         }
         self.sync_chat_subject_ownership(window, cx);
+        self.sync_remote_visibility(window, cx);
         if self.remote_client.is_local() {
             self.sync_mission_subject_ownership(window, cx);
         }
@@ -485,6 +522,7 @@ impl NativeRoot {
             return;
         }
         self.closing = true;
+        self.last_remote_visibility = None;
         self._focus_map_tasks = None;
         self.save_main_window_state(window, cx);
         self.save_settings(cx);

@@ -1346,7 +1346,7 @@ impl RemoteClient {
         transport: Arc<transport::RemoteTransport>,
         occupied_epoch: Arc<AtomicU64>,
         result: anyhow::Result<Arc<TerminalMirror>>,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<NativeRoot>,
     ) {
         let style = root.terminal_style(cx);
@@ -1458,6 +1458,24 @@ impl RemoteClient {
                         }
                     });
                 let last_label = terminal_label(&attachment.terminal);
+                let mut focus_subscriptions = Vec::new();
+                if let Some(window) = window.as_deref_mut() {
+                    let focus_handle = attachment.terminal_focus.clone();
+                    focus_subscriptions.push(cx.on_focus(
+                        &focus_handle,
+                        window,
+                        |root, window, cx| {
+                            root.sync_remote_visibility(window, cx);
+                        },
+                    ));
+                    focus_subscriptions.push(cx.on_focus_out(
+                        &focus_handle,
+                        window,
+                        |root, _, window, cx| {
+                            root.sync_remote_visibility(window, cx);
+                        },
+                    ));
+                }
                 let pane = RemotePane {
                     _lifetime: lifetime,
                     transport,
@@ -1469,6 +1487,7 @@ impl RemoteClient {
                     auto_taken: false,
                     was_secondary: is_secondary,
                     active_upload_batch: None,
+                    _focus_subscriptions: focus_subscriptions,
                 };
                 remote.recovery.remove(id);
                 remote.terminals.insert(id.to_owned(), pane);
@@ -1477,8 +1496,11 @@ impl RemoteClient {
                         deferred_take_attached = Some(explicit_size);
                     }
                 }
-                if !is_passive && let Some(window) = window {
-                    root.restore_remote_terminal_focus_if_eligible(id, window, cx);
+                if let Some(window) = window {
+                    if !is_passive {
+                        root.restore_remote_terminal_focus_if_eligible(id, window, cx);
+                    }
+                    root.sync_remote_visibility(window, cx);
                 }
             }
             Err(_) => {

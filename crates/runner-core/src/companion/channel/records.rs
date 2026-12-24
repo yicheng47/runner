@@ -46,6 +46,10 @@ impl Records {
         self.send_credit
     }
 
+    pub fn in_flight_cost(&self) -> usize {
+        self.in_flight_cost
+    }
+
     pub fn has_pending_credit_frame(&self) -> bool {
         self.owed > 0 && (self.owed >= CREDIT_THRESHOLD || self.owed_cost >= CREDIT_THRESHOLD)
     }

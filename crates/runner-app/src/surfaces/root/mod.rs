@@ -230,6 +230,7 @@ pub(crate) struct NativeRoot {
     pub(crate) log_dir: PathBuf,
     pub(crate) closing: bool,
     pub(crate) window_active: bool,
+    pub(crate) last_remote_visibility: Option<crate::app_store::RemoteVisibilityUpdate>,
     pub(crate) app_store: Entity<AppStore>,
     pub(crate) store_revisions: StoreRevisions,
     pub(crate) terminal_title_revisions: HashMap<String, u64>,
