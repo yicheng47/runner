@@ -131,7 +131,7 @@ runner node list
 runner node show "Mac Studio" --json
 ```
 
-通过全局 `--node <node>` 标志（可放在子命令前后）按完整指纹、精确名称或唯一十六进制前缀指定已配对远程节点（或 `local` / 本机名称），执行远程 `mission list`、`show`、`start`、`add-role`、`remove-role`、`stop`、`resume` 与 `archive`：
+通过全局 `--node <node>` 标志（可放在子命令前后）按完整指纹、精确名称或唯一十六进制前缀指定已配对远程节点（或 `local` / 本机名称），执行远程 `mission list`、`show`、`start`、`add-role`、`remove-role`、`stop`、`resume`、`archive`、`link` 与 `unlink`：
 
 ```sh
 mission=$(runner --node "Mac Studio" mission start --crew "Pair coding" --project "My app" --title "Build release" --goal-file brief.md -q)
@@ -139,12 +139,14 @@ runner --node "Mac Studio" mission list --json
 runner --node "Mac Studio" mission show "$mission"
 runner --node "Mac Studio" mission add-role "$mission" reviewer --task "Review the changes."
 runner --node "Mac Studio" mission remove-role "$mission" reviewer
+runner --node "Mac Studio" mission link "$mission" --chat "$chat"
+runner --node "Mac Studio" mission unlink "$mission"
 runner --node "Mac Studio" mission stop "$mission"
 runner --node "Mac Studio" mission resume "$mission"
 runner --node "Mac Studio" mission archive "$mission"
 ```
 
-远程启动任务必须指定 `--project` 或 `--cwd`，绝不会继承本机当前工作目录（`--cwd` 会原样传给远程主机）；在支持该功能的主机上省略 `--crew` 可启动空任务，配合 `--worktree <branch> [--base <ref>]` 可在远程主机上创建或复用工作树。未配对的电脑在通过设置或 `runner remote pair` 配对前不会出现在节点列表中。在任务成员会话内部，使用 `--node` 指向远程节点或运行 `runner node show <remote>` 会以退出码 `2` 被拒绝。
+远程启动任务必须指定 `--project` 或 `--cwd`，绝不会继承本机当前工作目录（`--cwd` 会原样传给远程主机）；在支持该功能的主机上省略 `--crew` 可启动空任务，配合 `--worktree <branch> [--base <ref>]` 可在远程主机上创建或复用工作树。远程 `mission link` 会将汇报路由到目标主机同一项目中已有的直接聊天：先将 `chat` 设为目标主机上已知的会话 ID 或唯一前缀（例如在该主机上运行 `runner session list --kind chat --project <project> --json` 获取，因为 `runner node show` 不会列出远程聊天）再传入 `--chat "$chat"`；由于远程关联始终启用汇报，因此拒绝 `--no-report`，而 `mission unlink` 会在不停止任务的情况下解除关联。未配对的电脑在通过设置或 `runner remote pair` 配对前不会出现在节点列表中。在任务成员会话内部，使用 `--node` 指向远程节点或运行 `runner node show <remote>` 会以退出码 `2` 被拒绝。
 
 ## 查找并抓取活动会话
 

@@ -505,10 +505,10 @@ pub(super) enum MissionCommand {
     /// Link a mission to a chat, which Runner then tells when it needs you, fails or settles.
     Link {
         mission: String,
-        /// Direct chat session ID or unique prefix; defaults to this chat.
+        /// Direct chat session ID or unique prefix; defaults to this chat locally (required for remote targets).
         #[arg(long)]
         chat: Option<String>,
-        /// Link without typing reports into the chat.
+        /// Link without typing reports into the chat (local only).
         #[arg(long)]
         no_report: bool,
     },

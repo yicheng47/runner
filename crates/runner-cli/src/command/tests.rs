@@ -5214,6 +5214,14 @@ fn runner_chat_is_removed_and_session_start_validates_shell_and_prompt_flags() {
             "--chat",
             "remote:mac:01S1",
         ],
+        vec![
+            "runner",
+            "mission",
+            "link",
+            "01M1",
+            "--chat",
+            "  remote:mac:01S1 ",
+        ],
         vec!["runner", "mission", "link", "01M1", "--chat", "  "],
     ] {
         let cli = Cli::try_parse_from(&bad).unwrap();
@@ -5551,10 +5559,6 @@ async fn node_flag_parsing_sanitization_guardrails_and_local_passthrough() {
             "runner", "--node", "studio", "mission", "move", "m1", "--unfile",
         ],
         vec![
-            "runner", "--node", "studio", "mission", "link", "m1", "--chat", "s1",
-        ],
-        vec!["runner", "--node", "studio", "mission", "unlink", "m1"],
-        vec![
             "runner",
             "--node",
             "studio",
@@ -5600,4 +5604,228 @@ async fn node_flag_parsing_sanitization_guardrails_and_local_passthrough() {
     let calls = client.calls.into_inner().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "mission_status");
+
+    // Global `--node` parses in both positions for `mission link` and `mission unlink`.
+    for argv in [
+        vec![
+            "runner", "--node", "studio", "mission", "link", "01M1", "--chat", "01C1",
+        ],
+        vec![
+            "runner", "mission", "link", "01M1", "--chat", "01C1", "--node", "studio",
+        ],
+        vec![
+            "runner",
+            "mission",
+            "--node=studio",
+            "link",
+            "01M1",
+            "--chat",
+            "01C1",
+        ],
+        vec!["runner", "--node", "studio", "mission", "unlink", "01M1"],
+        vec!["runner", "mission", "unlink", "01M1", "--node", "studio"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        assert_eq!(cli.node.as_deref(), Some("studio"), "{argv:?}");
+        validate_remote(&cli, &BusContext::OffBus).unwrap();
+    }
+
+    // Inside a mission, remote `mission link` / `mission unlink` and local `mission link` exit 2,
+    // while `--node local mission unlink` passes through to local unlink.
+    for argv in [
+        vec![
+            "runner", "--node", "studio", "mission", "link", "01M1", "--chat", "01C1",
+        ],
+        vec!["runner", "--node", "studio", "mission", "unlink", "01M1"],
+        vec![
+            "runner", "--node", "local", "mission", "link", "01M1", "--chat", "01C1",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        let err = validate_remote(&cli, &mission_ctx).unwrap_err();
+        assert_eq!(err.code, 2, "{argv:?}");
+    }
+    let local_unlink_in_mission =
+        Cli::try_parse_from(["runner", "--node", "local", "mission", "unlink", "01M"]).unwrap();
+    validate_remote(&local_unlink_in_mission, &mission_ctx).unwrap();
+    let client = RecordingClient::default();
+    run_connected(&client, &local_unlink_in_mission, &mission_ctx, None)
+        .await
+        .unwrap();
+    let calls = client.calls.into_inner().unwrap();
+    assert_eq!(calls.last().unwrap().0, "mission_unlink");
+}
+
+#[tokio::test]
+async fn mission_link_and_unlink_preserve_local_passthrough_and_isolate_remote_caller() {
+    use runner_core::remote::{Computer, HostInfo, RemoteStatus, RemoteTrust};
+
+    struct PassthroughCaller {
+        local_calls: Mutex<Vec<(String, Value)>>,
+        remote_requests: Mutex<usize>,
+    }
+
+    impl PassthroughCaller {
+        fn new() -> Self {
+            Self {
+                local_calls: Mutex::new(Vec::new()),
+                remote_requests: Mutex::new(0),
+            }
+        }
+    }
+
+    impl Caller for PassthroughCaller {
+        async fn call(&self, name: &str, arguments: Value) -> Result<ToolResponse, CliError> {
+            self.local_calls
+                .lock()
+                .unwrap()
+                .push((name.to_owned(), arguments));
+            match name {
+                "mission_list" => response(json!([{"id": "01M00000000000000000000000"}])),
+                "mission_unlink" => response(json!({
+                    "id": "01M00000000000000000000000",
+                    "title": "Local Mission",
+                    "linked_chat": Value::Null,
+                })),
+                other => panic!("unexpected local call {other}"),
+            }
+        }
+        async fn mission_link_scoped(
+            &self,
+            caller: runner_core::protocol::SessionCaller,
+            mission_id: String,
+            chat_ref: Option<String>,
+            no_report: bool,
+        ) -> Result<runner_core::protocol::Mission, CliError> {
+            self.local_calls.lock().unwrap().push((
+                "mission_link_scoped".into(),
+                json!({
+                    "caller": caller,
+                    "mission_id": mission_id,
+                    "chat_ref": chat_ref,
+                    "no_report": no_report,
+                }),
+            ));
+            Ok(runner_core::protocol::Mission {
+                id: mission_id,
+                crew_id: None,
+                project_id: None,
+                title: "Local Mission".into(),
+                status: runner_core::protocol::MissionStatus::Running,
+                goal_override: None,
+                cwd: None,
+                started_at: chrono::Utc::now(),
+                stopped_at: None,
+                archived_at: None,
+                pinned_at: None,
+                linked_chat: None,
+            })
+        }
+        async fn remote_status(&self) -> Result<RemoteStatus, CliError> {
+            Ok(RemoteStatus {
+                host_name: Some("Client Mac".into()),
+                fingerprint: Some("1111 2222 3333 4444 5555".into()),
+                ..Default::default()
+            })
+        }
+        async fn remote_trust(&self) -> Result<RemoteTrust, CliError> {
+            Ok(RemoteTrust {
+                fingerprint: Some("1111 2222 3333 4444 5555".into()),
+                ..Default::default()
+            })
+        }
+        async fn remote_computers(&self) -> Result<Vec<Computer>, CliError> {
+            Ok(vec![Computer {
+                id: "aaaa bbbb cccc dddd eeee".into(),
+                fingerprint: "aaaa bbbb cccc dddd eeee".into(),
+                name: "Studio".into(),
+                info: HostInfo::normalized("Studio", "macos", "aarch64", "macOS 15", "0.22.2"),
+                online: true,
+                paired: true,
+                ..Default::default()
+            }])
+        }
+        async fn remote_request(
+            &self,
+            _computer: &str,
+            _request: runner_core::companion::ClientMessage,
+        ) -> Result<runner_core::remote::RemoteResult, CliError> {
+            *self.remote_requests.lock().unwrap() += 1;
+            panic!("should not contact remote host");
+        }
+    }
+
+    // Without `--node`, with `--node local`, or targeting the current computer by name/fingerprint,
+    // local defaults (`--no-report` and implicit caller chat `RUNNER_SESSION_ID`) are preserved.
+    for node_args in [
+        vec![],
+        vec!["--node", "local"],
+        vec!["--node", "Client Mac"],
+        vec!["--node", "1111 2222 3333 4444 5555"],
+    ] {
+        let mut argv = vec!["runner"];
+        argv.extend_from_slice(&node_args);
+        argv.extend_from_slice(&["mission", "link", "01M", "--no-report"]);
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        validate_remote(&cli, &BusContext::OffBus).unwrap();
+        let caller = PassthroughCaller::new();
+        run_connected(&caller, &cli, &BusContext::OffBus, Some("01S_CALLER"))
+            .await
+            .unwrap();
+        assert_eq!(*caller.remote_requests.lock().unwrap(), 0);
+        let calls = caller.local_calls.into_inner().unwrap();
+        let (_, args) = calls
+            .iter()
+            .find(|(name, _)| name == "mission_link_scoped")
+            .unwrap();
+        assert_eq!(args["chat_ref"], Value::Null, "{argv:?}");
+        assert_eq!(args["no_report"], true, "{argv:?}");
+        assert_eq!(
+            args["caller"],
+            json!({"kind": "operator", "session_id": "01S_CALLER"}),
+            "{argv:?}"
+        );
+    }
+
+    // Targeting the current computer for `mission unlink` passes through to local unlink.
+    let cli = Cli::try_parse_from(["runner", "--node", "Client Mac", "mission", "unlink", "01M"])
+        .unwrap();
+    let caller = PassthroughCaller::new();
+    run_connected(&caller, &cli, &BusContext::OffBus, Some("01S_CALLER"))
+        .await
+        .unwrap();
+    assert_eq!(*caller.remote_requests.lock().unwrap(), 0);
+    assert!(caller
+        .local_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(name, _)| name == "mission_unlink"));
+
+    // Targeting a remote node from inside a local Runner chat NEVER infers the local chat
+    // and rejects `--no-report` after node resolution without contacting the peer.
+    for argv in [
+        vec!["runner", "--node", "Studio", "mission", "link", "01M"],
+        vec![
+            "runner",
+            "--node",
+            "Studio",
+            "mission",
+            "link",
+            "01M",
+            "--chat",
+            "01C1",
+            "--no-report",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        validate_remote(&cli, &BusContext::OffBus).unwrap();
+        let caller = PassthroughCaller::new();
+        let err = run_connected(&caller, &cli, &BusContext::OffBus, Some("01S_CALLER"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 2, "{argv:?}: {err:?}");
+        assert_eq!(*caller.remote_requests.lock().unwrap(), 0, "{argv:?}");
+        assert!(caller.local_calls.lock().unwrap().is_empty(), "{argv:?}");
+    }
 }

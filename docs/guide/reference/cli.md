@@ -322,8 +322,13 @@ REMOTE NODES
       [--speed <inherit|standard|fast>] [--task <text> | --task-file <path|->]
     runner --node <node> mission remove-role <mission> <handle>
     runner --node <node> mission stop|resume|archive <mission>
+    runner --node <node> mission link <mission> --chat <session>
+    runner --node <node> mission unlink <mission>
   Remote `mission start` requires `--project` or `--cwd` and never inherits your local working
   directory (`--cwd` is passed verbatim to the remote host).
+  Remote `mission link` routes reports to an existing direct chat in the same project on that
+  host (`--chat` is required with a known session ID or unique prefix on that host; `--no-report`
+  is refused; `runner node show` does not list remote chats).
   Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is
   refused with exit 2.
 ```
@@ -1582,9 +1587,9 @@ Arguments:
   <MISSION>
 
 Options:
-      --chat <CHAT>  Direct chat session ID or unique prefix; defaults to this chat
+      --chat <CHAT>  Direct chat session ID or unique prefix; defaults to this chat locally (required for remote targets)
       --json         Print the tool result as exact JSON
-      --no-report    Link without typing reports into the chat
+      --no-report    Link without typing reports into the chat (local only)
   -q                 Print only result IDs
       --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help         Print help

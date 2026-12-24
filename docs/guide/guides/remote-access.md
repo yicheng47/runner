@@ -45,7 +45,7 @@ On a capable host, the launcher also exposes **Checkout** inside Git repositorie
 
 ## Operate remote missions from the CLI
 
-Once computers are paired, scripts and agents outside a mission can discover accessible nodes with `runner node list` (alias `runner nodes`) and inspect a remote computer's projects, crews, roles, and runtimes with `runner node show <node>`. Pass the global `--node <node>` flag (by name, fingerprint, unique hex prefix, or `local`) to `runner mission list`, `show`, `start` (including `--worktree [--base]`), `add-role`, `remove-role`, `stop`, `resume`, and `archive`—see [Drive Runner from agents](drive-runner-from-agents.md#operate-paired-remote-nodes).
+Once computers are paired, scripts and agents outside a mission can discover accessible nodes with `runner node list` (alias `runner nodes`) and inspect a remote computer's projects, crews, roles, and runtimes with `runner node show <node>`. Pass the global `--node <node>` flag (by name, fingerprint, unique hex prefix, or `local`) to `runner mission list`, `show`, `start` (including `--worktree [--base]`), `add-role`, `remove-role`, `stop`, `resume`, `archive`, `link --chat <session>` (requiring a known direct chat ID in the same project on that host, since `runner node show` does not list remote chats), and `unlink`—see [Drive Runner from agents](drive-runner-from-agents.md#operate-paired-remote-nodes).
 
 ## Pause, revoke, or reset
 
