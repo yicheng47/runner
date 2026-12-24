@@ -232,12 +232,19 @@ struct Stream {
     boundary: VtBoundaryState,
     listeners: BTreeMap<u64, Listener>,
     waiting: Vec<Waiter>,
+    upload_control_token: Option<CancellationToken>,
 }
 impl Stream {
     fn has_active_interest(&self) -> bool {
         self.promoted_active
             || self.listeners.values().any(|listener| !listener.passive)
             || self.waiting.iter().any(|waiter| !waiter.passive)
+    }
+
+    fn cancel_upload_watches(&mut self) {
+        if let Some(token) = self.upload_control_token.take() {
+            token.cancel();
+        }
     }
 }
 #[derive(Default)]
@@ -247,6 +254,48 @@ pub(super) struct Terminals {
 impl Terminals {
     pub fn is_empty(&self) -> bool {
         self.streams.is_empty()
+    }
+    pub fn watch_controlled_terminal(
+        &mut self,
+        target: &str,
+    ) -> std::result::Result<CancellationToken, runner_core::attachments::RemoteUploadError> {
+        use runner_core::attachments::RemoteUploadError;
+        let Some(stream) = self.streams.get_mut(target) else {
+            return Err(RemoteUploadError::TerminalNotAttached);
+        };
+        if stream.closed {
+            return Err(RemoteUploadError::TerminalNotRunning);
+        }
+        if stream.reattaching || stream.snapshot.is_none() {
+            return Err(RemoteUploadError::TerminalNotAttached);
+        }
+        if stream.controller != TerminalController::Desktop {
+            return Err(RemoteUploadError::ControlLost);
+        }
+        let token = stream
+            .upload_control_token
+            .get_or_insert_with(CancellationToken::new)
+            .clone();
+        Ok(token)
+    }
+    pub fn check_controlled_terminal(
+        &self,
+        target: &str,
+    ) -> std::result::Result<(), runner_core::attachments::RemoteUploadError> {
+        use runner_core::attachments::RemoteUploadError;
+        let Some(stream) = self.streams.get(target) else {
+            return Err(RemoteUploadError::TerminalNotAttached);
+        };
+        if stream.closed {
+            return Err(RemoteUploadError::TerminalNotRunning);
+        }
+        if stream.reattaching || stream.snapshot.is_none() {
+            return Err(RemoteUploadError::TerminalNotAttached);
+        }
+        if stream.controller != TerminalController::Desktop {
+            return Err(RemoteUploadError::ControlLost);
+        }
+        Ok(())
     }
     pub fn has_pending_attach(&self) -> bool {
         self.streams.values().any(|stream| {
@@ -307,6 +356,7 @@ impl Terminals {
                 boundary: VtBoundaryState::default(),
                 listeners: BTreeMap::new(),
                 waiting: Vec::new(),
+                upload_control_token: None,
             });
         if existed {
             if passive {
@@ -796,6 +846,7 @@ impl Terminals {
             stream.resync_pending = stream.resync_pending.min(closed_active_listeners);
             if stream.listeners.is_empty() && stream.waiting.is_empty() {
                 if let Some(mut stream) = self.streams.remove(target) {
+                    stream.cancel_upload_watches();
                     if let Some(pending) = stream.pending_claim.take() {
                         let _ = pending
                             .reply
@@ -864,6 +915,7 @@ impl Terminals {
             return;
         }
         if let Some(mut stream) = self.streams.remove(&target) {
+            stream.cancel_upload_watches();
             if let Some(pending) = stream.pending_claim.take() {
                 let _ = pending.reply.send(Err(error.into()));
             }
@@ -877,6 +929,7 @@ impl Terminals {
     }
     pub fn disconnected(&mut self, error: &str) {
         for stream in self.streams.values_mut() {
+            stream.upload_control_token = None;
             stream.assembling = None;
             stream.complete = false;
             stream.requested = false;
@@ -905,6 +958,7 @@ impl Terminals {
     }
     pub fn close(&mut self) {
         for stream in self.streams.values_mut() {
+            stream.cancel_upload_watches();
             stream.claim_request = None;
             stream.requested_geometry = None;
             stream.resumed_geometry = None;
@@ -1059,6 +1113,9 @@ impl Terminals {
                     };
                     stream.seq = snapshot.seq;
                     stream.controller = controller;
+                    if stream.controller != TerminalController::Desktop {
+                        stream.cancel_upload_watches();
+                    }
                     stream.snapshot = Some(snapshot);
                     stream.replay.clear();
                     stream.replay_bytes = 0;
@@ -1128,6 +1185,9 @@ impl Terminals {
                         .unwrap_or((0, 0));
                     stream.seq = resized.seq;
                     stream.controller = controller.clone();
+                    if stream.controller != TerminalController::Desktop {
+                        stream.cancel_upload_watches();
+                    }
                     stream.resumed_geometry = None;
                     stream.push(TerminalFrame::Resized {
                         seq: resized.seq,
@@ -1162,6 +1222,7 @@ impl Terminals {
             }
             c::HostMessage::Closed(closed) => {
                 if let Some(stream) = self.streams.get_mut(&closed.session) {
+                    stream.cancel_upload_watches();
                     stream.closed = true;
                     stream.resume_eligible = false;
                     stream.requested = false;

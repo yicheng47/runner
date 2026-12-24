@@ -327,6 +327,28 @@ impl NativeRoot {
         if !self.remote_client.is_active() {
             return;
         }
+        if let Some((computer, sessions)) = self.remote_client.active_group_upload_target(cx) {
+            let upload_guards = self
+                .app_store
+                .read(cx)
+                .remote_clients
+                .read(cx)
+                .upload_guards
+                .clone();
+            if let Some((session_id, batch_id, newly_notified)) = upload_guards
+                .note_blocked_take_control(
+                    &computer,
+                    sessions.iter().map(String::as_str),
+                    &self.window_label,
+                )
+            {
+                if newly_notified {
+                    self.show_remote_upload_wait_toast(computer, session_id, batch_id, cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
         let subjects = self.current_subjects();
         let any_local_secondary = subjects.iter().any(|subject| {
             runner_core::protocol::window::is_secondary_for(

@@ -69,6 +69,11 @@ const CLIENT_FIXTURES: &[&str] = &[
     "viewport",
     "detach",
     "ping",
+    "upload_start",
+    "upload_start_unbound",
+    "upload_chunk",
+    "upload_cancel",
+    "terminal_paste_uploads",
     "v1_without_later_fields",
     "unknown_request",
     "unknown_control",
@@ -89,6 +94,8 @@ const HOST_FIXTURES: &[&str] = &[
     "result_delete_project",
     "result_empty",
     "result_attach_resumed",
+    "result_upload_start",
+    "result_terminal_paste_uploads",
     "result_overview",
     "result_feed",
     "result_feed_start",
@@ -2311,6 +2318,7 @@ fn worktree_actions_optional_fields_and_errors_round_trip_with_legacy_compatibil
             message: wt_err.safe_message(),
             version_gate: None,
             worktree_error: Some(Box::new(wt_err.clone())),
+            upload_error: None,
             wsl_settings_hint: false,
         };
         let encoded_ce = serde_json::to_value(&client_err).unwrap();
@@ -2430,4 +2438,86 @@ fn crewless_start_mission_wire_compatibility_and_validation() {
             "{err:?}"
         );
     }
+}
+
+#[test]
+fn upload_messages_validate_fields_and_full_chunk_fits_max_message_size() {
+    for (bad, expected_id, expected_substring) in [
+        (
+            json!({"type": "uploadStart", "id": 1, "name": 123, "size": 10}),
+            Some(1),
+            "field name must be a string",
+        ),
+        (
+            json!({"type": "uploadStart", "id": 2, "name": "a.png", "size": -1}),
+            Some(2),
+            "field size must be an unsigned 64-bit integer",
+        ),
+        (
+            json!({"type": "uploadStart", "id": 3, "name": "a.png", "size": 10, "mediaType": 42}),
+            Some(3),
+            "field mediaType must be a string or null",
+        ),
+        (
+            json!({"type": "uploadStart", "id": 4, "name": "a.png", "size": 10, "terminalSession": true}),
+            Some(4),
+            "field terminalSession must be a string or null",
+        ),
+        (
+            json!({"type": "uploadChunk", "id": 5, "uploadId": "u1", "offset": "0", "data": "AA=="}),
+            Some(5),
+            "field offset must be an unsigned 64-bit integer",
+        ),
+        (
+            json!({"type": "uploadChunk", "id": 6, "uploadId": "u1", "offset": 0, "data": "not*base64"}),
+            Some(6),
+            "field data must be standard padded base64",
+        ),
+        (
+            json!({"type": "uploadCancel", "id": 7, "uploadId": 99}),
+            Some(7),
+            "field uploadId must be a string",
+        ),
+        (
+            json!({"type": "terminalPasteUploads", "id": 8, "session": "s1", "uploads": "u1"}),
+            Some(8),
+            "field uploads must be an array of strings",
+        ),
+        (
+            json!({"type": "terminalPasteUploads", "id": 9, "uploads": ["u1"]}),
+            Some(9),
+            "missing field session",
+        ),
+    ] {
+        let err = ClientMessage::decode(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+        assert_eq!(err.id, expected_id, "{bad}");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{bad}");
+        assert!(
+            err.message.contains(expected_substring),
+            "got {:?} for {bad}",
+            err.message
+        );
+    }
+
+    let full_chunk = ClientMessage::UploadChunk(UploadChunkRequest {
+        id: 100,
+        upload_id: "01JABCDEF00000000000000099".into(),
+        offset: 10 * 1024 * 1024 - crate::attachments::UPLOAD_CHUNK_SIZE as u64,
+        data: TerminalBytes(vec![0xAB; crate::attachments::UPLOAD_CHUNK_SIZE]),
+    });
+    let encoded = serde_json::to_vec(&full_chunk).unwrap();
+    assert!(
+        encoded.len() < MAX_MESSAGE_SIZE,
+        "encoded chunk {} must fit MAX_MESSAGE_SIZE ({MAX_MESSAGE_SIZE})",
+        encoded.len()
+    );
+    assert!(
+        encoded.len() < 96 * 1024,
+        "64 KiB chunk should be ~85.4 KiB, got {}",
+        encoded.len()
+    );
+    assert_eq!(ClientMessage::decode(&encoded).unwrap(), full_chunk);
+    // Chunk debug must never leak raw bytes.
+    let debug = format!("{:?}", full_chunk);
+    assert!(!debug.contains("171"));
 }

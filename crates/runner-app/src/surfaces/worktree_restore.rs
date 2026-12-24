@@ -659,6 +659,7 @@ mod tests {
             message: "raw host message".into(),
             version_gate: None,
             worktree_error: Some(Box::new(kind)),
+            upload_error: None,
             wsl_settings_hint: false,
         }
     }

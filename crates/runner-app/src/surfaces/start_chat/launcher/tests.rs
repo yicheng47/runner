@@ -3030,6 +3030,7 @@ impl runner_core::protocol::Transport for PromptLaunchFixture {
                                 min_version: "0.149.0".into(),
                             }),
                             worktree_error: None,
+                            upload_error: None,
                             wsl_settings_hint: false,
                         },
                     )));

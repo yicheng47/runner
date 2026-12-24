@@ -7,15 +7,114 @@ use gpui::{
     PathPromptOptions,
 };
 use runner_app::ui::{IconButton, IconButtonSize};
-use runner_core::attachments::{self, AttachmentSource, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
+use runner_core::attachments::{
+    self, AttachmentSource, RemoteUploadError, MAX_ATTACHMENTS, MAX_IMAGE_BYTES,
+    MAX_UPLOAD_BATCH_BYTES, MAX_UPLOAD_FILES, MAX_UPLOAD_FILE_BYTES,
+};
 
 use super::*;
 use crate::i18n::{t, text, tf};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum Incoming {
+pub(crate) enum Incoming {
     File(PathBuf),
     Pixels(Arc<Image>),
+}
+
+pub(crate) struct StagedRemoteBatch {
+    pub(crate) sources: Vec<AttachmentSource>,
+    pub(crate) _temporaries: Vec<tempfile::TempPath>,
+}
+
+pub(crate) fn stage_remote_upload_batch(
+    incoming: Vec<Incoming>,
+) -> Result<StagedRemoteBatch, RemoteUploadError> {
+    if incoming.is_empty() {
+        return Err(RemoteUploadError::Failed {
+            detail: "No files to upload.".into(),
+        });
+    }
+    if incoming.len() > MAX_UPLOAD_FILES {
+        return Err(RemoteUploadError::TooManyFiles {
+            max: MAX_UPLOAD_FILES,
+        });
+    }
+    let mut sources = Vec::with_capacity(incoming.len());
+    let mut temporaries = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut image_index: usize = 0;
+    for item in incoming {
+        match item {
+            Incoming::File(path) => {
+                let source = AttachmentSource::new(path, false);
+                let validated = attachments::inspect_upload_source(&source)?;
+                total_bytes = total_bytes.saturating_add(validated.size);
+                if total_bytes > MAX_UPLOAD_BATCH_BYTES {
+                    return Err(RemoteUploadError::BatchTooLarge {
+                        max_bytes: MAX_UPLOAD_BATCH_BYTES,
+                    });
+                }
+                sources.push(AttachmentSource {
+                    path: source.path,
+                    name: validated.name,
+                    require_image: validated.is_image,
+                });
+            }
+            Incoming::Pixels(image) => {
+                image_index += 1;
+                let name = format!("Screenshot-{image_index}.png");
+                let format = image::guess_format(&image.bytes)
+                    .map_err(|_| RemoteUploadError::InvalidImage { name: name.clone() })?;
+                let pixels =
+                    attachments::decode(&image.bytes, format).map_err(|err| match err {
+                        attachments::AttachmentError::Dimensions => {
+                            RemoteUploadError::ImageDimensions { name: name.clone() }
+                        }
+                        attachments::AttachmentError::Size => RemoteUploadError::FileTooLarge {
+                            name: name.clone(),
+                            max_bytes: MAX_UPLOAD_FILE_BYTES,
+                        },
+                        _ => RemoteUploadError::InvalidImage { name: name.clone() },
+                    })?;
+                let mut file = tempfile::Builder::new()
+                    .prefix("runner-remote-")
+                    .suffix(".png")
+                    .tempfile()
+                    .map_err(|_| RemoteUploadError::UnreadableFile { name: name.clone() })?;
+                pixels
+                    .write_to(&mut file, image::ImageFormat::Png)
+                    .map_err(|_| RemoteUploadError::UnreadableFile { name: name.clone() })?;
+                let size = file
+                    .as_file()
+                    .metadata()
+                    .map_err(|_| RemoteUploadError::UnreadableFile { name: name.clone() })?
+                    .len();
+                if size > MAX_UPLOAD_FILE_BYTES {
+                    return Err(RemoteUploadError::FileTooLarge {
+                        name,
+                        max_bytes: MAX_UPLOAD_FILE_BYTES,
+                    });
+                }
+                total_bytes = total_bytes.saturating_add(size);
+                if total_bytes > MAX_UPLOAD_BATCH_BYTES {
+                    return Err(RemoteUploadError::BatchTooLarge {
+                        max_bytes: MAX_UPLOAD_BATCH_BYTES,
+                    });
+                }
+                let temp_path = file.into_temp_path();
+                sources.push(AttachmentSource {
+                    path: temp_path.to_path_buf(),
+                    name,
+                    require_image: true,
+                });
+                temporaries.push(temp_path);
+            }
+        }
+    }
+    Ok(StagedRemoteBatch {
+        sources,
+        _temporaries: temporaries,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -33,7 +132,7 @@ impl PartialEq for DraftItem {
 
 impl Eq for DraftItem {}
 
-fn clipboard_items(
+pub(crate) fn clipboard_items(
     clipboard: Option<&ClipboardItem>,
     fallback_files: impl FnOnce() -> Vec<String>,
 ) -> Vec<Incoming> {

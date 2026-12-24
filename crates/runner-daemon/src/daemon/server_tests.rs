@@ -4885,6 +4885,7 @@ fn blocking_worker_starting_after_expiry_emits_timeout_error_1511() {
                     label: "never-dispatched".into(),
                 },
             },
+            arrived: tokio::time::Instant::now(),
             timeout: Some(timeout),
             deadline: Some(deadline),
         };
@@ -5002,6 +5003,7 @@ fn late_completed_reply_after_deadline_emits_timeout_error_1511() {
                     label: "late-reply".into(),
                 },
             },
+            arrived: tokio::time::Instant::now(),
             timeout: Some(timeout),
             deadline: Some(deadline),
         };
@@ -8047,6 +8049,7 @@ mod typed_input {
             let queued = QueuedCall {
                 input_barrier: Some(rx),
                 call: wire::Call { id: 42, request },
+                arrived: tokio::time::Instant::now(),
                 timeout: Some(WAIT),
                 deadline: Some(tokio::time::Instant::now() + WAIT),
             };

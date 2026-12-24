@@ -169,6 +169,12 @@ impl RemoteClient {
             .copied()
             .unwrap_or_default();
         if remote.pair_epoch != pair_epoch {
+            let upload_guards = clients.read(cx).upload_guards.clone();
+            for (id, pane) in &mut remote.terminals {
+                if let Some(batch_id) = pane.active_upload_batch.take() {
+                    upload_guards.release(&remote.computer.id, id, batch_id);
+                }
+            }
             remote.terminals.clear();
             remote.pending.clear();
             remote.pending_takes.clear();
@@ -183,7 +189,11 @@ impl RemoteClient {
         }
         let terminal_epoch = clients.read(cx).terminal_epoch;
         if remote.terminal_epoch != terminal_epoch {
-            for (id, pane) in &remote.terminals {
+            let upload_guards = clients.read(cx).upload_guards.clone();
+            for (id, pane) in &mut remote.terminals {
+                if let Some(batch_id) = pane.active_upload_batch.take() {
+                    upload_guards.release(&remote.computer.id, id, batch_id);
+                }
                 if let Some(size) = pane.attachment.terminal_interaction.read(cx).pane_size {
                     remote.sizes.insert(
                         id.clone(),
@@ -483,6 +493,10 @@ impl RemoteClient {
             .connected
             .store(connection == Connection::Connected, Ordering::Release);
         if connection != Connection::Connected {
+            clients.read(cx).upload_guards.invalidate_computer(
+                &remote.computer.id,
+                runner_core::attachments::RemoteUploadError::Disconnected,
+            );
             remote.catalog = None;
             remote.library_catalog = None;
             remote.library_target = None;
@@ -1199,11 +1213,16 @@ impl RemoteClient {
                 .and_then(|overview| overview.sessions.get(&id))
                 .map(|session| session.title.clone())
                 .unwrap_or_default();
-            let (client, lifetime, transport) = transport::RemoteTransport::client_with_handle(
+            let upload_guards = clients.read(cx).upload_guards.clone();
+            let wake_upload_guards = upload_guards.clone();
+            let wake_computer = remote.computer.id.clone();
+            let wake_session = id.clone();
+            let (client, lifetime, transport) = transport::RemoteTransport::client_with_guards(
                 self.app_store.read(cx).client.clone(),
                 config,
                 title,
                 remote.connected.clone(),
+                upload_guards,
             );
             // Send `ControlMode::Observe` on the wire for this navigation attach
             // without marking the primary window's transport locally passive, so
@@ -1234,15 +1253,20 @@ impl RemoteClient {
                     client,
                     address,
                     Arc::new(move || {
-                        if wake_mirror
-                            .get()
-                            .and_then(std::sync::Weak::upgrade)
-                            .is_some_and(|mirror| {
-                                mirror.control().controller
-                                    != runner_core::protocol::terminal::TerminalController::None
-                            })
-                        {
-                            wake_occupied.fetch_add(1, Ordering::AcqRel);
+                        if let Some(mirror) = wake_mirror.get().and_then(std::sync::Weak::upgrade) {
+                            let control = mirror.control();
+                            if control.controller
+                                != runner_core::protocol::terminal::TerminalController::None
+                            {
+                                wake_occupied.fetch_add(1, Ordering::AcqRel);
+                            }
+                            if !control.desktop() {
+                                wake_upload_guards.invalidate_terminal(
+                                    &wake_computer,
+                                    &wake_session,
+                                    runner_core::attachments::RemoteUploadError::ControlLost,
+                                );
+                            }
                         }
                         let _ = wake.unbounded_send(wake_id.clone());
                     }),
@@ -1398,6 +1422,28 @@ impl RemoteClient {
                 let attachment =
                     AttachedChat::new(terminal, &style, &settings, cx, move |root, result, cx| {
                         if let Err(error) = result {
+                            if error
+                                == runner_core::attachments::RemoteUploadError::UploadInProgress
+                                    .to_string()
+                            {
+                                if let Some((computer, session)) =
+                                    runner_core::remote::terminal_target(&input_address)
+                                {
+                                    let guards =
+                                        state(&root.app_store, cx).read(cx).upload_guards.clone();
+                                    if let Some(batch_id) =
+                                        guards.take_wait_toast_pending(computer, session)
+                                    {
+                                        root.show_remote_upload_wait_toast(
+                                            computer.to_owned(),
+                                            session.to_owned(),
+                                            batch_id,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
                             let current =
                                 root.remote_client.workspace.as_ref().is_some_and(|remote| {
                                     remote.epoch == epoch
@@ -1422,6 +1468,7 @@ impl RemoteClient {
                     control_failed: false,
                     auto_taken: false,
                     was_secondary: is_secondary,
+                    active_upload_batch: None,
                 };
                 remote.recovery.remove(id);
                 remote.terminals.insert(id.to_owned(), pane);
@@ -1467,8 +1514,16 @@ impl RemoteClient {
         let mut has_unclaimed = false;
         let mut cleared_control_failed = Vec::new();
         let computer_id = remote.computer.id.clone();
+        let upload_guards = clients.read(cx).upload_guards.clone();
         for (session_id, pane) in remote.terminals.iter_mut() {
             let control = pane.attachment.terminal.control();
+            if !control.desktop() {
+                upload_guards.invalidate_terminal(
+                    &computer_id,
+                    session_id,
+                    runner_core::attachments::RemoteUploadError::ControlLost,
+                );
+            }
             let occupied_epoch = pane.occupied_epoch.load(Ordering::Acquire);
             if pane.auto_taken
                 && (control.controller != TerminalController::None

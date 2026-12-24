@@ -799,6 +799,49 @@ pub struct TerminalPalette {
     pub ansi: [[u8; 3]; 16],
 }
 
+pub fn shell_quote_path(path: &str) -> String {
+    if !path.chars().any(needs_quoting) {
+        return path.to_owned();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+pub fn format_pasted_paths(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|path| shell_quote_path(path))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn needs_quoting(character: char) -> bool {
+    character.is_whitespace()
+        || matches!(
+            character,
+            '!' | '"'
+                | '#'
+                | '$'
+                | '&'
+                | '\''
+                | '('
+                | ')'
+                | '*'
+                | ';'
+                | '<'
+                | '>'
+                | '?'
+                | '['
+                | '\\'
+                | ']'
+                | '^'
+                | '`'
+                | '{'
+                | '|'
+                | '}'
+                | '~'
+        )
+}
+
 pub trait TerminalLifecycle: Send + Sync {
     fn event(&self, event: super::ClientEvent);
 }

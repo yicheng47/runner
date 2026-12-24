@@ -1,4 +1,5 @@
 use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths};
+pub use runner_core::protocol::terminal::{format_pasted_paths, shell_quote_path};
 use runner_core::wsl_paths::{host_to_linux_path, ExecutionTarget};
 use runner_core::Runtime;
 
@@ -129,49 +130,6 @@ pub fn dropped_paths_text_for_target(
         })
         .collect();
     (!paths.is_empty()).then(|| format_pasted_paths(&paths))
-}
-
-pub fn shell_quote_path(path: &str) -> String {
-    if !path.chars().any(needs_quoting) {
-        return path.to_owned();
-    }
-    format!("'{}'", path.replace('\'', "'\\''"))
-}
-
-pub fn format_pasted_paths(paths: &[String]) -> String {
-    paths
-        .iter()
-        .map(|path| shell_quote_path(path))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn needs_quoting(character: char) -> bool {
-    character.is_whitespace()
-        || matches!(
-            character,
-            '!' | '"'
-                | '#'
-                | '$'
-                | '&'
-                | '\''
-                | '('
-                | ')'
-                | '*'
-                | ';'
-                | '<'
-                | '>'
-                | '?'
-                | '['
-                | '\\'
-                | ']'
-                | '^'
-                | '`'
-                | '{'
-                | '|'
-                | '}'
-                | '~'
-        )
 }
 
 #[cfg(test)]

@@ -1,0 +1,8 @@
+{
+  "type": "uploadStart",
+  "id": 71,
+  "name": "Screenshot-1.png",
+  "size": 12345,
+  "mediaType": "image/png",
+  "terminalSession": "01JABCDEF00000000000000001"
+}

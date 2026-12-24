@@ -689,6 +689,7 @@ impl SessionManager {
                 Some(&stop),
             );
             if closed_shell {
+                manager_t.remove_session_uploads(&session_id);
                 manager_t.forget_session_state(&session_id);
             }
         })

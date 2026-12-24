@@ -77,12 +77,15 @@ pub(crate) fn test_core_in_with_runtime(
     sessions.set_runtime_events(events.clone());
     sessions.set_path_lookup(files.path_lookup());
     sessions.set_wsl(Arc::clone(&wsl));
+    let uploads = Arc::new(crate::companion::uploads::UploadStore::new(&app_data_dir));
+    sessions.set_uploads(Arc::clone(&uploads));
     AppCore {
         remote: Default::default(),
         db: Arc::new(db::open_in_memory().unwrap()),
         app_data_dir,
         sessions,
         files,
+        uploads,
         runtime_shell_env,
         runtime_discovery,
         wsl,

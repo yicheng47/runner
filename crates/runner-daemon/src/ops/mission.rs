@@ -1558,12 +1558,17 @@ pub async fn mission_archive_impl(state: &AppCore, id: String) -> Result<Mission
     // Serialize the final pre-commit kill and archive stamp against mission-slot
     // publication so a kill failure leaves the mission running and retryable,
     // and no slot can publish after `stop()` commits.
-    let mission = {
+    let (mission, session_ids) = {
         let _mission_publish = state.sessions.lock_mission_publish(&id);
         state.sessions.kill_all_for_mission(&id)?;
         let mut conn = state.db.get()?;
-        stop(&mut conn, &state.app_data_dir, &id)?
+        let session_ids = repo::session::ids_for_missions(&conn, std::slice::from_ref(&id))?;
+        let mission = stop(&mut conn, &state.app_data_dir, &id)?;
+        (mission, session_ids)
     };
+    for session_id in &session_ids {
+        state.uploads.remove_session_uploads(session_id);
+    }
     state.sessions.note_control_layout_changed();
     state.buses.unmount(&id);
     state.routers.unregister(&id);
@@ -1771,9 +1776,13 @@ fn abort_start(conn: &mut Connection, mission_id: &str) -> Result<()> {
 pub fn mission_delete(state: &AppCore, id: &str) -> Result<()> {
     close_mission_drawer_shells(state, id)?;
     let mut conn = state.db.get()?;
+    let session_ids = repo::session::ids_for_missions(&conn, &[id.to_owned()])?;
     delete_archived_with_adapter(&mut conn, &state.app_data_dir, id, |runtime| {
         state.sessions.runtime_adapter(runtime)
     })?;
+    for session_id in &session_ids {
+        state.uploads.remove_session_uploads(session_id);
+    }
     Ok(())
 }
 

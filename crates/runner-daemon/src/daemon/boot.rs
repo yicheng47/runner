@@ -101,6 +101,11 @@ fn boot_inner(
     sessions.set_path_lookup(files.path_lookup());
     sessions.set_wsl(Arc::clone(&wsl));
 
+    let uploads = Arc::new(crate::companion::uploads::UploadStore::new(
+        &paths.app_data_dir,
+    ));
+    sessions.set_uploads(Arc::clone(&uploads));
+
     let core = AppCore {
         remote: Default::default(),
         db: Arc::clone(&pool),
@@ -120,6 +125,7 @@ fn boot_inner(
         windows: window_registry,
         events: event_channel.clone(),
         files,
+        uploads,
         session_event_observer: Default::default(),
         reports: Default::default(),
         app_version: runner_core::version::display_version(),
@@ -166,8 +172,12 @@ fn boot_inner(
         .context("clean up orphan PTY processes")?;
     {
         let mut conn = pool.get().context("get shell cleanup connection")?;
-        ops::session::retire_chat_drawers(&mut conn).context("retire chat drawers")?;
-        ops::session::close_exited_shells(&mut conn).context("close exited shells")?;
+        for id in ops::session::retire_chat_drawers(&mut conn).context("retire chat drawers")? {
+            core.uploads.remove_session_uploads(&id);
+        }
+        for id in ops::session::close_exited_shells(&mut conn).context("close exited shells")? {
+            core.uploads.remove_session_uploads(&id);
+        }
     }
     core.usage.set_enabled(model_runtimes);
     core.usage.restore(&pool, &core.wsl);

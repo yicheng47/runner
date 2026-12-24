@@ -23,6 +23,8 @@ pub const WSL_LAUNCH_REQUEST_TIMEOUT: Duration =
     Duration::from_secs(WSL_BOOT_TIMEOUT.as_secs() + 15);
 
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+pub const REMOTE_UPLOAD_BATCH_TIMEOUT: Duration = Duration::from_secs(150);
+pub const REMOTE_TERMINAL_PASTE_TIMEOUT: Duration = Duration::from_secs(180);
 // Logout and its auth-status refresh each have a 15-second budget.
 const CLAUDE_SIGN_OUT_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -79,6 +81,9 @@ pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration>
         | Request::remote_follow { .. }
         | Request::remote_take_control { .. }
         | Request::remote_claim_control { .. } => Some(timeout.max(REMOTE_REQUEST_TIMEOUT)),
+        Request::remote_terminal_paste_files { .. } => {
+            Some(timeout.max(REMOTE_TERMINAL_PASTE_TIMEOUT))
+        }
         Request::session_fork { .. } | Request::session_fork_scoped { .. } => {
             Some(timeout.max(FORK_REQUEST_TIMEOUT))
         }
@@ -998,8 +1003,16 @@ impl SocketTransport {
 
 impl Transport for SocketTransport {
     fn call(&self, request: Request) -> Result<Response, ClientError> {
+        let is_remote_paste = matches!(request, Request::remote_terminal_paste_files { .. });
         self.call_checked(request).map_err(|error| match error {
-            DispatchedCallError::PreDispatch(err) | DispatchedCallError::PostDispatch(err) => err,
+            DispatchedCallError::PreDispatch(err) => err,
+            DispatchedCallError::PostDispatch(err) => {
+                if is_remote_paste && err.upload_error().is_none() {
+                    ClientError::upload(crate::attachments::RemoteUploadError::PasteUnconfirmed)
+                } else {
+                    err
+                }
+            }
         })
     }
     fn subscribe(&self) -> Box<dyn EventSubscription> {
@@ -1421,6 +1434,156 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn remote_terminal_paste_files_maps_post_dispatch_ipc_loss_to_unconfirmed_and_preserves_pre_dispatch_and_host_errors(
+    ) {
+        use crate::attachments::{AttachmentSource, RemoteUploadError};
+        use crate::protocol::Transport;
+
+        let make_req = || Request::remote_terminal_paste_files {
+            computer: "host".into(),
+            session: "sess".into(),
+            files: vec![AttachmentSource {
+                path: "/tmp/shot.png".into(),
+                name: "shot.png".into(),
+                require_image: false,
+            }],
+        };
+
+        // 1. Post-dispatch connection loss or undecodable reply maps to PasteUnconfirmed.
+        for mode in ["disconnect", "undecodable", "request_error"] {
+            let root = tempfile::tempdir().unwrap();
+            let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+                Frame::json(
+                    wire::WELCOME,
+                    &wire::Welcome {
+                        exe_sha256: "hash".into(),
+                        pid: 1,
+                        started_at: "now".into(),
+                        app_clients: 0,
+                    },
+                )
+                .unwrap()
+                .write(&mut stream)
+                .unwrap();
+                let call: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
+                match mode {
+                    "disconnect" => drop(stream),
+                    "undecodable" => {
+                        Frame {
+                            kind: wire::RESPONSE,
+                            payload: b"{bad json".to_vec(),
+                        }
+                        .write(&mut stream)
+                        .unwrap();
+                    }
+                    "request_error" => {
+                        Frame::json(
+                            wire::REQUEST_ERROR,
+                            &wire::RequestError {
+                                id: call.id,
+                                message: "runnerd request deadline exceeded".into(),
+                            },
+                        )
+                        .unwrap()
+                        .write(&mut stream)
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            });
+
+            let socket = SocketTransport::connect_with_timeout(
+                &endpoint,
+                wire::Hello {
+                    exe_sha256: "hash".into(),
+                    client: "test".into(),
+                },
+                REQUEST_TIMEOUT,
+            )
+            .unwrap();
+            let err = socket.call(make_req()).unwrap_err();
+            assert_eq!(
+                err.upload_error(),
+                Some(&RemoteUploadError::PasteUnconfirmed),
+                "mode={mode}: post-dispatch failure must map to PasteUnconfirmed, got {err:?}"
+            );
+            server.join().unwrap();
+
+            // Pre-dispatch failure on an already-closed socket must NOT be mapped to PasteUnconfirmed.
+            if mode != "request_error" {
+                assert!(socket.is_closed());
+                let pre = socket.call(make_req()).unwrap_err();
+                assert_eq!(
+                    pre.upload_error(),
+                    None,
+                    "mode={mode}: pre-dispatch failure after close must stay distinct: {pre:?}"
+                );
+            }
+        }
+
+        // 2. Explicit typed host refusal in Response preserves its exact RemoteUploadError.
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(Frame::read(&mut stream).unwrap().kind, wire::HELLO);
+            Frame::json(
+                wire::WELCOME,
+                &wire::Welcome {
+                    exe_sha256: "hash".into(),
+                    pid: 1,
+                    started_at: "now".into(),
+                    app_clients: 0,
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+            let call: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
+            Frame::json(
+                wire::RESPONSE,
+                &wire::Reply {
+                    id: call.id,
+                    response: Response::remote_terminal_paste_files(Err(ClientError::upload(
+                        RemoteUploadError::HostBusy,
+                    ))),
+                },
+            )
+            .unwrap()
+            .write(&mut stream)
+            .unwrap();
+        });
+        let socket = SocketTransport::connect_with_timeout(
+            &endpoint,
+            wire::Hello {
+                exe_sha256: "hash".into(),
+                client: "test".into(),
+            },
+            REQUEST_TIMEOUT,
+        )
+        .unwrap();
+        let client = socket.client();
+        let host_err = client
+            .remote_terminal_paste_files(
+                "host".into(),
+                "sess".into(),
+                vec![AttachmentSource {
+                    path: "/tmp/shot.png".into(),
+                    name: "shot.png".into(),
+                    require_image: false,
+                }],
+            )
+            .unwrap_err();
+        assert_eq!(host_err.upload_error(), Some(&RemoteUploadError::HostBusy));
+        server.join().unwrap();
     }
     #[test]
     fn protocol_errors_reach_pending_calls_as_restart_messages() {
@@ -2760,5 +2923,17 @@ mod remote_deadline_tests {
             request_timeout(&scoped_fork, REQUEST_TIMEOUT),
             Some(FORK_REQUEST_TIMEOUT)
         );
+        let remote_paste = Request::remote_terminal_paste_files {
+            computer: "c1".into(),
+            session: "s1".into(),
+            files: vec![],
+        };
+        assert!(!remote_paste.is_fast());
+        assert_eq!(
+            request_timeout(&remote_paste, REQUEST_TIMEOUT),
+            Some(REMOTE_TERMINAL_PASTE_TIMEOUT)
+        );
+        assert_eq!(REMOTE_TERMINAL_PASTE_TIMEOUT, Duration::from_secs(180));
+        assert_eq!(REMOTE_UPLOAD_BATCH_TIMEOUT, Duration::from_secs(150));
     }
 }

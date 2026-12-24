@@ -11,6 +11,8 @@ pub struct ClientError {
     pub version_gate: Option<super::runtime::RuntimeVersionGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_error: Option<Box<super::worktree::WorktreeError>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_error: Option<Box<crate::attachments::RemoteUploadError>>,
     /// True when the error comes from WSL2 configuration/preflight/version
     /// checks so the desktop UI can offer `Open Settings → Agents` without
     /// substring matching (#988).
@@ -23,6 +25,7 @@ impl ClientError {
             message: message.into(),
             version_gate: None,
             worktree_error: None,
+            upload_error: None,
             wsl_settings_hint: false,
         }
     }
@@ -32,12 +35,27 @@ impl ClientError {
             message: message.into(),
             version_gate: None,
             worktree_error: None,
+            upload_error: None,
             wsl_settings_hint: true,
+        }
+    }
+
+    pub fn upload(error: crate::attachments::RemoteUploadError) -> Self {
+        Self {
+            message: error.to_string(),
+            version_gate: None,
+            worktree_error: None,
+            upload_error: Some(Box::new(error)),
+            wsl_settings_hint: false,
         }
     }
 
     pub fn worktree_error(&self) -> Option<&super::worktree::WorktreeError> {
         self.worktree_error.as_deref()
+    }
+
+    pub fn upload_error(&self) -> Option<&crate::attachments::RemoteUploadError> {
+        self.upload_error.as_deref()
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

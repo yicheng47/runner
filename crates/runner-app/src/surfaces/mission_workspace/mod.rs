@@ -1,7 +1,7 @@
 mod actions;
 mod attach;
 mod attachment_view;
-mod attachments;
+pub(crate) mod attachments;
 mod composer;
 mod composer_model;
 mod drawer;

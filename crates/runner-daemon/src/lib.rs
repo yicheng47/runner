@@ -91,6 +91,8 @@ pub struct AppCore {
     pub events: EventChannel,
     /// The Files view's roots, listings, status and watchers (#634).
     pub files: Arc<files::FilesService>,
+    /// Host-side staged and committed remote file uploads (#1215).
+    pub uploads: Arc<companion::uploads::UploadStore>,
     pub session_event_observer: SessionEventObserverRegistry,
     /// Mission states and the reports they send to linked chats (#748).
     pub reports: Arc<ops::mission::report::Reports>,

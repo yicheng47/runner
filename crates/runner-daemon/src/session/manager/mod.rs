@@ -324,6 +324,7 @@ struct SessionState {
     mission_status_sink: Option<ForwarderEmitCtx>,
     output_seq: u64,
     controller: terminal::Controller,
+    terminal_instance_id: u64,
     terminal: Option<Arc<runner_terminal::terminal::TerminalModel>>,
     terminal_started_at: Option<terminal::TerminalStartedAt>,
     terminal_input: Option<terminal::TerminalInput>,
@@ -530,6 +531,7 @@ pub struct SessionManager {
     mission_publish_locks: KeyedLockMap,
     path_lookup: RwLock<crate::files::PathLookupGate>,
     wsl: RwLock<Arc<crate::wsl::WslService>>,
+    uploads: RwLock<Option<Arc<crate::companion::uploads::UploadStore>>>,
     #[cfg(test)]
     wake_baseline_read: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
@@ -546,6 +548,10 @@ pub struct SessionManager {
     resume_trust_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_claim_finish_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_paste_observe_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_kill_control_lock_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     agy_capture_start_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -879,6 +885,16 @@ impl SessionManager {
         *self.wsl.write().unwrap() = wsl;
     }
 
+    pub fn set_uploads(&self, uploads: Arc<crate::companion::uploads::UploadStore>) {
+        *self.uploads.write().unwrap() = Some(uploads);
+    }
+
+    pub(crate) fn remove_session_uploads(&self, session_id: &str) {
+        if let Some(uploads) = self.uploads.read().unwrap().as_ref() {
+            uploads.remove_session_uploads(session_id);
+        }
+    }
+
     pub(crate) fn wsl(&self) -> Arc<crate::wsl::WslService> {
         Arc::clone(&self.wsl.read().unwrap())
     }
@@ -927,6 +943,7 @@ impl SessionManager {
             mission_publish_locks: KeyedLockMap::default(),
             path_lookup: RwLock::new(crate::files::PathLookupGate::default()),
             wsl: RwLock::new(Arc::new(crate::wsl::WslService::new())),
+            uploads: RwLock::new(None),
             #[cfg(test)]
             wake_baseline_read: Mutex::default(),
             #[cfg(test)]
@@ -943,6 +960,10 @@ impl SessionManager {
             resume_trust_hooks: Mutex::default(),
             #[cfg(test)]
             before_claim_finish_hooks: Mutex::default(),
+            #[cfg(test)]
+            before_paste_observe_hooks: Mutex::default(),
+            #[cfg(test)]
+            before_kill_control_lock_hooks: Mutex::default(),
             #[cfg(test)]
             agy_capture_start_hooks: Mutex::default(),
             #[cfg(test)]

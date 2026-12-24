@@ -94,6 +94,9 @@ pub enum Error {
     },
 
     #[error("{0}")]
+    RemoteUpload(#[from] runner_core::attachments::RemoteUploadError),
+
+    #[error("{0}")]
     Msg(String),
 }
 
@@ -132,15 +135,17 @@ impl Error {
     pub fn into_client_error(self) -> runner_core::protocol::ClientError {
         let message = self.to_string();
         let wsl_settings_hint = matches!(self, Self::Wsl(_));
-        let (version_gate, worktree_error) = match self {
-            Self::RuntimeVersionGate(gate) => (Some(gate), None),
-            Self::Worktree { error, .. } => (None, Some(error)),
-            _ => (None, None),
+        let (version_gate, worktree_error, upload_error) = match self {
+            Self::RuntimeVersionGate(gate) => (Some(gate), None, None),
+            Self::Worktree { error, .. } => (None, Some(error), None),
+            Self::RemoteUpload(error) => (None, None, Some(error)),
+            _ => (None, None, None),
         };
         runner_core::protocol::ClientError {
             message,
             version_gate,
             worktree_error: worktree_error.map(Box::new),
+            upload_error: upload_error.map(Box::new),
             wsl_settings_hint,
         }
     }
@@ -197,6 +202,8 @@ impl From<runner_core::protocol::ClientError> for Error {
                 error: *worktree_error,
                 message: error.message,
             }
+        } else if let Some(upload_error) = error.upload_error {
+            Self::RemoteUpload(*upload_error)
         } else if error.wsl_settings_hint {
             Self::Wsl(error.message)
         } else {

@@ -255,7 +255,7 @@ impl Fixture {
             store.clone(),
             status_rx,
             events.clone(),
-            cancel.clone(),
+            cancel.child_token(),
             transport::HttpClient::new(),
             signal.subscribe_power(),
             wake_released_rx,
@@ -561,6 +561,16 @@ struct TestCore {
     resume_notify: tokio::sync::Notify,
     input_notify: tokio::sync::Notify,
     fork_calls: AtomicU32,
+    upload_start_count: AtomicU32,
+    upload_start_gate: StdMutex<Option<ActionGate>>,
+    upload_chunk_gate: StdMutex<Option<ActionGate>>,
+    upload_paste_gate: StdMutex<Option<ActionGate>>,
+    upload_cancel_ids: StdMutex<Vec<String>>,
+    upload_cancel_notify: tokio::sync::Notify,
+    upload_paste_admitted: tokio::sync::Notify,
+    upload_paste_count_override: StdMutex<Option<u32>>,
+    upload_paste_error_override: StdMutex<Option<(c::ErrorCode, &'static str)>>,
+    last_attach_channel: AtomicU64,
 }
 struct ActionGate {
     fork_only: bool,
@@ -739,6 +749,7 @@ impl crate::companion::core::Core for TestCore {
         channel: u64,
     ) -> crate::companion::core::Result<crate::companion::core::Attachment> {
         self.attaches.fetch_add(1, Ordering::Relaxed);
+        self.last_attach_channel.store(channel, Ordering::SeqCst);
         if let Some(core) = self.backend.get() {
             return core.clone().attach(target, history, channel);
         }
@@ -843,6 +854,106 @@ impl crate::companion::core::Core for TestCore {
         if let Some(core) = self.backend.get() {
             core.release_channel(channel);
         }
+        self.upload_cancel_notify.notify_waiters();
+    }
+    fn upload_start(
+        &self,
+        channel: u64,
+        request: c::UploadStartRequest,
+    ) -> crate::companion::core::Result<c::UploadStartResult> {
+        self.upload_start_count.fetch_add(1, Ordering::SeqCst);
+        let gate = self.upload_start_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
+        if let Some(core) = self.backend.get() {
+            return core.upload_start(channel, request);
+        }
+        Ok(c::UploadStartResult {
+            upload_id: format!("fake-upload-{}", request.id),
+            chunk_size: runner_core::attachments::UPLOAD_CHUNK_SIZE as u32,
+        })
+    }
+    fn upload_chunk(
+        &self,
+        channel: u64,
+        request: c::UploadChunkRequest,
+    ) -> crate::companion::core::Result<()> {
+        let gate = self.upload_chunk_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
+        if let Some(core) = self.backend.get() {
+            return core.upload_chunk(channel, request);
+        }
+        Ok(())
+    }
+    fn upload_cancel(
+        &self,
+        channel: u64,
+        request: c::UploadCancelRequest,
+    ) -> crate::companion::core::Result<()> {
+        self.upload_cancel_ids
+            .lock()
+            .unwrap()
+            .push(request.upload_id.clone());
+        let res = if let Some(core) = self.backend.get() {
+            core.upload_cancel(channel, request)
+        } else {
+            Ok(())
+        };
+        self.upload_cancel_notify.notify_waiters();
+        res
+    }
+    fn terminal_paste_uploads(
+        &self,
+        channel: u64,
+        request: c::TerminalPasteUploadsRequest,
+        received_at: Duration,
+    ) -> crate::companion::core::Result<c::TerminalPasteUploadsResult> {
+        let gate = self.upload_paste_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
+        if let Some((code, msg)) = self.upload_paste_error_override.lock().unwrap().take() {
+            return Err(crate::companion::core::Failure(code, msg, None));
+        }
+        let mut res = if let Some(core) = self.backend.get() {
+            core.terminal_paste_uploads(channel, request, received_at)
+        } else {
+            Ok(c::TerminalPasteUploadsResult {
+                count: request.uploads.len() as u32,
+            })
+        };
+        if let Ok(ok) = &mut res {
+            if let Some(override_count) = self.upload_paste_count_override.lock().unwrap().take() {
+                ok.count = override_count;
+            }
+            self.upload_paste_admitted.notify_waiters();
+        }
+        res
+    }
+    fn upload_clock_mono(&self) -> Duration {
+        if let Some(core) = self.backend.get() {
+            core.upload_clock_mono()
+        } else {
+            Duration::ZERO
+        }
+    }
+    fn cancel_channel_uploads(&self, channel: u64) {
+        if let Some(core) = self.backend.get() {
+            core.cancel_channel_uploads(channel);
+        }
+        self.upload_cancel_notify.notify_waiters();
+    }
+    fn cancel_all_uploads(&self) {
+        if let Some(core) = self.backend.get() {
+            core.cancel_all_uploads();
+        }
+        self.upload_cancel_notify.notify_waiters();
     }
 }
 
@@ -2973,6 +3084,9 @@ async fn ipc_slow_resync_through_terminal_mirror_keeps_the_final_snapshot_after_
 
 #[path = "action_tests.rs"]
 mod action_tests;
+
+#[path = "upload_tests.rs"]
+mod upload_tests;
 
 #[tokio::test]
 async fn an_open_route_reports_the_round_trip_of_its_pings_and_stays_connected() {
@@ -18760,6 +18874,135 @@ mod lan_route_tests {
             .overview(fixture.host_fp.clone())
             .await
             .expect("fresh Tailscale route must serve traffic cleanly");
+        drop(term);
+    }
+
+    #[tokio::test]
+    async fn active_upload_defers_voluntary_higher_route_upgrade_between_chunks() {
+        let fixture = DualFixture::new(true).await;
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::EnableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        let link = fixture.open_link_tri(false, true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+
+        // Start on Relay (Tailscale initially unreachable), attach terminal.
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Refused;
+        let mut events = fixture.client.0.events.subscribe();
+        let term = fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: fixture.host_fp.clone(),
+                session: "session".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                take_control: true,
+                passive: false,
+            })
+            .await
+            .unwrap();
+        // Fake::attach reports host-desktop control; grant control to this attached channel so
+        // the client stream observes Desktop (`Controller::You`) before starting an upload.
+        let ch = fixture.core.last_attach_channel.load(Ordering::SeqCst);
+        fixture.core.streams.lock().unwrap()[0]
+            .send(TerminalFrame::Resized {
+                seq: 11,
+                cols: 80,
+                rows: 24,
+                cell_width: 0,
+                cell_height: 0,
+                controller: TerminalController::Browser {
+                    channel: ch,
+                    name: "client".into(),
+                },
+            })
+            .unwrap();
+        let (term, frame) = receive_terminal(term).await;
+        assert!(matches!(
+            frame,
+            TerminalFrame::Resized {
+                controller: TerminalController::Desktop,
+                ..
+            }
+        ));
+        let handle = fixture.client.active_route(&fixture.host_fp).unwrap();
+        let relay_gen = handle.generation();
+        assert_eq!(handle.active_route(), Some(RouteKind::Relay));
+
+        // Create a 2-chunk file (96 KiB) and arm `upload_between_chunks_gate` so we pause
+        // cleanly between chunk 1 and chunk 2 while no chunk RPC is pending!
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("two-chunks.bin");
+        std::fs::write(&file_path, vec![b'x'; 96 * 1024]).unwrap();
+        let between_gate = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .upload_between_chunks_gate
+            .lock()
+            .unwrap() = Some(between_gate.clone());
+
+        let client = fixture.client.clone();
+        let fp = fixture.host_fp.clone();
+        let upload_task = tokio::spawn(async move {
+            client
+                .remote_terminal_paste_files(
+                    fp,
+                    "session".into(),
+                    vec![runner_core::attachments::AttachmentSource::new(
+                        file_path, false,
+                    )],
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), between_gate.entered())
+            .await
+            .expect("upload must pause between chunks");
+
+        // Now pause the clock to drive the upgrade check deterministically while paused between chunks.
+        tokio::time::pause();
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
+        let ts_opens_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        fixture.network_tx.send_modify(|v| *v += 1);
+        advance_live(5).await;
+
+        assert_eq!(
+            handle.generation(),
+            relay_gen,
+            "voluntary higher-route upgrade must be deferred between chunks while active_uploads > 0"
+        );
+        assert_eq!(handle.active_route(), Some(RouteKind::Relay));
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_opens_before,
+            "must not dial voluntary higher-route probe during an active upload"
+        );
+
+        // Resume clock and release upload -> completes cleanly on Relay, releasing active_uploads -> upgrade proceeds!
+        tokio::time::resume();
+        between_gate.release();
+        let count = tokio::time::timeout(Duration::from_secs(5), upload_task)
+            .await
+            .expect("upload task must complete")
+            .unwrap()
+            .expect("upload must succeed on Relay");
+        assert_eq!(count, 1);
+
+        fixture
+            .wait_connected(&mut events, RouteKind::Tailscale)
+            .await;
+        assert_eq!(handle.active_route(), Some(RouteKind::Tailscale));
         drop(term);
     }
 }

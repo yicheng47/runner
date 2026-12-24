@@ -46,6 +46,25 @@ impl Records {
         self.send_credit
     }
 
+    pub fn has_pending_credit_frame(&self) -> bool {
+        self.owed > 0 && (self.owed >= CREDIT_THRESHOLD || self.owed_cost >= CREDIT_THRESHOLD)
+    }
+
+    /// Reports whether queueing a message of `len` bytes can immediately emit its
+    /// first encrypted data record without waiting on send credit, in-flight budget,
+    /// an earlier multi-record send, or a pending receive-credit frame.
+    pub fn can_emit_data_frame(&self, len: usize) -> bool {
+        if self.outgoing.is_some() || self.has_pending_credit_frame() {
+            return false;
+        }
+        if len > 0 && self.send_credit == 0 {
+            return false;
+        }
+        let n = len.min(MAX_RECORD_BODY).min(self.send_credit);
+        let cost = n + 1 + 16 + 1 + 64;
+        self.in_flight_cost + cost <= MAX_IN_FLIGHT
+    }
+
     pub fn sending(&self) -> bool {
         self.outgoing.is_some()
     }
