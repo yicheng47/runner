@@ -894,6 +894,52 @@ impl RemoteHandle {
             });
         }
     }
+    pub fn report_window_visibility(
+        &self,
+        label: String,
+        computer: Option<String>,
+        focused: Option<String>,
+        visible: Vec<String>,
+    ) {
+        if let Some(client) = &self.client {
+            client.report_window_visibility(label, computer, focused, visible);
+        }
+    }
+    pub fn clear_window_visibility(&self, label: &str) {
+        if let Some(client) = &self.client {
+            client.clear_window_visibility(label);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_test_client(root: PathBuf, events: crate::events::EventChannel) -> Self {
+        let mut handle = Self::default();
+        let signal = Arc::new(liveness::Signal::default());
+        let (_wake_tx, wake_rx) = watch::channel(0u64);
+        let client = client::Client::new(
+            root,
+            Arc::new(store::MemoryStore::default()),
+            handle.status.clone(),
+            events,
+            handle.cancel.child_token(),
+            transport::HttpClient::new(),
+            signal.subscribe_power(),
+            wake_rx,
+            Clock::default(),
+        );
+        handle.client = Some(client);
+        handle
+    }
+    #[cfg(test)]
+    pub(crate) fn desired_stream_priority(
+        &self,
+        computer: &str,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        let merged = self
+            .client
+            .as_ref()?
+            .desired_stream_priority(computer, None, &[])?;
+        Some((merged.focused, merged.visible))
+    }
     async fn status_command(&self, command: Command) -> Result<RemoteStatus, String> {
         match self.request(command).await? {
             Reply::Status(s) => Ok(*s),

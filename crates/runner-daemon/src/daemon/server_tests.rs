@@ -8088,4 +8088,161 @@ mod typed_input {
             }
         }
     }
+
+    #[tokio::test]
+    async fn remote_report_visibility_enforces_connection_ownership_and_clears_on_close_or_disconnect(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let mut core = crate::test_support::test_core_in(root.path().to_owned());
+        core.remote = crate::remote::RemoteHandle::with_test_client(
+            root.path().to_owned(),
+            core.events.clone(),
+        );
+        let owners = Arc::new(Mutex::default());
+        let conn_a = ConnectionWindows {
+            core: core.clone(),
+            owners: owners.clone(),
+            id: 1,
+            closed: CancellationToken::new(),
+        };
+        let conn_b = ConnectionWindows {
+            core: core.clone(),
+            owners: owners.clone(),
+            id: 2,
+            closed: CancellationToken::new(),
+        };
+
+        // Connection A registers win-a and reports visibility.
+        assert!(matches!(
+            conn_a.dispatch(Request::remote_report_visibility {
+                label: "win-a".into(),
+                computer: Some("host-1".into()),
+                focused: Some("s1".into()),
+                visible: vec!["s1".into(), "s2".into()],
+            }),
+            Some(Response::remote_report_visibility(Ok(())))
+        ));
+        assert_eq!(owners.lock().unwrap().get("win-a"), Some(&1));
+        assert_eq!(
+            core.remote.desired_stream_priority("host-1"),
+            Some((vec!["s1".into()], vec!["s1".into(), "s2".into()]))
+        );
+
+        // Connection B cannot overwrite win-a's visibility.
+        assert!(matches!(
+            conn_b.dispatch(Request::remote_report_visibility {
+                label: "win-a".into(),
+                computer: Some("host-2".into()),
+                focused: None,
+                visible: vec![],
+            }),
+            Some(Response::remote_report_visibility(Err(_)))
+        ));
+        assert_eq!(
+            core.remote.desired_stream_priority("host-1"),
+            Some((vec!["s1".into()], vec!["s1".into(), "s2".into()]))
+        );
+
+        // Connection B owns win-b; merged visibility includes both, and unregister drops only win-b.
+        assert!(matches!(
+            conn_b.dispatch(Request::remote_report_visibility {
+                label: "win-b".into(),
+                computer: Some("host-1".into()),
+                focused: None,
+                visible: vec!["s3".into()],
+            }),
+            Some(Response::remote_report_visibility(Ok(())))
+        ));
+        assert_eq!(
+            core.remote.desired_stream_priority("host-1"),
+            Some((
+                vec!["s1".into()],
+                vec!["s1".into(), "s2".into(), "s3".into()]
+            ))
+        );
+        assert!(matches!(
+            conn_b.dispatch(Request::unregister {
+                label: "win-b".into(),
+            }),
+            Some(Response::unregister(Ok(())))
+        ));
+        assert!(!owners.lock().unwrap().contains_key("win-b"));
+        assert_eq!(
+            core.remote.desired_stream_priority("host-1"),
+            Some((vec!["s1".into()], vec!["s1".into(), "s2".into()]))
+        );
+
+        // Ownership transfer via window_register must clear the prior connection's remote
+        // visibility immediately while leaving other windows intact.
+        assert!(matches!(
+            conn_a.dispatch(Request::remote_report_visibility {
+                label: "win-reclaim".into(),
+                computer: Some("host-1".into()),
+                focused: Some("s4".into()),
+                visible: vec!["s4".into()],
+            }),
+            Some(Response::remote_report_visibility(Ok(())))
+        ));
+        assert_eq!(
+            core.remote.desired_stream_priority("host-1"),
+            Some((
+                vec!["s1".into(), "s4".into()],
+                vec!["s1".into(), "s2".into(), "s4".into()]
+            ))
+        );
+        assert!(matches!(
+            conn_b.dispatch(Request::window_register {
+                label: "win-reclaim".into(),
+            }),
+            Some(Response::window_register(Ok(())))
+        ));
+        assert_eq!(owners.lock().unwrap().get("win-reclaim"), Some(&2));
+        assert_eq!(
+            core.remote.desired_stream_priority("host-1"),
+            Some((vec!["s1".into()], vec!["s1".into(), "s2".into()]))
+        );
+
+        // Connection B reports its own visibility on win-reclaim; when Connection A disconnects,
+        // win-a is cleared while Connection B's win-reclaim survives.
+        assert!(matches!(
+            conn_b.dispatch(Request::remote_report_visibility {
+                label: "win-reclaim".into(),
+                computer: Some("host-1".into()),
+                focused: None,
+                visible: vec!["s5".into()],
+            }),
+            Some(Response::remote_report_visibility(Ok(())))
+        ));
+        assert_eq!(
+            core.remote.desired_stream_priority("host-1"),
+            Some((
+                vec!["s1".into()],
+                vec!["s1".into(), "s2".into(), "s5".into()]
+            ))
+        );
+
+        // Connection A disconnect removes win-a (preserving win-reclaim) and rejects cancelled reports.
+        conn_a.closed.cancel();
+        conn_a.remove();
+        assert!(!owners.lock().unwrap().contains_key("win-a"));
+        assert_eq!(owners.lock().unwrap().get("win-reclaim"), Some(&2));
+        assert_eq!(
+            core.remote.desired_stream_priority("host-1"),
+            Some((Vec::new(), vec!["s5".into()]))
+        );
+        assert!(conn_a
+            .dispatch(Request::remote_report_visibility {
+                label: "win-a".into(),
+                computer: Some("host-1".into()),
+                focused: Some("s1".into()),
+                visible: vec!["s1".into()],
+            })
+            .is_none());
+
+        // Connection B disconnect removes win-reclaim and leaves no visibility entry for host-1.
+        conn_b.closed.cancel();
+        conn_b.remove();
+        assert!(!owners.lock().unwrap().contains_key("win-reclaim"));
+        assert_eq!(core.remote.desired_stream_priority("host-1"), None);
+    }
 }

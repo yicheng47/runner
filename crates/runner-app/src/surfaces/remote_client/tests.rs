@@ -115,8 +115,10 @@ pub(crate) struct Fake {
     upload_calls: Mutex<Vec<RecordedUploadCall>>,
     upload_gates: Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     upload_results: Mutex<std::collections::VecDeque<Result<u32, ClientError>>>,
+    visibility_reports: Mutex<Vec<RecordedVisibilityReport>>,
 }
 type RecordedUploadCall = (String, String, Vec<(String, std::path::PathBuf, bool)>);
+type RecordedVisibilityReport = (String, Option<String>, Option<String>, Vec<String>);
 
 impl Fake {
     fn model_action(
@@ -549,6 +551,18 @@ impl Transport for Fake {
                 }
                 Response::remote_terminal_paste_files(result)
             }
+            Request::remote_report_visibility {
+                label,
+                computer,
+                focused,
+                visible,
+            } => {
+                self.visibility_reports
+                    .lock()
+                    .unwrap()
+                    .push((label, computer, focused, visible));
+                Response::remote_report_visibility(Ok(()))
+            }
             request @ (Request::window_register { .. }
             | Request::window_snapshot {}
             | Request::report_subjects { .. }
@@ -827,6 +841,7 @@ pub(crate) fn fixture(
         upload_calls: Mutex::new(Vec::new()),
         upload_gates: Mutex::new(std::collections::VecDeque::new()),
         upload_results: Mutex::new(std::collections::VecDeque::new()),
+        visibility_reports: Mutex::new(Vec::new()),
     });
     let clients = cx.new(|cx| model::ClientState::new(fake.client(), store.downgrade(), cx));
     store.update(cx, |store, _| {
@@ -23557,4 +23572,332 @@ fn remote_upload_two_window_take_control_blocking_scopes_to_tab_drawer_mission_a
         visual.run_until_parked();
         guards.is_completed(leave_batch) && guards.is_active("host", "s").is_none()
     });
+}
+
+#[test]
+fn remote_visibility_excludes_maximized_siblings_and_settings_and_keeps_focused_mission_drawer() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_missions(&fake);
+    let data: Overview = serde_json::from_value(serde_json::json!({
+        "projects": [],
+        "tabs": [{
+            "id": "remote-split",
+            "project": null,
+            "name": "Remote split",
+            "pinned": false,
+            "panes": {
+                "split": "horizontal",
+                "sizes": [50.0, 50.0],
+                "a": {"session": "s1"},
+                "b": {"session": "s2"}
+            },
+            "shells": []
+        }],
+        "missions": [{
+            "id": "remote-mission",
+            "project": null,
+            "title": "Mission",
+            "crew": "Duo",
+            "state": "running",
+            "pinned": false,
+            "members": [{"handle": "coder", "session": "member", "lead": true}],
+            "asks": [],
+            "shells": ["drawer-shell"]
+        }],
+        "sessions": {
+            "s1": {"kind": "chat", "title": "Split A", "runtime": "codex", "status": "working", "unread": false},
+            "s2": {"kind": "chat", "title": "Split B", "runtime": "codex", "status": "working", "unread": false},
+            "member": {"kind": "missionSlot", "title": "Coder", "runtime": "codex", "status": "working", "unread": false},
+            "drawer-shell": {"kind": "shell", "title": "Shell", "runtime": null, "status": "working", "unread": false}
+        }
+    }))
+    .unwrap();
+    fake.set_overview(data.clone());
+    let window = add_window(&mut cx, &store, temp.path(), "vis-main");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+
+    // Background attention subscription alone (All Hosts) must not emit remote_report_visibility.
+    let _bg_follow = clients.update(&mut visual, |state, _| state.follow("host".into()));
+    visual.run_until_parked();
+    assert!(
+        fake.visibility_reports.lock().unwrap().is_empty(),
+        "background remote_follow must never report window visibility"
+    );
+    drop(_bg_follow);
+
+    // 1. Open remote split tab -> both s1 and s2 reported visible, s1 focused when focused.
+    window
+        .update(&mut visual, |root, window, cx| {
+            choose_host(root, window, cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "split panes attached", |visual| {
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, _| {
+                root.remote_client.workspace().is_some_and(|r| {
+                    r.terminals.contains_key("s1") && r.terminals.contains_key("s2")
+                })
+            })
+            .unwrap()
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s1", window, cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "split visibility reported", |visual| {
+        visual.run_until_parked();
+        fake.visibility_reports
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|(_, comp, focused, visible)| {
+                comp.as_deref() == Some("host")
+                    && focused.as_deref() == Some("s1")
+                    && visible == &["s1", "s2"]
+            })
+    });
+
+    // Switching focus between attached split panes updates focused via real focus callbacks.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s2", window, cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "switching focus between attached splits updates focused pane",
+        |visual| {
+            visual.run_until_parked();
+            fake.visibility_reports.lock().unwrap().last().is_some_and(
+                |(_, comp, focused, visible)| {
+                    comp.as_deref() == Some("host")
+                        && focused.as_deref() == Some("s2")
+                        && visible == &["s1", "s2"]
+                },
+            )
+        },
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("s1", window, cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "switching focus back to s1 updates focused pane",
+        |visual| {
+            visual.run_until_parked();
+            fake.visibility_reports.lock().unwrap().last().is_some_and(
+                |(_, comp, focused, visible)| {
+                    comp.as_deref() == Some("host")
+                        && focused.as_deref() == Some("s1")
+                        && visible == &["s1", "s2"]
+                },
+            )
+        },
+    );
+
+    // OS window deactivation clears focused while keeping both split panes visible.
+    visual.deactivate_window();
+    wait_until(
+        &mut visual,
+        "window deactivation clears focused while keeping split visible",
+        |visual| {
+            visual.run_until_parked();
+            fake.visibility_reports.lock().unwrap().last().is_some_and(
+                |(_, comp, focused, visible)| {
+                    comp.as_deref() == Some("host") && focused.is_none() && visible == &["s1", "s2"]
+                },
+            )
+        },
+    );
+    visual.update(|window, _| window.activate_window());
+    wait_until(
+        &mut visual,
+        "window reactivation restores focused pane",
+        |visual| {
+            visual.run_until_parked();
+            fake.visibility_reports.lock().unwrap().last().is_some_and(
+                |(_, comp, focused, visible)| {
+                    comp.as_deref() == Some("host")
+                        && focused.as_deref() == Some("s1")
+                        && visible == &["s1", "s2"]
+                },
+            )
+        },
+    );
+
+    // 2. Maximize s1's pane -> sibling s2 must be excluded from visible.
+    let s1_pane_id = window
+        .read_with(&visual, |root, _| {
+            root.remote_client
+                .layout()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.session_id.as_deref() == Some("s1"))
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.toggle_maximize_pane(&s1_pane_id, window, cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "maximized pane hides sibling", |visual| {
+        visual.run_until_parked();
+        fake.visibility_reports
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|(_, comp, focused, visible)| {
+                comp.as_deref() == Some("host")
+                    && focused.as_deref() == Some("s1")
+                    && visible == &["s1"]
+            })
+    });
+
+    // Restore split -> both s1 and s2 visible again.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.toggle_maximize_pane(&s1_pane_id, window, cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "restored split shows both panes", |visual| {
+        visual.run_until_parked();
+        fake.visibility_reports
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|(_, _, _, visible)| visible == &["s1", "s2"])
+    });
+
+    // 3. Open Settings -> non-terminal view reports empty visible & focused = None.
+    let gear = visual.debug_bounds("SIDEBAR_SETTINGS").unwrap();
+    visual.simulate_click(gear.center(), Default::default());
+    wait_until(&mut visual, "Settings clears visibility", |visual| {
+        visual.run_until_parked();
+        fake.visibility_reports
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|(_, comp, focused, visible)| {
+                comp.as_deref() == Some("host") && focused.is_none() && visible.is_empty()
+            })
+    });
+
+    // Leave Settings -> visibility returns.
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    wait_until(
+        &mut visual,
+        "leaving Settings restores visibility",
+        |visual| {
+            visual.run_until_parked();
+            fake.visibility_reports
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(_, _, _, visible)| visible == &["s1", "s2"])
+        },
+    );
+
+    // 4. Switch to Mission Feed with open drawer shell -> drawer stays eligible and focused!
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Mission("remote-mission".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.toggle_terminal_drawer(window, cx);
+            });
+        })
+        .unwrap();
+    wait_until(&mut visual, "mission drawer shell attached", |visual| {
+        visual.run_until_parked();
+        window
+            .read_with(visual, |root, _| {
+                root.remote_client
+                    .workspace()
+                    .is_some_and(|r| r.terminals.contains_key("drawer-shell"))
+            })
+            .unwrap()
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.remote_client
+                .focus_terminal_and_clear_dropped("drawer-shell", window, cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "focused mission drawer on Feed is reported focused and visible",
+        |visual| {
+            visual.run_until_parked();
+            fake.visibility_reports.lock().unwrap().last().is_some_and(
+                |(_, comp, focused, visible)| {
+                    comp.as_deref() == Some("host")
+                        && focused.as_deref() == Some("drawer-shell")
+                        && visible == &["drawer-shell"]
+                },
+            )
+        },
+    );
+
+    // Focusing root (non-terminal) clears focused while keeping open drawer visible.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "blurring terminal clears focused while keeping drawer visible",
+        |visual| {
+            visual.run_until_parked();
+            fake.visibility_reports.lock().unwrap().last().is_some_and(
+                |(_, comp, focused, visible)| {
+                    comp.as_deref() == Some("host")
+                        && focused.is_none()
+                        && visible == &["drawer-shell"]
+                },
+            )
+        },
+    );
+
+    // 5. Return to local clears remote computer entry.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.return_to_this_computer(window, cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "return to local clears remote visibility",
+        |visual| {
+            visual.run_until_parked();
+            fake.visibility_reports.lock().unwrap().last().is_some_and(
+                |(_, comp, focused, visible)| {
+                    comp.is_none() && focused.is_none() && visible.is_empty()
+                },
+            )
+        },
+    );
 }

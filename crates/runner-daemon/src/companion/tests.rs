@@ -2580,7 +2580,7 @@ async fn a_flood_resync_finishes_the_current_snapshot_before_starting_another() 
             .lock()
             .unwrap()
             .push(TerminalFrame::Resync);
-        assert!(adapter.next_paced(true, true).await.unwrap().is_none());
+        assert!(adapter.next_paced(true, true, 0).await.unwrap().is_none());
         let chunk = next(&mut adapter).await;
         assert_eq!(chunk["type"], "snapshot");
         assert_eq!(
@@ -2593,7 +2593,7 @@ async fn a_flood_resync_finishes_the_current_snapshot_before_starting_another() 
         .lock()
         .unwrap()
         .push(TerminalFrame::Resync);
-    assert!(adapter.next_paced(true, true).await.unwrap().is_none());
+    assert!(adapter.next_paced(true, true, 0).await.unwrap().is_none());
     let end = next(&mut adapter).await;
     assert_eq!(end["type"], "resized");
     assert_eq!(end["seq"], seq);
@@ -2643,15 +2643,16 @@ async fn delivery_pacing_holds_output_but_preserves_priority_and_order() {
     ));
     adapter.feed_turn = false;
     for expected in ["pong", "result", "status", "feedAppended"] {
-        let bytes = adapter.next_paced(true, true).await.unwrap().unwrap();
+        let bytes = adapter.next_paced(true, true, 0).await.unwrap().unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["type"],
             expected
         );
     }
-    assert!(adapter.next_paced(true, true).await.unwrap().is_none());
+    assert!(adapter.next_paced(true, true, 0).await.unwrap().is_none());
     let output: HostMessage =
-        serde_json::from_slice(&adapter.next_paced(true, false).await.unwrap().unwrap()).unwrap();
+        serde_json::from_slice(&adapter.next_paced(true, false, 0).await.unwrap().unwrap())
+            .unwrap();
     let HostMessage::Output(output) = output else {
         panic!("expected the paused output");
     };
@@ -2749,7 +2750,7 @@ async fn delivery_pacing_keeps_a_quiet_stream_responsive_beside_a_slow_link_floo
                 pauses += usize::from(paused);
                 if !sender.sending() {
                     if let Some(message) = adapter
-                        .next_paced(sender.send_credit() > 0, paused)
+                        .next_paced(sender.send_credit() > 0, paused, sender.in_flight_cost())
                         .await
                         .unwrap()
                     {
@@ -6910,4 +6911,774 @@ async fn attach_observe_never_claims_free_terminal_or_resizes_owned_channel_1563
         0,
         "Adapter must skip core.resize entirely for ControlMode::Observe"
     );
+}
+
+fn paired_records() -> (
+    runner_core::companion::channel::Records,
+    runner_core::companion::channel::Records,
+) {
+    use runner_core::{
+        companion::channel::{self, BrowserConnect, NoiseKeys, Records},
+        remote::HostKey,
+    };
+    let host = HostKey::generate().unwrap();
+    let device = HostKey::generate().unwrap();
+    let (connect, first) = BrowserConnect::start(
+        NoiseKeys {
+            private: &device.private,
+            fixed_ephemeral: None,
+        },
+        &host.public,
+    )
+    .unwrap();
+    let (transport, accept, _) = channel::connect(
+        NoiseKeys {
+            private: &host.private,
+            fixed_ephemeral: None,
+        },
+        &first,
+        |_| true,
+    )
+    .unwrap();
+    (
+        Records::new(transport),
+        Records::new(connect.accept(&accept).unwrap()),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_client_without_stream_priority_preserves_5ms_128kib_and_round_robin() {
+    assert!(FEATURES.contains(&TERMINAL_PRIORITY_FEATURE));
+    let fake = Arc::new(Fake::default());
+    let mut adapter = streaming(&fake, &["a", "b"]).await;
+    assert!(!adapter.priority_active);
+
+    // 1:1 round-robin and no 64 KiB soft gate when priority_active == false (even at 96 KiB in flight).
+    let chunk = vec![b'x'; TERMINAL_CHUNK_SIZE];
+    for _ in 0..3 {
+        assert!(push_output(&adapter, "a", &chunk));
+        assert!(push_output(&adapter, "b", &chunk));
+    }
+    let mut order = Vec::new();
+    for _ in 0..6 {
+        let bytes = adapter
+            .next_paced(true, false, 96 * 1024)
+            .await
+            .unwrap()
+            .expect("legacy client ignores 64 KiB soft gate");
+        let HostMessage::Output(output) = serde_json::from_slice(&bytes).unwrap() else {
+            panic!("expected output");
+        };
+        order.push(output.session);
+    }
+    assert_eq!(order, ["a", "b", "a", "b", "a", "b"]);
+
+    // Legacy coalescing window remains 5 ms for all streams.
+    assert!(push_output(&adapter, "a", b"tail"));
+    assert!(adapter.next_paced(true, false, 0).await.unwrap().is_none());
+    let due = adapter
+        .output_due_deadline()
+        .expect("5 ms coalescing timer set");
+    assert!(due <= Instant::now() + OUTPUT_WINDOW);
+    tokio::time::advance(OUTPUT_WINDOW).await;
+    let bytes = adapter
+        .next_paced(true, false, 0)
+        .await
+        .unwrap()
+        .expect("emits after 5 ms");
+    let HostMessage::Output(output) = serde_json::from_slice(&bytes).unwrap() else {
+        panic!("expected output");
+    };
+    assert_eq!(output.session, "a");
+    assert_eq!(output.data.0, b"tail");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stream_priority_retains_desired_sets_across_pending_attaches_and_replies_null() {
+    let fake = Arc::new(Fake::default());
+    let mut adapter = Adapter::new(fake.clone(), 1, "Mac".into()).unwrap();
+    adapter.initialize().await.unwrap();
+
+    // Send StreamPriority BEFORE attaching either session; focused omits "later" from visible.
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 77,
+            focused: vec!["later".into()],
+            visible: vec!["bg".into()],
+        }))
+        .await
+        .unwrap();
+    let reply = next(&mut adapter).await;
+    assert_eq!(reply["type"], "result");
+    assert_eq!(reply["id"], 77);
+    assert!(reply["result"].is_null());
+
+    // Now attach both sessions — desired sets must classify them immediately without a new hint.
+    for session in ["later", "bg"] {
+        attach(&mut adapter, session).await;
+        assert_eq!(next(&mut adapter).await["type"], "snapshot");
+        assert_eq!(next(&mut adapter).await["type"], "resized");
+    }
+
+    assert_eq!(adapter.stream_tier("later"), StreamTier::Focused);
+    assert_eq!(adapter.stream_tier("bg"), StreamTier::Visible);
+
+    // At 80 KiB in-flight, "bg" is blocked by the 64 KiB soft gate while "later" sends immediately.
+    assert!(push_output(
+        &adapter,
+        "bg",
+        &vec![b'b'; TERMINAL_CHUNK_SIZE]
+    ));
+    assert!(adapter
+        .next_paced(true, false, BACKGROUND_IN_FLIGHT_CAP)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(push_output(&adapter, "later", b"hi"));
+    let bytes = adapter
+        .next_paced(true, false, BACKGROUND_IN_FLIGHT_CAP)
+        .await
+        .unwrap()
+        .expect("focused session bypasses 64 KiB soft gate");
+    let HostMessage::Output(output) = serde_json::from_slice(&bytes).unwrap() else {
+        panic!("expected output");
+    };
+    assert_eq!(output.session, "later");
+    assert_eq!(output.data.0, b"hi");
+}
+
+#[tokio::test(start_paused = true)]
+async fn real_records_soft_gate_bounds_lone_visible_flood_without_tripping_pacing() {
+    let (mut sender, mut receiver) = paired_records();
+    let fake = Arc::new(Fake::default());
+    let mut adapter = streaming(&fake, &["flood", "quiet"]).await;
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 1,
+            focused: vec!["quiet".into()],
+            visible: vec!["quiet".into(), "flood".into()],
+        }))
+        .await
+        .unwrap();
+    let reply = next(&mut adapter).await;
+    assert_eq!(reply["type"], "result");
+
+    let start = Instant::now();
+    let mut tail = start;
+    let mut forward = VecDeque::<(Instant, Vec<u8>)>::new();
+    let mut credits = VecDeque::<(Instant, Vec<u8>)>::new();
+    let mut sent = BTreeMap::new();
+    let mut echoes = Vec::new();
+    let mut pauses = 0usize;
+    let mut max_in_flight_lone_visible = 0usize;
+    let mut produced = 0usize;
+    let mut delivered = 0usize;
+    let mut next_quiet = 200u64;
+
+    for step in 0..1200u64 {
+        let now = Instant::now();
+        while credits.front().is_some_and(|(due, _)| *due <= now) {
+            sender.receive(&credits.pop_front().unwrap().1).unwrap();
+        }
+        while forward.front().is_some_and(|(due, _)| *due <= now) {
+            if let Some(bytes) = receiver.receive(&forward.pop_front().unwrap().1).unwrap() {
+                let message: HostMessage = serde_json::from_slice(&bytes).unwrap();
+                if let HostMessage::Output(output) = message {
+                    if output.session == "flood" {
+                        delivered += output.data.0.len();
+                    } else if output.session == "quiet" {
+                        for &id in output.data.0.as_chunks::<8>().0 {
+                            let id = u64::from_be_bytes(id);
+                            assert_eq!(id, next_quiet, "quiet output was reordered");
+                            next_quiet += 20;
+                            echoes.push(now - sent.remove(&id).unwrap());
+                        }
+                    }
+                }
+                receiver.handled();
+            }
+            while let Some(credit) = receiver.next_frame().unwrap() {
+                credits.push_back((now + Duration::from_millis(80), credit));
+            }
+        }
+        if step < 900 {
+            if stream_queue(&adapter, "flood")
+                .lock()
+                .unwrap()
+                .frames
+                .is_empty()
+            {
+                assert!(push_output(
+                    &adapter,
+                    "flood",
+                    &vec![b'f'; TERMINAL_CHUNK_SIZE]
+                ));
+                produced += TERMINAL_CHUNK_SIZE;
+            }
+            if (200..800).contains(&step) && step % 20 == 0 {
+                sent.insert(step, now);
+                assert!(push_output(&adapter, "quiet", &step.to_be_bytes()));
+            }
+        }
+        for _ in 0..64 {
+            let paused = sender.output_paced(now.into_std());
+            pauses += usize::from(paused);
+            if !sender.sending() {
+                if let Some(message) = adapter
+                    .next_paced(sender.send_credit() > 0, paused, sender.in_flight_cost())
+                    .await
+                    .unwrap()
+                {
+                    sender.queue(message).unwrap();
+                }
+            }
+            let Some(frame) = sender.next_frame_at(now.into_std()).unwrap() else {
+                break;
+            };
+            if step < 200 {
+                max_in_flight_lone_visible =
+                    max_in_flight_lone_visible.max(sender.in_flight_cost());
+            }
+            tail =
+                tail.max(now) + Duration::from_nanos(frame.len() as u64 * 1_000_000_000 / 250_000);
+            forward.push_back((tail + Duration::from_millis(80), frame));
+        }
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+
+    assert!(sent.is_empty(), "a quiet echo was lost");
+    assert_eq!(echoes.len(), 30);
+    assert_eq!(
+        delivered, produced,
+        "visible flood must keep making progress"
+    );
+    assert_eq!(
+        pauses, 0,
+        "soft pre-send gate must stop lone visible flood below PACING_WINDOW"
+    );
+    assert!(
+        max_in_flight_lone_visible > runner_core::companion::channel::CREDIT_THRESHOLD,
+        "soft pre-send gate must allow two 32 KiB chunks past CREDIT_THRESHOLD so credit returns, got {max_in_flight_lone_visible}"
+    );
+    assert!(
+        max_in_flight_lone_visible < runner_core::companion::channel::PACING_WINDOW,
+        "lone visible flood must stay below PACING_WINDOW, got {max_in_flight_lone_visible}"
+    );
+    echoes.sort();
+    let median = echoes[echoes.len() / 2];
+    assert!(
+        median < Duration::from_millis(450),
+        "focused echo median under lone visible flood was {median:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn real_records_4_to_1_weighted_scheduling_honors_owed_fifth_turn_above_soft_cap() {
+    let (mut sender, mut receiver) = paired_records();
+    let fake = Arc::new(Fake::default());
+    let mut adapter = streaming(&fake, &["focused", "visible"]).await;
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 1,
+            focused: vec!["focused".into()],
+            visible: vec!["focused".into(), "visible".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut adapter).await["type"], "result");
+
+    let chunk = vec![b'z'; TERMINAL_CHUNK_SIZE];
+    let mut sequence = Vec::new();
+    let mut visible_above_soft_cap = 0usize;
+
+    let mut pending_credits = VecDeque::<Vec<u8>>::new();
+    // Continuously flood both tiers while delaying credit grants so in_flight_cost stays >= 64 KiB
+    // on every owed 5th turn (and never stalls send_credit or trips 500 ms output_paced).
+    for _ in 0..20 {
+        if stream_queue(&adapter, "focused")
+            .lock()
+            .unwrap()
+            .frames
+            .is_empty()
+        {
+            assert!(push_output(&adapter, "focused", &chunk));
+        }
+        if stream_queue(&adapter, "visible")
+            .lock()
+            .unwrap()
+            .frames
+            .is_empty()
+        {
+            assert!(push_output(&adapter, "visible", &chunk));
+        }
+        let now = Instant::now();
+        let in_flight_before = sender.in_flight_cost();
+        let paused = sender.output_paced(now.into_std());
+        assert!(!paused);
+        let bytes = adapter
+            .next_paced(sender.send_credit() > 0, paused, in_flight_before)
+            .await
+            .unwrap()
+            .expect("both tiers are continuously ready");
+        let HostMessage::Output(output) = serde_json::from_slice(&bytes).unwrap() else {
+            panic!("expected output");
+        };
+        if output.session == "visible" && in_flight_before >= BACKGROUND_IN_FLIGHT_CAP {
+            visible_above_soft_cap += 1;
+        }
+        sequence.push(output.session);
+
+        sender.queue(bytes).unwrap();
+        while let Some(frame) = sender.next_frame_at(now.into_std()).unwrap() {
+            let received = receiver.receive(&frame).unwrap();
+            if received.is_some() {
+                receiver.handled();
+            }
+            while let Some(credit) = receiver.next_frame().unwrap() {
+                pending_credits.push_back(credit);
+            }
+        }
+        // Release one delayed credit grant once >= 4 chunks (~176 KiB) are in flight so the newest
+        // ~2 chunks (~88 KiB >= 64 KiB) remain continuously in flight across every owed 5th turn.
+        if sender.in_flight_cost() >= 170 * 1024 {
+            if let Some(credit) = pending_credits.pop_front() {
+                sender.receive(&credit).unwrap();
+            }
+        }
+        tokio::time::advance(Duration::from_millis(5)).await;
+    }
+
+    assert_eq!(
+        sequence,
+        [
+            "focused", "focused", "focused", "focused", "visible", "focused", "focused", "focused",
+            "focused", "visible", "focused", "focused", "focused", "focused", "visible", "focused",
+            "focused", "focused", "focused", "visible",
+        ]
+    );
+    assert_eq!(
+        visible_above_soft_cap, 4,
+        "every owed 5th Visible turn must bypass the 64 KiB soft cap while both tiers flood"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn feed_turn_stays_outside_tier_counter_and_remains_eligible_while_paced() {
+    let fake = Arc::new(Fake::default());
+    let mut adapter = streaming(&fake, &["focused", "visible"]).await;
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 1,
+            focused: vec!["focused".into()],
+            visible: vec!["focused".into(), "visible".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut adapter).await["type"], "result");
+
+    let chunk = vec![b'q'; TERMINAL_CHUNK_SIZE];
+    for _ in 0..6 {
+        assert!(push_output(&adapter, "focused", &chunk));
+        assert!(push_output(&adapter, "visible", &chunk));
+    }
+
+    let mut terminal_order = Vec::new();
+    let mut feeds = 0usize;
+    for _ in 0..10 {
+        adapter.feed_ready = Some((
+            "mission".into(),
+            serde_json::to_vec(&HostMessage::FeedAppended(FeedAppended {
+                mission: "mission".into(),
+                entries: vec![],
+            }))
+            .unwrap(),
+        ));
+        let bytes = adapter
+            .next_paced(true, false, BACKGROUND_IN_FLIGHT_CAP)
+            .await
+            .unwrap()
+            .unwrap();
+        match serde_json::from_slice::<HostMessage>(&bytes).unwrap() {
+            HostMessage::FeedAppended(_) => feeds += 1,
+            HostMessage::Output(output) => terminal_order.push(output.session),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+    assert_eq!(feeds, 5, "feed must alternate 1:1 with terminal turns");
+    assert_eq!(
+        terminal_order,
+        ["focused", "focused", "focused", "focused", "visible"],
+        "interleaved feed turns must not perturb the 4:1 stream tier counter"
+    );
+
+    // Feed stays eligible while channel-wide pacing is active.
+    adapter.feed_ready = Some((
+        "mission".into(),
+        serde_json::to_vec(&HostMessage::FeedAppended(FeedAppended {
+            mission: "mission".into(),
+            entries: vec![],
+        }))
+        .unwrap(),
+    ));
+    adapter.feed_turn = false;
+    let paced_feed = adapter
+        .next_paced(true, true, 200 * 1024)
+        .await
+        .unwrap()
+        .expect("feed must remain eligible while paced");
+    assert!(matches!(
+        serde_json::from_slice::<HostMessage>(&paced_feed).unwrap(),
+        HostMessage::FeedAppended(_)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn credit_and_soft_gate_blocked_50ms_streams_do_not_spin_and_promotion_wakes_immediately() {
+    let fake = Arc::new(Fake::default());
+    let mut adapter = streaming(&fake, &["bg"]).await;
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 1,
+            focused: vec![],
+            visible: vec!["bg".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut adapter).await["type"], "result");
+
+    // Emit initial small chunk to arm last_output.
+    assert!(push_output(&adapter, "bg", b"first"));
+    let first: HostMessage =
+        serde_json::from_slice(&adapter.next_paced(true, false, 0).await.unwrap().unwrap())
+            .unwrap();
+    assert!(matches!(first, HostMessage::Output(_)));
+
+    // Second small chunk is held by BACKGROUND_OUTPUT_WINDOW (50 ms).
+    assert!(push_output(&adapter, "bg", b"second"));
+    assert!(adapter.next_paced(true, false, 0).await.unwrap().is_none());
+    let due = adapter
+        .output_due_deadline()
+        .expect("50 ms coalescing timer should be scheduled when eligible");
+    assert!(due > Instant::now() + OUTPUT_WINDOW);
+    assert!(due <= Instant::now() + BACKGROUND_OUTPUT_WINDOW);
+
+    // Advance past 50 ms, consume the one-shot wake, and verify !credit, paced, and the 64 KiB
+    // soft gate never re-arm output_due or busy-spin Adapter::changed().
+    tokio::time::advance(BACKGROUND_OUTPUT_WINDOW + Duration::from_millis(5)).await;
+    tokio::time::timeout(Duration::from_secs(1), adapter.changed())
+        .await
+        .expect("scheduled 50 ms wake fires once")
+        .unwrap();
+    assert!(adapter.next_paced(false, false, 0).await.unwrap().is_none());
+    assert_eq!(adapter.output_due_deadline(), None);
+    assert!(adapter.next_paced(true, true, 0).await.unwrap().is_none());
+    assert_eq!(adapter.output_due_deadline(), None);
+    assert!(adapter
+        .next_paced(true, false, BACKGROUND_IN_FLIGHT_CAP)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(adapter.output_due_deadline(), None);
+    assert!(
+        tokio::time::timeout(BACKGROUND_OUTPUT_WINDOW * 2, adapter.changed())
+            .await
+            .is_err(),
+        "blocked expired 50 ms stream must not spin Adapter::changed()"
+    );
+
+    // Once credit drops below 64 KiB, the expired 50 ms output flushes immediately.
+    let second: HostMessage =
+        serde_json::from_slice(&adapter.next_paced(true, false, 0).await.unwrap().unwrap())
+            .unwrap();
+    let HostMessage::Output(output) = second else {
+        panic!("expected flushed background output");
+    };
+    assert_eq!(output.data.0, b"second");
+
+    // can_hold_output() bypasses remain active in 50 ms tier (full 32 KiB merge emits immediately).
+    assert!(push_output(
+        &adapter,
+        "bg",
+        &vec![b'm'; TERMINAL_CHUNK_SIZE]
+    ));
+    let full = adapter
+        .next_paced(true, false, 0)
+        .await
+        .unwrap()
+        .expect("full 32 KiB merge must bypass 50 ms hold");
+    assert!(matches!(
+        serde_json::from_slice::<HostMessage>(&full).unwrap(),
+        HostMessage::Output(_)
+    ));
+
+    // Promoting a held Visible stream to Focused recomputes its deadline against 5 ms and wakes immediately.
+    assert!(push_output(&adapter, "bg", b"promoted"));
+    assert!(adapter.next_paced(true, false, 0).await.unwrap().is_none());
+    assert!(adapter.output_due_deadline().is_some());
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert!(
+        adapter.next_paced(true, false, 0).await.unwrap().is_none(),
+        "still held at 10 ms while Visible"
+    );
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 2,
+            focused: vec!["bg".into()],
+            visible: vec!["bg".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(adapter.output_due_deadline(), None);
+    assert_eq!(next(&mut adapter).await["type"], "result");
+    let promoted: HostMessage =
+        serde_json::from_slice(&adapter.next_paced(true, false, 0).await.unwrap().unwrap())
+            .unwrap();
+    let HostMessage::Output(output) = promoted else {
+        panic!("expected promoted output immediately against 5 ms window");
+    };
+    assert_eq!(output.data.0, b"promoted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn escaped_clipboard_chunks_stay_bounded_within_serialized_limit() {
+    let fake = Arc::new(Fake::default());
+    let mut adapter = streaming(&fake, &["clip"]).await;
+
+    // 40 KiB of ESC control chars (each expands 6x as \u001b in JSON) plus quotes, backslashes, CJK, and emoji.
+    let mut original = "\x1b".repeat(40 * 1024);
+    original.push_str(&"\"\\\n\t中文🎉".repeat(1024));
+
+    adapter.clipboard(&serde_json::json!({
+        "session_id": "clip",
+        "target": "clipboard",
+        "text": original,
+    }));
+
+    let mut reassembled = String::new();
+    let mut chunks = 0usize;
+    while let Some(bytes) = adapter.next_paced(true, false, 0).await.unwrap() {
+        assert!(
+            bytes.len() <= TERMINAL_CHUNK_SIZE,
+            "serialized ClipboardPush chunk {} exceeded {} bytes",
+            bytes.len(),
+            TERMINAL_CHUNK_SIZE
+        );
+        let HostMessage::Clipboard(push) = serde_json::from_slice(&bytes).unwrap() else {
+            panic!("expected ClipboardPush");
+        };
+        assert_eq!(push.session, "clip");
+        assert_eq!(push.target, "clipboard");
+        assert_eq!(push.offset, reassembled.len() as u64);
+        reassembled.push_str(&push.text);
+        chunks += 1;
+        if !push.more {
+            break;
+        }
+    }
+    assert!(
+        chunks >= 8,
+        "escaped 40 KiB ESC payload must split into bounded chunks, got {chunks}"
+    );
+    assert_eq!(reassembled, original);
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_round_robin_advances_cursor_past_skipped_idle_streams_and_opt_in_tiers_rotate_independently(
+) {
+    // 1. Legacy mode: [A idle, B ready, C ready] -> B sends, then if A becomes ready, C still goes before A.
+    let fake = Arc::new(Fake::default());
+    let mut legacy = streaming(&fake, &["a", "b", "c"]).await;
+    let full = vec![b'x'; TERMINAL_CHUNK_SIZE];
+    assert!(push_output(&legacy, "b", &full));
+    assert!(push_output(&legacy, "c", &full));
+    let first: HostMessage =
+        serde_json::from_slice(&legacy.next_paced(true, false, 0).await.unwrap().unwrap()).unwrap();
+    let HostMessage::Output(out1) = first else {
+        panic!("expected b output");
+    };
+    assert_eq!(out1.session, "b");
+
+    // Now A becomes ready before the next turn; legacy round-robin must serve C before A.
+    assert!(push_output(&legacy, "a", &full));
+    let second: HostMessage =
+        serde_json::from_slice(&legacy.next_paced(true, false, 0).await.unwrap().unwrap()).unwrap();
+    let HostMessage::Output(out2) = second else {
+        panic!("expected c output");
+    };
+    assert_eq!(out2.session, "c");
+    let third: HostMessage =
+        serde_json::from_slice(&legacy.next_paced(true, false, 0).await.unwrap().unwrap()).unwrap();
+    let HostMessage::Output(out3) = third else {
+        panic!("expected a output");
+    };
+    assert_eq!(out3.session, "a");
+
+    // 2. Opt-in mode: [f1, v1, f2, v2] -> serving Focused turns must not disturb Visible order (v1 before v2).
+    let fake2 = Arc::new(Fake::default());
+    let mut opt_in = streaming(&fake2, &["f1", "v1", "f2", "v2"]).await;
+    opt_in
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 50,
+            focused: vec!["f1".into(), "f2".into()],
+            visible: vec!["f1".into(), "f2".into(), "v1".into(), "v2".into()],
+        }))
+        .await
+        .unwrap();
+    let (active, focused_set, visible_set) = opt_in.priority_sets();
+    assert!(active);
+    assert!(focused_set.contains("f1") && focused_set.contains("f2"));
+    assert!(visible_set.contains("v1") && visible_set.contains("v2"));
+    assert_eq!(next(&mut opt_in).await["type"], "result");
+
+    for _ in 0..4 {
+        assert!(push_output(&opt_in, "f1", &full));
+        assert!(push_output(&opt_in, "f2", &full));
+    }
+    assert!(push_output(&opt_in, "v1", &full));
+    assert!(push_output(&opt_in, "v2", &full));
+
+    let mut order = Vec::new();
+    for _ in 0..10 {
+        let msg: HostMessage =
+            serde_json::from_slice(&opt_in.next_paced(true, false, 0).await.unwrap().unwrap())
+                .unwrap();
+        let HostMessage::Output(out) = msg else {
+            panic!("expected output");
+        };
+        order.push(out.session);
+    }
+    // 4 focused turns alternating f1/f2, then v1 (not v2!), then 4 focused turns, then v2.
+    assert_eq!(
+        order,
+        vec!["f1", "f2", "f1", "f2", "v1", "f1", "f2", "f1", "f2", "v2"]
+    );
+}
+
+#[tokio::test]
+async fn dropping_next_paced_during_resync_await_still_parks_unrelated_streams_in_linger() {
+    async fn attach_and_drain(adapter: &mut Adapter, id: u64, session: &str) {
+        adapter
+            .request(request(serde_json::json!({
+                "type": "attach", "id": id, "session": session, "cols": 80, "rows": 24,
+                "control": "ifFree", "history": null
+            })))
+            .await
+            .unwrap();
+        assert_eq!(recv_message(adapter).await["type"], "result");
+        assert_eq!(recv_message(adapter).await["type"], "snapshot");
+        assert_eq!(recv_message(adapter).await["type"], "resized");
+    }
+
+    // 1. Legacy mode: quiet resumable A skipped before B enters a gated resync. Dropping the
+    //    in-flight next_paced future and Adapter must still park A in LingerStore.
+    let fake = Arc::new(Fake::default());
+    let linger = LingerStore::new();
+    let mut legacy = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Client A".into(),
+        linger.clone(),
+        "fp-a".into(),
+        linger.token("fp-a"),
+    )
+    .unwrap();
+    attach_and_drain(&mut legacy, 1, "a").await;
+    attach_and_drain(&mut legacy, 2, "b").await;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let stream_b = legacy
+        .streams
+        .iter_mut()
+        .find(|s| s.session == "b")
+        .unwrap();
+    let orig_resync = stream_b.resync.clone();
+    stream_b.resync = Arc::new(move |channel| {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release_rx.lock().unwrap().recv();
+        orig_resync(channel)
+    });
+    stream_b.queue.lock().unwrap().resync = true;
+
+    {
+        let mut fut = Box::pin(legacy.next_paced(true, false, 0));
+        tokio::select! {
+            _ = &mut fut => panic!("gated resync must not complete before release"),
+            res = entered_rx => res.expect("b entered gated resync"),
+        }
+        // Drop pending next_paced future while B's blocking worker is still pending.
+    }
+    drop(legacy);
+    assert!(
+        linger.contains("fp-a", "a"),
+        "dropping next_paced mid-resync must keep quiet stream A in self.streams for LingerStore"
+    );
+    let _ = release_tx.send(());
+
+    // 2. Opt-in StreamPriority mode: both skipped same-tier F1 and other-tier V1 stay in
+    //    self.streams while F2 awaits resync, so dropping next_paced parks both in LingerStore.
+    let fake2 = Arc::new(Fake::default());
+    let linger2 = LingerStore::new();
+    let mut opt_in = Adapter::with_linger(
+        fake2.clone(),
+        2,
+        "Client B".into(),
+        linger2.clone(),
+        "fp-b".into(),
+        linger2.token("fp-b"),
+    )
+    .unwrap();
+    attach_and_drain(&mut opt_in, 10, "v1").await;
+    attach_and_drain(&mut opt_in, 11, "f1").await;
+    attach_and_drain(&mut opt_in, 12, "f2").await;
+    opt_in
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 13,
+            focused: vec!["f1".into(), "f2".into()],
+            visible: vec!["f1".into(), "f2".into(), "v1".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut opt_in).await["type"], "result");
+
+    let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel();
+    let (release_tx2, release_rx2) = std::sync::mpsc::channel::<()>();
+    let entered_tx2 = Arc::new(Mutex::new(Some(entered_tx2)));
+    let release_rx2 = Arc::new(Mutex::new(release_rx2));
+    let stream_f2 = opt_in
+        .streams
+        .iter_mut()
+        .find(|s| s.session == "f2")
+        .unwrap();
+    let orig_resync2 = stream_f2.resync.clone();
+    stream_f2.resync = Arc::new(move |channel| {
+        if let Some(tx) = entered_tx2.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release_rx2.lock().unwrap().recv();
+        orig_resync2(channel)
+    });
+    stream_f2.queue.lock().unwrap().resync = true;
+
+    {
+        let mut fut = Box::pin(opt_in.next_paced(true, false, 0));
+        tokio::select! {
+            _ = &mut fut => panic!("gated resync must not complete before release"),
+            res = entered_rx2 => res.expect("f2 entered gated resync"),
+        }
+    }
+    drop(opt_in);
+    assert!(
+        linger2.contains("fp-b", "f1"),
+        "skipped same-tier F1 must be parked in LingerStore on mid-resync cancel"
+    );
+    assert!(
+        linger2.contains("fp-b", "v1"),
+        "other-tier V1 must be parked in LingerStore on mid-resync cancel"
+    );
+    let _ = release_tx2.send(());
 }

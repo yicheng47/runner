@@ -40,6 +40,7 @@ pub fn mark_blurred(core: &AppCore, label: &str) {
 
 pub fn unregister(core: &AppCore, label: &str) {
     core.windows.unregister(label);
+    core.remote.clear_window_visibility(label);
     core.broadcast_focus_map();
 }
 

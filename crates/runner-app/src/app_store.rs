@@ -26,6 +26,7 @@ mod daemon_sync;
 mod mcp_removal;
 mod skill_defaults;
 mod window_sync;
+pub(crate) use window_sync::RemoteVisibilityUpdate;
 mod worktrees;
 pub(crate) use command_default::{
     mark_command_install_initialized, run_user_command_action_serialized, CommandInstallSupport,

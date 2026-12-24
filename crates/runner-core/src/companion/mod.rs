@@ -18,8 +18,10 @@ pub const TERMINAL_OBSERVE_FEATURE: &str = "terminalObserve";
 pub const CREWLESS_MISSION_START_FEATURE: &str = "crewlessMissionStart";
 pub const UPLOAD_FEATURE: &str = "upload";
 pub const TERMINAL_PASTE_UPLOADS_FEATURE: &str = "terminalPasteUploads";
+pub const TERMINAL_PRIORITY_FEATURE: &str = "terminalPriority";
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 pub const TERMINAL_CHUNK_SIZE: usize = 32 * 1024;
+pub const STREAM_PRIORITY_MAX_SESSIONS: usize = 256;
 pub const DEFAULT_HISTORY: u32 = 1_000;
 
 pub type Extensions = Map<String, Value>;

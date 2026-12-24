@@ -1,0 +1,6 @@
+{
+  "type": "streamPriority",
+  "id": 42,
+  "focused": ["01J0000000000000000FOCUSED"],
+  "visible": ["01J0000000000000000FOCUSED", "01J00000000000000000SPLITB"]
+}

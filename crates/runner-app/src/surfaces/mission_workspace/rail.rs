@@ -417,7 +417,7 @@ impl MissionWorkspace {
         cx.notify();
     }
 
-    pub(super) fn rail_effectively_maximized(&self, cx: &App) -> bool {
+    pub(crate) fn rail_effectively_maximized(&self, cx: &App) -> bool {
         !self.presentation.is_remote()
             && self.settings(cx).show_side_panel
             && self.rail_is_open(cx)

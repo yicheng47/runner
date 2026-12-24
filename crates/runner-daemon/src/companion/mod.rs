@@ -133,6 +133,7 @@ pub const FEATURES: &[&str] = &[
     TERMINAL_OBSERVE_FEATURE,
     UPLOAD_FEATURE,
     TERMINAL_PASTE_UPLOADS_FEATURE,
+    TERMINAL_PRIORITY_FEATURE,
 ];
 
 pub fn classify_input(bytes: &[u8]) -> InputEvent {
@@ -180,6 +181,54 @@ async fn blocking<T: Send + 'static>(
 // One redraw can arrive as several PTY reads. Output following a send waits this long, so that
 // the reads leave as one message.
 const OUTPUT_WINDOW: Duration = Duration::from_millis(5);
+const BACKGROUND_OUTPUT_WINDOW: Duration = Duration::from_millis(50);
+const BACKGROUND_IN_FLIGHT_CAP: usize = 64 * 1024;
+const FOCUSED_BURST_LIMIT: u8 = 4;
+const CLIPBOARD_ENCODED_LIMIT: usize = TERMINAL_CHUNK_SIZE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamTier {
+    Focused,
+    Visible,
+}
+
+fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        ch if (ch as u32) < 0x20 => 6,
+        ch => ch.len_utf8(),
+    }
+}
+
+fn clipboard_chunk_end(session: &str, target: &str, text: &str, offset: usize) -> usize {
+    if offset >= text.len() {
+        return text.len();
+    }
+    let envelope = serde_json::to_vec(&HostMessage::Clipboard(ClipboardPush {
+        session: session.to_owned(),
+        target: target.to_owned(),
+        text: String::new(),
+        offset: offset as u64,
+        more: false,
+    }))
+    .map_or(128, |bytes| bytes.len());
+    let budget = CLIPBOARD_ENCODED_LIMIT.saturating_sub(envelope);
+    let rest = &text[offset..];
+    let mut encoded = 0usize;
+    let mut end = offset;
+    for (rel_idx, ch) in rest.char_indices() {
+        let step = json_escaped_char_len(ch);
+        if encoded + step > budget {
+            if rel_idx == 0 {
+                return offset + ch.len_utf8();
+            }
+            return offset + rel_idx;
+        }
+        encoded += step;
+        end = offset + rel_idx + ch.len_utf8();
+    }
+    end
+}
 
 #[derive(Clone)]
 enum BufferedMessage {
@@ -566,13 +615,13 @@ impl Stream {
             TerminalController::Browser { name, .. } => Controller::Browser { name },
         }
     }
-    fn output_due(&self) -> Option<Instant> {
+    fn output_due(&self, window: Duration) -> Option<Instant> {
         let output = (self.replay_next_seq > self.seq)
             .then_some(self.last_output)
             .flatten()
             .and_then(|last| {
                 let hold = self.queue.lock().unwrap().can_hold_output();
-                hold.then_some(last + OUTPUT_WINDOW)
+                hold.then_some(last + window)
             });
         match (output, self.retry_at) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -580,7 +629,7 @@ impl Stream {
             (None, None) => None,
         }
     }
-    fn chunk(&mut self) -> Option<HostMessage> {
+    fn chunk(&mut self, window: Duration) -> Option<HostMessage> {
         if self.awaiting_snapshot {
             let mut queue = self.queue.lock().unwrap();
             queue.frames.clear();
@@ -628,10 +677,7 @@ impl Stream {
             }));
         }
         if let Some((target, text, offset)) = self.clipboard.front_mut() {
-            let mut end = (*offset + TERMINAL_CHUNK_SIZE).min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = clipboard_chunk_end(&self.session, target, text, *offset);
             let message = HostMessage::Clipboard(ClipboardPush {
                 session: self.session.clone(),
                 target: target.clone(),
@@ -709,7 +755,10 @@ impl Stream {
                 }
                 return Some(message);
             }
-            if self.output_due().is_some_and(|due| due > Instant::now()) {
+            if self
+                .output_due(window)
+                .is_some_and(|due| due > Instant::now())
+            {
                 return None;
             }
             let frame = self.queue.lock().unwrap().pop_merged()?;
@@ -956,6 +1005,12 @@ pub struct Adapter {
     feed_ready: Option<(String, Vec<u8>)>,
     last_feed: Option<String>,
     feed_turn: bool,
+    priority_active: bool,
+    focused_sessions: BTreeSet<String>,
+    // Retained across attaches per spec; Phase 2 reads this set to distinguish Visible from Hidden.
+    #[allow(dead_code)]
+    visible_sessions: BTreeSet<String>,
+    focused_burst: u8,
     output_due: Option<Instant>,
     overview_due: Option<Instant>,
     last_overview: Option<Instant>,
@@ -1060,6 +1115,10 @@ impl Adapter {
             feed_ready: None,
             last_feed: None,
             feed_turn: true,
+            priority_active: false,
+            focused_sessions: BTreeSet::new(),
+            visible_sessions: BTreeSet::new(),
+            focused_burst: 0,
             output_due: None,
             overview_due: None,
             last_overview: None,
@@ -2075,6 +2134,11 @@ impl Adapter {
             ClientMessage::Detach(request) => {
                 return self.enqueue_terminal(TerminalJob::Detach(request))
             }
+            ClientMessage::StreamPriority(request) => {
+                let id = request.id;
+                self.set_stream_priority(request);
+                return self.reply(id, Ok(serde_json::Value::Null));
+            }
             ClientMessage::UploadStart(request) => {
                 return self.enqueue_upload(UploadJob::Start(request))
             }
@@ -2106,6 +2170,7 @@ impl Adapter {
             | ClientMessage::Attach(_)
             | ClientMessage::Input(_)
             | ClientMessage::Detach(_)
+            | ClientMessage::StreamPriority(_)
             | ClientMessage::UploadStart(_)
             | ClientMessage::UploadChunk(_)
             | ClientMessage::UploadCancel(_)
@@ -2184,49 +2249,69 @@ impl Adapter {
     ) -> Result<(), &'static str> {
         self.enqueue_terminal(TerminalJob::Viewport { request, take })
     }
-    #[cfg(test)]
-    pub(crate) fn has_terminal_work(&self) -> bool {
-        !self.terminal_work.is_empty()
+    fn stream_tier(&self, session: &str) -> StreamTier {
+        if !self.priority_active || self.focused_sessions.contains(session) {
+            StreamTier::Focused
+        } else {
+            StreamTier::Visible
+        }
     }
     #[cfg(test)]
-    pub async fn next(&mut self, terminal_credit: bool) -> Result<Option<Vec<u8>>, &'static str> {
-        self.next_paced(terminal_credit, false).await
+    pub(crate) fn priority_sets(&self) -> (bool, &BTreeSet<String>, &BTreeSet<String>) {
+        (
+            self.priority_active,
+            &self.focused_sessions,
+            &self.visible_sessions,
+        )
     }
-    pub async fn next_paced(
+    fn set_stream_priority(&mut self, request: StreamPriorityRequest) {
+        let focused: BTreeSet<String> = request
+            .focused
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .take(STREAM_PRIORITY_MAX_SESSIONS)
+            .collect();
+        let visible: BTreeSet<String> = request
+            .visible
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .take(STREAM_PRIORITY_MAX_SESSIONS)
+            .collect();
+        if self.focused_sessions != focused {
+            self.focused_burst = 0;
+        }
+        self.priority_active = true;
+        self.focused_sessions = focused;
+        self.visible_sessions = visible;
+        // Recompute coalescing deadlines on the next scheduler pass so a promoted
+        // stream with held output wakes immediately against the 5 ms window.
+        self.output_due = None;
+    }
+    async fn next_stream_for_tier(
         &mut self,
-        terminal_credit: bool,
-        paced: bool,
+        target_tier: Option<StreamTier>,
+        window: Duration,
     ) -> Result<Option<Vec<u8>>, &'static str> {
-        if let Some(id) = self.pong.take() {
-            return serde_json::to_vec(&HostMessage::Pong(Pong { id }))
-                .map(Some)
-                .map_err(|_| "companion encoding failed");
-        }
-        if let Some(message) = self.priority.pop_front() {
-            self.queued -= message.bytes.len();
-            return Ok(Some(message.bytes));
-        }
-        if let Some((id, overview)) = self.overview_replies.pop_front() {
-            return serde_json::to_vec(&HostMessage::Result(ResultMessage {
-                id,
-                result: overview.as_ref().clone(),
-            }))
-            .map(Some)
-            .map_err(|_| "companion encoding failed");
-        }
-        if !terminal_credit {
-            return Ok(None);
-        }
-        if self.feed_turn || paced {
-            if let Some(bytes) = self.next_feed() {
-                self.feed_turn = false;
-                return Ok(Some(bytes));
+        // Group the requested tier synchronously at the front and rejoin the other tier BEFORE any
+        // `.await` so every unrelated stream stays inside `self.streams` if this future is dropped.
+        let limit = if let Some(target) = target_tier {
+            let mut matching = VecDeque::new();
+            let mut other = VecDeque::new();
+            while let Some(stream) = self.streams.pop_front() {
+                if self.stream_tier(&stream.session) == target {
+                    matching.push_back(stream);
+                } else {
+                    other.push_back(stream);
+                }
             }
-        }
-        if paced {
-            return Ok(None);
-        }
-        for _ in 0..self.streams.len() {
+            let count = matching.len();
+            matching.extend(other);
+            self.streams = matching;
+            count
+        } else {
+            self.streams.len()
+        };
+        for _ in 0..limit {
             let mut stream = self.streams.pop_front().unwrap();
             let (resync, ended) = {
                 let q = stream.queue.lock().unwrap();
@@ -2297,9 +2382,8 @@ impl Adapter {
                     }
                 }
             }
-            if let Some(message) = stream.chunk() {
+            if let Some(message) = stream.chunk(window) {
                 self.streams.push_back(stream);
-                self.feed_turn = true;
                 return serde_json::to_vec(&message)
                     .map(Some)
                     .map_err(|_| "companion encoding failed");
@@ -2320,7 +2404,114 @@ impl Adapter {
             }
             self.streams.push_back(stream);
         }
-        self.output_due = self.streams.iter().filter_map(Stream::output_due).min();
+        Ok(None)
+    }
+    #[cfg(test)]
+    pub(crate) fn has_terminal_work(&self) -> bool {
+        !self.terminal_work.is_empty()
+    }
+    #[cfg(test)]
+    pub(crate) fn output_due_deadline(&self) -> Option<Instant> {
+        self.output_due
+    }
+    #[cfg(test)]
+    pub async fn next(&mut self, terminal_credit: bool) -> Result<Option<Vec<u8>>, &'static str> {
+        self.next_paced(terminal_credit, false, 0).await
+    }
+    pub async fn next_paced(
+        &mut self,
+        terminal_credit: bool,
+        paced: bool,
+        in_flight_cost: usize,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        if let Some(id) = self.pong.take() {
+            return serde_json::to_vec(&HostMessage::Pong(Pong { id }))
+                .map(Some)
+                .map_err(|_| "companion encoding failed");
+        }
+        if let Some(message) = self.priority.pop_front() {
+            self.queued -= message.bytes.len();
+            return Ok(Some(message.bytes));
+        }
+        if let Some((id, overview)) = self.overview_replies.pop_front() {
+            return serde_json::to_vec(&HostMessage::Result(ResultMessage {
+                id,
+                result: overview.as_ref().clone(),
+            }))
+            .map(Some)
+            .map_err(|_| "companion encoding failed");
+        }
+        if !terminal_credit {
+            return Ok(None);
+        }
+        if self.feed_turn || paced {
+            if let Some(bytes) = self.next_feed() {
+                self.feed_turn = false;
+                return Ok(Some(bytes));
+            }
+        }
+        if paced {
+            return Ok(None);
+        }
+        let emitted = if !self.priority_active {
+            self.next_stream_for_tier(None, OUTPUT_WINDOW).await?
+        } else {
+            let soft_gate_open = in_flight_cost < BACKGROUND_IN_FLIGHT_CAP;
+            let visible_turn_owed = self.focused_burst >= FOCUSED_BURST_LIMIT;
+            if visible_turn_owed {
+                if let Some(bytes) = self
+                    .next_stream_for_tier(Some(StreamTier::Visible), BACKGROUND_OUTPUT_WINDOW)
+                    .await?
+                {
+                    self.focused_burst = 0;
+                    Some(bytes)
+                } else if let Some(bytes) = self
+                    .next_stream_for_tier(Some(StreamTier::Focused), OUTPUT_WINDOW)
+                    .await?
+                {
+                    Some(bytes)
+                } else {
+                    self.focused_burst = 0;
+                    None
+                }
+            } else if let Some(bytes) = self
+                .next_stream_for_tier(Some(StreamTier::Focused), OUTPUT_WINDOW)
+                .await?
+            {
+                self.focused_burst = (self.focused_burst + 1).min(FOCUSED_BURST_LIMIT);
+                Some(bytes)
+            } else {
+                self.focused_burst = 0;
+                if soft_gate_open {
+                    self.next_stream_for_tier(Some(StreamTier::Visible), BACKGROUND_OUTPUT_WINDOW)
+                        .await?
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(bytes) = emitted {
+            self.output_due = None;
+            self.feed_turn = true;
+            return Ok(Some(bytes));
+        }
+        let visible_eligible = !self.priority_active || in_flight_cost < BACKGROUND_IN_FLIGHT_CAP;
+        self.output_due = self
+            .streams
+            .iter()
+            .filter_map(|stream| {
+                let tier = self.stream_tier(&stream.session);
+                if self.priority_active && tier == StreamTier::Visible && !visible_eligible {
+                    return None;
+                }
+                let window = if self.priority_active && tier == StreamTier::Visible {
+                    BACKGROUND_OUTPUT_WINDOW
+                } else {
+                    OUTPUT_WINDOW
+                };
+                stream.output_due(window)
+            })
+            .min();
         self.feed_turn = true;
         Ok(self.next_feed())
     }

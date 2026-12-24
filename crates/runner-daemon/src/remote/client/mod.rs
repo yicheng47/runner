@@ -22,7 +22,7 @@ use runner_core::{
     },
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -352,6 +352,9 @@ impl EndpointTestRegistry {
 pub(super) type DirectProbeLogObserver = Arc<dyn Fn(String) + Send + Sync>;
 
 #[cfg(test)]
+pub(super) type StreamPrioritySentTx = mpsc::UnboundedSender<(u64, Vec<String>, Vec<String>)>;
+
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct ClientTestHooks {
     pub pair_before_install_gate: StdMutex<Option<Arc<TestGate>>>,
@@ -386,6 +389,7 @@ pub(super) struct ClientTestHooks {
     pub upload_batch_timeout_override: StdMutex<Option<Duration>>,
     pub upload_request_timeout_override: StdMutex<Option<Duration>>,
     pub hold_commit_dispatch: Arc<AtomicBool>,
+    pub stream_priority_sent: StdMutex<Option<StreamPrioritySentTx>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -437,6 +441,30 @@ pub(super) fn advance_parked(tx: &watch::Sender<u64>, generation: u64) {
     });
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct MergedStreamPriority {
+    pub focused: Vec<String>,
+    pub visible: Vec<String>,
+}
+
+impl MergedStreamPriority {
+    pub(super) fn is_empty(&self) -> bool {
+        self.focused.is_empty() && self.visible.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowVisibilityEntry {
+    computer: String,
+    focused: Option<String>,
+    visible: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct WindowVisibilityState {
+    by_window: HashMap<String, WindowVisibilityEntry>,
+}
+
 struct Inner {
     root: PathBuf,
     store: Arc<dyn SecretStore>,
@@ -458,6 +486,7 @@ struct Inner {
     account_epoch: AtomicU64,
     cached: Mutex<Cached>,
     routes: StdMutex<HashMap<String, route::Handle>>,
+    window_visibility: StdMutex<WindowVisibilityState>,
     diagnostics: StdMutex<DirectDiagnostics>,
     active_endpoint_tests: StdMutex<EndpointTestRegistry>,
     next_endpoint_test_id: AtomicU64,
@@ -549,6 +578,7 @@ impl Client {
                 ..Default::default()
             }),
             routes: StdMutex::new(HashMap::new()),
+            window_visibility: StdMutex::new(WindowVisibilityState::default()),
             diagnostics: StdMutex::new(DirectDiagnostics::default()),
             active_endpoint_tests: StdMutex::new(EndpointTestRegistry::default()),
             next_endpoint_test_id: AtomicU64::new(1),
@@ -589,6 +619,127 @@ impl Client {
 
     pub fn has_paired_computers(&self) -> bool {
         self.0.has_paired.load(Ordering::Acquire)
+    }
+
+    fn resolve_visibility_computer(&self, id: &str) -> String {
+        self.active_route(id)
+            .map_or_else(|| id.to_owned(), |route| route.fingerprint)
+    }
+
+    fn notify_priority_route(&self, computer: &str) {
+        if let Some(route) = self.active_route(computer) {
+            route.priority_ready.notify_one();
+        }
+    }
+
+    pub fn report_window_visibility(
+        &self,
+        label: String,
+        computer: Option<String>,
+        focused: Option<String>,
+        visible: Vec<String>,
+    ) {
+        let next_entry = computer.filter(|c| !c.is_empty()).map(|raw| {
+            let computer = self.resolve_visibility_computer(&raw);
+            let focused = focused.filter(|id| !id.is_empty());
+            let mut visible_set: BTreeSet<String> =
+                visible.into_iter().filter(|id| !id.is_empty()).collect();
+            if let Some(ref id) = focused {
+                visible_set.insert(id.clone());
+            }
+            WindowVisibilityEntry {
+                computer,
+                focused,
+                visible: visible_set,
+            }
+        });
+        let (old_computer, new_computer) = {
+            let mut state = self
+                .0
+                .window_visibility
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.by_window.get(&label) == next_entry.as_ref() {
+                return;
+            }
+            let old_computer = state.by_window.remove(&label).map(|entry| entry.computer);
+            let new_computer = next_entry.as_ref().map(|entry| entry.computer.clone());
+            if let Some(entry) = next_entry {
+                state.by_window.insert(label, entry);
+            }
+            (old_computer, new_computer)
+        };
+        if let Some(old) = old_computer.as_deref() {
+            self.notify_priority_route(old);
+        }
+        if let Some(new) = new_computer.as_deref() {
+            if old_computer.as_deref() != Some(new) {
+                self.notify_priority_route(new);
+            }
+        }
+    }
+
+    pub fn clear_window_visibility(&self, label: &str) {
+        let old_computer = {
+            let mut state = self
+                .0
+                .window_visibility
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.by_window.remove(label).map(|entry| entry.computer)
+        };
+        if let Some(old) = old_computer {
+            self.notify_priority_route(&old);
+        }
+    }
+
+    pub(super) fn desired_stream_priority(
+        &self,
+        fingerprint: &str,
+        relay_host_id: Option<&str>,
+        relay_host_aliases: &[String],
+    ) -> Option<MergedStreamPriority> {
+        let state = self
+            .0
+            .window_visibility
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut matched = false;
+        let mut focused = BTreeSet::new();
+        let mut visible = BTreeSet::new();
+        for entry in state.by_window.values() {
+            let matches_host = entry.computer == fingerprint
+                || relay_host_id == Some(entry.computer.as_str())
+                || relay_host_aliases
+                    .iter()
+                    .any(|alias| alias == &entry.computer);
+            if !matches_host {
+                continue;
+            }
+            matched = true;
+            if let Some(ref id) = entry.focused {
+                focused.insert(id.clone());
+            }
+            visible.extend(entry.visible.iter().cloned());
+        }
+        if !matched {
+            return None;
+        }
+        let focused_vec: Vec<String> = focused
+            .into_iter()
+            .take(c::STREAM_PRIORITY_MAX_SESSIONS)
+            .collect();
+        let mut visible_capped: BTreeSet<String> = focused_vec.iter().cloned().collect();
+        for id in visible {
+            if visible_capped.len() >= c::STREAM_PRIORITY_MAX_SESSIONS {
+                break;
+            }
+            visible_capped.insert(id);
+        }
+        Some(MergedStreamPriority {
+            focused: focused_vec,
+            visible: visible_capped.into_iter().collect(),
+        })
     }
 
     pub(super) fn record_route_usage(&self, route: RouteKind) {
@@ -4020,6 +4171,11 @@ impl Client {
                 | c::ClientMessage::Ping(_)
         ) {
             return Err("Use the terminal client path for terminal requests; the channel manages its handshake.".into());
+        }
+        if matches!(request, c::ClientMessage::StreamPriority(_)) {
+            return Err(
+                "Stream priority is managed automatically from desktop window visibility.".into(),
+            );
         }
         if matches!(
             request,

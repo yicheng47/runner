@@ -19005,4 +19005,293 @@ mod lan_route_tests {
         assert_eq!(handle.active_route(), Some(RouteKind::Tailscale));
         drop(term);
     }
+
+    #[tokio::test]
+    async fn stream_priority_merges_windows_clears_on_switch_or_return_and_resends_on_replaced() {
+        let fixture = DualFixture::new(true).await;
+        let (prio_tx, mut prio_rx) = mpsc::unbounded_channel();
+        *fixture.client.0.hooks.stream_priority_sent.lock().unwrap() = Some(prio_tx);
+        let mut events = fixture.client.0.events.subscribe();
+
+        // Generic remote_request rejects raw streamPriority messages.
+        let rejected = fixture
+            .client
+            .request(
+                fixture.host_fp.clone(),
+                c::ClientMessage::StreamPriority(c::StreamPriorityRequest {
+                    id: 1,
+                    focused: vec!["s1".into()],
+                    visible: vec!["s1".into()],
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            rejected.message.contains("Stream priority"),
+            "unexpected rejection: {}",
+            rejected.message
+        );
+
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+
+        // Background attention follow alone (All Hosts style) must not mark sessions visible or
+        // send an unsolicited streamPriority.
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        let g1 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("lan")
+                {
+                    break ev.payload["generation"].as_u64().unwrap();
+                }
+            }
+        })
+        .await
+        .expect("initial LAN connected");
+        // Complete an overview round trip on the connected route as a deterministic processing
+        // barrier before asserting no unsolicited streamPriority was dispatched.
+        fixture
+            .client
+            .overview(fixture.host_fp.clone())
+            .await
+            .unwrap();
+        assert!(
+            prio_rx.try_recv().is_err(),
+            "All Hosts follow alone must not send streamPriority"
+        );
+
+        // Window A views (s1 focused, s2 visible).
+        fixture.client.report_window_visibility(
+            "win-a".into(),
+            Some(fixture.host_fp.clone()),
+            Some("s1".into()),
+            vec!["s1".into(), "s2".into()],
+        );
+        let first = tokio::time::timeout(Duration::from_secs(3), prio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            (g1, vec!["s1".into()], vec!["s1".into(), "s2".into()])
+        );
+
+        // Window B views (s2, s3) blurred -> multi-window union keeps s1 focused and merges visible.
+        fixture.client.report_window_visibility(
+            "win-b".into(),
+            Some(fixture.host_fp.clone()),
+            None,
+            vec!["s2".into(), "s3".into()],
+        );
+        let merged = tokio::time::timeout(Duration::from_secs(3), prio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            merged,
+            (
+                g1,
+                vec!["s1".into()],
+                vec!["s1".into(), "s2".into(), "s3".into()]
+            )
+        );
+
+        // Window A hides s2 and switches to s4 -> s2 stays visible via Window B.
+        fixture.client.report_window_visibility(
+            "win-a".into(),
+            Some(fixture.host_fp.clone()),
+            Some("s4".into()),
+            vec!["s4".into()],
+        );
+        let kept = tokio::time::timeout(Duration::from_secs(3), prio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            kept,
+            (
+                g1,
+                vec!["s4".into()],
+                vec!["s2".into(), "s3".into(), "s4".into()]
+            )
+        );
+
+        // Seamless LAN -> Relay replacement (replaced = true) must re-send merged priority on g2.
+        let (tx, rx) = oneshot::channel();
+        fixture.service.tx.send(DualCmd::DisableLan(tx)).unwrap();
+        rx.await.unwrap();
+        let g2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                    && ev.payload["route"].as_str() == Some("relay")
+                {
+                    assert_eq!(ev.payload["replaced"].as_bool(), Some(true));
+                    break ev.payload["generation"].as_u64().unwrap();
+                }
+            }
+        })
+        .await
+        .expect("seamless Relay connected");
+        assert!(g2 > g1);
+        let resent_g2 = tokio::time::timeout(Duration::from_secs(3), prio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resent_g2,
+            (
+                g2,
+                vec!["s4".into()],
+                vec!["s2".into(), "s3".into(), "s4".into()]
+            )
+        );
+
+        // Window B switches to a different host -> drops s2 & s3 from prior host immediately.
+        fixture.client.report_window_visibility(
+            "win-b".into(),
+            Some("other-host".into()),
+            Some("other-s".into()),
+            vec!["other-s".into()],
+        );
+        let after_switch = tokio::time::timeout(Duration::from_secs(3), prio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_switch, (g2, vec!["s4".into()], vec!["s4".into()]));
+
+        // Window A returns to local (computer = None) -> clears prior host to empty sets.
+        fixture
+            .client
+            .report_window_visibility("win-a".into(), None, None, Vec::new());
+        let cleared = tokio::time::timeout(Duration::from_secs(3), prio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared, (g2, Vec::new(), Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn stream_priority_is_gated_by_welcome_feature_and_resends_on_reconnect() {
+        // 1. Older host without terminalPriority never receives streamPriority.
+        let old_features: Vec<_> = crate::companion::FEATURES
+            .iter()
+            .copied()
+            .filter(|feature| *feature != c::TERMINAL_PRIORITY_FEATURE)
+            .collect();
+        let old_fixture = Fixture::with_host(Arc::new(MemoryStore::default()), &old_features).await;
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        *old_fixture
+            .client
+            .0
+            .hooks
+            .stream_priority_sent
+            .lock()
+            .unwrap() = Some(old_tx);
+        let old_host_id = old_fixture.relay.hosts.lock().unwrap()[0].id.clone();
+        old_fixture.pair().await;
+        old_fixture.client.report_window_visibility(
+            "main".into(),
+            Some(old_host_id.clone()),
+            Some("s1".into()),
+            vec!["s1".into()],
+        );
+        // Both initial connect and a subsequent live visibility update must emit zero
+        // streamPriority frames; each completed overview round trip acts as a route barrier.
+        let _ = old_fixture
+            .client
+            .overview(old_host_id.clone())
+            .await
+            .unwrap();
+        old_fixture.client.report_window_visibility(
+            "main".into(),
+            Some(old_host_id.clone()),
+            Some("s2".into()),
+            vec!["s2".into()],
+        );
+        let _ = old_fixture.client.overview(old_host_id).await.unwrap();
+        assert!(
+            old_rx.try_recv().is_err(),
+            "older host without terminalPriority must receive zero streamPriority frames"
+        );
+
+        // 2. Capable host receives streamPriority on initial connect and again after reconnect.
+        let fixture = Fixture::new().await;
+        let host_id = fixture.relay.hosts.lock().unwrap()[0].id.clone();
+        let (prio_tx, mut prio_rx) = mpsc::unbounded_channel();
+        *fixture.client.0.hooks.stream_priority_sent.lock().unwrap() = Some(prio_tx);
+        let mut events = fixture.client.0.events.subscribe();
+        fixture.pair().await;
+        fixture
+            .client
+            .follow(host_id.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture.client.report_window_visibility(
+            "main".into(),
+            Some(host_id.clone()),
+            Some("s1".into()),
+            vec!["s1".into()],
+        );
+        // Raw streamPriority must be rejected on generic remote_request.
+        let raw_err = fixture
+            .client
+            .request(
+                host_id.clone(),
+                c::ClientMessage::StreamPriority(c::StreamPriorityRequest {
+                    id: 1,
+                    focused: vec!["s1".into()],
+                    visible: vec!["s1".into()],
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            raw_err.to_string().contains("window visibility"),
+            "expected generic remote_request to reject StreamPriority, got: {raw_err}"
+        );
+
+        let _ = fixture.client.overview(host_id).await.unwrap();
+        let (g1, f1, v1) = tokio::time::timeout(Duration::from_secs(3), prio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((f1, v1), (vec!["s1".into()], vec!["s1".into()]));
+
+        // Drop the relay connection -> client reconnects and re-sends streamPriority on g2 > g1.
+        fixture.drop_route().await;
+        let g2 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.name == "remote/connection"
+                    && ev.payload["state"].as_str() == Some("connected")
+                {
+                    let generation = ev.payload["generation"].as_u64().unwrap();
+                    if generation > g1 {
+                        break generation;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("reconnected generation");
+        let resent = tokio::time::timeout(Duration::from_secs(3), prio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resent, (g2, vec!["s1".into()], vec!["s1".into()]));
+    }
 }

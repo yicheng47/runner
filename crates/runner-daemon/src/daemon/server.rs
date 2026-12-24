@@ -1307,6 +1307,7 @@ impl ConnectionWindows {
             Request::window_register { label }
             | Request::window_take_control { label, .. }
             | Request::report_subjects { label, .. }
+            | Request::remote_report_visibility { label, .. }
             | Request::mark_focused { label }
             | Request::mark_blurred { label }
             | Request::unregister { label }
@@ -1325,6 +1326,9 @@ impl ConnectionWindows {
             return Some(match request {
                 Request::window_take_control { .. } => Response::window_take_control(error),
                 Request::report_subjects { .. } => Response::report_subjects(error),
+                Request::remote_report_visibility { .. } => {
+                    Response::remote_report_visibility(error)
+                }
                 Request::mark_focused { .. } => Response::mark_focused(error),
                 Request::mark_blurred { .. } => Response::mark_blurred(error),
                 Request::unregister { .. } => Response::unregister(error),
@@ -1335,7 +1339,12 @@ impl ConnectionWindows {
         if matches!(request, Request::unregister { .. }) {
             owners.remove(label);
         } else {
-            owners.insert(label.clone(), self.id);
+            let previous_owner = owners.insert(label.clone(), self.id);
+            if matches!(request, Request::window_register { .. })
+                && previous_owner.is_some_and(|owner| owner != self.id)
+            {
+                self.core.remote.clear_window_visibility(label);
+            }
         }
         Some(match request {
             Request::report_subjects {
@@ -1378,6 +1387,7 @@ impl ConnectionWindows {
                 return true;
             }
             self.core.windows.unregister(label);
+            self.core.remote.clear_window_visibility(label);
             false
         });
         self.core.broadcast_focus_map();

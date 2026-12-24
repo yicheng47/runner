@@ -330,6 +330,7 @@ impl NativeRoot {
         };
         self.panes.clear_transition();
         self.panes.toggle_maximized(&layout, pane_id);
+        self.sync_remote_visibility(window, cx);
         self.reconcile_toast_validity(cx);
         cx.notify();
     }
