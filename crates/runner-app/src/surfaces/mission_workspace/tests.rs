@@ -12173,3 +12173,165 @@ fn local_goal_uses_mission_text_and_keeps_only_current_markdown() {
     host.update(&mut cx, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn mission_terminal_and_drawer_ctrl_insert_copy_scrollback_selection_without_scrolling_on_windows()
+{
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{ClipboardItem, TestAppContext, VisualTestContext};
+    use runner_core::protocol::terminal::TerminalController;
+    use runner_terminal::{Column, GridPoint as Point, Line, SelectionKind as SelectionType, Side};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store)
+    });
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let (slot_host, slot_term, _slot_tx, _slot_ack) =
+        mirror_named("mission-agent", TerminalController::Desktop);
+    let (drawer_host, drawer_term, _drawer_tx, _drawer_ack) =
+        mirror_named("busy-shell", TerminalController::Desktop);
+    let mut lines = String::new();
+    for i in 1..=120 {
+        lines.push_str(&format!("mission-{i:03}\r\n"));
+    }
+    slot_term.test_feed(1, lines.as_bytes());
+    drawer_term.test_feed(1, lines.as_bytes());
+
+    let window = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "mission-ctrl-insert".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.route = AppRoute::Mission("test-mission".into());
+        root.mission_workspace.update(cx, |workspace, cx| {
+            workspace.active = true;
+            workspace.mission_id = Some("test-mission".into());
+            workspace.mission =
+                Some(runner_daemon::ops::mission::mission_get(&core, "test-mission").unwrap());
+            workspace.roster =
+                runner_daemon::ops::mission::mission_roster(&core, "test-mission").unwrap();
+            workspace.sessions =
+                runner_daemon::ops::session::session_list(&core, "test-mission").unwrap();
+            workspace.open_tabs = vec!["mission-agent".into()];
+            workspace.active_tab = MissionTab::Session("mission-agent".into());
+            workspace.attached.insert(
+                "mission-agent".into(),
+                attached(slot_term.clone(), cx, 80, 24),
+            );
+            workspace.attached.insert(
+                "busy-shell".into(),
+                attached(drawer_term.clone(), cx, 80, 24),
+            );
+            workspace.layout.drawer.add("busy-shell".into());
+            workspace.layout.drawer.set_open(true);
+        });
+        root
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(800.)));
+    visual.run_until_parked();
+
+    for (label, session_id, host_mirror, mirror) in [
+        ("slot", "mission-agent", &slot_host, &slot_term),
+        ("drawer", "busy-shell", &drawer_host, &drawer_term),
+    ] {
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.mission_workspace.update(cx, |workspace, cx| {
+                    workspace.attached[session_id]
+                        .terminal_focus
+                        .focus(window, cx);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        mirror.scroll_local(10);
+        let offset = mirror.scroll_state().display_offset;
+        assert!(offset >= 10, "{label}: expected scrollback offset");
+        let scroll_line = Line(-(offset as i32));
+        mirror.start_selection(
+            SelectionType::Simple,
+            Point::new(scroll_line, Column(0)),
+            Side::Left,
+        );
+        mirror.update_selection(Point::new(scroll_line, Column(10)), Side::Right);
+        let expected = mirror.selection_text().unwrap();
+        assert!(
+            expected.starts_with("mission-"),
+            "{label}: unexpected selection {expected:?}"
+        );
+
+        host_mirror.inputs.lock().unwrap().clear();
+        visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
+        visual.simulate_keystrokes("ctrl-insert");
+        visual.run_until_parked();
+
+        if cfg!(windows) {
+            assert_eq!(
+                visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                Some(expected.clone()),
+                "{label}"
+            );
+            assert_eq!(mirror.scroll_state().display_offset, offset, "{label}");
+            assert_eq!(
+                mirror.selection_text().as_deref(),
+                Some(expected.as_str()),
+                "{label}"
+            );
+            assert!(host_mirror.inputs.lock().unwrap().is_empty(), "{label}");
+
+            mirror.clear_selection();
+            visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("keep".into())));
+            visual.simulate_keystrokes("ctrl-insert");
+            visual.run_until_parked();
+            assert_eq!(
+                visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                Some("keep".into()),
+                "{label}"
+            );
+            assert_eq!(
+                *host_mirror.inputs.lock().unwrap(),
+                vec![b"\x1b[2;5~".to_vec()],
+                "{label}"
+            );
+            assert_eq!(mirror.scroll_state().display_offset, 0, "{label}");
+        } else {
+            assert_eq!(
+                visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                Some("before".into()),
+                "{label}"
+            );
+            assert_eq!(
+                *host_mirror.inputs.lock().unwrap(),
+                vec![b"\x1b[2;5~".to_vec()],
+                "{label}"
+            );
+            assert_eq!(mirror.selection_text(), None, "{label}");
+            assert_eq!(mirror.scroll_state().display_offset, 0, "{label}");
+        }
+    }
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

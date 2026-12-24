@@ -50,10 +50,10 @@ Inside the command palette, **Backspace** on an empty query (or clicking **×** 
 | Resume focused stopped chat or mission slot | ⇧⌘R | Ctrl+Shift+R |
 | Previous mission feed/session tab | ⌘[ | Ctrl+[ |
 | Next mission feed/session tab | ⌘] | Ctrl+] |
-| Copy terminal selection | ⌘C | Ctrl+C |
+| Copy terminal selection | ⌘C | Ctrl+C (or Ctrl+Insert on Windows) |
 | Paste | ⌘V | Ctrl+V |
 
-On Windows and Linux, **Ctrl+C** copies when terminal text is selected and clears the selection, so the next **Ctrl+C** reaches the terminal as an interrupt; without a selection it is an interrupt. **Ctrl+W**, **Ctrl+D**, **Ctrl+K**, **Ctrl+S** and **Ctrl+M** remain available to terminal programs: Runner uses **Ctrl+Shift+W** to close a pane or tab, **Ctrl+Shift+D** and **Alt+Shift+D** to split, **Ctrl+Shift+K** for Search, **Ctrl+Shift+P** for root commands and **Ctrl+B** for the left sidebar.
+On Windows and Linux, **Ctrl+C** copies when terminal text is selected and clears the selection, so the next **Ctrl+C** reaches the terminal as an interrupt; without a selection it is an interrupt. On Windows, **Ctrl+Insert** also copies when terminal text is selected without clearing the selection or scrolling, and reaches the terminal normally when nothing is selected. **Ctrl+W**, **Ctrl+D**, **Ctrl+K**, **Ctrl+S** and **Ctrl+M** remain available to terminal programs: Runner uses **Ctrl+Shift+W** to close a pane or tab, **Ctrl+Shift+D** and **Alt+Shift+D** to split, **Ctrl+Shift+K** for Search, **Ctrl+Shift+P** for root commands and **Ctrl+B** for the left sidebar.
 
 ## Right sidebar
 

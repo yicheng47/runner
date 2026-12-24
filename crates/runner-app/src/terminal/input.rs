@@ -48,13 +48,36 @@ pub(crate) fn copy_selection_for(
     selection_id: u64,
     cx: &mut App,
 ) -> bool {
+    // Ctrl+C copies only while text is selected; clearing it lets the next press interrupt.
+    copy_selection_for_with_clear(
+        terminal,
+        selection_id,
+        cfg!(any(windows, target_os = "linux")),
+        cx,
+    )
+}
+
+pub(crate) fn copy_selection_preserving_for(
+    terminal: &TerminalMirror,
+    selection_id: u64,
+    cx: &mut App,
+) -> bool {
+    copy_selection_for_with_clear(terminal, selection_id, false, cx)
+}
+
+fn copy_selection_for_with_clear(
+    terminal: &TerminalMirror,
+    selection_id: u64,
+    clear_selection: bool,
+    cx: &mut App,
+) -> bool {
     let Some(text) = terminal.selection_text_for(selection_id) else {
         return false;
     };
     cx.write_to_clipboard(ClipboardItem::new_string(text));
-    // Ctrl+C copies only while text is selected; clearing it lets the next press interrupt.
-    #[cfg(any(windows, target_os = "linux"))]
-    terminal.clear_selection_for(selection_id);
+    if clear_selection {
+        terminal.clear_selection_for(selection_id);
+    }
     cx.stop_propagation();
     true
 }
@@ -230,6 +253,17 @@ mod tests {
                     gpui::div()
                         .key_context("Terminal")
                         .track_focus(&self.terminal_focus)
+                        .on_action(cx.listener(|this, _: &crate::Copy, _, cx| {
+                            if !copy_selection(&this.terminal, cx) {
+                                #[cfg(any(windows, target_os = "linux"))]
+                                cx.propagate();
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &crate::CopyKeepSelection, _, cx| {
+                            if !copy_selection_preserving_for(&this.terminal, 0, cx) {
+                                cx.propagate();
+                            }
+                        }))
                         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                             handle_key(&this.terminal, false, &event.keystroke, false, cx).unwrap();
                         })),
@@ -1015,5 +1049,156 @@ mod tests {
                 "ctrl_empty={ctrl_empty}: selection created after Ctrl+C/Enter must survive release"
             );
         }
+    }
+
+    #[gpui::test]
+    fn ctrl_insert_copies_scrolled_selection_on_windows_without_clearing_or_scrolling(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::keymap::{self, KeymapOverrides, TerminalCtrlKeys};
+
+        for mode in [
+            TerminalCtrlKeys::RunnerFirst,
+            TerminalCtrlKeys::TerminalFirst,
+        ] {
+            let (host, terminal) = fixture();
+            let window = cx.add_window(|_, cx| ShortcutTerminal::new(terminal.clone(), cx));
+            cx.update(|cx| keymap::install_bindings(cx, &KeymapOverrides::new(), mode, false));
+            window
+                .update(cx, |view, window, cx| view.terminal_focus.focus(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+
+            terminal.scroll_local(2);
+            assert_eq!(terminal.scroll_state().display_offset, 2);
+            terminal.start_selection(
+                SelectionType::Simple,
+                Point::new(Line(-2), Column(0)),
+                Side::Left,
+            );
+            terminal.update_selection(Point::new(Line(-2), Column(4)), Side::Right);
+            assert_eq!(terminal.selection_text().as_deref(), Some("first"));
+
+            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
+            host.inputs.lock().unwrap().clear();
+
+            cx.simulate_keystrokes(window.into(), "ctrl-insert");
+            cx.run_until_parked();
+
+            if cfg!(windows) {
+                assert_eq!(
+                    cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                    Some("first".into()),
+                    "{mode:?}"
+                );
+                assert_eq!(terminal.scroll_state().display_offset, 2, "{mode:?}");
+                assert_eq!(
+                    terminal.selection_text().as_deref(),
+                    Some("first"),
+                    "{mode:?}: Ctrl+Insert must keep the selection"
+                );
+                assert!(host.inputs.lock().unwrap().is_empty(), "{mode:?}");
+
+                // Repeating Ctrl+Insert copies again while keeping selection and viewport stable.
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("stale".into())));
+                cx.simulate_keystrokes(window.into(), "ctrl-insert");
+                cx.run_until_parked();
+                assert_eq!(
+                    cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                    Some("first".into()),
+                    "{mode:?}"
+                );
+                assert_eq!(terminal.scroll_state().display_offset, 2, "{mode:?}");
+                assert_eq!(terminal.selection_text().as_deref(), Some("first"));
+                assert!(host.inputs.lock().unwrap().is_empty(), "{mode:?}");
+
+                // Ctrl+C keeps copy-and-clear semantics, then interrupts on the next press.
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("stale".into())));
+                cx.simulate_keystrokes(window.into(), "ctrl-c");
+                cx.run_until_parked();
+                assert_eq!(
+                    cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                    Some("first".into()),
+                    "{mode:?}"
+                );
+                assert_eq!(terminal.selection_text(), None, "{mode:?}");
+                assert_eq!(terminal.scroll_state().display_offset, 2, "{mode:?}");
+                assert!(host.inputs.lock().unwrap().is_empty(), "{mode:?}");
+
+                cx.simulate_keystrokes(window.into(), "ctrl-c");
+                cx.run_until_parked();
+                assert_eq!(*host.inputs.lock().unwrap(), vec![b"\x03".to_vec()]);
+                assert_eq!(terminal.scroll_state().display_offset, 0, "{mode:?}");
+
+                // Without a selection, Ctrl+Insert still forwards to the PTY.
+                host.inputs.lock().unwrap().clear();
+                terminal.scroll_local(2);
+                assert_eq!(terminal.scroll_state().display_offset, 2);
+                cx.update(|cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string("keep-empty".into()))
+                });
+                cx.simulate_keystrokes(window.into(), "ctrl-insert");
+                cx.run_until_parked();
+                assert_eq!(
+                    cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                    Some("keep-empty".into()),
+                    "{mode:?}"
+                );
+                assert_eq!(*host.inputs.lock().unwrap(), vec![b"\x1b[2;5~".to_vec()]);
+                assert_eq!(terminal.scroll_state().display_offset, 0, "{mode:?}");
+            } else {
+                assert_eq!(
+                    cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                    Some("before".into()),
+                    "{mode:?}"
+                );
+                assert_eq!(*host.inputs.lock().unwrap(), vec![b"\x1b[2;5~".to_vec()]);
+                assert_eq!(terminal.selection_text(), None, "{mode:?}");
+                assert_eq!(terminal.scroll_state().display_offset, 0, "{mode:?}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn copy_selection_preserving_for_handles_empty_unwritten_and_spaced_selections(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, terminal) = fixture();
+        terminal.test_feed(1, b"\x1b[2J\x1b[Habc   D");
+        cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+            assert!(!copy_selection_preserving_for(&terminal, 0, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("unchanged".into())
+            );
+
+            terminal.start_selection(
+                SelectionType::Simple,
+                Point::new(Line(0), Column(3)),
+                Side::Left,
+            );
+            terminal.update_selection(Point::new(Line(0), Column(5)), Side::Right);
+            assert!(copy_selection_preserving_for(&terminal, 0, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("   ".into())
+            );
+            assert_eq!(terminal.selection_text().as_deref(), Some("   "));
+
+            // Unwritten cells past end of line do not consume the copy action.
+            terminal.start_selection(
+                SelectionType::Simple,
+                Point::new(Line(0), Column(8)),
+                Side::Left,
+            );
+            terminal.update_selection(Point::new(Line(0), Column(9)), Side::Right);
+            cx.write_to_clipboard(ClipboardItem::new_string("keep-unwritten".into()));
+            assert!(!copy_selection_preserving_for(&terminal, 0, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("keep-unwritten".into())
+            );
+        });
     }
 }

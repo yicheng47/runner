@@ -10136,6 +10136,119 @@ fn remote_terminal_keyboard_copy_interrupt_and_paste_follow_platform_bindings() 
 }
 
 #[test]
+fn remote_terminal_ctrl_insert_copies_scrollback_selection_without_scrolling_on_windows() {
+    use runner_terminal::{Column, GridPoint as Point, Line, SelectionKind as SelectionType, Side};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        )
+    });
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    let window = add_window(&mut cx, &store, temp.path(), "remote-ctrl-insert");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    let terminal = window
+        .update(&mut visual, |root, window, cx| {
+            window.activate_window();
+            root.remote_client.focus_remote_terminal("s", window, cx);
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal
+                .clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let mut lines = String::new();
+    for i in 1..=120 {
+        lines.push_str(&format!("remote-{i:03}\r\n"));
+    }
+    terminal.test_feed(fake.next_seq(), lines.as_bytes());
+    terminal.scroll_local(10);
+    let offset = terminal.scroll_state().display_offset;
+    assert!(
+        offset >= 10,
+        "expected remote scrollback offset, got {offset}"
+    );
+    let scroll_line = Line(-(offset as i32));
+    terminal.start_selection(
+        SelectionType::Simple,
+        Point::new(scroll_line, Column(0)),
+        Side::Left,
+    );
+    terminal.update_selection(Point::new(scroll_line, Column(9)), Side::Right);
+    let expected = terminal.selection_text().unwrap();
+    assert!(
+        expected.starts_with("remote-"),
+        "unexpected remote selection {expected:?}"
+    );
+
+    fake.input.lock().unwrap().clear();
+    visual.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into())));
+    visual.simulate_keystrokes("ctrl-insert");
+    visual.run_until_parked();
+
+    if cfg!(windows) {
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some(expected.clone())
+        );
+        assert_eq!(terminal.scroll_state().display_offset, offset);
+        assert_eq!(
+            terminal.selection_text().as_deref(),
+            Some(expected.as_str())
+        );
+        assert!(fake.input.lock().unwrap().is_empty());
+
+        // Ctrl+C still copies and clears the selection, then interrupts.
+        visual
+            .update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("stale".into())));
+        visual.simulate_keystrokes("ctrl-c");
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some(expected)
+        );
+        assert_eq!(terminal.selection_text(), None);
+        assert_eq!(terminal.scroll_state().display_offset, offset);
+        assert!(fake.input.lock().unwrap().is_empty());
+
+        visual.simulate_keystrokes("ctrl-c");
+        visual.run_until_parked();
+        assert_eq!(fake.input.lock().unwrap().last().unwrap().1, b"\x03");
+        assert_eq!(terminal.scroll_state().display_offset, 0);
+
+        // Without a selection, Ctrl+Insert forwards to the remote PTY.
+        fake.input.lock().unwrap().clear();
+        terminal.scroll_local(10);
+        visual
+            .update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+        visual.simulate_keystrokes("ctrl-insert");
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("keep".into())
+        );
+        assert_eq!(fake.input.lock().unwrap().last().unwrap().1, b"\x1b[2;5~");
+        assert_eq!(terminal.scroll_state().display_offset, 0);
+    } else {
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("before".into())
+        );
+        assert_eq!(fake.input.lock().unwrap().last().unwrap().1, b"\x1b[2;5~");
+        assert_eq!(terminal.selection_text(), None);
+        assert_eq!(terminal.scroll_state().display_offset, 0);
+    }
+}
+
+#[test]
 fn remote_terminal_pane_shortcut_and_sidebar_close_dispatch_without_confirmation() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for entry in ["pane", "shortcut", "sidebar"] {

@@ -341,8 +341,8 @@ impl TerminalInput {
         let is_composing = self.is_composing();
         if was_composing || is_composing {
             self.session.set_composing(is_composing);
+            self.session.scroll_to_bottom();
         }
-        self.session.scroll_to_bottom();
     }
 
     pub fn take_write_result(&mut self) -> Option<Result<(), String>> {
@@ -904,6 +904,179 @@ mod tests {
                         .map(|composing| InputEvent::Composing { composing })
                 );
                 assert_eq!(host.typed.lock().unwrap()[3].1, b"ni");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn spurious_empty_preedit_preserves_scrollback_and_selection_while_real_ime_still_scrolls(
+        cx: &mut TestAppContext,
+    ) {
+        use runner_core::protocol::terminal::{
+            InputEvent, TerminalAttachment, TerminalController, TerminalFrame, TerminalSnapshot,
+            TerminalSubscription,
+        };
+        use runner_core::protocol::{
+            ClientError, DaemonClient, EventSubscription, Request, Response, Transport,
+        };
+        use runner_terminal::terminal::TerminalMirror;
+        use runner_terminal::{Column, GridPoint, Line, SelectionKind, Side};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Stub {
+            observations: Mutex<Vec<InputEvent>>,
+            typed: Mutex<Vec<Vec<u8>>>,
+        }
+        struct Closed;
+        impl TerminalSubscription for Closed {
+            fn recv(&mut self) -> Result<TerminalFrame, ClientError> {
+                Err(ClientError::msg("closed"))
+            }
+            fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+                Arc::new(|| {})
+            }
+        }
+        impl Transport for Stub {
+            fn call(&self, request: Request) -> Result<Response, ClientError> {
+                match request {
+                    Request::terminal_observe_input { input, .. } => {
+                        self.observations.lock().unwrap().push(input);
+                        Ok(Response::terminal_observe_input(Ok(())))
+                    }
+                    Request::terminal_metadata { .. } => {
+                        Ok(Response::terminal_metadata(Ok(Default::default())))
+                    }
+                    _ => Err(ClientError::msg("unexpected")),
+                }
+            }
+            fn typed_input(&self, _: &str, _: InputEvent, bytes: &[u8]) -> Result<(), ClientError> {
+                self.typed.lock().unwrap().push(bytes.to_vec());
+                Ok(())
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                unreachable!()
+            }
+            fn attach(&self, _: &str) -> Result<TerminalAttachment, ClientError> {
+                Ok(TerminalAttachment {
+                    subscriber_id: 1,
+                    snapshot: TerminalSnapshot {
+                        graphics_owner: false,
+                        seq: 0,
+                        activity: None,
+                        format: Default::default(),
+                        unavailable: false,
+                        cols: 10,
+                        rows: 2,
+                        cell_width: 0,
+                        cell_height: 0,
+                        title_stack: Vec::new(),
+                        controller: TerminalController::Desktop,
+                        bytes: b"line1\r\nline2\r\nline3\r\nline4".to_vec(),
+                        stream: None,
+                        unfinished_len: 0,
+                        preceding_char: None,
+                    },
+                    frames: Box::new(Closed),
+                })
+            }
+            fn input(&self, _: &str, bytes: &[u8]) -> Result<(), ClientError> {
+                self.typed.lock().unwrap().push(bytes.to_vec());
+                Ok(())
+            }
+        }
+
+        let host = Arc::new(Stub::default());
+        let terminal = TerminalMirror::attach(
+            DaemonClient::new(host.clone()),
+            "ime-scrollback".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let window = cx.add_window(|_, _| gpui::Empty);
+        window
+            .update(cx, |_, window, cx| {
+                let input = cx.new(|_| TerminalInput::new(terminal.clone()));
+                let mut handler = TerminalInputHandler::new(
+                    Bounds::new(Default::default(), size(px(10.), px(10.))),
+                    input.clone(),
+                );
+
+                terminal.scroll_local(2);
+                assert_eq!(terminal.scroll_state().display_offset, 2);
+                terminal.start_selection(
+                    SelectionKind::Simple,
+                    GridPoint::new(Line(-2), Column(0)),
+                    Side::Left,
+                );
+                terminal.update_selection(GridPoint::new(Line(-2), Column(4)), Side::Right);
+                assert_eq!(terminal.selection_text().as_deref(), Some("line1"));
+
+                // Spurious empty preedit, empty commit, and empty unmark with no active composition
+                // must keep the scrolled viewport and selection anchored and write no PTY bytes.
+                handler.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(terminal.scroll_state().display_offset, 2);
+                assert_eq!(terminal.selection_text().as_deref(), Some("line1"));
+                assert_eq!(handler.marked_text_range(window, cx), None);
+                assert!(host.observations.lock().unwrap().is_empty());
+                assert!(host.typed.lock().unwrap().is_empty());
+
+                handler.replace_text_in_range(None, "", window, cx);
+                handler.unmark_text(window, cx);
+                assert_eq!(terminal.scroll_state().display_offset, 2);
+                assert_eq!(terminal.selection_text().as_deref(), Some("line1"));
+                assert!(host.observations.lock().unwrap().is_empty());
+                assert!(host.typed.lock().unwrap().is_empty());
+
+                // Genuine composition start still scrolls back to the live prompt.
+                handler.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+                assert_eq!(handler.marked_text_range(window, cx), Some(0..1));
+                assert_eq!(terminal.scroll_state().display_offset, 0);
+                assert!(host.typed.lock().unwrap().is_empty());
+
+                // Composition update keeps preedit active at the bottom.
+                handler.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                assert_eq!(handler.marked_text_range(window, cx), Some(0..2));
+                assert_eq!(terminal.scroll_state().display_offset, 0);
+
+                // Cancelling an active composition clears preedit and preserves base scroll-to-bottom.
+                terminal.scroll_local(2);
+                assert_eq!(terminal.scroll_state().display_offset, 2);
+                handler.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(handler.marked_text_range(window, cx), None);
+                assert_eq!(terminal.scroll_state().display_offset, 0);
+                assert!(host.typed.lock().unwrap().is_empty());
+
+                // A follow-up empty preedit after composition is already inactive stays anchored.
+                terminal.scroll_local(2);
+                assert_eq!(terminal.scroll_state().display_offset, 2);
+                handler.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(handler.marked_text_range(window, cx), None);
+                assert_eq!(terminal.scroll_state().display_offset, 2);
+                assert!(host.typed.lock().unwrap().is_empty());
+
+                // Genuine composition followed by commit sends bytes and returns to the bottom.
+                handler.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                assert_eq!(terminal.scroll_state().display_offset, 0);
+                handler.replace_text_in_range(None, "你", window, cx);
+                assert_eq!(handler.marked_text_range(window, cx), None);
+                assert_eq!(terminal.scroll_state().display_offset, 0);
+
+                // Ordinary committed text from scrollback sends bytes and scrolls to bottom.
+                terminal.scroll_local(2);
+                assert_eq!(terminal.scroll_state().display_offset, 2);
+                handler.replace_text_in_range(None, "a", window, cx);
+                assert_eq!(terminal.scroll_state().display_offset, 0);
+
+                assert_eq!(
+                    *host.observations.lock().unwrap(),
+                    [true, true, false, true, false]
+                        .map(|composing| InputEvent::Composing { composing })
+                );
+                assert_eq!(
+                    *host.typed.lock().unwrap(),
+                    vec!["你".as_bytes().to_vec(), b"a".to_vec()]
+                );
             })
             .unwrap();
     }

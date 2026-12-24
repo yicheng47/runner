@@ -129,6 +129,7 @@ actions!(
         CloseWindow,
         CheckForUpdates,
         CommandPalette,
+        CopyKeepSelection,
         OpenCommands,
         FindInFile,
         FindInSettings,
