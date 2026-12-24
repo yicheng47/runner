@@ -486,20 +486,15 @@ fn empty_slot(pair: bool, can_pair: bool, cx: &Context<NativeRoot>) -> gpui::Sta
                 )
                 .child(
                     div()
+                        .when(pair, |el| {
+                            el.debug_selector(|| "REMOTE_TOPOLOGY_PAIR_SLOT_SUBTITLE".into())
+                        })
                         .text_size(theme::text_caption())
                         .line_height(rems(13. / 16.))
                         .text_color(theme::muted())
                         .child(crate::i18n::text(subtitle)),
                 ),
         )
-        .when(!enabled, |el| {
-            el.tooltip(|_, cx| {
-                runner_app::ui::tooltip::tooltip_view(
-                    crate::i18n::text("remote.reachable_off_detail"),
-                    cx,
-                )
-            })
-        })
         .when(enabled, |el| {
             el.cursor_pointer()
                 .tab_index(0)
@@ -766,6 +761,19 @@ fn breakdown(links: &[PeerLink]) -> String {
     parts.join(" · ")
 }
 
+pub(super) fn pairing_eligible(status: &RemoteStatus) -> bool {
+    let direct_ready = matches!(status.lan, LanListenerStatus::Listening { .. })
+        || matches!(status.tailscale, TailscaleListenerStatus::Listening { .. });
+    let relay_ready = account::signed_in(status) && !matches!(status.state, RemoteState::Paused);
+    direct_ready || relay_ready
+}
+
+pub(super) fn all_incoming_routes_off(status: &RemoteStatus) -> bool {
+    matches!(status.lan, LanListenerStatus::Off)
+        && matches!(status.tailscale, TailscaleListenerStatus::Off)
+        && (!account::signed_in(status) || matches!(status.state, RemoteState::Paused))
+}
+
 impl NativeRoot {
     fn graph(
         &self,
@@ -967,9 +975,8 @@ impl NativeRoot {
         let (reach, detail, base, _) = status_card_copy(status, &host);
         let direct_ready = matches!(status.lan, LanListenerStatus::Listening { .. })
             || matches!(status.tailscale, TailscaleListenerStatus::Listening { .. });
-        let can_pair = !self.settings_page.remote.busy
-            && (direct_ready
-                || (account::signed_in(status) && !matches!(status.state, RemoteState::Paused)));
+        let can_pair = !self.settings_page.remote.busy && pairing_eligible(status);
+        let show_all_off_hint = all_incoming_routes_off(status);
         let summary = if links.is_empty()
             && (direct_ready || matches!(status.state, RemoteState::Connected { .. }))
         {
@@ -1008,55 +1015,12 @@ impl NativeRoot {
             button.set_value((!fingerprint.is_empty()).then(|| fingerprint.clone()), cx)
         });
         let root = cx.entity();
-        let mut header = div()
+        let mut action_row = div()
             .flex()
             .items_center()
             .flex_wrap()
-            .gap_2()
-            .border_b_1()
-            .border_color(theme::border())
-            .px_3()
-            .py(rems(10. / 16.))
-            .child(if matches!(status.state, RemoteState::Connecting { .. }) {
-                runner_app::ui::button::spinner("remote-connecting-spinner", 16., theme::muted())
-                    .into_any_element()
-            } else {
-                div()
-                    .size(rems(20. / 16.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(theme::with_alpha(color, 0.15))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().size(rems(8. / 16.)).rounded_full().bg(color))
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(rems(165. / 16.))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(theme::text_body())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{host} · {summary}")),
-                    )
-                    .child(
-                        div()
-                            .id("remote-summary")
-                            .text_size(theme::text_meta())
-                            .text_color(theme::muted())
-                            .truncate()
-                            .tooltip(move |_, cx| {
-                                runner_app::ui::tooltip::tooltip_view(detail.clone(), cx)
-                            })
-                            .child(subtitle),
-                    ),
-            );
+            .justify_end()
+            .gap_2();
         if !fingerprint.is_empty() {
             let short = match (
                 fingerprint.split_whitespace().next(),
@@ -1067,9 +1031,10 @@ impl NativeRoot {
                 }
                 _ => fingerprint.clone(),
             };
-            header = header.child(
+            action_row = action_row.child(
                 div()
                     .id("remote-fingerprint-chip")
+                    .debug_selector(|| "REMOTE_FINGERPRINT_CHIP".into())
                     .flex()
                     .items_center()
                     .pl_2()
@@ -1088,7 +1053,7 @@ impl NativeRoot {
                     .child(remote.fingerprint_copy.clone()),
             );
         }
-        header = header.child(
+        action_row = action_row.child(
             Button::new(
                 "remote-pair-device",
                 crate::i18n::text("remote.pair_device"),
@@ -1103,6 +1068,88 @@ impl NativeRoot {
                 root.update(cx, |root, cx| root.remote_open_pair_device(window, cx))
             }),
         );
+        let actions = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(rems(5. / 16.))
+            .ml_auto()
+            .max_w_full()
+            .child(action_row)
+            .when(show_all_off_hint, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "REMOTE_PAIR_GUIDANCE".into())
+                        .max_w_full()
+                        .text_right()
+                        .text_size(theme::text_meta())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::muted())
+                        .child(crate::i18n::text("remote.pair_requires_route")),
+                )
+            });
+        let header = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme::border())
+            .px_3()
+            .py(rems(if show_all_off_hint { 8. } else { 10. } / 16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(193. / 16.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(if matches!(status.state, RemoteState::Connecting { .. }) {
+                        runner_app::ui::button::spinner(
+                            "remote-connecting-spinner",
+                            16.,
+                            theme::muted(),
+                        )
+                        .into_any_element()
+                    } else {
+                        div()
+                            .size(rems(20. / 16.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(theme::with_alpha(color, 0.15))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(rems(8. / 16.)).rounded_full().bg(color))
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme::text_body())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("{host} · {summary}")),
+                            )
+                            .child(
+                                div()
+                                    .id("remote-summary")
+                                    .text_size(theme::text_meta())
+                                    .text_color(theme::muted())
+                                    .truncate()
+                                    .tooltip(move |_, cx| {
+                                        runner_app::ui::tooltip::tooltip_view(detail.clone(), cx)
+                                    })
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(actions);
         let tray = (!layout.offline.is_empty()).then(|| self.offline_tray(&layout, peers, cx));
         let mut card = account::card()
             .debug_selector(|| "REMOTE_STATUS_CARD".into())
@@ -1553,6 +1600,124 @@ mod tests {
             );
             assert!(idle_layout.nodes[0].pill.is_none());
             assert_eq!(peer_label(idle), crate::i18n::text("client.online"));
+        }
+    }
+
+    #[test]
+    fn pairing_eligibility_and_all_incoming_routes_off_are_derived_separately() {
+        let now = chrono::Utc::now();
+        let lan_listening = LanListenerStatus::Listening {
+            interface: "en0".into(),
+            ipv4: "192.168.1.42".into(),
+            port: 41920,
+        };
+        let ts_listening = TailscaleListenerStatus::Listening {
+            interface: "utun4".into(),
+            magic_dns: Some("mac.tail1a2b.ts.net".into()),
+            ipv4: "100.88.14.2".into(),
+            port: 41920,
+        };
+
+        // Direct routes off + relay signed out or paused -> ineligible and all-off hint shown.
+        for state in [
+            RemoteState::Off,
+            RemoteState::Paused,
+            RemoteState::Stopped {
+                reason: StopReason::Removed,
+            },
+            RemoteState::Enrolling {
+                user_code: "ABCD-EFGH".into(),
+                verification_uri: "https://runner.example/add".into(),
+                verification_uri_complete: "https://runner.example/add?code=ABCD-EFGH".into(),
+                expires_at: now + chrono::Duration::minutes(5),
+            },
+            RemoteState::Confirming {
+                account: Default::default(),
+                expires_at: now + chrono::Duration::minutes(5),
+            },
+        ] {
+            let status = RemoteStatus {
+                state,
+                ..Default::default()
+            };
+            assert!(!pairing_eligible(&status), "{status:?}");
+            assert!(all_incoming_routes_off(&status), "{status:?}");
+        }
+
+        // Signed-in, unpaused relay states qualify for pairing and clear the all-off hint.
+        for state in [
+            RemoteState::Connecting { attempt: 0 },
+            RemoteState::Connected { since: now },
+            RemoteState::Reconnecting {
+                attempt: 1,
+                next_retry_at: now + chrono::Duration::seconds(10),
+            },
+        ] {
+            let status = RemoteStatus {
+                state,
+                ..Default::default()
+            };
+            assert!(pairing_eligible(&status), "{status:?}");
+            assert!(!all_incoming_routes_off(&status), "{status:?}");
+        }
+
+        // Listening direct routes qualify even when signed out or relay paused.
+        for state in [RemoteState::Off, RemoteState::Paused] {
+            for (lan, tailscale) in [
+                (lan_listening.clone(), TailscaleListenerStatus::Off),
+                (LanListenerStatus::Off, ts_listening.clone()),
+            ] {
+                let status = RemoteStatus {
+                    state: state.clone(),
+                    lan,
+                    tailscale,
+                    ..Default::default()
+                };
+                assert!(pairing_eligible(&status), "{status:?}");
+                assert!(!all_incoming_routes_off(&status), "{status:?}");
+            }
+        }
+
+        // Enabled direct listeners that are waiting, unavailable or blocked stay ineligible
+        // without triggering the all-off hint.
+        for lan in [
+            LanListenerStatus::NoNetwork,
+            LanListenerStatus::PortConflict {
+                port: 42345,
+                error: "address in use".into(),
+            },
+            LanListenerStatus::Error {
+                message: "bind failed".into(),
+            },
+        ] {
+            let status = RemoteStatus {
+                state: RemoteState::Off,
+                lan,
+                tailscale: TailscaleListenerStatus::Off,
+                ..Default::default()
+            };
+            assert!(!pairing_eligible(&status), "{status:?}");
+            assert!(!all_incoming_routes_off(&status), "{status:?}");
+        }
+        for tailscale in [
+            TailscaleListenerStatus::NotInstalled,
+            TailscaleListenerStatus::Disconnected,
+            TailscaleListenerStatus::PortConflict {
+                port: 42345,
+                error: "address in use".into(),
+            },
+            TailscaleListenerStatus::Error {
+                message: "bind failed".into(),
+            },
+        ] {
+            let status = RemoteStatus {
+                state: RemoteState::Paused,
+                lan: LanListenerStatus::Off,
+                tailscale,
+                ..Default::default()
+            };
+            assert!(!pairing_eligible(&status), "{status:?}");
+            assert!(!all_incoming_routes_off(&status), "{status:?}");
         }
     }
 }

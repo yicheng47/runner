@@ -7,7 +7,7 @@ use gpui::{
     div, rems, svg, AnyElement, Context, DragMoveEvent, Entity, FocusHandle, FontWeight, Hsla,
     KeyDownEvent, MouseButton, Render, SharedString, Subscription, Window,
 };
-use runner_app::ui::{Button, ButtonSize, ButtonVariant, FieldValidation, TextField};
+use runner_app::ui::{Button, ButtonSize, ButtonVariant, FieldValidation, TextField, Toggle};
 use runner_core::remote::{
     LanListenerStatus, PairingWindowStatus, RemoteState, RemoteStatus, RemoteTrust, RouteKind,
     TailscaleListenerStatus, DEFAULT_DIRECT_PORT,
@@ -123,13 +123,19 @@ pub(super) fn route_display_name(route: RouteKind) -> &'static str {
     }
 }
 
-fn format_direct_chip_address(address: &str, port: u16) -> String {
-    if port == DEFAULT_DIRECT_PORT {
-        address.to_owned()
-    } else if address.contains(':') && !address.starts_with('[') {
+fn format_host_and_port(address: &str, port: u16) -> String {
+    if address.contains(':') && !address.starts_with('[') {
         format!("[{address}]:{port}")
     } else {
         format!("{address}:{port}")
+    }
+}
+
+fn format_direct_chip_address(address: &str, port: u16) -> String {
+    if port == DEFAULT_DIRECT_PORT {
+        address.to_owned()
+    } else {
+        format_host_and_port(address, port)
     }
 }
 
@@ -248,13 +254,13 @@ impl ListenerState {
 
     fn label(self) -> &'static str {
         crate::i18n::text(match self {
-            Self::Off => "remote.turn_on",
+            Self::Off => "remote.lan_off_badge",
             Self::Listening => "remote.lan_listening",
             Self::Waiting | Self::Enrolling => "remote.waiting_short",
             Self::Missing => "remote.tailscale_not_installed_badge",
             Self::Disconnected => "remote.disconnected_short",
-            Self::Conflict(_) => "remote.port_busy",
-            Self::Error => "ui.error",
+            Self::Conflict(_) => "remote.lan_error_badge",
+            Self::Error => "remote.lan_error_badge",
             Self::SignedOut => "account.sign_in",
             Self::Paused => "ui.resume",
             Self::Connecting => "remote.connecting",
@@ -269,7 +275,7 @@ impl ListenerState {
             Self::Reconnecting | Self::Missing | Self::Waiting | Self::Disconnected => {
                 theme::warning()
             }
-            Self::Listening | Self::Connected | Self::SignedOut => theme::accent(),
+            Self::Listening | Self::Connected => theme::accent(),
             _ => theme::muted(),
         }
     }
@@ -280,38 +286,79 @@ fn parse_direct_port(raw: &str) -> Option<u16> {
     (port >= 1024).then_some(port)
 }
 
-fn copy_chip(id: &'static str, display: String, value: String) -> AnyElement {
+fn address_copy_text(
+    id: &'static str,
+    display: String,
+    value: String,
+    tooltip: String,
+) -> AnyElement {
     div()
         .id(id)
         .debug_selector(move || id.into())
         .min_w_0()
         .rounded_sm()
-        .bg(theme::bg())
         .px_1()
-        .py(rems(2. / 16.))
-        .text_color(theme::text())
+        .py(rems(1. / 16.))
+        .text_color(theme::muted())
         .font_family(theme::SYSTEM_MONOSPACE_FONT)
         .text_size(theme::text_caption())
-        .flex()
-        .gap_1()
-        .items_center()
         .cursor_pointer()
-        .hover(|el| el.bg(theme::raised()))
-        .tooltip({
-            let value = value.clone();
-            move |_, cx| runner_app::ui::tooltip::tooltip_view(value.clone(), cx)
-        })
+        .hover(|el| el.bg(theme::raised()).text_color(theme::text()))
+        .tooltip(move |_, cx| runner_app::ui::tooltip::tooltip_view(tooltip.clone(), cx))
         .on_click(move |_, _, cx| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone()))
         })
         .child(div().min_w_0().truncate().child(display))
-        .child(
-            svg()
-                .path("copy.svg")
-                .size(rems(10. / 16.))
-                .flex_none()
-                .text_color(theme::muted()),
-        )
+        .into_any_element()
+}
+
+fn focus_outline(style: gpui::StyleRefinement) -> gpui::StyleRefinement {
+    style.shadow(vec![gpui::BoxShadow {
+        color: theme::border_strong(),
+        offset: gpui::point(gpui::px(0.), gpui::px(0.)),
+        blur_radius: gpui::px(0.),
+        spread_radius: gpui::px(2.),
+        inset: false,
+    }])
+}
+
+fn inline_recovery_action(
+    id: &'static str,
+    selector: &'static str,
+    label_key: &'static str,
+    busy: bool,
+    on_press: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || selector.into())
+        .flex_none()
+        .rounded_sm()
+        .px_1()
+        .py(rems(1. / 16.))
+        .text_size(theme::text_meta())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::accent())
+        .whitespace_nowrap()
+        .tab_index(0)
+        .tab_stop(!busy)
+        .opacity(if busy { 0.5 } else { 1. })
+        .cursor(if busy {
+            gpui::CursorStyle::OperationNotAllowed
+        } else {
+            gpui::CursorStyle::PointingHand
+        })
+        .focus_visible(focus_outline)
+        .when(!busy, |el| {
+            el.hover(|el| el.underline())
+                .on_click(move |_, window, cx| on_press(window, cx))
+                .on_key_down(|event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                    }
+                })
+        })
+        .child(crate::i18n::text(label_key))
         .into_any_element()
 }
 
@@ -331,24 +378,9 @@ impl NativeRoot {
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .child(settings_section_heading(crate::i18n::text(
-                        "remote.routes_heading",
-                    )))
-                    .child(
-                        div()
-                            .debug_selector(|| "REMOTE_INCOMING_HINT".into())
-                            .text_size(theme::text_meta())
-                            .text_color(theme::muted())
-                            .child(crate::i18n::text("remote.incoming_hint")),
-                    ),
-            )
+            .child(settings_section_heading(crate::i18n::text(
+                "remote.routes_heading",
+            )))
             .child(
                 div()
                     .debug_selector(|| "REMOTE_ROUTES_CARD".into())
@@ -401,9 +433,25 @@ impl NativeRoot {
         } else {
             theme::border()
         };
-        let selector = match state {
-            Off if route == RouteKind::Lan => "REMOTE_LAN_TURN_ON",
-            Off => "REMOTE_TAILSCALE_TURN_ON",
+        let (icon_bg, icon_color) = match route {
+            RouteKind::Relay => {
+                if active && color != theme::muted() {
+                    (theme::surface_bg(color), color)
+                } else {
+                    (theme::raised(), theme::muted())
+                }
+            }
+            RouteKind::Lan | RouteKind::Tailscale => {
+                if state == Listening {
+                    (theme::surface_bg(theme::accent()), theme::accent())
+                } else {
+                    (theme::raised(), theme::muted())
+                }
+            }
+        };
+        let status_selector = match state {
+            Off if route == RouteKind::Lan => "REMOTE_LAN_OFF",
+            Off => "REMOTE_TAILSCALE_OFF",
             Listening if route == RouteKind::Lan => "REMOTE_LAN_LISTENING",
             Listening => "REMOTE_TAILSCALE_LISTENING",
             Waiting => "REMOTE_LAN_NO_NETWORK",
@@ -419,80 +467,169 @@ impl NativeRoot {
         };
         let anchor = Rc::new(std::cell::Cell::new(None));
         let capture = anchor.clone();
-        let pill = div()
-            .id(selector)
-            .debug_selector(move || selector.into())
-            .rounded_full()
-            .px(rems(7. / 16.))
-            .h(rems(21. / 16.))
-            .border_1()
-            .border_color(if expanded {
-                color
-            } else {
-                theme::surface_border(color)
-            })
-            .bg(if active || state == SignedOut {
-                theme::surface_bg(color)
-            } else {
-                theme::bg()
-            })
-            .text_size(theme::text_caption())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if color == theme::muted() {
-                theme::text()
-            } else {
-                color
-            })
-            .flex()
-            .items_center()
-            .gap_1()
-            .when(route == RouteKind::Relay && active, |el| {
-                el.px_1().gap_0p5()
-            })
-            .when(matches!(state, Connecting | Reconnecting), |el| {
-                el.text_size(theme::text_micro())
-            })
-            .when(matches!(state, Listening | Connected), |el| {
-                el.child(div().size(rems(5. / 16.)).rounded_full().bg(color))
-            })
-            .when(matches!(state, Connecting | Waiting), |el| {
-                el.child(runner_app::ui::button::spinner(selector, 10., color))
-            })
-            .when(matches!(state, Conflict(_) | Error), |el| {
-                el.child(
-                    svg()
-                        .path("triangle-alert.svg")
-                        .size(rems(11. / 16.))
-                        .text_color(color),
-                )
-            })
-            .child(state.label())
-            .when(active, |el| {
-                el.child(
-                    svg()
-                        .path(if expanded {
-                            "chevron-up.svg"
-                        } else {
-                            "chevron-down.svg"
-                        })
-                        .size(rems(10. / 16.))
-                        .text_color(color),
-                )
-            })
-            .when(!busy && state != Enrolling, |el| {
-                el.cursor_pointer()
-                    .tab_index(0)
-                    .hover(move |el| el.border_color(color))
-                    .on_click(cx.listener(move |root, _, window, cx| match state {
-                        Off | Paused => root.set_listener(route, true, cx),
-                        SignedOut => root.remote_connect(cx),
-                        _ => {
-                            if let Some(anchor) = anchor.get() {
-                                root.open_remote_popover(target.clone(), anchor, window, cx);
+        let top_right: AnyElement = match route {
+            RouteKind::Lan | RouteKind::Tailscale => {
+                let (toggle_id, toggle_selector) = if route == RouteKind::Lan {
+                    ("remote-lan-toggle", "REMOTE_LAN_TOGGLE")
+                } else {
+                    ("remote-tailscale-toggle", "REMOTE_TAILSCALE_TOGGLE")
+                };
+                let root = cx.entity();
+                div()
+                    .debug_selector(move || toggle_selector.into())
+                    .flex_none()
+                    .ml_auto()
+                    .child(
+                        Toggle::new(toggle_id, state != Off)
+                            .disabled(busy)
+                            .on_change(move |next_on, _, cx| {
+                                root.update(cx, |root, cx| root.set_listener(route, next_on, cx));
+                            }),
+                    )
+                    .into_any_element()
+            }
+            RouteKind::Relay if state == SignedOut => {
+                let root = cx.entity();
+                div()
+                    .flex_none()
+                    .ml_auto()
+                    .child(
+                        Button::new("remote-sign-in", crate::i18n::text("account.sign_in"))
+                            .debug_selector("REMOTE_SIGN_IN")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Sm)
+                            .radius(6.)
+                            .disabled(busy)
+                            .on_press(move |_, cx| {
+                                root.update(cx, |root, cx| root.remote_connect(cx));
+                            }),
+                    )
+                    .into_any_element()
+            }
+            RouteKind::Relay => {
+                let popover_anchor = anchor.clone();
+                let popover_target = target.clone();
+                div()
+                    .id(status_selector)
+                    .debug_selector(move || status_selector.into())
+                    .flex_none()
+                    .ml_auto()
+                    .rounded_full()
+                    .px(rems(7. / 16.))
+                    .h(rems(21. / 16.))
+                    .border_1()
+                    .border_color(if expanded {
+                        color
+                    } else {
+                        theme::surface_border(color)
+                    })
+                    .bg(if active {
+                        theme::surface_bg(color)
+                    } else {
+                        theme::bg()
+                    })
+                    .text_size(theme::text_caption())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if color == theme::muted() {
+                        theme::text()
+                    } else {
+                        color
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(active, |el| el.px_1().gap_0p5())
+                    .when(matches!(state, Connecting | Reconnecting), |el| {
+                        el.text_size(theme::text_micro())
+                    })
+                    .when(state == Connected, |el| {
+                        el.child(div().size(rems(5. / 16.)).rounded_full().bg(color))
+                    })
+                    .when(state == Connecting, |el| {
+                        el.child(runner_app::ui::button::spinner(status_selector, 10., color))
+                    })
+                    .child(state.label())
+                    .when(active, |el| {
+                        el.child(
+                            svg()
+                                .path(if expanded {
+                                    "chevron-up.svg"
+                                } else {
+                                    "chevron-down.svg"
+                                })
+                                .size(rems(10. / 16.))
+                                .text_color(color),
+                        )
+                    })
+                    .when(!busy && state != Enrolling, |el| {
+                        el.cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(focus_outline)
+                            .hover(move |el| el.border_color(color))
+                            .on_key_down(|event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .on_click(cx.listener(move |root, _, window, cx| match state {
+                                Paused => root.set_listener(route, true, cx),
+                                _ => {
+                                    if let Some(anchor) = popover_anchor.get() {
+                                        root.open_remote_popover(
+                                            popover_target.clone(),
+                                            anchor,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }))
+                    })
+                    .into_any_element()
+            }
+        };
+
+        let make_direct_status_trigger = |content: gpui::Div| {
+            let popover_anchor = anchor.clone();
+            let popover_target = target.clone();
+            content
+                .id(status_selector)
+                .debug_selector(move || status_selector.into())
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded_sm()
+                .px_1()
+                .ml(rems(-4. / 16.))
+                .py(rems(1. / 16.))
+                .text_size(theme::text_meta())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .when(expanded, |el| el.bg(theme::surface_bg(color)))
+                .when(!busy, |el| {
+                    el.cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(focus_outline)
+                        .hover(move |el| el.bg(theme::surface_bg(color)))
+                        .on_key_down(|event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
                             }
-                        }
-                    }))
-            });
+                        })
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            if let Some(anchor) = popover_anchor.get() {
+                                root.open_remote_popover(
+                                    popover_target.clone(),
+                                    anchor,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                })
+        };
+
         let bottom = div()
             .flex()
             .items_center()
@@ -502,12 +639,23 @@ impl NativeRoot {
             .text_size(theme::text_meta())
             .text_color(theme::muted());
         let bottom = match state {
-            Off => bottom.child(crate::i18n::text(if route == RouteKind::Lan {
-                "remote.lan_off_short"
-            } else {
-                "remote.ts_off_short"
-            })),
-            Waiting => bottom.child(crate::i18n::text("remote.waiting_network")),
+            Off => bottom.child(div().min_w_0().child(crate::i18n::text(
+                if route == RouteKind::Lan {
+                    "remote.lan_off_short"
+                } else {
+                    "remote.ts_off_short"
+                },
+            ))),
+            Waiting => bottom.child(make_direct_status_trigger(
+                div()
+                    .child(runner_app::ui::button::spinner(status_selector, 10., color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(crate::i18n::text("remote.waiting_network")),
+                    ),
+            )),
             Listening if route == RouteKind::Lan => {
                 let LanListenerStatus::Listening {
                     ipv4,
@@ -517,35 +665,30 @@ impl NativeRoot {
                 else {
                     unreachable!()
                 };
-                let port = *port;
-                bottom
-                    .child(copy_chip(
-                        "REMOTE_LAN_ADDRESS",
-                        format!("{ipv4} · {interface}"),
-                        format_direct_chip_address(ipv4, port),
-                    ))
-                    .child(
-                        div()
-                            .id("remote-port")
-                            .debug_selector(|| "REMOTE_LAN_CHANGE_PORT".into())
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_color(theme::accent())
-                            .cursor_pointer()
-                            .hover(|el| el.underline())
-                            .on_click(cx.listener(move |root, _, window, cx| {
-                                root.open_direct_port_dialog(port, route, window, cx)
-                            }))
-                            .child(format!(":{port}"))
-                            .child(
-                                svg()
-                                    .path("pencil.svg")
-                                    .size(rems(11. / 16.))
-                                    .text_color(theme::accent()),
-                            ),
-                    )
+                let display = format_host_and_port(ipv4, *port);
+                let trigger = make_direct_status_trigger(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(div().size(rems(5. / 16.)).rounded_full().bg(color))
+                        .child(state.label())
+                        .child(
+                            svg()
+                                .path(if expanded {
+                                    "chevron-up.svg"
+                                } else {
+                                    "chevron-down.svg"
+                                })
+                                .size(rems(12. / 16.))
+                                .text_color(color),
+                        ),
+                );
+                bottom.child(trigger).child(address_copy_text(
+                    "REMOTE_LAN_ADDRESS",
+                    display.clone(),
+                    format_direct_chip_address(ipv4, *port),
+                    format!("{display} · {interface}"),
+                ))
             }
             Listening => {
                 let TailscaleListenerStatus::Listening {
@@ -557,19 +700,33 @@ impl NativeRoot {
                 else {
                     unreachable!()
                 };
-                bottom
-                    .when_some(magic_dns.as_deref(), |el, dns| {
-                        el.child(copy_chip(
-                            "REMOTE_TAILSCALE_MAGIC_DNS",
-                            dns.to_owned(),
-                            format_direct_chip_address(dns, *port),
-                        ))
-                    })
-                    .child(copy_chip(
-                        "REMOTE_TAILSCALE_IPV4",
-                        ipv4.clone(),
-                        format_direct_chip_address(ipv4, *port),
-                    ))
+                let display = format_host_and_port(ipv4, *port);
+                let tooltip = magic_dns
+                    .as_deref()
+                    .map_or_else(|| display.clone(), |dns| format!("{dns} · {display}"));
+                let trigger = make_direct_status_trigger(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(div().size(rems(5. / 16.)).rounded_full().bg(color))
+                        .child(state.label())
+                        .child(
+                            svg()
+                                .path(if expanded {
+                                    "chevron-up.svg"
+                                } else {
+                                    "chevron-down.svg"
+                                })
+                                .size(rems(12. / 16.))
+                                .text_color(color),
+                        ),
+                );
+                bottom.child(trigger).child(address_copy_text(
+                    "REMOTE_TAILSCALE_IPV4",
+                    display,
+                    format_direct_chip_address(ipv4, *port),
+                    tooltip,
+                ))
             }
             Conflict(_) | Error => {
                 let port = if let Conflict(port) = state {
@@ -578,67 +735,100 @@ impl NativeRoot {
                     status.direct_port
                 };
                 let error = match state {
-                    Conflict(_) => tr("remote.tcp_busy", &[("port", &port.to_string())]),
-                    _ => listener_error(status, route).to_owned(),
+                    Conflict(_) => tr("remote.port_in_use", &[("port", &port.to_string())]),
+                    _ => {
+                        let raw = listener_error(status, route);
+                        if raw.is_empty() {
+                            crate::i18n::text("remote.lan_error_badge").to_owned()
+                        } else {
+                            raw.to_owned()
+                        }
+                    }
                 };
-                let root = cx.entity();
-                bottom
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme::danger())
-                            .child(error),
-                    )
-                    .child(
-                        Button::new(
-                            SharedString::from(format!("{selector}-action")),
-                            crate::i18n::text(if state == Error {
-                                "ui.retry"
-                            } else {
-                                "remote.change_port_button"
-                            }),
-                        )
-                        .debug_selector(match (route, state) {
-                            (RouteKind::Lan, Error) => "REMOTE_LAN_RETRY",
-                            (_, Error) => "REMOTE_TAILSCALE_RETRY",
-                            (RouteKind::Lan, _) => "REMOTE_LAN_CHANGE_PORT",
-                            _ => "REMOTE_TAILSCALE_CHANGE_PORT",
-                        })
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Sm)
-                        .disabled(busy)
-                        .on_press(move |window, cx| {
-                            root.update(cx, |root, cx| {
-                                if state == Error {
-                                    root.set_listener(route, true, cx);
-                                } else {
-                                    root.open_direct_port_dialog(port, route, window, cx);
-                                }
-                            })
-                        }),
-                    )
-            }
-            Missing | Disconnected => bottom
-                .child(
+                let tooltip = error.clone();
+                let trigger = make_direct_status_trigger(
                     div()
-                        .id("tailscale-site")
-                        .debug_selector(|| "REMOTE_TAILSCALE_WEBSITE".into())
-                        .cursor_pointer()
-                        .hover(|el| el.underline())
-                        .on_click(|_, _, cx| cx.open_url(TAILSCALE_WEBSITE_URL))
-                        .child("tailscale.com"),
+                        .child(
+                            svg()
+                                .path("triangle-alert.svg")
+                                .size(rems(12. / 16.))
+                                .flex_none()
+                                .text_color(color),
+                        )
+                        .child(div().min_w_0().truncate().child(error)),
                 )
-                .child(
-                    self.remote_button(
-                        "ts-check",
-                        "remote.tailscale_check_again",
-                        |root, cx| root.set_listener(RouteKind::Tailscale, true, cx),
-                        cx,
-                    )
-                    .debug_selector("REMOTE_TAILSCALE_CHECK_AGAIN")
-                    .variant(ButtonVariant::Ghost),
-                ),
+                .when(state == Error, |el| {
+                    el.tooltip(move |_, cx| {
+                        runner_app::ui::tooltip::tooltip_view(tooltip.clone(), cx)
+                    })
+                });
+                let root = cx.entity();
+                let (action_id, action_selector, label_key) = match (route, state) {
+                    (RouteKind::Lan, Error) => ("lan-retry", "REMOTE_LAN_RETRY", "ui.retry"),
+                    (_, Error) => ("ts-retry", "REMOTE_TAILSCALE_RETRY", "ui.retry"),
+                    (RouteKind::Lan, _) => (
+                        "lan-change-port",
+                        "REMOTE_LAN_CHANGE_PORT",
+                        "remote.change_port_button",
+                    ),
+                    _ => (
+                        "ts-change-port",
+                        "REMOTE_TAILSCALE_CHANGE_PORT",
+                        "remote.change_port_button",
+                    ),
+                };
+                bottom.child(trigger).child(inline_recovery_action(
+                    action_id,
+                    action_selector,
+                    label_key,
+                    busy,
+                    move |window, cx| {
+                        root.update(cx, |root, cx| {
+                            if state == Error {
+                                root.set_listener(route, true, cx);
+                            } else {
+                                root.open_direct_port_dialog(port, route, window, cx);
+                            }
+                        });
+                    },
+                ))
+            }
+            Missing | Disconnected => {
+                let trigger = make_direct_status_trigger(
+                    div()
+                        .child(
+                            svg()
+                                .path("triangle-alert.svg")
+                                .size(rems(12. / 16.))
+                                .flex_none()
+                                .text_color(color),
+                        )
+                        .child(div().min_w_0().truncate().child(state.label()))
+                        .child(
+                            svg()
+                                .path(if expanded {
+                                    "chevron-up.svg"
+                                } else {
+                                    "chevron-down.svg"
+                                })
+                                .size(rems(11. / 16.))
+                                .flex_none()
+                                .text_color(color),
+                        ),
+                );
+                let root = cx.entity();
+                bottom.child(trigger).child(inline_recovery_action(
+                    "ts-check",
+                    "REMOTE_TAILSCALE_CHECK_AGAIN",
+                    "remote.tailscale_check_again",
+                    busy,
+                    move |_, cx| {
+                        root.update(cx, |root, cx| {
+                            root.set_listener(RouteKind::Tailscale, true, cx)
+                        });
+                    },
+                ))
+            }
             _ => {
                 let signed_in = account::signed_in(status);
                 let link = div()
@@ -650,7 +840,13 @@ impl NativeRoot {
                     .gap_1()
                     .cursor_pointer()
                     .tab_index(0)
+                    .focus_visible(focus_outline)
                     .hover(|el| el.text_color(theme::text()))
+                    .on_key_down(|event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                        }
+                    })
                     .on_click(cx.listener(|root, _, window, cx| {
                         root.enter_settings_pane(SettingsPane::Account, window, cx)
                     }));
@@ -732,13 +928,17 @@ impl NativeRoot {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(if route == RouteKind::Relay {
+                        rems(4. / 16.)
+                    } else {
+                        rems(8. / 16.)
+                    })
                     .child(
                         div()
                             .size(rems(24. / 16.))
                             .flex_none()
                             .rounded_md()
-                            .bg(theme::surface_bg(color))
+                            .bg(icon_bg)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -746,11 +946,11 @@ impl NativeRoot {
                                 svg()
                                     .path(route_icon_path(route))
                                     .size(rems(14. / 16.))
-                                    .text_color(color),
+                                    .text_color(icon_color),
                             ),
                     )
                     .child(title)
-                    .child(pill.flex_none().ml_auto()),
+                    .child(top_right),
             )
             .child(bottom);
         div()
@@ -1484,6 +1684,28 @@ impl NativeRoot {
                     _ => listener_error(status, route),
                 };
                 body = body.child(detail.to_owned());
+                if matches!(state, ListenerState::Missing | ListenerState::Disconnected) {
+                    body = body.child(
+                        div()
+                            .id("tailscale-site")
+                            .debug_selector(|| "REMOTE_TAILSCALE_WEBSITE".into())
+                            .self_start()
+                            .text_size(theme::text_meta())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::accent())
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(focus_outline)
+                            .hover(|el| el.underline())
+                            .on_key_down(|event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .on_click(|_, _, cx| cx.open_url(TAILSCALE_WEBSITE_URL))
+                            .child("tailscale.com"),
+                    );
+                }
                 if let ListenerState::Conflict(port) = state {
                     body = body.child(self.listener_menu_action(
                         "listener-retry",
