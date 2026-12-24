@@ -155,11 +155,32 @@ A crew is a trio, a coder, a reviewer and `qa`, for any change that needs live c
 
 An explicit merge request includes GitHub's configured automatic deletion of the merged remote branch and the [post-mission cleanup](#post-mission-cleanup); neither needs a separate confirmation (Jason, 2026-11-09).
 
-A mission runs in its worktree. Before starting it, create the worktree with `runner worktree create <branch>` (or as described under Worktrees) and commit the brief on its branch; then start the mission with `runner mission start --crew <crew> --title <title> --worktree <branch> …` (or `--cwd <repo>/.worktrees/<flattened-branch> …`), not `--project runner`. Every slot's agent and shell then start in the worktree instead of the root checkout, the mission still lands under the runner project because the project is inferred from the directory, and the brief names the same path.
+For a local mission, create the worktree with `runner worktree create <branch>` (or as described under Worktrees) and commit the brief on its branch. Start the mission with `runner mission start --crew <crew> --title <title> --worktree <branch> …` or `--cwd <repo>/.worktrees/<flattened-branch> …`. Omit `--project` for a local launch from the Runner project chat. Every slot starts in the worktree named in the brief.
 
 A program that runs on an umbrella branch, such as #645's `feat/645-runnerd`, creates each mission's worktree from the umbrella instead of `origin/main` and opens the mission's PR against the umbrella. The umbrella follows `main` by merging `main` in between missions and reaches `main` as one PR when the program's gate passes; see the program's plan in `docs/impls/`.
 
 A mission's pull request is a clean history on top of `main` (or of the umbrella, for an umbrella program), shaped as the crew judges best. A single change is usually one commit; split it when the work falls into steps that each stand on their own, such as a refactor and the feature built on it, or a fix and an unrelated cleanup, and make every commit build and pass its tests. The brief is folded into a commit rather than landing as one of its own, and each subject names the change, not the brief. Fixes after the push, from review or CI, are folded into the commit they correct (`git commit --fixup` with an autosquash rebase, or `git commit --amend` for the last commit) rather than added as "address review" commits, and pushed with `git push --force-with-lease`. A branch already merged into `preview` for a [preview nightly](.agents/skills/nightly/SKILL.md#preview-nightly) pushes its `fixup!` commits without the autosquash until just before it lands on `main`.
+
+### Hand off a mission to a paired host
+
+`Run #<issue> on <host> with <crew>` names the destination and confirms the crew for that issue. From outside a mission, use `runner node list` and `runner node show <host> --json` to verify the host, the `runner` project directory and the crew. Check `runner --node <host> mission list --json` for an existing run before launching or retrying.
+
+Commit the spec and brief on the issue branch in the local worktree. Name the destination worktree in the brief. Push the branch with `git push -u origin HEAD` and verify the remote SHA. Run the following from the local worktree with `host`, `crew`, `title` and `brief` set for the mission. Keep the combined goal under 8 KB.
+
+```sh
+branch=$(git branch --show-current) && sha=$(git rev-parse HEAD) &&
+test -n "$branch" && test "$branch" != main && test -s "$brief" &&
+runner --node "$host" mission start --project runner --crew "$crew" --title "$title" \
+  --worktree "$branch" --base origin/main --goal-file - --json <<EOF
+Coder alone prepares the clean $branch worktree. Run git fetch origin $branch and verify origin/$branch equals $sha. Run git merge --ff-only origin/$branch and verify HEAD equals $sha. Set the upstream to origin/$branch. Stop and report any mismatch. Confirm the spec and brief are present and notify the crew before anyone edits.
+
+$(cat "$brief")
+EOF
+```
+
+Runner reads the goal locally and creates or reuses the host worktree. The host resolves the base from its existing Git refs, so the coder fetches the pushed branch. This needs no separate session. Pass `--project runner` for remote launches because `--cwd` alone files the mission in Recents.
+
+Verify the project, branch, member directories, live slot count and `linked_chat` with `runner --node <host> mission show <id> --json`. Give Jason the ID and reporting destination. Remote missions start unlinked and cannot report to the originating local chat. On Runner versions without remote `mission link` ([#1806](https://github.com/yicheng47/runner/issues/1806)), Jason can drag the mission onto the destination chat in the host sidebar. A cross-project drop moves and links it in one step.
 
 ### Post-mission cleanup
 
