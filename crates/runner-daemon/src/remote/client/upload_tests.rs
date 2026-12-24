@@ -1167,11 +1167,44 @@ async fn input_order_ipc_barrier_bracketed_paste_and_normal_input_recovery() {
     assert_eq!(after[0], b"after");
 }
 
+fn watch_terminal_controller(
+    attachment: &mut TerminalAttachment,
+) -> watch::Receiver<runner_core::protocol::terminal::TerminalController> {
+    let (tx, rx) = watch::channel(attachment.snapshot.controller.clone());
+    attachment.frames.install_sink(Box::new(move |frame| {
+        if let Some(runner_core::protocol::terminal::TerminalFrame::Resized {
+            controller, ..
+        }) = frame
+        {
+            tx.send_replace(controller);
+        }
+        true
+    }));
+    rx
+}
+
+async fn wait_terminal_controller(
+    rx: &mut watch::Receiver<runner_core::protocol::terminal::TerminalController>,
+    expected: runner_core::protocol::terminal::TerminalController,
+    label: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        rx.wait_for(|controller| *controller == expected)
+            .await
+            .expect("terminal frame watch must stay open");
+    })
+    .await
+    .expect(label);
+}
+
 #[tokio::test]
 async fn control_takeback_recovery_replacement_rename_wsl_full_queue_cancel_and_resize_resync() {
+    use runner_core::protocol::terminal::TerminalController;
+
     let host = UploadHost::new().await;
     let session = host.start_chat().await;
-    let _term = host.attach_controlled(&session).await;
+    let mut term = host.attach_controlled(&session).await;
+    let mut controller_rx = watch_terminal_controller(&mut term);
     let dir = tempfile::tempdir().unwrap();
 
     // 1. Pause after reservation -> host takes back AND returns control to same channel ->
@@ -1202,11 +1235,23 @@ async fn control_takeback_recovery_replacement_rename_wsl_full_queue_cancel_and_
         .sessions
         .take_back_terminal(&session, 80, 24, 0, 0, &host.core.db)
         .unwrap();
+    wait_terminal_controller(
+        &mut controller_rx,
+        TerminalController::HostDesktop,
+        "client must observe host takeback before reclaiming control",
+    )
+    .await;
     host.fixture
         .client
         .viewport("2".into(), session.clone(), 80, 24, 0, 0, true)
         .await
         .unwrap();
+    wait_terminal_controller(
+        &mut controller_rx,
+        TerminalController::Desktop,
+        "client must observe restored Desktop control before step 2",
+    )
+    .await;
     after_start.release();
 
     let err = tokio::time::timeout(Duration::from_secs(5), upload)
@@ -1265,6 +1310,12 @@ async fn control_takeback_recovery_replacement_rename_wsl_full_queue_cancel_and_
         .sessions
         .take_back_terminal(&session, 80, 24, 0, 0, &host.core.db)
         .unwrap();
+    wait_terminal_controller(
+        &mut controller_rx,
+        TerminalController::HostDesktop,
+        "client must observe host takeback during rename before reclaiming control",
+    )
+    .await;
     host.core
         .sessions
         .browser_resize(
@@ -1280,6 +1331,12 @@ async fn control_takeback_recovery_replacement_rename_wsl_full_queue_cancel_and_
             &host.core.db,
         )
         .unwrap();
+    wait_terminal_controller(
+        &mut controller_rx,
+        TerminalController::Desktop,
+        "client must observe restored Desktop control before step 3",
+    )
+    .await;
     rename_rel_tx.send(()).unwrap();
 
     let err = tokio::time::timeout(Duration::from_secs(5), upload2)
