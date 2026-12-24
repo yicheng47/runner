@@ -17,8 +17,20 @@ impl NativeRoot {
             return;
         }
         let scope = ProjectScope::or_root(self.new_tab_project_id(cx));
+        if self.all_hosts_mode {
+            let collapse_key = self
+                .remote_client
+                .computer_id()
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::surfaces::sidebar::LOCAL_HOST_COLLAPSE_KEY.to_owned());
+            self.sidebar.update(cx, |sidebar, cx| {
+                sidebar.update_app_settings(cx, true, |settings| {
+                    settings.sidebar_collapsed_hosts.remove(&collapse_key)
+                });
+            });
+        }
         self.open_launcher_page(scope, launcher::Step::Start, false, window, cx);
-        self.front_page_sidebar()
+        self.active_host_sidebar()
             .update(cx, |sidebar, cx| sidebar.set_active_project(None, cx));
     }
 

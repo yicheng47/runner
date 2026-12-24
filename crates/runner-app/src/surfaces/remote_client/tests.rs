@@ -68,6 +68,7 @@ pub(crate) struct Fake {
     enrolls: AtomicUsize,
     pub(crate) computers: Mutex<Vec<Computer>>,
     overview: Mutex<Overview>,
+    overviews: Mutex<HashMap<String, Overview>>,
     local_usage: Mutex<runner_core::protocol::usage::UsageSnapshot>,
     overview_calls: AtomicUsize,
     follow_push: AtomicBool,
@@ -97,6 +98,7 @@ pub(crate) struct Fake {
     fail_directory: AtomicBool,
     fail_follow_error: Mutex<Option<String>>,
     fail_overview_error: Mutex<Option<String>>,
+    fail_overview_computers: Mutex<HashSet<String>>,
     overview_gates: Mutex<HashMap<String, mpsc::Receiver<()>>>,
     overview_started: Mutex<Option<mpsc::Sender<String>>>,
     directory_gate: Mutex<Option<mpsc::Receiver<()>>>,
@@ -205,6 +207,13 @@ impl Fake {
         *self.fail_overview_error.lock().unwrap() = error.map(str::to_owned);
     }
 
+    pub(crate) fn set_computer_offline(&self, computer: &str) {
+        self.fail_overview_computers
+            .lock()
+            .unwrap()
+            .insert(computer.to_owned());
+    }
+
     pub(crate) fn queue_result(&self, kind: &str, result: Result<serde_json::Value, ClientError>) {
         self.action_results
             .lock()
@@ -241,6 +250,67 @@ impl Fake {
             "remote/overview",
             serde_json::json!({"computer":computer, "overview":data}),
         );
+    }
+
+    pub(crate) fn set_per_computer_overview(&self, computer: &str, data: Overview) {
+        self.overviews
+            .lock()
+            .unwrap()
+            .insert(computer.to_owned(), data.clone());
+        self.emit(
+            "remote/overview",
+            serde_json::json!({"computer":computer, "overview":data}),
+        );
+    }
+
+    pub(crate) fn follows(&self) -> Vec<(String, bool)> {
+        self.follows.lock().unwrap().clone()
+    }
+
+    pub(crate) fn clear_follows(&self) {
+        self.follows.lock().unwrap().clear();
+    }
+
+    pub(crate) fn clear_action_requests(&self) {
+        self.action_requests.lock().unwrap().clear();
+    }
+
+    pub(crate) fn action_requests_for(&self, computer: &str) -> Vec<serde_json::Value> {
+        self.action_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(host, _)| host == computer)
+            .map(|(_, req)| req.clone())
+            .collect()
+    }
+
+    pub(crate) fn gate_action(&self, kind: &str) -> (mpsc::Sender<()>, mpsc::Receiver<String>) {
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        self.action_gates
+            .lock()
+            .unwrap()
+            .insert(kind.to_owned(), release_rx);
+        *self.action_started.lock().unwrap() = Some(started_tx);
+        (release_tx, started_rx)
+    }
+
+    pub(crate) fn set_computers(&self, computers: Vec<Computer>) {
+        *self.computers.lock().unwrap() = computers;
+    }
+
+    pub(crate) fn set_controller(&self, controller: TerminalController) {
+        *self.controller.lock().unwrap() = controller;
+    }
+
+    fn overview_for(&self, computer: &str) -> Overview {
+        self.overviews
+            .lock()
+            .unwrap()
+            .get(computer)
+            .cloned()
+            .unwrap_or_else(|| self.overview.lock().unwrap().clone())
     }
 
     pub(crate) fn add_computer(&self, computer: Computer) {
@@ -314,7 +384,7 @@ impl Transport for Fake {
                         return Ok(Response::remote_follow(Err(ClientError::msg(err))));
                     }
                     if self.follow_push.load(Ordering::SeqCst) {
-                        self.emit("remote/overview", serde_json::json!({"computer":computer,"overview":self.overview.lock().unwrap().clone()}));
+                        self.emit("remote/overview", serde_json::json!({"computer":computer,"overview":self.overview_for(&computer)}));
                     }
                 }
                 Response::remote_follow(Ok(()))
@@ -324,7 +394,17 @@ impl Transport for Fake {
                 if let Some(err) = self.fail_overview_error.lock().unwrap().clone() {
                     return Ok(Response::remote_overview(Err(ClientError::msg(err))));
                 }
-                let overview = self.overview.lock().unwrap().clone();
+                if self
+                    .fail_overview_computers
+                    .lock()
+                    .unwrap()
+                    .contains(&computer)
+                {
+                    return Ok(Response::remote_overview(Err(ClientError::msg(
+                        "computer is offline",
+                    ))));
+                }
+                let overview = self.overview_for(&computer);
                 let gate = self.overview_gates.lock().unwrap().remove(&computer);
                 if let Some(gate) = gate {
                     if let Some(started) = self.overview_started.lock().unwrap().as_ref() {
@@ -795,6 +875,7 @@ pub(crate) fn fixture(
         enrolls: AtomicUsize::new(0),
         computers: Mutex::new(computers()),
         overview: Mutex::new(overview()),
+        overviews: Mutex::default(),
         overview_calls: AtomicUsize::new(0),
         follow_push: AtomicBool::new(false),
         events: Mutex::default(),
@@ -823,6 +904,7 @@ pub(crate) fn fixture(
         fail_directory: AtomicBool::new(false),
         fail_follow_error: Mutex::default(),
         fail_overview_error: Mutex::default(),
+        fail_overview_computers: Mutex::default(),
         overview_gates: Mutex::default(),
         overview_started: Mutex::default(),
         directory_gate: Mutex::default(),

@@ -970,6 +970,7 @@ impl ChatLauncher {
         let Some(WorktreeCheckout::Git { top, .. }) = &self.checkout else {
             return;
         };
+        self.host_picker = None;
         if let Some(wt) = &mut self.new_worktree {
             wt.base_picker = None;
         }
@@ -1304,6 +1305,7 @@ impl ChatLauncher {
         else {
             return;
         };
+        self.host_picker = None;
         self.checkout_picker = None;
         self.error = None;
         self.error_wsl_hint = false;
@@ -1645,6 +1647,7 @@ impl ChatLauncher {
             cx.notify();
             return;
         }
+        self.host_picker = None;
         self.checkout_picker = None;
         let repo_dir = wt.repo_dir.clone();
         let form_gen = wt.form_gen;

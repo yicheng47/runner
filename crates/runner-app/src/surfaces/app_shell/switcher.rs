@@ -106,14 +106,47 @@ impl NativeRoot {
         {
             return;
         }
-        self.restore_sidebar_focus_for_selection(selection, window, cx);
-        if self.remote_client.is_local() {
-            self.last_local_sidebar_selection = selection;
+        let has_paired = self.has_paired_computers(cx);
+        if selection == SidebarSelection::View(PresetKind::AllHosts)
+            && !self
+                .settings(cx)
+                .sidebar
+                .is_preset_enabled_for(PresetKind::AllHosts, has_paired)
+        {
+            return;
         }
-        self.front_page_sidebar().update(cx, |sidebar, cx| {
-            sidebar.clear_sidebar_drag("change-view", cx);
-            sidebar.select_sidebar_view(selection, cx);
-        });
+        self.restore_sidebar_focus_for_selection(selection, window, cx);
+        match selection {
+            SidebarSelection::View(PresetKind::AllHosts) => {
+                self.all_hosts_mode = true;
+                self.last_local_sidebar_selection = selection;
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.clear_sidebar_drag("change-view", cx);
+                    sidebar.select_sidebar_view(selection, cx);
+                });
+            }
+            SidebarSelection::View(preset) => {
+                self.all_hosts_mode = false;
+                if self.remote_client.is_local() {
+                    self.last_local_sidebar_selection = selection;
+                }
+                self.front_page_sidebar().update(cx, |sidebar, cx| {
+                    sidebar.clear_sidebar_drag("change-view", cx);
+                    sidebar.select_sidebar_view(SidebarSelection::View(preset), cx);
+                });
+            }
+            SidebarSelection::Crews | SidebarSelection::Roles => {
+                if self.remote_client.is_local() || self.all_hosts_mode {
+                    self.last_local_sidebar_selection = selection;
+                }
+                self.front_page_sidebar().update(cx, |sidebar, cx| {
+                    sidebar.clear_sidebar_drag("change-view", cx);
+                    sidebar.select_sidebar_view(selection, cx);
+                });
+            }
+        }
+        self.sync_all_hosts_follows(cx);
+        self.sync_remote_all_hosts_chrome(cx);
         self.ensure_sidebar_team_loaded(selection, cx);
         self.sync_sidebar_shortcut_rows(cx);
         if let Some(workspace) = self.active_mission_workspace() {
@@ -123,29 +156,52 @@ impl NativeRoot {
     }
 
     pub(crate) fn cycle_sidebar_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.front_page_sidebar().update(cx, |sidebar, cx| {
-            sidebar.clear_sidebar_drag("change-view", cx);
-            sidebar.cycle_sidebar_view(cx);
-            sidebar.sidebar_selection(cx)
-        });
-        if self.remote_client.is_local() {
-            self.last_local_sidebar_selection = next;
+        let has_paired = self.has_paired_computers(cx);
+        let enabled = self
+            .settings(cx)
+            .sidebar
+            .enabled_views_for(has_paired)
+            .map(|view| view.preset)
+            .collect::<Vec<_>>();
+        if enabled.is_empty() {
+            return;
         }
-        self.restore_sidebar_focus_for_selection(next, window, cx);
-        self.sync_sidebar_shortcut_rows(cx);
-        if let Some(workspace) = self.active_mission_workspace() {
-            workspace.update(cx, |_, cx| cx.notify());
-        }
-        cx.notify();
-    }
-
-    fn switcher_actions(&self, cx: &App) -> (Vec<PresetKind>, bool, Vec<SwitcherAction>) {
-        let views = self
+        let current_selection = self.front_page_sidebar().read(cx).sidebar_selection(cx);
+        let last_view = self
             .front_page_sidebar()
             .read(cx)
             .settings(cx)
             .sidebar
-            .enabled_views()
+            .last_view;
+        let target = match current_selection {
+            SidebarSelection::Crews | SidebarSelection::Roles => {
+                if enabled.contains(&last_view) {
+                    last_view
+                } else {
+                    enabled[0]
+                }
+            }
+            SidebarSelection::View(current) => {
+                let next = enabled
+                    .iter()
+                    .position(|preset| *preset == current)
+                    .map(|index| enabled[(index + 1) % enabled.len()])
+                    .unwrap_or(enabled[0]);
+                if next == current {
+                    return;
+                }
+                next
+            }
+        };
+        self.select_sidebar_view(SidebarSelection::View(target), window, cx);
+    }
+
+    fn switcher_actions(&self, cx: &App) -> (Vec<PresetKind>, bool, Vec<SwitcherAction>) {
+        let has_paired = self.has_paired_computers(cx);
+        let views = self
+            .settings(cx)
+            .sidebar
+            .enabled_views_for(has_paired)
             .map(|view| view.preset)
             .collect::<Vec<_>>();
         let show_team =

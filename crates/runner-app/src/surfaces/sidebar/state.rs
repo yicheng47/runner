@@ -50,6 +50,8 @@ impl Sidebar {
             drop_marker: None,
             link_drop: None,
             active_drop: None,
+            remote_all_hosts_drop: None,
+            all_hosts_override: false,
             drop_hint: None,
             link_picker: None,
             hovered_row: None,
@@ -67,13 +69,20 @@ impl Sidebar {
         }
     }
 
+    pub(crate) fn set_all_hosts_override(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.all_hosts_override != active {
+            self.all_hosts_override = active;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn settings<'a>(&'a self, cx: &'a App) -> &'a AppSettings {
         self.remote_settings
             .as_ref()
             .unwrap_or(&self.app_store.read(cx).settings)
     }
 
-    pub(super) fn update_app_settings(
+    pub(crate) fn update_app_settings(
         &mut self,
         cx: &mut Context<Self>,
         persist: bool,

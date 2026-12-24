@@ -12,6 +12,13 @@ pub(crate) struct LauncherState {
     entries: HashMap<String, Entity<ChatLauncher>>,
 }
 
+pub(super) struct ReplacedPageState {
+    pub(super) project: Option<String>,
+    pub(super) origin: Option<LauncherOrigin>,
+    pub(super) step: Step,
+    pub(super) goal_draft: String,
+}
+
 impl LauncherState {
     fn cache_key(target: &FrontPageTarget, pane: Option<&PaneKey>) -> String {
         format!("{target:?}:{pane:?}")
@@ -92,25 +99,30 @@ impl LauncherState {
         launcher.read(cx).page_project.clone()
     }
 
-    /// Removes the page launcher a reconnect left behind, whose client is no
-    /// longer valid, and returns the project it was locked to.
-    pub(super) fn take_replaced_page_project(
+    /// Removes the page launcher a reconnect or capability refresh left behind,
+    /// whose client is no longer valid, and returns the page state to carry over.
+    pub(super) fn take_replaced_page_state(
         &mut self,
         target: &FrontPageTarget,
         cx: &App,
-    ) -> Option<String> {
-        let mut project = None;
+    ) -> Option<ReplacedPageState> {
+        let mut state = None;
         self.entries.retain(|_, launcher| {
             let launcher = launcher.read(cx);
             let replaced = launcher.pane.is_none()
                 && &launcher.client.target != target
                 && computer_key(&launcher.client.target) == computer_key(target);
             if replaced {
-                project = launcher.page_project.clone();
+                state = Some(ReplacedPageState {
+                    project: launcher.page_project.clone(),
+                    origin: launcher.origin.clone(),
+                    step: launcher.step.clone(),
+                    goal_draft: launcher.goal.read(cx).text().to_owned(),
+                });
             }
             !replaced
         });
-        project
+        state
     }
 
     /// Forgets the page launcher, which is cached between visits and could hold
@@ -232,7 +244,7 @@ impl LauncherState {
         }
     }
 
-    pub(super) fn snapshot(&self) -> Vec<Entity<ChatLauncher>> {
+    pub(crate) fn snapshot(&self) -> Vec<Entity<ChatLauncher>> {
         self.entries.values().cloned().collect()
     }
 
@@ -403,6 +415,23 @@ impl LauncherState {
         })
     }
 
+    pub(crate) fn host_page_start_pending(
+        &self,
+        host: &crate::surfaces::sidebar::AllHostsKey,
+        cx: &App,
+    ) -> bool {
+        let host_key = match host {
+            crate::surfaces::sidebar::AllHostsKey::Local => "local".to_owned(),
+            crate::surfaces::sidebar::AllHostsKey::Remote(id) => format!("remote:{id}"),
+        };
+        self.entries.values().any(|launcher| {
+            let launcher = launcher.read(cx);
+            launcher.pane.is_none()
+                && launcher.pending.is_some()
+                && computer_key(&launcher.client.target) == host_key
+        })
+    }
+
     pub(in crate::surfaces::start_chat) fn begin_terminal_start(
         &self,
         current_target: &FrontPageTarget,
@@ -498,48 +527,6 @@ impl LauncherState {
             key,
             layout.clone(),
         )
-    }
-
-    /// With no tab or page behind it the launcher is the window's empty state,
-    /// and there is nothing to close it back to. A page with no recorded origin
-    /// is that state after a tab arrived from another window, and closes to it.
-    pub(crate) fn page_closable(
-        &self,
-        target: &FrontPageTarget,
-        page_visible: bool,
-        remote_active: bool,
-        has_tabs: bool,
-        cx: &App,
-    ) -> bool {
-        page_visible
-            && self
-                .page(target)
-                .is_some_and(|launcher| match &launcher.read(cx).origin {
-                    Some(mission::LauncherOrigin::Local {
-                        route: AppRoute::Chat,
-                        ..
-                    }) => has_tabs,
-                    None => !remote_active && has_tabs,
-                    Some(mission::LauncherOrigin::Remote(None)) => false,
-                    Some(_) => true,
-                })
-    }
-
-    pub(crate) fn close_page(
-        &self,
-        target: &FrontPageTarget,
-        page_visible: bool,
-        remote_active: bool,
-        has_tabs: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if !self.page_closable(target, page_visible, remote_active, has_tabs, cx) {
-            return;
-        }
-        if let Some(launcher) = self.page(target).cloned() {
-            launcher.update(cx, |launcher, cx| launcher.leave_page(window, cx));
-        }
     }
 
     pub(super) fn effective_default_page(

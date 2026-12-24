@@ -16,7 +16,9 @@ impl Sidebar {
         let collapsed_links = &settings.sidebar_collapsed_link_groups;
         let collapsed_roles = &settings.sidebar_collapsed_roles;
         let index = self.projection_index(cx);
-        let walk = if view.preset == crate::app_settings::PresetKind::Active {
+        let walk = if view.preset == crate::app_settings::PresetKind::AllHosts {
+            self.all_hosts_shortcut_walk(tabs, &view, cx)
+        } else if view.preset == crate::app_settings::PresetKind::Active {
             let collapsed = &settings.sidebar_collapsed_active_groups;
             let projection =
                 self.resolved_active_projection_for_tabs_with_index(tabs, &view, &index, cx);
@@ -114,6 +116,10 @@ impl Sidebar {
         let Some(target) = activation_target_for_index(&self.numbered_shortcut_rows, index) else {
             return;
         };
+        if self.active_session_preset(cx) == crate::app_settings::PresetKind::AllHosts {
+            self.activate_all_hosts_target(target, window, cx);
+            return;
+        }
         match target {
             SidebarActivationTarget::Tab { tab_id, session_id } => {
                 self.activate_sidebar_session(&tab_id, &session_id, window, cx)
@@ -124,6 +130,10 @@ impl Sidebar {
             } => {
                 self.active_project_id = project_id;
                 self.open_mission(mission_id, window, cx);
+            }
+            SidebarActivationTarget::RemoteTab { .. }
+            | SidebarActivationTarget::RemoteMission { .. } => {
+                self.activate_all_hosts_target(target, window, cx);
             }
         }
     }

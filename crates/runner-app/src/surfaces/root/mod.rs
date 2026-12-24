@@ -302,6 +302,8 @@ pub(crate) struct NativeRoot {
     pub(crate) sidebar_switcher: surfaces::app_shell::SidebarSwitcherState,
     pub(crate) sidebar_team_add_menu: surfaces::app_shell::SidebarTeamAddMenuState,
     pub(crate) last_local_sidebar_selection: crate::app_settings::SidebarSelection,
+    pub(crate) all_hosts_mode: bool,
+    pub(crate) all_hosts_follows: HashMap<String, surfaces::remote_client::model::Follow>,
     pub(crate) titlebar_drag_armed: bool,
     pub(crate) window_state: window_state::WindowState,
     pub(crate) window_state_save_generation: u64,
@@ -373,6 +375,131 @@ impl NativeRoot {
 
     pub(crate) fn settings<'a>(&self, cx: &'a App) -> &'a AppSettings {
         &self.app_store.read(cx).settings
+    }
+
+    pub(crate) fn remote_signed_in(&self, cx: &App) -> bool {
+        let store = self.app_store.read(cx);
+        store.remote_signed_in() || store.remote_clients.read(cx).is_signed_in()
+    }
+
+    pub(crate) fn has_paired_computers(&self, cx: &App) -> bool {
+        self.app_store
+            .read(cx)
+            .remote_clients
+            .read(cx)
+            .has_paired_computers()
+    }
+
+    pub(crate) fn is_all_hosts_sidebar_active(&self, cx: &App) -> bool {
+        !self.closing
+            && self.all_hosts_mode
+            && self.route != AppRoute::Settings
+            && self.sidebar.read(cx).sidebar_selection(cx)
+                == crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::AllHosts,
+                )
+            && self.has_paired_computers(cx)
+            && self
+                .settings(cx)
+                .sidebar
+                .is_preset_enabled_for(crate::app_settings::PresetKind::AllHosts, true)
+    }
+
+    pub(crate) fn sync_all_hosts_follows(&mut self, cx: &mut Context<Self>) {
+        let wants_follows = !self.closing
+            && self.has_paired_computers(cx)
+            && (self.is_all_hosts_sidebar_active(cx)
+                || (self.route == AppRoute::Settings
+                    && self.settings_page.pane
+                        == crate::surfaces::settings::page::SettingsPane::Sidebar
+                    && self.settings_page.sidebar.editing
+                        == crate::app_settings::PresetKind::AllHosts));
+        if !wants_follows {
+            self.all_hosts_follows.clear();
+            return;
+        }
+        let signed_in = self.remote_signed_in(cx);
+        let scope = self
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::AllHosts)
+            .hosts;
+        let clients = self.app_store.read(cx).remote_clients.clone();
+        let desired = clients.read(cx).all_hosts_follow_targets(signed_in, &scope);
+        self.all_hosts_follows.retain(|id, _| desired.contains(id));
+        for id in desired {
+            self.all_hosts_follows
+                .entry(id)
+                .or_insert_with_key(|id| clients.read(cx).follow(id.clone()));
+        }
+    }
+
+    pub(crate) fn reconcile_all_hosts_availability(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clients = self.app_store.read(cx).remote_clients.clone();
+        let has_paired = self.has_paired_computers(cx);
+        let loaded = clients.read(cx).computers_loaded;
+        if has_paired {
+            if !self.all_hosts_mode
+                && self.remote_client.is_local()
+                && self.settings(cx).sidebar.current
+                    == crate::app_settings::SidebarSelection::View(
+                        crate::app_settings::PresetKind::AllHosts,
+                    )
+                && self
+                    .settings(cx)
+                    .sidebar
+                    .is_preset_enabled_for(crate::app_settings::PresetKind::AllHosts, true)
+            {
+                self.all_hosts_mode = true;
+            }
+            return;
+        }
+        let mut changed = false;
+        if self.all_hosts_mode {
+            self.all_hosts_mode = false;
+            changed = true;
+        }
+        if !self.all_hosts_follows.is_empty() {
+            self.all_hosts_follows.clear();
+        }
+        if loaded {
+            let reconciled = self.update_app_settings(cx, true, |settings| {
+                settings.sidebar.reconcile_availability(false)
+            });
+            changed |= reconciled;
+        }
+        if self.settings_page.sidebar.editing == crate::app_settings::PresetKind::AllHosts {
+            self.settings_page.sidebar.editing = crate::app_settings::PresetKind::Projects;
+            self.settings_page.sidebar.close_menus();
+            changed = true;
+        }
+        if changed {
+            self.sync_remote_all_hosts_chrome(cx);
+            self.sync_sidebar_shortcut_rows(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn sync_remote_all_hosts_chrome(&self, cx: &mut Context<Self>) {
+        if let Some(workspace) = self.remote_client.mission_workspace_entity() {
+            let prefix = self
+                .all_hosts_mode
+                .then(|| self.remote_client.active_host_name().map(str::to_owned))
+                .flatten();
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_remote_host_prefix(prefix, cx);
+            });
+        }
+        if let Some(sidebar) = self.remote_client.sidebar() {
+            let override_on = self.all_hosts_mode;
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_all_hosts_override(override_on, cx);
+            });
+        }
     }
 
     pub(crate) fn refresh_sessions(&self, cx: &mut Context<Self>) {

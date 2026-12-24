@@ -653,7 +653,7 @@ impl Sidebar {
                             .upgrade()
                             .and_then(|shell| {
                                 let shell = shell.read(cx);
-                                let layout = if shell.remote_client.is_active() {
+                                let layout = if self.front_page.is_remote() {
                                     shell.remote_client.tab_layout(node_id)
                                 } else {
                                     shell
@@ -674,9 +674,17 @@ impl Sidebar {
                 self.begin_sidebar_rename(target, value, placeholder, window, cx);
             }
             SidebarMenuAction::ForkChat(session_id) => {
+                let is_local_sidebar = !self.front_page.is_remote();
                 if let Some(shell) = self.shell.upgrade() {
                     window.defer(cx, move |window, cx| {
                         shell.update(cx, |shell, shell_cx| {
+                            if is_local_sidebar && shell.remote_client.is_active() {
+                                shell.return_to_this_computer_inner(
+                                    shell.all_hosts_mode,
+                                    window,
+                                    shell_cx,
+                                );
+                            }
                             shell.fork_chat(&session_id, window, shell_cx)
                         });
                     });
@@ -686,9 +694,17 @@ impl Sidebar {
                 tab_id,
                 session_ids,
             } => {
+                let is_local_sidebar = !self.front_page.is_remote();
                 if let Some(shell) = self.shell.upgrade() {
                     window.defer(cx, move |window, cx| {
                         shell.update(cx, |shell, shell_cx| {
+                            if is_local_sidebar && shell.remote_client.is_active() {
+                                shell.return_to_this_computer_inner(
+                                    shell.all_hosts_mode,
+                                    window,
+                                    shell_cx,
+                                );
+                            }
                             shell.request_archive_all(
                                 Some(&tab_id),
                                 session_ids,
@@ -701,9 +717,17 @@ impl Sidebar {
                 }
             }
             SidebarMenuAction::CloseTerminalTab { tab_id, session_id } => {
+                let is_local_sidebar = !self.front_page.is_remote();
                 if let Some(shell) = self.shell.upgrade() {
                     window.defer(cx, move |window, cx| {
                         shell.update(cx, |shell, shell_cx| {
+                            if is_local_sidebar && shell.remote_client.is_active() {
+                                shell.return_to_this_computer_inner(
+                                    shell.all_hosts_mode,
+                                    window,
+                                    shell_cx,
+                                );
+                            }
                             shell.request_close_terminal_tab(&tab_id, &session_id, window, shell_cx)
                         });
                     });
@@ -735,6 +759,9 @@ impl Sidebar {
                 {
                     window.defer(cx, move |window, cx| {
                         shell.update(cx, |root, cx| {
+                            if root.remote_client.is_active() {
+                                root.return_to_this_computer_inner(root.all_hosts_mode, window, cx);
+                            }
                             root.request_archive_mission(mission_id, window, cx)
                         });
                     });
@@ -812,6 +839,116 @@ impl Sidebar {
                         }
                     });
                 }
+            }
+            SidebarMenuAction::AllHostsNewTab(host_key) => {
+                let collapse_key = host_key.collapse_key();
+                self.update_app_settings(cx, true, |settings| {
+                    settings.sidebar_collapsed_hosts.remove(&collapse_key)
+                });
+                if let Some(shell) = self.shell.upgrade() {
+                    window.defer(cx, move |window, cx| {
+                        shell.update(cx, |root, cx| {
+                            root.open_new_tab_for_all_hosts(host_key, window, cx);
+                        });
+                    });
+                }
+            }
+            SidebarMenuAction::AllHostsSwitchWindow(computer_id) => {
+                let computer = self
+                    .app_store
+                    .read(cx)
+                    .remote_clients
+                    .read(cx)
+                    .computers
+                    .iter()
+                    .find(|c| c.id == computer_id)
+                    .cloned();
+                if let (Some(shell), Some(computer)) = (self.shell.upgrade(), computer) {
+                    window.defer(cx, move |window, cx| {
+                        shell.update(cx, |root, cx| {
+                            root.choose_computer(computer, false, window, cx);
+                        });
+                    });
+                }
+            }
+            SidebarMenuAction::AllHostsOpenNewWindow(computer_id) => {
+                let computer = self
+                    .app_store
+                    .read(cx)
+                    .remote_clients
+                    .read(cx)
+                    .computers
+                    .iter()
+                    .find(|c| c.id == computer_id)
+                    .cloned();
+                if let (Some(shell), Some(computer)) = (self.shell.upgrade(), computer) {
+                    window.defer(cx, move |window, cx| {
+                        shell.update(cx, |root, cx| {
+                            root.choose_computer(computer, true, window, cx);
+                        });
+                    });
+                }
+            }
+            SidebarMenuAction::AllHostsRoutesSettings(computer_id) => {
+                if let Some(shell) = self.shell.upgrade() {
+                    window.defer(cx, move |window, cx| {
+                        shell.update(cx, |root, cx| {
+                            root.open_computer_route_settings(&computer_id, None, window, cx);
+                        });
+                    });
+                }
+            }
+            SidebarMenuAction::AllHostsHideHost(computer_id) => {
+                let store = self.app_store.read(cx);
+                let eligible_ids: Vec<String> = store
+                    .remote_clients
+                    .read(cx)
+                    .all_hosts_sidebar_computers()
+                    .into_iter()
+                    .map(|c| c.id.clone())
+                    .collect();
+                self.update_app_settings(cx, true, |settings| {
+                    let Some(view) = settings
+                        .sidebar
+                        .view_mut(crate::app_settings::PresetKind::AllHosts)
+                    else {
+                        return false;
+                    };
+                    view.hosts.exclude_host(&computer_id, &eligible_ids)
+                });
+                if let Some(shell) = self.shell.upgrade() {
+                    cx.defer(move |cx| {
+                        shell.update(cx, |root, cx| {
+                            root.sync_all_hosts_follows(cx);
+                            root.sync_sidebar_shortcut_rows(cx);
+                            cx.notify();
+                        });
+                    });
+                }
+                cx.notify();
+            }
+            SidebarMenuAction::AllHostsSwitchLocalView(preset) => {
+                if let Some(shell) = self.shell.upgrade() {
+                    window.defer(cx, move |window, cx| {
+                        shell.update(cx, |root, cx| {
+                            root.switch_local_view_from_all_hosts(preset, window, cx);
+                        });
+                    });
+                }
+            }
+            SidebarMenuAction::AllHostsToggleRemotePin {
+                computer_id,
+                node,
+                pinned,
+            } => {
+                if let Some(shell) = self.shell.upgrade() {
+                    shell.update(cx, |root, cx| {
+                        root.toggle_remote_pin_from_all_hosts(computer_id, node, pinned, cx);
+                    });
+                }
+            }
+            SidebarMenuAction::AllHostsOpenRemoteRow { target, .. } => {
+                self.activate_all_hosts_target(target, window, cx);
             }
         }
     }

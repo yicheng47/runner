@@ -160,16 +160,30 @@ impl Sidebar {
             })
             .collect()
     }
+    pub(crate) fn has_paired_computers(&self, cx: &App) -> bool {
+        if self.front_page.is_remote() {
+            return false;
+        }
+        let store = self.app_store.read(cx);
+        store.remote_clients.read(cx).has_paired_computers()
+    }
+
     pub(crate) fn sidebar_selection(&self, cx: &App) -> crate::app_settings::SidebarSelection {
-        self.settings(cx).sidebar.current
+        self.settings(cx)
+            .sidebar
+            .effective_selection(self.has_paired_computers(cx))
     }
 
     pub(crate) fn active_session_preset(&self, cx: &App) -> crate::app_settings::PresetKind {
-        self.settings(cx).sidebar.active_session_preset()
+        self.settings(cx)
+            .sidebar
+            .active_session_preset_for(self.has_paired_computers(cx))
     }
 
     pub(crate) fn active_session_view(&self, cx: &App) -> crate::app_settings::SidebarView {
-        self.settings(cx).sidebar.active_session_view()
+        self.settings(cx)
+            .sidebar
+            .active_session_view_for(self.has_paired_computers(cx))
     }
 
     pub(crate) fn select_sidebar_view(
@@ -177,12 +191,25 @@ impl Sidebar {
         selection: crate::app_settings::SidebarSelection,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.update_app_settings(cx, true, |settings| settings.sidebar.select(selection))
+        let has_paired = self.has_paired_computers(cx);
+        self.update_app_settings(cx, true, |settings| {
+            settings.sidebar.select_for(selection, has_paired)
+        })
     }
 
+    #[cfg(test)]
     pub(crate) fn cycle_sidebar_view(&mut self, cx: &mut Context<Self>) -> bool {
-        self.update_app_settings(cx, true, |settings| settings.sidebar.cycle_session_view())
+        let has_paired = self.has_paired_computers(cx);
+        self.update_app_settings(cx, true, |settings| {
+            settings.sidebar.cycle_session_view_for(has_paired)
+        })
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_tab_index_by_node(&self) -> &HashMap<String, u8> {
+        &self.tab_index_by_node
+    }
+
     pub(super) fn remote_computer_id(&self) -> Option<&str> {
         match &self.front_page.target {
             crate::surfaces::front_page::FrontPageTarget::Remote { computer, .. } => {
@@ -531,6 +558,14 @@ impl Sidebar {
             SidebarMenuAction::StopMission(_) => self.front_page.supports(&["stopMission"]),
             SidebarMenuAction::ResumeMission(_) => self.front_page.supports(&["resumeMission"]),
             SidebarMenuAction::DeleteProject(_) => self.front_page.supports(&["deleteProject"]),
+            SidebarMenuAction::AllHostsNewTab(_)
+            | SidebarMenuAction::AllHostsSwitchWindow(_)
+            | SidebarMenuAction::AllHostsOpenNewWindow(_)
+            | SidebarMenuAction::AllHostsRoutesSettings(_)
+            | SidebarMenuAction::AllHostsHideHost(_)
+            | SidebarMenuAction::AllHostsSwitchLocalView(_)
+            | SidebarMenuAction::AllHostsToggleRemotePin { .. }
+            | SidebarMenuAction::AllHostsOpenRemoteRow { .. } => true,
         }
     }
 }

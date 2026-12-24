@@ -100,9 +100,15 @@ impl NativeRoot {
         persist: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.route != AppRoute::Settings && self.remote_client.is_active() {
+        if self.route != AppRoute::Settings
+            && self.remote_client.is_active()
+            && !self.all_hosts_mode
+        {
             self.remote_client.set_sidebar_collapsed(collapsed, cx);
             return;
+        }
+        if self.remote_client.is_active() && self.all_hosts_mode {
+            self.remote_client.set_sidebar_collapsed(collapsed, cx);
         }
 
         let changed = self.sidebar_collapsed != collapsed;
@@ -167,6 +173,7 @@ impl NativeRoot {
 
     pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let return_drawer_shell = self.settings_return_remote_drawer_shell.take();
+        self.settings_page.sidebar.close_menus();
         self.dismiss_remote_dialog(cx);
         if self.shortcut_recording_active() {
             self.finish_shortcut_recording(window, cx);
@@ -177,6 +184,7 @@ impl NativeRoot {
                 AppRoute::Settings => AppRoute::Chat,
                 route => route,
             };
+            self.sync_all_hosts_follows(cx);
             if self.launcher_is_empty_state() {
                 let target = self.front_page_client(cx).target;
                 self.launchers.reset_page(&target, cx);
@@ -237,6 +245,7 @@ impl NativeRoot {
                 cx.notify();
             }
         }
+        self.sync_all_hosts_follows(cx);
     }
 
     pub(crate) fn leave_archived_mission(
@@ -318,7 +327,18 @@ impl NativeRoot {
         if self.route == AppRoute::Settings {
             return;
         }
+        let was_all_hosts = self.all_hosts_mode;
         self.cycle_sidebar_view(window, cx);
+        if was_all_hosts && !self.all_hosts_mode && self.sidebar_collapsed {
+            self.sidebar_collapsed = false;
+            self.update_app_settings(cx, true, |settings| {
+                if !settings.sidebar_collapsed {
+                    return false;
+                }
+                settings.sidebar_collapsed = false;
+                true
+            });
+        }
         self.set_sidebar_collapsed(false, true, cx);
         self.sidebar_preview.dismiss();
         cx.notify();
@@ -575,12 +595,12 @@ impl NativeRoot {
         if !self.front_page_client(cx).supports(&["pin"]) {
             return None;
         }
-        self.front_page_sidebar()
+        self.active_host_sidebar()
             .read(cx)
             .tab_pinned_for_layout(layout, cx)
     }
 
-    pub(super) fn pin_tab(
+    pub(crate) fn pin_tab(
         &mut self,
         _: &crate::PinTab,
         window: &mut Window,
@@ -601,7 +621,7 @@ impl NativeRoot {
         let Some(tab_id) = self.front_page_layout().map(|layout| layout.id.clone()) else {
             return;
         };
-        let sidebar = self.front_page_sidebar();
+        let sidebar = self.active_host_sidebar();
         window.defer(cx, move |window, cx| {
             sidebar.update(cx, |sidebar, sidebar_cx| {
                 sidebar.toggle_tab_pin(tab_id, pinned, window, sidebar_cx);

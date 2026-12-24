@@ -1,8 +1,12 @@
 use super::*;
-use crate::app_settings::{PresetKind, SidebarView, StatusFlags};
+use crate::app_settings::{HostScope, PresetKind, SidebarView, StatusFlags};
+use crate::surfaces::remote_client::model::{Connection, LinkQuality};
+use crate::surfaces::sidebar::all_hosts::{
+    classify_remote_host, local_host_label_and_icon, HostAvailability,
+};
 use crate::surfaces::sidebar::{
-    AttentionState, SidebarPreviewData, SidebarPreviewMission, SidebarPreviewRoleGroup,
-    SidebarPreviewRow,
+    AttentionState, SidebarPreviewData, SidebarPreviewHostSection, SidebarPreviewMission,
+    SidebarPreviewRoleGroup, SidebarPreviewRow,
 };
 use gpui::{Bounds, DragMoveEvent, MouseButton};
 use runner_app::ui::menu::popup_layer;
@@ -19,21 +23,23 @@ pub(crate) struct SidebarSettingsState {
     pub(crate) status_menu_open: bool,
     pub(crate) status_menu_anchor: Option<Bounds<Pixels>>,
     pub(crate) status_menu_focus: FocusHandle,
+    pub(crate) hosts_menu_open: bool,
+    pub(crate) hosts_menu_anchor: Option<Bounds<Pixels>>,
+    pub(crate) hosts_menu_focus: FocusHandle,
 }
 
 impl SidebarSettingsState {
     pub(crate) fn new(editing: PresetKind, cx: &mut Context<NativeRoot>) -> Self {
         Self {
-            editing: if editing.is_phase_1a() {
-                editing
-            } else {
-                PresetKind::Projects
-            },
+            editing,
             dragged: None,
             drop_target: None,
             status_menu_open: false,
             status_menu_anchor: None,
             status_menu_focus: cx.focus_handle(),
+            hosts_menu_open: false,
+            hosts_menu_anchor: None,
+            hosts_menu_focus: cx.focus_handle(),
         }
     }
 
@@ -43,6 +49,14 @@ impl SidebarSettingsState {
 
     pub(crate) fn close_status_menu(&mut self) -> bool {
         std::mem::replace(&mut self.status_menu_open, false)
+    }
+
+    pub(crate) fn close_hosts_menu(&mut self) -> bool {
+        std::mem::replace(&mut self.hosts_menu_open, false)
+    }
+
+    pub(crate) fn close_menus(&mut self) -> bool {
+        self.close_status_menu() | self.close_hosts_menu()
     }
 }
 
@@ -104,7 +118,11 @@ pub(crate) fn format_statuses_label(statuses: StatusFlags) -> String {
     }
 }
 
-pub(crate) fn view_summary_text(view: &SidebarView) -> String {
+pub(crate) fn view_summary_text_for(
+    view: &SidebarView,
+    online_hosts_count: usize,
+    included_hosts_count: usize,
+) -> String {
     if !view.enabled {
         return crate::i18n::text("sidebar_settings.hidden").to_owned();
     }
@@ -129,7 +147,33 @@ pub(crate) fn view_summary_text(view: &SidebarView) -> String {
             format_statuses_label(view.statuses),
             crate::i18n::text("sidebar_settings.group_type")
         ),
-        PresetKind::AllHosts => format!("{pinned} · {}", format_statuses_label(view.statuses)),
+        PresetKind::AllHosts => {
+            let scope =
+                format_hosts_scope_label(&view.hosts, online_hosts_count, included_hosts_count);
+            let mut parts = vec![scope];
+            if view.pinned_section {
+                parts.push(crate::i18n::text("sidebar_settings.pinned_on_top").to_owned());
+            }
+            parts.push(format_statuses_label(view.statuses));
+            parts.push(crate::i18n::text("sidebar_settings.group_host").to_owned());
+            parts.join(" · ")
+        }
+    }
+}
+
+pub(crate) fn format_hosts_scope_label(
+    scope: &HostScope,
+    online_hosts_count: usize,
+    included_hosts_count: usize,
+) -> String {
+    match scope {
+        HostScope::AllConnected => crate::i18n::tf(
+            "sidebar_settings.hosts_all_connected",
+            &[("count", online_hosts_count.to_string())],
+        ),
+        HostScope::Specific(_) => {
+            crate::i18n::tn("sidebar_settings.hosts_count", included_hosts_count)
+        }
     }
 }
 
@@ -171,6 +215,7 @@ fn sample_item(id: &str, title: &str, icon: ChatIcon) -> SamplePreviewItem {
             icon,
             live: false,
             pinned: false,
+            host_tag: None,
             attention: AttentionState::None,
             missions: Vec::new(),
         },
@@ -372,7 +417,7 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
                 recents,
             }
         }
-        PresetKind::Active | PresetKind::AllHosts => {
+        PresetKind::Active => {
             let sessions = items
                 .iter()
                 .filter(|i| {
@@ -397,6 +442,76 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
                 roles: role_groups,
                 sessions,
                 missions,
+            }
+        }
+        PresetKind::AllHosts => {
+            let (local_name, local_icon) = local_host_label_and_icon();
+            let mut local_rows = Vec::new();
+            let mut remote_rows = Vec::new();
+            let mut remote_pinned = Vec::new();
+            for item in &items {
+                if item.row.id == "sample-frontman"
+                    || item.row.id == "sample-epub"
+                    || item.row.id == "sample-release"
+                {
+                    if !pinned_ids.contains(item.row.id.as_str())
+                        && item.matches_status(view.statuses)
+                    {
+                        local_rows.push(item.row.clone());
+                    }
+                } else if item.row.id == "sample-windows" || item.row.id == "sample-nextest" {
+                    let mut row = item.row.clone();
+                    if view.pinned_section && item.row.id == "sample-windows" {
+                        row.pinned = true;
+                        row.host_tag = Some("Win PC".into());
+                        remote_pinned.push(row);
+                    } else if item.matches_status(view.statuses) {
+                        remote_rows.push(row);
+                    }
+                }
+            }
+            let mut pinned_all = pinned_rows;
+            pinned_all.extend(remote_pinned);
+            SidebarPreviewData::AllHosts {
+                pinned: pinned_all,
+                online_hosts: vec![
+                    SidebarPreviewHostSection {
+                        key: crate::surfaces::sidebar::LOCAL_HOST_COLLAPSE_KEY.into(),
+                        name: local_name,
+                        icon: local_icon,
+                        status_label: None,
+                        is_offline: false,
+                        quality: LinkQuality::Good,
+                        rows: local_rows,
+                    },
+                    SidebarPreviewHostSection {
+                        key: "sample-win-pc".into(),
+                        name: "Win PC".into(),
+                        icon: "monitor.svg",
+                        status_label: None,
+                        is_offline: false,
+                        quality: LinkQuality::Good,
+                        rows: remote_rows,
+                    },
+                    SidebarPreviewHostSection {
+                        key: "sample-mac-studio".into(),
+                        name: "Mac Studio".into(),
+                        icon: "monitor.svg",
+                        status_label: None,
+                        is_offline: false,
+                        quality: LinkQuality::Good,
+                        rows: Vec::new(),
+                    },
+                ],
+                unavailable_hosts: vec![SidebarPreviewHostSection {
+                    key: "sample-linux-dev".into(),
+                    name: "Linux Dev".into(),
+                    icon: "server.svg",
+                    status_label: Some(crate::i18n::text("client.offline").to_owned()),
+                    is_offline: true,
+                    quality: LinkQuality::Good,
+                    rows: Vec::new(),
+                }],
             }
         }
     }
@@ -426,12 +541,30 @@ impl NativeRoot {
         }
     }
 
-    fn editing_sidebar_preset(&self) -> PresetKind {
-        if self.settings_page.sidebar.editing.is_phase_1a() {
+    fn editing_sidebar_preset(&self, cx: &App) -> PresetKind {
+        let has_paired = self.has_paired_computers(cx);
+        if self.settings_page.sidebar.editing.available(has_paired) {
             self.settings_page.sidebar.editing
         } else {
             PresetKind::Projects
         }
+    }
+
+    fn all_hosts_settings_counts(&self, scope: &HostScope, cx: &App) -> (usize, usize) {
+        let signed_in = self.remote_signed_in(cx);
+        let clients = self.app_store.read(cx).remote_clients.read(cx);
+        let mut online_hosts = 1usize; // This Mac / local computer
+        let mut included_hosts = 1usize;
+        for computer in clients.all_hosts_sidebar_computers() {
+            let online = classify_remote_host(computer, clients, signed_in).is_online();
+            if online {
+                online_hosts += 1;
+            }
+            if scope.includes(&computer.id) {
+                included_hosts += 1;
+            }
+        }
+        (online_hosts, included_hosts)
     }
 
     fn sidebar_view_drop_index(
@@ -444,10 +577,11 @@ impl NativeRoot {
         if hovered == dragged {
             return None;
         }
+        let has_paired = self.has_paired_computers(cx);
         let order = self
             .settings(cx)
             .sidebar
-            .phase_1a_views()
+            .available_views(has_paired)
             .map(|view| view.preset)
             .collect::<Vec<_>>();
         let from_index = order.iter().position(|preset| *preset == dragged)?;
@@ -470,8 +604,11 @@ impl NativeRoot {
             cx.notify();
             return;
         };
+        let has_paired = self.has_paired_computers(cx);
         self.update_app_settings(cx, true, |settings| {
-            settings.sidebar.move_view(dragged, target_index)
+            settings
+                .sidebar
+                .move_view_for(dragged, target_index, has_paired)
         });
         cx.notify();
     }
@@ -481,11 +618,18 @@ impl NativeRoot {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let has_paired = self.has_paired_computers(cx);
         let sidebar = self.settings(cx).sidebar.clone();
-        let views = sidebar.phase_1a_views().cloned().collect::<Vec<_>>();
-        let enabled_count = sidebar.enabled_count();
-        let editing_preset = self.editing_sidebar_preset();
+        let views = sidebar
+            .available_views(has_paired)
+            .cloned()
+            .collect::<Vec<_>>();
+        let enabled_count = sidebar.enabled_count_for(has_paired);
+        let editing_preset = self.editing_sidebar_preset(cx);
         let mut editing_view = sidebar.view(editing_preset);
+        let all_hosts_view = sidebar.view(PresetKind::AllHosts);
+        let (all_hosts_online_count, all_hosts_included_count) =
+            self.all_hosts_settings_counts(&all_hosts_view.hosts, cx);
         let drag_hint = self.sidebar_drag_hint_text(cx);
         if !cx.has_active_drag() {
             self.settings_page.sidebar.clear_drag();
@@ -525,9 +669,11 @@ impl NativeRoot {
                         .disabled(!can_disable)
                         .on_change(move |next, _, cx| {
                             toggle_root.update(cx, |this, cx| {
+                                let has_paired = this.has_paired_computers(cx);
                                 if this.update_app_settings(cx, true, |s| {
-                                    s.sidebar.set_enabled(preset, next)
+                                    s.sidebar.set_enabled_for(preset, next, has_paired)
                                 }) {
+                                    this.sync_all_hosts_follows(cx);
                                     cx.notify();
                                 }
                             });
@@ -556,14 +702,15 @@ impl NativeRoot {
                     .when(is_after, |r| r.border_b_2().border_color(theme::accent()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_page.sidebar.editing = preset;
-                        this.settings_page.sidebar.close_status_menu();
+                        this.settings_page.sidebar.close_menus();
+                        this.sync_all_hosts_follows(cx);
                         cx.notify();
                     }))
                     .on_drag(drag, move |drag: &SidebarViewDrag, _, _, cx| {
                         drag_root.update(cx, |this, cx| {
                             this.settings_page.sidebar.dragged = Some(drag.preset);
                             this.settings_page.sidebar.drop_target = None;
-                            this.settings_page.sidebar.close_status_menu();
+                            this.settings_page.sidebar.close_menus();
                             cx.notify();
                         });
                         cx.new(|_| drag.clone())
@@ -653,7 +800,11 @@ impl NativeRoot {
                                     .text_size(theme::text_ui())
                                     .text_color(theme::faint())
                                     .truncate()
-                                    .child(view_summary_text(&view)),
+                                    .child(view_summary_text_for(
+                                        &view,
+                                        all_hosts_online_count,
+                                        all_hosts_included_count,
+                                    )),
                             ),
                     )
                     .child(toggle)
@@ -663,7 +814,8 @@ impl NativeRoot {
 
         let pinned_subtitle = crate::i18n::text(match editing_preset {
             PresetKind::Projects => "sidebar_settings.pinned_projects_desc",
-            PresetKind::Active | PresetKind::AllHosts => "sidebar_settings.pinned_active_desc",
+            PresetKind::Active => "sidebar_settings.pinned_active_desc",
+            PresetKind::AllHosts => "sidebar_settings.pinned_all_hosts_desc",
         });
         let mut section_toggle =
             |id: &'static str, selector: &'static str, field: fn(&mut SidebarView) -> &mut bool| {
@@ -729,6 +881,7 @@ impl NativeRoot {
             .text_color(theme::text())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
+                this.settings_page.sidebar.close_hosts_menu();
                 if !this.settings_page.sidebar.close_status_menu() {
                     this.settings_page.sidebar.status_menu_open = true;
                     this.settings_page
@@ -764,8 +917,82 @@ impl NativeRoot {
                 .inset_0(),
             );
 
+        let hosts_trigger = (editing_preset == PresetKind::AllHosts).then(|| {
+            let hosts_open = self.settings_page.sidebar.hosts_menu_open;
+            let hosts_anchor_root = cx.entity();
+            div()
+                .id("settings-sidebar-hosts-trigger")
+                .debug_selector(|| "SETTINGS_SIDEBAR_HOSTS_TRIGGER".into())
+                .relative()
+                .min_w(px(156. * self.settings(cx).app_zoom))
+                .h(rems(30. / 16.))
+                .px(rems(10. / 16.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(if hosts_open {
+                    theme::accent()
+                } else {
+                    theme::border_strong()
+                })
+                .bg(theme::bg())
+                .cursor_pointer()
+                .hover(|b| b.bg(theme::chrome_hover()))
+                .text_size(theme::text_ui())
+                .text_color(theme::text())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.settings_page.sidebar.close_status_menu();
+                    if !this.settings_page.sidebar.close_hosts_menu() {
+                        this.settings_page.sidebar.hosts_menu_open = true;
+                        this.settings_page
+                            .sidebar
+                            .hosts_menu_focus
+                            .focus(window, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(format_hosts_scope_label(
+                            &editing_view.hosts,
+                            all_hosts_online_count,
+                            all_hosts_included_count,
+                        )),
+                )
+                .child(
+                    svg()
+                        .path("chevron-down.svg")
+                        .size(rems(12. / 16.))
+                        .flex_none()
+                        .text_color(theme::muted()),
+                )
+                .child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, _, cx| {
+                            hosts_anchor_root.update(cx, |this, _| {
+                                this.settings_page.sidebar.hosts_menu_anchor = Some(bounds);
+                            });
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+        });
+
         let status_popup =
             self.render_sidebar_status_popup(editing_preset, &editing_view, window, cx);
+        let hosts_popup = (editing_preset == PresetKind::AllHosts)
+            .then(|| {
+                self.render_sidebar_hosts_popup(&editing_view, all_hosts_online_count, window, cx)
+            })
+            .flatten();
 
         div()
             .flex()
@@ -858,6 +1085,7 @@ impl NativeRoot {
                                         if this.update_app_settings(cx, true, |s| {
                                             s.sidebar.reset_view_defaults(editing_preset)
                                         }) {
+                                            this.sync_all_hosts_follows(cx);
                                             cx.notify();
                                         }
                                     }))
@@ -865,12 +1093,25 @@ impl NativeRoot {
                             ),
                     )
                     .child({
-                        let mut rows = vec![SettingsRow::new(
-                            crate::i18n::text("sidebar_settings.pinned_section"),
-                            pinned_toggle,
-                        )
-                        .subtitle(pinned_subtitle)
-                        .into_any_element()];
+                        let mut rows = Vec::new();
+                        if let Some(hosts_trigger) = hosts_trigger {
+                            rows.push(
+                                SettingsRow::new(
+                                    crate::i18n::text("sidebar_settings.hosts"),
+                                    hosts_trigger,
+                                )
+                                .subtitle(crate::i18n::text("sidebar_settings.hosts_desc"))
+                                .into_any_element(),
+                            );
+                        }
+                        rows.push(
+                            SettingsRow::new(
+                                crate::i18n::text("sidebar_settings.pinned_section"),
+                                pinned_toggle,
+                            )
+                            .subtitle(pinned_subtitle)
+                            .into_any_element(),
+                        );
                         if let Some(roles_toggle) = roles_toggle {
                             rows.push(
                                 SettingsRow::new(
@@ -893,7 +1134,276 @@ impl NativeRoot {
                     }),
             )
             .children(status_popup)
+            .children(hosts_popup)
             .into_any_element()
+    }
+
+    fn render_sidebar_hosts_popup(
+        &self,
+        editing_view: &SidebarView,
+        online_hosts_count: usize,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.settings_page.sidebar.hosts_menu_open {
+            return None;
+        }
+        let anchor = self.settings_page.sidebar.hosts_menu_anchor?;
+        let zoom = self.settings(cx).app_zoom;
+        let signed_in = self.remote_signed_in(cx);
+        let clients = self.app_store.read(cx).remote_clients.read(cx);
+        let settings_computers = clients.all_hosts_settings_computers();
+        let eligible_ids: Vec<String> = clients
+            .all_hosts_sidebar_computers()
+            .into_iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let all_connected = matches!(editing_view.hosts, HostScope::AllConnected);
+        let (local_name, _) = local_host_label_and_icon();
+
+        let checkbox = |checked: bool, disabled: bool| {
+            div()
+                .size(rems(14. / 16.))
+                .flex_none()
+                .rounded(px(3.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(if checked && !disabled {
+                    theme::accent()
+                } else {
+                    theme::border_strong()
+                })
+                .bg(if checked && !disabled {
+                    theme::accent()
+                } else if checked {
+                    theme::with_alpha(theme::accent(), 0.45)
+                } else {
+                    theme::bg()
+                })
+                .children(checked.then(|| {
+                    svg()
+                        .path("check.svg")
+                        .size(rems(10. / 16.))
+                        .text_color(theme::accent_ink())
+                }))
+        };
+
+        let host_rows = settings_computers
+            .into_iter()
+            .map(|computer| {
+                let id = computer.id.clone();
+                let name = computer.name.clone();
+                let turned_off = computer.is_turned_off()
+                    || clients.connection(&computer.id) == Connection::TurnedOff;
+                if turned_off {
+                    return div()
+                        .id(SharedString::from(format!(
+                            "settings-sidebar-host-off-{id}"
+                        )))
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("SETTINGS_SIDEBAR_HOST_TURNED_OFF:{id}")
+                        })
+                        .w_full()
+                        .px(rems(8. / 16.))
+                        .py(rems(6. / 16.))
+                        .flex()
+                        .items_center()
+                        .gap(rems(8. / 16.))
+                        .opacity(0.55)
+                        .text_size(theme::text_ui())
+                        .text_color(theme::faint())
+                        .child(checkbox(false, true))
+                        .child(div().min_w(px(0.)).flex_1().truncate().child(name))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(theme::text_caption())
+                                .text_color(theme::faint())
+                                .child(crate::i18n::text("sidebar_settings.turned_off_hidden")),
+                        )
+                        .into_any_element();
+                }
+                let checked = editing_view.hosts.includes(&id);
+                let avail = classify_remote_host(computer, clients, signed_in);
+                let detail = match avail {
+                    HostAvailability::Online(_) => {
+                        let route = clients.active_route(&id).or(computer.active_route);
+                        let latency = clients
+                            .latency(&id)
+                            .or_else(|| computer.active_rtt_ms.map(u64::from));
+                        match (route, latency) {
+                            (Some(route), Some(ms)) => crate::i18n::tf(
+                                "sidebar_settings.host_route_latency",
+                                &[
+                                    (
+                                        "route",
+                                        crate::surfaces::remote_client::short_route_text(route)
+                                            .to_owned(),
+                                    ),
+                                    ("ms", ms.to_string()),
+                                ],
+                            ),
+                            (Some(route), None) => {
+                                crate::surfaces::remote_client::short_route_text(route).to_owned()
+                            }
+                            (None, _) => crate::i18n::text("client.online").to_owned(),
+                        }
+                    }
+                    HostAvailability::Unavailable(state) => state.label().to_owned(),
+                };
+                let toggle_id = id.clone();
+                let eligible = eligible_ids.clone();
+                div()
+                    .id(SharedString::from(format!("settings-sidebar-host-{id}")))
+                    .debug_selector(move || format!("SETTINGS_SIDEBAR_HOST_OPT:{id}"))
+                    .w_full()
+                    .px(rems(8. / 16.))
+                    .py(rems(6. / 16.))
+                    .flex()
+                    .items_center()
+                    .gap(rems(8. / 16.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|r| r.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                    .text_size(theme::text_ui())
+                    .text_color(if checked {
+                        theme::text()
+                    } else {
+                        theme::muted()
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.update_app_settings(cx, true, |s| {
+                            let Some(v) = s.sidebar.view_mut(PresetKind::AllHosts) else {
+                                return false;
+                            };
+                            v.hosts.toggle_host(&toggle_id, &eligible)
+                        }) {
+                            this.sync_all_hosts_follows(cx);
+                            this.sync_sidebar_shortcut_rows(cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(checkbox(checked, false))
+                    .child(div().min_w(px(0.)).flex_1().truncate().child(name))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(theme::text_caption())
+                            .text_color(theme::faint())
+                            .child(detail),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+
+        let menu = div()
+            .id("settings-sidebar-hosts-menu")
+            .debug_selector(|| "SETTINGS_SIDEBAR_HOSTS_MENU".into())
+            .track_focus(&self.settings_page.sidebar.hosts_menu_focus)
+            .w_full()
+            .p(rems(6. / 16.))
+            .flex()
+            .flex_col()
+            .gap(rems(2. / 16.))
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border_strong())
+            .bg(theme::panel())
+            .when(!theme::is_glass(), |menu| menu.shadow_lg())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.settings_page.sidebar.close_hosts_menu();
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .id("settings-sidebar-hosts-all")
+                    .debug_selector(|| "SETTINGS_SIDEBAR_HOSTS_ALL".into())
+                    .w_full()
+                    .px(rems(8. / 16.))
+                    .py(rems(6. / 16.))
+                    .flex()
+                    .items_center()
+                    .gap(rems(8. / 16.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|r| r.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                    .text_size(theme::text_ui())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.update_app_settings(cx, true, |s| {
+                            let Some(v) = s.sidebar.view_mut(PresetKind::AllHosts) else {
+                                return false;
+                            };
+                            let next = if matches!(v.hosts, HostScope::AllConnected) {
+                                HostScope::Specific(Vec::new())
+                            } else {
+                                HostScope::AllConnected
+                            };
+                            if v.hosts == next {
+                                return false;
+                            }
+                            v.hosts = next;
+                            true
+                        }) {
+                            this.sync_all_hosts_follows(cx);
+                            this.sync_sidebar_shortcut_rows(cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(checkbox(all_connected, false))
+                    .child(crate::i18n::tf(
+                        "sidebar_settings.hosts_all_connected_online",
+                        &[("count", online_hosts_count.to_string())],
+                    )),
+            )
+            .child(div().my(rems(4. / 16.)).h(px(1.)).bg(theme::border()))
+            .child(
+                div()
+                    .id("settings-sidebar-hosts-local")
+                    .debug_selector(|| "SETTINGS_SIDEBAR_HOSTS_LOCAL".into())
+                    .w_full()
+                    .px(rems(8. / 16.))
+                    .py(rems(6. / 16.))
+                    .flex()
+                    .items_center()
+                    .gap(rems(8. / 16.))
+                    .text_size(theme::text_ui())
+                    .text_color(theme::muted())
+                    .child(checkbox(true, true))
+                    .child(div().min_w(px(0.)).flex_1().truncate().child(local_name))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(theme::text_caption())
+                            .text_color(theme::faint())
+                            .child(crate::i18n::text("sidebar_settings.hosts_always_included")),
+                    ),
+            )
+            .children(host_rows);
+
+        let owner = cx.entity();
+        Some(popup_layer(
+            anchor,
+            window,
+            px(270. * zoom),
+            menu.into_any_element(),
+            Rc::new(move |_, cx| {
+                owner.update(cx, |this, cx| {
+                    this.settings_page.sidebar.close_hosts_menu();
+                    cx.notify();
+                });
+            }),
+        ))
     }
 
     fn render_sidebar_status_popup(
@@ -1050,7 +1560,7 @@ impl NativeRoot {
 
     pub(super) fn render_sidebar_live_preview(&self, cx: &App) -> AnyElement {
         let zoom = self.settings(cx).app_zoom;
-        let editing_preset = self.editing_sidebar_preset();
+        let editing_preset = self.editing_sidebar_preset(cx);
         let view = self.settings(cx).sidebar.view(editing_preset);
         let data = self
             .sidebar
@@ -1415,6 +1925,23 @@ fn render_preview_item(item: &SidebarPreviewRow, show_subtitle: bool) -> AnyElem
                         }),
                 ),
         )
+        .children(item.host_tag.as_ref().map(|tag| {
+            let tag_id = item.id.clone();
+            div()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(move || format!("SETTINGS_PREVIEW_HOST_TAG:{tag_id}"))
+                })
+                .flex_none()
+                .max_w(rems(56. / 16.))
+                .px(rems(4. / 16.))
+                .py(rems(1. / 16.))
+                .rounded(rems(3. / 16.))
+                .bg(theme::raised())
+                .truncate()
+                .text_size(theme::text_caption())
+                .text_color(theme::faint())
+                .child(tag.clone())
+        }))
         .children(render_preview_attention(item.attention));
     if item.missions.is_empty() {
         return row.into_any_element();
@@ -1710,6 +2237,198 @@ fn render_preview_data(data: &SidebarPreviewData) -> AnyElement {
                     true,
                     true,
                 ))
+                .into_any_element()
+        }
+        SidebarPreviewData::AllHosts {
+            pinned,
+            online_hosts,
+            unavailable_hosts,
+        } => {
+            let all_idle =
+                pinned.is_empty() && online_hosts.iter().all(|host| host.rows.is_empty());
+            let online_count = online_hosts.len();
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(6. / 16.))
+                .children(render_preview_pinned_section(pinned, true))
+                .children(online_hosts.iter().map(|host| {
+                    let key = host.key.clone();
+                    let dot_color = match host.quality {
+                        LinkQuality::Good => theme::accent(),
+                        LinkQuality::Slow => theme::warning(),
+                        LinkQuality::Poor => theme::danger(),
+                    };
+                    let count = host.rows.len();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(2. / 16.))
+                        .child(
+                            div()
+                                .when(cfg!(test), |el| {
+                                    el.debug_selector(move || {
+                                        format!("SETTINGS_PREVIEW_HOST:{key}")
+                                    })
+                                })
+                                .px(rems(4. / 16.))
+                                .py(rems(2. / 16.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(rems(4. / 16.))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(4. / 16.))
+                                        .child(
+                                            svg()
+                                                .path(host.icon)
+                                                .size(rems(11. / 16.))
+                                                .flex_none()
+                                                .text_color(theme::muted()),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .flex_shrink(1.)
+                                                .truncate()
+                                                .text_size(theme::text_meta())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text())
+                                                .child(host.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .when(cfg!(test), |el| {
+                                                    let key = host.key.clone();
+                                                    el.debug_selector(move || {
+                                                        format!("SETTINGS_PREVIEW_HOST_DOT:{key}")
+                                                    })
+                                                })
+                                                .flex_none()
+                                                .size(rems(5.5 / 16.))
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(theme::text_meta())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::faint())
+                                                .child(count.to_string()),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path(if count == 0 {
+                                                    "chevron-right.svg"
+                                                } else {
+                                                    "chevron-down.svg"
+                                                })
+                                                .size(rems(9. / 16.))
+                                                .flex_none()
+                                                .text_color(theme::faint()),
+                                        ),
+                                ),
+                        )
+                        .children(
+                            host.rows
+                                .iter()
+                                .take(3)
+                                .map(|item| render_preview_item(item, true)),
+                        )
+                }))
+                .when(!unavailable_hosts.is_empty(), |el| {
+                    el.child(div().my(rems(2. / 16.)).h(px(1.)).bg(theme::border()))
+                        .children(unavailable_hosts.iter().map(|host| {
+                            let key = host.key.clone();
+                            div()
+                                .when(cfg!(test), |el| {
+                                    el.debug_selector(move || {
+                                        format!("SETTINGS_PREVIEW_HOST_OFFLINE:{key}")
+                                    })
+                                })
+                                .px(rems(4. / 16.))
+                                .py(rems(2. / 16.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(rems(4. / 16.))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(4. / 16.))
+                                        .child(
+                                            svg()
+                                                .path(host.icon)
+                                                .size(rems(11. / 16.))
+                                                .flex_none()
+                                                .text_color(theme::faint()),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .flex_shrink(1.)
+                                                .truncate()
+                                                .text_size(theme::text_meta())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::faint())
+                                                .child(host.name.clone()),
+                                        )
+                                        .when(host.is_offline, |el| {
+                                            let key = host.key.clone();
+                                            el.child(
+                                                div()
+                                                    .when(cfg!(test), |el| {
+                                                        el.debug_selector(move || {
+                                                            format!(
+                                                                "SETTINGS_PREVIEW_HOST_DOT:{key}"
+                                                            )
+                                                        })
+                                                    })
+                                                    .flex_none()
+                                                    .size(rems(5.5 / 16.))
+                                                    .rounded_full()
+                                                    .bg(theme::faint()),
+                                            )
+                                        })
+                                        .child(
+                                            svg()
+                                                .path("chevron-right.svg")
+                                                .size(rems(9. / 16.))
+                                                .flex_none()
+                                                .text_color(theme::faint()),
+                                        ),
+                                )
+                                .children(host.status_label.as_ref().map(|label| {
+                                    div()
+                                        .flex_none()
+                                        .text_size(theme::text_caption())
+                                        .text_color(theme::faint())
+                                        .child(label.clone())
+                                }))
+                        }))
+                })
+                .when(all_idle, |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .px(rems(6. / 16.))
+                            .py(rems(6. / 16.))
+                            .text_center()
+                            .text_size(theme::text_caption())
+                            .text_color(theme::faint())
+                            .child(crate::i18n::tn("all_hosts.all_idle", online_count)),
+                    )
+                })
                 .into_any_element()
         }
         SidebarPreviewData::Projects {

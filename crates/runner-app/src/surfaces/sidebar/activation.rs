@@ -4,8 +4,21 @@ use crate::*;
 
 impl NativeRoot {
     pub(crate) fn reveal_started_scope(&mut self, scope: &ProjectScope, cx: &mut Context<Self>) {
+        if self.all_hosts_mode {
+            let collapse_key = self
+                .remote_client
+                .computer_id()
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::surfaces::sidebar::LOCAL_HOST_COLLAPSE_KEY.to_owned());
+            self.sidebar.update(cx, |sidebar, cx| {
+                sidebar.update_app_settings(cx, true, |settings| {
+                    settings.sidebar_collapsed_hosts.remove(&collapse_key)
+                });
+                cx.notify();
+            });
+        }
         let project = scope.project_id().map(str::to_owned);
-        self.front_page_sidebar().update(cx, |sidebar, cx| {
+        self.active_host_sidebar().update(cx, |sidebar, cx| {
             sidebar.update_app_settings(cx, true, |settings| {
                 if let Some(project) = project {
                     settings.sidebar_projects_open = true;
@@ -146,6 +159,13 @@ impl NativeRoot {
     }
 
     pub(crate) fn sync_sidebar_shortcut_rows(&mut self, cx: &mut Context<Self>) {
+        if self.all_hosts_mode {
+            let tabs = &self.tabs;
+            self.sidebar.update(cx, |sidebar, sidebar_cx| {
+                sidebar.refresh_shortcut_rows(tabs, sidebar_cx)
+            });
+            return;
+        }
         if let Some(sidebar) = self.remote_client.sidebar() {
             sidebar.update(cx, |sidebar, cx| {
                 sidebar.refresh_shortcut_rows(&TabSet::default(), cx)
@@ -192,9 +212,10 @@ impl NativeRoot {
 
     pub(crate) fn sync_active_project_from_active_tab(&mut self, cx: &mut Context<Self>) {
         let active_project_id = self.active_tab_project_id(cx);
-        self.front_page_sidebar().update(cx, |sidebar, sidebar_cx| {
-            sidebar.set_active_project(active_project_id, sidebar_cx)
-        });
+        self.active_host_sidebar()
+            .update(cx, |sidebar, sidebar_cx| {
+                sidebar.set_active_project(active_project_id, sidebar_cx)
+            });
     }
 
     /// The project the active tab sits under, which every pane and drawer
@@ -212,18 +233,21 @@ impl NativeRoot {
     }
 
     pub(crate) fn active_project_id(&self, cx: &App) -> Option<String> {
-        self.front_page_sidebar().read(cx).active_project_id.clone()
+        self.active_host_sidebar()
+            .read(cx)
+            .active_project_id
+            .clone()
     }
 
     pub(crate) fn sidebar_archiving_session(&self, session_id: &str, cx: &App) -> bool {
-        self.front_page_sidebar()
+        self.active_host_sidebar()
             .read(cx)
             .archiving_sessions
             .contains(session_id)
     }
 
     pub(crate) fn sidebar_archiving_mission(&self, mission_id: &str, cx: &App) -> bool {
-        self.front_page_sidebar()
+        self.active_host_sidebar()
             .read(cx)
             .archiving_missions
             .contains(mission_id)
@@ -246,7 +270,7 @@ impl NativeRoot {
         });
     }
 
-    pub(super) fn activate_sidebar_session(
+    pub(crate) fn activate_sidebar_session(
         &mut self,
         tab_id: &str,
         session_id: &str,

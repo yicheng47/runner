@@ -13,7 +13,10 @@ pub(crate) enum LauncherOrigin {
         route: AppRoute,
         tab: Option<String>,
     },
-    Remote(Option<RemoteItem>),
+    Remote {
+        computer_id: Option<String>,
+        item: Option<RemoteItem>,
+    },
 }
 
 #[derive(Clone)]
@@ -374,7 +377,9 @@ impl ChatLauncher {
     ) -> AnyElement {
         div()
             .debug_selector(move || id.to_uppercase())
-            .flex_none()
+            .min_w(px(0.))
+            .max_w_full()
+            .flex_shrink(1.)
             .h(rems(22. / 16.))
             .pl(rems(6. / 16.))
             .pr(rems(4. / 16.))
@@ -385,9 +390,12 @@ impl ChatLauncher {
             .border_1()
             .border_color(theme::border_strong())
             .bg(theme::raised())
-            .child(leading)
+            .child(div().flex_none().flex().items_center().child(leading))
             .child(
                 div()
+                    .min_w(px(0.))
+                    .flex_shrink(1.)
+                    .truncate()
                     .text_size(theme::text_ui())
                     .text_color(theme::text())
                     .child(label),
@@ -395,6 +403,7 @@ impl ChatLauncher {
             .child(
                 div()
                     .id(id)
+                    .flex_none()
                     .cursor_pointer()
                     .child(
                         svg()
@@ -465,6 +474,7 @@ impl ChatLauncher {
             || crate::i18n::text("launcher.empty_mission").to_owned(),
             |crew| crew.name.clone(),
         );
+        let host_chip = self.render_host_chip(window, cx);
         let focused = self.goal.read(cx).focus_handle().is_focused(window);
         div()
             .debug_selector(|| "LAUNCHER_GOAL".into())
@@ -493,24 +503,35 @@ impl ChatLauncher {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.))
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(rems(8. / 16.))
-                    .child(self.chip(
-                        "launcher-crew-chip",
-                        leading,
-                        label,
-                        |this, window, cx| this.open_step(Step::Crews, window, cx),
-                        cx,
-                    ))
-                    .child(div().flex_1())
                     .child(
                         div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .child(self.chip(
+                                "launcher-crew-chip",
+                                leading,
+                                label,
+                                |this, window, cx| this.open_step(Step::Crews, window, cx),
+                                cx,
+                            )),
+                    )
+                    .child(match host_chip {
+                        Some(chip) => chip,
+                        None => div()
                             .flex_none()
                             .text_size(theme::text_meta())
                             .text_color(theme::faint())
-                            .child(crate::i18n::text("launcher.goal_note")),
-                    ),
+                            .child(crate::i18n::text("launcher.goal_note"))
+                            .into_any_element(),
+                    }),
             )
             .child(self.goal.clone())
             .into_any_element()
@@ -574,6 +595,15 @@ impl ChatLauncher {
             });
         }
         let starting = self.pending.is_some();
+        let goal_hint = if self.shows_host_picker(cx) {
+            format!(
+                "{SHIFT_ENTER} {} · {}",
+                crate::i18n::text("launcher.new_line"),
+                crate::i18n::text("launcher.goal_shared_hint")
+            )
+        } else {
+            format!("{SHIFT_ENTER} {}", crate::i18n::text("launcher.new_line"))
+        };
         let launcher = cx.entity();
         body.push(
             div()
@@ -582,13 +612,11 @@ impl ChatLauncher {
                 .gap_2()
                 .child(
                     div()
+                        .debug_selector(|| "LAUNCHER_GOAL_HINT".into())
                         .flex_1()
                         .text_size(theme::text_meta())
                         .text_color(theme::faint())
-                        .child(format!(
-                            "{SHIFT_ENTER} {}",
-                            crate::i18n::text("launcher.new_line")
-                        )),
+                        .child(goal_hint),
                 )
                 .child(
                     Button::new(
@@ -692,6 +720,42 @@ impl NativeRoot {
         }
     }
 
+    fn leave_local_launcher_fallback(
+        &mut self,
+        tab: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = tab
+            .filter(|tab| self.tabs.tabs().iter().any(|layout| &layout.id == tab))
+            .or_else(|| self.recently_viewed_tab_id(cx))
+        {
+            self.tabs.activate(&tab);
+        } else {
+            let target = self.front_page_client(cx).target;
+            self.launchers.reset_page(&target, cx);
+        }
+        self.set_route(AppRoute::Chat, cx);
+        self.sync_active_project_from_active_tab(cx);
+        if let Err(error) = self.ensure_active_tab_attached(window, cx) {
+            self.show_chat_error(error.to_string(), cx);
+        }
+        self.mark_active_tab_viewed(window, cx);
+        self.focus_active_terminal(window, cx);
+    }
+
+    fn leave_remote_launcher_fallback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(fallback) = self.remote_client.fallback_remote_item(cx) {
+            self.select_remote_item(fallback, cx);
+        } else if self.all_hosts_mode {
+            self.return_to_this_computer_inner(true, window, cx);
+            self.leave_local_launcher_fallback(None, window, cx);
+        } else {
+            self.remote_client.clear_remote_launcher();
+            self.sync_remote_state(cx);
+        }
+    }
+
     pub(crate) fn leave_launcher_page(
         &mut self,
         origin: Option<LauncherOrigin>,
@@ -714,30 +778,88 @@ impl NativeRoot {
                 route: AppRoute::Chat,
                 tab,
             } => {
-                if let Some(tab) = tab
-                    .filter(|tab| self.tabs.tabs().iter().any(|layout| &layout.id == tab))
-                    .or_else(|| self.recently_viewed_tab_id(cx))
-                {
-                    self.tabs.activate(&tab);
-                } else {
-                    let target = self.front_page_client(cx).target;
-                    self.launchers.reset_page(&target, cx);
+                if self.remote_client.is_active() {
+                    if !self.all_hosts_mode {
+                        self.leave_remote_launcher_fallback(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    self.return_to_this_computer_inner(true, window, cx);
                 }
-                self.set_route(AppRoute::Chat, cx);
-                self.sync_active_project_from_active_tab(cx);
-                if let Err(error) = self.ensure_active_tab_attached(window, cx) {
-                    self.show_chat_error(error.to_string(), cx);
-                }
-                self.mark_active_tab_viewed(window, cx);
-                self.focus_active_terminal(window, cx);
+                self.leave_local_launcher_fallback(tab, window, cx);
             }
             LauncherOrigin::Local {
                 route: AppRoute::Settings,
                 ..
-            } => self.enter_settings_route(None, window, cx),
-            LauncherOrigin::Local { route, .. } => self.open_page_route(route, window, cx),
-            LauncherOrigin::Remote(Some(item)) => self.select_remote_item(item, cx),
-            LauncherOrigin::Remote(None) => {}
+            } => {
+                if self.remote_client.is_active() {
+                    if !self.all_hosts_mode {
+                        self.leave_remote_launcher_fallback(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    self.return_to_this_computer_inner(true, window, cx);
+                }
+                self.enter_settings_route(None, window, cx);
+            }
+            LauncherOrigin::Local { route, .. } => {
+                if self.remote_client.is_active() {
+                    if !self.all_hosts_mode {
+                        self.leave_remote_launcher_fallback(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    self.return_to_this_computer_inner(true, window, cx);
+                }
+                self.open_page_route(route, window, cx);
+            }
+            LauncherOrigin::Remote {
+                computer_id,
+                item: Some(item),
+            } => {
+                let matches_active_remote = self.remote_client.is_active()
+                    && computer_id
+                        .as_deref()
+                        .is_none_or(|id| self.remote_client.computer_id() == Some(id));
+                if matches_active_remote {
+                    self.select_remote_item(item, cx);
+                } else if self.all_hosts_mode {
+                    if let Some(computer) = computer_id.as_deref().and_then(|id| {
+                        self.app_store
+                            .read(cx)
+                            .remote_clients
+                            .read(cx)
+                            .computers
+                            .iter()
+                            .find(|c| c.id == id && c.paired && !c.is_turned_off())
+                            .cloned()
+                    }) {
+                        self.visit_computer_inner(computer, Some(item.clone()), true, window, cx);
+                        self.select_remote_item(item, cx);
+                    } else if self.remote_client.is_active() {
+                        self.leave_remote_launcher_fallback(window, cx);
+                    } else {
+                        self.leave_local_launcher_fallback(None, window, cx);
+                    }
+                } else if self.remote_client.is_active() {
+                    self.leave_remote_launcher_fallback(window, cx);
+                } else {
+                    self.leave_local_launcher_fallback(None, window, cx);
+                }
+            }
+            LauncherOrigin::Remote {
+                computer_id,
+                item: None,
+            } => {
+                if self.remote_client.is_local() {
+                    self.leave_local_launcher_fallback(None, window, cx);
+                } else if computer_id
+                    .as_deref()
+                    .is_some_and(|id| self.remote_client.computer_id() != Some(id))
+                {
+                    self.leave_remote_launcher_fallback(window, cx);
+                }
+            }
         }
         cx.notify();
     }

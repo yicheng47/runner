@@ -18,6 +18,7 @@ use runner_core::protocol::Runtime;
 use std::cell::Cell;
 use std::rc::Rc;
 
+mod host;
 mod mission;
 mod state;
 mod worktree;
@@ -109,6 +110,7 @@ struct UpdateRetry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LauncherStop {
     PrimaryField,
+    Host,
     Project,
     Checkout,
     Change,
@@ -118,8 +120,9 @@ pub(super) enum LauncherStop {
 }
 
 impl LauncherStop {
-    const ORDER: [Self; 7] = [
+    const ORDER: [Self; 8] = [
         Self::PrimaryField,
+        Self::Host,
         Self::Project,
         Self::Checkout,
         Self::Change,
@@ -200,6 +203,9 @@ pub(crate) struct ChatLauncher {
     error: Option<String>,
     error_wsl_hint: bool,
     folder_picker: Option<Entity<FolderPicker>>,
+    host_focus: FocusHandle,
+    host_anchor: Rc<Cell<Bounds<Pixels>>>,
+    host_picker: Option<host::LauncherHostPicker>,
     checkout_focus: FocusHandle,
     change_focus: FocusHandle,
     checkout: Option<WorktreeCheckout>,
@@ -214,6 +220,10 @@ pub(crate) struct ChatLauncher {
     base_picker_gen: u64,
     #[cfg(test)]
     worktree_test_gates: worktree::WorktreeTestGates,
+    #[cfg(test)]
+    catalog_test_gates: std::collections::VecDeque<crate::test_support::StagedReplyGate>,
+    #[cfg(test)]
+    launch_test_gates: std::collections::VecDeque<crate::test_support::StagedReplyGate>,
     step: Step,
     crews: Vec<CrewEntry>,
     goal: Entity<TextField>,
@@ -498,7 +508,8 @@ impl ChatLauncher {
     }
 
     fn any_picker_open(&self, cx: &App) -> bool {
-        self.project.select().read(cx).is_open()
+        (self.host_picker.is_some() && self.shows_host_picker(cx))
+            || self.project.select().read(cx).is_open()
             || self.checkout_picker.is_some()
             || self
                 .new_worktree
@@ -517,6 +528,10 @@ impl ChatLauncher {
                 .sample_prompt
                 .as_ref()
                 .is_some_and(|field| field.read(cx).is_composing())
+            || self
+                .host_picker
+                .as_ref()
+                .is_some_and(|picker| picker.is_search_composing(cx))
             || self.project.select().read(cx).is_search_composing(cx)
             || self
                 .checkout_picker
@@ -535,6 +550,9 @@ impl ChatLauncher {
         let mut stops = vec![LauncherStop::PrimaryField];
         if !self.default_page {
             return stops;
+        }
+        if self.shows_host_picker(cx) {
+            stops.push(LauncherStop::Host);
         }
         if !self.project.select().read(cx).is_disabled() {
             stops.push(LauncherStop::Project);
@@ -558,6 +576,7 @@ impl ChatLauncher {
     fn focus_handle_for_stop(&self, stop: LauncherStop, cx: &App) -> Option<FocusHandle> {
         match stop {
             LauncherStop::PrimaryField => Some(self.field().read(cx).focus_handle()),
+            LauncherStop::Host => Some(self.host_focus.clone()),
             LauncherStop::Project => Some(self.project.select().read(cx).focus_handle()),
             LauncherStop::Checkout => Some(self.checkout_focus.clone()),
             LauncherStop::Change => Some(self.change_focus.clone()),
@@ -576,6 +595,8 @@ impl ChatLauncher {
     pub(super) fn current_focus_stop(&self, window: &Window, cx: &App) -> Option<LauncherStop> {
         if self.field().read(cx).focus_handle().is_focused(window) {
             Some(LauncherStop::PrimaryField)
+        } else if self.host_focus.is_focused(window) {
+            Some(LauncherStop::Host)
         } else if self
             .project
             .select()
@@ -615,7 +636,8 @@ impl ChatLauncher {
         matches!(
             self.current_focus_stop(window, cx),
             Some(
-                LauncherStop::Project
+                LauncherStop::Host
+                    | LauncherStop::Project
                     | LauncherStop::Checkout
                     | LauncherStop::Change
                     | LauncherStop::Base
@@ -630,7 +652,7 @@ impl ChatLauncher {
         }
         let has_new_worktree = self.new_worktree.is_some();
         match stop {
-            LauncherStop::PrimaryField => Some(1),
+            LauncherStop::PrimaryField | LauncherStop::Host => Some(1),
             LauncherStop::Project | LauncherStop::Checkout | LauncherStop::Change => Some(2),
             LauncherStop::Branch | LauncherStop::Base => has_new_worktree.then_some(3),
             LauncherStop::SamplePrompt => (self.step == Step::Start
@@ -684,6 +706,15 @@ impl ChatLauncher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.host_picker.take().is_some() {
+            let from = if self.shows_host_picker(cx) {
+                LauncherStop::Host
+            } else {
+                LauncherStop::PrimaryField
+            };
+            self.advance_focus_from(from, backwards, window, cx);
+            return true;
+        }
         if self.project.select().read(cx).is_open() {
             self.project
                 .select()
@@ -905,6 +936,34 @@ impl ChatLauncher {
         let app_data_dir = root.app_store.read(cx).app_data_dir.clone();
         let (recent_revision, recents) = load_recents(&app_data_dir);
         let revisions = root.app_store.read(cx).revisions;
+        let mut subscriptions = vec![subscription];
+        if remote || default_page {
+            let remote_clients = root.app_store.read(cx).remote_clients.clone();
+            subscriptions.push(cx.observe_in(
+                &remote_clients,
+                window,
+                |this, clients, window, cx| {
+                    if this.client.is_remote() {
+                        this.sync_remote_launcher_readiness(&clients, window, cx);
+                    }
+                    this.sync_host_picker_visibility(window, cx);
+                    if this
+                        .root
+                        .upgrade()
+                        .is_some_and(|root| root.read(cx).is_all_hosts_sidebar_active(cx))
+                    {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        if default_page {
+            let app_store = root.app_store.clone();
+            subscriptions.push(cx.observe_in(&app_store, window, |this, _, window, cx| {
+                this.sync_host_picker_visibility(window, cx);
+                cx.notify();
+            }));
+        }
         let mut this = Self {
             update_retry: None,
             root: root_entity,
@@ -946,6 +1005,9 @@ impl ChatLauncher {
             error,
             error_wsl_hint: false,
             folder_picker: None,
+            host_focus: cx.focus_handle().tab_stop(true),
+            host_anchor: Rc::new(Cell::new(Bounds::default())),
+            host_picker: None,
             checkout_focus: cx.focus_handle().tab_stop(true),
             change_focus: cx.focus_handle().tab_stop(true),
             checkout: None,
@@ -960,6 +1022,10 @@ impl ChatLauncher {
             base_picker_gen: 0,
             #[cfg(test)]
             worktree_test_gates: Default::default(),
+            #[cfg(test)]
+            catalog_test_gates: Default::default(),
+            #[cfg(test)]
+            launch_test_gates: Default::default(),
             step: Step::Start,
             crews,
             goal,
@@ -968,7 +1034,7 @@ impl ChatLauncher {
             sample_prompt: None,
             sample_prompt_auto: None,
             store: root.app_store.clone(),
-            subscriptions: vec![subscription],
+            subscriptions,
         };
         if remote {
             this.load_host(root.remote_client.computer().cloned(), window, cx);
@@ -1051,6 +1117,70 @@ impl ChatLauncher {
     }
 
     #[cfg(test)]
+    pub(crate) fn goal_text_for_test(&self, cx: &App) -> String {
+        self.goal.read(cx).text().to_owned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn crews_loaded_for_test(&self) -> bool {
+        !self.loading && !self.crews.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_new_worktree_for_test(&self) -> bool {
+        self.new_worktree.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_chip_focused_for_test(&self, window: &Window) -> bool {
+        self.host_focus.is_focused(window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn primary_field_focused_for_test(&self, window: &Window, cx: &App) -> bool {
+        self.field().read(cx).focus_handle().is_focused(window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_filter_focused_for_test(&self, window: &Window, cx: &App) -> bool {
+        self.host_picker
+            .as_ref()
+            .and_then(|picker| picker.filter_field.as_ref())
+            .is_some_and(|field| field.read(cx).focus_handle().is_focused(window))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_start_for_test(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_catalog_gate_for_test(&mut self) -> crate::test_support::StagedReplyHandle {
+        let (gate, handle) = crate::test_support::StagedReplyGate::pair();
+        self.catalog_test_gates.push_back(gate);
+        handle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_launch_gate_for_test(&mut self) -> crate::test_support::StagedReplyHandle {
+        let (gate, handle) = crate::test_support::StagedReplyGate::pair();
+        self.launch_test_gates.push_back(gate);
+        handle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_host_catalog_for_test(
+        &mut self,
+        computer: Option<runner_core::remote::Computer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog_loaded = false;
+        self.catalog_requested = false;
+        self.fetch_host_catalog(computer, window, cx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_update_retry_for_test(&mut self, runtime: Runtime, cx: &mut Context<Self>) {
         self.update_retry = Some(UpdateRetry {
             runtime,
@@ -1090,6 +1220,61 @@ impl ChatLauncher {
         self.fetch_host_catalog(computer, window, cx);
     }
 
+    fn sync_remote_launcher_readiness(
+        &mut self,
+        clients: &Entity<crate::surfaces::remote_client::model::ClientState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.client.is_remote() {
+            return;
+        }
+        let Some(computer_id) = self.client.target.computer_id().map(str::to_owned) else {
+            return;
+        };
+        let state = clients.read(cx);
+        let connection = state.connection(&computer_id);
+        let computer = state
+            .computers
+            .iter()
+            .find(|c| c.id == computer_id)
+            .cloned();
+        if connection != crate::surfaces::remote_client::Connection::Connected {
+            self.loading = false;
+            self.error = Some(
+                crate::i18n::text(
+                    if connection == crate::surfaces::remote_client::Connection::Reconnecting {
+                        "client.reconnecting_banner"
+                    } else {
+                        "client.offline"
+                    },
+                )
+                .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        if !self.client.valid() {
+            // Do not mutate `self.client` in place across generations; let `NativeRoot`
+            // re-render and replace this stale launcher via `take_replaced_page_project`.
+            if let Some(root) = self.root.upgrade() {
+                root.update(cx, |_, cx| cx.notify());
+            }
+            return;
+        }
+        if self.client.discovery_failed() {
+            self.loading = false;
+            self.error = Some(crate::i18n::text("launcher.unavailable").to_owned());
+            cx.notify();
+            return;
+        }
+        if !self.catalog_requested && self.client.features_discovered() {
+            self.error = None;
+            self.enforce_step_support(Some(window), cx);
+            self.fetch_host_catalog(computer, window, cx);
+        }
+    }
+
     fn fetch_host_catalog(
         &mut self,
         computer: Option<runner_core::remote::Computer>,
@@ -1097,10 +1282,56 @@ impl ChatLauncher {
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
-        if !client.supports(&["catalog"]) {
+        if let Some(computer_id) = client.target.computer_id() {
+            let connection = self
+                .store
+                .read(cx)
+                .remote_clients
+                .read(cx)
+                .connection(computer_id);
+            if connection != crate::surfaces::remote_client::Connection::Connected {
+                self.loading = false;
+                self.error = Some(
+                    crate::i18n::text(
+                        if connection == crate::surfaces::remote_client::Connection::Reconnecting {
+                            "client.reconnecting_banner"
+                        } else {
+                            "client.offline"
+                        },
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+                return;
+            }
+        }
+        if !client.valid() {
             self.loading = false;
+            self.error = Some(crate::i18n::text("client.reconnecting_banner").to_owned());
+            cx.notify();
             return;
         }
+        if client.discovery_failed() {
+            self.loading = false;
+            self.error = Some(crate::i18n::text("launcher.unavailable").to_owned());
+            cx.notify();
+            return;
+        }
+        if !client.features_discovered() {
+            // Capability discovery is still in flight; keep loading until remote_clients notifies.
+            self.loading = true;
+            self.error = None;
+            cx.notify();
+            return;
+        }
+        if !client.supports(&["catalog", "startChat"]) {
+            self.loading = false;
+            self.error = Some(crate::i18n::text("launcher.unavailable").to_owned());
+            cx.notify();
+            return;
+        }
+        self.enforce_step_support(Some(window), cx);
+        self.error = None;
         self.catalog_requested = true;
         self.catalog_gen = self.catalog_gen.wrapping_add(1);
         let generation = self.catalog_gen;
@@ -1108,8 +1339,15 @@ impl ChatLauncher {
             self.loading = true;
         }
         let task = cx.background_spawn(async move { client.catalog() });
+        #[cfg(test)]
+        let test_gate = self.catalog_test_gates.pop_front();
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
+            #[cfg(test)]
+            let _applied = match test_gate {
+                Some(gate) => Some(gate.wait().await),
+                None => None,
+            };
             let _ = weak.update_in(cx, |this, _, cx| {
                 if this.catalog_gen != generation {
                     return;
@@ -1207,6 +1445,7 @@ impl ChatLauncher {
             root.clear_unblocked_gates(&target, &supported)
         });
         self.crews = mission::host_crews(&catalog);
+        self.enforce_step_support(None, cx);
         self.settle_goal_crew(cx);
         self.apply_role_preselect(cx);
         self.host_account = catalog
@@ -1650,6 +1889,7 @@ impl ChatLauncher {
         if self.pending.is_some() {
             return;
         }
+        self.host_picker = None;
         if let Some(picker) = self.folder_picker.clone() {
             let return_focus = self.field().read(cx).focus_handle();
             let popup_width = px(320. * self.store.read(cx).settings.app_zoom);
@@ -2582,6 +2822,8 @@ impl Render for ChatLauncher {
             self.render_goal_field(window, cx)
         } else {
             let search_focused = self.query.read(cx).focus_handle().is_focused(window);
+            let host_chip = self.render_host_chip(window, cx);
+            let has_host_chip = host_chip.is_some();
             div()
                 .h(rems(model::COMPACT_SEARCH / 16.))
                 .debug_selector(|| "LAUNCHER_SEARCH".into())
@@ -2595,7 +2837,8 @@ impl Render for ChatLauncher {
                         cx.stop_propagation();
                     }),
                 )
-                .px(rems(12. / 16.))
+                .pl(rems(if has_host_chip { 11. / 16. } else { 12. / 16. }))
+                .pr(rems(if has_host_chip { 5. / 16. } else { 12. / 16. }))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2623,6 +2866,7 @@ impl Render for ChatLauncher {
                     _ => None,
                 })
                 .child(div().flex_1().min_w(px(0.)).child(self.query.clone()))
+                .children(host_chip)
                 .into_any_element()
         };
         let sample_prompt = (self.step == Step::Start && !split)
@@ -2700,6 +2944,16 @@ impl Render for ChatLauncher {
                     )
                     .child(prompt_field.clone())
             });
+        if (self.host_picker.is_some() || self.host_focus.is_focused(window))
+            && !self.shows_host_picker(cx)
+        {
+            let entity = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.sync_host_picker_visibility(window, cx);
+                });
+            });
+        }
         // The mark stays on every step, so a tab reads as the same tab throughout.
         let brand = self.default_page.then(|| {
             div()
@@ -2915,6 +3169,7 @@ impl Render for ChatLauncher {
                     }),
             )
             .children(self.folder_picker.clone())
+            .children(self.render_host_picker(window, cx))
             .children(self.render_checkout_picker(window, cx))
             .children(self.render_base_picker(window, cx))
             .child(
@@ -3702,16 +3957,34 @@ impl NativeRoot {
                 return waiting;
             }
         }
-        let locked_project = pane
+        let replaced = pane
             .is_none()
-            .then(|| self.launchers.take_replaced_page_project(&target, cx))
+            .then(|| self.launchers.take_replaced_page_state(&target, cx))
             .flatten();
         let root = cx.weak_entity();
         let launcher =
             cx.new(|cx| ChatLauncher::new(self, pane.clone(), default_page, window, cx, root));
-        if locked_project.is_some() {
+        if let Some(state) = replaced {
+            let computer = self.remote_client.computer().cloned();
             launcher.update(cx, |launcher, cx| {
-                launcher.retarget_page(locked_project.as_deref(), true, cx);
+                if let Some(origin) = state.origin {
+                    launcher.origin = Some(origin);
+                }
+                if !state.goal_draft.is_empty() {
+                    launcher
+                        .goal
+                        .update(cx, |field, cx| field.reset(state.goal_draft, cx));
+                }
+                if state.project.is_some() {
+                    launcher.retarget_page(state.project.as_deref(), true, cx);
+                }
+                if state.step != Step::Start {
+                    launcher.open_step(state.step, window, cx);
+                }
+                launcher.enforce_step_support(Some(window), cx);
+                if launcher.client.is_remote() && !launcher.catalog_requested {
+                    launcher.refresh_host_catalog(computer, window, cx);
+                }
             });
         }
         self.launchers
@@ -3728,9 +4001,10 @@ impl NativeRoot {
         let origin = self.launchers.page_origin(&target, visible, cx);
         if self.remote_client.is_active() {
             let tab = match origin {
-                Some(LauncherOrigin::Remote(Some(
-                    crate::surfaces::remote_client::RemoteItem::Tab(id),
-                ))) => self.remote_client.tab_layout(&id),
+                Some(LauncherOrigin::Remote {
+                    item: Some(crate::surfaces::remote_client::RemoteItem::Tab(id)),
+                    ..
+                }) => self.remote_client.tab_layout(&id),
                 _ => self.remote_client.layout(),
             };
             return tab
@@ -3770,7 +4044,10 @@ impl NativeRoot {
         let visible =
             self.launcher_page_visible() && !self.launchers.page_has_update_retry(&target, cx);
         let origin = if self.remote_client.is_active() {
-            LauncherOrigin::Remote(self.remote_client.active_item().cloned())
+            LauncherOrigin::Remote {
+                computer_id: self.remote_client.computer_id().map(str::to_owned),
+                item: self.remote_client.active_item().cloned(),
+            }
         } else {
             LauncherOrigin::Local {
                 route: self.route.clone(),
@@ -3809,7 +4086,7 @@ impl NativeRoot {
                 window,
                 cx,
             );
-            if refresh_cached {
+            if refresh_cached || (launcher.client.is_remote() && !launcher.catalog_requested) {
                 launcher.refresh_host_catalog(computer, window, cx);
             }
         });
@@ -3817,26 +4094,85 @@ impl NativeRoot {
     }
 
     pub(crate) fn launcher_page_closable(&self, cx: &App) -> bool {
+        if !self.launcher_page_visible() {
+            return false;
+        }
         let target = self.front_page_client(cx).target;
-        self.launchers.page_closable(
-            &target,
-            self.launcher_page_visible(),
-            self.remote_client.is_active(),
-            !self.tabs.tabs().is_empty(),
-            cx,
-        )
+        let has_local_tabs = !self.tabs.tabs().is_empty();
+        let active_remote_id = self.remote_client.computer_id();
+        let remote_has_fallback = self.remote_client.fallback_remote_item(cx).is_some();
+        let Some(launcher) = self.launchers.page(&target) else {
+            return false;
+        };
+        match &launcher.read(cx).origin {
+            Some(mission::LauncherOrigin::Local {
+                route: AppRoute::Chat,
+                ..
+            }) => {
+                if self.remote_client.is_active() && !self.all_hosts_mode {
+                    remote_has_fallback
+                } else {
+                    has_local_tabs
+                }
+            }
+            Some(mission::LauncherOrigin::Local { .. }) => {
+                if self.remote_client.is_active() && !self.all_hosts_mode {
+                    remote_has_fallback
+                } else {
+                    true
+                }
+            }
+            None => !self.remote_client.is_active() && has_local_tabs,
+            Some(mission::LauncherOrigin::Remote {
+                computer_id,
+                item: Some(_),
+            }) => {
+                let matches_active = self.remote_client.is_active()
+                    && computer_id
+                        .as_deref()
+                        .is_none_or(|id| active_remote_id == Some(id));
+                if matches_active {
+                    true
+                } else if self.all_hosts_mode {
+                    let has_origin_host = computer_id.as_deref().is_some_and(|id| {
+                        self.app_store
+                            .read(cx)
+                            .remote_clients
+                            .read(cx)
+                            .computers
+                            .iter()
+                            .any(|c| c.id == id && c.paired && !c.is_turned_off())
+                    });
+                    has_origin_host
+                        || if self.remote_client.is_active() {
+                            remote_has_fallback || has_local_tabs
+                        } else {
+                            has_local_tabs
+                        }
+                } else if self.remote_client.is_active() {
+                    remote_has_fallback
+                } else {
+                    has_local_tabs
+                }
+            }
+            Some(mission::LauncherOrigin::Remote { item: None, .. }) => {
+                if self.remote_client.is_local() {
+                    has_local_tabs
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     pub(crate) fn close_launcher_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.launcher_page_closable(cx) {
+            return;
+        }
         let target = self.front_page_client(cx).target;
-        self.launchers.close_page(
-            &target,
-            self.launcher_page_visible(),
-            self.remote_client.is_active(),
-            !self.tabs.tabs().is_empty(),
-            window,
-            cx,
-        );
+        if let Some(launcher) = self.launchers.page(&target).cloned() {
+            launcher.update(cx, |launcher, cx| launcher.leave_page(window, cx));
+        }
     }
 
     pub(crate) fn launcher_page_visible(&self) -> bool {
@@ -4368,8 +4704,15 @@ impl NativeRoot {
             expected,
             cx,
         );
+        #[cfg(test)]
+        let test_gate = launcher.update(cx, |view, _| view.launch_test_gates.pop_front());
         cx.spawn_in(window, async move |weak, cx| {
             let (tab_guard, launch, result) = task.await;
+            #[cfg(test)]
+            let _applied = match test_gate {
+                Some(gate) => Some(gate.wait().await),
+                None => None,
+            };
             let refreshed = if remote.is_none() {
                 AppStore::refresh_after_launch(&store, cx).await
             } else {
@@ -4516,6 +4859,14 @@ impl NativeRoot {
 impl ChatLauncher {
     pub(crate) fn error_for_test(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    pub(crate) fn loading_for_test(&self) -> bool {
+        self.loading
+    }
+
+    pub(crate) fn catalog_loaded_for_test(&self) -> bool {
+        self.catalog_loaded
     }
 
     pub(crate) fn step_for_test(&self) -> &Step {

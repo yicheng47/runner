@@ -61,10 +61,11 @@ Press **⌘F** / **Ctrl+Shift+F** inside any terminal to search its output and s
 
 ## Organize the left sidebar
 
-Use the left sidebar view switcher (or **⌘.** / **Ctrl+.**) to switch between **Projects** and **Active**, or jump to **Crews** and **Roles** under **TEAM**:
+Use the left sidebar view switcher (or **⌘.** / **Ctrl+.**) to switch between **Projects**, **Active**, and **All Hosts** (shown whenever at least one remote computer is paired), or jump to **Crews** and **Roles** under **TEAM**:
 
 - **Projects view:** Groups tabs and missions under **PINNED**, **PROJECTS**, and **RECENTS**. Tabs running in linked Git worktrees display their branch below the title, and archiving the last session in a clean Runner-created `.worktrees/` folder offers to delete the folder while keeping the branch.
 - **Active view:** Gathers active work across projects under **PINNED**, **ROLES** (grouping direct chats by saved role), **Sessions**, and **Missions**, with a **Status** filter (**Running**, **Attention**, **Stopped**). Customize view order and sections in **Settings → Left sidebar**.
+- **All Hosts view:** Lists running and attention-needing sessions from **This computer** and every online paired computer in one collapsible sidebar with inline connection dots, a launcher **Host** picker for starting chats or missions on any online computer, an optional cross-host **Pinned section**, and a **Hosts** filter in **Settings → Left sidebar**. Clicking a remote row opens that host's session in the workspace without leaving **All Hosts**.
 - **Usage footer:** Shows live weekly usage for enabled **Codex** (including remaining credits), **Claude Code**, and **Antigravity CLI** agents; click the strip for details or configure badges and near-limit alerts in **Settings → Usage** and **Settings → Notifications**.
 - **Command palette:** Press **⌘K** / **Ctrl+Shift+K** to search chats, terminals, missions, roles, and crews, or **⇧⌘P** / **Ctrl+Shift+P** for root commands including **Switch theme…** (with live preview) and **Settings…**. Press **⌘S** / **Ctrl+B** to toggle the left sidebar.
 

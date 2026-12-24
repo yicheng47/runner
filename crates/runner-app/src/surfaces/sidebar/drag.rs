@@ -176,7 +176,8 @@ impl Sidebar {
             &mut self.drop_target,
             &mut self.drop_marker,
         ) | self.link_drop.take().is_some()
-            | self.active_drop.take().is_some();
+            | self.active_drop.take().is_some()
+            | self.remote_all_hosts_drop.take().is_some();
         if changed {
             tracing::debug!(
                 target: "sidebar::drag",
@@ -199,6 +200,7 @@ impl Sidebar {
         self.drop_marker = None;
         self.link_drop = None;
         self.active_drop = None;
+        self.remote_all_hosts_drop = None;
         tracing::debug!(
             target: "sidebar::drag",
             path = "drag-start",
@@ -215,12 +217,14 @@ impl Sidebar {
             || self.drop_target.is_some()
             || self.drop_marker.is_some()
             || self.link_drop.is_some()
-            || self.active_drop.is_some();
+            || self.active_drop.is_some()
+            || self.remote_all_hosts_drop.is_some();
         self.dragged_id = Some(dragged_id.to_owned());
         self.drop_target = None;
         self.drop_marker = None;
         self.link_drop = None;
         self.active_drop = None;
+        self.remote_all_hosts_drop = None;
         if changed {
             cx.notify();
         }
@@ -304,12 +308,14 @@ impl Sidebar {
             || self.drop_target != drop_target
             || self.drop_marker != drop_marker
             || self.link_drop.is_some()
-            || self.active_drop.is_some();
+            || self.active_drop.is_some()
+            || self.remote_all_hosts_drop.is_some();
         self.dragged_id = Some(dragged_id.to_owned());
         self.drop_target = drop_target;
         self.drop_marker = drop_marker;
         self.link_drop = None;
         self.active_drop = None;
+        self.remote_all_hosts_drop = None;
         if changed {
             tracing::debug!(
                 target: "sidebar::drag",
@@ -356,12 +362,14 @@ impl Sidebar {
             || self.drop_target != drop_target
             || self.drop_marker != drop_marker
             || self.link_drop.is_some()
-            || self.active_drop.is_some();
+            || self.active_drop.is_some()
+            || self.remote_all_hosts_drop.is_some();
         self.dragged_id = Some(dragged_id.to_owned());
         self.drop_target = drop_target;
         self.drop_marker = drop_marker;
         self.link_drop = None;
         self.active_drop = None;
+        self.remote_all_hosts_drop = None;
         if changed {
             tracing::debug!(
                 target: "sidebar::drag",
@@ -405,12 +413,14 @@ impl Sidebar {
             || self.drop_target != drop_target
             || self.drop_marker != drop_marker
             || self.link_drop.is_some()
-            || self.active_drop.is_some();
+            || self.active_drop.is_some()
+            || self.remote_all_hosts_drop.is_some();
         self.dragged_id = Some(dragged_id.to_owned());
         self.drop_target = drop_target;
         self.drop_marker = drop_marker;
         self.link_drop = None;
         self.active_drop = None;
+        self.remote_all_hosts_drop = None;
         if changed {
             tracing::debug!(
                 target: "sidebar::drag",
@@ -642,6 +652,7 @@ impl Sidebar {
         self.dragged_id = Some(dragged_id.to_owned());
         self.drop_target = None;
         self.link_drop = None;
+        self.remote_all_hosts_drop = None;
         self.drop_marker = marker;
         self.active_drop = Some(drop);
         cx.notify();
@@ -655,6 +666,7 @@ impl Sidebar {
         self.dragged_id = Some(drop.mission_node.clone());
         self.drop_target = None;
         self.active_drop = None;
+        self.remote_all_hosts_drop = None;
         self.drop_marker = marker;
         self.link_drop = Some(drop);
         cx.notify();

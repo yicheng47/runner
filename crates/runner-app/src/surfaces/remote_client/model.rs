@@ -282,8 +282,16 @@ pub(crate) fn normalize_remote_host_path(path: &str) -> String {
     }
 }
 
+pub(crate) fn is_phone_computer(computer: &Computer) -> bool {
+    matches!(
+        computer.info.platform.trim().to_ascii_lowercase().as_str(),
+        "ios" | "android"
+    )
+}
+
 pub(crate) struct ClientState {
     pub(crate) computers: Vec<Computer>,
+    pub(crate) computers_loaded: bool,
     pub(crate) overviews: HashMap<String, Overview>,
     pub(crate) overview_revisions: HashMap<String, u64>,
     pub(crate) host_worktrees: HashMap<String, HostWorktreeCache>,
@@ -415,6 +423,7 @@ impl ClientState {
         });
         Self {
             computers: Vec::new(),
+            computers_loaded: false,
             overviews: HashMap::new(),
             status_epochs: HashMap::new(),
             overview_revisions: HashMap::new(),
@@ -491,11 +500,17 @@ impl ClientState {
             .insert(computer.id.clone(), access.clone());
         if computer.paired && self.connection(&computer.id) == Connection::Connected {
             let client = FrontPageClient::remote(self.client.clone(), access.clone());
+            let access_for_result = access.clone();
             let task = cx.background_spawn(async move { client.discover() });
             cx.spawn(async move |weak, cx| {
-                let _ = task.await;
+                let result = task.await;
+                if result.is_err() {
+                    access_for_result.mark_discovery_failed();
+                }
                 let _ = weak.update(cx, |state, cx| {
-                    state.poll_usage(cx);
+                    if result.is_ok() {
+                        state.poll_usage(cx);
+                    }
                     cx.notify();
                 });
             })
@@ -507,6 +522,7 @@ impl ClientState {
     }
 
     pub(crate) fn upsert_computer(&mut self, updated: Computer, cx: &mut Context<Self>) {
+        self.computers_loaded = true;
         let id = updated.id.clone();
         let turned_off = updated.is_turned_off();
         if let Some(row) = self.computers.iter_mut().find(|c| c.id == id) {
@@ -575,6 +591,84 @@ impl ClientState {
             .get(computer)
             .is_some_and(|access| access.lacks("ping"))
     }
+
+    pub(crate) fn remote_host_allows_features(&self, computer: &str, required: &[&str]) -> bool {
+        match self.capabilities.get(computer) {
+            Some(access) if access.features_discovered() => access.supports(required),
+            Some(access) => access.valid(),
+            None => true,
+        }
+    }
+
+    pub(crate) fn is_signed_in(&self) -> bool {
+        self.signed_in == Some(true)
+    }
+
+    pub(crate) fn is_all_hosts_paired_computer(&self, computer: &Computer) -> bool {
+        if computer.is_self
+            || is_phone_computer(computer)
+            || self.connection(&computer.id) == Connection::Forgotten
+        {
+            return false;
+        }
+        computer.paired
+            || self.connection(&computer.id) == Connection::Revoked
+            || self.changed_identities.contains(&computer.id)
+    }
+
+    pub(crate) fn has_paired_computers(&self) -> bool {
+        self.computers
+            .iter()
+            .any(|computer| self.is_all_hosts_paired_computer(computer))
+    }
+
+    pub(crate) fn all_hosts_settings_computers(&self) -> Vec<&Computer> {
+        let mut computers: Vec<&Computer> = self
+            .computers
+            .iter()
+            .filter(|computer| self.is_all_hosts_paired_computer(computer))
+            .collect();
+        computers.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        computers
+    }
+
+    pub(crate) fn all_hosts_sidebar_computers(&self) -> Vec<&Computer> {
+        self.all_hosts_settings_computers()
+            .into_iter()
+            .filter(|computer| {
+                !computer.is_turned_off() && self.connection(&computer.id) != Connection::TurnedOff
+            })
+            .collect()
+    }
+
+    pub(crate) fn all_hosts_follow_targets(
+        &self,
+        signed_in: bool,
+        scope: &crate::app_settings::HostScope,
+    ) -> HashSet<String> {
+        self.all_hosts_sidebar_computers()
+            .into_iter()
+            .filter(|computer| {
+                let dialable = signed_in
+                    || computer.lan_endpoint.is_some()
+                    || computer.tailscale_endpoint.is_some();
+                dialable
+                    && computer.paired
+                    && !self.changed_identities.contains(&computer.id)
+                    && !matches!(
+                        self.tracked_connection(&computer.id),
+                        Some(Connection::Revoked | Connection::Forgotten | Connection::TurnedOff)
+                    )
+                    && scope.includes(&computer.id)
+            })
+            .map(|computer| computer.id.clone())
+            .collect()
+    }
     pub(super) fn apply(&mut self, update: Update) -> ApplyOutcome {
         if let Update::Event(event) = &update {
             if event.name == "remote/latency" {
@@ -592,6 +686,7 @@ impl ClientState {
                 self.loading = false;
                 self.directory_error = result.is_err();
                 if let Ok(mut computers) = result {
+                    self.computers_loaded = true;
                     if self.signed_in == Some(false) {
                         computers.retain(|computer| !computer.is_self && computer.paired);
                         for computer in &mut computers {
@@ -730,6 +825,7 @@ impl ClientState {
             Update::Forgotten(computer, success) => {
                 self.action_failed = !success;
                 if success {
+                    self.computers_loaded = true;
                     self.usage.remove(&computer);
                     self.loads.remove(&computer);
                     self.active_routes.remove(&computer);

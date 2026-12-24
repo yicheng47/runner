@@ -490,7 +490,7 @@ impl RuntimeChoice {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SidebarNodeDisplay {
     pub(crate) id: String,
     pub(crate) parent_id: Option<String>,

@@ -1164,10 +1164,14 @@ impl NativeRoot {
                 self.sync_file_link_editor_select(cx);
             }
             SettingsPane::Sidebar => {
-                self.settings_page.sidebar.close_status_menu();
+                self.settings_page.sidebar.close_menus();
                 self.settings_page.sidebar.clear_drag();
-                let current = self.settings(cx).sidebar.active_session_preset();
-                if current.is_phase_1a() {
+                let has_paired = self.has_paired_computers(cx);
+                let current = self
+                    .settings(cx)
+                    .sidebar
+                    .active_session_preset_for(has_paired);
+                if current.available(has_paired) {
                     self.settings_page.sidebar.editing = current;
                 }
             }
@@ -1192,6 +1196,7 @@ impl NativeRoot {
             | SettingsPane::Files
             | SettingsPane::Notifications => {}
         }
+        self.sync_all_hosts_follows(cx);
         window.focus(&self.settings_page.focus, cx);
         cx.notify();
     }
@@ -1766,7 +1771,7 @@ impl NativeRoot {
             return;
         }
         if self.settings_page.pane == SettingsPane::Sidebar
-            && self.settings_page.sidebar.close_status_menu()
+            && self.settings_page.sidebar.close_menus()
         {
             cx.stop_propagation();
             cx.notify();

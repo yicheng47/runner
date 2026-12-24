@@ -349,7 +349,7 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
         assert_eq!(
             loaded
                 .sidebar
-                .phase_1a_views()
+                .available_views(false)
                 .map(|view| view.preset)
                 .collect::<Vec<_>>(),
             vec![PresetKind::Projects, PresetKind::Active]
@@ -410,7 +410,7 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
     assert_eq!(
         reloaded
             .sidebar
-            .phase_1a_views()
+            .available_views(false)
             .map(|view| view.preset)
             .collect::<Vec<_>>(),
         vec![PresetKind::Active, PresetKind::Projects]
@@ -498,7 +498,7 @@ fn saved_projects_and_active_roles_preferences_migrate_and_preserve_opt_outs() {
     assert_eq!(
         loaded
             .sidebar
-            .phase_1a_views()
+            .available_views(false)
             .map(|view| view.preset)
             .collect::<Vec<_>>(),
         vec![PresetKind::Active, PresetKind::Projects]
@@ -1764,4 +1764,218 @@ fn palette_recents_default_empty_normalize_and_round_trip() {
         saved["paletteRecentRemotePlaces"],
         serde_json::json!({"host-a": ["chat:1", "mission:2"]})
     );
+}
+
+#[test]
+fn all_hosts_settings_availability_host_scope_persistence_and_guardrails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-settings.json");
+
+    // 1. Default settings hide AllHosts when 0 paired computers exist and reveal it when paired.
+    let defaults = AppSettings::default();
+    assert_eq!(
+        defaults
+            .sidebar
+            .available_views(false)
+            .map(|v| v.preset)
+            .collect::<Vec<_>>(),
+        vec![PresetKind::Projects, PresetKind::Active]
+    );
+    assert_eq!(
+        defaults
+            .sidebar
+            .available_views(true)
+            .map(|v| v.preset)
+            .collect::<Vec<_>>(),
+        vec![
+            PresetKind::Projects,
+            PresetKind::Active,
+            PresetKind::AllHosts
+        ]
+    );
+    let all_hosts = defaults.sidebar.view(PresetKind::AllHosts);
+    assert!(all_hosts.enabled);
+    assert!(!all_hosts.pinned_section);
+    assert!(!all_hosts.roles_section);
+    assert!(!PresetKind::AllHosts.supports_roles_section());
+    assert!(!all_hosts.shows_roles_section());
+    assert_eq!(all_hosts.statuses, StatusFlags::active());
+    assert_eq!(all_hosts.hosts, HostScope::AllConnected);
+
+    // 2. Selection, cycling, and fallback when the last paired computer is forgotten.
+    let mut sidebar = defaults.sidebar.clone();
+    assert!(!sidebar.select_for(SidebarSelection::View(PresetKind::AllHosts), false));
+    assert!(sidebar.select_for(SidebarSelection::View(PresetKind::Active), true));
+    assert!(sidebar.select_for(SidebarSelection::View(PresetKind::AllHosts), true));
+    assert_eq!(
+        sidebar.current,
+        SidebarSelection::View(PresetKind::AllHosts)
+    );
+    assert_eq!(sidebar.last_view, PresetKind::AllHosts);
+    assert_eq!(sidebar.last_single_host_view, Some(PresetKind::Active));
+
+    // Cycling from Crews returns to AllHosts when paired.
+    assert!(sidebar.select_for(SidebarSelection::Crews, true));
+    assert!(sidebar.cycle_session_view_for(true));
+    assert_eq!(
+        sidebar.current,
+        SidebarSelection::View(PresetKind::AllHosts)
+    );
+
+    // Cycling without paired computers skips AllHosts.
+    let mut no_paired = defaults.sidebar.clone();
+    assert!(no_paired.cycle_session_view_for(false));
+    assert_eq!(
+        no_paired.current,
+        SidebarSelection::View(PresetKind::Active)
+    );
+    assert!(no_paired.cycle_session_view_for(false));
+    assert_eq!(
+        no_paired.current,
+        SidebarSelection::View(PresetKind::Projects)
+    );
+
+    // Forgetting the last paired computer falls back cleanly to last_single_host_view (Active).
+    assert!(sidebar.reconcile_availability(false));
+    assert_eq!(sidebar.current, SidebarSelection::View(PresetKind::Active));
+    assert_eq!(sidebar.last_view, PresetKind::Active);
+
+    // If only AllHosts was enabled and the last computer is forgotten, a single-host view re-enables.
+    let mut only_all_hosts = defaults.sidebar.clone();
+    assert!(only_all_hosts.set_enabled_for(PresetKind::Projects, false, true));
+    assert!(only_all_hosts.set_enabled_for(PresetKind::Active, false, true));
+    assert!(!only_all_hosts.set_enabled_for(PresetKind::AllHosts, false, true));
+    assert_eq!(
+        only_all_hosts.current,
+        SidebarSelection::View(PresetKind::AllHosts)
+    );
+    assert!(only_all_hosts.reconcile_availability(false));
+    assert_eq!(
+        only_all_hosts.current,
+        SidebarSelection::View(PresetKind::Projects)
+    );
+    assert!(only_all_hosts.is_preset_enabled_for(PresetKind::Projects, false));
+
+    // 3. HostScope::AllConnected vs Specific helpers, Reset defaults, and JSON normalization.
+    let mut scope = HostScope::AllConnected;
+    assert!(scope.includes("win-pc"));
+    scope.exclude_host("win-pc", &["win-pc".into(), "mac-studio".into()]);
+    assert_eq!(scope, HostScope::Specific(vec!["mac-studio".into()]));
+    assert!(!scope.includes("win-pc"));
+    assert!(scope.includes("mac-studio"));
+    scope.toggle_host("win-pc", &["win-pc".into(), "mac-studio".into()]);
+    assert_eq!(
+        scope,
+        HostScope::Specific(vec!["mac-studio".into(), "win-pc".into()])
+    );
+    assert!(scope.includes("win-pc"));
+    assert!(scope.includes("mac-studio"));
+
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "sidebar": {
+                "current": {"view": "all-hosts"},
+                "lastView": "all-hosts",
+                "lastSingleHostView": "active",
+                "views": [
+                    {
+                        "preset": "all-hosts",
+                        "enabled": true,
+                        "pinnedSection": true,
+                        "rolesSection": true,
+                        "statuses": {"running": true, "attention": false, "stopped": true},
+                        "hosts": {"specific": [" 42 ", "", "42", "mac-studio"]}
+                    },
+                    {
+                        "preset": "projects",
+                        "enabled": true,
+                        "pinnedSection": true,
+                        "statuses": {"running": true, "attention": true, "stopped": true},
+                        "hosts": null
+                    },
+                    {
+                        "preset": "active",
+                        "enabled": true,
+                        "pinnedSection": true,
+                        "rolesSection": true,
+                        "statuses": {"running": true, "attention": true, "stopped": false},
+                        "hosts": "unrecognized_variant"
+                    }
+                ]
+            },
+            "sidebarCollapsedHosts": [" ", "42", "42", "mac-studio"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut loaded = AppSettings::load(&path).unwrap();
+    assert_eq!(
+        loaded.sidebar.current,
+        SidebarSelection::View(PresetKind::AllHosts)
+    );
+    let loaded_all = loaded.sidebar.view(PresetKind::AllHosts);
+    assert!(loaded_all.pinned_section);
+    assert!(!loaded_all.roles_section);
+    assert!(!loaded_all.shows_roles_section());
+    assert_eq!(
+        loaded_all.hosts,
+        HostScope::Specific(vec!["42".into(), "mac-studio".into()])
+    );
+    assert_eq!(
+        loaded.sidebar.view(PresetKind::Projects).hosts,
+        HostScope::AllConnected
+    );
+    assert_eq!(
+        loaded.sidebar.view(PresetKind::Active).hosts,
+        HostScope::AllConnected
+    );
+    assert_eq!(
+        loaded.sidebar_collapsed_hosts,
+        ["42".to_owned(), "mac-studio".to_owned()]
+            .into_iter()
+            .collect()
+    );
+
+    // migrate_remote_computers updates HostScope::Specific and sidebar_collapsed_hosts.
+    let migrated_computer = runner_core::remote::Computer {
+        id: "fp-win-pc".into(),
+        relay_host_id: Some("42".into()),
+        ..Default::default()
+    };
+    assert!(loaded.migrate_remote_computers(&[migrated_computer]));
+    assert_eq!(
+        loaded.sidebar.view(PresetKind::AllHosts).hosts,
+        HostScope::Specific(vec!["fp-win-pc".into(), "mac-studio".into()])
+    );
+    assert!(loaded.sidebar_collapsed_hosts.contains("fp-win-pc"));
+    assert!(!loaded.sidebar_collapsed_hosts.contains("42"));
+
+    // Reset defaults restores AllConnected, pinned_section=false, Running+Attention, preserving enabled.
+    loaded
+        .sidebar
+        .view_mut(PresetKind::AllHosts)
+        .unwrap()
+        .enabled = false;
+    assert!(loaded.sidebar.reset_view_defaults(PresetKind::AllHosts));
+    let reset = loaded.sidebar.view(PresetKind::AllHosts);
+    assert!(!reset.enabled);
+    assert!(!reset.pinned_section);
+    assert!(!reset.roles_section);
+    assert_eq!(reset.hosts, HostScope::AllConnected);
+    assert_eq!(reset.statuses, StatusFlags::active());
+
+    // RemoteSidebarSettings::apply_to clamps AllHosts back to a single-host preset.
+    let mut remote_target = AppSettings::default();
+    let remote_saved = RemoteSidebarSettings {
+        current: SidebarSelection::View(PresetKind::AllHosts),
+        last_view: PresetKind::AllHosts,
+        ..Default::default()
+    };
+    remote_saved.apply_to(&mut remote_target);
+    assert_eq!(
+        remote_target.sidebar.current,
+        SidebarSelection::View(PresetKind::Projects)
+    );
+    assert_eq!(remote_target.sidebar.last_view, PresetKind::Projects);
 }

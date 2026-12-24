@@ -389,6 +389,7 @@ impl MissionWorkspace {
             menu_actions: Vec::new(),
             menu_pinned: false,
             menu_pin_blocked: false,
+            remote_host_prefix: None,
             rename_modal: None,
             mission_id_copy,
             mission_worktree_copy,
@@ -421,6 +422,25 @@ impl MissionWorkspace {
                 this.schedule_mission_grid_hint(window, cx);
             }),
         }
+    }
+
+    pub(crate) fn set_remote_host_prefix(
+        &mut self,
+        prefix: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_host_prefix != prefix {
+            self.remote_host_prefix = prefix;
+            if let Some(region) = self.render_regions.get("mission-header").cloned() {
+                region.update(cx, |_, cx| cx.notify());
+            }
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remote_host_prefix_for_test(&self) -> Option<&str> {
+        self.remote_host_prefix.as_deref()
     }
 
     pub(super) fn prepare_mission(&mut self, mission_id: String) -> u64 {

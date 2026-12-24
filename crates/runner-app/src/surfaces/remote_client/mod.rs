@@ -1,4 +1,6 @@
 mod actions;
+#[cfg(test)]
+mod all_hosts_tests;
 mod bridge;
 pub(crate) mod feed;
 mod library;
@@ -23,7 +25,7 @@ use runner_core::remote::{Computer, PairedDevice, RemoteStatus, RemoteTrust, Rou
 pub(crate) use actions::StagedShellPlacement;
 pub(crate) use model::{Connection, LinkQuality};
 pub(crate) use pairing::PairDialog;
-pub(crate) use picker::SwitchComputerEntry;
+pub(crate) use picker::{computer_glyph, SwitchComputerEntry};
 pub(crate) use usage::usage_snapshot;
 pub(crate) use workspace::{sidebar_nodes, Item as RemoteItem, RemoteWindow};
 
@@ -59,7 +61,16 @@ impl RemoteClient {
                 clients.read(cx).connection(&remote.computer.id) == Connection::Forgotten
             });
             root.remote_client.prune_computer_route_page(cx);
+            root.reconcile_all_hosts_availability(window, cx);
+            root.sync_all_hosts_follows(cx);
             root.sync_remote_state(cx);
+            if root.all_hosts_mode {
+                root.sidebar.update(cx, |_, cx| cx.notify());
+                root.sync_sidebar_shortcut_rows(cx);
+                if let Some(region) = root.render_regions.get("sidebar") {
+                    region.update(cx, |_, cx| cx.notify());
+                }
+            }
             if root.route == crate::surfaces::AppRoute::Settings && forgotten {
                 root.return_to_this_computer(window, cx);
             }
@@ -80,8 +91,20 @@ impl RemoteClient {
                         .computer_page
                         .as_ref()
                         .is_some_and(|page| page.computer_id == update.computer);
+                let viewing_sidebar_settings = root.route == crate::surfaces::AppRoute::Settings
+                    && root.settings_page.pane
+                        == crate::surfaces::settings::page::SettingsPane::Sidebar
+                    && root.settings_page.sidebar.editing
+                        == crate::app_settings::PresetKind::AllHosts;
+                if root.all_hosts_mode && update.quality_changed {
+                    root.sidebar.update(cx, |_, cx| cx.notify());
+                    if let Some(region) = root.render_regions.get("sidebar") {
+                        region.update(cx, |_, cx| cx.notify());
+                    }
+                }
                 if (viewing && (update.quality_changed || root.remote_client.ui.picker_open))
                     || viewing_settings
+                    || viewing_sidebar_settings
                 {
                     cx.notify();
                 }
