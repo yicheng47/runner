@@ -47,17 +47,9 @@ jobs:
         run: python3 script/check-guide-translations.py
 
   rust:
-    name: Rust / macOS (${{ matrix.label }})
+    name: Rust / macOS (checks & test)
     needs: changes
     if: needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: checks
-            kind: checks
-          - label: test
-            kind: test
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -70,8 +62,10 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show active-toolchain
 
+      - name: Check formatting
+        run: cargo fmt --all --check
+
       - name: Install nextest
-        if: matrix.kind == 'test'
         run: |
           mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin"
           curl -LsSf https://get.nexte.st/0.9.148/mac | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
@@ -95,11 +89,7 @@ jobs:
         with:
           key: ${{ steps.cache-key.outputs.hash }}
           cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.kind == 'test' }}
-
-      - name: Check formatting
-        if: matrix.kind == 'checks'
-        run: cargo fmt --all --check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Metal toolchain
         run: xcodebuild -downloadComponent MetalToolchain
@@ -152,15 +142,12 @@ jobs:
           echo "LIBGHOSTTY_VT_ZIG_SYSTEM_DIR=$deps_dir" >> "$GITHUB_ENV"
 
       - name: Clippy
-        if: matrix.kind == 'checks'
         run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
 
       - name: Clippy with updater
-        if: matrix.kind == 'checks'
         run: cargo clippy --locked -p runner-app --features updater --all-targets --profile ci -- -D warnings
 
       - name: Test
-        if: matrix.kind == 'test'
         # Keep external dependency profiles identical to the warm cache.
         run: >-
           cargo nextest run --locked --workspace --no-fail-fast --profile ci --cargo-profile ci --timings
@@ -172,13 +159,11 @@ jobs:
           --config profile.ci.package.ghostty-vt-sys.debug=0
 
       - name: Report ghostty-vt-sys static archive
-        if: matrix.kind == 'test'
         run: |
           find target/ci/build/ghostty-vt-sys/*/out/lib -type f -exec ls -lh {} \;
           find target/ci/build/ghostty-vt-sys/*/out -name libghostty-vt-cache-status.txt -exec head -n 5 {} +
 
       - name: Check generated CLI reference
-        if: matrix.kind == 'test'
         run: |
           python3 script/generate-cli-reference.py --runner target/ci/runner-agent-cli --check
 
@@ -186,14 +171,14 @@ jobs:
         run: git diff --exit-code -- Cargo.lock
 
       - name: Save prebuilt libghostty-vt
-        if: steps.ghostty-cache.outputs.cache-hit != 'true' && matrix.kind == 'test'
+        if: steps.ghostty-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.ghostty-key.outputs.prebuilt_dir }}
           key: ${{ steps.ghostty-key.outputs.key }}
 
       - name: Upload build timings
-        if: always() && matrix.kind == 'test'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: cargo-timings-macos-test

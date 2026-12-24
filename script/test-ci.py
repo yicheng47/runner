@@ -345,11 +345,19 @@ class WorkflowIntegrityTests(unittest.TestCase):
         self.assertNotIn("paths-ignore", triggers["push"])
         self.assertEqual(triggers["push"]["branches"], ["main", "release/**"])
 
-        # macOS consolidates to checks + one complete test job; Windows retains checks + three hash shards.
-        mac_entries = CI_WORKFLOW["jobs"]["rust"]["strategy"]["matrix"]["include"]
-        self.assertEqual(mac_entries, [{"label": "checks", "kind": "checks"}, {"label": "test", "kind": "test"}])
-        mac_test = next(s for s in CI_WORKFLOW["jobs"]["rust"]["steps"] if s["name"] == "Test")
+        # macOS runs formatting, Clippy, and tests in one macOS job; Windows retains checks + three hash shards.
+        mac_job = CI_WORKFLOW["jobs"]["rust"]
+        self.assertNotIn("strategy", mac_job)
+        mac_steps = mac_job["steps"]
+        mac_step_names = [s["name"] for s in mac_steps]
+        for required_step in ("Check formatting", "Clippy", "Clippy with updater", "Test", "Check generated CLI reference"):
+            self.assertIn(required_step, mac_step_names)
+        mac_test = next(s for s in mac_steps if s["name"] == "Test")
         self.assertNotIn("--partition", mac_test["run"])
+        mac_rust_cache = next(s for s in mac_steps if s["name"] == "Cache Rust build")
+        self.assertEqual(mac_rust_cache["with"]["save-if"], "${{ github.ref == 'refs/heads/main' }}")
+        mac_save = next(s for s in mac_steps if s["name"] == "Save prebuilt libghostty-vt")
+        self.assertEqual(mac_save["if"], "steps.ghostty-cache.outputs.cache-hit != 'true'")
 
         win_entries = CI_WORKFLOW["jobs"]["rust-windows"]["strategy"]["matrix"]["include"]
         self.assertEqual(
@@ -395,7 +403,7 @@ class WorkflowIntegrityTests(unittest.TestCase):
     def test_only_macos_tests_disable_workspace_line_tables(self) -> None:
         jobs = CI_WORKFLOW["jobs"]
         mac_test = next(step for step in jobs["rust"]["steps"] if step["name"] == "Test")
-        self.assertEqual(mac_test["if"], "matrix.kind == 'test'")
+        self.assertNotIn("if", mac_test)
         self.assertCountEqual(
             re.findall(r"--config profile\.ci\.package\.([\w-]+)\.debug=0\b", mac_test["run"]),
             ["runner-app", "runner-daemon", "runner-core", "runner-terminal", "runner-cli", "ghostty-vt-sys"],
