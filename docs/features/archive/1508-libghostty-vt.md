@@ -54,7 +54,7 @@ Migrating `runner-terminal` to `libghostty-vt` (`vt-1.0.2`) removes `alacritty_t
 - Launcher UI, **Settings → Launcher**, `TERMINAL_BROWSER_TERMINAL_SOCKET` and macOS `⌘` browser routing ([#1492](https://github.com/yicheng47/runner/issues/1492)).
 - Replacing local `TerminalMirror` with a daemon-rendered IPC viewport protocol (see [Decisions](#decisions) 1).
 - Sixel or iTerm2 (`OSC 1337`) image protocols, tmux DCS passthrough unwrapping, or bundling `terminal-browser` / any browser engine.
-- Changing `#818` (`docs/features/818-terminal-round-trips.md`); `#818` is orthogonal and stays compatible with both phases.
+- Changing `#818` (`docs/features/archive/818-terminal-round-trips.md`); `#818` is orthogonal and stays compatible with both phases.
 
 ## Decisions
 

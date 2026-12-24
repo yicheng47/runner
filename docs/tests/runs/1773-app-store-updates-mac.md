@@ -30,3 +30,37 @@ Numbered screenshots and structured evidence are in `/private/tmp/q1773.RqVY0u/e
 The first relay pass established local title and output isolation. Its immediate shell readback did not establish a local semantic status transition. QA repeated only status isolation using a verified Client-local Codex lifecycle change and retained both attempts. One long native-control batch stalled and was retried in a fresh native-control session. No product failure was confirmed in either run.
 
 Archived eight owned chats and stopped four owned shells across the local, Host and Client profiles, including the retry. Each fixture profile reported zero live sessions before shutdown. Removed only the run-owned Codex trust entries. The two local roles, project, scratch checkouts, archived history and evidence were retained. Restored saved UI preferences byte-for-byte. Revoked the sole test pairing on Host, forgot Host on Client and logged out both disposable enrollments after each relay pass. Chrome showed the same two pre-run computers and two phones before and after the enrollments. Closed the dedicated Chrome windows, quit and unregistered the QA wrappers, stopped their daemons and verified that all three sockets disappeared. See `30`, `81`, `82`, `93`, `codex-trust-cleanup.txt` and `final-sockets-after-cleanup.txt`.
+
+## Coder measurements for #1773
+
+Preserved from the pruned [#1770 spec at v0.22.3](https://github.com/yicheng47/runner/blob/v0.22.3/docs/features/1770-gpui-responsiveness.md#measurements-for-1773). Both runs used the same five tests in serial on an Apple M3 Ultra Mac Studio with Cargo's unoptimized test profile and debug information. The first run used `b84931f0` with only the test fixtures and counters added (instrumentation patch SHA-256 `cea223d330e26a9c5077780b4fd798a1e149e83dfd9d9c465a423f8546f6d84c`). The second used the implementation with the tighter budgets (`12e8f22b`).
+
+```sh
+cargo nextest run --locked -p runner-app --lib --no-capture --stress-count 5 -E 'test(deterministic_ui_work_counts) | test(rapid_raw_shell_osc2) | test(store_updates_in_two_split_windows) | test(local_updates_beside_remote_sidebar) | test(async_bridge_attach_transitions)'
+```
+
+| Action | Callbacks | Scans / visits | Projections | Sidebar renders | Side panel renders | Pane renders | Terminal paints |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Hidden status | 1/1/1 | 1/2 → 0/0 | 4+0 → 2+0 | 2 → 1 | 2 → 0 | 4 → 0 | 4 → 0 |
+| Switch away from split | 4/4/4 → 4–5 each | 4/4 → 1/1 | 12+0 → 12–14+0 | 6 → 6–7 | 6 → 5–6 | 7 → 6–7 | 7 → 6–7 |
+| Switch back to split | 4–5 each → 4–6 each | 4–5/8–10 → 1/2 | 10–12+0 → 10–14+0 | 5–6 → 5–7 | 5–6 → 4–5 | 10–12 → 8–12 | 10–12 → 8–12 |
+| Six title changes | 2/2/2 | 2/4 → 0/0 | 4+0 | 2 | 0 | 7 | 7 |
+| Hidden checkout | 2/2/2 | 2/4 → 0/0 | 4+0 | 2 | 2 → 0 | 4 → 0 | 2 → 0 |
+| Visible unread | 2/2/2 | 2/4 → 0/0 | 4+0 | 2 | 2 → 0 | 4 → 2 | 2 → 1 |
+| Local status beside remote | 2/3/3 | 1/1 → 0/0 | 2+2 → 2+0 | 2 → 1 | 2 → 0 | 2 → 1 | 2 → 1 |
+| Shared sidebar settings | 2/3/3 | 1/1 → 0/0 | 2+2 | 2 | 2 → 0 | 2 → 0 | 2 → 0 |
+| Remote host status | 0/0/0 | 0/0 | 2+2 | 2 | 2 → 1 | 2 → 1 | 2 → 1 |
+| Unrelated status during gated mission attachment | 1/1/1 | 1/3 → 0/0 | 2+0 | 1 | 0 | 0 | 0 |
+
+| Action | Parent ms, median [min–max] | Candidate ms, median [min–max] |
+| --- | --- | --- |
+| Hidden status | 5.679 [5.523–5.800] | 2.111 [1.943–2.142] |
+| Switch away from split | 17.678 [17.261–17.777] | 18.992 [16.528–19.579] |
+| Switch back to split | 13.453 [11.653–13.669] | 13.404 [11.319–15.282] |
+| Six title changes | 11.081 [10.799–11.191] | 11.555 [11.281–11.795] |
+| Hidden checkout | 2.832 [2.818–2.852] | 1.250 [1.212–1.330] |
+| Visible unread | 2.898 [2.881–2.915] | 2.247 [2.200–2.343] |
+| Local status beside remote | 3.346 [3.282–3.707] | 1.446 [1.339–1.476] |
+| Shared sidebar settings | 3.395 [3.348–3.505] | 1.208 [1.173–1.280] |
+| Remote host status | 3.405 [3.378–3.595] | 2.916 [2.844–3.033] |
+| Unrelated status during gated mission attachment | 0.924 [0.918–0.954] | 1.021 [0.957–1.089] |

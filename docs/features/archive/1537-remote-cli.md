@@ -123,7 +123,7 @@ All remote mission subcommands resolve `<node>` first, verify the caller is not 
 
 ## Implementation phases
 
-Detailed file-by-file plan lives in [docs/impls/1537-remote-cli.md](../impls/1537-remote-cli.md). High-level phases:
+Detailed file-by-file plan lives in [docs/impls/1537-remote-cli.md](https://github.com/yicheng47/runner/blob/v0.22.3/docs/impls/1537-remote-cli.md). High-level phases:
 
 1. **Companion protocol & daemon (`runner-core`, `runner-daemon`, `runner-app`):** relax `ActionRequest::StartMission.crew` to `Option<String>`, advertise `"crewlessMissionStart"` in `FEATURES`, guard crewless `StartMission` in `route.rs` for older hosts, update desktop call site and protocol/companion fixture tests.
 2. **CLI transport, `runner node`, and `--node` resolver (`runner-cli`):** expose typed `remote_status`, `remote_trust`, `remote_computers`, `remote_overview`, and `remote_request` on `SocketClient` and `Caller` (keeping `runner call` closed to remote RPCs), add `Command::Node` (`list`/`show`, `visible_alias = "nodes"`), add global `--node`, update `write_subcommand_invocation` and `validate_remote_with` guardrails, and add `output.rs` views for `NodeList` and `NodeShow`.
@@ -132,7 +132,7 @@ Detailed file-by-file plan lives in [docs/impls/1537-remote-cli.md](../impls/153
 
 ## Verification
 
-This touches `runner-core`, `runner-daemon`, `runner-cli`, and `runner-app` (one-line call-site update for `Option<String>` crew), and starts/mutates missions that appear live in the remote desktop app's sidebar and remote view. Record live QA results in `docs/tests/runs/1537-remote-cli-<platform>.md` using the [same-Mac two-host relay/LAN fixture](../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos).
+This touches `runner-core`, `runner-daemon`, `runner-cli`, and `runner-app` (one-line call-site update for `Option<String>` crew), and starts/mutates missions that appear live in the remote desktop app's sidebar and remote view. Record live QA results in `docs/tests/runs/1537-remote-cli-<platform>.md` using the [same-Mac two-host relay/LAN fixture](../../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos).
 
 | Behavior | Live check and reason |
 | --- | --- |

@@ -13,13 +13,13 @@ After acquiring `script/qa-lock acquire --timeout 540`, QA built and launched th
 | Shell title · macOS zsh | Passed | `printf '\e]0;marker-818\a'; read -r` updated the Active tab row to `marker-818` while `read` was waiting. The terminal showed no subsequent output or prompt. | `shell-title.png` |
 | Live cwd and Shell title · Windows | Blocked | This run used the macOS host. Windows still needs native checks with explicit OSC 7 and OSC 0 emitters. | — |
 
-Live cwd remains unresolved under the PR A spec. The split check establishes that the latest cwd reached Runner and was used by the split action. This run did not compare the failed title or new-tab observations against the base build, so regression attribution is unverified. The Windows checks remain pending and `needs-live-test` stays on the PR. [PR A live checks](../../features/818-terminal-round-trips.md#live-checks)
+Live cwd remains unresolved under the PR A spec. The split check establishes that the latest cwd reached Runner and was used by the split action. This run did not compare the failed title or new-tab observations against the base build, so regression attribution is unverified. The Windows checks remain pending and `needs-live-test` stays on the PR. [PR A live checks](../../features/archive/818-terminal-round-trips.md#live-checks)
 
 QA closed the two owned shell panes (`01MAGMX8T5BZR7T9H8GM182S5V`, `01MAGMYPYRXB2KFWXKZ2A8P2FC`) and verified that neither remained in the session list. QA restored the sidebar view, quit and unregistered the wrapper, stopped the development daemon started by the run, verified both processes and the development socket were gone, and removed the three empty scratch folders. QA preserved the wrapper and evidence, left existing sessions alone, and released the shared lock.
 
 ## PR A rerun · 2026-12-23
 
-Jason clarified that the terminal title follows the foreground program and that `⌘N` from Recents uses the configured default directory. He approved checking the launcher's folder label from a shell tab in a project with no default folder. The original failure above records the earlier expectations. [Clarified Live cwd check](../../features/818-terminal-round-trips.md#live-checks)
+Jason clarified that the terminal title follows the foreground program and that `⌘N` from Recents uses the configured default directory. He approved checking the launcher's folder label from a shell tab in a project with no default folder. The original failure above records the earlier expectations. [Clarified Live cwd check](../../features/archive/818-terminal-round-trips.md#live-checks)
 
 Tested clean, reviewed candidate `e9c6d970e302f817b8854ec31ac5ee4f8f23a586` on the same host. After acquiring the QA lock, QA ran `make run`, verified byte-identical app and CLI copies with `cmp`, and used `/private/tmp/r818-q2.vp0Bhr/Runner 818 QA Rerun.app` (`com.wycstudios.runner.qa818rerun`) for native input. The development CLI confirmed the `runner-dev` endpoint. `project create` without `--path` returned `cwd: null` for `QA 818 vp0Bhr`. `session start --shell --project` started the original shell in the scratch `origin` folder.
 

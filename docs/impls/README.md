@@ -6,11 +6,9 @@ A plan is written on its feature's branch and lands in the pull request with the
 
 ## Active
 
-[Discover nodes and operate remote missions from the CLI](1537-remote-cli.md) ([#1537](https://github.com/yicheng47/runner/issues/1537)): Slice 1 (`runner node list|show`, global `--node`, crewless companion `StartMission`, and remote mission launch/lifecycle); follow-ups tracked in [#1806](https://github.com/yicheng47/runner/issues/1806), [#1807](https://github.com/yicheng47/runner/issues/1807), and [#1808](https://github.com/yicheng47/runner/issues/1808).
-
-[Terminal round trips](818-terminal-round-trips.md) ([#818](https://github.com/yicheng47/runner/issues/818)) covers the cross-platform socket benchmark and event-driven metadata in PR A, followed by typed input and conditional worker changes in PR B.
-
 [Remote control's 0.22 program](remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)): terminal resume, direct connections over Tailscale, instant typing, remote polish and SSH hosts, in that order. Its [plan](remote-control/plan.md) has each step's detail.
+
+Remote node and mission CLI ([#1537](https://github.com/yicheng47/runner/issues/1537)) and non-blocking terminal round trips ([#818](https://github.com/yicheng47/runner/issues/818)) shipped in 0.22.3 ([#1809](https://github.com/yicheng47/runner/pull/1809), [#1795](https://github.com/yicheng47/runner/pull/1795), [#1812](https://github.com/yicheng47/runner/pull/1812)); their canonical specs are archived at [1537-remote-cli.md](../features/archive/1537-remote-cli.md) and [818-terminal-round-trips.md](../features/archive/818-terminal-round-trips.md), and their tactical plans were deleted in the 0.22.3 sweep (available at [v0.22.3](https://github.com/yicheng47/runner/blob/v0.22.3/docs/impls/1537-remote-cli.md) and [v0.22.3](https://github.com/yicheng47/runner/blob/v0.22.3/docs/impls/818-terminal-round-trips.md)).
 
 Terminal capture and input from the CLI ([#1530](https://github.com/yicheng47/runner/issues/1530)) shipped in 0.22.2 ([#1748](https://github.com/yicheng47/runner/pull/1748), [#1762](https://github.com/yicheng47/runner/pull/1762)); its canonical spec is archived at [1530-pane-io.md](../features/archive/1530-pane-io.md) and its tactical two-PR plan was deleted in the 0.22.2 sweep (available at [v0.22.2](https://github.com/yicheng47/runner/blob/v0.22.2/docs/impls/1530-pane-io.md)).
 

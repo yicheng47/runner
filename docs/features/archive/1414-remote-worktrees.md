@@ -66,7 +66,7 @@ Advertise new action names and field capabilities in [`welcome.features`](../../
 - `checkoutReappeared` dismisses the fallback and refreshes the target for normal resume. `siblingBusy` explains that all members must be stopped and idle. Neither moves any path or retries automatically.
 - `invalidInput`, `occupied`, `dirty` and `staleTarget` give distinct safe explanations. Keep unrelated errors and runtime updates unchanged.
 
-**Responsiveness.** Treat host paths as strings, including Windows drive paths. Use host path and case rules without probing the client filesystem or abbreviating against its home directory. Bound host queries with existing deadlines and coalesce pending name checks. Ignore replies for a previous computer, connection, folder, form, input or archive target. Classify the five queries as reads under [route upgrades](../1736-safe-route-upgrades.md). Protect starts, archives, removals and resumes as writes. Never replay writes after disconnect.
+**Responsiveness.** Treat host paths as strings, including Windows drive paths. Use host path and case rules without probing the client filesystem or abbreviating against its home directory. Bound host queries with existing deadlines and coalesce pending name checks. Ignore replies for a previous computer, connection, folder, form, input or archive target. Classify the five queries as reads under [route upgrades](https://github.com/yicheng47/runner/blob/v0.22.3/docs/features/1736-safe-route-upgrades.md). Protect starts, archives, removals and resumes as writes. Never replay writes after disconnect.
 
 ## Implementation phases
 

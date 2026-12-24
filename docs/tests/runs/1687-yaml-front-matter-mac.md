@@ -1,6 +1,6 @@
 # #1687 — YAML front matter live QA on macOS
 
-2026-12-23. All three [feature checks](../../features/1687-yaml-front-matter.md#live-checks-for-the-implementation) and the selected Markdown coverage from [WS-FILES-03 and WS-FILES-06](../regression/workspace.md) passed. No required macOS check remains unresolved.
+2026-12-23. All three [feature checks](https://github.com/yicheng47/runner/blob/v0.22.3/docs/features/1687-yaml-front-matter.md#live-checks-for-the-implementation) and the selected Markdown coverage from [WS-FILES-03 and WS-FILES-06](../regression/workspace.md) passed. No required macOS check remains unresolved.
 
 ## Candidate and setup
 

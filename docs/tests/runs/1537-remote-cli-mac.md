@@ -1,6 +1,6 @@
 # #1537 remote mission CLI on macOS
 
-**2026-12-23, 14:03–14:16 CST · Passed. NO REMAINING MUST-FIX QA ISSUES.** All four live checks in the [feature spec](../../features/1537-remote-cli.md#verification) passed for PR #1809.
+**2026-12-23, 14:03–14:16 CST · Passed. NO REMAINING MUST-FIX QA ISSUES.** All four live checks in the [feature spec](../../features/archive/1537-remote-cli.md#verification) passed for PR #1809.
 
 ## Candidate and fixture
 

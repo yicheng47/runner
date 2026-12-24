@@ -2,7 +2,7 @@
 
 ## 2026-12-22 · Candidate 5ea1ff2a
 
-Tested `5ea1ff2ac4d8eaf5d7752cdfebfb4b2f4df279d5` on `fix/1273-mission-questions` from a clean worktree. macOS 26.6.2 (25G83), arm64, Runner app and CLI 0.22.2 (dev), and Codex CLI 0.179.0. The coder and reviewer supplied the automated and review verdicts for that SHA. This run covers the four [feature checks](../../features/1273-mission-questions.md#verification) plus the review's keyboard, notification and pagination details.
+Tested `5ea1ff2ac4d8eaf5d7752cdfebfb4b2f4df279d5` on `fix/1273-mission-questions` from a clean worktree. macOS 26.6.2 (25G83), arm64, Runner app and CLI 0.22.2 (dev), and Codex CLI 0.179.0. The coder and reviewer supplied the automated and review verdicts for that SHA. This run covers the four [feature checks](../../features/archive/1273-mission-questions.md#verification) plus the review's keyboard, notification and pagination details.
 
 Acquired `script/qa-lock` before `make run`. The three native wrappers used byte-identical copies of the built app and CLI. App SHA-256 `6462dbb7addb28e9803338a1d30f55aa5791382941cd4a910f1e79236c5cc652`. CLI SHA-256 `22d06c7e040411010dfbc6a59a63aa6b996cf94870f25f9fb14454f3d6c410b3`. Verified `status --json` against each development endpoint, including after restart. Used native computer use for app interactions and real-cursor moves for hover and resize. All filenames below are relative to `/private/tmp/r1273.6XgBQF/evidence/`. The remote test used the hosted relay with two private HOMEs on one Mac. Bounded agent fixtures used the existing Codex sign-in, GPT-6.3-Astra at low effort and standard speed. An initial `gpt-5.4-mini` turn was refused by the account. The supported-model retry used a fresh mission and supplied the scored delivery evidence.
 

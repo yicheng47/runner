@@ -2,7 +2,7 @@
 
 Tracking issue: [#818](https://github.com/yicheng47/runner/issues/818). No new screen and no visible change apart from responsiveness. The implementation touches the client protocol's transport, `runnerd`'s connection server, and the session manager's terminal input, so its implementation pull request carries `core-review`.
 
-Line references are to `main` at `082ba2be` (2026-12-23), refreshing the 2026-11-24 spec (`bf31c0ff`, [#1471](https://github.com/yicheng47/runner/pull/1471)) for the `libghostty-vt` single-owner actor architecture ([#1509](https://github.com/yicheng47/runner/pull/1509)), `MirrorActor` RPC decoupling (`83afcf9b`), checked CLI pane input ([#1530](https://github.com/yicheng47/runner/issues/1530)), and standardized Cargo benchmarks ([#1775](https://github.com/yicheng47/runner/pull/1775)). Detailed implementation mechanics live in [docs/impls/818-terminal-round-trips.md](../impls/818-terminal-round-trips.md).
+Line references are to `main` at `082ba2be` (2026-12-23), refreshing the 2026-11-24 spec (`bf31c0ff`, [#1471](https://github.com/yicheng47/runner/pull/1471)) for the `libghostty-vt` single-owner actor architecture ([#1509](https://github.com/yicheng47/runner/pull/1509)), `MirrorActor` RPC decoupling (`83afcf9b`), checked CLI pane input ([#1530](https://github.com/yicheng47/runner/issues/1530)), and standardized Cargo benchmarks ([#1775](https://github.com/yicheng47/runner/pull/1775)). Detailed implementation mechanics live in [docs/impls/818-terminal-round-trips.md](https://github.com/yicheng47/runner/blob/v0.22.3/docs/impls/818-terminal-round-trips.md).
 
 ## Motivation
 
@@ -35,7 +35,7 @@ The observation exists for `InputTracker`: draft-aware delivery (`MIS-DRAFT-01`)
    - **Delivery hold:** `publish_delivery_hold` deduplicates unchanged holds and emits `router/delivery-blocked` (`session/manager/terminal.rs:1031-1057`).
    - **Size and controller:** delivered in `SNAPSHOT` and `Resized` frames (`terminal.rs:3060-3084`, `:4794`).
    - **Link cwd:** omitted (`None`) from `metadata()` (`session/manager/terminal.rs:1720`) and fetched lazily once via `terminal_link_cwd` (`terminal.rs:5606-5613`).
-   - **Live cwd:** `TerminalEffect::PwdChanged` updates `self.shared.live_cwd` directly on the VT actor thread with no `HostEffect` and no event (`model.rs:1204-1211`). Mirrors rely on output-driven metadata refreshes to pick up directory changes. `AppStore::terminal_labels` caches the directory for the Files and Changes checkout picker via `live_terminal_cwd` (`crates/runner-app/src/app_store.rs:717`, `surfaces/files/picker.rs:225,278`). Split shells and New chat in an empty pane use the sibling shell’s live directory through `session_start_cwd` (`surfaces/start_chat/mod.rs:275`). For a project without a default folder, the launcher uses its most recent tab’s directory through `latest_project_tab_cwd` (`surfaces/start_chat/launcher.rs:818,1759`). A [terminal title](../guide/guides/chats-and-windows.md) follows the foreground program and falls back to the idle shell name. [⌘N from Recents](../guide/concepts/projects.md) uses the configured default directory.
+   - **Live cwd:** `TerminalEffect::PwdChanged` updates `self.shared.live_cwd` directly on the VT actor thread with no `HostEffect` and no event (`model.rs:1204-1211`). Mirrors rely on output-driven metadata refreshes to pick up directory changes. `AppStore::terminal_labels` caches the directory for the Files and Changes checkout picker via `live_terminal_cwd` (`crates/runner-app/src/app_store.rs:717`, `surfaces/files/picker.rs:225,278`). Split shells and New chat in an empty pane use the sibling shell’s live directory through `session_start_cwd` (`surfaces/start_chat/mod.rs:275`). For a project without a default folder, the launcher uses its most recent tab’s directory through `latest_project_tab_cwd` (`surfaces/start_chat/launcher.rs:818,1759`). A [terminal title](../../guide/guides/chats-and-windows.md) follows the foreground program and falls back to the idle shell name. [⌘N from Recents](../../guide/concepts/projects.md) uses the configured default directory.
    - `TerminalBridge` already triggers `request_metadata_refresh(true)` on `"session/updated"`, `"terminal/metadata-changed"`, and `"router/delivery-blocked"` (`terminal.rs:6687-6698`), but drops a failed metadata fetch silently and ignores `"daemon/lagged"` (`managed.rs:240-253`).
 
 ## Scope
@@ -103,12 +103,12 @@ If Phase 2's measurements and attribution do not justify Phase 3, record the num
    - **Caller-side latency metrics:** measure `send_text()` return latency (`call_p50_ms`, `call_p99_ms`, `call_max_ms`) separately from full PTY echo round-trip (`echo_p50_ms`, `echo_p99_ms`, `echo_max_ms`).
    - **Deterministic work counters:** scope counters per session and window, separating lifecycle/recovery RPCs from output-caused `metadata_rpcs`, recording `observe_input_rpcs`, and counting both transport-level `Resync` frames and post-setup reattaches (catching `PushMailbox` internal resyncs).
 
-   Record the unchanged `main` baseline on macOS and on the Windows PC in `docs/tests/runs/818-terminal-round-trips-both.md`, following [performance-benchmarks.md](../tests/performance-benchmarks.md) repeatability conventions.
+   Record the unchanged `main` baseline on macOS and on the Windows PC in `docs/tests/runs/818-terminal-round-trips-both.md`, following [performance-benchmarks.md](../../tests/performance-benchmarks.md) repeatability conventions.
 1. **Output metadata events and loss recovery.** Implement `TerminalHost::live_cwd_changed`, `HostEffect::LiveCwdChanged`, bounded failed-fetch retry, `"daemon/lagged"` reconciliation, removal of output/resize metadata refreshes, and app/terminal test fixture reconciliations. Rerun Phase 0 and record before/after numbers.
 2. **Non-blocking typing.** Skip idle `set_composing(false)` RPCs in `ime.rs`, and implement `wire::TYPED_INPUT`, `Transport::typed_input`, atomic `SessionManager::desktop_typed_input`, single-guard `PendingDesktopInput`, and the `Composing` input-FIFO barrier. Rerun Phase 0 and record before/after numbers.
 3. **Session-local observation (conditional).** Implement only if Phase 2's measurements and wait attribution show `model.observe_input` cross-session stalls under `terminal_control`; otherwise record the skip rationale and numbers in `docs/tests/runs/818-terminal-round-trips-both.md`.
 
-The work lands across two sequential pull requests (see [docs/impls/818-terminal-round-trips.md](../impls/818-terminal-round-trips.md#delivery-split-and-pr-shape)): PR A (Phases 0 and 1, `Refs #818`) and PR B (Phase 2, plus Phase 3 if triggered, `Fixes #818`). Within each PR, each phase lands as its own independently building commit.
+The work lands across two sequential pull requests (see [docs/impls/818-terminal-round-trips.md](https://github.com/yicheng47/runner/blob/v0.22.3/docs/impls/818-terminal-round-trips.md#delivery-split-and-pr-shape)): PR A (Phases 0 and 1, `Refs #818`) and PR B (Phase 2, plus Phase 3 if triggered, `Fixes #818`). Within each PR, each phase lands as its own independently building commit.
 
 ## Verification
 
@@ -131,7 +131,7 @@ The work lands across two sequential pull requests (see [docs/impls/818-terminal
 
 ### Live checks
 
-Run by a `neon trio` `qa` slot in the development app on macOS (and Windows where supported; `TERM-IME-01` is recorded `Blocked` on Windows if native Pinyin IME is unavailable on the host per [docs/tests/regression/README.md](../tests/regression/README.md), and because Windows has no built-in Unix shell integration in `shell_integration.rs:30-35`, Windows Live cwd and Shell title checks use explicit OSC 7 / OSC 0 emitters or record the platform gap explicitly):
+Run by a `neon trio` `qa` slot in the development app on macOS (and Windows where supported; `TERM-IME-01` is recorded `Blocked` on Windows if native Pinyin IME is unavailable on the host per [docs/tests/regression/README.md](../../tests/regression/README.md), and because Windows has no built-in Unix shell integration in `shell_integration.rs:30-35`, Windows Live cwd and Shell title checks use explicit OSC 7 / OSC 0 emitters or record the platform gap explicitly):
 
 | Check | Why |
 | --- | --- |
