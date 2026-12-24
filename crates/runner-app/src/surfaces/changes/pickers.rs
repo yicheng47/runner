@@ -192,6 +192,10 @@ impl ChangesView {
         let return_focus = self.base_picker.take().map(|p| p.return_focus);
         let (top_and_branch, sync_info) = match &mut self.body {
             Body::Root(state) => {
+                // Immediately invalidate any older in-flight snapshot (even when
+                // coalesced into `pending_snapshot`) so a stale `base_missing`
+                // result for an old base can never clear the newly chosen base.
+                state.snapshot_seq += 1;
                 state.missing_base_notice = None;
                 state.chosen_base = next_base.clone();
                 let top_and_branch = state

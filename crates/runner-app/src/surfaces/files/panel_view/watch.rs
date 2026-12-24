@@ -59,6 +59,7 @@ impl FilesView {
 
     fn unwatch(&mut self, cx: &mut Context<Self>) {
         self.watched_wsl_stopped = false;
+        self.watch_status_seq += 1;
         if let Some(root) = self.watched.take() {
             self.chain_watch(cx, move |client| {
                 let _ = client.files_unwatch(&root);
@@ -66,8 +67,9 @@ impl FilesView {
         }
     }
 
-    /// Watches the root while the view is shown, and reads its status once
-    /// watching, since a root someone else already watches reports none.
+    /// Watches the root while the view is shown, and reads its watch-backed
+    /// status once watching, since a root someone else already watches emits no
+    /// new initial status event.
     pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
         let wanted = self
             .shown
@@ -89,31 +91,45 @@ impl FilesView {
             });
             return;
         }
-        // Changes made while unwatched never arrived, so list and read again.
+        // Changes made while unwatched never arrived, so list loaded folders again.
+        // Open tabs reload via `UnifiedViewer::set_shown` only when `hidden_stale`.
         if let Some(tree) = self.tree_ref() {
             let folders = tree.loaded_folders();
             self.load(folders, cx);
-            self.viewer
-                .update(cx, |viewer, cx| viewer.reload_changed(None, cx));
         }
+        self.watch_status_seq += 1;
+        let status_seq = self.watch_status_seq;
+        #[cfg(test)]
+        let hold_gate = self.hold_watched_status.then(|| {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.held_watched_status
+                .push((tx, std::sync::Arc::clone(&ready)));
+            (rx, ready)
+        });
         let (status_tx, status_rx) = futures::channel::oneshot::channel();
         self.chain_watch(cx, move |client| {
             let _ = status_tx.send(
                 client
                     .files_watch(&root)
-                    .and_then(|()| client.files_status(&root))
+                    .and_then(|()| client.files_watched_status(&root))
                     .map(PreparedStatus::new),
             );
         });
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let Ok(result) = status_rx.await else { return };
+            #[cfg(test)]
+            if let Some((rx, ready)) = hold_gate {
+                ready.store(true, std::sync::atomic::Ordering::Release);
+                let _ = rx.await;
+            }
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
+                if this.generation != generation || this.watch_status_seq != status_seq {
                     return;
                 }
                 match result {
-                    Ok(status) => this.apply_status(status, true, cx),
+                    Ok(status) => this.apply_status(status, 0, None, true, true, cx),
                     Err(error) => {
                         this.status_error = Some(error.to_string().into());
                         cx.notify();
@@ -127,20 +143,34 @@ impl FilesView {
     pub(super) fn apply_status(
         &mut self,
         status: Arc<PreparedStatus>,
+        watch_id: u64,
+        flush_seq: Option<u64>,
+        initial: bool,
         sync_viewer: bool,
         cx: &mut Context<Self>,
     ) {
         if let Body::Root(state) = &mut self.body {
+            self.watch_status_seq += 1;
+            let unchanged_initial = initial
+                && !self.status_stale
+                && state
+                    .tree
+                    .status()
+                    .is_some_and(|current| current == &status.status);
             self.status_error = None;
             self.status_stale = false;
             let root_path = state.root.path.clone();
-            state.tree.set_status(status.clone());
+            if !unchanged_initial {
+                state.tree.set_status(status.clone());
+            }
             if sync_viewer {
                 self.viewer.update(cx, |viewer, cx| {
-                    viewer.set_status_snapshot(&root_path, status, cx)
+                    viewer.set_status_snapshot(&root_path, status, watch_id, flush_seq, initial, cx)
                 });
             }
-            cx.notify();
+            if !unchanged_initial {
+                cx.notify();
+            }
         }
     }
 
@@ -172,7 +202,13 @@ impl FilesView {
                 };
                 self.load(folders, cx);
             }
-            FilesEvent::Status { root, status } => {
+            FilesEvent::Status {
+                root,
+                status,
+                watch_id,
+                flush_seq,
+                initial,
+            } => {
                 if !self.shown {
                     return;
                 }
@@ -183,7 +219,7 @@ impl FilesView {
                     return;
                 }
                 if self.root_path() == Some(root.as_path()) {
-                    self.apply_status(status.clone(), true, cx);
+                    self.apply_status(status.clone(), *watch_id, *flush_seq, *initial, true, cx);
                 }
             }
             FilesEvent::Resync { rewatch } => {
@@ -202,6 +238,8 @@ impl FilesView {
                 if *rewatch {
                     // The daemon forgot its watches; nothing to release.
                     self.watched = None;
+                    self.watched_wsl_stopped = false;
+                    self.watch_status_seq += 1;
                     self.sync_watch(cx);
                 } else if let Some(root) = self.watched.clone() {
                     self.request(
@@ -209,7 +247,7 @@ impl FilesView {
                         move |client| client.files_status(&root).map(PreparedStatus::new),
                         |this, result, cx| {
                             if let Ok(status) = result {
-                                this.apply_status(status, true, cx);
+                                this.apply_status(status, 0, None, false, true, cx);
                             }
                         },
                     );

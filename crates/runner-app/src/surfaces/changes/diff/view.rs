@@ -707,6 +707,11 @@ impl UnifiedDiffView {
     }
 
     #[cfg(test)]
+    pub(crate) fn new_document_text(&self) -> &str {
+        self.new_doc.text()
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_selection_for_test(
         &mut self,
         start: DiffPos,

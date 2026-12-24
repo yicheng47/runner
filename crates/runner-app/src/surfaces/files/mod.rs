@@ -95,6 +95,9 @@ pub(crate) enum FilesEvent {
     Status {
         root: PathBuf,
         status: Arc<PreparedStatus>,
+        watch_id: u64,
+        flush_seq: Option<u64>,
+        initial: bool,
     },
     Viewed(ChangesViewed),
     RootChanged {
@@ -700,6 +703,9 @@ impl FilesPanel {
                     v.set_chrome(chrome);
                     v.set_shown(has_viewer, rail_watches, changes_rail_shown, cx);
                 });
+                if changes_rail_shown && let Some(changes) = &changes_opt {
+                    changes.update(cx, |v, cx| v.sync_viewer_watch_status(cx));
+                }
             }
         }
 
@@ -986,6 +992,9 @@ impl FilesPanel {
                 cx,
             );
         });
+        if show_rail_column && !not_in_git {
+            changes.update(cx, |v, cx| v.sync_viewer_watch_status(cx));
+        }
         let zoom = settings(cx).map_or(1., |s| s.app_zoom);
         if has_viewer {
             self.compose_split(

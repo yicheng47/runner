@@ -126,6 +126,18 @@ pub struct ChangesFiles {
     pub totals: ChangesTotals,
 }
 
+/// Composite Changes rail snapshot returned by `changes_snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangesSnapshot {
+    pub commits: ChangesCommits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncommitted: Option<ChangesFiles>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<ChangesFiles>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_files: Vec<(String, ChangesFiles)>,
+}
+
 /// File mode change (`100644` -> `100755`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeChange {
@@ -202,6 +214,16 @@ pub struct ChangesDiff {
     pub mode_change: Option<ModeChange>,
     #[serde(default)]
     pub conflicted: bool,
+    #[serde(default)]
+    pub viewed: bool,
+    #[serde(default)]
+    pub changed_since_viewed: bool,
+    #[serde(default)]
+    pub has_head: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_base: Option<String>,
     pub body: DiffBody,
 }
 

@@ -15,7 +15,7 @@ pub(crate) use worktree::{worktree_checkout, worktree_remove};
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use runner_core::protocol::files::{
@@ -220,10 +220,82 @@ fn record_wsl_lru_entry(
     }
 }
 
+/// Tracks a root watcher's OS-watch installation and initial `git status`
+/// settling so client `files_watch` can wait outside `ConnectionWindows::owners`
+/// and `files_watched_status` can reuse the watcher's status without running a
+/// duplicate `git status`.
+#[derive(Default)]
+pub struct WatchReadiness {
+    state: Mutex<WatchReadinessState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WatchReadinessState {
+    watches_installed: bool,
+    initial_settled: bool,
+    latest_status: Option<std::result::Result<Arc<GitStatus>, String>>,
+}
+
+impl WatchReadiness {
+    pub fn wait_watches_installed(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while !state.watches_installed {
+            state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    pub(crate) fn mark_watches_installed(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.watches_installed {
+            state.watches_installed = true;
+            self.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn settle_initial(
+        &self,
+        status: Option<std::result::Result<Arc<GitStatus>, String>>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.watches_installed = true;
+        state.initial_settled = true;
+        state.latest_status = status;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn update_latest_status(&self, status: std::result::Result<Arc<GitStatus>, String>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.latest_status = Some(status);
+    }
+
+    pub(crate) fn clear_latest_status(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.latest_status = None;
+    }
+
+    pub(crate) fn settle_on_drop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut woke = false;
+        if !state.watches_installed {
+            state.watches_installed = true;
+            woke = true;
+        }
+        if !state.initial_settled {
+            state.initial_settled = true;
+            woke = true;
+        }
+        if woke {
+            self.changed.notify_all();
+        }
+    }
+}
+
 /// What watching a root needs from the disk, read before any lock is taken.
 pub struct PreparedWatch {
     git: Option<Git>,
     root_canonical: PathBuf,
+    repo: Option<git::RepoPaths>,
     checkout_top: Option<PathBuf>,
     wsl_distro: Option<String>,
     wsl_dormant: bool,
@@ -235,6 +307,7 @@ struct Watched {
     /// Shared with `RootWatch` so dormant WSL watches populate `checkout_top`
     /// once the distro boots and `init_wsl_active` runs (#988).
     checkout_top: Arc<Mutex<Option<PathBuf>>>,
+    readiness: Arc<WatchReadiness>,
     _watch: watch::RootWatch,
 }
 
@@ -316,6 +389,7 @@ pub struct FilesService {
     git_missing_logged: Arc<AtomicBool>,
     worktree_list_without_z: Arc<AtomicBool>,
     status_runs: Arc<StatusRuns>,
+    watch_seq: AtomicU64,
     watches: Mutex<HashMap<PathBuf, Watched>>,
     worktree_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     pub(crate) worktree_gate: worktree::WorktreeGate,
@@ -325,8 +399,10 @@ pub struct FilesService {
     overview_deadline_ms: std::sync::atomic::AtomicU64,
     /// Holds the next [`Self::prepare_watch`]: it reports on the first and
     /// waits on the second.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     watch_gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(any(test, feature = "test-support"))]
+    fail_next_watch: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     git_find_gate: TestGate,
     #[cfg(test)]
@@ -352,6 +428,7 @@ impl FilesService {
             git_missing_logged: Arc::new(AtomicBool::new(false)),
             worktree_list_without_z: Default::default(),
             status_runs: Default::default(),
+            watch_seq: AtomicU64::new(1),
             watches: Default::default(),
             worktree_locks: Default::default(),
             worktree_gate: Default::default(),
@@ -361,8 +438,10 @@ impl FilesService {
             overview_deadline_ms: std::sync::atomic::AtomicU64::new(
                 crate::companion::core::OVERVIEW_DEADLINE.as_millis() as u64,
             ),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             watch_gate: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_next_watch: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             git_find_gate: Default::default(),
             #[cfg(test)]
@@ -480,6 +559,44 @@ impl FilesService {
         }
     }
 
+    /// Returns the root's watch-backed `git status`, waiting for the watcher's
+    /// initial status to settle when freshly subscribed, or returning the
+    /// watcher's latest successful snapshot when already settled. Falls back to
+    /// [`Self::status`] when unwatched or when recovering from a prior failure.
+    pub fn watched_status(&self, root: &Path) -> Result<GitStatus> {
+        if self.stopped_wsl_distro(root).is_some() {
+            return Ok(self
+                .status_runs
+                .cached(root)
+                .map(|cached| (*cached).clone())
+                .unwrap_or_default());
+        }
+        let readiness = self
+            .watches
+            .lock()
+            .unwrap()
+            .get(root)
+            .map(|watched| Arc::clone(&watched.readiness));
+        let Some(readiness) = readiness else {
+            return self.status(root);
+        };
+        let mut state = readiness.state.lock().unwrap_or_else(|p| p.into_inner());
+        let waited_for_initial = !state.initial_settled;
+        while !state.initial_settled {
+            state = readiness
+                .changed
+                .wait(state)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        let latest = state.latest_status.clone();
+        drop(state);
+        match latest {
+            Some(Ok(status)) => Ok((*status).clone()),
+            Some(Err(error)) if waited_for_initial => Err(Error::msg(error)),
+            Some(Err(_)) | None => self.status(root),
+        }
+    }
+
     /// Lists a folder without running git: ignored entries are marked from
     /// the root's last status, and unmarked before its first.
     pub fn list(&self, root: &Path, folder: &str) -> Result<Vec<DirEntry>> {
@@ -553,13 +670,18 @@ impl FilesService {
 
     pub fn watch(&self, client: u64, root: PathBuf) -> Result<()> {
         let prepared = self.prepare_watch(&root)?;
-        self.subscribe(client, root, prepared)
+        let _readiness = self.subscribe(client, root, prepared)?;
+        Ok(())
     }
 
     /// The part of watching that touches the disk, which can hang on a network
     /// drive: run it holding no lock that anything else waits on.
     pub fn prepare_watch(&self, root: &Path) -> Result<PreparedWatch> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
+        if self.fail_next_watch.swap(false, Ordering::AcqRel) {
+            return Err(Error::msg("injected prepare_watch failure"));
+        }
+        #[cfg(any(test, feature = "test-support"))]
         let gate = self.watch_gate.lock().unwrap().take();
         let wsl_distro =
             runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy()).map(|unc| unc.distro);
@@ -572,6 +694,7 @@ impl FilesService {
                 return Ok(PreparedWatch {
                     git,
                     root_canonical: root.to_path_buf(),
+                    repo: None,
                     checkout_top: None,
                     wsl_distro: Some(distro.clone()),
                     wsl_dormant: true,
@@ -582,7 +705,7 @@ impl FilesService {
         let root_owned = root.to_path_buf();
         self.path_lookup.run(root, move |budget| {
             let op_deadline = std::time::Instant::now() + budget;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some((entered, release)) = gate {
                 entered.send(()).unwrap();
                 release.recv().unwrap();
@@ -592,20 +715,20 @@ impl FilesService {
                 .canonicalize()
                 .unwrap_or_else(|_| root_owned.clone());
             let git = git_lookup.find_for(&root_owned);
-            let checkout_top = match git.as_ref() {
+            let repo = match git.as_ref() {
                 Some(git) => git
                     .with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()))
-                    .try_rev_parse(&root_owned)?
-                    .map(|repo| repo.top),
+                    .try_rev_parse(&root_owned)?,
                 None => None,
-            }
-            .or_else(|| {
+            };
+            let checkout_top = repo.as_ref().map(|repo| repo.top.clone()).or_else(|| {
                 git::checkout_top(&root_canonical)
                     .map(|(top, _)| runner_core::app_paths::normalize_checkout_path(&top))
             });
             Ok(PreparedWatch {
                 git,
                 root_canonical,
+                repo,
                 checkout_top,
                 wsl_distro,
                 wsl_dormant: false,
@@ -615,18 +738,28 @@ impl FilesService {
 
     /// Subscribes `client` to `root`'s `files/changed` and `files/status`.
     /// The first subscriber starts the root's watcher, which reports its
-    /// first status as soon as it has run.
-    pub fn subscribe(&self, client: u64, root: PathBuf, prepared: PreparedWatch) -> Result<()> {
+    /// first status as soon as it has run. Returns immediately without
+    /// waiting on disk, OS watch installation, or `git status`.
+    pub fn subscribe(
+        &self,
+        client: u64,
+        root: PathBuf,
+        prepared: PreparedWatch,
+    ) -> Result<Arc<WatchReadiness>> {
         let mut watches = self.watches.lock().unwrap();
         if let Some(watched) = watches.get_mut(&root) {
             *watched.subscribers.entry(client).or_default() += 1;
-            return Ok(());
+            return Ok(Arc::clone(&watched.readiness));
         }
+        let watch_id = self.watch_seq.fetch_add(1, Ordering::Relaxed);
         let checkout_top = Arc::new(Mutex::new(prepared.checkout_top.clone()));
+        let readiness = Arc::new(WatchReadiness::default());
         let watch = watch::RootWatch::spawn(
+            watch_id,
             root.clone(),
             prepared,
             Arc::clone(&checkout_top),
+            Arc::clone(&readiness),
             self.events.clone(),
             self.status_runs.clone(),
             self.wsl(),
@@ -637,10 +770,11 @@ impl FilesService {
             Watched {
                 subscribers: HashMap::from([(client, 1)]),
                 checkout_top,
+                readiness: Arc::clone(&readiness),
                 _watch: watch,
             },
         );
-        Ok(())
+        Ok(readiness)
     }
 
     pub fn unwatch(&self, client: u64, root: &Path) {
@@ -712,14 +846,17 @@ impl FilesService {
 
     /// Holds the next watch's preparation until the returned sender is used;
     /// the receiver reports that it has begun.
-    #[cfg(test)]
-    pub(crate) fn hold_next_watch(
-        &self,
-    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_next_watch(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *self.watch_gate.lock().unwrap() = Some((entered_tx, release_rx));
         (entered_rx, release_tx)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_watch(&self) {
+        self.fail_next_watch.store(true, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -975,6 +1112,7 @@ pub fn read_if_changed(
 
 pub use changes::{
     changes_branches, changes_commits, changes_diff, changes_files, changes_set_viewed,
+    changes_snapshot,
 };
 
 #[cfg(test)]

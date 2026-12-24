@@ -21,8 +21,15 @@ impl ChangesView {
         .detach();
     }
 
-    pub(super) fn resolve(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn bump_generation(&mut self) {
         self.generation += 1;
+        if let Body::Root(state) = &mut self.body {
+            state.in_flight_snapshot_seq = None;
+        }
+    }
+
+    pub(super) fn resolve(&mut self, cx: &mut Context<Self>) {
+        self.bump_generation();
         if self.context.remote {
             self.body = Body::Remote;
             self.sync_watch(cx);
@@ -114,7 +121,7 @@ impl ChangesView {
                 if root.path == state.root.path && root.git.is_some()
         );
         if !same {
-            self.generation += 1;
+            self.bump_generation();
             self.base_picker = None;
             self.checkout_picker = None;
         }
@@ -148,9 +155,6 @@ impl ChangesView {
                     && same
                 {
                     state.root = root;
-                    if self.shown {
-                        self.load_snapshot_inner(true, true, false, cx);
-                    }
                 } else {
                     self.files_scroll = UniformListScrollHandle::new();
                     let entity_id = cx.entity_id();
@@ -179,6 +183,10 @@ impl ChangesView {
                         highlighted_list_row: 0,
                         snapshot_seq: 0,
                         files_seq: 0,
+                        opening_snapshot_started: false,
+                        last_flush_token: None,
+                        in_flight_snapshot_seq: None,
+                        pending_snapshot: None,
                     }));
                     if let Body::Root(state) = &self.body
                         && self.pending_restore.as_ref().is_some_and(|pending| {
@@ -188,9 +196,6 @@ impl ChangesView {
                         self.pending_restore = None;
                     }
                     self.notify_owner(cx);
-                    if self.shown {
-                        self.load_snapshot_inner(true, true, false, cx);
-                    }
                 }
             }
             Ok(FilesRootOutcome::ChooseFolder) => {
@@ -224,7 +229,7 @@ impl ChangesView {
             self.viewer
                 .update(cx, |viewer, cx| viewer.sync_root(root_outcome, cx));
         }
-        self.watched_root_changed(cx);
+        self.watched_root_changed_with_refresh(same, cx);
         cx.notify();
     }
 
@@ -328,10 +333,18 @@ impl ChangesView {
     // ── Watch & live events ────────────────────────────────────────────
 
     fn watched_root_changed(&mut self, cx: &mut Context<Self>) {
+        self.watched_root_changed_with_refresh(false, cx);
+    }
+
+    fn watched_root_changed_with_refresh(
+        &mut self,
+        refresh_if_already_watching: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.watched.as_deref() != self.watched_git_root() {
             self.unwatch(cx);
         }
-        self.sync_watch(cx);
+        self.sync_watch_inner(refresh_if_already_watching, cx);
     }
 
     fn chain_watch(
@@ -349,7 +362,96 @@ impl ChangesView {
         }));
     }
 
+    fn after_watch_chain(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<()> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let previous = self.watch_chain.take();
+        self.watch_chain = Some(cx.background_spawn(async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let _ = tx.send(());
+        }));
+        rx
+    }
+
+    fn schedule_snapshot_after_watch_chain(
+        &mut self,
+        reload_same_diff: bool,
+        clear_error: bool,
+        allow_preview_replace: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ready = self.after_watch_chain(cx);
+        let generation = self.generation;
+        let watch_epoch = self.watch_epoch;
+        cx.spawn(async move |this, cx| {
+            if ready.await.is_err() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.generation == generation && this.watch_epoch == watch_epoch && this.shown {
+                    this.load_snapshot_inner(
+                        reload_same_diff,
+                        clear_error,
+                        allow_preview_replace,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Sequences a watch-backed status fetch for the shared `UnifiedViewer`
+    /// strictly after `ChangesView`'s `watch_chain` finishes `files_watch`,
+    /// avoiding a race against `RootWatch`'s initial `git status`.
+    pub(crate) fn sync_viewer_watch_status(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.watched_wsl_stopped {
+            return;
+        }
+        let Some(root) = self.watched.clone() else {
+            return;
+        };
+        let Some(watch_status_seq) = self
+            .viewer
+            .update(cx, |viewer, _| viewer.begin_watch_status_if_needed(&root))
+        else {
+            return;
+        };
+        let ready = self.after_watch_chain(cx);
+        let client = self.client.clone();
+        let req_root = root.clone();
+        let task = cx.background_spawn(async move {
+            let _ = ready.await;
+            client
+                .files_watched_status(&req_root)
+                .map(super::files::tree::PreparedStatus::new)
+        });
+        let viewer = self.viewer.clone();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            viewer.update(cx, |viewer, cx| match result {
+                Ok(status) => {
+                    viewer.apply_watched_status_reply(&root, watch_status_seq, status, cx);
+                }
+                Err(_) => {
+                    viewer.finish_watch_status_request(watch_status_seq);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn unwatch(&mut self, cx: &mut Context<Self>) {
+        self.watched_wsl_stopped = false;
+        self.watch_epoch += 1;
+        if let Body::Root(state) = &mut self.body {
+            state.opening_snapshot_started = false;
+            state.last_flush_token = None;
+        }
         if let Some(root) = self.watched.take() {
             self.chain_watch(cx, move |client| {
                 let _ = client.files_unwatch(&root);
@@ -358,6 +460,10 @@ impl ChangesView {
     }
 
     pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
+        self.sync_watch_inner(false, cx);
+    }
+
+    fn sync_watch_inner(&mut self, refresh_if_already_watching: bool, cx: &mut Context<Self>) {
         let wanted = self
             .shown
             .then(|| self.watched_git_root().map(Path::to_path_buf))
@@ -372,21 +478,51 @@ impl ChangesView {
             self.resolve(cx);
             return;
         }
-        if self.watched == wanted {
+        let watch_matches = self.watched == wanted && self.watched_wsl_stopped == is_wsl_stopped;
+        if !watch_matches {
+            if self.watched != wanted {
+                self.unwatch(cx);
+            }
+            let Some(root) = wanted else {
+                self.watched_wsl_stopped = false;
+                return;
+            };
+            let need_subscribe = self.watched.as_deref() != Some(root.as_path());
+            self.watched = Some(root.clone());
+            self.watched_wsl_stopped = is_wsl_stopped;
+            if need_subscribe {
+                let subscribe_root = root.clone();
+                self.chain_watch(cx, move |client| {
+                    let _ = client.files_watch(&subscribe_root);
+                });
+            }
+            if let Body::Root(state) = &mut self.body
+                && !state.opening_snapshot_started
+            {
+                state.opening_snapshot_started = true;
+                self.schedule_snapshot_after_watch_chain(true, true, false, cx);
+            }
+            if !is_wsl_stopped {
+                self.sync_viewer_watch_status(cx);
+            }
             return;
         }
-        self.unwatch(cx);
-        let Some(root) = wanted else {
+
+        if wanted.is_none() || is_wsl_stopped {
             return;
+        }
+        let started_opening = if let Body::Root(state) = &mut self.body
+            && !state.opening_snapshot_started
+        {
+            state.opening_snapshot_started = true;
+            true
+        } else {
+            false
         };
-        let has_root = matches!(&self.body, Body::Root(_));
-        self.watched = Some(root.clone());
-        self.chain_watch(cx, move |client| {
-            let _ = client.files_watch(&root);
-        });
-        if has_root {
-            self.load_snapshot_inner(true, true, false, cx);
+        if started_opening || refresh_if_already_watching {
+            self.schedule_snapshot_after_watch_chain(true, true, false, cx);
         }
+        self.sync_viewer_watch_status(cx);
     }
 
     pub(super) fn on_files_event(&mut self, event: &FilesEvent, cx: &mut Context<Self>) {
@@ -397,27 +533,64 @@ impl ChangesView {
                         .watched_git_root()
                         .is_some_and(|watched| picker::same_checkout_path(watched, &changed.root))
                 {
-                    if let Body::WslStopped { waking, .. } = &self.body {
-                        if !*waking {
-                            self.resolve(cx);
+                    match &mut self.body {
+                        Body::WslStopped { waking, .. } => {
+                            if !*waking {
+                                self.resolve(cx);
+                            }
                         }
-                    } else {
-                        self.load_snapshot(cx);
+                        Body::Root(state) => {
+                            let flush_token = (changed.watch_id != 0)
+                                .then_some(changed.flush_seq)
+                                .flatten()
+                                .map(|seq| (changed.watch_id, seq));
+                            if let Some(token) = flush_token {
+                                if state.last_flush_token == Some(token) {
+                                    return;
+                                }
+                                state.last_flush_token = Some(token);
+                            }
+                            self.load_snapshot_with_flush(true, true, true, flush_token, cx);
+                        }
+                        _ => {}
                     }
                 }
             }
-            FilesEvent::Status { root, .. } => {
+            FilesEvent::Status {
+                root,
+                watch_id,
+                flush_seq,
+                initial,
+                ..
+            } => {
                 if self.shown
                     && self
                         .watched_git_root()
                         .is_some_and(|watched| picker::same_checkout_path(watched, root))
                 {
-                    if let Body::WslStopped { waking, .. } = &self.body {
-                        if !*waking {
-                            self.resolve(cx);
+                    match &mut self.body {
+                        Body::WslStopped { waking, .. } => {
+                            if !*waking {
+                                self.resolve(cx);
+                            }
                         }
-                    } else {
-                        self.load_snapshot(cx);
+                        Body::Root(state) => {
+                            if *initial && state.opening_snapshot_started {
+                                return;
+                            }
+                            let flush_token = (*watch_id != 0)
+                                .then_some(*flush_seq)
+                                .flatten()
+                                .map(|seq| (*watch_id, seq));
+                            if let Some(token) = flush_token {
+                                if state.last_flush_token == Some(token) {
+                                    return;
+                                }
+                                state.last_flush_token = Some(token);
+                            }
+                            self.load_snapshot_with_flush(true, true, true, flush_token, cx);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -442,9 +615,16 @@ impl ChangesView {
                 }
                 if *rewatch {
                     self.watched = None;
+                    self.watched_wsl_stopped = false;
+                    self.watch_epoch += 1;
+                    if let Body::Root(state) = &mut self.body {
+                        state.opening_snapshot_started = false;
+                        state.last_flush_token = None;
+                    }
                     self.sync_watch(cx);
+                } else {
+                    self.load_snapshot(cx);
                 }
-                self.load_snapshot(cx);
             }
         }
     }

@@ -247,6 +247,7 @@ impl PathLookupGate {
             crate::runtimes::test_home(),
             crate::golden::config_env_snapshot(),
             runner_core::app_paths::test_hooks::forbidden_prefixes_snapshot(),
+            super::git::current_git_recorder(),
         );
         #[cfg(test)]
         self.inner.spawn_count.fetch_add(1, Ordering::AcqRel);
@@ -464,6 +465,7 @@ impl PathLookupGate {
                     crate::runtimes::test_home(),
                     crate::golden::config_env_snapshot(),
                     runner_core::app_paths::test_hooks::forbidden_prefixes_snapshot(),
+                    super::git::current_git_recorder(),
                 );
                 #[cfg(test)]
                 self.inner.spawn_count.fetch_add(1, Ordering::AcqRel);
@@ -589,18 +591,21 @@ impl PathLookupGate {
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 fn run_with_test_context<T>(
     context: (
         Option<PathBuf>,
         Option<std::collections::BTreeMap<&'static str, std::ffi::OsString>>,
         Vec<PathBuf>,
+        Option<super::git::SharedGitRecorder>,
     ),
     f: impl FnOnce() -> T,
 ) -> T {
-    let (test_home, config_env, forbidden_prefixes) = context;
+    let (test_home, config_env, forbidden_prefixes, git_recorder) = context;
+    let run_with_recorder = move || super::git::with_git_recorder(git_recorder, f);
     let run_with_env = move || match config_env {
-        Some(env) => crate::golden::with_config_env(env, f),
-        None => f(),
+        Some(env) => crate::golden::with_config_env(env, run_with_recorder),
+        None => run_with_recorder(),
     };
     let run_with_home = move || match test_home {
         Some(home) => crate::runtimes::with_conversation_home(&home, run_with_env),

@@ -2205,6 +2205,8 @@ mod tests {
                 folders: vec![String::new()],
                 paths: vec!["README.md".into()],
                 root_missing: false,
+                watch_id: 0,
+                flush_seq: None,
             },
         );
         core.events.emit(
@@ -2239,6 +2241,8 @@ mod tests {
                 folders: vec![String::new()],
                 paths: Vec::new(),
                 root_missing: true,
+                watch_id: 0,
+                flush_seq: None,
             },
         );
         core.events

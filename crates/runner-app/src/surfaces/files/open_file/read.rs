@@ -285,21 +285,41 @@ impl UnifiedViewer {
             .filter(|(_, doc)| doc.reading)
             .map(|(k, _)| k.clone())
             .collect();
-        let waiting_diffs: Vec<TabKey> = self
-            .docs
-            .iter()
-            .filter(|(_, doc)| {
-                doc.diff_reading
-                    || (doc.mode == DocMode::Diff
-                        && matches!(doc.diff, FileTabDiff::Idle | FileTabDiff::Loading))
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
+        let mut waiting_diffs: Vec<TabKey> = Vec::new();
+        let mut waiting_hunks: Vec<TabKey> = Vec::new();
+        for (key, doc) in &mut self.docs {
+            // Generation bumped on resolve() so prior diff and hunk completions
+            // will be dropped; clear in-flight flags on every doc and restart
+            // active loads so same-meta / same-blob dedup can never stick.
+            let was_diff_reading = doc.diff_reading;
+            if was_diff_reading {
+                doc.diff_reading = false;
+                doc.diff_reading_meta = None;
+                doc.diff_started_flush = None;
+            }
+            if was_diff_reading
+                || (doc.mode == DocMode::Diff
+                    && matches!(doc.diff, FileTabDiff::Idle | FileTabDiff::Loading))
+            {
+                waiting_diffs.push(key.clone());
+            }
+            if doc.hunk_reading {
+                doc.hunk_reading = false;
+                doc.hunk_reading_blobs = None;
+                doc.hunk_started_flush = None;
+                if doc.mode == DocMode::Code {
+                    waiting_hunks.push(key.clone());
+                }
+            }
+        }
         for key in waiting {
             self.read_file(key, cx);
         }
         for key in waiting_diffs {
-            self.load_tab_diff(key, cx);
+            self.load_tab_diff_with(key, true, None, None, cx);
+        }
+        for key in waiting_hunks {
+            self.load_code_hunks_with(key, true, None, cx);
         }
     }
 
@@ -630,6 +650,12 @@ impl UnifiedViewer {
         changed: Option<&FilesChanged>,
         cx: &mut Context<Self>,
     ) {
+        let flush_token = changed.and_then(|c| {
+            (c.watch_id != 0)
+                .then_some(c.flush_seq)
+                .flatten()
+                .map(|seq| (c.watch_id, seq))
+        });
         let rescan = changed.is_none_or(|changed| changed.paths.is_empty());
         let keys: Vec<TabKey> = self
             .tabs
@@ -661,10 +687,15 @@ impl UnifiedViewer {
                         if key.is_outside() {
                             return (read_code, false, false, false);
                         }
-                        let read_diff = doc.mode == DocMode::Diff
-                            || (key.target == SelectedTarget::Uncommitted
-                                && matches!(doc.diff, FileTabDiff::Loaded(_)));
+                        let skip_changes_for_flush = flush_token.is_some()
+                            && (doc.diff_last_flush == flush_token
+                                || doc.hunk_last_flush == flush_token);
+                        let read_diff = !skip_changes_for_flush
+                            && (doc.mode == DocMode::Diff
+                                || (key.target == SelectedTarget::Uncommitted
+                                    && matches!(doc.diff, FileTabDiff::Loaded(_))));
                         let load_hunks = !read_diff
+                            && !skip_changes_for_flush
                             && doc.mode == DocMode::Code
                             && key.target == SelectedTarget::Uncommitted
                             && self.has_uncommitted_diff(&key.path) == Some(true);
@@ -677,9 +708,9 @@ impl UnifiedViewer {
                 self.read_file(key.clone(), cx);
             }
             if read_diff {
-                self.load_tab_diff(key.clone(), cx);
+                self.load_tab_diff_with(key.clone(), true, flush_token, None, cx);
             } else if load_hunks {
-                self.load_code_hunks(key.clone(), cx);
+                self.load_code_hunks_with(key.clone(), true, flush_token, cx);
             }
             if reprobe_exists {
                 self.reprobe_working_tree_exists(key, cx);

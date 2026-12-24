@@ -3622,3 +3622,758 @@ fn uncommitted_preview_rename_over_deleted_directory_matches_list_and_hunks() {
         assert_diff_consistent(None, &deleted);
     }
 }
+
+fn repo_with_origin(branch_name: &str) -> (tempfile::TempDir, tempfile::TempDir) {
+    let bare = tempfile::tempdir().unwrap();
+    git(bare.path(), &["init", "--bare", "-q", "-b", branch_name]);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", branch_name]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["config", "user.name", "Test User"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    std::fs::write(root.join("base.txt"), "base\n").unwrap();
+    commit_all(root, "initial");
+    git(
+        root,
+        &["remote", "add", "origin", bare.path().to_str().unwrap()],
+    );
+    git(root, &["push", "-q", "-u", "origin", branch_name]);
+    (bare, dir)
+}
+
+fn fast_import_commits(root: &Path, branch: &str, parent_sha: &str, count: usize) -> String {
+    use std::io::Write;
+    let mut script = String::new();
+    for i in 1..=count {
+        let mark = i;
+        let msg = format!("commit {i}");
+        script.push_str(&format!(
+            "commit refs/heads/{branch}\n\
+             mark :{mark}\n\
+             author Test User <test@example.com> {} +0000\n\
+             committer Test User <test@example.com> {} +0000\n\
+             data {}\n{msg}\n",
+            1700000000 + i,
+            1700000000 + i,
+            msg.len(),
+        ));
+        if i == 1 {
+            script.push_str(&format!("from {parent_sha}\n"));
+        } else {
+            script.push_str(&format!("from :{}\n", i - 1));
+        }
+        let body = format!("v{i}\n");
+        script.push_str(&format!(
+            "M 100644 inline counter.txt\ndata {}\n{body}\n",
+            body.len()
+        ));
+    }
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git fast-import failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    git(root, &["reset", "--hard", "-q", branch]);
+    git(root, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn subcommand_count(cmds: &[RecordedGitCommand], sub: &str) -> usize {
+    cmds.iter()
+        .filter(|cmd| git_subcommand(cmd) == Some(sub))
+        .count()
+}
+
+#[test]
+fn changes_commits_on_main_level_with_origin_main_bounds_git_spawns() {
+    let core = test_core();
+    let (_bare, dir) = repo_with_origin("main");
+    let root = dir.path();
+    let expected_short = git(root, &["rev-parse", "--short", "HEAD"])
+        .trim()
+        .to_owned();
+
+    let (result, cmds) = record_git_commands(|| changes_commits(&core, root));
+    let commits = result.unwrap();
+
+    assert_eq!(commits.branch.as_deref(), Some("main"));
+    assert_eq!(
+        commits.head_commit.as_deref(),
+        Some(expected_short.as_str())
+    );
+    assert_eq!(commits.base.as_deref(), Some("origin/main"));
+    assert_eq!(commits.auto_base.as_deref(), Some("origin/main"));
+    assert!(!commits.base_missing);
+    assert!(commits.commits.is_empty());
+    assert_eq!(commits.total, 0);
+
+    assert!(
+        cmds.len() <= 3,
+        "expected <= 3 git spawns on level main, got {}: {cmds:#?}",
+        cmds.len()
+    );
+    assert_eq!(subcommand_count(&cmds, "symbolic-ref"), 0, "{cmds:#?}");
+    assert_eq!(subcommand_count(&cmds, "merge-base"), 0, "{cmds:#?}");
+    assert_eq!(subcommand_count(&cmds, "rev-list"), 0, "{cmds:#?}");
+    assert_eq!(subcommand_count(&cmds, "log"), 0, "{cmds:#?}");
+    assert_eq!(subcommand_count(&cmds, "remote"), 0, "{cmds:#?}");
+    assert!(
+        !cmds.iter().any(|c| {
+            c.args
+                .iter()
+                .any(|a| a == "HEAD^{commit}" || a == "--short")
+        }),
+        "must not spawn HEAD^{{commit}} or --short on level main: {cmds:#?}"
+    );
+}
+
+#[test]
+fn changes_commits_on_feature_branch_bounds_spawns_and_handles_max_commits_boundary() {
+    let core = test_core();
+    let (_bare, dir) = repo_with_origin("main");
+    let root = dir.path();
+    let base_sha = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(root, &["checkout", "-q", "-b", "feat/ahead"]);
+
+    // 3 commits ahead of origin/main -> <= 5 git spawns, 0 rev-list, 0 remote, 0 --short.
+    for i in 1..=3 {
+        std::fs::write(root.join(format!("f{i}.txt")), format!("line {i}\n")).unwrap();
+        commit_all(root, &format!("feat {i}"));
+    }
+    let (res, cmds) = record_git_commands(|| changes_commits(&core, root));
+    let commits = res.unwrap();
+    assert_eq!(commits.branch.as_deref(), Some("feat/ahead"));
+    assert_eq!(commits.base.as_deref(), Some("origin/main"));
+    assert_eq!(commits.commits.len(), 3);
+    assert_eq!(commits.total, 3);
+    assert_eq!(
+        commits.head_commit,
+        Some(commits.commits[0].short_id.clone())
+    );
+    assert!(
+        cmds.len() <= 5,
+        "expected <= 5 git spawns on feature branch, got {}: {cmds:#?}",
+        cmds.len()
+    );
+    assert_eq!(subcommand_count(&cmds, "rev-list"), 0, "{cmds:#?}");
+    assert_eq!(subcommand_count(&cmds, "remote"), 0, "{cmds:#?}");
+    assert!(
+        !cmds.iter().any(|c| c.args.iter().any(|a| a == "--short")),
+        "head_short must come from commits[0]: {cmds:#?}"
+    );
+
+    // Exactly MAX_COMMITS (200) commits -> 0 rev-list --count spawns.
+    git(root, &["checkout", "-q", "-b", "feat/exact-200", &base_sha]);
+    fast_import_commits(root, "feat/exact-200", &base_sha, MAX_COMMITS);
+    let (res_200, cmds_200) = record_git_commands(|| changes_commits(&core, root));
+    let commits_200 = res_200.unwrap();
+    assert_eq!(commits_200.commits.len(), MAX_COMMITS);
+    assert_eq!(commits_200.total, MAX_COMMITS);
+    assert_eq!(subcommand_count(&cmds_200, "rev-list"), 0, "{cmds_200:#?}");
+
+    // MAX_COMMITS + 1 (201) commits -> rev-list --count runs once, commits capped at 200, total == 201.
+    std::fs::write(root.join("overflow.txt"), "201\n").unwrap();
+    commit_all(root, "commit 201");
+    let (res_201, cmds_201) = record_git_commands(|| changes_commits(&core, root));
+    let commits_201 = res_201.unwrap();
+    assert_eq!(commits_201.commits.len(), MAX_COMMITS);
+    assert_eq!(commits_201.total, MAX_COMMITS + 1);
+    assert_eq!(subcommand_count(&cmds_201, "rev-list"), 1, "{cmds_201:#?}");
+}
+
+#[test]
+fn changes_snapshot_shares_resolution_reuses_log_parents_pins_shas_and_bounds_commit_workers() {
+    let core = test_core();
+    let (_bare, dir) = repo_with_origin("main");
+    let root = dir.path();
+    let base_sha = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(root, &["checkout", "-q", "-b", "feat/snap"]);
+
+    let mut commit_ids = Vec::new();
+    for i in 1..=6 {
+        std::fs::write(root.join(format!("c{i}.txt")), format!("commit {i}\n")).unwrap();
+        commit_ids.push(commit_all(root, &format!("c{i}")));
+    }
+    let head_sha = commit_ids.last().unwrap().clone();
+    // Uncommitted tracked edit + untracked file.
+    std::fs::write(root.join("base.txt"), "base\nmodified\n").unwrap();
+    std::fs::write(root.join("fresh.txt"), "untracked\n").unwrap();
+
+    // Request all 6 commits (plus a duplicate and an unknown SHA).
+    let mut requested = commit_ids.clone();
+    requested.push(commit_ids[0].clone());
+    requested.push("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into());
+
+    let (res, cmds) =
+        record_git_commands(|| super::changes_snapshot(&core, root, None, true, true, &requested));
+    let snap = res.unwrap();
+
+    // Exactly one rev-parse --show-toplevel.
+    let toplevel_spawns = cmds
+        .iter()
+        .filter(|c| {
+            git_subcommand(c) == Some("rev-parse") && c.args.iter().any(|a| a == "--show-toplevel")
+        })
+        .count();
+    assert_eq!(toplevel_spawns, 1, "cmds={cmds:#?}");
+
+    // Zero rev-list --parents for the 6 log commits (unknown SHA fails in rev-parse before rev-list).
+    let rev_list_parents = cmds
+        .iter()
+        .filter(|c| {
+            git_subcommand(c) == Some("rev-list") && c.args.iter().any(|a| a == "--parents")
+        })
+        .count();
+    assert_eq!(rev_list_parents, 0, "cmds={cmds:#?}");
+
+    // Stage 4 worker concurrency is bounded to <= 4 even with 6+ unique commits.
+    let (workers, peak) = last_snapshot_commit_stats().expect("stage 4 stats recorded");
+    assert_eq!(workers, 4);
+    assert!((1..=4).contains(&peak), "peak={peak}");
+
+    // Commit queries are SHA-pinned rather than re-reading moving HEAD or origin/main.
+    let merge_base_cmd = cmds
+        .iter()
+        .find(|c| git_subcommand(c) == Some("merge-base"))
+        .expect("merge-base command");
+    assert!(
+        merge_base_cmd.args.iter().any(|a| a == &head_sha)
+            && merge_base_cmd.args.iter().any(|a| a == &base_sha),
+        "merge-base must pin full SHAs: {merge_base_cmd:?}"
+    );
+    let log_cmd = cmds
+        .iter()
+        .find(|c| git_subcommand(c) == Some("log"))
+        .expect("log command");
+    assert!(
+        log_cmd
+            .args
+            .iter()
+            .any(|a| a == &format!("{base_sha}..{head_sha}")),
+        "log must pin full SHA range: {log_cmd:?}"
+    );
+
+    // Contents match directly verified expectations.
+    assert_eq!(snap.commits.commits.len(), 6);
+    assert_eq!(snap.commits.total, 6);
+    let uncommitted = snap.uncommitted.expect("uncommitted list");
+    let mut uncommitted_paths: Vec<_> = uncommitted.files.iter().map(|f| f.path.as_str()).collect();
+    uncommitted_paths.sort();
+    assert_eq!(uncommitted_paths, ["base.txt", "fresh.txt"]);
+
+    let branch = snap.branch.expect("branch list");
+    assert_eq!(branch.files.len(), 6);
+
+    assert_eq!(
+        snap.commit_files.len(),
+        6,
+        "duplicates deduplicated, unknown skipped"
+    );
+    for (idx, (id, files)) in snap.commit_files.iter().enumerate() {
+        assert_eq!(id, &commit_ids[idx]);
+        assert_eq!(files.files.len(), 1);
+        assert_eq!(files.files[0].path, format!("c{}.txt", idx + 1));
+    }
+
+    // Fallback: requesting a commit outside the log (base_sha on main) still works.
+    let snap_outside = super::changes_snapshot(
+        &core,
+        root,
+        None,
+        false,
+        false,
+        std::slice::from_ref(&base_sha),
+    )
+    .unwrap();
+    assert_eq!(snap_outside.commit_files.len(), 1);
+    assert_eq!(snap_outside.commit_files[0].0, base_sha);
+    assert_eq!(snap_outside.commit_files[0].1.files[0].path, "base.txt");
+}
+
+#[test]
+fn changes_snapshot_direct_verification_across_repo_edge_cases() {
+    let core = test_core();
+
+    // 1. Unborn repository.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("u.txt"), "hi\n").unwrap();
+        let snap = super::changes_snapshot(&core, root, None, true, true, &[]).unwrap();
+        assert_eq!(snap.commits.branch.as_deref(), Some("main"));
+        assert_eq!(snap.commits.head_commit, None);
+        assert_eq!(snap.commits.base, None);
+        assert_eq!(snap.commits.auto_base, None);
+        assert!(!snap.commits.base_missing);
+        assert!(snap.commits.commits.is_empty());
+        assert_eq!(snap.uncommitted.unwrap().files[0].path, "u.txt");
+        assert!(snap.branch.unwrap().files.is_empty());
+    }
+
+    // 2. Local-only repo (!has_origin_remote) + detached HEAD + subfolder root.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test User"]);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("top.txt"), "top\n").unwrap();
+        std::fs::write(root.join("sub/a.txt"), "a\n").unwrap();
+        commit_all(root, "initial");
+
+        git(root, &["checkout", "-q", "-b", "feat/local"]);
+        std::fs::write(root.join("top.txt"), "top-2\n").unwrap();
+        std::fs::write(root.join("sub/b.txt"), "b\n").unwrap();
+        let feat_sha = commit_all(root, "feat commit");
+        let feat_short = git(root, &["rev-parse", "--short", &feat_sha])
+            .trim()
+            .to_owned();
+
+        // Local-only auto-base resolves to `main`.
+        let snap = super::changes_snapshot(&core, root, None, false, true, &[]).unwrap();
+        assert_eq!(snap.commits.base.as_deref(), Some("main"));
+        assert_eq!(snap.commits.auto_base.as_deref(), Some("main"));
+        assert_eq!(snap.commits.commits.len(), 1);
+        assert_eq!(snap.branch.unwrap().files.len(), 2);
+
+        // Subfolder root filters branch/uncommitted/commit files to sub/ with relative paths.
+        std::fs::write(root.join("sub/u.txt"), "untracked\n").unwrap();
+        std::fs::write(root.join("outside.txt"), "outside\n").unwrap();
+        let sub_snap = super::changes_snapshot(
+            &core,
+            &root.join("sub"),
+            None,
+            true,
+            true,
+            std::slice::from_ref(&feat_sha),
+        )
+        .unwrap();
+        assert_eq!(
+            sub_snap.commits.checkout_top.canonicalize().unwrap(),
+            root.canonicalize().unwrap()
+        );
+        assert_eq!(
+            sub_snap
+                .uncommitted
+                .unwrap()
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            ["u.txt"]
+        );
+        assert_eq!(
+            sub_snap
+                .branch
+                .unwrap()
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            ["b.txt"]
+        );
+        assert_eq!(sub_snap.commit_files[0].1.files[0].path, "b.txt");
+
+        // Detached HEAD.
+        git(root, &["checkout", "-q", "--detach", &feat_sha]);
+        let detached = super::changes_snapshot(&core, root, None, false, true, &[]).unwrap();
+        assert_eq!(detached.commits.branch, None);
+        assert_eq!(
+            detached.commits.head_commit.as_deref(),
+            Some(feat_short.as_str())
+        );
+        assert_eq!(detached.commits.base.as_deref(), Some("main"));
+        assert_eq!(detached.commits.commits.len(), 1);
+    }
+
+    // 3. Configured `origin` with no usable tracking refs -> base = None + topic branch `--short` fallback.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test User"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        commit_all(root, "initial");
+        git(root, &["checkout", "-q", "-b", "topic/no-probe-match"]);
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        let topic_sha = commit_all(root, "topic commit");
+        let topic_short = git(root, &["rev-parse", "--short", &topic_sha])
+            .trim()
+            .to_owned();
+        let empty_bare = tempfile::tempdir().unwrap();
+        git(empty_bare.path(), &["init", "--bare", "-q"]);
+        git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                empty_bare.path().to_str().unwrap(),
+            ],
+        );
+
+        let (res, cmds) =
+            record_git_commands(|| super::changes_snapshot(&core, root, None, false, true, &[]));
+        let snap = res.unwrap();
+        assert_eq!(snap.commits.branch.as_deref(), Some("topic/no-probe-match"));
+        assert_eq!(snap.commits.base, None);
+        assert_eq!(snap.commits.auto_base, None);
+        assert!(snap.commits.commits.is_empty());
+        assert_eq!(
+            snap.commits.head_commit.as_deref(),
+            Some(topic_short.as_str())
+        );
+        assert!(snap.branch.unwrap().files.is_empty());
+        // Must have fallen back to `rev-parse --short <topic_sha>` since commits is empty
+        // and no probed ref pointed at topic_sha.
+        assert!(
+            cmds.iter().any(|c| {
+                git_subcommand(c) == Some("rev-parse")
+                    && c.args.iter().any(|a| a == "--short")
+                    && c.args.iter().any(|a| a == &topic_sha)
+            }),
+            "expected SHA-pinned --short fallback: {cmds:#?}"
+        );
+    }
+
+    // 4. Valid & dangling origin/HEAD, annotated tag behind allowed ref, non-/HEAD symref
+    //    rejection, tag namespace rejection, refs/heads/origin/main vs refs/remotes/origin/main
+    //    collision, invalid glob `feat/[a]`, and valid bracket branch `feat/a]`.
+    {
+        let (_bare, dir) = repo_with_origin("main");
+        let root = dir.path();
+        let main_sha = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        // Create origin/develop one commit ahead of main.
+        git(root, &["checkout", "-q", "-b", "develop"]);
+        std::fs::write(root.join("dev.txt"), "dev\n").unwrap();
+        let dev_sha = commit_all(root, "develop commit");
+        git(root, &["push", "-q", "origin", "develop"]);
+
+        // Create feature branch ahead of develop.
+        git(root, &["checkout", "-q", "-b", "feat/test"]);
+        std::fs::write(root.join("feat.txt"), "feat\n").unwrap();
+        let _feat_sha = commit_all(root, "feat commit");
+
+        // 4a. Valid origin/HEAD -> refs/remotes/origin/develop beats origin/main.
+        git(
+            root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/develop",
+            ],
+        );
+        let snap = super::changes_snapshot(&core, root, None, false, true, &[]).unwrap();
+        assert_eq!(snap.commits.base.as_deref(), Some("origin/develop"));
+        assert_eq!(snap.commits.auto_base.as_deref(), Some("origin/develop"));
+        assert_eq!(snap.commits.commits.len(), 1);
+        assert_eq!(snap.branch.unwrap().files[0].path, "feat.txt");
+
+        // 4b. Dangling origin/HEAD skips to origin/main (2 commits: dev + feat).
+        git(
+            root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/deleted-default",
+            ],
+        );
+        let snap = super::changes_snapshot(&core, root, None, false, false, &[]).unwrap();
+        assert_eq!(snap.commits.base.as_deref(), Some("origin/main"));
+        assert_eq!(snap.commits.auto_base.as_deref(), Some("origin/main"));
+        assert_eq!(snap.commits.commits.len(), 2);
+        git(
+            root,
+            &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+        );
+
+        // 4c. Annotated tag object stored directly behind an allowed remote ref.
+        git(
+            root,
+            &["tag", "-a", "v1.0", "-m", "annotated tag", &dev_sha],
+        );
+        let tag_oid = git(root, &["rev-parse", "refs/tags/v1.0"])
+            .trim()
+            .to_owned();
+        assert_ne!(tag_oid, dev_sha, "must be a real annotated tag object");
+        git(
+            root,
+            &[
+                "update-ref",
+                "--no-deref",
+                "refs/remotes/origin/tagged-base",
+                &tag_oid,
+            ],
+        );
+        let snap =
+            super::changes_snapshot(&core, root, Some("origin/tagged-base"), false, true, &[])
+                .unwrap();
+        assert!(!snap.commits.base_missing);
+        assert_eq!(snap.commits.base.as_deref(), Some("origin/tagged-base"));
+        assert_eq!(snap.commits.commits.len(), 1);
+        assert_eq!(snap.branch.unwrap().files[0].path, "feat.txt");
+
+        // 4d. Tag namespace rejected (`refs/tags/v1.0` and unqualified `v1.0`).
+        for bad_tag in ["refs/tags/v1.0", "v1.0"] {
+            let snap =
+                super::changes_snapshot(&core, root, Some(bad_tag), false, false, &[]).unwrap();
+            assert!(snap.commits.base_missing, "must reject tag {bad_tag}");
+            assert_eq!(snap.commits.base.as_deref(), Some("origin/main"));
+        }
+
+        // 4e. Non-/HEAD symbolic branch alias rejected as explicit base.
+        git(
+            root,
+            &["symbolic-ref", "refs/heads/alias-dev", "refs/heads/develop"],
+        );
+        let snap =
+            super::changes_snapshot(&core, root, Some("alias-dev"), false, false, &[]).unwrap();
+        assert!(
+            snap.commits.base_missing,
+            "symbolic branch alias must be rejected"
+        );
+        assert_eq!(snap.commits.base.as_deref(), Some("origin/main"));
+
+        // 4f. Colliding `refs/heads/origin/main` (pointing at dev_sha) vs
+        //     `refs/remotes/origin/main` (pointing at main_sha):
+        //     unqualified `origin/main` chooses remote (2 commits), while explicit
+        //     `refs/heads/origin/main` chooses local (1 commit).
+        git(root, &["update-ref", "refs/heads/origin/main", &dev_sha]);
+        let unqualified =
+            super::changes_snapshot(&core, root, Some("origin/main"), false, false, &[]).unwrap();
+        assert!(!unqualified.commits.base_missing);
+        assert_eq!(unqualified.commits.base.as_deref(), Some("origin/main"));
+        assert_eq!(
+            unqualified.commits.commits.len(),
+            2,
+            "unqualified origin/main must pick remote origin/main (main_sha)"
+        );
+        let explicit_local = super::changes_snapshot(
+            &core,
+            root,
+            Some("refs/heads/origin/main"),
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(!explicit_local.commits.base_missing);
+        assert_eq!(explicit_local.commits.base.as_deref(), Some("origin/main"));
+        assert_eq!(
+            explicit_local.commits.commits.len(),
+            1,
+            "explicit refs/heads/origin/main must pick local branch (dev_sha)"
+        );
+        git(root, &["update-ref", "-d", "refs/heads/origin/main"]);
+
+        // 4g. Invalid glob name `feat/[a]` -> base_missing = true (fallback to Auto).
+        let bad_glob =
+            super::changes_snapshot(&core, root, Some("feat/[a]"), false, false, &[]).unwrap();
+        assert!(bad_glob.commits.base_missing);
+        assert_eq!(bad_glob.commits.base.as_deref(), Some("origin/main"));
+
+        // 4h. Valid bracket branch name `feat/a]` -> accepted via exact fallback!
+        git(root, &["update-ref", "refs/heads/feat/a]", &dev_sha]);
+        let good_bracket =
+            super::changes_snapshot(&core, root, Some("feat/a]"), false, true, &[]).unwrap();
+        assert!(!good_bracket.commits.base_missing);
+        assert_eq!(good_bracket.commits.base.as_deref(), Some("feat/a]"));
+        assert_eq!(good_bracket.commits.commits.len(), 1);
+        assert_eq!(good_bracket.branch.unwrap().files[0].path, "feat.txt");
+
+        // 4i. Explicit `*/HEAD` refs (including qualified local branches and glob-like
+        //     `refs/heads/a]/HEAD`) are rejected as explicit bases while Auto `origin/HEAD` works.
+        git(root, &["update-ref", "refs/heads/feature/HEAD", &dev_sha]);
+        git(root, &["update-ref", "refs/heads/a]/HEAD", &dev_sha]);
+        for bad_head in [
+            "refs/heads/feature/HEAD",
+            "refs/heads/a]/HEAD",
+            "feature/HEAD",
+            "a]/HEAD",
+        ] {
+            let snap =
+                super::changes_snapshot(&core, root, Some(bad_head), false, false, &[]).unwrap();
+            assert!(
+                snap.commits.base_missing,
+                "explicit */HEAD ref {bad_head} must be rejected"
+            );
+            assert_eq!(snap.commits.base.as_deref(), Some("origin/main"));
+        }
+
+        // 4j. Failed `git for-each-ref` (e.g. corrupt packed-refs / unreadable object)
+        //     propagates as an Err rather than silently reporting `base_missing = true`.
+        {
+            let corrupt_dir = tempfile::tempdir().unwrap();
+            let croot = corrupt_dir.path();
+            git(croot, &["init", "-q", "-b", "main"]);
+            git(croot, &["config", "user.email", "test@example.com"]);
+            git(croot, &["config", "user.name", "Test User"]);
+            std::fs::write(croot.join("a.txt"), "a\n").unwrap();
+            commit_all(croot, "initial");
+            git(croot, &["branch", "good-base"]);
+            // Corrupt a loose ref object pointed to by `refs/heads/main` so `for-each-ref` exits nonzero.
+            std::fs::write(
+                croot.join(".git/refs/heads/main"),
+                "ffffffffffffffffffffffffffffffffffffffff\n",
+            )
+            .unwrap();
+            let err = super::changes_snapshot(&core, croot, Some("good-base"), false, false, &[])
+                .expect_err("nonzero for-each-ref must propagate error instead of base_missing");
+            assert!(!err.to_string().is_empty());
+        }
+        let _ = main_sha;
+    }
+}
+
+#[test]
+fn changes_diff_populates_viewed_and_branch_metadata_across_all_targets() {
+    let core = test_core();
+
+    // 1. Unborn repo: has_head == false, viewed reflects ViewedMarks without extra RPCs.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("new.txt"), "hello\n").unwrap();
+
+        let (diff_res, cmds) = record_git_commands(|| {
+            changes_diff(&core, root, &ChangesTarget::Uncommitted, "new.txt")
+        });
+        let diff = diff_res.unwrap();
+        assert!(!diff.has_head);
+        assert!(!diff.viewed);
+        assert!(!diff.changed_since_viewed);
+        assert_eq!(diff.branch, None);
+        assert_eq!(diff.resolved_base, None);
+        assert_eq!(subcommand_count(&cmds, "worktree"), 0);
+        assert_eq!(subcommand_count(&cmds, "log"), 0);
+    }
+
+    // 2. Normal repo with origin/main: Uncommitted, Branch, and Commit metadata + ViewedMarks.
+    let (_bare, dir) = repo_with_origin("main");
+    let root = dir.path();
+    git(root, &["checkout", "-q", "-b", "feat/meta"]);
+    std::fs::write(root.join("branch.txt"), "branch line\n").unwrap();
+    let commit_sha = commit_all(root, "branch commit");
+    std::fs::write(root.join("base.txt"), "base\nedited\n").unwrap();
+
+    // Uncommitted before & after viewed mark, then after further edit (changed_since_viewed).
+    let d1 = changes_diff(&core, root, &ChangesTarget::Uncommitted, "base.txt").unwrap();
+    assert!(d1.has_head);
+    assert!(!d1.viewed);
+    assert!(!d1.changed_since_viewed);
+    assert_eq!(d1.branch, None);
+    assert_eq!(d1.resolved_base, None);
+
+    super::changes_set_viewed(
+        &core,
+        root,
+        &ChangesTarget::Uncommitted,
+        "base.txt",
+        d1.old_blob_id.as_deref(),
+        d1.new_blob_id.as_deref(),
+        true,
+    )
+    .unwrap();
+    let d2 = changes_diff(&core, root, &ChangesTarget::Uncommitted, "base.txt").unwrap();
+    assert!(d2.viewed);
+    assert!(!d2.changed_since_viewed);
+
+    std::fs::write(root.join("base.txt"), "base\nedited again\n").unwrap();
+    let d3 = changes_diff(&core, root, &ChangesTarget::Uncommitted, "base.txt").unwrap();
+    assert!(!d3.viewed);
+    assert!(d3.changed_since_viewed);
+
+    // Branch target populates has_head, branch, resolved_base, viewed, changed_since_viewed.
+    let (branch_diff_res, branch_cmds) = record_git_commands(|| {
+        super::changes_diff(
+            &core,
+            root,
+            &ChangesTarget::Branch,
+            "branch.txt",
+            None,
+            false,
+        )
+    });
+    let b1 = branch_diff_res.unwrap();
+    assert!(b1.has_head);
+    assert_eq!(b1.branch.as_deref(), Some("feat/meta"));
+    assert_eq!(b1.resolved_base.as_deref(), Some("origin/main"));
+    assert!(!b1.viewed);
+    assert!(!b1.changed_since_viewed);
+    assert_eq!(subcommand_count(&branch_cmds, "worktree"), 0);
+    assert_eq!(subcommand_count(&branch_cmds, "log"), 0);
+
+    super::changes_set_viewed(
+        &core,
+        root,
+        &ChangesTarget::Branch,
+        "branch.txt",
+        b1.old_blob_id.as_deref(),
+        b1.new_blob_id.as_deref(),
+        true,
+    )
+    .unwrap();
+    let b2 = super::changes_diff(
+        &core,
+        root,
+        &ChangesTarget::Branch,
+        "branch.txt",
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(b2.viewed);
+    assert!(!b2.changed_since_viewed);
+
+    // Explicit base shows in resolved_base.
+    git(root, &["branch", "alt-base", "origin/main"]);
+    let b3 = super::changes_diff(
+        &core,
+        root,
+        &ChangesTarget::Branch,
+        "branch.txt",
+        Some("alt-base"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(b3.resolved_base.as_deref(), Some("alt-base"));
+
+    // Commit target populates has_head == true, viewed == true (from same blobs), changed_since_viewed == false.
+    let (commit_diff_res, commit_cmds) = record_git_commands(|| {
+        changes_diff(
+            &core,
+            root,
+            &ChangesTarget::Commit(commit_sha.clone()),
+            "branch.txt",
+        )
+    });
+    let c1 = commit_diff_res.unwrap();
+    assert!(c1.has_head);
+    assert!(c1.viewed);
+    assert!(!c1.changed_since_viewed);
+    assert_eq!(c1.branch, None);
+    assert_eq!(c1.resolved_base, None);
+    assert_eq!(subcommand_count(&commit_cmds, "worktree"), 0);
+    assert_eq!(subcommand_count(&commit_cmds, "log"), 0);
+}

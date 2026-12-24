@@ -88,6 +88,14 @@ pub(super) enum Body {
     Failed(SharedString),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PendingSnapshot {
+    pub(super) reload_same_diff: bool,
+    pub(super) clear_error: bool,
+    pub(super) allow_preview_replace: bool,
+    pub(super) flush_token: Option<(u64, u64)>,
+}
+
 pub(super) struct RootChanges {
     pub(super) root: FilesRoot,
     pub(super) commits: Option<ChangesCommits>,
@@ -105,6 +113,16 @@ pub(super) struct RootChanges {
     pub(super) highlighted_list_row: usize,
     pub(super) snapshot_seq: u64,
     pub(super) files_seq: u64,
+    /// Set once the opening snapshot for this watched root has been sequenced
+    /// after `files_watch`; reset on `unwatch` and `Resync { rewatch: true }`.
+    pub(super) opening_snapshot_started: bool,
+    /// Last paired `(watch_id, flush_seq)` processed so `Changed` and `Status`
+    /// from the same watcher flush/poll coalesce into a single snapshot.
+    pub(super) last_flush_token: Option<(u64, u64)>,
+    /// Sequence number of the currently in-flight `changes_snapshot` call, if any.
+    pub(super) in_flight_snapshot_seq: Option<u64>,
+    /// At most one coalesced follow-up snapshot waiting on the in-flight call.
+    pub(super) pending_snapshot: Option<PendingSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +147,8 @@ pub(crate) struct ChangesView {
     root_change: u64,
     pub(super) shown: bool,
     watched: Option<PathBuf>,
+    watched_wsl_stopped: bool,
+    watch_epoch: u64,
     watch_chain: Option<Task<()>>,
     root_chain: Option<Task<()>>,
     pub(super) error: Option<SharedString>,
@@ -153,6 +173,8 @@ pub(crate) struct ChangesView {
     hold_snapshots: bool,
     #[cfg(test)]
     held_snapshots: Vec<futures::channel::oneshot::Sender<()>>,
+    #[cfg(test)]
+    snapshot_launches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     _hub: Subscription,
     _settings: Subscription,
 }
@@ -220,6 +242,8 @@ impl ChangesView {
             root_change: 0,
             shown: false,
             watched: None,
+            watched_wsl_stopped: false,
+            watch_epoch: 0,
             watch_chain: None,
             root_chain: None,
             error: None,
@@ -244,6 +268,8 @@ impl ChangesView {
             hold_snapshots: false,
             #[cfg(test)]
             held_snapshots: Vec::new(),
+            #[cfg(test)]
+            snapshot_launches: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             _hub: hub_subscription,
             _settings: settings_subscription,
         };
@@ -337,11 +363,26 @@ impl ChangesView {
             self.base_picker = None;
             self.checkout_picker = None;
             self.status_stale = true;
-            if let Body::Root(state) = &mut self.body {
-                // Invalidate in-flight snapshot / target-list responses so a
-                // hidden Changes rail cannot mutate the shared viewer after handoff.
-                state.snapshot_seq += 1;
-                state.files_seq += 1;
+            let interrupted_snapshot = match &mut self.body {
+                Body::Root(state) => {
+                    // Invalidate in-flight snapshot / target-list responses so a
+                    // hidden Changes rail cannot mutate the shared viewer after handoff,
+                    // and clear single-flight/pending state so hidden refreshes drop cleanly.
+                    let interrupted = state.in_flight_snapshot_seq.is_some()
+                        || state.pending_snapshot.is_some()
+                        || state.commits.is_none();
+                    state.snapshot_seq += 1;
+                    state.files_seq += 1;
+                    state.in_flight_snapshot_seq = None;
+                    state.pending_snapshot = None;
+                    interrupted
+                }
+                Body::Loading => true,
+                _ => false,
+            };
+            if interrupted_snapshot {
+                self.viewer
+                    .update(cx, |viewer, _| viewer.mark_changes_refresh_interrupted());
             }
         } else if matches!(self.body, Body::WslStopped { waking: false, .. }) {
             self.resolve(cx);

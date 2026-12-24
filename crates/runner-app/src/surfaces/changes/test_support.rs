@@ -64,6 +64,41 @@ impl ChangesView {
         released
     }
 
+    pub(crate) fn release_one_held_snapshot(&mut self) -> bool {
+        if !self.held_snapshots.is_empty() {
+            let tx = self.held_snapshots.remove(0);
+            let _ = tx.send(());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn snapshot_launches(&self) -> usize {
+        self.snapshot_launches
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn snapshot_launches_counter(
+        &self,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        std::sync::Arc::clone(&self.snapshot_launches)
+    }
+
+    pub(crate) fn in_flight_snapshot_seq(&self) -> Option<u64> {
+        match &self.body {
+            Body::Root(state) => state.in_flight_snapshot_seq,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn opening_snapshot_started(&self) -> bool {
+        match &self.body {
+            Body::Root(state) => state.opening_snapshot_started,
+            _ => false,
+        }
+    }
+
     pub(crate) fn reload_diff_for_test(&mut self, path: &str, cx: &mut Context<Self>) {
         let target = match &self.body {
             Body::Root(state) => state.selected_target.clone(),
@@ -71,7 +106,7 @@ impl ChangesView {
         };
         let key = TabKey::new(path, target);
         self.viewer
-            .update(cx, |viewer, cx| viewer.load_tab_diff(key, cx));
+            .update(cx, |viewer, cx| viewer.force_reload_tab_diff(key, cx));
     }
 
     pub(crate) fn highlighted_row(&self) -> Option<&ListRow> {
