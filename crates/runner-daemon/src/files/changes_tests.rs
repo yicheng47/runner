@@ -3700,6 +3700,20 @@ fn subcommand_count(cmds: &[RecordedGitCommand], sub: &str) -> usize {
         .count()
 }
 
+/// Older Git (< 2.36, such as Linux CI containers) rejects `worktree list --porcelain -z`
+/// once on a fresh `FilesService` before caching the `--porcelain` fallback.
+fn worktree_z_fallback_spawns(cmds: &[RecordedGitCommand]) -> usize {
+    let tried_z = cmds.iter().any(|cmd| {
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        args.ends_with(&["worktree", "list", "--porcelain", "-z"])
+    });
+    let fell_back = cmds.iter().any(|cmd| {
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        args.ends_with(&["worktree", "list", "--porcelain"])
+    });
+    usize::from(tried_z && fell_back)
+}
+
 #[test]
 fn changes_commits_on_main_level_with_origin_main_bounds_git_spawns() {
     let core = test_core();
@@ -3723,11 +3737,23 @@ fn changes_commits_on_main_level_with_origin_main_bounds_git_spawns() {
     assert!(commits.commits.is_empty());
     assert_eq!(commits.total, 0);
 
+    let z_fallback = worktree_z_fallback_spawns(&cmds);
     assert!(
-        cmds.len() <= 3,
-        "expected <= 3 git spawns on level main, got {}: {cmds:#?}",
+        cmds.len() <= 3 + z_fallback,
+        "expected <= {} git spawns on level main, got {}: {cmds:#?}",
+        3 + z_fallback,
         cmds.len()
     );
+    if z_fallback > 0 {
+        let (repeat_res, repeat_cmds) = record_git_commands(|| changes_commits(&core, root));
+        assert_eq!(repeat_res.unwrap().total, 0);
+        assert_eq!(worktree_z_fallback_spawns(&repeat_cmds), 0);
+        assert!(
+            repeat_cmds.len() <= 3,
+            "expected <= 3 git spawns after worktree -z fallback cached, got {}: {repeat_cmds:#?}",
+            repeat_cmds.len()
+        );
+    }
     assert_eq!(subcommand_count(&cmds, "symbolic-ref"), 0, "{cmds:#?}");
     assert_eq!(subcommand_count(&cmds, "merge-base"), 0, "{cmds:#?}");
     assert_eq!(subcommand_count(&cmds, "rev-list"), 0, "{cmds:#?}");
@@ -3766,11 +3792,23 @@ fn changes_commits_on_feature_branch_bounds_spawns_and_handles_max_commits_bound
         commits.head_commit,
         Some(commits.commits[0].short_id.clone())
     );
+    let z_fallback = worktree_z_fallback_spawns(&cmds);
     assert!(
-        cmds.len() <= 5,
-        "expected <= 5 git spawns on feature branch, got {}: {cmds:#?}",
+        cmds.len() <= 5 + z_fallback,
+        "expected <= {} git spawns on feature branch, got {}: {cmds:#?}",
+        5 + z_fallback,
         cmds.len()
     );
+    if z_fallback > 0 {
+        let (repeat_res, repeat_cmds) = record_git_commands(|| changes_commits(&core, root));
+        assert_eq!(repeat_res.unwrap().total, 3);
+        assert_eq!(worktree_z_fallback_spawns(&repeat_cmds), 0);
+        assert!(
+            repeat_cmds.len() <= 5,
+            "expected <= 5 git spawns after worktree -z fallback cached, got {}: {repeat_cmds:#?}",
+            repeat_cmds.len()
+        );
+    }
     assert_eq!(subcommand_count(&cmds, "rev-list"), 0, "{cmds:#?}");
     assert_eq!(subcommand_count(&cmds, "remote"), 0, "{cmds:#?}");
     assert!(
