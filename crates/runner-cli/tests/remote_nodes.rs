@@ -744,6 +744,192 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
         assert_eq!(removed["mission_id"], wt_mission_id);
         assert_eq!(removed["handle"], "rev");
 
+        // 8b. Remote `mission link` / relink / cross-project refusal / `mission unlink` over real LAN companion channel.
+        let chat_a: Value = serde_json::from_str(&host.cli_ok(
+            &host_repo,
+            &["session", "start", "coder", "--project", "Repo", "--json"],
+        ))
+        .unwrap();
+        let chat_a_id = chat_a["session_id"].as_str().unwrap().to_owned();
+        let chat_a_prefix = &chat_a_id[..10];
+
+        let chat_b: Value = serde_json::from_str(&host.cli_ok(
+            &host_repo,
+            &["session", "start", "coder", "--project", "Repo", "--json"],
+        ))
+        .unwrap();
+        let chat_b_id = chat_b["session_id"].as_str().unwrap().to_owned();
+        let chat_b_prefix = &chat_b_id[..10];
+
+        let chat_other: Value = serde_json::from_str(&host.cli_ok(
+            &host_repo,
+            &[
+                "session",
+                "start",
+                "coder",
+                "--project",
+                "Pathless",
+                "--cwd",
+                ".",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        let chat_other_id = chat_other["session_id"].as_str().unwrap().to_owned();
+        let chat_other_prefix = &chat_other_id[..10];
+
+        let stored_linked_chat = |mission_id: &str| {
+            let conn = host.core.db.get().unwrap();
+            runner_daemon::ops::mission::get(&conn, mission_id)
+                .unwrap()
+                .linked_chat
+        };
+
+        // Link to first chat in same project (`--node` before subcommand, `--json`).
+        let linked_a: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "link",
+                crew_prefix,
+                "--chat",
+                chat_a_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(linked_a["node"], host_fp);
+        assert_eq!(linked_a["id"], crew_mission_id);
+        assert_eq!(linked_a["title"], "Remote Crew Mission");
+        assert_eq!(linked_a["linked_chat"]["session_id"], chat_a_id);
+        assert_eq!(linked_a["linked_chat"]["archived"], false);
+        assert_eq!(linked_a["linked_chat"]["reports"], true);
+        let stored_a = stored_linked_chat(&crew_mission_id).expect("linked to chat_a");
+        assert_eq!(stored_a.session_id, chat_a_id);
+        assert!(stored_a.reports);
+        let show_after_a: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "show",
+                crew_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            show_after_a["mission"]["linked_chat"],
+            linked_a["linked_chat"]
+        );
+
+        // Reject cross-project chat with exit 1 and preserve existing link to chat_a.
+        let cross_out = client.cli(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "link",
+                crew_prefix,
+                "--chat",
+                chat_other_prefix,
+            ],
+            None,
+        );
+        assert_eq!(
+            cross_out.status.code(),
+            Some(1),
+            "cross-project link must exit 1; stdout={} stderr={}",
+            String::from_utf8_lossy(&cross_out.stdout),
+            String::from_utf8_lossy(&cross_out.stderr),
+        );
+        assert_eq!(
+            stored_linked_chat(&crew_mission_id)
+                .map(|c| c.session_id)
+                .as_deref(),
+            Some(chat_a_id.as_str()),
+            "refused cross-project link must preserve existing link"
+        );
+
+        // Relink to second chat in same project (`--node` after subcommand, human output).
+        let relink_human = client.cli_ok(
+            &client_cwd,
+            &[
+                "mission",
+                "link",
+                crew_prefix,
+                "--chat",
+                chat_b_prefix,
+                "--node",
+                &host_hex_prefix,
+            ],
+        );
+        assert!(relink_human.contains(&crew_mission_id), "{relink_human}");
+        assert!(relink_human.contains(&chat_b_id), "{relink_human}");
+        assert!(relink_human.contains("reports on"), "{relink_human}");
+        let stored_b = stored_linked_chat(&crew_mission_id).expect("relinked to chat_b");
+        assert_eq!(stored_b.session_id, chat_b_id);
+        assert!(stored_b.reports);
+
+        // Same-chat link with `-q` prints only the full mission ID and keeps chat_b linked.
+        let same_q = client
+            .cli_ok(
+                &client_cwd,
+                &[
+                    "--node",
+                    "Studio Host",
+                    "mission",
+                    "link",
+                    crew_prefix,
+                    "--chat",
+                    chat_b_prefix,
+                    "-q",
+                ],
+            )
+            .trim()
+            .to_owned();
+        assert_eq!(same_q, crew_mission_id);
+        assert_eq!(
+            stored_linked_chat(&crew_mission_id).map(|c| (c.session_id, c.reports)),
+            Some((chat_b_id.clone(), true))
+        );
+
+        // Unlink clears the stored link while keeping the mission running and unarchived.
+        let unlinked: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "unlink",
+                crew_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(unlinked["node"], host_fp);
+        assert_eq!(unlinked["id"], crew_mission_id);
+        assert_eq!(unlinked["linked_chat"], Value::Null);
+        assert_eq!(stored_linked_chat(&crew_mission_id), None);
+        let show_after_unlink: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "show",
+                crew_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(show_after_unlink["mission"]["linked_chat"], Value::Null);
+        assert_eq!(show_after_unlink["mission"]["status"], "running");
+
         // 9. Remote lifecycle: `stop`, `resume`, and `archive`.
         let stopped: Value = serde_json::from_str(&client.cli_ok(
             &client_cwd,
@@ -832,6 +1018,42 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
             client
                 .cli(
                     &client_cwd,
+                    &[
+                        "--node",
+                        "Studio Host",
+                        "mission",
+                        "link",
+                        &crew_mission_id,
+                        "--chat",
+                        &chat_a_id,
+                    ],
+                    Some(&fake_log),
+                )
+                .status
+                .code(),
+            Some(2)
+        );
+        assert_eq!(
+            client
+                .cli(
+                    &client_cwd,
+                    &[
+                        "--node",
+                        "Studio Host",
+                        "mission",
+                        "unlink",
+                        &crew_mission_id
+                    ],
+                    Some(&fake_log),
+                )
+                .status
+                .code(),
+            Some(2)
+        );
+        assert_eq!(
+            client
+                .cli(
+                    &client_cwd,
                     &["node", "show", "Studio Host"],
                     Some(&fake_log)
                 )
@@ -892,6 +1114,26 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
             vec!["--node", "Studio Host", "role", "list"],
             vec!["--node", "Studio Host", "session", "capture", "s1"],
             vec!["--node", "Studio Host", "mission", "wait", "m1"],
+            vec!["--node", "Studio Host", "mission", "link", &crew_mission_id],
+            vec![
+                "--node",
+                "Studio Host",
+                "mission",
+                "link",
+                &crew_mission_id,
+                "--chat",
+                &chat_a_id,
+                "--no-report",
+            ],
+            vec![
+                "--node",
+                "Studio Host",
+                "mission",
+                "link",
+                &crew_mission_id,
+                "--chat",
+                "  remote:host:s1 ",
+            ],
         ] {
             let out = client.cli(&client_cwd, &bad_args, None);
             assert_eq!(

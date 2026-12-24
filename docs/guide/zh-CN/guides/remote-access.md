@@ -45,7 +45,7 @@
 
 ## 通过 CLI 操作远程任务
 
-完成电脑配对后，任务外的脚本与智能体可以使用 `runner node list`（别名 `runner nodes`）列出可访问节点，并用 `runner node show <node>` 查看远程电脑的项目、小队、角色与运行时。通过全局 `--node <node>` 标志（支持名称、指纹、唯一十六进制前缀或 `local`）可直接操作远程 `runner mission list`、`show`、`start`（含 `--worktree [--base]`）、`add-role`、`remove-role`、`stop`、`resume` 与 `archive`，详见[操作已配对的远程节点](drive-runner-from-agents.md#操作已配对的远程节点)。
+完成电脑配对后，任务外的脚本与智能体可以使用 `runner node list`（别名 `runner nodes`）列出可访问节点，并用 `runner node show <node>` 查看远程电脑的项目、小队、角色与运行时。通过全局 `--node <node>` 标志（支持名称、指纹、唯一十六进制前缀或 `local`）可直接操作远程 `runner mission list`、`show`、`start`（含 `--worktree [--base]`）、`add-role`、`remove-role`、`stop`、`resume`、`archive`、`link --chat <session>`（需要提供目标主机同一项目中已知的直接聊天 ID，因为 `runner node show` 不会列出远程聊天）与 `unlink`，详见[操作已配对的远程节点](drive-runner-from-agents.md#操作已配对的远程节点)。
 
 ## 暂停、撤销或重置
 

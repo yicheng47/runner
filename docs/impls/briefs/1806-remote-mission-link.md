@@ -1,0 +1,11 @@
+# Implement remote mission linking in PR #1815
+
+Work in `/Users/jason/repos/yicheng47/runner/.worktrees/feat-1806-remote-mission-link` on Mac Studio (`~/repos` resolves under `/Volumes/samsung/repos`). Use branch `feat/1806-remote-mission-link` and its own target directory. Continue [draft PR #1815](https://github.com/yicheng47/runner/pull/1815) against `main`.
+
+Implement the [reviewed spec](../../features/1806-remote-mission-link.md) for the link and unlink portion of [#1806](https://github.com/yicheng47/runner/issues/1806). An operator with a known destination chat ID can route a running mission's reports to an existing direct chat on that host, change the destination or unlink it. Keep launch separate. Remote session discovery, automatic project moves, cross-host reports and the remaining steering verbs are outside this PR.
+
+- Coder implements the CLI flow, help, managed skill, English and Chinese guides, references and tests in the spec. Reuse the negotiated overview, one host mutation and a fresh readback. Run the automated checks in the spec, including the required 20-run nextest stress check for changed tests waiting on real background work. Coordinate heavy suites with other missions on this Mac.
+- Reviewer checks the full diff against the spec, including local passthrough, caller isolation, strict target and project checks, delivery semantics, uncertain writes without replay and evidence from the two-daemon test. Hand the reviewed commit to QA.
+- QA acquires the shared lock and exercises the spec's three live scenarios with the isolated same-Mac two-host development fixture. Use only test-owned sessions and missions. Record per-check evidence and gaps in `docs/tests/runs/1806-remote-mission-link-mac.md`. Return failures for correction, review and retest.
+
+Jason approved neon trio to commit, push and update the existing PR #1815. Fold the spec and brief into the implementation history per AGENTS.md. Update the title, description, risk and behavior labels for the actual diff. Keep `Refs #1806` because this covers one part of the issue. After clean review and passing QA, mark #1815 ready for review, drive CI green and stop before merge. Jason will link the mission himself.

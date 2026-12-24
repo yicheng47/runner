@@ -180,7 +180,7 @@ EOF
 
 Runner reads the goal locally and creates or reuses the host worktree. The host resolves the base from its existing Git refs, so the coder fetches the pushed branch. This needs no separate session. Pass `--project runner` for remote launches because `--cwd` alone files the mission in Recents.
 
-Verify the project, branch, member directories, live slot count and `linked_chat` with `runner --node <host> mission show <id> --json`. Give Jason the ID and reporting destination. Remote missions start unlinked and cannot report to the originating local chat. On Runner versions without remote `mission link` ([#1806](https://github.com/yicheng47/runner/issues/1806)), Jason can drag the mission onto the destination chat in the host sidebar. A cross-project drop moves and links it in one step.
+Remote missions start unlinked and cannot report to the originating local chat. When Jason supplies a destination chat session ID (or unique prefix) in the same project on that host—which he can list there with `runner session list --kind chat --project runner --json`, since `runner node show` does not list remote chats—link it separately with `runner --node "$host" mission link "$id" --chat "$chat"` (or `mission unlink "$id"` to clear the link). Verify the project, branch, member directories, live slot count and `linked_chat` with `runner --node <host> mission show <id> --json`, and give Jason the ID and reporting destination. Without a known destination chat ID (or on Runner versions without remote `mission link`), Jason can drag the mission onto the destination chat in the host sidebar; a cross-project drop moves and links it in one step.
 
 ### Post-mission cleanup
 

@@ -229,8 +229,13 @@ REMOTE NODES
       [--speed <inherit|standard|fast>] [--task <text> | --task-file <path|->]
     runner --node <node> mission remove-role <mission> <handle>
     runner --node <node> mission stop|resume|archive <mission>
+    runner --node <node> mission link <mission> --chat <session>
+    runner --node <node> mission unlink <mission>
   Remote `mission start` requires `--project` or `--cwd` and never inherits your local working
   directory (`--cwd` is passed verbatim to the remote host).
+  Remote `mission link` routes reports to an existing direct chat in the same project on that
+  host (`--chat` is required with a known session ID or unique prefix on that host; `--no-report`
+  is refused; `runner node show` does not list remote chats).
   Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is
   refused with exit 2.
 "#;
@@ -398,7 +403,11 @@ mod tests {
             "runner --node <node> mission add-role",
             "runner --node <node> mission remove-role",
             "runner --node <node> mission stop|resume|archive <mission>",
+            "runner --node <node> mission link <mission> --chat <session>",
+            "runner --node <node> mission unlink <mission>",
             "requires `--project` or `--cwd`",
+            "Remote `mission link` routes reports to an existing direct chat in the same project",
+            "`--no-report`\n  is refused; `runner node show` does not list remote chats",
             "targeting remote nodes with `--node` or `runner node show <remote>`",
         ] {
             assert!(AGENT_GUIDE.contains(rule), "missing rule: {rule}");

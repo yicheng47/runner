@@ -33,6 +33,6 @@ Runner 会跟踪任务的实时状态——**工作中（Working）**、**需要
 
 - **停止 / 恢复 / 重新启动：** 可停止整个任务，或在 **会话** 面板中操作单个槽位。**恢复** 续接已保存对话；对槽位执行 **重新启动** 则按当前角色配置开启全新对话。
 - **归档 / 还原：** 归档会停止运行中的成员并将任务移至 **设置 → 已归档**（若清空了 Runner 创建的干净 `.worktrees/` 文件夹，会提供删除文件夹并保留分支的选项）。停止或归档绝不会撤销仓库修改。
-- **已配对远程节点：** 在任务外可使用 `runner node list` 查看已配对电脑、用 `runner node show <node>` 查看其项目、小队、角色与运行时，并通过 `runner --node <node> mission list|show|start|add-role|remove-role|stop|resume|archive` 在远程主机上启动和管理任务（见[操作已配对的远程节点](../guides/drive-runner-from-agents.md#操作已配对的远程节点)）。
+- **已配对远程节点：** 在任务外可使用 `runner node list` 查看已配对电脑、用 `runner node show <node>` 查看其项目、小队、角色与运行时，并通过 `runner --node <node> mission list|show|start|add-role|remove-role|stop|resume|archive|link|unlink` 在远程主机上启动和管理任务（`mission link` 需通过 `--chat <session>` 指定目标主机同一项目中已知的直接聊天 ID，因为 `runner node show` 不会列出远程聊天；见[操作已配对的远程节点](../guides/drive-runner-from-agents.md#操作已配对的远程节点)）。
 
 实用团队工作流见[编排机制](../orchestration/how-it-works.md)与[编排模式](../orchestration/patterns.md)。

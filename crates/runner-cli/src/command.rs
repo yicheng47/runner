@@ -108,6 +108,8 @@ fn supports_node_flag(command: &Command) -> bool {
                 | MissionCommand::Stop { .. }
                 | MissionCommand::Resume { .. }
                 | MissionCommand::Archive { .. }
+                | MissionCommand::Link { .. }
+                | MissionCommand::Unlink { .. }
         }
     )
 }
@@ -168,7 +170,7 @@ fn validate_node_flag(cli: &Cli, context: Option<&BusContext>) -> Result<(), Cli
     }
     if !supports_node_flag(&cli.command) {
         return Err(CliError::usage(format!(
-            "runner {}: --node currently supports only `mission list|show|start|add-role|remove-role|stop|resume|archive` (run `runner node list` to inspect nodes)",
+            "runner {}: --node currently supports only `mission list|show|start|add-role|remove-role|stop|resume|archive|link|unlink` (run `runner node list` to inspect nodes)",
             command_label(&cli.command)
         )));
     }
@@ -637,7 +639,7 @@ fn validate_remote_with(
                 ));
             }
             if let Some(chat) = chat.as_deref() {
-                validate_session_ref("runner mission link", chat)?;
+                validate_session_ref("runner mission link", chat.trim())?;
             }
             Ok(())
         }

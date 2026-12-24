@@ -223,7 +223,7 @@ pub(super) async fn run_mission(
                 ));
             }
             if let Some(chat) = chat.as_deref() {
-                validate_session_ref("runner mission link", chat)?;
+                validate_session_ref("runner mission link", chat.trim())?;
             }
             let mission_id = resolve_mission(client, mission).await?;
             let caller = session_caller(context, session)?;

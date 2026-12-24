@@ -131,7 +131,7 @@ runner node list
 runner node show "Mac Studio" --json
 ```
 
-Target a paired remote node—or `local` / the current computer—by exact fingerprint, exact name, or unique hex prefix using the global `--node <node>` flag (accepted before or after subcommands) on `mission list`, `show`, `start`, `add-role`, `remove-role`, `stop`, `resume`, and `archive`:
+Target a paired remote node—or `local` / the current computer—by exact fingerprint, exact name, or unique hex prefix using the global `--node <node>` flag (accepted before or after subcommands) on `mission list`, `show`, `start`, `add-role`, `remove-role`, `stop`, `resume`, `archive`, `link`, and `unlink`:
 
 ```sh
 mission=$(runner --node "Mac Studio" mission start --crew "Pair coding" --project "My app" --title "Build release" --goal-file brief.md -q)
@@ -139,12 +139,14 @@ runner --node "Mac Studio" mission list --json
 runner --node "Mac Studio" mission show "$mission"
 runner --node "Mac Studio" mission add-role "$mission" reviewer --task "Review the changes."
 runner --node "Mac Studio" mission remove-role "$mission" reviewer
+runner --node "Mac Studio" mission link "$mission" --chat "$chat"
+runner --node "Mac Studio" mission unlink "$mission"
 runner --node "Mac Studio" mission stop "$mission"
 runner --node "Mac Studio" mission resume "$mission"
 runner --node "Mac Studio" mission archive "$mission"
 ```
 
-Remote mission starts require `--project` or `--cwd` and never inherit your local working directory (`--cwd` is sent verbatim to the remote host); omitting `--crew` starts a crewless remote mission when the host supports it, and `--worktree <branch> [--base <ref>]` creates or reuses a worktree on the remote host. Unpaired computers stay hidden until paired through Settings or `runner remote pair`. Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is refused with exit `2`.
+Remote mission starts require `--project` or `--cwd` and never inherit your local working directory (`--cwd` is sent verbatim to the remote host); omitting `--crew` starts a crewless remote mission when the host supports it, and `--worktree <branch> [--base <ref>]` creates or reuses a worktree on the remote host. Remote `mission link` routes reports to an existing direct chat in the same project on that host: set `chat` to a known destination session ID or unique prefix (for example from `runner session list --kind chat --project <project> --json` on the host, since `runner node show` does not list remote chats) and pass `--chat "$chat"`; `--no-report` is refused because remote linking always enables reports, and `mission unlink` clears the link without stopping the mission. Unpaired computers stay hidden until paired through Settings or `runner remote pair`. Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is refused with exit `2`.
 
 ## Find and capture a live session
 

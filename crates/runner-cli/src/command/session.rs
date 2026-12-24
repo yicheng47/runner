@@ -287,14 +287,15 @@ pub(super) fn validate_session_command(
 }
 
 pub(super) fn validate_session_ref(command: &str, target: &str) -> Result<(), CliError> {
-    if target.trim().is_empty() {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
         return Err(CliError::usage(format!(
             "{command}: session reference must not be empty"
         )));
     }
-    if runner_core::remote::terminal_target(target).is_some() || target.starts_with("remote:") {
+    if runner_core::remote::terminal_target(trimmed).is_some() || trimmed.starts_with("remote:") {
         return Err(CliError::usage(format!(
-            "{command}: remote session targets are not supported: {target}"
+            "{command}: remote session targets are not supported: {trimmed}"
         )));
     }
     Ok(())

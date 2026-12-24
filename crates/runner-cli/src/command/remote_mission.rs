@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use runner_core::companion::{
     self, ActionKind, ActionRequest, ActionTarget, Catalog, CatalogCrew, CatalogProject,
     CatalogRole, ClientMessage, FeedPage, FeedRequest, MissionPhase, MissionState, Overview,
-    CREWLESS_MISSION_START_FEATURE,
+    OverviewRequest, CREWLESS_MISSION_START_FEATURE,
 };
 use runner_core::protocol::WorktreeSpec;
 
@@ -12,6 +12,25 @@ use super::*;
 const DEFAULT_REMOTE_COLS: u16 = 120;
 const DEFAULT_REMOTE_ROWS: u16 = 40;
 const WORKTREE_START_FEATURE: &str = "worktreeStart";
+const LINK_MISSION_FEATURE: &str = "linkMission";
+const UNLINK_MISSION_FEATURE: &str = "unlinkMission";
+const HOST_REFUSED_ERROR: &str = "The remote computer refused the request.";
+const HOST_UNSERVED_ERROR: &str = "The host does not serve that request.";
+
+fn validate_remote_mission_ref<'a>(command: &str, target: &'a str) -> Result<&'a str, CliError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage(format!(
+            "{command}: mission reference must not be empty"
+        )));
+    }
+    if runner_core::remote::terminal_target(trimmed).is_some() || trimmed.starts_with("remote:") {
+        return Err(CliError::usage(format!(
+            "{command}: remote mission references are not supported; pass the mission ID on the target node with --node: {trimmed}"
+        )));
+    }
+    Ok(trimmed)
+}
 
 pub(super) fn validate_remote_mission_command(command: &MissionCommand) -> Result<(), CliError> {
     match command {
@@ -50,6 +69,29 @@ pub(super) fn validate_remote_mission_command(command: &MissionCommand) -> Resul
         | MissionCommand::Archive { mission: None } => Err(CliError::usage(
             "runner: a mission reference is required with --node",
         )),
+        MissionCommand::Link {
+            mission,
+            chat,
+            no_report,
+        } => {
+            validate_remote_mission_ref("runner mission link", mission)?;
+            if *no_report {
+                return Err(CliError::usage(
+                    "runner mission link: --no-report is not supported with --node; remote mission linking always enables reports",
+                ));
+            }
+            let Some(chat) = chat.as_deref() else {
+                return Err(CliError::usage(
+                    "runner mission link: --chat <session> is required with --node",
+                ));
+            };
+            validate_session_ref("runner mission link", chat.trim())?;
+            Ok(())
+        }
+        MissionCommand::Unlink { mission } => {
+            validate_remote_mission_ref("runner mission unlink", mission)?;
+            Ok(())
+        }
         MissionCommand::List { .. }
         | MissionCommand::Show { .. }
         | MissionCommand::Start { .. }
@@ -59,7 +101,7 @@ pub(super) fn validate_remote_mission_command(command: &MissionCommand) -> Resul
         | MissionCommand::Resume { .. }
         | MissionCommand::Archive { .. } => Ok(()),
         _ => Err(CliError::usage(
-            "runner mission: --node currently supports only `mission list|show|start|add-role|remove-role|stop|resume|archive`",
+            "runner mission: --node currently supports only `mission list|show|start|add-role|remove-role|stop|resume|archive|link|unlink`",
         )),
     }
 }
@@ -91,6 +133,181 @@ fn resolve_remote_mission<'a>(
                 .join(", ")
         ))),
     }
+}
+
+fn resolve_remote_session<'a>(
+    overview: &'a Overview,
+    target: &str,
+) -> Result<(&'a str, &'a companion::Session), CliError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage("session reference must not be empty"));
+    }
+    if let Some((id, session)) = overview.sessions.get_key_value(trimmed) {
+        return Ok((id.as_str(), session));
+    }
+    let matches: Vec<(&str, &companion::Session)> = overview
+        .sessions
+        .iter()
+        .filter(|(id, _)| id.starts_with(trimmed))
+        .map(|(id, session)| (id.as_str(), session))
+        .collect();
+    match matches.as_slice() {
+        [(id, session)] => Ok((*id, *session)),
+        [] => Err(CliError::usage(format!("session not found: {trimmed}"))),
+        many => Err(CliError::usage(format!(
+            "ambiguous session id prefix {trimmed:?}: matched {} sessions; pass a longer prefix or the full session ID on that host",
+            many.len()
+        ))),
+    }
+}
+
+fn ensure_remote_chat_kind(session_id: &str, session: &companion::Session) -> Result<(), CliError> {
+    match &session.kind {
+        companion::SessionKind::Chat => Ok(()),
+        companion::SessionKind::Shell => Err(CliError {
+            code: 1,
+            message: format!(
+                "session {session_id} is a terminal; only a direct agent chat can be linked"
+            ),
+        }),
+        companion::SessionKind::Agent => Err(CliError {
+            code: 1,
+            message: format!(
+                "session {session_id} is a mission member; only a direct agent chat can be linked"
+            ),
+        }),
+        companion::SessionKind::Unrecognized(kind) => Err(CliError {
+            code: 1,
+            message: format!(
+                "session {session_id} has unsupported kind {kind:?}; only a direct agent chat can be linked"
+            ),
+        }),
+    }
+}
+
+fn pane_contains_session(pane: &companion::Pane, session_id: &str) -> bool {
+    match pane {
+        companion::Pane::Leaf { session: Some(id) } => id == session_id,
+        companion::Pane::Leaf { session: None } | companion::Pane::Unknown(_) => false,
+        companion::Pane::Split { a, b, .. } => {
+            pane_contains_session(a, session_id) || pane_contains_session(b, session_id)
+        }
+    }
+}
+
+fn find_chat_tab<'a>(overview: &'a Overview, session_id: &str) -> Option<&'a companion::Tab> {
+    overview
+        .tabs
+        .iter()
+        .find(|tab| pane_contains_session(&tab.panes, session_id))
+}
+
+async fn fetch_remote_overview_with_features(
+    client: &impl Caller,
+    node: &NodeSummary,
+) -> Result<(Overview, Vec<String>), CliError> {
+    let remote = client
+        .remote_request(&node.id, ClientMessage::Overview(OverviewRequest { id: 0 }))
+        .await?;
+    let overview: Overview = serde_json::from_value(remote.result).map_err(|error| CliError {
+        code: 1,
+        message: format!("invalid remote overview from {}: {error}", node.name),
+    })?;
+    Ok((overview, remote.features))
+}
+
+fn format_cli_arg(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        value.to_owned()
+    } else {
+        format!("{value:?}")
+    }
+}
+
+fn remote_show_hint(node: &NodeSummary, mission_id: &str) -> String {
+    format!(
+        "runner --node {} mission show {} --json",
+        format_cli_arg(&node.id),
+        mission_id
+    )
+}
+
+fn is_exact_host_refusal(error: &CliError) -> bool {
+    error.code == 1
+        && matches!(
+            error.message.as_str(),
+            HOST_REFUSED_ERROR | HOST_UNSERVED_ERROR
+        )
+}
+
+fn sanitize_post_submit_reason(error: &CliError) -> &'static str {
+    if error.code == 3
+        || error.message == runner_cli::client::NOT_RUNNING_MESSAGE
+        || error.message.contains("Open Runner")
+    {
+        "the local Runner daemon disconnected"
+    } else if error.code == 5 || error.message == runner_cli::client::BLOCKED_MESSAGE {
+        "access to the local Runner daemon was blocked"
+    } else if error.message == runner_cli::client::VERSION_SKEW_MESSAGE {
+        "Runner CLI and daemon use different client protocols"
+    } else if error.message.to_ascii_lowercase().contains("timed out") {
+        "the remote request timed out"
+    } else if error.message.to_ascii_lowercase().contains("closed") {
+        "the remote route closed"
+    } else {
+        "the remote request did not complete cleanly"
+    }
+}
+
+fn map_remote_link_write_error(
+    node: &NodeSummary,
+    action_desc: &str,
+    mission_id: &str,
+    error: CliError,
+) -> CliError {
+    if is_exact_host_refusal(&error) {
+        return error;
+    }
+    let reason = sanitize_post_submit_reason(&error);
+    let show_cmd = remote_show_hint(node, mission_id);
+    CliError {
+        code: 1,
+        message: format!(
+            "{action_desc} on {} failed after submission ({reason}); the change may have succeeded. Inspect with `{show_cmd}`.",
+            node.name
+        ),
+    }
+}
+
+fn remote_link_unconfirmed_error(
+    node: &NodeSummary,
+    action_desc: &str,
+    mission_id: &str,
+    detail: &str,
+) -> CliError {
+    let show_cmd = remote_show_hint(node, mission_id);
+    CliError {
+        code: 1,
+        message: format!(
+            "{} acknowledged {action_desc}, but its current state could not be confirmed ({detail}). Inspect with `{show_cmd}`.",
+            node.name
+        ),
+    }
+}
+
+fn normalize_mission_link(node: &NodeSummary, mission: &companion::Mission) -> Value {
+    json!({
+        "node": node.id,
+        "id": mission.id,
+        "title": mission.title,
+        "project_id": mission.project,
+        "linked_chat": normalize_linked_chat(mission.linked_chat.as_ref()),
+    })
 }
 
 fn resolve_remote_crew<'a>(
@@ -806,6 +1023,150 @@ pub(super) async fn run_remote_mission(
                 catalog.as_ref(),
                 archived_status,
             ))
+        }
+        MissionCommand::Link { mission, chat, .. } => {
+            let chat_target = chat
+                .as_deref()
+                .expect("validate_remote_mission_command requires --chat");
+            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            if !features.iter().any(|f| f == LINK_MISSION_FEATURE) {
+                return Err(CliError {
+                    code: 1,
+                    message: format!(
+                        "{} requires a newer Runner version to link missions remotely. Update Runner on that computer.",
+                        node.name
+                    ),
+                });
+            }
+            let resolved_mission = resolve_remote_mission(&overview, mission)?;
+            let (resolved_chat_id, resolved_chat) = resolve_remote_session(&overview, chat_target)?;
+            ensure_remote_chat_kind(resolved_chat_id, resolved_chat)?;
+            if let Some(tab) = find_chat_tab(&overview, resolved_chat_id) {
+                if tab.project != resolved_mission.project {
+                    return Err(CliError {
+                        code: 1,
+                        message: format!(
+                            "chat {resolved_chat_id} is in another project; a mission links only to a chat in its own project. Move the mission in the sidebar or choose another chat."
+                        ),
+                    });
+                }
+            }
+            let mission_id = resolved_mission.id.clone();
+            let chat_id = resolved_chat_id.to_owned();
+            let action_desc = format!("linking mission {mission_id} to chat {chat_id}");
+            let _ = client
+                .remote_request(
+                    &node.id,
+                    ClientMessage::Action(Box::new(ActionRequest::LinkMission {
+                        id: 0,
+                        mission: mission_id.clone(),
+                        session: chat_id.clone(),
+                    })),
+                )
+                .await
+                .map_err(|error| {
+                    map_remote_link_write_error(node, &action_desc, &mission_id, error)
+                })?;
+
+            let refreshed = client.remote_overview(&node.id).await.map_err(|error| {
+                remote_link_unconfirmed_error(
+                    node,
+                    &action_desc,
+                    &mission_id,
+                    sanitize_post_submit_reason(&error),
+                )
+            })?;
+            let Some(confirmed) = refreshed.missions.iter().find(|m| m.id == mission_id) else {
+                return Err(remote_link_unconfirmed_error(
+                    node,
+                    &action_desc,
+                    &mission_id,
+                    &format!("mission {mission_id} was not found in the refreshed overview"),
+                ));
+            };
+            match confirmed.linked_chat.as_ref() {
+                Some(linked)
+                    if linked.session_id == chat_id && linked.reports && !linked.archived =>
+                {
+                    response(normalize_mission_link(node, confirmed))
+                }
+                None => Err(remote_link_unconfirmed_error(
+                    node,
+                    &action_desc,
+                    &mission_id,
+                    "mission is currently unlinked",
+                )),
+                Some(linked) if linked.session_id != chat_id => Err(remote_link_unconfirmed_error(
+                    node,
+                    &action_desc,
+                    &mission_id,
+                    &format!("mission is linked to {}", linked.session_id),
+                )),
+                Some(linked) if linked.archived => Err(remote_link_unconfirmed_error(
+                    node,
+                    &action_desc,
+                    &mission_id,
+                    &format!("chat {chat_id} is archived"),
+                )),
+                Some(_) => Err(remote_link_unconfirmed_error(
+                    node,
+                    &action_desc,
+                    &mission_id,
+                    &format!("reports are disabled for chat {chat_id}"),
+                )),
+            }
+        }
+        MissionCommand::Unlink { mission } => {
+            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            if !features.iter().any(|f| f == UNLINK_MISSION_FEATURE) {
+                return Err(CliError {
+                    code: 1,
+                    message: format!(
+                        "{} requires a newer Runner version to unlink missions remotely. Update Runner on that computer.",
+                        node.name
+                    ),
+                });
+            }
+            let mission_id = resolve_remote_mission(&overview, mission)?.id.clone();
+            let action_desc = format!("unlinking mission {mission_id}");
+            let _ = client
+                .remote_request(
+                    &node.id,
+                    ClientMessage::Action(Box::new(ActionRequest::UnlinkMission {
+                        id: 0,
+                        mission: mission_id.clone(),
+                    })),
+                )
+                .await
+                .map_err(|error| {
+                    map_remote_link_write_error(node, &action_desc, &mission_id, error)
+                })?;
+
+            let refreshed = client.remote_overview(&node.id).await.map_err(|error| {
+                remote_link_unconfirmed_error(
+                    node,
+                    &action_desc,
+                    &mission_id,
+                    sanitize_post_submit_reason(&error),
+                )
+            })?;
+            let Some(confirmed) = refreshed.missions.iter().find(|m| m.id == mission_id) else {
+                return Err(remote_link_unconfirmed_error(
+                    node,
+                    &action_desc,
+                    &mission_id,
+                    &format!("mission {mission_id} was not found in the refreshed overview"),
+                ));
+            };
+            if let Some(linked) = confirmed.linked_chat.as_ref() {
+                return Err(remote_link_unconfirmed_error(
+                    node,
+                    &action_desc,
+                    &mission_id,
+                    &format!("mission is still linked to {}", linked.session_id),
+                ));
+            }
+            response(normalize_mission_link(node, confirmed))
         }
         _ => unreachable!("validate_remote_mission_command rejected unsupported mission verb"),
     }
@@ -1586,5 +1947,1132 @@ mod tests {
         .unwrap();
         assert_eq!(archived_stopped.value["id"], "01M20000000000000000000002");
         assert_eq!(archived_stopped.value["status"], "stopped");
+    }
+
+    fn make_session(kind: SessionKind, title: &str) -> Session {
+        Session {
+            kind,
+            title: title.into(),
+            runtime: Some("codex".into()),
+            role_handle: None,
+            model: None,
+            effort: None,
+            cwd: Some("/remote/runner".into()),
+            status: SessionStatus {
+                startup_error: None,
+                status: Status::Idle,
+                reason: None,
+                unread: false,
+                error_acknowledged: false,
+                interrupted_since: None,
+            },
+            checkout: None,
+            resumable: None,
+            title_pinned: None,
+            default_title: None,
+            execution_target: Default::default(),
+        }
+    }
+
+    fn link_overview() -> Overview {
+        let mut overview = sample_overview();
+        overview.sessions.insert(
+            "01C10000000000000000000001".into(),
+            make_session(SessionKind::Chat, "Operator A"),
+        );
+        overview.sessions.insert(
+            "01C20000000000000000000002".into(),
+            make_session(SessionKind::Chat, "Operator B"),
+        );
+        overview.sessions.insert(
+            "01C30000000000000000000003".into(),
+            make_session(SessionKind::Chat, "Recents Chat"),
+        );
+        overview.sessions.insert(
+            "01C40000000000000000000004".into(),
+            make_session(SessionKind::Chat, "Other Project Chat"),
+        );
+        overview.sessions.insert(
+            "01C50000000000000000000005".into(),
+            make_session(SessionKind::Chat, "Unknown Pane Chat"),
+        );
+        overview.sessions.insert(
+            "01C60000000000000000000006".into(),
+            make_session(SessionKind::Chat, "Tabless Chat"),
+        );
+        overview.sessions.insert(
+            "01SH0000000000000000000001".into(),
+            make_session(SessionKind::Shell, "Shell"),
+        );
+        overview.sessions.insert(
+            "01UN0000000000000000000001".into(),
+            make_session(SessionKind::Unrecognized("future".into()), "Future"),
+        );
+        // Ambiguous prefix `01AM` spans both Chat and Shell; exact `01EX` is a prefix of `01EX_LONG`.
+        overview.sessions.insert(
+            "01AM_CHAT".into(),
+            make_session(SessionKind::Chat, "Ambiguous Chat"),
+        );
+        overview.sessions.insert(
+            "01AM_SHELL".into(),
+            make_session(SessionKind::Shell, "Ambiguous Shell"),
+        );
+        overview
+            .sessions
+            .insert("01EX".into(), make_session(SessionKind::Chat, "Exact Chat"));
+        overview.sessions.insert(
+            "01EX_LONG".into(),
+            make_session(SessionKind::Chat, "Exact Long Chat"),
+        );
+
+        overview.tabs = vec![
+            companion::Tab {
+                id: "tab-split-proj1".into(),
+                project: Some("proj-1".into()),
+                name: "Split Proj1".into(),
+                pinned: false,
+                panes: companion::Pane::Split {
+                    split: companion::SplitDirection::Row,
+                    sizes: [0.5, 0.5],
+                    a: Box::new(companion::Pane::Leaf {
+                        session: Some("01C10000000000000000000001".into()),
+                    }),
+                    b: Box::new(companion::Pane::Split {
+                        split: companion::SplitDirection::Column,
+                        sizes: [0.5, 0.5],
+                        a: Box::new(companion::Pane::Leaf {
+                            session: Some("01EX".into()),
+                        }),
+                        b: Box::new(companion::Pane::Leaf {
+                            session: Some("01C20000000000000000000002".into()),
+                        }),
+                    }),
+                },
+                shells: vec![],
+            },
+            companion::Tab {
+                id: "tab-recents".into(),
+                project: None,
+                name: "Recents".into(),
+                pinned: false,
+                panes: companion::Pane::Leaf {
+                    session: Some("01C30000000000000000000003".into()),
+                },
+                shells: vec![],
+            },
+            companion::Tab {
+                id: "tab-split-proj2".into(),
+                project: Some("proj-2".into()),
+                name: "Other Project".into(),
+                pinned: false,
+                panes: companion::Pane::Split {
+                    split: companion::SplitDirection::Row,
+                    sizes: [0.5, 0.5],
+                    a: Box::new(companion::Pane::Leaf { session: None }),
+                    b: Box::new(companion::Pane::Leaf {
+                        session: Some("01C40000000000000000000004".into()),
+                    }),
+                },
+                shells: vec![],
+            },
+            companion::Tab {
+                id: "tab-unknown".into(),
+                project: Some("proj-2".into()),
+                name: "Unknown".into(),
+                pinned: false,
+                panes: companion::Pane::Unknown(
+                    json!({"futureLayout": "01C50000000000000000000005"}),
+                ),
+                shells: vec![],
+            },
+        ];
+        overview
+    }
+
+    struct ScriptedLinkCaller {
+        lookup: Mutex<Option<Result<RemoteResult, CliError>>>,
+        write: Mutex<Option<Result<RemoteResult, CliError>>>,
+        readback: Mutex<Option<Result<Overview, CliError>>>,
+        sent_requests: Mutex<Vec<ClientMessage>>,
+        write_count: Mutex<usize>,
+        readback_count: Mutex<usize>,
+    }
+
+    impl ScriptedLinkCaller {
+        fn new(
+            lookup: Result<(Overview, Vec<&str>), CliError>,
+            write: Option<Result<Value, CliError>>,
+            readback: Option<Result<Overview, CliError>>,
+        ) -> Self {
+            let lookup = lookup.map(|(ov, features)| RemoteResult {
+                result: serde_json::to_value(ov).unwrap(),
+                features: features.into_iter().map(str::to_owned).collect(),
+            });
+            let write = write.map(|res| {
+                res.map(|result| RemoteResult {
+                    result,
+                    features: vec![],
+                })
+            });
+            Self {
+                lookup: Mutex::new(Some(lookup)),
+                write: Mutex::new(write),
+                readback: Mutex::new(readback),
+                sent_requests: Mutex::new(Vec::new()),
+                write_count: Mutex::new(0),
+                readback_count: Mutex::new(0),
+            }
+        }
+
+        fn writes(&self) -> usize {
+            *self.write_count.lock().unwrap()
+        }
+
+        fn readbacks(&self) -> usize {
+            *self.readback_count.lock().unwrap()
+        }
+
+        fn requests(&self) -> Vec<ClientMessage> {
+            self.sent_requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Caller for ScriptedLinkCaller {
+        async fn call(&self, name: &str, _arguments: Value) -> Result<ToolResponse, CliError> {
+            panic!("unexpected local call {name}");
+        }
+        async fn remote_overview(&self, _computer: &str) -> Result<Overview, CliError> {
+            *self.readback_count.lock().unwrap() += 1;
+            self.readback
+                .lock()
+                .unwrap()
+                .take()
+                .expect("unexpected extra remote_overview call")
+        }
+        async fn remote_request(
+            &self,
+            _computer: &str,
+            request: ClientMessage,
+        ) -> Result<RemoteResult, CliError> {
+            self.sent_requests.lock().unwrap().push(request.clone());
+            match request {
+                ClientMessage::Overview(_) => self
+                    .lookup
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("unexpected extra lookup overview request"),
+                ClientMessage::Action(action)
+                    if matches!(
+                        action.as_ref(),
+                        ActionRequest::LinkMission { .. } | ActionRequest::UnlinkMission { .. }
+                    ) =>
+                {
+                    *self.write_count.lock().unwrap() += 1;
+                    self.write
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("unexpected extra write action (replay!)")
+                }
+                other => panic!("unexpected remote request {other:?}"),
+            }
+        }
+    }
+
+    fn overview_with_link(mission_id: &str, linked_chat: Option<LinkedChat>) -> Overview {
+        let mut ov = link_overview();
+        ov.missions
+            .iter_mut()
+            .find(|m| m.id == mission_id)
+            .unwrap()
+            .linked_chat = linked_chat;
+        ov
+    }
+
+    #[tokio::test]
+    async fn remote_mission_link_relink_unlink_outputs_and_three_request_budget() {
+        let node = studio_node();
+        let mission_id = "01M10000000000000000000001";
+        let chat_a = "01C10000000000000000000001";
+        let chat_b = "01C20000000000000000000002";
+
+        // 1. Link using trimmed prefixes (with spaces around both mission and chat) -> 3 requests, 0 Catalog.
+        let mut initial = link_overview();
+        initial.missions[0].linked_chat = None;
+        let after_a = overview_with_link(
+            mission_id,
+            Some(LinkedChat {
+                session_id: chat_a.into(),
+                title: "Operator A".into(),
+                archived: false,
+                reports: true,
+            }),
+        );
+        let caller = ScriptedLinkCaller::new(
+            Ok((initial, vec![LINK_MISSION_FEATURE])),
+            Some(Ok(Value::Null)),
+            Some(Ok(after_a)),
+        );
+        let linked = run_remote_mission(
+            &caller,
+            &node,
+            &MissionCommand::Link {
+                mission: "  01M1  ".into(),
+                chat: Some("  01C1  ".into()),
+                no_report: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(caller.requests().len(), 2);
+        assert_eq!(caller.writes(), 1);
+        assert_eq!(caller.readbacks(), 1);
+        assert!(matches!(
+            &caller.requests()[1],
+            ClientMessage::Action(a)
+                if matches!(a.as_ref(), ActionRequest::LinkMission { mission, session, .. } if mission == mission_id && session == chat_a)
+        ));
+        assert_eq!(
+            linked.value,
+            json!({
+                "node": node.id,
+                "id": mission_id,
+                "title": "Crew Mission",
+                "project_id": "proj-1",
+                "linked_chat": {
+                    "session_id": chat_a,
+                    "title": "Operator A",
+                    "archived": false,
+                    "reports": true,
+                }
+            })
+        );
+
+        // Verify JSON, quiet, and human output formats via View::MissionLink.
+        let mut json_buf = Vec::new();
+        output::write_output(
+            &mut json_buf,
+            &linked,
+            true,
+            false,
+            output::View::MissionLink,
+        )
+        .unwrap();
+        let parsed_json: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(parsed_json, linked.value);
+
+        let mut quiet_buf = Vec::new();
+        output::write_output(
+            &mut quiet_buf,
+            &linked,
+            false,
+            true,
+            output::View::MissionLink,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(quiet_buf).unwrap(),
+            format!("{mission_id}\n")
+        );
+
+        let mut human_buf = Vec::new();
+        output::write_output(
+            &mut human_buf,
+            &linked,
+            false,
+            false,
+            output::View::MissionLink,
+        )
+        .unwrap();
+        let human = String::from_utf8(human_buf).unwrap();
+        assert!(human.contains(mission_id), "{human}");
+        assert!(human.contains("Crew Mission"), "{human}");
+        assert!(
+            human.contains(&format!("Operator A ({chat_a}), reports on")),
+            "{human}"
+        );
+
+        // 2. Relink to second chat in nested right split -> exactly one write.
+        let before_relink = overview_with_link(
+            mission_id,
+            Some(LinkedChat {
+                session_id: chat_a.into(),
+                title: "Operator A".into(),
+                archived: false,
+                reports: true,
+            }),
+        );
+        let after_b = overview_with_link(
+            mission_id,
+            Some(LinkedChat {
+                session_id: chat_b.into(),
+                title: "Operator B".into(),
+                archived: false,
+                reports: true,
+            }),
+        );
+        let relink_caller = ScriptedLinkCaller::new(
+            Ok((before_relink, vec![LINK_MISSION_FEATURE])),
+            Some(Ok(Value::Null)),
+            Some(Ok(after_b)),
+        );
+        let relinked = run_remote_mission(
+            &relink_caller,
+            &node,
+            &MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("01C2".into()),
+                no_report: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(relink_caller.writes(), 1);
+        assert_eq!(relink_caller.readbacks(), 1);
+        assert_eq!(relinked.value["linked_chat"]["session_id"], chat_b);
+
+        // 3. Relink to same chat when previously muted (reports: false) still sends one write to re-enable reports.
+        let muted = overview_with_link(
+            mission_id,
+            Some(LinkedChat {
+                session_id: chat_b.into(),
+                title: "Operator B".into(),
+                archived: false,
+                reports: false,
+            }),
+        );
+        let unmuted = overview_with_link(
+            mission_id,
+            Some(LinkedChat {
+                session_id: chat_b.into(),
+                title: "Operator B".into(),
+                archived: false,
+                reports: true,
+            }),
+        );
+        let same_caller = ScriptedLinkCaller::new(
+            Ok((muted, vec![LINK_MISSION_FEATURE])),
+            Some(Ok(Value::Null)),
+            Some(Ok(unmuted)),
+        );
+        let same_out = run_remote_mission(
+            &same_caller,
+            &node,
+            &MissionCommand::Link {
+                mission: mission_id.into(),
+                chat: Some(chat_b.into()),
+                no_report: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(same_caller.writes(), 1);
+        assert_eq!(same_out.value["linked_chat"]["reports"], true);
+
+        // 4. Unlink checks only unlinkMission -> 3 requests, null linked_chat, quiet ID, human `-`.
+        let before_unlink = overview_with_link(
+            mission_id,
+            Some(LinkedChat {
+                session_id: chat_b.into(),
+                title: "Operator B".into(),
+                archived: false,
+                reports: true,
+            }),
+        );
+        let after_unlink = overview_with_link(mission_id, None);
+        let unlink_caller = ScriptedLinkCaller::new(
+            Ok((before_unlink, vec![UNLINK_MISSION_FEATURE])),
+            Some(Ok(Value::Null)),
+            Some(Ok(after_unlink)),
+        );
+        let unlinked = run_remote_mission(
+            &unlink_caller,
+            &node,
+            &MissionCommand::Unlink {
+                mission: "  01M1  ".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unlink_caller.requests().len(), 2);
+        assert_eq!(unlink_caller.writes(), 1);
+        assert_eq!(unlink_caller.readbacks(), 1);
+        assert_eq!(
+            unlinked.value,
+            json!({
+                "node": node.id,
+                "id": mission_id,
+                "title": "Crew Mission",
+                "project_id": "proj-1",
+                "linked_chat": Value::Null,
+            })
+        );
+
+        let mut unlink_quiet = Vec::new();
+        output::write_output(
+            &mut unlink_quiet,
+            &unlinked,
+            false,
+            true,
+            output::View::MissionLink,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(unlink_quiet).unwrap(),
+            format!("{mission_id}\n")
+        );
+
+        let mut unlink_human = Vec::new();
+        output::write_output(
+            &mut unlink_human,
+            &unlinked,
+            false,
+            false,
+            output::View::MissionLink,
+        )
+        .unwrap();
+        let unlink_human_str = String::from_utf8(unlink_human).unwrap();
+        assert!(
+            unlink_human_str.contains("LINKED TO  -"),
+            "{unlink_human_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_mission_link_preflight_ids_kinds_panes_recents_and_capabilities() {
+        let node = studio_node();
+        let all_features = vec![LINK_MISSION_FEATURE, UNLINK_MISSION_FEATURE];
+
+        // 1. Usage validation failures exit 2 before contacting the peer (zero requests).
+        for bad in [
+            MissionCommand::Link {
+                mission: "   ".into(),
+                chat: Some("01C1".into()),
+                no_report: false,
+            },
+            MissionCommand::Link {
+                mission: "  remote:host:01M1 ".into(),
+                chat: Some("01C1".into()),
+                no_report: false,
+            },
+            MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: None,
+                no_report: false,
+            },
+            MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("   ".into()),
+                no_report: false,
+            },
+            MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("remote:host:01C1".into()),
+                no_report: false,
+            },
+            MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("  remote:host:01C1  ".into()),
+                no_report: false,
+            },
+            MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("01C1".into()),
+                no_report: true,
+            },
+            MissionCommand::Unlink {
+                mission: "   ".into(),
+            },
+            MissionCommand::Unlink {
+                mission: "  remote:host:01M1 ".into(),
+            },
+        ] {
+            let caller =
+                ScriptedLinkCaller::new(Ok((link_overview(), all_features.clone())), None, None);
+            let err = run_remote_mission(&caller, &node, &bad).await.unwrap_err();
+            assert_eq!(err.code, 2, "{bad:?}: {err:?}");
+            assert!(caller.requests().is_empty(), "{bad:?}");
+            assert_eq!(caller.writes(), 0, "{bad:?}");
+        }
+
+        // 2. Missing or ambiguous IDs (including archived chats absent from overview) exit 2 with zero writes.
+        for bad in [
+            MissionCommand::Link {
+                mission: "01M_MISSING".into(),
+                chat: Some("01C1".into()),
+                no_report: false,
+            },
+            MissionCommand::Link {
+                mission: "01M".into(),
+                chat: Some("01C1".into()),
+                no_report: false,
+            },
+            MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("01ARCHIVED_ABSENT".into()),
+                no_report: false,
+            },
+            MissionCommand::Unlink {
+                mission: "01M_MISSING".into(),
+            },
+            MissionCommand::Unlink {
+                mission: "01M".into(),
+            },
+        ] {
+            let caller =
+                ScriptedLinkCaller::new(Ok((link_overview(), all_features.clone())), None, None);
+            let err = run_remote_mission(&caller, &node, &bad).await.unwrap_err();
+            assert_eq!(err.code, 2, "{bad:?}: {err:?}");
+            assert_eq!(caller.writes(), 0, "{bad:?}");
+        }
+
+        // Mixed-kind session prefix ambiguity (Chat + Shell) matches across all kinds,
+        // reports only the match count without listing candidate IDs or titles, and makes zero writes.
+        let amb_caller =
+            ScriptedLinkCaller::new(Ok((link_overview(), all_features.clone())), None, None);
+        let amb_err = run_remote_mission(
+            &amb_caller,
+            &node,
+            &MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("01AM".into()),
+                no_report: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(amb_err.code, 2, "{amb_err:?}");
+        assert!(
+            amb_err.message.contains("matched 2 sessions")
+                && amb_err.message.contains("longer prefix"),
+            "{}",
+            amb_err.message
+        );
+        for leaked in [
+            "01AM_CHAT",
+            "01AM_SHELL",
+            "Ambiguous Chat",
+            "Ambiguous Shell",
+        ] {
+            assert!(
+                !amb_err.message.contains(leaked),
+                "ambiguous session error leaked {leaked:?}: {}",
+                amb_err.message
+            );
+        }
+        assert_eq!(amb_caller.writes(), 0);
+
+        // Exact session ID wins even when another session starts with it (`01EX` vs `01EX_LONG`).
+        let after_exact = overview_with_link(
+            "01M10000000000000000000001",
+            Some(LinkedChat {
+                session_id: "01EX".into(),
+                title: "Exact Chat".into(),
+                archived: false,
+                reports: true,
+            }),
+        );
+        let exact_caller = ScriptedLinkCaller::new(
+            Ok((link_overview(), vec![LINK_MISSION_FEATURE])),
+            Some(Ok(Value::Null)),
+            Some(Ok(after_exact)),
+        );
+        let exact_out = run_remote_mission(
+            &exact_caller,
+            &node,
+            &MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("01EX".into()),
+                no_report: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(exact_caller.writes(), 1);
+        assert_eq!(exact_out.value["linked_chat"]["session_id"], "01EX");
+
+        // 3. Non-chat kinds (Shell, Agent/member, Unrecognized) exit 1 with zero writes.
+        for non_chat in ["01SH", "s-starting", "01UN"] {
+            let caller = ScriptedLinkCaller::new(
+                Ok((link_overview(), vec![LINK_MISSION_FEATURE])),
+                None,
+                None,
+            );
+            let err = run_remote_mission(
+                &caller,
+                &node,
+                &MissionCommand::Link {
+                    mission: "01M1".into(),
+                    chat: Some(non_chat.into()),
+                    no_report: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, 1, "{non_chat}: {err:?}");
+            assert_eq!(caller.writes(), 0, "{non_chat}");
+        }
+
+        // 4. Cross-project refusal (split pane right side, Recents vs project, project vs Recents) exits 1, 0 writes.
+        for (mission, chat) in [
+            ("01M1", "01C4"), // proj-1 vs split pane in proj-2
+            ("01M1", "01C3"), // proj-1 vs Recents
+            ("01M2", "01C1"), // Recents vs split pane in proj-1
+        ] {
+            let caller = ScriptedLinkCaller::new(
+                Ok((link_overview(), vec![LINK_MISSION_FEATURE])),
+                None,
+                None,
+            );
+            let err = run_remote_mission(
+                &caller,
+                &node,
+                &MissionCommand::Link {
+                    mission: mission.into(),
+                    chat: Some(chat.into()),
+                    no_report: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, 1, "{mission}->{chat}: {err:?}");
+            assert!(
+                err.message.contains("sidebar") && err.message.contains("another chat"),
+                "{mission}->{chat}: {}",
+                err.message
+            );
+            assert_eq!(caller.writes(), 0, "{mission}->{chat}");
+        }
+
+        // 5. Two known Recents entries match and send one write.
+        let after_recents = overview_with_link(
+            "01M20000000000000000000002",
+            Some(LinkedChat {
+                session_id: "01C30000000000000000000003".into(),
+                title: "Recents Chat".into(),
+                archived: false,
+                reports: true,
+            }),
+        );
+        let recents_caller = ScriptedLinkCaller::new(
+            Ok((link_overview(), vec![LINK_MISSION_FEATURE])),
+            Some(Ok(Value::Null)),
+            Some(Ok(after_recents)),
+        );
+        let recents_out = run_remote_mission(
+            &recents_caller,
+            &node,
+            &MissionCommand::Link {
+                mission: "01M2".into(),
+                chat: Some("01C3".into()),
+                no_report: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recents_caller.writes(), 1);
+        assert_eq!(recents_out.value["project_id"], Value::Null);
+        assert_eq!(
+            recents_out.value["linked_chat"]["session_id"],
+            "01C30000000000000000000003"
+        );
+
+        // 6. Visible chat with Pane::Unknown or no decoded leaf delegates project check to the host.
+        for chat_id in ["01C50000000000000000000005", "01C60000000000000000000006"] {
+            let after_unknown = overview_with_link(
+                "01M10000000000000000000001",
+                Some(LinkedChat {
+                    session_id: chat_id.into(),
+                    title: "Chat".into(),
+                    archived: false,
+                    reports: true,
+                }),
+            );
+            let caller = ScriptedLinkCaller::new(
+                Ok((link_overview(), vec![LINK_MISSION_FEATURE])),
+                Some(Ok(Value::Null)),
+                Some(Ok(after_unknown)),
+            );
+            let out = run_remote_mission(
+                &caller,
+                &node,
+                &MissionCommand::Link {
+                    mission: "01M1".into(),
+                    chat: Some(chat_id.into()),
+                    no_report: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(caller.writes(), 1, "{chat_id}");
+            assert_eq!(out.value["linked_chat"]["session_id"], chat_id);
+        }
+
+        // 7. Independent capability checks: linkMission only checks linkMission; unlinkMission only checks unlinkMission.
+        let unlink_only = ScriptedLinkCaller::new(
+            Ok((link_overview(), vec![UNLINK_MISSION_FEATURE])),
+            None,
+            None,
+        );
+        let err = run_remote_mission(
+            &unlink_only,
+            &node,
+            &MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("01C1".into()),
+                no_report: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, 1);
+        assert!(
+            err.message.contains("newer Runner version"),
+            "{}",
+            err.message
+        );
+        assert_eq!(unlink_only.writes(), 0);
+
+        let link_only = ScriptedLinkCaller::new(
+            Ok((link_overview(), vec![LINK_MISSION_FEATURE])),
+            None,
+            None,
+        );
+        let err = run_remote_mission(
+            &link_only,
+            &node,
+            &MissionCommand::Unlink {
+                mission: "01M1".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, 1);
+        assert!(
+            err.message.contains("newer Runner version"),
+            "{}",
+            err.message
+        );
+        assert_eq!(link_only.writes(), 0);
+    }
+
+    #[tokio::test]
+    async fn remote_mission_link_and_unlink_failure_classification_recovery_and_zero_replays() {
+        let node = studio_node();
+        let mission_id = "01M10000000000000000000001";
+        let chat_a = "01C10000000000000000000001";
+        let expected_show = format!(
+            "runner --node \"{}\" mission show {} --json",
+            node.id, mission_id
+        );
+
+        // 1. Pre-dispatch connection errors on lookup stay unchanged (including exit 3 / exit 5).
+        for (code, msg) in [
+            (3, runner_cli::client::NOT_RUNNING_MESSAGE),
+            (5, runner_cli::client::BLOCKED_MESSAGE),
+        ] {
+            let caller = ScriptedLinkCaller::new(
+                Err(CliError {
+                    code,
+                    message: msg.into(),
+                }),
+                None,
+                None,
+            );
+            let err = run_remote_mission(
+                &caller,
+                &node,
+                &MissionCommand::Link {
+                    mission: "01M1".into(),
+                    chat: Some("01C1".into()),
+                    no_report: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, code);
+            assert_eq!(err.message, msg);
+            assert_eq!(caller.writes(), 0);
+        }
+
+        // 2. Both exact sanitized host refusals preserve the refusal verbatim on exit 1, zero replays.
+        for refusal in [HOST_REFUSED_ERROR, HOST_UNSERVED_ERROR] {
+            for cmd in [
+                MissionCommand::Link {
+                    mission: "01M1".into(),
+                    chat: Some("01C1".into()),
+                    no_report: false,
+                },
+                MissionCommand::Unlink {
+                    mission: "01M1".into(),
+                },
+            ] {
+                let caller = ScriptedLinkCaller::new(
+                    Ok((
+                        link_overview(),
+                        vec![LINK_MISSION_FEATURE, UNLINK_MISSION_FEATURE],
+                    )),
+                    Some(Err(CliError {
+                        code: 1,
+                        message: refusal.into(),
+                    })),
+                    None,
+                );
+                let err = run_remote_mission(&caller, &node, &cmd).await.unwrap_err();
+                assert_eq!(err.code, 1);
+                assert_eq!(err.message, refusal);
+                assert_eq!(caller.writes(), 1);
+                assert_eq!(caller.readbacks(), 0);
+            }
+        }
+
+        // 3. Uncertain write errors (timeout, route loss, reconnect/rate-limit retry-advice errors,
+        //    local daemon disconnect code 3) exit 1, say change may have succeeded, suppress generic
+        //    retry / try-again advice, suggest mission show, 0 replays.
+        for write_err in [
+            CliError {
+                code: 1,
+                message: "Remote request timed out".into(),
+            },
+            CliError {
+                code: 1,
+                message: "Remote route closed: routeClosed (1006).".into(),
+            },
+            CliError {
+                code: 1,
+                message: "The signed-in computer changed; try again.".into(),
+            },
+            CliError {
+                code: 1,
+                message: "Remote relay rate limited; waiting to retry.".into(),
+            },
+            CliError {
+                code: 3,
+                message: runner_cli::client::NOT_RUNNING_MESSAGE.into(),
+            },
+        ] {
+            for (cmd, expect_chat) in [
+                (
+                    MissionCommand::Link {
+                        mission: "01M1".into(),
+                        chat: Some("01C1".into()),
+                        no_report: false,
+                    },
+                    true,
+                ),
+                (
+                    MissionCommand::Unlink {
+                        mission: "01M1".into(),
+                    },
+                    false,
+                ),
+            ] {
+                let caller = ScriptedLinkCaller::new(
+                    Ok((
+                        link_overview(),
+                        vec![LINK_MISSION_FEATURE, UNLINK_MISSION_FEATURE],
+                    )),
+                    Some(Err(CliError {
+                        code: write_err.code,
+                        message: write_err.message.clone(),
+                    })),
+                    None,
+                );
+                let err = run_remote_mission(&caller, &node, &cmd).await.unwrap_err();
+                assert_eq!(err.code, 1, "{}: {:?}", write_err.message, err);
+                assert!(
+                    err.message.contains("may have succeeded"),
+                    "{}",
+                    err.message
+                );
+                assert!(
+                    err.message.contains(&expected_show),
+                    "expected `{expected_show}` in `{}`",
+                    err.message
+                );
+                if expect_chat {
+                    assert!(err.message.contains(chat_a), "{}", err.message);
+                }
+                let lower = err.message.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("retry") && !lower.contains("try again"),
+                    "generic retry advice leaked: {}",
+                    err.message
+                );
+                assert!(
+                    !err.message.contains("Open Runner"),
+                    "generic reconnect advice leaked: {}",
+                    err.message
+                );
+                assert_eq!(caller.writes(), 1);
+                assert_eq!(caller.readbacks(), 0);
+            }
+        }
+
+        // 4. Acknowledged write + failed readback (timeout, route loss, reconnect/rate-limit retry-advice
+        //    errors, local disconnect code 3) -> exit 1, says acknowledged but could not be confirmed,
+        //    suppresses generic retry / try-again advice, suggests show, 0 replays.
+        for readback_err in [
+            CliError {
+                code: 1,
+                message: "Remote request timed out".into(),
+            },
+            CliError {
+                code: 1,
+                message: "Local network route closed.".into(),
+            },
+            CliError {
+                code: 1,
+                message: "The signed-in computer changed; try again.".into(),
+            },
+            CliError {
+                code: 1,
+                message: "Remote relay rate limited; waiting to retry.".into(),
+            },
+            CliError {
+                code: 3,
+                message: runner_cli::client::NOT_RUNNING_MESSAGE.into(),
+            },
+        ] {
+            let caller = ScriptedLinkCaller::new(
+                Ok((link_overview(), vec![LINK_MISSION_FEATURE])),
+                Some(Ok(Value::Null)),
+                Some(Err(readback_err)),
+            );
+            let err = run_remote_mission(
+                &caller,
+                &node,
+                &MissionCommand::Link {
+                    mission: "01M1".into(),
+                    chat: Some("01C1".into()),
+                    no_report: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(err.message.contains("acknowledged"), "{}", err.message);
+            assert!(
+                err.message.contains("could not be confirmed"),
+                "{}",
+                err.message
+            );
+            assert!(err.message.contains(&expected_show), "{}", err.message);
+            assert!(err.message.contains(chat_a), "{}", err.message);
+            let lower = err.message.to_ascii_lowercase();
+            assert!(
+                !lower.contains("retry") && !lower.contains("try again"),
+                "{}",
+                err.message
+            );
+            assert_eq!(caller.writes(), 1);
+            assert_eq!(caller.readbacks(), 1);
+        }
+
+        // 5. Acknowledged link + missing mission or stale/muted/archived readback -> exit 1, 0 replays.
+        let mut missing_mission = link_overview();
+        missing_mission.missions.retain(|m| m.id != mission_id);
+        let stale_cases = vec![
+            missing_mission,
+            overview_with_link(mission_id, None),
+            overview_with_link(
+                mission_id,
+                Some(LinkedChat {
+                    session_id: "01C20000000000000000000002".into(),
+                    title: "Operator B".into(),
+                    archived: false,
+                    reports: true,
+                }),
+            ),
+            overview_with_link(
+                mission_id,
+                Some(LinkedChat {
+                    session_id: chat_a.into(),
+                    title: "Operator A".into(),
+                    archived: false,
+                    reports: false,
+                }),
+            ),
+            overview_with_link(
+                mission_id,
+                Some(LinkedChat {
+                    session_id: chat_a.into(),
+                    title: "Operator A".into(),
+                    archived: true,
+                    reports: true,
+                }),
+            ),
+        ];
+        for bad_readback in stale_cases {
+            let caller = ScriptedLinkCaller::new(
+                Ok((link_overview(), vec![LINK_MISSION_FEATURE])),
+                Some(Ok(Value::Null)),
+                Some(Ok(bad_readback)),
+            );
+            let err = run_remote_mission(
+                &caller,
+                &node,
+                &MissionCommand::Link {
+                    mission: "01M1".into(),
+                    chat: Some("01C1".into()),
+                    no_report: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(err.message.contains("acknowledged"), "{}", err.message);
+            assert!(
+                err.message.contains("could not be confirmed"),
+                "{}",
+                err.message
+            );
+            assert!(err.message.contains(&expected_show), "{}", err.message);
+            assert!(err.message.contains(chat_a), "{}", err.message);
+            assert_eq!(caller.writes(), 1);
+            assert_eq!(caller.readbacks(), 1);
+        }
+
+        // 6. Acknowledged unlink + missing mission or still-linked readback -> exit 1, 0 replays.
+        let mut missing_for_unlink = link_overview();
+        missing_for_unlink.missions.retain(|m| m.id != mission_id);
+        for bad_readback in [
+            missing_for_unlink,
+            overview_with_link(
+                mission_id,
+                Some(LinkedChat {
+                    session_id: chat_a.into(),
+                    title: "Operator A".into(),
+                    archived: false,
+                    reports: true,
+                }),
+            ),
+        ] {
+            let caller = ScriptedLinkCaller::new(
+                Ok((link_overview(), vec![UNLINK_MISSION_FEATURE])),
+                Some(Ok(Value::Null)),
+                Some(Ok(bad_readback)),
+            );
+            let err = run_remote_mission(
+                &caller,
+                &node,
+                &MissionCommand::Unlink {
+                    mission: "01M1".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(err.message.contains("acknowledged"), "{}", err.message);
+            assert!(
+                err.message.contains("could not be confirmed"),
+                "{}",
+                err.message
+            );
+            assert!(err.message.contains(&expected_show), "{}", err.message);
+            assert_eq!(caller.writes(), 1);
+            assert_eq!(caller.readbacks(), 1);
+        }
     }
 }
