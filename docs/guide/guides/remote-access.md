@@ -6,7 +6,7 @@ Control Runner on your Mac, Windows, or Linux computers from another desktop or 
 
 ## Three connection routes
 
-Enable any combination of routes under **Settings → Remote access → Allow connections to this computer**. With all three off, nothing on this computer can be reached remotely.
+Use the switches under **Settings → Remote access → Allow connections to this computer** to turn **Local network** and **Tailscale** on or off independently, or click **Sign in** on **Runner relay**. With all three off, nothing on this computer can be reached remotely and **Pair a device** stays unavailable until at least one route is listening or signed in and active. While a direct route is listening, click **Listening** on its tile to open the details menu to copy addresses or change the shared direct port.
 
 | Route | Account required | Best for | Notes |
 | --- | --- | --- | --- |
@@ -59,7 +59,7 @@ Once computers are paired, scripts and agents outside a mission can discover acc
 
 ## Pause, revoke, or reset
 
-- **Turn off one route:** Click **Listening** or **Connected** on any route tile in **Settings → Remote access** to pause it. Active viewers automatically stay connected on any remaining enabled route. Turning off all incoming routes stops other devices from reaching this computer while still letting you connect out to other hosts.
+- **Turn off one route:** Switch **Local network** or **Tailscale** off on its tile in **Settings → Remote access**, or select **Connected → Pause Runner relay** on **Runner relay**. Active viewers automatically stay connected on any remaining enabled route. Turning off all incoming routes stops other devices from reaching this computer and disables **Pair a device**, while still letting you connect out to other hosts.
 - **Forget vs. Revoke:** **Forget** removes this computer's outgoing key for another host; **Revoke incoming access** (or `runner remote revoke <fingerprint>`) removes another device's incoming trust to this computer. Neither stops running agents.
 - **Reset remote access:** Creates a fresh host identity and fingerprint, clears the relay PIN, closes any open pairing window, unpairs all devices, and signs out of the relay—leaving your agents and sessions untouched.
 

@@ -546,7 +546,9 @@ impl runner_core::protocol::Transport for RemoteRequests {
                 let port = lan_port
                     .or(ts_port)
                     .unwrap_or(runner_core::remote::DEFAULT_DIRECT_PORT);
-                let relay_host_id = if matches!(status.state, RemoteState::Connected { .. }) {
+                let relay_host_id = if account::signed_in(&status)
+                    && !matches!(status.state, RemoteState::Paused)
+                {
                     Some(status.host_id.clone().unwrap_or_else(|| "42".into()))
                 } else {
                     None
@@ -3759,9 +3761,11 @@ fn tailscale_route_states_priority_bar_and_address_edit_work_across_locales_and_
             cx.run_until_parked();
             let mut visual = VisualTestContext::from_window(window.into(), &cx);
             assert!(visual.debug_bounds("REMOTE_ROUTE_TAILSCALE").is_some());
-            assert!(visual.debug_bounds("REMOTE_TAILSCALE_MAGIC_DNS").is_some());
+            assert!(visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").is_some());
             assert!(visual.debug_bounds("REMOTE_TAILSCALE_IPV4").is_some());
             let pill = visual.debug_bounds("REMOTE_TAILSCALE_LISTENING").unwrap();
+            let ip_tile = visual.debug_bounds("REMOTE_TAILSCALE_IPV4").unwrap();
+            assert!(pill.right() < ip_tile.left(), "{pill:?} {ip_tile:?}");
             visual.simulate_click(pill.center(), Default::default());
             cx.run_until_parked();
             let panel = visual.debug_bounds("REMOTE_LISTENER_POPOVER").unwrap();
@@ -4030,7 +4034,7 @@ fn incoming_listeners_and_outbound_default_order_stay_decoupled_with_firewall_hi
                     .unwrap();
                 cx.run_until_parked();
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
-                assert!(visual.debug_bounds("REMOTE_INCOMING_HINT").is_some());
+                assert!(visual.debug_bounds("REMOTE_INCOMING_HINT").is_none());
                 let routes_card = visual.debug_bounds("REMOTE_ROUTES_CARD").unwrap();
                 let devices_section = visual.debug_bounds("REMOTE_DEVICES").unwrap();
                 let priority_bar = visual.debug_bounds("REMOTE_PRIORITY_BAR").unwrap();
@@ -5065,12 +5069,10 @@ fn compact_tiles_open_close_copy_and_toggle_the_correct_listener() {
                     assert!((pair[0].size.width - pair[1].size.width).abs() <= px(1.));
                     assert!(pair[0].size.height <= px(90.));
                 }
-                for selector in [
-                    "REMOTE_LAN_TOGGLE",
-                    "REMOTE_TAILSCALE_TOGGLE",
-                    "REMOTE_RELAY_TOGGLE",
-                    "REMOTE_PIN_SETUP_ROW",
-                ] {
+                for selector in ["REMOTE_LAN_TOGGLE", "REMOTE_TAILSCALE_TOGGLE"] {
+                    assert!(visual.debug_bounds(selector).is_some(), "{selector}");
+                }
+                for selector in ["REMOTE_RELAY_TOGGLE", "REMOTE_PIN_SETUP_ROW"] {
                     assert!(visual.debug_bounds(selector).is_none());
                 }
                 assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE").is_some());
@@ -5091,7 +5093,7 @@ fn compact_tiles_open_close_copy_and_toggle_the_correct_listener() {
                     })
                     .unwrap();
                 cx.run_until_parked();
-                click(&mut visual, "REMOTE_LAN_TURN_ON");
+                click(&mut visual, "REMOTE_LAN_TOGGLE");
                 assert_eq!(
                     requests.lan_requests.lock().unwrap().as_slice(),
                     &[(true, None)]
@@ -5151,11 +5153,11 @@ fn compact_tiles_open_close_copy_and_toggle_the_correct_listener() {
                         "{width}: {popup:?} {relay:?}"
                     );
                     assert!(popup.top() >= relay.bottom());
-                    click(&mut visual, "REMOTE_LAN_TURN_ON");
+                    click(&mut visual, "REMOTE_LAN_TOGGLE");
                     assert_eq!(
                         requests.lan_requests.lock().unwrap().as_slice(),
                         &[(true, None), (false, None)],
-                        "the dismissing click must not reach the LAN button"
+                        "the dismissing click must not reach the LAN switch"
                     );
                     assert!(visual.debug_bounds("REMOTE_LISTENER_POPOVER").is_none());
                     assert!(visual.debug_bounds("REMOTE_RELAY_POPOVER_BETA").is_none());
@@ -5165,7 +5167,7 @@ fn compact_tiles_open_close_copy_and_toggle_the_correct_listener() {
                 assert_eq!(requests.calls.lock().unwrap().last(), Some(&"pause"));
                 click(&mut visual, "REMOTE_RELAY_RESUME");
                 assert_eq!(requests.calls.lock().unwrap().last(), Some(&"resume"));
-                click(&mut visual, "REMOTE_TAILSCALE_TURN_ON");
+                click(&mut visual, "REMOTE_TAILSCALE_TOGGLE");
                 click(&mut visual, "REMOTE_TAILSCALE_LISTENING");
                 click(&mut visual, "REMOTE_LISTENER_DISABLE");
                 assert_eq!(
@@ -6794,13 +6796,21 @@ fn computer_route_page_breadcrumb_navigates_by_click_and_keyboard_and_truncates_
                 .unwrap();
             visual.simulate_keystrokes("tab");
             visual.run_until_parked();
-            assert_eq!(
+            assert_ne!(
                 window
                     .update(&mut cx, |_, window, cx| window.focused(cx))
                     .unwrap(),
                 overview_focus,
-                "plain Tab on the Remote access overview must leave the settings root focused"
+                "plain Tab on the Remote access overview should move focus onto its controls"
             );
+            window
+                .update(&mut cx, |root, window, cx| {
+                    assert!(
+                        root.settings_page_contains_focused(window, cx),
+                        "Tab on the Remote access overview must keep focus inside Settings"
+                    );
+                })
+                .unwrap();
         }
 
         // A long name stays on one line at a narrow width and never pushes the page wider.
@@ -6855,5 +6865,580 @@ fn computer_route_page_breadcrumb_navigates_by_click_and_keyboard_and_truncates_
             "current crumb {long_crumb_name:?} should fill available width without overflowing {long_page:?}"
         );
         assert!(long_back.right() < long_crumb_name.left());
+    }
+}
+
+#[test]
+fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across_locales_and_widths(
+) {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            for variant in [
+                theme::ThemeVariant::Carbon,
+                theme::ThemeVariant::RunnerLight,
+            ] {
+                theme::set_active_variant(variant);
+                let temp = tempfile::tempdir().unwrap();
+                let mut cx = TestAppContext::single();
+                let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+                let requests = std::sync::Arc::new(RemoteRequests::default());
+                let window = switch_window(&mut cx, &store, temp.path(), "pair-guidance");
+                cx.run_until_parked();
+                store.update(&mut cx, |store, _| {
+                    store.client = DaemonClient::new(requests.clone());
+                });
+                window
+                    .update(&mut cx, |root, _, cx| {
+                        root.route = crate::AppRoute::Settings;
+                        root.settings_page.pane = SettingsPane::Remote;
+                        cx.notify();
+                    })
+                    .unwrap();
+
+                let signed_out_all_off = RemoteStatus {
+                    state: RemoteState::Off,
+                    lan: LanListenerStatus::Off,
+                    tailscale: TailscaleListenerStatus::Off,
+                    direct_port: 41920,
+                    host_name: Some("MacBook Pro".into()),
+                    fingerprint: Some("2f4b 1111 2222 3333 931f".into()),
+                    ..Default::default()
+                };
+
+                if locale == Locale::English {
+                    assert_eq!(
+                        crate::i18n::text("remote.pair_requires_route"),
+                        "Turn on a route below to pair."
+                    );
+                    assert_eq!(
+                        crate::i18n::text("remote.pair_slot_off"),
+                        "QR code or one-time link"
+                    );
+                    assert_eq!(
+                        crate::i18n::text("remote.lan_off_short"),
+                        "Devices on the same Wi-Fi or Ethernet"
+                    );
+                    assert_eq!(
+                        crate::i18n::text("remote.ts_off_short"),
+                        "Devices on the same Tailscale network"
+                    );
+                    assert_eq!(
+                        tr("remote.port_in_use", &[("port", "42345")]),
+                        "Port 42345 in use"
+                    );
+                } else {
+                    assert_eq!(
+                        tr("remote.port_in_use", &[("port", "42345")]),
+                        "端口 42345 已被占用"
+                    );
+                }
+
+                // 1. Empty map + all routes off (x13NRG): hint visible right-aligned under Pair a device,
+                //    empty slot has no second setup instruction, works in both narrow and wide widths.
+                *requests.status.lock().unwrap() = signed_out_all_off.clone();
+                store.update(&mut cx, |store, cx| {
+                    store.remote_status = Some(signed_out_all_off.clone());
+                    store.remote_trust = Some(RemoteTrust {
+                        fingerprint: signed_out_all_off.fingerprint.clone(),
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+                for (width, height) in [(640., 760.), (1032., 900.), (1200., 900.)] {
+                    cx.simulate_window_resize(window.into(), size(px(width), px(height)));
+                    cx.run_until_parked();
+                    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                    let card = visual.debug_bounds("REMOTE_STATUS_CARD").unwrap();
+                    let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+                    let hint = visual
+                        .debug_bounds("REMOTE_PAIR_GUIDANCE")
+                        .unwrap_or_else(|| {
+                            panic!("missing all-off hint at {width} in {locale:?} {variant:?}")
+                        });
+                    assert!(
+                        hint.top() >= pair_btn.bottom(),
+                        "hint must sit below Pair a device: {hint:?} vs {pair_btn:?}"
+                    );
+                    assert!(
+                        (hint.right() - pair_btn.right()).abs() <= px(1.),
+                        "hint must right-align with Pair a device: {hint:?} vs {pair_btn:?}"
+                    );
+                    assert!(
+                        hint.left() >= card.left()
+                            && hint.right() <= card.right()
+                            && hint.bottom() <= card.bottom(),
+                        "hint must stay inside card at {width}: {hint:?} vs {card:?}"
+                    );
+                    assert!(visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_some());
+                    if width >= 1032. {
+                        assert!(visual
+                            .debug_bounds("REMOTE_TOPOLOGY_PAIR_SLOT_SUBTITLE")
+                            .is_some());
+                    }
+                    visual.simulate_click(pair_btn.center(), Default::default());
+                    cx.run_until_parked();
+                    assert!(
+                        visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none(),
+                        "disabled Pair a device must not open dialog"
+                    );
+                }
+
+                // 2. Populated map with outbound-only connection + all incoming routes off (I1FKV):
+                //    hint remains visible alongside peer node, host card, and fingerprint copy.
+                let outbound_peer = runner_core::remote::Computer {
+                    id: "aaaa bbbb cccc dddd eeee".into(),
+                    fingerprint: "aaaa bbbb cccc dddd eeee".into(),
+                    name: "JasonPC".into(),
+                    online: true,
+                    paired: true,
+                    available_routes: vec![RouteKind::Lan],
+                    active_route: Some(RouteKind::Lan),
+                    active_rtt_ms: Some(3),
+                    lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                        address: "192.168.1.99".into(),
+                        port: 41920,
+                    }),
+                    ..Default::default()
+                };
+                store.update(&mut cx, |store, cx| {
+                    store.remote_clients.update(cx, |clients, cx| {
+                        clients.computers = vec![outbound_peer.clone()];
+                        cx.notify();
+                    });
+                    cx.notify();
+                });
+                cx.simulate_window_resize(window.into(), size(px(1032.), px(900.)));
+                cx.run_until_parked();
+                let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                assert!(visual.debug_bounds("REMOTE_TOPOLOGY_PEER").is_some());
+                assert!(visual.debug_bounds("REMOTE_TOPOLOGY_HOST").is_some());
+                assert!(visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_some());
+                let hint = visual.debug_bounds("REMOTE_PAIR_GUIDANCE").unwrap();
+                let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+                assert!(hint.top() >= pair_btn.bottom());
+                assert!((hint.right() - pair_btn.right()).abs() <= px(1.));
+
+                // 3. Relay paused (direct routes off) shows hint; Relay available (Connecting,
+                //    Connected, Reconnecting) hides hint and enables pairing.
+                for (state, expect_hint, expect_pair) in [
+                    (RemoteState::Paused, true, false),
+                    (RemoteState::Connecting { attempt: 0 }, false, true),
+                    (
+                        RemoteState::Connected {
+                            since: chrono::Utc::now(),
+                        },
+                        false,
+                        true,
+                    ),
+                    (
+                        RemoteState::Reconnecting {
+                            attempt: 1,
+                            next_retry_at: chrono::Utc::now() + chrono::Duration::seconds(10),
+                        },
+                        false,
+                        true,
+                    ),
+                ] {
+                    let status = RemoteStatus {
+                        state,
+                        account: Some(runner_core::remote::RemoteAccount {
+                            username: "jason".into(),
+                            display_name: "Jason".into(),
+                        }),
+                        host_id: Some("42".into()),
+                        ..signed_out_all_off.clone()
+                    };
+                    *requests.status.lock().unwrap() = status.clone();
+                    store.update(&mut cx, |store, cx| {
+                        store.remote_status = Some(status);
+                        cx.notify();
+                    });
+                    cx.run_until_parked();
+                    assert_eq!(
+                        visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some(),
+                        expect_hint,
+                        "relay hint mismatch in {locale:?} {variant:?}"
+                    );
+                    let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+                    visual.simulate_click(pair_btn.center(), Default::default());
+                    cx.run_until_parked();
+                    assert_eq!(
+                        visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_some(),
+                        expect_pair
+                    );
+                    if expect_pair {
+                        window
+                            .update(&mut cx, |root, _, cx| {
+                                root.dismiss_remote_dialog(cx);
+                                cx.notify();
+                            })
+                            .unwrap();
+                        cx.run_until_parked();
+                    }
+                }
+
+                // 4. Busy-only with an active route (LAN listening or Relay connected) disables
+                //    Pair a device without showing the all-off hint.
+                let lan_listening = RemoteStatus {
+                    lan: LanListenerStatus::Listening {
+                        interface: "en0".into(),
+                        ipv4: "192.168.1.42".into(),
+                        port: 41920,
+                    },
+                    ..signed_out_all_off.clone()
+                };
+                *requests.status.lock().unwrap() = lan_listening.clone();
+                store.update(&mut cx, |store, cx| {
+                    store.remote_status = Some(lan_listening);
+                    cx.notify();
+                });
+                window
+                    .update(&mut cx, |root, _, cx| {
+                        root.settings_page.remote.busy = true;
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                assert!(
+                    visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_none(),
+                    "busy alone must never show the all-off hint"
+                );
+                let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+                visual.simulate_click(pair_btn.center(), Default::default());
+                cx.run_until_parked();
+                assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none());
+                window
+                    .update(&mut cx, |root, _, cx| {
+                        root.settings_page.remote.busy = false;
+                        cx.notify();
+                    })
+                    .unwrap();
+
+                // 5. Enabled direct listeners that are waiting, unavailable or blocked stay
+                //    ineligible for pairing, keep their switch on, explain the problem in their
+                //    tile, and NEVER show the all-off hint.
+                for (lan, tailscale, status_selector, toggle_selector) in [
+                    (
+                        LanListenerStatus::NoNetwork,
+                        TailscaleListenerStatus::Off,
+                        "REMOTE_LAN_NO_NETWORK",
+                        "REMOTE_LAN_TOGGLE",
+                    ),
+                    (
+                        LanListenerStatus::PortConflict {
+                            port: 42345,
+                            error: "address in use".into(),
+                        },
+                        TailscaleListenerStatus::Off,
+                        "REMOTE_LAN_PORT_CONFLICT",
+                        "REMOTE_LAN_TOGGLE",
+                    ),
+                    (
+                        LanListenerStatus::Error {
+                            message: "bind failed".into(),
+                        },
+                        TailscaleListenerStatus::Off,
+                        "REMOTE_LAN_ERROR",
+                        "REMOTE_LAN_TOGGLE",
+                    ),
+                    (
+                        LanListenerStatus::Off,
+                        TailscaleListenerStatus::NotInstalled,
+                        "REMOTE_TAILSCALE_NOT_INSTALLED",
+                        "REMOTE_TAILSCALE_TOGGLE",
+                    ),
+                    (
+                        LanListenerStatus::Off,
+                        TailscaleListenerStatus::Disconnected,
+                        "REMOTE_TAILSCALE_DISCONNECTED",
+                        "REMOTE_TAILSCALE_TOGGLE",
+                    ),
+                    (
+                        LanListenerStatus::Off,
+                        TailscaleListenerStatus::PortConflict {
+                            port: 42345,
+                            error: "address in use".into(),
+                        },
+                        "REMOTE_TAILSCALE_PORT_CONFLICT",
+                        "REMOTE_TAILSCALE_TOGGLE",
+                    ),
+                    (
+                        LanListenerStatus::Off,
+                        TailscaleListenerStatus::Error {
+                            message: "bind failed".into(),
+                        },
+                        "REMOTE_TAILSCALE_ERROR",
+                        "REMOTE_TAILSCALE_TOGGLE",
+                    ),
+                ] {
+                    let degraded = RemoteStatus {
+                        lan,
+                        tailscale,
+                        direct_port: 42345,
+                        ..signed_out_all_off.clone()
+                    };
+                    *requests.status.lock().unwrap() = degraded.clone();
+                    store.update(&mut cx, |store, cx| {
+                        store.remote_status = Some(degraded);
+                        cx.notify();
+                    });
+                    cx.run_until_parked();
+                    assert!(
+                        visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_none(),
+                        "enabled degraded listener {status_selector} must not show all-off hint"
+                    );
+                    let status_bounds = visual.debug_bounds(status_selector).unwrap();
+                    let tile_selector = if toggle_selector == "REMOTE_LAN_TOGGLE" {
+                        "REMOTE_ROUTE_LAN"
+                    } else {
+                        "REMOTE_ROUTE_TAILSCALE"
+                    };
+                    let tile_bounds = visual.debug_bounds(tile_selector).unwrap();
+                    assert!(
+                        status_bounds.left() >= tile_bounds.left()
+                            && status_bounds.right() <= tile_bounds.right(),
+                        "{status_selector} must stay inside {tile_selector}: {status_bounds:?} vs {tile_bounds:?}"
+                    );
+                    if status_selector == "REMOTE_LAN_PORT_CONFLICT" {
+                        let change = visual.debug_bounds("REMOTE_LAN_CHANGE_PORT").unwrap();
+                        assert!(status_bounds.right() < change.left());
+                        assert!(change.right() <= tile_bounds.right());
+                    } else if status_selector == "REMOTE_TAILSCALE_PORT_CONFLICT" {
+                        let change = visual.debug_bounds("REMOTE_TAILSCALE_CHANGE_PORT").unwrap();
+                        assert!(status_bounds.right() < change.left());
+                        assert!(change.right() <= tile_bounds.right());
+                    }
+                    let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+                    visual.simulate_click(pair_btn.center(), Default::default());
+                    cx.run_until_parked();
+                    assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none());
+
+                    // Switching the degraded listener off turns it off and restores the all-off hint.
+                    let toggle = visual.debug_bounds(toggle_selector).unwrap();
+                    visual.simulate_click(toggle.center(), Default::default());
+                    cx.run_until_parked();
+                    assert!(
+                        visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some(),
+                        "switching off {status_selector} must restore the all-off hint"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboard() {
+    use gpui::{Focusable, KeyUpEvent, Keystroke};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+            let requests = std::sync::Arc::new(RemoteRequests::default());
+            let initial = RemoteStatus {
+                state: RemoteState::Off,
+                lan: LanListenerStatus::Off,
+                tailscale: TailscaleListenerStatus::Off,
+                direct_port: 41920,
+                host_name: Some("Mac Studio".into()),
+                fingerprint: Some("2f4b 1111 2222 3333 931f".into()),
+                ..Default::default()
+            };
+            *requests.status.lock().unwrap() = initial.clone();
+            let window = switch_window(&mut cx, &store, temp.path(), "route-switches");
+            cx.simulate_window_resize(window.into(), size(px(1120.), px(900.)));
+            cx.run_until_parked();
+            store.update(&mut cx, |store, cx| {
+                store.client = DaemonClient::new(requests.clone());
+                store.remote_status = Some(initial);
+                store.remote_trust = Some(RemoteTrust {
+                    fingerprint: Some("2f4b 1111 2222 3333 931f".into()),
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.route = crate::AppRoute::Settings;
+                    root.settings_page.pane = SettingsPane::Remote;
+                    root.focus_settings_page(window, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+
+            // Start signed out with all routes off: hint shown, Pair a device disabled.
+            assert!(visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some());
+            assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none());
+
+            // 1. Enable LAN via switch (first route): hint disappears, Pair a device enables,
+            //    and NO pairing dialog opens automatically (zuHEt).
+            let lan_toggle = visual.debug_bounds("REMOTE_LAN_TOGGLE").unwrap();
+            visual.simulate_click(lan_toggle.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                requests.lan_requests.lock().unwrap().as_slice(),
+                &[(true, None)]
+            );
+            assert!(
+                requests.tailscale_requests.lock().unwrap().is_empty(),
+                "LAN switch must not touch Tailscale"
+            );
+            assert!(visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_none());
+            assert!(
+                visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none(),
+                "turning on a route must not auto-open the pairing dialog"
+            );
+
+            // Listening trigger and address+port sit inside the LAN tile without overlapping;
+            // clicking address copies the address directly and Listening opens the details popover.
+            let lan_tile = visual.debug_bounds("REMOTE_ROUTE_LAN").unwrap();
+            let lan_listening = visual.debug_bounds("REMOTE_LAN_LISTENING").unwrap();
+            let lan_addr = visual.debug_bounds("REMOTE_LAN_ADDRESS").unwrap();
+            assert!(lan_listening.right() < lan_addr.left());
+            assert!(lan_addr.right() <= lan_tile.right());
+            visual.simulate_click(lan_addr.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("192.168.1.42")
+            );
+            visual.simulate_click(lan_listening.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_LISTENER_POPOVER").is_some());
+            assert!(visual.debug_bounds("REMOTE_LAN_COPY").is_some());
+            assert!(visual.debug_bounds("REMOTE_LISTENER_PORT").is_some());
+            visual.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_LISTENER_POPOVER").is_none());
+
+            // Explicit Pair a device click opens the 5-minute QR & link dialog, then Escape closes it.
+            let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+            visual.simulate_click(pair_btn.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_some());
+            assert!(visual.debug_bounds("REMOTE_PAIR_QR_CANVAS").is_some());
+            visual.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none());
+
+            // 2. Enable Tailscale independently, then disable LAN while Tailscale stays listening:
+            //    hint stays hidden because Tailscale is still listening.
+            let ts_toggle = visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").unwrap();
+            visual.simulate_click(ts_toggle.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                requests.tailscale_requests.lock().unwrap().as_slice(),
+                &[(true, None)]
+            );
+            assert_eq!(requests.lan_requests.lock().unwrap().len(), 1);
+            let lan_toggle = visual.debug_bounds("REMOTE_LAN_TOGGLE").unwrap();
+            visual.simulate_click(lan_toggle.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                requests.lan_requests.lock().unwrap().as_slice(),
+                &[(true, None), (false, None)]
+            );
+            assert!(
+                visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_none(),
+                "hint stays hidden while Tailscale is still listening"
+            );
+
+            // Disable Tailscale (last route): hint returns and Pair a device is disabled again.
+            let ts_toggle = visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").unwrap();
+            visual.simulate_click(ts_toggle.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                requests.tailscale_requests.lock().unwrap().as_slice(),
+                &[(true, None), (false, None)]
+            );
+            assert!(visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some());
+            let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+            visual.simulate_click(pair_btn.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none());
+
+            // 3. Keyboard navigation & activation (Tab + Space/Enter) toggles LAN and Tailscale
+            //    independently in both directions.
+            let press_key = |visual: &mut VisualTestContext, key: &'static str| {
+                visual.simulate_keystrokes(key);
+                visual.simulate_event(KeyUpEvent {
+                    keystroke: Keystroke::parse(key).unwrap(),
+                });
+                visual.run_until_parked();
+            };
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.settings_page
+                        .remote
+                        .fingerprint_copy
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            // Tab from Fingerprint copy skips disabled Pair a device -> Add a computer -> LAN switch.
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            press_key(&mut visual, "space");
+            assert_eq!(
+                requests.lan_requests.lock().unwrap().as_slice(),
+                &[(true, None), (false, None), (true, None)],
+                "Tab + Space must turn LAN on"
+            );
+            assert_eq!(
+                requests.tailscale_requests.lock().unwrap().len(),
+                2,
+                "LAN keyboard toggle must not touch Tailscale"
+            );
+            assert!(visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_none());
+
+            // Toggle the same focused LAN switch back off with Enter.
+            press_key(&mut visual, "enter");
+            assert_eq!(
+                requests.lan_requests.lock().unwrap().as_slice(),
+                &[(true, None), (false, None), (true, None), (false, None)],
+                "Enter on focused LAN switch must turn LAN off"
+            );
+            assert!(visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some());
+
+            // Next Tab moves directly from the LAN switch to the Tailscale switch.
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            press_key(&mut visual, "enter");
+            assert_eq!(
+                requests.tailscale_requests.lock().unwrap().as_slice(),
+                &[(true, None), (false, None), (true, None)],
+                "Tab + Enter must turn Tailscale on"
+            );
+            assert_eq!(
+                requests.lan_requests.lock().unwrap().len(),
+                4,
+                "Tailscale keyboard toggle must not touch LAN"
+            );
+            assert!(visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_none());
+
+            press_key(&mut visual, "space");
+            assert_eq!(
+                requests.tailscale_requests.lock().unwrap().as_slice(),
+                &[(true, None), (false, None), (true, None), (false, None)],
+                "Space on focused Tailscale switch must turn Tailscale off"
+            );
+            assert!(visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some());
+
+            // 4. Clicking the Relay Sign in button starts enrollment.
+            let sign_in = visual.debug_bounds("REMOTE_SIGN_IN").unwrap();
+            visual.simulate_click(sign_in.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(requests.calls.lock().unwrap().last(), Some(&"sign in"));
+        });
     }
 }

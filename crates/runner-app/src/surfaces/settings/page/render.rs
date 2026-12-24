@@ -103,7 +103,8 @@ impl NativeRoot {
                     }
                     SettingsPane::Remote => {
                         plain_tab
-                            && this.remote_client.ui.computer_page.is_some()
+                            && !this.remote_overlay_open()
+                            && this.remote_client.ui.pair.is_none()
                             && !this.remote_client.computer_page_is_composing(cx)
                     }
                     SettingsPane::Shortcuts => {
