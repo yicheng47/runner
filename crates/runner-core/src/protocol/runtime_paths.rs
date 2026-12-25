@@ -30,11 +30,21 @@ pub fn validation_error(code: &str, message: impl Into<String>) -> OverrideValid
         message: message.into(),
     }
 }
-pub fn find_executable(command: &str, path: &str) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+#[cfg(windows)]
+pub const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+#[cfg(windows)]
+pub fn current_pathext() -> String {
+    std::env::var("PATHEXT").unwrap_or_else(|_| DEFAULT_PATHEXT.to_string())
+}
+
+#[cfg(windows)]
+pub fn find_executable_with_pathext(
+    command: &str,
+    path: &str,
+    extensions: &str,
+) -> Option<PathBuf> {
     for entry in std::env::split_paths(path).filter(|entry| !entry.as_os_str().is_empty()) {
-        #[cfg(windows)]
         for extension in extensions
             .split(';')
             .filter(|extension| !extension.is_empty())
@@ -44,7 +54,6 @@ pub fn find_executable(command: &str, path: &str) -> Option<PathBuf> {
                 return Some(candidate);
             }
         }
-        #[cfg(windows)]
         if !Path::new(command)
             .extension()
             .and_then(|extension| extension.to_str())
@@ -64,4 +73,22 @@ pub fn find_executable(command: &str, path: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn find_executable(command: &str, path: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let extensions = current_pathext();
+        find_executable_with_pathext(command, path, &extensions)
+    }
+    #[cfg(not(windows))]
+    {
+        for entry in std::env::split_paths(path).filter(|entry| !entry.as_os_str().is_empty()) {
+            let candidate = entry.join(command);
+            if validate_executable_path(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
 }
