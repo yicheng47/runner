@@ -406,7 +406,9 @@ impl TerminalInteraction {
         window: &Window,
     ) -> bool {
         let lines = match event.delta {
-            ScrollDelta::Lines(point) => point.y,
+            ScrollDelta::Lines(point) => {
+                wheel_line_delta(point, event.modifiers.shift, cfg!(windows))
+            }
             ScrollDelta::Pixels(point) => f32::from(point.y) / f32::from(window.line_height()),
         };
         let whole = accumulate_scroll(&mut self.scroll_accumulator, lines);
@@ -1318,6 +1320,15 @@ fn mouse_position(
         row,
         pixel_x,
         pixel_y,
+    }
+}
+
+fn wheel_line_delta(delta: Point<f32>, shift: bool, windows: bool) -> f32 {
+    // GPUI on Windows moves Shift+Wheel to X before the terminal can bypass mouse reporting.
+    if windows && shift && delta.y == 0. {
+        delta.x
+    } else {
+        delta.y
     }
 }
 
@@ -3463,9 +3474,9 @@ mod tests {
         accumulate_scroll, ascii_span_glyph_positions, autoscroll_amount, cell_font_for, cell_text,
         coalesce_resolved_decorations, link_modifier, point_for_viewport, push_match_cell,
         push_pending_decoration_cell, text_presentation_font, viewport_cell,
-        wants_text_presentation, AsciiSpan, DecorationMetricSource, DecorationRun, GridPrepaint,
-        PendingDecorationRun, TerminalElement, TerminalGeometry, TerminalInput,
-        TerminalInteraction, TerminalStyle,
+        wants_text_presentation, wheel_line_delta, AsciiSpan, DecorationMetricSource,
+        DecorationRun, GridPrepaint, PendingDecorationRun, TerminalElement, TerminalGeometry,
+        TerminalInput, TerminalInteraction, TerminalStyle,
     };
     use runner_terminal::mappings::encode_scroll;
 
@@ -5202,6 +5213,15 @@ mod tests {
             symbol_fb.fallback_list().last().map(String::as_str),
             Some("Segoe UI Symbol")
         );
+    }
+
+    #[test]
+    fn only_windows_shift_wheel_uses_horizontal_lines_when_vertical_is_zero() {
+        assert_eq!(wheel_line_delta(point(3., 0.), true, true), 3.);
+        assert_eq!(wheel_line_delta(point(-0.5, 0.), true, true), -0.5);
+        assert_eq!(wheel_line_delta(point(3., -1.), true, true), -1.);
+        assert_eq!(wheel_line_delta(point(3., 0.), false, true), 0.);
+        assert_eq!(wheel_line_delta(point(3., 0.), true, false), 0.);
     }
 
     #[test]
