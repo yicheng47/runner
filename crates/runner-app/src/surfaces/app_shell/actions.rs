@@ -457,15 +457,25 @@ impl NativeRoot {
     ) -> crate::surfaces::command_palette::PaletteShellContext {
         let (this_computer, this_computer_glyph) =
             self.remote_client.this_computer_name_and_glyph(cx);
-        let (signed_in, switch_computer_entries) = self.remote_client.switch_computer_entries(cx);
+        let all_hosts = self.all_hosts_picker_state(cx);
+        let switch_all_hosts = all_hosts.entry();
+        let (signed_in, switch_computer_entries) = self
+            .remote_client
+            .switch_computer_entries_for(&all_hosts, cx);
+        let shown_computer = if self.all_hosts_mode {
+            crate::i18n::text("ui.all_hosts").to_owned()
+        } else {
+            self.remote_client.shown_computer_name(cx)
+        };
         crate::surfaces::command_palette::PaletteShellContext {
             right_sidebar: self.right_sidebar_availability(cx),
             pin_state: self.active_pin_state(cx),
-            shown_computer: self.remote_client.shown_computer_name(cx),
+            shown_computer,
             this_computer,
             this_computer_glyph,
             reconnect_computer: self.remote_client.reconnectable_computer_name(),
             signed_in,
+            switch_all_hosts,
             switch_computer_entries,
         }
     }

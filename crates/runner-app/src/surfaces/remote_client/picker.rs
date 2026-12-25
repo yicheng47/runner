@@ -2,15 +2,67 @@ use super::*;
 use gpui::Hsla;
 use runner_app::ui::menu::{popup_layer_positioned, PopupWidth};
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AllHostsPickerState {
+    pub(crate) active: bool,
+    pub(crate) available: bool,
+    pub(crate) online_count: usize,
+    pub(crate) followed: HashSet<String>,
+}
+
+impl AllHostsPickerState {
+    pub(crate) fn entry(&self) -> Option<SwitchAllHostsEntry> {
+        self.available.then_some(SwitchAllHostsEntry {
+            active: self.active,
+            online_count: self.online_count,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SwitchAllHostsEntry {
+    pub(crate) active: bool,
+    pub(crate) online_count: usize,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SwitchComputerEntry {
     pub(crate) computer: Computer,
     pub(crate) current: bool,
+    pub(crate) viewing: bool,
     pub(crate) detail: String,
     pub(crate) offline: bool,
     pub(crate) unpaired: bool,
     pub(crate) attention: bool,
     pub(crate) glyph: &'static str,
+}
+
+fn computer_shown_in_all_hosts(
+    computer: &Computer,
+    clients: &model::ClientState,
+    scope: &crate::app_settings::HostScope,
+) -> bool {
+    clients.is_all_hosts_paired_computer(computer)
+        && !computer.is_turned_off()
+        && clients.connection(&computer.id) != Connection::TurnedOff
+        && scope.includes(&computer.id)
+}
+
+fn computer_attention_for_picker(
+    computer: &Computer,
+    current: bool,
+    all_hosts_active: bool,
+    clients: &model::ClientState,
+    scope: &crate::app_settings::HostScope,
+) -> bool {
+    if computer.is_self || !clients.needs_attention(&computer.id) {
+        return false;
+    }
+    if all_hosts_active {
+        !computer_shown_in_all_hosts(computer, clients, scope)
+    } else {
+        !current
+    }
 }
 
 pub(super) fn computer_detail(computer: &Computer) -> String {
@@ -59,26 +111,45 @@ impl RemoteClient {
             .detach();
         }
     }
-    pub(crate) fn render_host_button(&self, cx: &mut Context<NativeRoot>) -> AnyElement {
+    pub(crate) fn render_host_button(
+        &self,
+        all_hosts_mode: bool,
+        cx: &mut Context<NativeRoot>,
+    ) -> AnyElement {
         let zoom = self.settings(cx).app_zoom;
         let clients = state(&self.app_store, cx);
         let current = self.workspace.as_ref();
         let signed_in = self.app_store.read(cx).remote_signed_in();
-        let attention = clients.read(cx).computers.iter().any(|computer| {
-            let reachable = signed_in
-                || computer.lan_endpoint.is_some()
-                || computer.tailscale_endpoint.is_some();
-            reachable
-                && !computer.is_self
-                && current.is_none_or(|remote| remote.computer.id != computer.id)
-                && clients.read(cx).needs_attention(&computer.id)
-        });
-        let tone = current.map(|remote| {
-            host_tone(
-                remote.connection,
-                clients.read(cx).link_quality(&remote.computer.id),
-            )
-        });
+        let all_hosts_scope = self
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::AllHosts)
+            .hosts;
+        let attention = {
+            let clients_ref = clients.read(cx);
+            clients_ref.computers.iter().any(|computer| {
+                let reachable = signed_in
+                    || computer.lan_endpoint.is_some()
+                    || computer.tailscale_endpoint.is_some();
+                if !reachable || computer.is_self || !clients_ref.needs_attention(&computer.id) {
+                    return false;
+                }
+                if all_hosts_mode {
+                    !computer_shown_in_all_hosts(computer, clients_ref, &all_hosts_scope)
+                } else {
+                    current.is_none_or(|remote| remote.computer.id != computer.id)
+                }
+            })
+        };
+        let tone = (!all_hosts_mode)
+            .then_some(current)
+            .flatten()
+            .map(|remote| {
+                host_tone(
+                    remote.connection,
+                    clients.read(cx).link_quality(&remote.computer.id),
+                )
+            });
         let open = self.ui.picker_open;
         let owner = cx.weak_entity();
         let button = crate::surfaces::app_shell::SidebarFooterControl::Host
@@ -267,33 +338,100 @@ impl RemoteClient {
         }
     }
 
+    fn peer_connection_for_picker(
+        &self,
+        computer: &Computer,
+        current: bool,
+        all_hosts: &AllHostsPickerState,
+        clients: &model::ClientState,
+        scope: &crate::app_settings::HostScope,
+    ) -> Option<Connection> {
+        if computer.is_self {
+            return None;
+        }
+        if all_hosts.active {
+            if let Some(remote) = self
+                .workspace
+                .as_ref()
+                .filter(|remote| remote.computer.id == computer.id)
+            {
+                return Some(remote.connection);
+            }
+            if computer.is_turned_off() {
+                return None;
+            }
+            if clients.tracked_connection(&computer.id) == Some(Connection::Revoked)
+                || clients.changed_identities.contains(&computer.id)
+            {
+                return Some(Connection::Revoked);
+            }
+            if all_hosts.followed.contains(&computer.id)
+                || clients.is_attention_followed(&computer.id)
+                || (computer_shown_in_all_hosts(computer, clients, scope)
+                    && clients.tracked_connection(&computer.id).is_some())
+            {
+                return Some(clients.connection(&computer.id));
+            }
+            None
+        } else {
+            self.workspace
+                .as_ref()
+                .filter(|_| current)
+                .map(|remote| remote.connection)
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn switch_computer_entries(&self, cx: &App) -> (bool, Vec<SwitchComputerEntry>) {
+        self.switch_computer_entries_for(&AllHostsPickerState::default(), cx)
+    }
+
+    pub(crate) fn switch_computer_entries_for(
+        &self,
+        all_hosts: &AllHostsPickerState,
+        cx: &App,
+    ) -> (bool, Vec<SwitchComputerEntry>) {
         let clients = state(&self.app_store, cx);
         let (signed_in, computers) = self.ordered_picker_computers(cx);
+        let all_hosts_scope = self
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::AllHosts)
+            .hosts;
         let entries = computers
             .into_iter()
             .map(|computer| {
-                let current = if computer.is_self {
+                let is_focused_host = if computer.is_self {
                     self.workspace.is_none()
                 } else {
                     self.workspace
                         .as_ref()
                         .is_some_and(|remote| remote.computer.id == computer.id)
                 };
-                let status = self.workspace.as_ref().filter(|_| current).map(|remote| {
-                    let route = clients
-                        .read(cx)
-                        .active_route(&computer.id)
-                        .or(computer.active_route);
-                    connection_status(
-                        remote.connection,
-                        clients.read(cx).latency(&computer.id),
-                        route,
-                        clients.read(cx).lacks_ping(&computer.id),
-                        clients.read(cx).link_quality(&computer.id),
-                        &computer.name,
+                let current = !all_hosts.active && is_focused_host;
+                let viewing = all_hosts.active && is_focused_host;
+                let clients_ref = clients.read(cx);
+                let status = self
+                    .peer_connection_for_picker(
+                        &computer,
+                        current,
+                        all_hosts,
+                        clients_ref,
+                        &all_hosts_scope,
                     )
-                });
+                    .map(|connection| {
+                        let route = clients_ref
+                            .active_route(&computer.id)
+                            .or(computer.active_route);
+                        connection_status(
+                            connection,
+                            clients_ref.latency(&computer.id),
+                            route,
+                            clients_ref.lacks_ping(&computer.id),
+                            clients_ref.link_quality(&computer.id),
+                            &computer.name,
+                        )
+                    });
                 let detail = status
                     .as_ref()
                     .map_or_else(|| computer_detail(&computer), |status| status.text.clone());
@@ -302,11 +440,18 @@ impl RemoteClient {
                 let offline =
                     !computer.is_self && !computer.online && !(computer.paired && has_direct_route);
                 let unpaired = !computer.is_self && !computer.paired;
-                let attention = !current && clients.read(cx).needs_attention(&computer.id);
+                let attention = computer_attention_for_picker(
+                    &computer,
+                    current,
+                    all_hosts.active,
+                    clients_ref,
+                    &all_hosts_scope,
+                );
                 let glyph = computer_glyph(&computer);
                 SwitchComputerEntry {
                     computer,
                     current,
+                    viewing,
                     detail,
                     offline,
                     unpaired,
@@ -320,6 +465,7 @@ impl RemoteClient {
 
     pub(crate) fn render_computer_picker(
         &mut self,
+        all_hosts: &AllHostsPickerState,
         window: &Window,
         cx: &mut Context<NativeRoot>,
     ) -> Option<AnyElement> {
@@ -329,6 +475,11 @@ impl RemoteClient {
         let anchor = self.ui.anchor?;
         let clients = state(&self.app_store, cx);
         let (_, computers) = self.ordered_picker_computers(cx);
+        let all_hosts_scope = self
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::AllHosts)
+            .hosts;
         let trust = self
             .app_store
             .read(cx)
@@ -336,43 +487,162 @@ impl RemoteClient {
             .clone()
             .unwrap_or_default();
         let mut rows = Vec::new();
+        if all_hosts.available {
+            let subtitle = crate::i18n::tf(
+                "client.all_hosts_subtitle",
+                &[("count", all_hosts.online_count.to_string())],
+            );
+            rows.push(
+                div()
+                    .id("computer-picker-all-hosts")
+                    .debug_selector(|| "COMPUTER_PICKER_ALL_HOSTS_ROW".into())
+                    .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(rems(6. / 16.))
+                    .hover(|row| row.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                    .focus_visible(|row| row.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|root, _, window, cx| {
+                        root.choose_all_hosts(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            root.choose_all_hosts(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(rems(28. / 16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(rems(6. / 16.))
+                            .bg(if all_hosts.active {
+                                theme::with_alpha(theme::accent(), 0.14)
+                            } else {
+                                theme::raised()
+                            })
+                            .map(|tile| {
+                                #[cfg(test)]
+                                let tile = crate::theme_snapshot::record_fill(
+                                    "COMPUTER_PICKER_ALL_HOSTS_TILE",
+                                    tile,
+                                );
+                                tile
+                            })
+                            .child(icon(
+                                "layers.svg",
+                                if all_hosts.active {
+                                    theme::accent()
+                                } else {
+                                    theme::muted()
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(if all_hosts.active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(crate::i18n::text("ui.all_hosts")),
+                            )
+                            .child(
+                                div()
+                                    .when(cfg!(test), |el| {
+                                        el.debug_selector(|| {
+                                            "COMPUTER_PICKER_ALL_HOSTS_SUBTITLE".into()
+                                        })
+                                    })
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(rems(11. / 16.))
+                                    .text_color(theme::faint())
+                                    .child(subtitle),
+                            ),
+                    )
+                    .when(all_hosts.active, |row| {
+                        row.child(
+                            icon("check.svg", theme::accent())
+                                .debug_selector(|| "COMPUTER_PICKER_CHECK".into()),
+                        )
+                    })
+                    .into_any_element(),
+            );
+            rows.push(picker_divider("COMPUTER_PICKER_ALL_HOSTS_DIVIDER"));
+        }
         for computer in &computers {
-            let current = if computer.is_self {
+            let is_focused_host = if computer.is_self {
                 self.workspace.is_none()
             } else {
                 self.workspace
                     .as_ref()
                     .is_some_and(|remote| remote.computer.id == computer.id)
             };
-            let status = self.workspace.as_ref().filter(|_| current).map(|remote| {
-                let route = clients
-                    .read(cx)
-                    .active_route(&computer.id)
-                    .or(computer.active_route);
-                connection_status(
-                    remote.connection,
-                    clients.read(cx).latency(&computer.id),
-                    route,
-                    clients.read(cx).lacks_ping(&computer.id),
-                    clients.read(cx).link_quality(&computer.id),
-                    &computer.name,
+            let current = !all_hosts.active && is_focused_host;
+            let viewing = all_hosts.active && is_focused_host;
+            let status = {
+                let clients_ref = clients.read(cx);
+                self.peer_connection_for_picker(
+                    computer,
+                    current,
+                    all_hosts,
+                    clients_ref,
+                    &all_hosts_scope,
                 )
-            });
+                .map(|connection| {
+                    let route = clients_ref
+                        .active_route(&computer.id)
+                        .or(computer.active_route);
+                    connection_status(
+                        connection,
+                        clients_ref.latency(&computer.id),
+                        route,
+                        clients_ref.lacks_ping(&computer.id),
+                        clients_ref.link_quality(&computer.id),
+                        &computer.name,
+                    )
+                })
+            };
             let (detail, detail_color) = status.as_ref().map_or_else(
                 || (computer_detail(computer), theme::faint()),
                 |status| (status.text.clone(), status.text_color),
             );
-            let attention = !current && clients.read(cx).needs_attention(&computer.id);
+            let attention = computer_attention_for_picker(
+                computer,
+                current,
+                all_hosts.active,
+                clients.read(cx),
+                &all_hosts_scope,
+            );
             let devices = model::incoming_devices(computer, &computers, &trust);
             let menu = self.computer_menu(Some(computer), &devices, false, cx);
             let select = computer.clone();
             let keyboard = computer.clone();
             let another = computer.clone();
-            let tile_color = if computer.is_self {
+            let tile_color = if current {
                 theme::accent()
             } else {
                 theme::muted()
             };
+            let computer_id_for_bars = computer.id.clone();
+            let computer_id_for_open = computer.id.clone();
+            let computer_id_for_menu = computer.id.clone();
             rows.push(
                 div()
                     .id(SharedString::from(format!("computer-{}", computer.id)))
@@ -420,7 +690,7 @@ impl RemoteClient {
                             .items_center()
                             .justify_center()
                             .rounded(rems(6. / 16.))
-                            .bg(if computer.is_self {
+                            .bg(if current {
                                 theme::with_alpha(theme::accent(), 0.14)
                             } else {
                                 theme::raised()
@@ -430,6 +700,11 @@ impl RemoteClient {
                                 let tile = if computer.is_self {
                                     crate::theme_snapshot::record_fill(
                                         "COMPUTER_PICKER_SELF_TILE",
+                                        tile,
+                                    )
+                                } else if current {
+                                    crate::theme_snapshot::record_fill(
+                                        "COMPUTER_PICKER_ACTIVE_REMOTE_TILE",
                                         tile,
                                     )
                                 } else {
@@ -447,19 +722,47 @@ impl RemoteClient {
                             .flex_col()
                             .child(
                                 div()
-                                    .debug_selector(|| "COMPUTER_PICKER_NAME".into())
-                                    .truncate()
-                                    .font_weight(if current {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .child(computer.name.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(6. / 16.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "COMPUTER_PICKER_NAME".into())
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(if current {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .child(computer.name.clone()),
+                                    )
+                                    .when(viewing, |name_row| {
+                                        name_row.child(
+                                            div()
+                                                .debug_selector(|| {
+                                                    "COMPUTER_PICKER_VIEWING_TAG".into()
+                                                })
+                                                .flex_none()
+                                                .px(rems(5. / 16.))
+                                                .py(rems(1. / 16.))
+                                                .rounded(rems(4. / 16.))
+                                                .bg(theme::raised())
+                                                .border_1()
+                                                .border_color(theme::border_strong())
+                                                .text_size(rems(9.5 / 16.))
+                                                .line_height(rems(12. / 16.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::muted())
+                                                .child(crate::i18n::text("client.viewing_tag")),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .debug_selector(|| "COMPUTER_PICKER_DETAIL".into())
-                                    .when(current && !computer.is_self, |detail| {
+                                    .when(status.is_some() && !computer.is_self, |detail| {
                                         detail
                                             .debug_selector(|| "COMPUTER_PICKER_CONNECTION".into())
                                     })
@@ -468,10 +771,26 @@ impl RemoteClient {
                                     .gap(rems(5. / 16.))
                                     .text_size(rems(11. / 16.))
                                     .text_color(detail_color)
-                                    .children(status.as_ref().and_then(connection_mark))
+                                    .children(status.as_ref().and_then(|status| {
+                                        let mark = connection_mark(status)?;
+                                        let is_bars = matches!(status.mark, LinkMark::Bars(_));
+                                        Some(
+                                            div()
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .when(cfg!(test) && is_bars, |el| {
+                                                    let id = computer_id_for_bars.clone();
+                                                    el.debug_selector(move || {
+                                                        format!("COMPUTER_PICKER_LATENCY_BARS:{id}")
+                                                    })
+                                                })
+                                                .child(mark),
+                                        )
+                                    }))
                                     .child(
                                         div()
-                                            .when(current && !computer.is_self, |text| {
+                                            .when(status.is_some() && !computer.is_self, |text| {
                                                 text.debug_selector(|| {
                                                     "COMPUTER_PICKER_STATUS_TEXT".into()
                                                 })
@@ -491,23 +810,53 @@ impl RemoteClient {
                     })
                     .when(!computer.is_self && !current, |row| {
                         row.child(
-                            IconButton::new(
-                                SharedString::from(format!("open-computer-window-{}", computer.id)),
-                                "app-window.svg",
-                            )
-                            .size(IconButtonSize::Sm)
-                            .tooltip(crate::i18n::text("client.open_window"))
-                            .on_press({
-                                let owner = cx.weak_entity();
-                                move |window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = owner.update(cx, |root, cx| {
-                                        root.choose_computer(another.clone(), true, window, cx)
-                                    });
-                                }
-                            }),
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .when(cfg!(test), |el| {
+                                    let id = computer_id_for_open.clone();
+                                    el.debug_selector(move || {
+                                        format!("COMPUTER_PICKER_OPEN_WINDOW:{id}")
+                                    })
+                                })
+                                .child(
+                                    IconButton::new(
+                                        SharedString::from(format!(
+                                            "open-computer-window-{}",
+                                            computer.id
+                                        )),
+                                        "app-window.svg",
+                                    )
+                                    .size(IconButtonSize::Sm)
+                                    .tooltip(crate::i18n::text("client.open_window"))
+                                    .on_press({
+                                        let owner = cx.weak_entity();
+                                        move |window, cx| {
+                                            cx.stop_propagation();
+                                            let _ = owner.update(cx, |root, cx| {
+                                                root.choose_computer(
+                                                    another.clone(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                    }),
+                                ),
                         )
-                        .children(menu)
+                        .children(menu.map(|menu| {
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .when(cfg!(test), |el| {
+                                    let id = computer_id_for_menu.clone();
+                                    el.debug_selector(move || format!("COMPUTER_PICKER_MENU:{id}"))
+                                })
+                                .child(menu)
+                        }))
                     })
                     .into_any_element(),
             );

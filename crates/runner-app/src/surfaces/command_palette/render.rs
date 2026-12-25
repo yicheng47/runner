@@ -4,7 +4,7 @@ use gpui::{
     Render, SharedString, Window,
 };
 
-use super::catalog::{PaletteItem, PaletteLeading, PaletteScope};
+use super::catalog::{PaletteGroup, PaletteItem, PaletteLeading, PaletteScope};
 use super::CommandPaletteState;
 use crate::theme;
 
@@ -45,10 +45,24 @@ impl Render for CommandPaletteState {
                         .child(heading)
                         .into_any_element(),
                 );
-                for item in &group.items {
+                for (item_idx, item) in group.items.iter().enumerate() {
                     let index = row_index;
                     let active = index == self.active_index;
                     children.push(self.render_row(group_key, index, item, active, cx));
+                    if item_idx == 0 && group.has_all_hosts_divider() {
+                        children.push(
+                            div()
+                                .when(cfg!(test), |el| {
+                                    el.debug_selector(|| "PALETTE_ALL_HOSTS_DIVIDER".into())
+                                })
+                                .mx(rems(6. / 16.))
+                                .my(rems(2. / 16.))
+                                .h(px(1.))
+                                .flex_none()
+                                .bg(theme::border())
+                                .into_any_element(),
+                        );
+                    }
                     row_index += 1;
                 }
             }
@@ -259,6 +273,44 @@ impl CommandPaletteState {
             }
         };
 
+        let is_computer_row =
+            self.scope == PaletteScope::SwitchComputer && item.group == PaletteGroup::Computers;
+        let leading = if is_computer_row {
+            let tile_bg = if item.is_checked {
+                theme::with_alpha(theme::accent(), 0.14)
+            } else {
+                theme::raised()
+            };
+            #[cfg(test)]
+            let tile_id = item.id.clone();
+            div()
+                .flex_none()
+                .size(rems(28. / 16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(rems(6. / 16.))
+                .bg(tile_bg)
+                .when(active && !item.is_checked, |tile| {
+                    tile.border_1().border_color(theme::border())
+                })
+                .map(|tile| {
+                    #[cfg(test)]
+                    let tile = if tile_id == "all-hosts" {
+                        crate::theme_snapshot::record_fill("PALETTE_ALL_HOSTS_TILE", tile)
+                    } else if item.is_checked {
+                        crate::theme_snapshot::record_fill("PALETTE_CHECKED_COMPUTER_TILE", tile)
+                    } else {
+                        crate::theme_snapshot::record_fill("PALETTE_UNCHECKED_COMPUTER_TILE", tile)
+                    };
+                    tile
+                })
+                .child(leading)
+                .into_any_element()
+        } else {
+            leading
+        };
+
         let active_hint = active.then(|| item.extras.active_hint.clone()).flatten();
         let has_trailing = item.shortcut.is_some()
             || active_hint.is_some()
@@ -353,7 +405,11 @@ impl CommandPaletteState {
                 el.debug_selector(move || format!("PALETTE_ROW_{row_id}"))
             })
             .w_full()
-            .h(rems(32. / 16.))
+            .h(if is_computer_row {
+                rems(36. / 16.)
+            } else {
+                rems(32. / 16.)
+            })
             .flex_none()
             .flex()
             .items_center()

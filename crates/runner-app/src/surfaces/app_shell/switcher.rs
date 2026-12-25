@@ -47,7 +47,7 @@ enum SwitcherAction {
 }
 
 impl NativeRoot {
-    fn restore_sidebar_focus_for_selection(
+    pub(crate) fn restore_sidebar_focus_for_selection(
         &mut self,
         next: SidebarSelection,
         window: &mut Window,
@@ -108,10 +108,11 @@ impl NativeRoot {
         }
         let has_paired = self.has_paired_computers(cx);
         if selection == SidebarSelection::View(PresetKind::AllHosts)
-            && !self
-                .settings(cx)
-                .sidebar
-                .is_preset_enabled_for(PresetKind::AllHosts, has_paired)
+            && (self.is_single_host_remote()
+                || !self
+                    .settings(cx)
+                    .sidebar
+                    .is_preset_enabled_for(PresetKind::AllHosts, has_paired))
         {
             return;
         }
@@ -126,7 +127,11 @@ impl NativeRoot {
                 });
             }
             SidebarSelection::View(preset) => {
+                let leaving_all_hosts = self.all_hosts_mode;
                 self.all_hosts_mode = false;
+                if leaving_all_hosts && self.remote_client.is_active() {
+                    self.return_to_this_computer_inner(false, window, cx);
+                }
                 if self.remote_client.is_local() {
                     self.last_local_sidebar_selection = selection;
                 }
@@ -149,20 +154,36 @@ impl NativeRoot {
         self.sync_remote_all_hosts_chrome(cx);
         self.ensure_sidebar_team_loaded(selection, cx);
         self.sync_sidebar_shortcut_rows(cx);
+        self.sync_palette_context(cx);
         if let Some(workspace) = self.active_mission_workspace() {
             workspace.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
     }
 
+    fn switcher_views(&self, cx: &App) -> Vec<PresetKind> {
+        if self.is_single_host_remote() {
+            let sidebar = &self.front_page_sidebar().read(cx).settings(cx).sidebar;
+            let mut views = sidebar
+                .enabled_views_for(false)
+                .map(|view| view.preset)
+                .collect::<Vec<_>>();
+            if views.is_empty() {
+                views.push(sidebar.fallback_single_host_preset());
+            }
+            views
+        } else {
+            let has_paired = self.has_paired_computers(cx);
+            self.settings(cx)
+                .sidebar
+                .enabled_views_for(has_paired)
+                .map(|view| view.preset)
+                .collect()
+        }
+    }
+
     pub(crate) fn cycle_sidebar_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_paired = self.has_paired_computers(cx);
-        let enabled = self
-            .settings(cx)
-            .sidebar
-            .enabled_views_for(has_paired)
-            .map(|view| view.preset)
-            .collect::<Vec<_>>();
+        let enabled = self.switcher_views(cx);
         if enabled.is_empty() {
             return;
         }
@@ -197,13 +218,7 @@ impl NativeRoot {
     }
 
     fn switcher_actions(&self, cx: &App) -> (Vec<PresetKind>, bool, Vec<SwitcherAction>) {
-        let has_paired = self.has_paired_computers(cx);
-        let views = self
-            .settings(cx)
-            .sidebar
-            .enabled_views_for(has_paired)
-            .map(|view| view.preset)
-            .collect::<Vec<_>>();
+        let views = self.switcher_views(cx);
         let show_team =
             !self.remote_client.is_active() || self.front_page_client(cx).supports(&["catalog"]);
         let mut actions = views

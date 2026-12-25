@@ -612,7 +612,7 @@ fn right_sidebar_and_pin_commands_follow_availability_settings_and_capability() 
 #[test]
 fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out() {
     crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
-        use crate::surfaces::remote_client::SwitchComputerEntry;
+        use crate::surfaces::remote_client::{SwitchAllHostsEntry, SwitchComputerEntry};
         use runner_core::remote::Computer;
 
         let self_entry = SwitchComputerEntry {
@@ -624,6 +624,7 @@ fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out(
                 ..Default::default()
             },
             current: false,
+            viewing: false,
             detail: "This computer".into(),
             offline: false,
             unpaired: false,
@@ -639,6 +640,7 @@ fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out(
                 ..Default::default()
             },
             current: true,
+            viewing: false,
             detail: "Online · 42 ms · relay".into(),
             offline: false,
             unpaired: false,
@@ -654,6 +656,7 @@ fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out(
                 ..Default::default()
             },
             current: false,
+            viewing: false,
             detail: "Offline · seen 2 h ago".into(),
             offline: true,
             unpaired: false,
@@ -669,6 +672,7 @@ fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out(
                 ..Default::default()
             },
             current: false,
+            viewing: false,
             detail: "Online · Not paired".into(),
             offline: false,
             unpaired: true,
@@ -676,7 +680,16 @@ fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out(
             glyph: "monitor.svg",
         };
 
-        let items = switch_computer_items(true, &[self_entry.clone(), studio, linux_box, win_pc]);
+        let items = switch_computer_items(
+            true,
+            None,
+            &[
+                self_entry.clone(),
+                studio.clone(),
+                linux_box.clone(),
+                win_pc.clone(),
+            ],
+        );
         assert_eq!(items.len(), 5);
         assert_eq!(
             items
@@ -694,25 +707,29 @@ fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out(
                 ),
             ]
         );
-        assert!(matches!(
-            items[0].leading,
-            PaletteLeading::AccentIcon("laptop.svg")
-        ));
+        assert!(matches!(items[0].leading, PaletteLeading::Icon(_)));
         assert_eq!(items[0].context.as_deref(), Some("This computer"));
         assert!(!items[0].is_checked);
         assert!(items[0].extras.active_hint.is_some());
 
         assert!(items[1].is_checked);
+        assert!(matches!(
+            items[1].leading,
+            PaletteLeading::AccentIcon("monitor.svg")
+        ));
         assert_eq!(items[1].context.as_deref(), Some("Online · 42 ms · relay"));
         assert!(!items[1].extras.dimmed);
         assert!(!items[1].extras.is_locked);
+        assert!(items[1].extras.active_hint.is_some());
 
         assert!(items[2].extras.dimmed);
         assert_eq!(items[2].context.as_deref(), Some("Offline · seen 2 h ago"));
+        assert_eq!(items[2].extras.active_hint, None);
 
         assert!(items[3].extras.is_locked);
         assert!(items[3].extras.has_attention);
         assert_eq!(items[3].context.as_deref(), Some("Online · Not paired"));
+        assert!(items[3].extras.active_hint.is_some());
 
         assert_eq!(
             items[4].destination,
@@ -720,13 +737,60 @@ fn switch_computer_catalog_orders_computers_marks_status_and_handles_signed_out(
         );
         assert_eq!(items[4].extras.active_hint, None);
 
+        // All Hosts active: All Hosts sits at top with AccentIcon, check, subtitle, no new-window
+        // hint; focused remote computer carries `· Viewing` in context and retains new-window hint.
+        let mut studio_viewing = studio;
+        studio_viewing.current = false;
+        studio_viewing.viewing = true;
+        studio_viewing.detail = "3 ms · LAN".into();
+        let all_hosts_items = switch_computer_items(
+            true,
+            Some(&SwitchAllHostsEntry {
+                active: true,
+                online_count: 3,
+            }),
+            &[self_entry.clone(), studio_viewing, linux_box, win_pc],
+        );
+        assert_eq!(all_hosts_items.len(), 6);
+        assert_eq!(all_hosts_items[0].id, "all-hosts");
+        assert_eq!(all_hosts_items[0].label, "All Hosts");
+        assert_eq!(
+            all_hosts_items[0].context.as_deref(),
+            Some("3 online · multi-host sidebar")
+        );
+        assert!(all_hosts_items[0].is_checked);
+        assert!(matches!(
+            all_hosts_items[0].leading,
+            PaletteLeading::AccentIcon("layers.svg")
+        ));
+        assert_eq!(all_hosts_items[0].extras.active_hint, None);
+        assert_eq!(
+            all_hosts_items[0].destination,
+            PaletteDestination::SelectAllHosts
+        );
+        assert!(!all_hosts_items[1].is_checked);
+        assert!(!all_hosts_items[2].is_checked);
+        assert!(matches!(
+            all_hosts_items[2].leading,
+            PaletteLeading::Icon(_)
+        ));
+        assert_eq!(
+            all_hosts_items[2].context.as_deref(),
+            Some("3 ms · LAN · Viewing")
+        );
+        assert!(all_hosts_items[2].extras.active_hint.is_some());
+
         // Signed out: this computer + Remote access settings (LAN needs no account).
         let mut local_only = self_entry;
         local_only.current = true;
-        let signed_out = switch_computer_items(false, &[local_only]);
+        let signed_out = switch_computer_items(false, None, &[local_only]);
         assert_eq!(signed_out.len(), 2);
         assert_eq!(signed_out[0].group, PaletteGroup::Computers);
         assert!(signed_out[0].is_checked);
+        assert!(matches!(
+            signed_out[0].leading,
+            PaletteLeading::AccentIcon("laptop.svg")
+        ));
         assert_eq!(signed_out[1].group, PaletteGroup::SwitchComputerSettings);
         assert_eq!(signed_out[1].label, "Remote access settings");
         assert_eq!(
@@ -3449,4 +3513,324 @@ fn remote_search_uses_role_avatar_for_renamed_role_chats_and_runtime_for_older_h
     };
     assert_eq!(shell_icon.role_avatar_seed(), None);
     assert_eq!(shell_icon.asset_path(), "square-terminal.svg");
+}
+
+#[test]
+fn switch_computer_palette_all_hosts_parity_across_all_three_modes() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use crate::surfaces::remote_client::tests::{add_window, enable_front_page, fixture};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    let window = add_window(&mut cx, &store, temp.path(), "palette-all-hosts-parity");
+    let palette = window
+        .read_with(&cx, |root, _| root.command_palette.clone())
+        .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+    visual.run_until_parked();
+
+    // 1. Local mode: All Hosts sits at index 0 above a 1 px divider before This Mac, with 28×28
+    //    icon tiles ($raised on All Hosts, $accent-soft on checked Laptop) and no new-window hint.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_switch_computer(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let all_hosts_row = visual
+        .debug_bounds("PALETTE_ROW_all-hosts")
+        .expect("All Hosts row in ⌘⇧H");
+    let all_hosts_divider = visual
+        .debug_bounds("PALETTE_ALL_HOSTS_DIVIDER")
+        .expect("1 px divider between All Hosts and This Mac in ⌘⇧H");
+    let self_row = visual
+        .debug_bounds("PALETTE_ROW_computer-self")
+        .expect("This Mac row in ⌘⇧H");
+    assert_eq!(all_hosts_divider.size.height, gpui::px(1.));
+    assert!(all_hosts_row.bottom() <= all_hosts_divider.top());
+    assert!(all_hosts_divider.bottom() <= self_row.top());
+    let all_hosts_tile = visual
+        .debug_bounds("PALETTE_ALL_HOSTS_TILE")
+        .expect("28×28 All Hosts tile");
+    let checked_tile = visual
+        .debug_bounds("PALETTE_CHECKED_COMPUTER_TILE")
+        .expect("28×28 checked computer tile");
+    assert_eq!(
+        all_hosts_tile.size,
+        gpui::size(gpui::px(28.), gpui::px(28.))
+    );
+    assert_eq!(checked_tile.size, gpui::size(gpui::px(28.), gpui::px(28.)));
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "PALETTE_ALL_HOSTS_TILE",
+        Some(theme::raised()),
+    );
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "PALETTE_CHECKED_COMPUTER_TILE",
+        Some(theme::with_alpha(theme::accent(), 0.14)),
+    );
+    visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            let visible = palette.visible_palette(cx);
+            assert_eq!(visible.scroll_child_index(0), 1);
+            assert_eq!(visible.scroll_child_index(1), 3);
+            assert_eq!(visible.scroll_child_index(2), 4);
+            let all_hosts = visible.get(0).expect("All Hosts at index 0");
+            assert_eq!(all_hosts.id, "all-hosts");
+            assert!(!all_hosts.is_checked);
+            assert_eq!(all_hosts.extras.active_hint, None);
+            assert_eq!(all_hosts.destination, PaletteDestination::SelectAllHosts);
+            let active = visible.get(palette.active_index).unwrap();
+            assert!(active.is_checked);
+            assert_eq!(active.label, "Laptop");
+            palette.select(0, false, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::AllHosts)
+            );
+        })
+        .unwrap();
+
+    // 2. All Hosts (local pane focused): root palette Switch computer context is "All Hosts";
+    //    ⌘⇧H focuses index 0 (All Hosts ✓, no PALETTE_NEW_WINDOW_HINT) and appends `· Viewing` to Laptop.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_root(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            let visible = palette.visible_palette(cx);
+            let idx = visible
+                .position(|item| item.id == "switch-computer")
+                .unwrap();
+            assert_eq!(
+                visible.get(idx).unwrap().context.as_deref(),
+                Some("All Hosts")
+            );
+            palette.dismiss(window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_switch_computer(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("PALETTE_NEW_WINDOW_HINT").is_none(),
+        "active All Hosts row must not show Shift+Enter New window hint"
+    );
+    assert!(visual.debug_bounds("PALETTE_ALL_HOSTS_DIVIDER").is_some());
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "PALETTE_ALL_HOSTS_TILE",
+        Some(theme::with_alpha(theme::accent(), 0.14)),
+    );
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "PALETTE_UNCHECKED_COMPUTER_TILE",
+        Some(theme::raised()),
+    );
+    visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            assert_eq!(palette.active_index, 0);
+            let visible = palette.visible_palette(cx);
+            assert!(visible.get(0).unwrap().is_checked);
+            let laptop = visible
+                .get(visible.position(|item| item.label == "Laptop").unwrap())
+                .unwrap();
+            assert!(!laptop.is_checked);
+            assert!(
+                laptop
+                    .context
+                    .as_deref()
+                    .is_some_and(|ctx| ctx.ends_with(" · Viewing")),
+                "focused local host context should carry ` · Viewing`, got {:?}",
+                laptop.context
+            );
+            palette.dismiss(window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    // 3. All Hosts (remote Studio tab focused): root palette context stays "All Hosts";
+    //    ⌘⇧H focuses All Hosts ✓, Studio carries ` · Viewing` and shows PALETTE_NEW_WINDOW_HINT
+    //    when highlighted, and selecting Studio exits All Hosts to single-host Remote connect.
+    let tab_id = clients.read_with(&visual, |clients, _| {
+        clients
+            .overviews
+            .get("host")
+            .and_then(|ov| ov.tabs.first().map(|tab| tab.id.clone()))
+            .unwrap()
+    });
+    let session_id = clients.read_with(&visual, |clients, _| {
+        clients
+            .overviews
+            .get("host")
+            .and_then(|ov| ov.sessions.keys().next().cloned())
+            .unwrap()
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_remote_tab_from_all_hosts("host", tab_id.clone(), session_id, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_root(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            let visible = palette.visible_palette(cx);
+            let idx = visible
+                .position(|item| item.id == "switch-computer")
+                .unwrap();
+            assert_eq!(
+                visible.get(idx).unwrap().context.as_deref(),
+                Some("All Hosts"),
+                "root palette shown_computer must report All Hosts even when a remote pane is focused"
+            );
+            palette.dismiss(window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_switch_computer(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let studio_idx = visual.update(|_, cx| {
+        palette.update(cx, |palette, cx| {
+            assert_eq!(palette.active_index, 0);
+            let visible = palette.visible_palette(cx);
+            let idx = visible.position(|item| item.label == "Studio").unwrap();
+            let studio = visible.get(idx).unwrap();
+            assert!(!studio.is_checked);
+            assert!(
+                studio
+                    .context
+                    .as_deref()
+                    .is_some_and(|ctx| ctx.ends_with(" · Viewing")),
+                "focused remote host context should carry ` · Viewing`, got {:?}",
+                studio.context
+            );
+            palette.set_active(idx, cx);
+            idx
+        })
+    });
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("PALETTE_NEW_WINDOW_HINT").is_some(),
+        "reachable remote peer in All Hosts must show Shift+Enter New window hint"
+    );
+    visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            palette.select(studio_idx, false, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert_eq!(root.remote_client.computer_id(), Some("host"));
+            assert_eq!(
+                root.settings(cx).sidebar.current,
+                SidebarSelection::View(PresetKind::AllHosts)
+            );
+        })
+        .unwrap();
+
+    // 4. Remote connect (even while disconnected/unreachable): ⌘⇧H focuses Studio ✓,
+    //    and selecting All Hosts at index 0 returns to All Hosts keeping Studio open.
+    clients.update(&mut visual, |clients, cx| {
+        clients.connections.insert(
+            "host".into(),
+            crate::surfaces::remote_client::Connection::Unreachable,
+        );
+        clients.invalidate_capabilities("host");
+        cx.notify();
+    });
+    window
+        .update(&mut visual, |root, _, cx| root.sync_remote_state(cx))
+        .unwrap();
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_switch_computer(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("PALETTE_ALL_HOSTS_DIVIDER").is_some());
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "PALETTE_ALL_HOSTS_TILE",
+        Some(theme::raised()),
+    );
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "PALETTE_CHECKED_COMPUTER_TILE",
+        Some(theme::with_alpha(theme::accent(), 0.14)),
+    );
+    visual.update(|_, cx| {
+        palette.read_with(cx, |palette, cx| {
+            let visible = palette.visible_palette(cx);
+            let active = visible.get(palette.active_index).unwrap();
+            assert_eq!(active.label, "Studio");
+            assert!(active.is_checked);
+            assert_eq!(visible.get(0).unwrap().id, "all-hosts");
+            assert!(!visible.get(0).unwrap().is_checked);
+        });
+    });
+    // Filtering out All Hosts omits the divider cleanly.
+    visual.simulate_input("studio");
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("PALETTE_ALL_HOSTS_DIVIDER").is_none(),
+        "filtering out All Hosts must omit the divider"
+    );
+    visual.update(|_, cx| {
+        palette.update(cx, |palette, cx| {
+            palette.input.update(cx, |input, cx| input.reset("", cx));
+        });
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("PALETTE_ALL_HOSTS_DIVIDER").is_some());
+    visual.update(|window, cx| {
+        palette.update(cx, |palette, cx| {
+            palette.select(0, false, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                root.all_hosts_mode,
+                "selecting All Hosts from ⌘⇧H must work even when the remote host is unreachable"
+            );
+            assert_eq!(root.remote_client.computer_id(), Some("host"));
+        })
+        .unwrap();
 }

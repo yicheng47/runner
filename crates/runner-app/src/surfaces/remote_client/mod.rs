@@ -25,7 +25,9 @@ use runner_core::remote::{Computer, PairedDevice, RemoteStatus, RemoteTrust, Rou
 pub(crate) use actions::StagedShellPlacement;
 pub(crate) use model::{Connection, LinkQuality};
 pub(crate) use pairing::PairDialog;
-pub(crate) use picker::{computer_glyph, SwitchComputerEntry};
+pub(crate) use picker::{
+    computer_glyph, AllHostsPickerState, SwitchAllHostsEntry, SwitchComputerEntry,
+};
 pub(crate) use usage::usage_snapshot;
 pub(crate) use workspace::{sidebar_nodes, Item as RemoteItem, RemoteWindow};
 
@@ -102,7 +104,16 @@ impl RemoteClient {
                         region.update(cx, |_, cx| cx.notify());
                     }
                 }
+                if root.all_hosts_mode
+                    && root
+                        .command_palette
+                        .read(cx)
+                        .is_open_in(crate::surfaces::command_palette::PaletteScope::SwitchComputer)
+                {
+                    root.sync_palette_context(cx);
+                }
                 if (viewing && (update.quality_changed || root.remote_client.ui.picker_open))
+                    || (root.all_hosts_mode && root.remote_client.ui.picker_open)
                     || viewing_settings
                     || viewing_sidebar_settings
                 {

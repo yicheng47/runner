@@ -3918,7 +3918,6 @@ fn switch_sidebar_view_expands_only_the_remote_computer_and_syncs_number_rows() 
     });
     for expected_preset in [
         crate::app_settings::PresetKind::Active,
-        crate::app_settings::PresetKind::AllHosts,
         crate::app_settings::PresetKind::Projects,
     ] {
         let expected_selection = crate::app_settings::SidebarSelection::View(expected_preset);
@@ -3932,45 +3931,46 @@ fn switch_sidebar_view_expands_only_the_remote_computer_and_syncs_number_rows() 
             let sidebar = root.front_page_sidebar().read(cx);
             assert_eq!(sidebar.sidebar_selection(cx), expected_selection);
             assert!(sidebar.dragged_id.is_none());
-            if expected_preset == crate::app_settings::PresetKind::AllHosts {
-                assert!(root.all_hosts_mode);
-                assert!(!sidebar
-                    .tab_index_by_node
-                    .contains_key("remote:host:stopped-tab"));
-                assert_eq!(
-                    sidebar.tab_index_by_node.get("remote:host:remote-tab"),
-                    Some(&1)
-                );
-            } else {
-                assert!(!root.all_hosts_mode);
-                assert_eq!(
-                    sidebar.tab_index_by_node.contains_key("stopped-tab"),
-                    expected_preset == crate::app_settings::PresetKind::Projects
-                );
-                assert_eq!(sidebar.tab_index_by_node.get("remote-tab"), Some(&1));
-            }
+            assert!(!root.all_hosts_mode);
+            assert_eq!(
+                sidebar.tab_index_by_node.contains_key("stopped-tab"),
+                expected_preset == crate::app_settings::PresetKind::Projects
+            );
+            assert_eq!(sidebar.tab_index_by_node.get("remote-tab"), Some(&1));
         })
         .unwrap();
-        if expected_preset != crate::app_settings::PresetKind::AllHosts {
-            assert_eq!(
-                AppSettings::load(&temp.path().join("settings.json"))
-                    .unwrap()
-                    .remote_sidebars["host"]
-                    .current,
-                expected_selection
-            );
-        }
+        assert_eq!(
+            AppSettings::load(&temp.path().join("settings.json"))
+                .unwrap()
+                .remote_sidebars["host"]
+                .current,
+            expected_selection
+        );
     }
     assert_eq!(
         store.read_with(&cx, |store, _| (
             store.settings.sidebar.current,
             store.settings.sidebar_collapsed
         )),
-        (
-            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::AllHosts),
-            local.1
-        )
+        local
     );
+    host.update(&mut cx, |root, window, cx| {
+        root.choose_all_hosts(window, cx);
+        assert!(root.all_hosts_mode);
+        let sidebar = root.front_page_sidebar().read(cx);
+        assert_eq!(
+            sidebar.sidebar_selection(cx),
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::AllHosts)
+        );
+        assert!(!sidebar
+            .tab_index_by_node
+            .contains_key("remote:host:stopped-tab"));
+        assert_eq!(
+            sidebar.tab_index_by_node.get("remote:host:remote-tab"),
+            Some(&1)
+        );
+    })
+    .unwrap();
 }
 
 #[test]

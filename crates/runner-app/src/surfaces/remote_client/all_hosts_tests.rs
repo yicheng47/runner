@@ -1274,9 +1274,9 @@ fn all_hosts_cross_host_activation_pane_header_control_bar_footer_and_launcher()
         v.debug_bounds("CONTROL_BAR").is_some()
     });
     let remote_host_btn_fill = recorded_fill("SIDEBAR_HOST_BUTTON");
-    assert_ne!(
+    assert_eq!(
         remote_host_btn_fill, local_host_btn_fill,
-        "footer host button must tint to match active remote host"
+        "footer host button stays calm and untinted in All Hosts even when viewing a remote pane"
     );
 
     // 2. Click remote mission row -> opens remote mission while staying on All Hosts.
@@ -1436,6 +1436,11 @@ fn all_hosts_cross_host_activation_pane_header_control_bar_footer_and_launcher()
             assert_eq!(root.remote_client.computer_id(), Some("win-pc"));
         })
         .unwrap();
+    assert_ne!(
+        recorded_fill("SIDEBAR_HOST_BUTTON"),
+        local_host_btn_fill,
+        "footer host button tints once entering single-host remote connect"
+    );
 }
 
 #[test]
@@ -3326,8 +3331,15 @@ fn all_hosts_same_host_remote_mission_header_and_keyboard_cycle() {
         })
         .unwrap();
 
-    // 2. Switch back to tab on win-pc, then press production SwitchSidebarView (⌘.)
-    //    to cycle AllHosts -> Projects -> Active -> AllHosts.
+    // 2. Switch back to tab on win-pc, then focus win-pc into single-host remote connect:
+    //    leaving All Hosts while viewing a tab clears the cached remote mission host prefix.
+    let win_pc_computer = clients.read_with(&visual, |c, _| {
+        c.computers
+            .iter()
+            .find(|computer| computer.id == "win-pc")
+            .cloned()
+            .unwrap()
+    });
     window
         .update(&mut visual, |root, window, cx| {
             root.open_remote_tab_from_all_hosts(
@@ -3337,13 +3349,14 @@ fn all_hosts_same_host_remote_mission_header_and_keyboard_cycle() {
                 window,
                 cx,
             );
-            root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
+            root.choose_computer(win_pc_computer, false, window, cx);
         })
         .unwrap();
     refresh_and_render(&mut visual);
     window
         .read_with(&visual, |root, cx| {
             assert!(!root.all_hosts_mode);
+            assert_eq!(root.remote_client.computer_id(), Some("win-pc"));
             assert_eq!(
                 root.front_page_sidebar().read(cx).sidebar_selection(cx),
                 SidebarSelection::View(PresetKind::Projects)
@@ -3360,8 +3373,26 @@ fn all_hosts_same_host_remote_mission_header_and_keyboard_cycle() {
         })
         .unwrap();
 
-    // Cycle Projects -> Active -> AllHosts using production SwitchSidebarView while on remote host.
-    for expected in [PresetKind::Active, PresetKind::AllHosts] {
+    // 3. Return to All Hosts in 1 click (keeps win-pc tab live), then press ⌘. to return cleanly
+    //    to This Mac and cycle Projects -> Active -> AllHosts locally.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.all_hosts_mode);
+            assert_eq!(root.remote_client.computer_id(), Some("win-pc"));
+        })
+        .unwrap();
+
+    for expected in [
+        PresetKind::Projects,
+        PresetKind::Active,
+        PresetKind::AllHosts,
+    ] {
         window
             .update(&mut visual, |root, window, cx| {
                 root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
@@ -3370,6 +3401,10 @@ fn all_hosts_same_host_remote_mission_header_and_keyboard_cycle() {
         refresh_and_render(&mut visual);
         window
             .read_with(&visual, |root, cx| {
+                assert!(
+                    root.remote_client.is_local(),
+                    "⌘. from All Hosts must return cleanly to This Mac and never trap on a remote host"
+                );
                 assert_eq!(
                     root.front_page_sidebar().read(cx).sidebar_selection(cx),
                     SidebarSelection::View(expected)
@@ -4695,10 +4730,10 @@ fn all_hosts_launcher_host_switch_steps_goal_draft_and_tab_ring() {
         launcher_tab_win.top() >= win_hdr.bottom() - px(1.),
         "switching host must move dashed New tab row directly under Win PC"
     );
-    assert_ne!(
+    assert_eq!(
         recorded_fill("SIDEBAR_HOST_BUTTON"),
         local_host_btn_fill,
-        "switching launcher host to Win PC must mirror Win PC's Slow tint in footer"
+        "switching launcher host in All Hosts keeps footer host button calm and untinted"
     );
     window
         .read_with(&visual, |root, cx| {
@@ -5686,4 +5721,1068 @@ fn all_hosts_launcher_host_picker_edge_cases_and_guards() {
         host_chip.right() <= goal_box.right() + px(0.5),
         "Host chip must remain completely inside LAUNCHER_GOAL: host={host_chip:?}, goal={goal_box:?}"
     );
+}
+
+#[test]
+fn all_hosts_bottom_selector_three_mode_bidirectional_sync_and_remote_switcher_gating() {
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+    let _ = seed_local_workspace(&store, &mut cx);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let mac_studio = make_computer(
+        "mac-studio",
+        "Mac-Studio",
+        "macos",
+        true,
+        true,
+        Some("192.168.1.30:4800"),
+        Some("relay-studio"),
+    );
+    let mut studio_ov = empty_overview();
+    studio_ov.sessions.insert(
+        "ms-1".into(),
+        make_remote_session("Studio Build", SessionKind::Chat, Status::Working, None),
+    );
+    studio_ov.sessions.insert(
+        "ms-m".into(),
+        make_remote_session("Studio Worker", SessionKind::Chat, Status::Working, None),
+    );
+    studio_ov.tabs.push(make_remote_tab(
+        "mstab-1",
+        "Studio Build",
+        "ms-1",
+        None,
+        false,
+    ));
+    studio_ov.missions.push(make_remote_mission(
+        "mm-1",
+        "Studio Release",
+        "ms-m",
+        None,
+        None,
+        false,
+    ));
+    fake.set_computers(vec![self_comp.clone(), mac_studio.clone()]);
+    fake.set_per_computer_overview("mac-studio", studio_ov.clone());
+    clients.update(&mut cx, |c, cx| c.refresh(cx));
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-three-mode-sync");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    wait_for_computers(&mut visual, &clients, &["self", "mac-studio"]);
+    clients.update(&mut visual, |c, cx| {
+        c.connections
+            .insert("mac-studio".into(), Connection::Connected);
+        c.overviews.insert("mac-studio".into(), studio_ov);
+        cx.notify();
+    });
+    refresh_and_render(&mut visual);
+    let untinted_host_btn = recorded_fill("SIDEBAR_HOST_BUTTON");
+
+    // 1. Local -> All Hosts via bottom Computers popup syncs top switcher & bottom check/tile.
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let all_hosts_row = visual
+        .debug_bounds("COMPUTER_PICKER_ALL_HOSTS_ROW")
+        .expect("All Hosts row at top of Computers popup");
+    let all_hosts_divider = visual
+        .debug_bounds("COMPUTER_PICKER_ALL_HOSTS_DIVIDER")
+        .expect("1 px divider below All Hosts row");
+    let this_row = visual.debug_bounds("COMPUTER_PICKER_ROW").unwrap();
+    assert!(all_hosts_row.bottom() <= all_hosts_divider.top());
+    assert!(all_hosts_divider.bottom() <= this_row.top());
+    assert!(this_row.contains(
+        &visual
+            .debug_bounds("COMPUTER_PICKER_CHECK")
+            .unwrap()
+            .center()
+    ));
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "COMPUTER_PICKER_ALL_HOSTS_TILE",
+        Some(theme::raised()),
+    );
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "COMPUTER_PICKER_SELF_TILE",
+        Some(theme::with_alpha(theme::accent(), 0.14)),
+    );
+
+    visual.simulate_click(all_hosts_row.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::AllHosts)
+            );
+        })
+        .unwrap();
+    // Popup selection must restore a mounted focus target so immediate keyboard shortcuts work.
+    let root_focus = window
+        .read_with(&visual, |root, _| root.root_focus.clone())
+        .unwrap();
+    assert!(
+        visual.update(|window, cx| root_focus.contains_focused(window, cx)),
+        "choosing All Hosts from the Computers popup must restore focus to a mounted shell target"
+    );
+    visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-."
+    } else {
+        "ctrl-."
+    });
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Projects)
+            );
+        })
+        .unwrap();
+    // Re-enter All Hosts from the Computers popup for the rest of the checks.
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let all_hosts_row = visual
+        .debug_bounds("COMPUTER_PICKER_ALL_HOSTS_ROW")
+        .unwrap();
+    visual.simulate_click(all_hosts_row.center(), Default::default());
+    refresh_and_render(&mut visual);
+
+    // Open popup in All Hosts (local pane focused): All Hosts carries ✓ + $accent-soft,
+    // This Mac loses ✓/$accent-soft and carries the quiet Viewing pill.
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let all_hosts_row = visual
+        .debug_bounds("COMPUTER_PICKER_ALL_HOSTS_ROW")
+        .unwrap();
+    let this_row = visual.debug_bounds("COMPUTER_PICKER_ROW").unwrap();
+    let check = visual.debug_bounds("COMPUTER_PICKER_CHECK").unwrap();
+    let viewing_tag = visual
+        .debug_bounds("COMPUTER_PICKER_VIEWING_TAG")
+        .expect("Viewing pill on focused local host in All Hosts");
+    assert!(all_hosts_row.contains(&check.center()));
+    assert!(this_row.contains(&viewing_tag.center()));
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "COMPUTER_PICKER_ALL_HOSTS_TILE",
+        Some(theme::with_alpha(theme::accent(), 0.14)),
+    );
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "COMPUTER_PICKER_SELF_TILE",
+        Some(theme::raised()),
+    );
+
+    // Clicking All Hosts while already in All Hosts simply closes the popup.
+    visual.simulate_click(all_hosts_row.center(), Default::default());
+    refresh_and_render(&mut visual);
+    assert!(visual.debug_bounds("COMPUTER_PICKER_PANEL").is_none());
+    window
+        .read_with(&visual, |root, _| assert!(root.all_hosts_mode))
+        .unwrap();
+
+    // 2. Open remote Mac-Studio tab inside All Hosts -> footer stays calm, Viewing moves to
+    //    Mac-Studio, and choosing Projects / Active / ⌘. ALWAYS returns cleanly to This Mac.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_remote_tab_from_all_hosts(
+                "mac-studio",
+                "mstab-1".into(),
+                "ms-1".into(),
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    assert_eq!(
+        recorded_fill("SIDEBAR_HOST_BUTTON"),
+        untinted_host_btn,
+        "footer host button stays calm and untinted in All Hosts on remote pane"
+    );
+    assert!(visual
+        .debug_bounds("PANE_TITLE:Mac-Studio · Studio Build")
+        .is_some());
+
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let remote_row = visual.debug_bounds("COMPUTER_PICKER_REMOTE_ROW").unwrap();
+    let viewing_tag = visual.debug_bounds("COMPUTER_PICKER_VIEWING_TAG").unwrap();
+    assert!(
+        remote_row.contains(&viewing_tag.center()),
+        "Viewing pill must move to focused remote host in All Hosts"
+    );
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    // Top switcher -> Projects from All Hosts with remote pane focused returns to This Mac.
+    let switcher_btn = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    visual.simulate_click(switcher_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let projects_opt = visual
+        .debug_bounds("SIDEBAR_SWITCHER_VIEW:projects")
+        .unwrap();
+    visual.simulate_click(projects_opt.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert!(
+                root.remote_client.is_local(),
+                "picking Projects in All Hosts while viewing a remote pane must return to This Mac"
+            );
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Projects)
+            );
+        })
+        .unwrap();
+
+    // ⌘. cycles Projects -> Active -> All Hosts locally.
+    for expected in [PresetKind::Active, PresetKind::AllHosts] {
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
+            })
+            .unwrap();
+        refresh_and_render(&mut visual);
+        window
+            .read_with(&visual, |root, cx| {
+                assert!(root.remote_client.is_local());
+                assert_eq!(
+                    root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                    SidebarSelection::View(expected)
+                );
+                assert_eq!(root.all_hosts_mode, expected == PresetKind::AllHosts);
+            })
+            .unwrap();
+    }
+
+    // Active from All Hosts while viewing remote pane also returns cleanly to This Mac.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_remote_tab_from_all_hosts(
+                "mac-studio",
+                "mstab-1".into(),
+                "ms-1".into(),
+                window,
+                cx,
+            );
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Active), window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Active)
+            );
+            assert_eq!(
+                root.settings(cx).sidebar.last_single_host_view,
+                Some(PresetKind::Active)
+            );
+        })
+        .unwrap();
+
+    // 3. Re-enter All Hosts, open Mac-Studio tab, then click Mac-Studio in bottom popup ->
+    //    window-scoped exit to single-host Remote connect (does NOT overwrite local
+    //    settings.sidebar.current!), keeps Mac-Studio tab open, tints footer button, and
+    //    omits All Hosts from top-left switcher and ⌘. cycle.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::AllHosts), window, cx);
+            root.open_remote_tab_from_all_hosts(
+                "mac-studio",
+                "mstab-1".into(),
+                "ms-1".into(),
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let remote_row = visual.debug_bounds("COMPUTER_PICKER_REMOTE_ROW").unwrap();
+    visual.simulate_click(remote_row.center(), Default::default());
+    refresh_and_render(&mut visual);
+
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert_eq!(root.remote_client.computer_id(), Some("mac-studio"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "mstab-1"
+            ));
+            assert_eq!(
+                root.settings(cx).sidebar.current,
+                SidebarSelection::View(PresetKind::AllHosts),
+                "entering single-host remote connect from All Hosts must stay window-scoped without mutating local settings.sidebar.current"
+            );
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Projects)
+            );
+        })
+        .unwrap();
+    assert!(
+        visual.debug_bounds("PANE_TITLE:Studio Build").is_some(),
+        "exiting All Hosts into single-host remote connect must remove the host prefix"
+    );
+    assert_ne!(
+        recorded_fill("SIDEBAR_HOST_BUTTON"),
+        untinted_host_btn,
+        "footer host button must tint in single-host remote connect"
+    );
+
+    // Top-left switcher in single-host remote connect omits All Hosts; ⌘. cycles Projects <-> Active.
+    let switcher_btn = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    visual.simulate_click(switcher_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    assert!(visual
+        .debug_bounds("SIDEBAR_SWITCHER_VIEW:projects")
+        .is_some());
+    assert!(visual
+        .debug_bounds("SIDEBAR_SWITCHER_VIEW:active")
+        .is_some());
+    assert!(
+        visual
+            .debug_bounds("SIDEBAR_SWITCHER_VIEW:all-hosts")
+            .is_none(),
+        "single-host remote switcher must omit All Hosts"
+    );
+    visual.simulate_click(switcher_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            // Direct select_sidebar_view(AllHosts) is also guarded in single-host remote mode.
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::AllHosts), window, cx);
+            assert!(!root.all_hosts_mode);
+            root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Active)
+            );
+            root.switch_sidebar_view(&crate::SwitchSidebarView, window, cx);
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Projects)
+            );
+            assert!(!root.all_hosts_mode);
+        })
+        .unwrap();
+
+    // Even if both single-host views are disabled locally while AllHosts is sole enabled view,
+    // single-host remote switcher is never empty and still offers a single-host fallback.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .set_enabled_for(PresetKind::Projects, false, true);
+                settings
+                    .sidebar
+                    .set_enabled_for(PresetKind::Active, false, true);
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    let switcher_btn = visual.debug_bounds("SIDEBAR_VIEW_SWITCHER").unwrap();
+    visual.simulate_click(switcher_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    assert!(
+        visual
+            .debug_bounds("SIDEBAR_SWITCHER_VIEW:projects")
+            .is_some(),
+        "remote switcher must offer fallback Projects even when only All Hosts is enabled locally"
+    );
+    assert!(visual
+        .debug_bounds("SIDEBAR_SWITCHER_VIEW:all-hosts")
+        .is_none());
+    visual.simulate_click(switcher_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .set_enabled_for(PresetKind::Projects, true, true);
+                settings
+                    .sidebar
+                    .set_enabled_for(PresetKind::Active, true, true);
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+
+    // Same-peer round trip with a remote team selection (Roles) active:
+    // Remote connect (Active -> Roles) -> All Hosts -> choose same remote peer must restore
+    // the remote host's enabled last session view (Active), NOT land on Roles, without mutating
+    // local settings.sidebar.current.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Active), window, cx);
+            root.select_sidebar_view(SidebarSelection::Roles, window, cx);
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::Roles
+            );
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.all_hosts_mode);
+            assert_eq!(root.remote_client.computer_id(), Some("mac-studio"));
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::AllHosts)
+            );
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_computer(mac_studio.clone(), false, window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert_eq!(root.remote_client.computer_id(), Some("mac-studio"));
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Active),
+                "focusing the same remote peer from All Hosts must restore its single-host session view instead of Roles/Crews"
+            );
+            assert_eq!(
+                root.settings(cx).sidebar.current,
+                SidebarSelection::View(PresetKind::AllHosts),
+                "restoring the remote single-host view must not overwrite local settings.sidebar.current"
+            );
+            assert_eq!(
+                root.settings(cx)
+                    .remote_sidebars
+                    .get("mac-studio")
+                    .map(|saved| saved.current),
+                Some(SidebarSelection::Roles),
+                "window-local session-view restoration must not overwrite persisted remote_sidebars"
+            );
+        })
+        .unwrap();
+
+    // 4. 1-click return from Remote connect -> All Hosts via bottom popup keeps open remote tab
+    //    live, restores host prefix, and untints the footer button.
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let all_hosts_row = visual
+        .debug_bounds("COMPUTER_PICKER_ALL_HOSTS_ROW")
+        .unwrap();
+    let remote_row = visual.debug_bounds("COMPUTER_PICKER_REMOTE_ROW").unwrap();
+    assert!(remote_row.contains(
+        &visual
+            .debug_bounds("COMPUTER_PICKER_CHECK")
+            .unwrap()
+            .center()
+    ));
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "COMPUTER_PICKER_SELF_TILE",
+        Some(theme::raised()),
+    );
+    crate::theme_snapshot::assert_fill_color(
+        &mut visual,
+        "COMPUTER_PICKER_ACTIVE_REMOTE_TILE",
+        Some(theme::with_alpha(theme::accent(), 0.14)),
+    );
+    assert!(visual.debug_bounds("COMPUTER_PICKER_VIEWING_TAG").is_none());
+
+    visual.simulate_click(all_hosts_row.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.all_hosts_mode);
+            assert_eq!(root.remote_client.computer_id(), Some("mac-studio"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "mstab-1"
+            ));
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::AllHosts)
+            );
+        })
+        .unwrap();
+    assert!(visual
+        .debug_bounds("PANE_TITLE:Mac-Studio · Studio Build")
+        .is_some());
+    assert_eq!(recorded_fill("SIDEBAR_HOST_BUTTON"), untinted_host_btn);
+
+    // Same zero-loss 1-click return for an open remote mission.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_remote_mission_from_all_hosts("mac-studio", "mm-1".into(), window, cx);
+            root.choose_computer(mac_studio.clone(), false, window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Mission(id)) if id == "mm-1"
+            ));
+            assert_eq!(
+                root.remote_client
+                    .mission_workspace_entity()
+                    .unwrap()
+                    .read(cx)
+                    .remote_host_prefix_for_test(),
+                None
+            );
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.all_hosts_mode);
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Mission(id)) if id == "mm-1"
+            ));
+            assert_eq!(
+                root.remote_client
+                    .mission_workspace_entity()
+                    .unwrap()
+                    .read(cx)
+                    .remote_host_prefix_for_test(),
+                Some("Mac-Studio")
+            );
+        })
+        .unwrap();
+
+    // 5. From Remote connect (while local settings.sidebar.current == AllHosts and
+    //    last_single_host_view == Active), clicking This Mac lands cleanly on Active locally.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_computer(mac_studio.clone(), false, window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert_eq!(
+                root.settings(cx).sidebar.current,
+                SidebarSelection::View(PresetKind::AllHosts)
+            );
+        })
+        .unwrap();
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let this_row = visual.debug_bounds("COMPUTER_PICKER_ROW").unwrap();
+    visual.simulate_click(this_row.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Active)
+            );
+        })
+        .unwrap();
+
+    // And return_to_this_computer directly from Remote connect when local current == AllHosts
+    // also lands on a valid local single-host view instead of leaving a broken AllHosts state.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::AllHosts), window, cx);
+            root.choose_computer(mac_studio.clone(), false, window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.return_to_this_computer(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert_eq!(
+                root.front_page_sidebar().read(cx).sidebar_selection(cx),
+                SidebarSelection::View(PresetKind::Active)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn all_hosts_bottom_popup_chrome_live_peer_status_latency_repaint_attention_and_gating() {
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+    let _ = seed_local_workspace(&store, &mut cx);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let mac_studio = make_computer(
+        "mac-studio",
+        "Mac-Studio",
+        "macos",
+        true,
+        true,
+        Some("192.168.1.30:4800"),
+        Some("relay-studio"),
+    );
+    let mut win_pc = make_computer(
+        "win-pc",
+        "Win-PC",
+        "windows",
+        true,
+        true,
+        None,
+        Some("relay-win"),
+    );
+    win_pc.tailscale_endpoint = Some(DirectEndpoint {
+        address: "100.64.0.9".into(),
+        port: 4800,
+    });
+    let linux_offline = make_computer(
+        "linux-dev",
+        "Linux-Dev",
+        "linux",
+        true,
+        false,
+        None,
+        Some("relay-linux"),
+    );
+    let phone = make_computer(
+        "iphone-1",
+        "Jason's iPhone",
+        "ios",
+        true,
+        true,
+        None,
+        Some("relay-phone"),
+    );
+
+    let mut studio_ov = empty_overview();
+    studio_ov.sessions.insert(
+        "ms-1".into(),
+        make_remote_session("Studio Task", SessionKind::Chat, Status::Working, None),
+    );
+    studio_ov.tabs.push(make_remote_tab(
+        "mstab-1",
+        "Studio Task",
+        "ms-1",
+        None,
+        false,
+    ));
+
+    let mut win_ov = empty_overview();
+    win_ov.sessions.insert(
+        "ws-attn".into(),
+        make_remote_session("Win Approval", SessionKind::Chat, Status::NeedsYou, None),
+    );
+    win_ov.tabs.push(make_remote_tab(
+        "wtab-attn",
+        "Win Approval",
+        "ws-attn",
+        None,
+        false,
+    ));
+
+    fake.set_computers(vec![
+        self_comp.clone(),
+        mac_studio.clone(),
+        win_pc.clone(),
+        linux_offline.clone(),
+    ]);
+    fake.set_per_computer_overview("mac-studio", studio_ov.clone());
+    fake.set_per_computer_overview("win-pc", win_ov.clone());
+    fake.set_computer_offline("linux-dev");
+    clients.update(&mut cx, |c, cx| c.refresh(cx));
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-popup-chrome");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    wait_for_computers(
+        &mut visual,
+        &clients,
+        &["self", "mac-studio", "win-pc", "linux-dev"],
+    );
+    clients.update(&mut visual, |c, cx| {
+        c.connections
+            .insert("mac-studio".into(), Connection::Connected);
+        c.connections.insert("win-pc".into(), Connection::Connected);
+        c.overviews.insert("mac-studio".into(), studio_ov);
+        c.overviews.insert("win-pc".into(), win_ov);
+        cx.notify();
+    });
+    refresh_and_render(&mut visual);
+
+    // 1. Disabling All Hosts in Settings -> Left sidebar omits the All Hosts row in both the
+    //    bottom popup and ⌘⇧H.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .set_enabled_for(PresetKind::AllHosts, false, true)
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    assert!(
+        visual
+            .debug_bounds("COMPUTER_PICKER_ALL_HOSTS_ROW")
+            .is_none(),
+        "All Hosts row must be omitted when All Hosts is disabled in Settings"
+    );
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.palette_shell_context(cx).switch_all_hosts.is_none());
+        })
+        .unwrap();
+
+    // Re-enable All Hosts, enter All Hosts, and focus mac-studio.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .set_enabled_for(PresetKind::AllHosts, true, true)
+            },
+            false,
+            cx,
+        );
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::AllHosts), window, cx);
+            root.open_remote_tab_from_all_hosts(
+                "mac-studio",
+                "mstab-1".into(),
+                "ms-1".into(),
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    wait_until(&mut visual, "All Hosts follows mac-studio & win-pc", |v| {
+        window
+            .read_with(v, |root, _| {
+                root.all_hosts_follows.contains_key("mac-studio")
+                    && root.all_hosts_follows.contains_key("win-pc")
+            })
+            .unwrap()
+    });
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "mac-studio", "route": "lan", "ms": 3}),
+    );
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "win-pc", "route": "tailscale", "ms": 24}),
+    );
+    wait_until(&mut visual, "both followed peers receive latency", |v| {
+        clients.read_with(v, |c, _| {
+            c.latency("mac-studio") == Some(3) && c.latency("win-pc") == Some(24)
+        })
+    });
+    refresh_and_render(&mut visual);
+
+    // 2. Attention dot suppressed on footer button & popup rows under HostScope::AllConnected;
+    //    live bars/latency/route and Open-in-window/··· retained on BOTH focused & non-focused peers.
+    assert!(
+        visual.debug_bounds("HOST_BUTTON_ATTENTION").is_none(),
+        "HOST_BUTTON_ATTENTION must be suppressed for peers already included in All Hosts"
+    );
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+
+    assert!(
+        visual.debug_bounds("COMPUTER_ROW_ATTENTION").is_none(),
+        "COMPUTER_ROW_ATTENTION must be suppressed for peers already included in All Hosts"
+    );
+    assert!(
+        visual
+            .debug_bounds("COMPUTER_PICKER_OPEN_WINDOW:mac-studio")
+            .is_some(),
+        "focused remote peer in All Hosts must retain Open in another window"
+    );
+    assert!(
+        visual
+            .debug_bounds("COMPUTER_PICKER_MENU:mac-studio")
+            .is_some(),
+        "focused remote peer in All Hosts must retain ··· menu"
+    );
+    assert!(
+        visual
+            .debug_bounds("COMPUTER_PICKER_LATENCY_BARS:mac-studio")
+            .is_some(),
+        "focused remote peer in All Hosts must render live latency bars"
+    );
+    assert!(
+        visual
+            .debug_bounds("COMPUTER_PICKER_LATENCY_BARS:win-pc")
+            .is_some(),
+        "non-focused followed peer in All Hosts must also render live latency bars"
+    );
+    window
+        .read_with(&visual, |root, cx| {
+            let ctx = root.palette_shell_context(cx);
+            assert_eq!(ctx.shown_computer, "All Hosts");
+            assert_eq!(
+                ctx.switch_all_hosts,
+                Some(SwitchAllHostsEntry {
+                    active: true,
+                    online_count: 3,
+                })
+            );
+            let studio = ctx
+                .switch_computer_entries
+                .iter()
+                .find(|entry| entry.computer.id == "mac-studio")
+                .unwrap();
+            assert!(!studio.current);
+            assert!(studio.viewing);
+            assert!(studio.detail.contains("3 ms"), "got {}", studio.detail);
+            let win = ctx
+                .switch_computer_entries
+                .iter()
+                .find(|entry| entry.computer.id == "win-pc")
+                .unwrap();
+            assert!(!win.current);
+            assert!(!win.viewing);
+            assert!(!win.attention);
+            assert!(win.detail.contains("24 ms"), "got {}", win.detail);
+        })
+        .unwrap();
+
+    // 3. Emitting a same-quality latency update on non-focused followed peer while popup is open
+    //    notifies NativeRoot and repaints the popup WITHOUT a forced window.refresh().
+    let root_notifies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let root_notifies_obs = root_notifies.clone();
+    let _root_obs = window
+        .update(&mut visual, |_, _, cx| {
+            let root_entity = cx.entity();
+            cx.observe(&root_entity, move |_, _, _| {
+                root_notifies_obs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        })
+        .unwrap();
+    root_notifies.store(0, std::sync::atomic::Ordering::SeqCst);
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "win-pc", "route": "tailscale", "ms": 48}),
+    );
+    wait_until(
+        &mut visual,
+        "win-pc same-quality latency notifies open popup",
+        |v| {
+            clients.read_with(v, |c, _| {
+                c.latency("win-pc") == Some(48) && c.link_quality("win-pc") == LinkQuality::Good
+            }) && root_notifies.load(std::sync::atomic::Ordering::SeqCst) > 0
+        },
+    );
+    assert!(
+        visual.debug_bounds("COMPUTER_PICKER_PANEL").is_some(),
+        "popup must stay open on same-quality latency update"
+    );
+    window
+        .read_with(&visual, |root, cx| {
+            let ctx = root.palette_shell_context(cx);
+            let win = ctx
+                .switch_computer_entries
+                .iter()
+                .find(|entry| entry.computer.id == "win-pc")
+                .unwrap();
+            assert!(win.detail.contains("48 ms"), "got {}", win.detail);
+        })
+        .unwrap();
+
+    // And a quality-changing latency update (Slow) also notifies and repaints the open popup.
+    root_notifies.store(0, std::sync::atomic::Ordering::SeqCst);
+    fake.emit(
+        "remote/latency",
+        serde_json::json!({"computer": "win-pc", "route": "tailscale", "ms": 260}),
+    );
+    wait_until(&mut visual, "win-pc latency updated to 260 ms", |v| {
+        clients.read_with(v, |c, _| {
+            c.latency("win-pc") == Some(260) && c.link_quality("win-pc") == LinkQuality::Slow
+        }) && root_notifies.load(std::sync::atomic::Ordering::SeqCst) > 0
+    });
+    assert!(
+        visual.debug_bounds("COMPUTER_PICKER_PANEL").is_some(),
+        "popup must stay open and repaint on latency updates"
+    );
+    assert!(visual
+        .debug_bounds("COMPUTER_PICKER_LATENCY_BARS:win-pc")
+        .is_some());
+    window
+        .read_with(&visual, |root, cx| {
+            let ctx = root.palette_shell_context(cx);
+            let win = ctx
+                .switch_computer_entries
+                .iter()
+                .find(|entry| entry.computer.id == "win-pc")
+                .unwrap();
+            assert!(win.detail.contains("260 ms"), "got {}", win.detail);
+        })
+        .unwrap();
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    // 4. Excluding win-pc via HostScope::Specific restores HOST_BUTTON_ATTENTION and
+    //    COMPUTER_ROW_ATTENTION for that excluded reachable peer, updates online count to 2,
+    //    AND retains live latency/bars because ClientState::attention_follows still follows it.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .view_mut(PresetKind::AllHosts)
+                    .unwrap()
+                    .hosts = HostScope::Specific(vec!["mac-studio".into()]);
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    assert!(
+        visual.debug_bounds("HOST_BUTTON_ATTENTION").is_some(),
+        "excluded reachable peer with attention must show HOST_BUTTON_ATTENTION in All Hosts"
+    );
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    assert!(
+        visual.debug_bounds("COMPUTER_ROW_ATTENTION").is_some(),
+        "excluded reachable peer with attention must show COMPUTER_ROW_ATTENTION in All Hosts popup"
+    );
+    assert!(
+        visual
+            .debug_bounds("COMPUTER_PICKER_LATENCY_BARS:win-pc")
+            .is_some(),
+        "excluded peer actively followed via attention_follows must retain live latency bars alongside its attention dot"
+    );
+    window
+        .read_with(&visual, |root, cx| {
+            let ctx = root.palette_shell_context(cx);
+            assert_eq!(
+                ctx.switch_all_hosts,
+                Some(SwitchAllHostsEntry {
+                    active: true,
+                    online_count: 2,
+                })
+            );
+            let win = ctx
+                .switch_computer_entries
+                .iter()
+                .find(|entry| entry.computer.id == "win-pc")
+                .unwrap();
+            assert!(win.attention);
+            assert!(
+                win.detail.contains("260 ms"),
+                "excluded followed peer must retain live latency text, got {}",
+                win.detail
+            );
+        })
+        .unwrap();
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    // 5. With 0 paired desktop computers (only self + paired iOS phone), All Hosts row is omitted
+    //    from both bottom popup and ⌘⇧H.
+    fake.set_computers(vec![self_comp, phone]);
+    clients.update(&mut visual, |c, cx| c.refresh(cx));
+    wait_for_computers(&mut visual, &clients, &["self", "iphone-1"]);
+    refresh_and_render(&mut visual);
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    refresh_and_render(&mut visual);
+    assert!(
+        visual
+            .debug_bounds("COMPUTER_PICKER_ALL_HOSTS_ROW")
+            .is_none(),
+        "All Hosts row must be omitted when 0 paired desktop computers exist"
+    );
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.palette_shell_context(cx).switch_all_hosts.is_none());
+        })
+        .unwrap();
 }

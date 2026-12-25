@@ -522,7 +522,11 @@ impl RemoteClient {
             .filter(|remote| remote.computer.id == computer.id)
         {
             remote.computer = computer.clone();
+            let picker_had_focus = self.ui.picker_focus.contains_focused(window, cx);
             self.ui.picker_open = false;
+            if picker_had_focus || window.focused(cx).is_none() {
+                self.root_focus.focus(window, cx);
+            }
             if computer.is_turned_off() {
                 remote.connection = Connection::TurnedOff;
                 remote._follow = None;
