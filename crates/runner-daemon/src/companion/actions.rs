@@ -268,6 +268,40 @@ fn nodes(core: &AppCore, order: &[ActionTarget]) -> Result<Vec<String>> {
 fn session_result(session: p::SpawnedSession) -> Value {
     json!({"session":session.id})
 }
+fn session_placement_result(
+    session: p::SpawnedSession,
+    placement: ops::session::pane_io::TabPlacement,
+) -> Value {
+    json!({
+        "session": session.id,
+        "tabId": placement.tab_id,
+        "paneId": placement.pane_id,
+    })
+}
+fn finish_direct_launch_with_optional_tab(
+    core: &AppCore,
+    session: p::SpawnedSession,
+    create_tab: bool,
+) -> Value {
+    if !create_tab {
+        return session_result(session);
+    }
+    match ops::session::pane_io::ensure_single_pane_tab_for_direct_session(core, &session.id) {
+        Ok(placement) => session_placement_result(session, placement),
+        Err(error) => {
+            log::warn!(
+                "companion createTab placement failed after launching session {}: {error}",
+                session.id
+            );
+            json!({
+                "session": session.id,
+                "tabId": Value::Null,
+                "paneId": Value::Null,
+                "placementError": true,
+            })
+        }
+    }
+}
 fn mission_changed(core: &AppCore, id: Option<&str>) {
     match id {
         Some(id) => core
@@ -712,12 +746,20 @@ impl DaemonCore {
                 project,
                 cwd,
                 worktree,
+                initial_prompt,
+                create_tab,
                 cols,
                 rows,
                 ..
             } => {
                 if let Some(ref spec) = worktree {
                     validate_worktree_spec(spec)?;
+                }
+                if initial_prompt
+                    .as_deref()
+                    .is_some_and(|prompt| prompt.trim().is_empty())
+                {
+                    return Err(bad_request());
                 }
                 let cwd = start_cwd(
                     core,
@@ -748,17 +790,21 @@ impl DaemonCore {
                         worktree,
                         cols: Some(cols),
                         rows: Some(rows),
+                        initial_prompt,
                         ..Default::default()
                     },
                 )
                 .map(|out| out.session)
                 .map_err(launch_failed)?;
-                Ok(session_result(session))
+                Ok(finish_direct_launch_with_optional_tab(
+                    core, session, create_tab,
+                ))
             }
             StartShell {
                 project,
                 cwd,
                 worktree,
+                create_tab,
                 cols,
                 rows,
                 ..
@@ -767,7 +813,7 @@ impl DaemonCore {
                     validate_worktree_spec(spec)?;
                 }
                 let cwd = start_cwd(core, project.as_deref(), None, cwd, worktree.is_some())?;
-                ops::session::session_start_shell_in(
+                let session = ops::session::session_start_shell_in(
                     core,
                     p::ProjectScope::or_root(project),
                     cwd,
@@ -775,8 +821,10 @@ impl DaemonCore {
                     Some(rows),
                     worktree,
                 )
-                .map(session_result)
-                .map_err(launch_failed)
+                .map_err(launch_failed)?;
+                Ok(finish_direct_launch_with_optional_tab(
+                    core, session, create_tab,
+                ))
             }
             Stop { session, .. } => ops::session::session_stop(core, &session)
                 .map(|_| Value::Null)
@@ -814,12 +862,18 @@ impl DaemonCore {
             Fork {
                 session,
                 title,
+                create_tab,
                 cols,
                 rows,
                 ..
-            } => ops::session::session_fork(core, &session, title, Some(cols), Some(rows))
-                .map(session_result)
-                .map_err(launch_failed),
+            } => {
+                let session =
+                    ops::session::session_fork(core, &session, title, Some(cols), Some(rows))
+                        .map_err(launch_failed)?;
+                Ok(finish_direct_launch_with_optional_tab(
+                    core, session, create_tab,
+                ))
+            }
             Rename { target, name, .. } => {
                 match target.kind {
                     ActionKind::Session => {
@@ -3212,11 +3266,13 @@ mod tests {
                 std::sync::mpsc::Sender<crate::session::runtime::RuntimeOutput>,
             >,
         >,
+        spawns: std::sync::Mutex<Vec<crate::session::runtime::SpawnSpec>>,
     }
     impl MockWorktreeRuntime {
         fn new() -> Self {
             Self {
                 senders: std::sync::Mutex::new(std::collections::HashMap::new()),
+                spawns: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -3229,14 +3285,13 @@ mod tests {
             crate::session::runtime::OutputStream,
         )> {
             let (tx, rx) = std::sync::mpsc::channel();
-            self.senders
-                .lock()
-                .unwrap()
-                .insert(spec.session_id.clone(), tx);
+            let session_id = spec.session_id.clone();
+            self.senders.lock().unwrap().insert(session_id.clone(), tx);
+            self.spawns.lock().unwrap().push(spec);
             Ok((
                 crate::session::runtime::RuntimeSession {
                     runtime: "fake".into(),
-                    session_id: spec.session_id,
+                    session_id,
                 },
                 crate::session::runtime::OutputStream::new(rx, Default::default()),
             ))
@@ -3764,6 +3819,8 @@ mod tests {
                     branch: "feat/in-a".into(),
                     base: Some("main".into()),
                 }),
+                initial_prompt: None,
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })
@@ -3789,6 +3846,7 @@ mod tests {
                     branch: "feat/shell-wt".into(),
                     base: None,
                 }),
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })
@@ -3858,6 +3916,8 @@ mod tests {
                     branch: "feat/in-a".into(),
                     base: Some("main".into()),
                 }),
+                initial_prompt: None,
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })
@@ -3892,6 +3952,8 @@ mod tests {
                     branch: "bad..name".into(),
                     base: None,
                 }),
+                initial_prompt: None,
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })
@@ -3910,6 +3972,7 @@ mod tests {
                     branch: "feat/plain".into(),
                     base: None,
                 }),
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })
@@ -4178,6 +4241,7 @@ mod tests {
                 project: None,
                 cwd: Some(repo.to_string_lossy().into_owned()),
                 worktree: None,
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })
@@ -5350,5 +5414,429 @@ mod tests {
         assert_eq!(added["handle"], "worker");
         assert!(added["session"].as_str().is_some_and(|s| !s.is_empty()));
         wait_spawns(&mission_id);
+    }
+
+    #[test]
+    fn remote_session_start_prompt_create_tab_concurrent_repair_fast_exit_and_desktop_compat_1807()
+    {
+        for feature in [
+            START_CHAT_PROMPT_FEATURE,
+            CREATE_TAB_FEATURE,
+            ARCHIVE_WITH_MISSIONS_FEATURE,
+        ] {
+            assert!(
+                crate::companion::FEATURES.contains(&feature),
+                "FEATURES must advertise {feature}"
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let proj_dir = temp.path().join("project");
+        let recents_dir = temp.path().join("recents");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&recents_dir).unwrap();
+
+        let runtime = std::sync::Arc::new(MockWorktreeRuntime::new());
+        let mut core = crate::test_support::test_core_in(data_dir);
+        core.usage = std::sync::Arc::new(crate::usage::UsageService::without_fetch());
+        core.sessions = crate::session::SessionManager::new(
+            std::sync::Arc::clone(&core.runtime_shell_env),
+            std::sync::Arc::clone(&core.runtime_discovery),
+            runtime.clone(),
+        );
+        let core = std::sync::Arc::new(core);
+        let project = ops::project::project_create_checked(
+            &core,
+            "Alpha".into(),
+            Some(proj_dir.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        {
+            let conn = core.db.get().unwrap();
+            let now = chrono::Utc::now();
+            repo::role::insert(
+                &conn,
+                &repo::role::RoleRow {
+                    id: "r-claude".into(),
+                    handle: "coder".into(),
+                    display_name: "Coder".into(),
+                    runtime: "claude-code".into(),
+                    command: "claude".into(),
+                    args_json: None,
+                    working_dir: None,
+                    system_prompt: Some("Role persona".into()),
+                    env_json: None,
+                    model: Some("sonnet".into()),
+                    effort: Some("high".into()),
+                    codex_speed: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .unwrap();
+        }
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
+
+        // 1. Blank initialPrompt is rejected with BadRequest and spawns zero sessions.
+        let blank_err = daemon
+            .action(ActionRequest::StartChat {
+                id: 1,
+                role: Some("r-claude".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: Some(project.id.clone()),
+                cwd: None,
+                worktree: None,
+                initial_prompt: Some("   \n\t  ".into()),
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap_err();
+        assert_eq!(blank_err.0, ErrorCode::BadRequest);
+        assert!(runtime.spawns.lock().unwrap().is_empty());
+
+        // 2. StartChat with initialPrompt + createTab delivers first turn once and creates
+        //    exactly one single-pane tab under the project with one chat/layout-changed notice.
+        let mut events = core.events.subscribe();
+        let prompt_text = "UNIQUE-FIRST-TURN-1807";
+        let started = daemon
+            .action(ActionRequest::StartChat {
+                id: 2,
+                role: Some("r-claude".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: Some(project.id.clone()),
+                cwd: None,
+                worktree: None,
+                initial_prompt: Some(prompt_text.into()),
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        let chat_id = started["session"].as_str().unwrap().to_owned();
+        let tab_id = started["tabId"].as_str().unwrap().to_owned();
+        let pane_id = started["paneId"].as_str().unwrap().to_owned();
+        assert!(!tab_id.is_empty());
+        assert!(!pane_id.is_empty());
+
+        let spawns = runtime.spawns.lock().unwrap().clone();
+        assert_eq!(spawns.len(), 1);
+        let prompt_occurrences: usize = spawns[0]
+            .args
+            .iter()
+            .filter(|arg| arg.contains(prompt_text))
+            .count();
+        assert_eq!(
+            prompt_occurrences, 1,
+            "initial_prompt must be delivered exactly once: {:?}",
+            spawns[0].args
+        );
+        let mut layout_notices = 0usize;
+        while let Ok(ev) = events.try_recv() {
+            if ev.name == "chat/layout-changed" {
+                layout_notices += 1;
+            }
+        }
+        assert_eq!(
+            layout_notices, 1,
+            "new tab placement emits one layout notice"
+        );
+        {
+            let conn = core.db.get().unwrap();
+            let tab = repo::node::get(&conn, &tab_id).unwrap().unwrap();
+            assert_eq!(tab.node_type, repo::node::NodeType::Tab);
+            assert_eq!(
+                repo::node::effective_project(&conn, tab.parent_id.as_deref()).unwrap(),
+                Some(project.id.clone())
+            );
+            assert_eq!(repo::node::session_ids(&tab), vec![chat_id.clone()]);
+        }
+
+        // 3. Concurrent placement repair: if a tab already covers the session before placement
+        //    runs, ensure_single_pane_tab_for_direct_session reuses it and emits no extra layout notice.
+        let mut events_repair = core.events.subscribe();
+        let reused =
+            ops::session::pane_io::ensure_single_pane_tab_for_direct_session(&core, &chat_id)
+                .unwrap();
+        assert_eq!(reused.tab_id.as_deref(), Some(tab_id.as_str()));
+        assert_eq!(reused.pane_id.as_deref(), Some(pane_id.as_str()));
+        let mut extra_notices = 0usize;
+        while let Ok(ev) = events_repair.try_recv() {
+            if ev.name == "chat/layout-changed" {
+                extra_notices += 1;
+            }
+        }
+        assert_eq!(
+            extra_notices, 0,
+            "reusing existing placement must emit zero chat/layout-changed events"
+        );
+
+        // 4. Desktop StartChat (createTab: false) creates NO tab and returns only {"session": ...},
+        //    preserving split-pane Layout placement.
+        let mut events_desktop = core.events.subscribe();
+        let desktop_chat = daemon
+            .action(ActionRequest::StartChat {
+                id: 3,
+                role: Some("r-claude".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: Some(project.id.clone()),
+                cwd: None,
+                worktree: None,
+                initial_prompt: None,
+                create_tab: false,
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let desktop_chat_id = desktop_chat["session"].as_str().unwrap().to_owned();
+        assert!(desktop_chat.get("tabId").is_none());
+        assert!(desktop_chat.get("paneId").is_none());
+        {
+            let conn = core.db.get().unwrap();
+            assert!(repo::node::find_for_session(&conn, &desktop_chat_id)
+                .unwrap()
+                .is_none());
+        }
+        while let Ok(ev) = events_desktop.try_recv() {
+            assert_ne!(ev.name, "chat/layout-changed");
+        }
+        // Desktop can still place it into a split tab via Layout.
+        daemon
+            .action(ActionRequest::Layout {
+                id: 4,
+                target: ActionTarget {
+                    kind: ActionKind::Tab,
+                    id: tab_id.clone(),
+                },
+                project: Some(project.id.clone()),
+                name: String::new(),
+                panes: ActionPane::Split {
+                    id: "split-1".into(),
+                    split: SplitDirection::Row,
+                    sizes: [50., 50.],
+                    a: Box::new(ActionPane::Leaf {
+                        id: pane_id.clone(),
+                        session: Some(chat_id.clone()),
+                    }),
+                    b: Box::new(ActionPane::Leaf {
+                        id: "pane-2".into(),
+                        session: Some(desktop_chat_id.clone()),
+                    }),
+                },
+                shells: vec![],
+            })
+            .unwrap();
+
+        // 5. StartShell with createTab: true creates one single-pane tab in Recents when project is None,
+        //    while createTab: false creates NO tab (preserving drawer launches).
+        let shell_cli = daemon
+            .action(ActionRequest::StartShell {
+                id: 5,
+                project: None,
+                cwd: Some(recents_dir.to_string_lossy().into_owned()),
+                worktree: None,
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        let shell_cli_id = shell_cli["session"].as_str().unwrap().to_owned();
+        let shell_tab_id = shell_cli["tabId"].as_str().unwrap().to_owned();
+        assert!(shell_cli["paneId"].as_str().is_some());
+        {
+            let conn = core.db.get().unwrap();
+            let tab = repo::node::get(&conn, &shell_tab_id).unwrap().unwrap();
+            assert_eq!(tab.parent_id, None, "directory-only shell files in Recents");
+            assert_eq!(repo::node::session_ids(&tab), vec![shell_cli_id.clone()]);
+        }
+
+        let drawer_shell = daemon
+            .action(ActionRequest::StartShell {
+                id: 6,
+                project: Some(project.id.clone()),
+                cwd: None,
+                worktree: None,
+                create_tab: false,
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let drawer_shell_id = drawer_shell["session"].as_str().unwrap().to_owned();
+        assert!(drawer_shell.get("tabId").is_none());
+        assert!(drawer_shell.get("paneId").is_none());
+        {
+            let conn = core.db.get().unwrap();
+            assert!(repo::node::find_for_session(&conn, &drawer_shell_id)
+                .unwrap()
+                .is_none());
+        }
+
+        // 6. Fast shell exit before placement runs leaves NO ghost tab and returns null placement.
+        let mut events_fast = core.events.subscribe();
+        let fast_placement =
+            ops::session::pane_io::ensure_single_pane_tab_for_direct_session_with_hook(
+                &core,
+                &drawer_shell_id,
+                |sid| {
+                    ops::session::session_close(&core, sid).unwrap();
+                },
+            )
+            .unwrap();
+        assert_eq!(fast_placement.tab_id, None);
+        assert_eq!(fast_placement.pane_id, None);
+        {
+            let conn = core.db.get().unwrap();
+            assert!(repo::node::find_for_session(&conn, &drawer_shell_id)
+                .unwrap()
+                .is_none());
+        }
+        // Only session_close emitted layout-changed; placement itself created no ghost tab.
+        let _ = events_fast.try_recv();
+
+        // 7. Fork with createTab: true creates one tab vs createTab: false (desktop) creates none.
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "UPDATE sessions SET agent_session_key = '550e8400-e29b-41d4-a716-446655440000' WHERE id = ?1",
+                rusqlite::params![&chat_id],
+            )
+            .unwrap();
+        }
+        let fork_cli = daemon
+            .action(ActionRequest::Fork {
+                id: 7,
+                session: chat_id.clone(),
+                title: Some("Fork CLI".into()),
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        let fork_cli_id = fork_cli["session"].as_str().unwrap().to_owned();
+        let fork_tab_id = fork_cli["tabId"].as_str().unwrap().to_owned();
+        assert!(fork_cli["paneId"].as_str().is_some());
+        assert_ne!(fork_tab_id, tab_id);
+        {
+            let conn = core.db.get().unwrap();
+            let tab = repo::node::get(&conn, &fork_tab_id).unwrap().unwrap();
+            assert_eq!(
+                repo::node::effective_project(&conn, tab.parent_id.as_deref()).unwrap(),
+                Some(project.id.clone())
+            );
+            assert_eq!(repo::node::session_ids(&tab), vec![fork_cli_id]);
+        }
+
+        let fork_desktop = daemon
+            .action(ActionRequest::Fork {
+                id: 8,
+                session: chat_id.clone(),
+                title: Some("Fork Desktop".into()),
+                create_tab: false,
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let fork_desktop_id = fork_desktop["session"].as_str().unwrap().to_owned();
+        assert!(fork_desktop.get("tabId").is_none());
+        assert!(fork_desktop.get("paneId").is_none());
+        {
+            let conn = core.db.get().unwrap();
+            assert!(repo::node::find_for_session(&conn, &fork_desktop_id)
+                .unwrap()
+                .is_none());
+        }
+
+        // 8. Placement failure AFTER a successful spawn returns a partial receipt carrying the
+        //    created session ID and `placementError: true` (distinct from fast-exit null placement).
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_node_insert_1807 BEFORE INSERT ON nodes \
+                 BEGIN SELECT RAISE(ABORT, 'simulated placement error'); END;",
+            )
+            .unwrap();
+        }
+        let spawns_before_fail = runtime.spawns.lock().unwrap().len();
+        let partial_chat = daemon
+            .action(ActionRequest::StartChat {
+                id: 9,
+                role: None,
+                runtime: Some("claude-code".into()),
+                model: None,
+                effort: None,
+                speed: None,
+                project: Some(project.id.clone()),
+                cwd: None,
+                worktree: None,
+                initial_prompt: Some("KEEP-RECEIPT-ON-PLACEMENT-FAIL".into()),
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        let partial_chat_id = partial_chat["session"].as_str().unwrap().to_owned();
+        assert!(!partial_chat_id.is_empty());
+        assert_eq!(partial_chat["tabId"], Value::Null);
+        assert_eq!(partial_chat["paneId"], Value::Null);
+        assert_eq!(partial_chat["placementError"], true);
+        assert_eq!(runtime.spawns.lock().unwrap().len(), spawns_before_fail + 1);
+
+        let partial_shell = daemon
+            .action(ActionRequest::StartShell {
+                id: 10,
+                project: None,
+                cwd: Some(recents_dir.to_string_lossy().into_owned()),
+                worktree: None,
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        assert!(partial_shell["session"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert_eq!(partial_shell["tabId"], Value::Null);
+        assert_eq!(partial_shell["paneId"], Value::Null);
+        assert_eq!(partial_shell["placementError"], true);
+
+        let partial_fork = daemon
+            .action(ActionRequest::Fork {
+                id: 11,
+                session: chat_id,
+                title: Some("Partial Fork".into()),
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            })
+            .unwrap();
+        assert!(partial_fork["session"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert_eq!(partial_fork["tabId"], Value::Null);
+        assert_eq!(partial_fork["paneId"], Value::Null);
+        assert_eq!(partial_fork["placementError"], true);
+
+        {
+            let conn = core.db.get().unwrap();
+            assert!(repo::session::get_row(&conn, &partial_chat_id)
+                .unwrap()
+                .is_some());
+            assert!(repo::node::find_for_session(&conn, &partial_chat_id)
+                .unwrap()
+                .is_none());
+            conn.execute_batch("DROP TRIGGER fail_node_insert_1807;")
+                .unwrap();
+        }
     }
 }

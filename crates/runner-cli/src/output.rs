@@ -39,12 +39,24 @@ pub enum View {
     Confirmation(&'static str),
 }
 
+#[cfg(test)]
 pub(crate) fn write_output(
     writer: &mut impl std::io::Write,
     response: &ToolResponse,
     json: bool,
     quiet: bool,
     view: View,
+) -> std::io::Result<()> {
+    write_output_for_host(writer, response, json, quiet, view, None)
+}
+
+pub(crate) fn write_output_for_host(
+    writer: &mut impl std::io::Write,
+    response: &ToolResponse,
+    json: bool,
+    quiet: bool,
+    view: View,
+    host_name: Option<&str>,
 ) -> std::io::Result<()> {
     if let Some(lines) = machine_lines(response, json, quiet, view) {
         for line in lines {
@@ -64,7 +76,7 @@ pub(crate) fn write_output(
             return writer.flush();
         }
     }
-    for line in render_default(view, &response.value) {
+    for line in render_default_for_host(view, &response.value, host_name) {
         writeln!(writer, "{line}")?;
     }
     writer.flush()
@@ -137,7 +149,12 @@ fn ids(value: &Value) -> Vec<String> {
     }
 }
 
+#[cfg(test)]
 fn render_default(view: View, value: &Value) -> Vec<String> {
+    render_default_for_host(view, value, None)
+}
+
+fn render_default_for_host(view: View, value: &Value, host_name: Option<&str>) -> Vec<String> {
     match view {
         View::Generic => render_generic(value),
         View::Status => render_status(value),
@@ -166,13 +183,13 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
         View::MissionFeed | View::AllMissionFeed => {
             render_mission_feed(value, view == View::AllMissionFeed)
         }
-        View::SessionList => render_session_list(value),
+        View::SessionList => render_session_list(value, host_name),
         View::SessionCapture => vec![text(value.get("content"))],
         View::SessionWrite => render_session_write(value),
-        View::SessionShow => render_session_show(value),
-        View::SessionArchive => render_session_archive(value),
+        View::SessionShow => render_session_show_for_host(value, host_name),
+        View::SessionArchive => render_session_archive(value, host_name),
         View::RoleChange(action) => vec![format!("{action} {}", cell(value.get("handle")))],
-        View::Confirmation(action) => render_confirmation(action, value),
+        View::Confirmation(action) => render_confirmation(action, value, host_name),
     }
 }
 
@@ -1147,7 +1164,7 @@ fn event_text(event: &Value, all: bool) -> String {
     cell_width(Some(payload), 72)
 }
 
-fn render_session_list(value: &Value) -> Vec<String> {
+fn render_session_list(value: &Value, host_name: Option<&str>) -> Vec<String> {
     let rows = array(value)
         .iter()
         .map(|row| {
@@ -1182,7 +1199,7 @@ fn render_session_list(value: &Value) -> Vec<String> {
             ]
         })
         .collect();
-    table(
+    let table_lines = table(
         &[
             "ID",
             "STATUS",
@@ -1193,7 +1210,16 @@ fn render_session_list(value: &Value) -> Vec<String> {
             "TAB / MISSION",
         ],
         rows,
-    )
+    );
+    let Some(host) = host_name else {
+        return table_lines;
+    };
+    let mut lines = key_values(&[("HOST", Some(&Value::String(host.to_owned())))]);
+    if !table_lines.is_empty() {
+        lines.push(String::new());
+        lines.extend(table_lines);
+    }
+    lines
 }
 
 fn format_session_show_status(value: &Value) -> Value {
@@ -1226,17 +1252,125 @@ fn format_session_show_status(value: &Value) -> Value {
     }
 }
 
+fn format_remote_execution_target(value: Option<&Value>) -> Option<Value> {
+    let value = value.filter(|v| !v.is_null())?;
+    if let Some(s) = value.as_str() {
+        return Some(Value::String(s.to_owned()));
+    }
+    match value.get("type").and_then(Value::as_str) {
+        Some("native") => Some(Value::String("native".into())),
+        Some("wsl2") => {
+            let distro = value
+                .get("distro")
+                .and_then(Value::as_str)
+                .filter(|d| !d.trim().is_empty());
+            let label = match distro {
+                Some(distro) => format!("wsl2 ({distro})"),
+                None => "wsl2".into(),
+            };
+            Some(Value::String(label))
+        }
+        _ => None,
+    }
+}
+
+fn format_remote_checkout(value: Option<&Value>) -> Option<Value> {
+    let value = value.filter(|v| !v.is_null())?;
+    let status = value.get("status").and_then(Value::as_str);
+    match status {
+        Some("git") => {
+            let kind = value.get("kind").and_then(Value::as_str).unwrap_or("git");
+            let branch = value
+                .get("branch")
+                .and_then(Value::as_str)
+                .filter(|b| !b.trim().is_empty());
+            let missing = value
+                .get("missing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut summary = match branch {
+                Some(branch) => format!("git ({kind}, {branch})"),
+                None => format!("git ({kind})"),
+            };
+            if missing {
+                summary.push_str(", missing");
+            }
+            Some(Value::String(summary))
+        }
+        Some("plain") => {
+            let missing = value
+                .get("missing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(Value::String(if missing {
+                "plain (missing)".into()
+            } else {
+                "plain".into()
+            }))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 fn render_session_show(value: &Value) -> Vec<String> {
+    render_session_show_for_host(value, None)
+}
+
+fn render_session_show_for_host(value: &Value, host_name: Option<&str>) -> Vec<String> {
     let kind = value.get("kind").and_then(Value::as_str);
     let is_shell = kind == Some("shell");
     let status_summary = format_session_show_status(value);
     let runtime = value.get("runtime").or_else(|| value.get("agent_runtime"));
-    let command = value.get("command").or_else(|| value.get("agent_command"));
     let title = value
         .get("title")
         .filter(|v| !v.is_null())
         .or_else(|| value.get("live_title").filter(|v| !v.is_null()));
 
+    if let Some(host) = host_name {
+        let host_val = Value::String(host.to_owned());
+        let project = value
+            .get("project_name")
+            .filter(|v| !v.is_null())
+            .or_else(|| value.get("project_id").filter(|v| !v.is_null()));
+        let target_val = format_remote_execution_target(value.get("execution_target"));
+        let checkout_val = format_remote_checkout(value.get("checkout"));
+        let mut fields: Vec<(&str, Option<&Value>)> = vec![
+            ("HOST", Some(&host_val)),
+            ("ID", value.get("session_id").or_else(|| value.get("id"))),
+            ("KIND", value.get("kind")),
+            ("TITLE", title),
+            ("MISSION", value.get("mission_id")),
+            ("PROJECT", project),
+            ("TAB", value.get("tab_id")),
+            ("RUNTIME", runtime),
+        ];
+        if !is_shell {
+            if kind == Some("member") {
+                fields.push(("HANDLE", value.get("handle")));
+            }
+            fields.push((
+                "ROLE",
+                value.get("role_handle").or_else(|| value.get("handle")),
+            ));
+            fields.push(("MODEL", value.get("model")));
+            fields.push(("EFFORT", value.get("effort")));
+        }
+        fields.push(("STATUS", Some(&status_summary)));
+        if let Some(resumable) = value.get("resumable").filter(|v| !v.is_null()) {
+            fields.push(("RESUMABLE", Some(resumable)));
+        }
+        if let Some(target) = target_val.as_ref() {
+            fields.push(("TARGET", Some(target)));
+        }
+        if let Some(checkout) = checkout_val.as_ref() {
+            fields.push(("CHECKOUT", Some(checkout)));
+        }
+        fields.push(("CWD", value.get("cwd")));
+        return key_values(&fields);
+    }
+
+    let command = value.get("command").or_else(|| value.get("agent_command"));
     let mut fields: Vec<(&str, Option<&Value>)> = vec![
         ("ID", value.get("session_id").or_else(|| value.get("id"))),
         ("KIND", value.get("kind")),
@@ -1332,21 +1466,24 @@ fn render_session_write(value: &Value) -> Vec<String> {
     )]
 }
 
-fn render_confirmation(action: &str, value: &Value) -> Vec<String> {
+fn render_confirmation(action: &str, value: &Value, host_name: Option<&str>) -> Vec<String> {
     let ids = ids(value);
-    if ids.is_empty() {
-        vec![action.to_owned()]
+    let base = if ids.is_empty() {
+        action.to_owned()
     } else {
-        vec![format!("{action} {}", ids.join(", "))]
+        format!("{action} {}", ids.join(", "))
+    };
+    match host_name {
+        Some(host) => vec![format!("{base} on {host}")],
+        None => vec![base],
     }
 }
 
-fn render_session_archive(value: &Value) -> Vec<String> {
+fn render_session_archive(value: &Value, host_name: Option<&str>) -> Vec<String> {
     let ids = ids(value);
-    if ids.is_empty() {
-        return vec!["Archived session".to_owned()];
-    }
-    if let Some(archived_missions) = value
+    let base = if ids.is_empty() {
+        "Archived session".to_owned()
+    } else if let Some(archived_missions) = value
         .get("archived_mission_ids")
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>())
@@ -1357,14 +1494,18 @@ fn render_session_archive(value: &Value) -> Vec<String> {
         } else {
             "linked missions"
         };
-        vec![format!(
+        format!(
             "Archived session {} and {} {noun} ({})",
             ids.join(", "),
             archived_missions.len(),
             archived_missions.join(", ")
-        )]
+        )
     } else {
-        vec![format!("Archived session {}", ids.join(", "))]
+        format!("Archived session {}", ids.join(", "))
+    };
+    match host_name {
+        Some(host) => vec![format!("{base} on {host}")],
+        None => vec![base],
     }
 }
 

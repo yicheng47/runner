@@ -5521,8 +5521,14 @@ async fn node_flag_parsing_sanitization_guardrails_and_local_passthrough() {
         vec!["runner", "--node", "studio", "worktree", "list"],
         vec!["runner", "--node", "studio", "daemon", "status"],
         vec!["runner", "--node", "studio", "call", "role_list"],
-        vec!["runner", "--node", "studio", "session", "list"],
+        vec!["runner", "--node", "studio", "session", "unarchive", "01S1"],
         vec!["runner", "--node", "studio", "session", "capture", "01S1"],
+        vec![
+            "runner", "--node", "studio", "session", "send", "01S1", "hi",
+        ],
+        vec![
+            "runner", "--node", "studio", "session", "send-key", "01S1", "Enter",
+        ],
         vec![
             "runner",
             "--node",

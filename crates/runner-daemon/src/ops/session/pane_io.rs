@@ -250,14 +250,21 @@ fn session_list_archived_scoped(
     Ok(Ok(entries))
 }
 
-struct TabPlacement {
-    tab_id: Option<String>,
-    pane_id: Option<String>,
-    runtime: Option<String>,
-    execution_target: ExecutionTarget,
+pub(crate) struct TabPlacement {
+    pub(crate) tab_id: Option<String>,
+    pub(crate) pane_id: Option<String>,
+    pub(crate) runtime: Option<String>,
+    pub(crate) execution_target: ExecutionTarget,
 }
 
-fn ensure_single_pane_tab_for_direct_session_with_hook(
+pub(crate) fn ensure_single_pane_tab_for_direct_session(
+    state: &AppCore,
+    session_id: &str,
+) -> Result<TabPlacement> {
+    ensure_single_pane_tab_for_direct_session_with_hook(state, session_id, |_| {})
+}
+
+pub(crate) fn ensure_single_pane_tab_for_direct_session_with_hook(
     state: &AppCore,
     session_id: &str,
     before_transaction: impl FnOnce(&str),

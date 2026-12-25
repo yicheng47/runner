@@ -207,7 +207,11 @@ pub(super) async fn run_mission_wait(
         wait_mission_inner(&client, &mission_id, timeout).await
     })
     .await?;
-    Ok(CommandOutcome::Output { response, code })
+    Ok(CommandOutcome::Output {
+        response,
+        code,
+        remote_host: None,
+    })
 }
 
 #[cfg(test)]

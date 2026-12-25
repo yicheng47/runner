@@ -526,6 +526,12 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
             ))
             .unwrap();
             assert_eq!(local_missions, Value::Array(vec![]));
+            let local_sessions: Value = serde_json::from_str(&client.cli_ok(
+                &client_cwd,
+                &["--node", target, "session", "list", "--json"],
+            ))
+            .unwrap();
+            assert_eq!(local_sessions, Value::Array(vec![]));
         }
 
         // 4. Remote crew mission start (`--node` before subcommand).
@@ -930,6 +936,356 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
         assert_eq!(show_after_unlink["mission"]["linked_chat"], Value::Null);
         assert_eq!(show_after_unlink["mission"]["status"], "running");
 
+        // 8c. Remote `session` start, discovery, show, rename, pin/unpin, stop/resume, member restart,
+        //     shell close, and archive [--with-missions] over real encrypted LAN companion channel.
+        let client_prompt_file = client.root_canon.join("client-only-prompt.txt");
+        let secret_prompt = "REMOTE-PROMPT-FROM-CLIENT-ONLY-FILE-1807";
+        std::fs::write(&client_prompt_file, secret_prompt).unwrap();
+        let host_only_dir = host.root_canon.join("host-only-shell-dir");
+        std::fs::create_dir_all(&host_only_dir).unwrap();
+
+        let started_chat_raw = client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "start",
+                "coder",
+                "--project",
+                "Repo",
+                "--prompt-file",
+                client_prompt_file.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            !started_chat_raw.contains(secret_prompt),
+            "prompt must never echo in start output"
+        );
+        let started_chat: Value = serde_json::from_str(&started_chat_raw).unwrap();
+        let remote_chat_id = started_chat["session_id"].as_str().unwrap().to_owned();
+        let remote_chat_prefix = &remote_chat_id[..10];
+        let remote_chat_tab_id = started_chat["tab_id"].as_str().unwrap().to_owned();
+        assert_eq!(started_chat["node"], host_fp);
+        assert_eq!(started_chat["kind"], "chat");
+        assert!(started_chat["pane_id"].as_str().is_some());
+        assert!(same_checkout_path(
+            Path::new(started_chat["cwd"].as_str().unwrap()),
+            &normalize_checkout_path(&host_repo),
+        ));
+
+        // Start a standalone shell in a host-only directory (Recents, no project).
+        let started_shell: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "session",
+                "start",
+                "--shell",
+                "--cwd",
+                host_only_dir.to_str().unwrap(),
+                "--node",
+                &host_hex_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        let remote_shell_id = started_shell["session_id"].as_str().unwrap().to_owned();
+        let remote_shell_prefix = &remote_shell_id[..10];
+        let remote_shell_tab_id = started_shell["tab_id"].as_str().unwrap().to_owned();
+        assert_eq!(started_shell["kind"], "shell");
+        assert_eq!(started_shell["project_id"], Value::Null);
+        assert!(started_shell["pane_id"].as_str().is_some());
+
+        // Host-only effect check: client daemon has ZERO sessions or tabs created.
+        let client_local_after_start: Value =
+            serde_json::from_str(&client.cli_ok(&client_cwd, &["session", "list", "--json"]))
+                .unwrap();
+        assert_eq!(client_local_after_start, Value::Array(vec![]));
+
+        // Discover the remote chat via `session list`, inspect via `session show`, and link crew mission.
+        let repo_chats: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "list",
+                "--kind",
+                "chat",
+                "--project",
+                "Repo",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert!(repo_chats
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["session_id"] == remote_chat_id && row["tab_id"] == remote_chat_tab_id));
+
+        let by_shell_tab: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "list",
+                "--tab",
+                &remote_shell_tab_id,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(by_shell_tab.as_array().unwrap().len(), 1);
+        assert_eq!(by_shell_tab[0]["session_id"], remote_shell_id);
+
+        let show_remote_chat_human = client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "show",
+                remote_chat_prefix,
+            ],
+        );
+        assert!(
+            show_remote_chat_human.contains("HOST")
+                && show_remote_chat_human.contains("Studio Host"),
+            "{show_remote_chat_human}"
+        );
+        let show_remote_chat: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "show",
+                remote_chat_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(show_remote_chat["node"], host_fp);
+        assert_eq!(show_remote_chat["session_id"], remote_chat_id);
+        assert_eq!(show_remote_chat["project_name"], "Repo");
+        assert_eq!(show_remote_chat["tab_id"], remote_chat_tab_id);
+        assert!(show_remote_chat.get("agent_session_key").is_none());
+
+        // Rename, pin, unpin, stop, and resume the remote direct chat.
+        let renamed: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "rename",
+                remote_chat_prefix,
+                "Remote Operator Chat",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(renamed["session_id"], remote_chat_id);
+        assert_eq!(renamed["title"], "Remote Operator Chat");
+
+        let pinned: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "pin",
+                remote_chat_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(pinned["pinned"], true);
+        let shown_pinned: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "show",
+                remote_chat_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(shown_pinned["title"], "Remote Operator Chat");
+        assert_eq!(shown_pinned["pinned"], true);
+
+        let unpinned: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "unpin",
+                remote_chat_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(unpinned["pinned"], false);
+
+        let stopped_chat: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "stop",
+                remote_chat_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(stopped_chat["session_id"], remote_chat_id);
+
+        let resumed_chat: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "resume",
+                remote_chat_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(resumed_chat["session_id"], remote_chat_id);
+
+        // Close the remote standalone shell via `session stop` and verify it disappears.
+        let closed_shell: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "stop",
+                remote_shell_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(closed_shell["session_id"], remote_shell_id);
+        let list_after_shell_close: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &["--node", "Studio Host", "session", "list", "--json"],
+        ))
+        .unwrap();
+        assert!(!list_after_shell_close
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["session_id"] == remote_shell_id));
+
+        // Restart the crew mission's member session remotely.
+        let crew_members: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "list",
+                "--mission",
+                crew_prefix,
+                "--kind",
+                "member",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        let member_id = crew_members[0]["session_id"].as_str().unwrap().to_owned();
+        let member_prefix = &member_id[..10];
+        let restarted_member: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "restart",
+                member_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(restarted_member["session_id"], member_id);
+
+        // Archive chat_a alone, then link a fresh mission to remote_chat_id and archive --with-missions.
+        let arch_alone: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "archive",
+                chat_a_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(arch_alone["session_id"], chat_a_id);
+        assert!(arch_alone.get("archived_mission_ids").is_none());
+
+        let linked_temp_mission: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "start",
+                "--project",
+                "Repo",
+                "--title",
+                "Linked For Archive",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        let linked_temp_id = linked_temp_mission["mission"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "link",
+                &linked_temp_id,
+                "--chat",
+                &remote_chat_id,
+            ],
+        );
+        let arch_with: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "session",
+                "archive",
+                remote_chat_prefix,
+                "--with-missions",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(arch_with["session_id"], remote_chat_id);
+        assert_eq!(
+            arch_with["archived_mission_ids"],
+            serde_json::json!([linked_temp_id])
+        );
+        // Unrelated missions and worktrees remain intact!
+        assert!(expected_host_wt.is_dir());
+
         // 9. Remote lifecycle: `stop`, `resume`, and `archive`.
         let stopped: Value = serde_json::from_str(&client.cli_ok(
             &client_cwd,
@@ -1008,6 +1364,17 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
                 .cli(
                     &client_cwd,
                     &["--node", "Studio Host", "mission", "list"],
+                    Some(&fake_log),
+                )
+                .status
+                .code(),
+            Some(2)
+        );
+        assert_eq!(
+            client
+                .cli(
+                    &client_cwd,
+                    &["--node", "Studio Host", "session", "list"],
                     Some(&fake_log),
                 )
                 .status
@@ -1113,6 +1480,39 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
             ],
             vec!["--node", "Studio Host", "role", "list"],
             vec!["--node", "Studio Host", "session", "capture", "s1"],
+            vec!["--node", "Studio Host", "session", "send", "s1", "hi"],
+            vec![
+                "--node",
+                "Studio Host",
+                "session",
+                "send-key",
+                "s1",
+                "Enter",
+            ],
+            vec!["--node", "Studio Host", "session", "unarchive", "s1"],
+            vec!["--node", "Studio Host", "session", "list", "--archived"],
+            vec!["--node", "Studio Host", "session", "list", "--tab", "here"],
+            vec!["--node", "Studio Host", "session", "show"],
+            vec![
+                "--node",
+                "Studio Host",
+                "session",
+                "start",
+                "coder",
+                "--project",
+                "Pathless",
+            ],
+            vec![
+                "--node",
+                "Studio Host",
+                "session",
+                "start",
+                "coder",
+                "--cwd",
+                "/tmp",
+                "--target",
+                "native",
+            ],
             vec!["--node", "Studio Host", "mission", "wait", "m1"],
             vec!["--node", "Studio Host", "mission", "link", &crew_mission_id],
             vec![

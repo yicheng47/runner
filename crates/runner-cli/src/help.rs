@@ -10,7 +10,7 @@ USAGE
   runner role list|show|create|update|delete|export|import
   runner crew list|show|create|update|delete|add|set|remove|order|export|import
   runner [--node <node>] mission list|show|start|add-role|remove-role|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|wait|answer|dismiss-question|reopen-question
-  runner session start|list|show|capture|send|send-key|stop|resume|restart|archive|unarchive|rename|pin|unpin|fork
+  runner [--node <node>] session start|list|show|capture|send|send-key|stop|resume|restart|archive|unarchive|rename|pin|unpin|fork
   runner msg post|read
   runner ask <question> | runner ask --human <prompt> --choices <a,b,...>
   runner ask --withdraw <id> --reason <text>
@@ -20,7 +20,7 @@ USAGE
 OUTPUT AND TARGETING
   --json         print the JSON result
   -q             print only result ids
-  --node <node>  target a paired remote node (or `local`) on supported mission commands
+  --node <node>  target a paired remote node (or `local`) on supported mission and session commands
 
 CONTEXT
   Inside a mission, msg post/read and ask apply only to the caller's own mission
@@ -231,11 +231,28 @@ REMOTE NODES
     runner --node <node> mission stop|resume|archive <mission>
     runner --node <node> mission link <mission> --chat <session>
     runner --node <node> mission unlink <mission>
-  Remote `mission start` requires `--project` or `--cwd` and never inherits your local working
-  directory (`--cwd` is passed verbatim to the remote host).
-  Remote `mission link` routes reports to an existing direct chat in the same project on that
-  host (`--chat` is required with a known session ID or unique prefix on that host; `--no-report`
-  is refused; `runner node show` does not list remote chats).
+    runner --node <node> session list [--live] [--kind chat|member|shell]
+      [--project <id-or-name>] [--mission <id-or-prefix>] [--tab <tab-id>] [--search <text>]
+    runner --node <node> session show <session>
+    runner --node <node> session start (<role> | --runtime <rt> | --shell)
+      [--project <id-or-name>] [--cwd <remote-path>] [--worktree <branch> [--base <ref>]]
+      [--model <m>] [--effort <e>] [--speed <inherit|standard|fast>]
+      [--prompt <text> | --prompt-file <path|->]
+    runner --node <node> session stop|resume|restart|pin|unpin <session>
+    runner --node <node> session rename <session> <title>
+    runner --node <node> session fork <session> [--title <title>]
+    runner --node <node> session archive <session> [--with-missions]
+  Remote `mission start` and `session start` require `--project` or `--cwd` and never inherit
+  your local working directory (`--cwd` is passed verbatim to the remote host; `--prompt-file`
+  is read on the caller, including `-` for stdin; `--target` is refused).
+  Discover or start a host chat with `runner --node <node> session list --project <p> --kind chat`
+  or `runner --node <node> session start ...` before linking. Remote `mission link` routes
+  reports to an existing direct chat in the same project on that host (`--chat` is required with
+  a known session ID or unique prefix on that host; `--no-report` is refused; `runner node show`
+  does not list remote chats).
+  Remote `session show` and mutations require an explicit session ID or unique prefix. Remote
+  `session list --archived`, `session list --tab here`, `session unarchive`, `capture`, `send`,
+  and `send-key` are refused with exit 2.
   Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is
   refused with exit 2.
 "#;
@@ -405,13 +422,25 @@ mod tests {
             "runner --node <node> mission stop|resume|archive <mission>",
             "runner --node <node> mission link <mission> --chat <session>",
             "runner --node <node> mission unlink <mission>",
-            "requires `--project` or `--cwd`",
-            "Remote `mission link` routes reports to an existing direct chat in the same project",
-            "`--no-report`\n  is refused; `runner node show` does not list remote chats",
+            "runner --node <node> session list",
+            "runner --node <node> session show <session>",
+            "runner --node <node> session start",
+            "runner --node <node> session stop|resume|restart|pin|unpin <session>",
+            "runner --node <node> session rename <session> <title>",
+            "runner --node <node> session fork <session> [--title <title>]",
+            "runner --node <node> session archive <session> [--with-missions]",
+            "Remote `mission start` and `session start` require `--project` or `--cwd`",
+            "Discover or start a host chat with `runner --node <node> session list --project <p> --kind chat`",
+            "Remote `mission link` routes\n  reports to an existing direct chat in the same project",
+            "`--no-report` is refused; `runner node show`\n  does not list remote chats",
+            "Remote `session show` and mutations require an explicit session ID or unique prefix",
+            "`session list --archived`, `session list --tab here`, `session unarchive`, `capture`, `send`,\n  and `send-key` are refused with exit 2",
             "targeting remote nodes with `--node` or `runner node show <remote>`",
         ] {
             assert!(AGENT_GUIDE.contains(rule), "missing rule: {rule}");
         }
+        assert!(USAGE.contains("runner [--node <node>] session "));
+        assert!(USAGE.contains("supported mission and session commands"));
         assert!(!AGENT_GUIDE.contains("runner remote"));
     }
 }

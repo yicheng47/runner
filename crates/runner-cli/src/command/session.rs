@@ -12,6 +12,16 @@ pub(super) fn validate_session_command(
     context: &BusContext,
     session: Option<&str>,
 ) -> Result<(), CliError> {
+    validate_session_command_for_node(command, quiet, context, session, true)
+}
+
+pub(super) fn validate_session_command_for_node(
+    command: &SessionCommand,
+    quiet: bool,
+    context: &BusContext,
+    session: Option<&str>,
+    is_local_node: bool,
+) -> Result<(), CliError> {
     match command {
         SessionCommand::Start {
             role,
@@ -40,7 +50,7 @@ pub(super) fn validate_session_command(
             let is_shell = *shell
                 || runtime
                     .as_deref()
-                    .is_some_and(|rt| rt.eq_ignore_ascii_case("shell"));
+                    .is_some_and(|rt| rt.trim().eq_ignore_ascii_case("shell"));
             if is_shell {
                 if model.is_some()
                     || effort.is_some()
@@ -55,10 +65,33 @@ pub(super) fn validate_session_command(
                 }
                 return Ok(());
             }
-            if let Some(runtime) = runtime.as_deref() {
-                runtime_command(runtime)?;
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err(CliError::usage(
+                    "runner session start: choose either --prompt or --prompt-file",
+                ));
             }
-            validate_target(*target)?;
+            if is_local_node {
+                if let Some(runtime) = runtime.as_deref() {
+                    runtime_command(runtime)?;
+                }
+                validate_target(*target)?;
+            } else {
+                if let Some(runtime) = runtime.as_deref() {
+                    if runtime.trim().is_empty() {
+                        return Err(CliError::usage(
+                            "runner session start: --runtime must not be empty",
+                        ));
+                    }
+                }
+                if let Some(role) = role.as_deref() {
+                    let clean = role.trim().strip_prefix('@').unwrap_or(role.trim());
+                    if clean.is_empty() {
+                        return Err(CliError::usage(
+                            "runner session start: role reference must not be empty",
+                        ));
+                    }
+                }
+            }
             if let Some(inline) = prompt.as_deref() {
                 if inline.trim().is_empty() {
                     return Err(CliError::usage(
@@ -373,22 +406,6 @@ pub(super) fn session_caller(
             missing.join(", ")
         ))),
     }
-}
-
-pub(super) async fn run_session(
-    client: &impl Caller,
-    command: &SessionCommand,
-    context: &BusContext,
-    caller_session: Option<&str>,
-) -> Result<ToolResponse, CliError> {
-    run_session_with_stdin(
-        client,
-        command,
-        context,
-        caller_session,
-        std::io::stdin().lock(),
-    )
-    .await
 }
 
 fn serialize_tool_response(value: impl serde::Serialize) -> Result<ToolResponse, CliError> {

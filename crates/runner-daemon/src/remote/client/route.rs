@@ -2538,13 +2538,52 @@ fn required_feature_error(
         return Some(WORKTREE_UNSUPPORTED_ERROR);
     }
     if let c::ClientMessage::Action(action) = message {
-        if let c::ActionRequest::StartMission { crew: None, .. } = action.as_ref() {
-            if !["startMission", c::CREWLESS_MISSION_START_FEATURE]
-                .iter()
-                .all(|feature| features.contains(*feature))
-            {
-                return Some(CREWLESS_MISSION_UNSUPPORTED_ERROR);
+        match action.as_ref() {
+            c::ActionRequest::StartMission { crew: None, .. } => {
+                if !["startMission", c::CREWLESS_MISSION_START_FEATURE]
+                    .iter()
+                    .all(|feature| features.contains(*feature))
+                {
+                    return Some(CREWLESS_MISSION_UNSUPPORTED_ERROR);
+                }
             }
+            c::ActionRequest::StartChat {
+                initial_prompt,
+                create_tab,
+                ..
+            } => {
+                if initial_prompt.is_some()
+                    && !["startChat", c::START_CHAT_PROMPT_FEATURE]
+                        .iter()
+                        .all(|feature| features.contains(*feature))
+                {
+                    return Some(START_CHAT_PROMPT_UNSUPPORTED_ERROR);
+                }
+                if *create_tab
+                    && !["startChat", c::CREATE_TAB_FEATURE]
+                        .iter()
+                        .all(|feature| features.contains(*feature))
+                {
+                    return Some(CREATE_TAB_UNSUPPORTED_ERROR);
+                }
+            }
+            c::ActionRequest::StartShell {
+                create_tab: true, ..
+            } if !["startShell", c::CREATE_TAB_FEATURE]
+                .iter()
+                .all(|feature| features.contains(*feature)) =>
+            {
+                return Some(CREATE_TAB_UNSUPPORTED_ERROR);
+            }
+            c::ActionRequest::Fork {
+                create_tab: true, ..
+            } if !["fork", c::CREATE_TAB_FEATURE]
+                .iter()
+                .all(|feature| features.contains(*feature)) =>
+            {
+                return Some(CREATE_TAB_UNSUPPORTED_ERROR);
+            }
+            _ => {}
         }
     }
     match message {
@@ -2569,6 +2608,10 @@ pub(super) const WORKTREE_UNSUPPORTED_ERROR: &str =
     "The remote computer no longer supports that worktree action. Refresh and choose again.";
 pub(super) const CREWLESS_MISSION_UNSUPPORTED_ERROR: &str =
     "The remote computer requires a newer Runner version to start a mission without a crew. Pass --crew <name> or update Runner on that computer.";
+pub(super) const START_CHAT_PROMPT_UNSUPPORTED_ERROR: &str =
+    "The remote computer requires a newer Runner version to start a chat with an initial prompt. Omit --prompt/--prompt-file or update Runner on that computer.";
+pub(super) const CREATE_TAB_UNSUPPORTED_ERROR: &str =
+    "The remote computer requires a newer Runner version to create a tab for a remote session launch. Update Runner on that computer.";
 pub(super) const UPLOAD_UNSUPPORTED_ERROR: &str =
     "Update Runner on the remote computer to paste images or files.";
 pub(super) struct Session {
@@ -9115,6 +9158,7 @@ mod tests {
                 id: 4,
                 session: "s1".into(),
                 title: None,
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })),
@@ -9276,6 +9320,8 @@ mod tests {
                     branch: "feat/x".into(),
                     base: None,
                 }),
+                initial_prompt: None,
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })),
@@ -9287,6 +9333,7 @@ mod tests {
                     branch: "feat/x".into(),
                     base: None,
                 }),
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })),
@@ -9373,6 +9420,7 @@ mod tests {
                 id: 103,
                 session: "s1".into(),
                 title: None,
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })),
@@ -9491,6 +9539,8 @@ mod tests {
                     project: None,
                     cwd: Some("/repo".into()),
                     worktree: worktree_spec.clone(),
+                    initial_prompt: None,
+                    create_tab: false,
                     cols: 80,
                     rows: 24,
                 })),
@@ -9508,6 +9558,8 @@ mod tests {
                     project: None,
                     cwd: Some("/repo".into()),
                     worktree: worktree_spec.clone(),
+                    initial_prompt: None,
+                    create_tab: false,
                     cols: 80,
                     rows: 24,
                 })),
@@ -9520,6 +9572,7 @@ mod tests {
                     project: None,
                     cwd: Some("/repo".into()),
                     worktree: worktree_spec.clone(),
+                    create_tab: false,
                     cols: 80,
                     rows: 24,
                 })),
@@ -9598,6 +9651,8 @@ mod tests {
                 project: None,
                 cwd: Some("/repo".into()),
                 worktree: None,
+                initial_prompt: None,
+                create_tab: false,
                 cols: 80,
                 rows: 24,
             })),
@@ -11787,6 +11842,250 @@ mod tests {
         let (reply, _rx) = oneshot::channel();
         assert!(modern_session.request(crewless_worktree(), reply));
         assert!(modern_session.has_pending(61));
+    }
+
+    #[tokio::test]
+    async fn route_gates_remote_session_prompt_and_create_tab_independently_and_keeps_desktop_archive_1807(
+    ) {
+        let worktree_spec = Some(runner_core::protocol::WorktreeSpec {
+            branch: "feat/remote-chat".into(),
+            base: None,
+        });
+        let chat_prompt = || {
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartChat {
+                id: 70,
+                role: Some("r1".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: None,
+                cwd: Some("/repo".into()),
+                worktree: None,
+                initial_prompt: Some("Hi".into()),
+                create_tab: false,
+                cols: 120,
+                rows: 40,
+            }))
+        };
+        let chat_tab = || {
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartChat {
+                id: 71,
+                role: Some("r1".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: None,
+                cwd: Some("/repo".into()),
+                worktree: None,
+                initial_prompt: None,
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            }))
+        };
+        let chat_all = || {
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartChat {
+                id: 72,
+                role: Some("r1".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: None,
+                cwd: Some("/repo".into()),
+                worktree: worktree_spec.clone(),
+                initial_prompt: Some("Hi".into()),
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            }))
+        };
+        let shell_tab = || {
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartShell {
+                id: 73,
+                project: None,
+                cwd: Some("/repo".into()),
+                worktree: None,
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            }))
+        };
+        let fork_tab = || {
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Fork {
+                id: 74,
+                session: "s1".into(),
+                title: None,
+                create_tab: true,
+                cols: 120,
+                rows: 40,
+            }))
+        };
+
+        for (label, advertised, message, expected_error) in [
+            (
+                "startChat prompt missing startChatPrompt",
+                vec!["startChat", c::CREATE_TAB_FEATURE],
+                chat_prompt(),
+                START_CHAT_PROMPT_UNSUPPORTED_ERROR,
+            ),
+            (
+                "startChat prompt missing startChat",
+                vec![c::START_CHAT_PROMPT_FEATURE],
+                chat_prompt(),
+                START_CHAT_PROMPT_UNSUPPORTED_ERROR,
+            ),
+            (
+                "startChat createTab missing createTab",
+                vec!["startChat", c::START_CHAT_PROMPT_FEATURE],
+                chat_tab(),
+                CREATE_TAB_UNSUPPORTED_ERROR,
+            ),
+            (
+                "startChat createTab missing startChat",
+                vec![c::CREATE_TAB_FEATURE],
+                chat_tab(),
+                CREATE_TAB_UNSUPPORTED_ERROR,
+            ),
+            (
+                "startChat all missing worktreeStart",
+                vec![
+                    "startChat",
+                    c::START_CHAT_PROMPT_FEATURE,
+                    c::CREATE_TAB_FEATURE,
+                ],
+                chat_all(),
+                WORKTREE_UNSUPPORTED_ERROR,
+            ),
+            (
+                "startChat all missing startChatPrompt",
+                vec!["startChat", "worktreeStart", c::CREATE_TAB_FEATURE],
+                chat_all(),
+                START_CHAT_PROMPT_UNSUPPORTED_ERROR,
+            ),
+            (
+                "startChat all missing createTab",
+                vec!["startChat", "worktreeStart", c::START_CHAT_PROMPT_FEATURE],
+                chat_all(),
+                CREATE_TAB_UNSUPPORTED_ERROR,
+            ),
+            (
+                "startShell createTab missing createTab",
+                vec!["startShell"],
+                shell_tab(),
+                CREATE_TAB_UNSUPPORTED_ERROR,
+            ),
+            (
+                "startShell createTab missing startShell",
+                vec![c::CREATE_TAB_FEATURE],
+                shell_tab(),
+                CREATE_TAB_UNSUPPORTED_ERROR,
+            ),
+            (
+                "fork createTab missing createTab",
+                vec!["fork"],
+                fork_tab(),
+                CREATE_TAB_UNSUPPORTED_ERROR,
+            ),
+            (
+                "fork createTab missing fork",
+                vec![c::CREATE_TAB_FEATURE],
+                fork_tab(),
+                CREATE_TAB_UNSUPPORTED_ERROR,
+            ),
+        ] {
+            let (mut session, _) = session().await;
+            session.features = advertised.into_iter().map(str::to_owned).collect();
+            let id = message.id().unwrap();
+            let (reply, rx) = oneshot::channel();
+            assert!(!session.request(message, reply), "{label}");
+            assert!(
+                !session.has_pending(id) && session.outgoing.is_empty(),
+                "{label}"
+            );
+            assert_eq!(
+                rx.await.unwrap().unwrap_err().message,
+                expected_error,
+                "{label}"
+            );
+        }
+
+        // Legacy desktop requests (no initialPrompt/createTab, plus legacy Archive withMissions)
+        // stay admitted on older hosts lacking the new capabilities.
+        let (mut legacy_session, _) = session().await;
+        legacy_session.features = ["startChat", "startShell", "fork", "archive"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for msg in [
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartChat {
+                id: 80,
+                role: Some("r1".into()),
+                runtime: None,
+                model: None,
+                effort: None,
+                speed: None,
+                project: None,
+                cwd: Some("/repo".into()),
+                worktree: None,
+                initial_prompt: None,
+                create_tab: false,
+                cols: 80,
+                rows: 24,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::StartShell {
+                id: 81,
+                project: None,
+                cwd: Some("/repo".into()),
+                worktree: None,
+                create_tab: false,
+                cols: 80,
+                rows: 24,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Fork {
+                id: 82,
+                session: "s1".into(),
+                title: None,
+                create_tab: false,
+                cols: 80,
+                rows: 24,
+            })),
+            c::ClientMessage::Action(Box::new(c::ActionRequest::Archive {
+                id: 83,
+                target: c::ActionTarget {
+                    kind: c::ActionKind::Session,
+                    id: "s1".into(),
+                },
+                with_missions: true,
+            })),
+        ] {
+            let id = msg.id().unwrap();
+            let (reply, _rx) = oneshot::channel();
+            assert!(legacy_session.request(msg, reply));
+            assert!(legacy_session.has_pending(id));
+        }
+
+        // Modern host advertising all features admits chat_all, shell_tab, and fork_tab.
+        let (mut modern_session, _) = session().await;
+        modern_session.features = [
+            "startChat",
+            "startShell",
+            "fork",
+            "worktreeStart",
+            c::START_CHAT_PROMPT_FEATURE,
+            c::CREATE_TAB_FEATURE,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for msg in [chat_all(), shell_tab(), fork_tab()] {
+            let id = msg.id().unwrap();
+            let (reply, _rx) = oneshot::channel();
+            assert!(modern_session.request(msg, reply));
+            assert!(modern_session.has_pending(id));
+        }
     }
 
     #[tokio::test]

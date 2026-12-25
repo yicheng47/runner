@@ -938,6 +938,7 @@ mod tests {
             Ok(RemoteResult {
                 result: self.catalog_result.clone().unwrap_or(Value::Null),
                 features: vec!["catalog".into()],
+                supports_remote_session_launch: true,
             })
         }
         async fn runtime_catalog(

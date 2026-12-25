@@ -462,6 +462,7 @@ impl Transport for Fake {
                 Response::remote_request(result.map(|result| runner_core::remote::RemoteResult {
                     result,
                     features: self.features.lock().unwrap().clone(),
+                    supports_remote_session_launch: true,
                 }))
             }
             Request::remote_pair { computer, pin } => {

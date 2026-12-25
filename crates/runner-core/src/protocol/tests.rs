@@ -16,6 +16,7 @@ impl Sample for crate::remote::RemoteResult {
         Self {
             result: serde_json::json!({"session":"s"}),
             features: vec!["startChat".into()],
+            supports_remote_session_launch: true,
         }
     }
 }

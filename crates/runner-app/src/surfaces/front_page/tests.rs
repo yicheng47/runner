@@ -76,6 +76,7 @@ impl Transport for Fake {
                     ]
                     .map(str::to_owned)
                     .to_vec(),
+                    supports_remote_session_launch: true,
                 }))
             }
             Request::session_kill { .. } => {
@@ -489,6 +490,7 @@ fn late_bootstrap_cannot_enable_an_invalidated_connection_or_another_computer() 
                 runner_core::remote::RemoteResult {
                     result: json!({"tabs":[]}),
                     features: vec!["stop".into()],
+                    supports_remote_session_launch: true,
                 },
             )))
         }
