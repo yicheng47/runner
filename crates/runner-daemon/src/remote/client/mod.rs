@@ -4664,4 +4664,7 @@ fn signed_in(status: &RemoteStatus) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) use route::TestClientDecoder;
+
+#[cfg(test)]
 mod tests;

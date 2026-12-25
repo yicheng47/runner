@@ -36,11 +36,25 @@ impl NativeRoot {
         if self.last_remote_visibility.as_ref() == Some(&next) {
             return;
         }
+        let cleared = if next.computer.is_some() {
+            self.remote_client
+                .clear_hidden_live_titles(&next.visible, cx)
+        } else {
+            HashSet::new()
+        };
         let label = self.window_label.clone();
         self.last_remote_visibility = next.computer.is_some().then(|| next.clone());
         self.app_store.update(cx, |store, store_cx| {
             store.enqueue_window_remote_visibility(&label, next, store_cx);
         });
+        if !cleared.is_empty() {
+            let weak = cx.weak_entity();
+            window.defer(cx, move |_, cx| {
+                let _ = weak.update(cx, |root, cx| {
+                    root.notify_remote_title_regions(&cleared, true, cx);
+                });
+            });
+        }
     }
 
     pub(crate) fn current_subjects(&self) -> Vec<Subject> {

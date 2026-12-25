@@ -6818,6 +6818,9 @@ async fn run(
 }
 
 #[cfg(test)]
+pub(crate) use tests::TestClientDecoder;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -13696,5 +13699,80 @@ mod tests {
             vec![(vec!["session-0000".into()], expected_large_visible)],
             "only the larger replacement B must reach the peer after queue headroom clears"
         );
+    }
+
+    pub(crate) struct TestClientDecoder {
+        session: Session,
+        handle: Handle,
+        terminals: terminal::Terminals,
+    }
+
+    impl TestClientDecoder {
+        pub(crate) async fn new() -> Self {
+            let (session, handle) = session().await;
+            Self {
+                session,
+                handle,
+                terminals: terminal::Terminals::default(),
+            }
+        }
+
+        pub(crate) fn attach(
+            &mut self,
+            session_id: &str,
+        ) -> (
+            c::ClientMessage,
+            oneshot::Receiver<std::result::Result<TerminalAttachment, String>>,
+        ) {
+            let (reply, rx) = oneshot::channel();
+            self.terminals
+                .attach(
+                    RemoteTerminal {
+                        computer: "host".into(),
+                        session: session_id.into(),
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 0,
+                        cell_height: 0,
+                        take_control: true,
+                        passive: false,
+                    },
+                    reply,
+                    &mut self.session,
+                    &self.handle,
+                )
+                .unwrap();
+            let raw = self.session.outgoing.pop_front().unwrap().bytes;
+            let message = c::ClientMessage::decode(&raw).unwrap();
+            (message, rx)
+        }
+
+        pub(crate) fn receive(
+            &mut self,
+            message: c::HostMessage,
+        ) -> std::result::Result<(), String> {
+            match message {
+                c::HostMessage::Result(result) => self.terminals.attach_result(
+                    result.id,
+                    &result.result,
+                    &mut self.session,
+                    &self.handle,
+                ),
+                other => self
+                    .terminals
+                    .message(other, &mut self.session, &self.handle),
+            }
+        }
+
+        pub(crate) async fn disconnect_and_reattach(&mut self) -> c::ClientMessage {
+            self.terminals.disconnected("route lost");
+            let (fresh_session, _) = session().await;
+            self.session = fresh_session;
+            self.terminals
+                .reattach(&mut self.session, &self.handle, true)
+                .unwrap();
+            let raw = self.session.outgoing.pop_front().unwrap().bytes;
+            c::ClientMessage::decode(&raw).unwrap()
+        }
     }
 }

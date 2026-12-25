@@ -135,7 +135,12 @@ impl RemoteWindow {
 }
 
 impl RemoteClient {
-    pub(crate) fn sync_remote_state(&mut self, cx: &mut Context<NativeRoot>) -> SyncRemoteOutcome {
+    pub(crate) fn sync_remote_state(
+        &mut self,
+        route: &AppRoute,
+        panes: &crate::surfaces::panes::PaneState,
+        cx: &mut Context<NativeRoot>,
+    ) -> SyncRemoteOutcome {
         self.sync_computer_pair(cx);
         let clients = state(&self.app_store, cx);
         let Some(remote) = self.workspace.as_mut() else {
@@ -656,8 +661,12 @@ impl RemoteClient {
         } else {
             None
         };
+        // Paused hidden remote tabs stop receiving VT output, so cached mirror OSC 2
+        // titles must yield to fresh host Overview shell titles while hidden.
+        let visible_sessions = remote.visible_session_ids(route, panes, cx);
+        let cleared_hidden = remote.clear_hidden_live_titles(&visible_sessions, overview.as_ref());
         if let Some(changed_shells) = shell_titles_only {
-            let effective_shells: HashSet<String> = changed_shells
+            let mut effective_shells: HashSet<String> = changed_shells
                 .into_iter()
                 .filter(|id| {
                     !remote
@@ -666,6 +675,7 @@ impl RemoteClient {
                         .is_some_and(|pane| pane.attachment.terminal.live_title().is_some())
                 })
                 .collect();
+            effective_shells.extend(cleared_hidden);
             if !effective_shells.is_empty() {
                 remote.sidebar.update(cx, |sidebar, cx| {
                     sidebar.set_front_page_target(remote.front_page.clone(), cx);

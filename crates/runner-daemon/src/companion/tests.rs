@@ -1638,7 +1638,7 @@ fn input_classification_and_queue_bound() {
         cell_height: 0,
         controller: TerminalController::Desktop
     }));
-    assert!(queue.resync);
+    assert!(queue.subscription_lost);
     assert!(queue.frames.is_empty());
 }
 
@@ -1961,7 +1961,7 @@ pub(crate) async fn wait_for_buffered(adapter: &Adapter, frames: usize) {
         loop {
             let buffered = {
                 let queue = adapter.streams[0].queue.lock().unwrap();
-                queue.resync || queue.frames.len() >= frames
+                queue.subscription_lost || queue.frames.len() >= frames
             };
             if buffered {
                 break;
@@ -6065,7 +6065,7 @@ async fn terminal_resume_with_real_session_manager_releases_control_at_once_and_
     let prev_seq = reclaimed["seq"].as_u64().unwrap();
     {
         let mut q = ch2.streams[0].queue.lock().unwrap();
-        q.resync = true;
+        q.subscription_lost = true;
     }
     ch2.ready.notify_one();
     let resync_snap = recv_message(&mut ch2).await;
@@ -7602,7 +7602,7 @@ async fn dropping_next_paced_during_resync_await_still_parks_unrelated_streams_i
         let _ = release_rx.lock().unwrap().recv();
         orig_resync(channel)
     });
-    stream_b.queue.lock().unwrap().resync = true;
+    stream_b.queue.lock().unwrap().subscription_lost = true;
 
     {
         let mut fut = Box::pin(legacy.next_paced(true, false, 0));
@@ -7662,7 +7662,7 @@ async fn dropping_next_paced_during_resync_await_still_parks_unrelated_streams_i
         let _ = release_rx2.lock().unwrap().recv();
         orig_resync2(channel)
     });
-    stream_f2.queue.lock().unwrap().resync = true;
+    stream_f2.queue.lock().unwrap().subscription_lost = true;
 
     {
         let mut fut = Box::pin(opt_in.next_paced(true, false, 0));
@@ -7681,4 +7681,1286 @@ async fn dropping_next_paced_during_resync_await_still_parks_unrelated_streams_i
         "other-tier V1 must be parked in LingerStore on mid-resync cancel"
     );
     let _ = release_tx2.send(());
+}
+
+async fn wait_for_stream_queue(
+    adapter: &Adapter,
+    session: &str,
+    mut condition: impl FnMut(&Queue) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if condition(&stream_queue(adapter, session).lock().unwrap()) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hidden_streams_finish_initial_mid_snapshot_and_retry_snapshots_before_pausing() {
+    // 1. StreamPriority arrives BEFORE Attach marking "h1" Hidden with a multi-chunk snapshot:
+    //    all Snapshot chunks + closing Resized must complete before paused Hidden delivery engages.
+    let fake = Arc::new(Fake::default());
+    *fake.bytes.lock().unwrap() = vec![b's'; TERMINAL_CHUNK_SIZE * 2 + 17];
+    let mut adapter = Adapter::new(fake.clone(), 1, "Mac".into()).unwrap();
+    adapter.initialize().await.unwrap();
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 1,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut adapter).await["type"], "result");
+
+    attach(&mut adapter, "h1").await;
+    assert_eq!(adapter.stream_tier("h1"), StreamTier::Hidden);
+    assert!(stream_queue(&adapter, "h1").lock().unwrap().hidden);
+    let mut snap_chunks = 0usize;
+    loop {
+        let msg = next(&mut adapter).await;
+        assert_eq!(msg["type"], "snapshot");
+        snap_chunks += 1;
+        if msg["more"] == false {
+            break;
+        }
+    }
+    assert_eq!(snap_chunks, 3);
+    assert_eq!(next(&mut adapter).await["type"], "resized");
+
+    // Once closing Resized leaves, output is paused.
+    assert!(push_output(&adapter, "h1", b"paused-after-initial"));
+    assert!(adapter.next_paced(true, false, 0).await.unwrap().is_none());
+    assert_eq!(adapter.output_due_deadline(), None);
+
+    // 2. Demotion to Hidden mid-snapshot still finishes remaining chunks + closing Resized.
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 2,
+            focused: vec!["h2".into()],
+            visible: vec!["h2".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut adapter).await["type"], "result");
+    attach(&mut adapter, "h2").await;
+    let first = next(&mut adapter).await;
+    assert_eq!(first["type"], "snapshot");
+    assert_eq!(first["more"], true);
+
+    // Demote h2 to Hidden mid-snapshot.
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 3,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut adapter).await["type"], "result");
+    assert_eq!(adapter.stream_tier("h2"), StreamTier::Hidden);
+    let second = next(&mut adapter).await;
+    assert_eq!(second["type"], "snapshot");
+    assert_eq!(second["more"], true);
+    let third = next(&mut adapter).await;
+    assert_eq!(third["type"], "snapshot");
+    assert_eq!(third["more"], false);
+    assert_eq!(next(&mut adapter).await["type"], "resized");
+    assert!(push_output(&adapter, "h2", b"paused-after-mid-demote"));
+    assert!(adapter.next_paced(true, false, 0).await.unwrap().is_none());
+
+    // 3. awaiting_snapshot retries complete even while Hidden before entering paused delivery.
+    struct UnavailableOnceCore {
+        inner: Arc<Fake>,
+        first_unavailable: AtomicBool,
+    }
+    impl Core for UnavailableOnceCore {
+        fn statuses(&self) -> core::Result<BTreeMap<String, SessionStatus>> {
+            self.inner.statuses()
+        }
+        fn overview(&self) -> core::Result<Overview> {
+            self.inner.overview()
+        }
+        fn subscribe(&self) -> core::Result<broadcast::Receiver<AppEvent>> {
+            self.inner.subscribe()
+        }
+        fn attach(
+            self: Arc<Self>,
+            session: &str,
+            history: usize,
+            channel: u64,
+        ) -> core::Result<core::Attachment> {
+            let mut attachment = self.inner.clone().attach(session, history, channel)?;
+            if self.first_unavailable.swap(false, Ordering::SeqCst) {
+                attachment.terminal.snapshot.unavailable = true;
+            }
+            let this = self.clone();
+            let session = session.to_owned();
+            attachment.resync = Arc::new(move |ch| {
+                this.clone()
+                    .attach(&session, history, ch)
+                    .map(|a| a.terminal)
+            });
+            Ok(attachment)
+        }
+        fn resize(
+            &self,
+            s: &str,
+            c: u64,
+            n: &str,
+            sz: (u16, u16),
+            csz: (u16, u16),
+            ctrl: Control,
+        ) -> core::Result<()> {
+            self.inner.resize(s, c, n, sz, csz, ctrl)
+        }
+        fn input(&self, s: &str, c: u64, b: &[u8]) -> core::Result<()> {
+            self.inner.input(s, c, b)
+        }
+        fn detach(&self, s: &str, sub: u64, c: u64, r: bool) {
+            self.inner.detach(s, sub, c, r)
+        }
+        fn closed_reason(&self, s: &str) -> ClosedReason {
+            self.inner.closed_reason(s)
+        }
+        fn release_channel(&self, c: u64) {
+            self.inner.release_channel(c)
+        }
+    }
+
+    let retry_fake = Arc::new(Fake::default());
+    *retry_fake.bytes.lock().unwrap() = b"recovered-hidden".to_vec();
+    let retry_core = Arc::new(UnavailableOnceCore {
+        inner: retry_fake.clone(),
+        first_unavailable: AtomicBool::new(true),
+    });
+    let mut retry_adapter = Adapter::new(retry_core, 2, "Mac".into()).unwrap();
+    retry_adapter.initialize().await.unwrap();
+    retry_adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 10,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut retry_adapter).await["type"], "result");
+
+    attach(&mut retry_adapter, "h3").await;
+    assert!(retry_adapter.streams[0].awaiting_snapshot);
+    assert!(retry_adapter
+        .next_paced(true, false, 0)
+        .await
+        .unwrap()
+        .is_none());
+    let retry_due = retry_adapter
+        .output_due_deadline()
+        .expect("Hidden awaiting_snapshot must schedule retry_at in output_due");
+    tokio::time::advance(retry_due.saturating_duration_since(Instant::now())).await;
+    retry_adapter.changed().await.unwrap();
+    let snap = next(&mut retry_adapter).await;
+    assert_eq!(snap["type"], "snapshot");
+    let resized = next(&mut retry_adapter).await;
+    assert_eq!(resized["type"], "resized");
+    assert!(push_output(&retry_adapter, "h3", b"paused-after-retry"));
+    assert!(retry_adapter
+        .next_paced(true, false, 0)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn hidden_flood_drops_tail_keeps_reader_alive_drops_clipboard_preserves_lease_and_closes_immediately(
+) {
+    // 1. Clean tail <= 64 KiB (including partial stream.output remainder on demotion) flushes
+    //    without snapshot on promotion; queued clipboard clears on demotion and new clipboard is ignored.
+    let fake = Arc::new(Fake::default());
+    let queue1 = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue1.clone())));
+    let mut adapter = Adapter::new(fake.clone(), 1, "Mac".into()).unwrap();
+    adapter.initialize().await.unwrap();
+    attach(&mut adapter, "s1").await;
+    assert_eq!(recv_message(&mut adapter).await["type"], "snapshot");
+    assert_eq!(recv_message(&mut adapter).await["type"], "resized");
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 1);
+
+    // Emit first 32 KiB of a 40 KiB frame so 8 KiB remains in stream.output, plus queue clipboard.
+    push_test_frame(
+        &queue1,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: vec![b'p'; TERMINAL_CHUNK_SIZE + 8 * 1024].into(),
+        },
+    );
+    wait_for_stream_queue(&adapter, "s1", |q| {
+        q.bytes >= TERMINAL_CHUNK_SIZE + 8 * 1024 + 64
+    })
+    .await;
+    let first_chunk = recv_message(&mut adapter).await;
+    assert_eq!(first_chunk["type"], "output");
+    assert!(adapter.streams[0].output.is_some());
+    adapter.clipboard(&serde_json::json!({
+        "session_id": "s1",
+        "target": "clipboard",
+        "text": "stale-before-hide",
+    }));
+
+    // Demote s1 to Hidden: remainder (8 KiB + 64 B) stays <= 64 KiB, clipboard clears.
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 10,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut adapter).await["type"], "result");
+    assert!(adapter.streams[0].clipboard.is_empty());
+    assert!(adapter.streams[0].output.is_none());
+    assert!(
+        !stream_queue(&adapter, "s1")
+            .lock()
+            .unwrap()
+            .hidden_tail_dropped
+    );
+
+    // Push more output staying <= 64 KiB total (8 KiB + 64 + 16 KiB + 64 <= 64 KiB) and new clipboard.
+    push_test_frame(
+        &queue1,
+        TerminalFrame::Output {
+            seq: 2,
+            bytes: vec![b'q'; 16 * 1024].into(),
+        },
+    );
+    wait_for_stream_queue(&adapter, "s1", |q| {
+        q.frames.len() == 2 && q.bytes == 24 * 1024 + 128
+    })
+    .await;
+    adapter.clipboard(&serde_json::json!({
+        "session_id": "s1",
+        "target": "clipboard",
+        "text": "ignored-while-hidden",
+    }));
+    assert!(adapter.streams[0].clipboard.is_empty());
+    assert!(adapter.next_paced(true, false, 0).await.unwrap().is_none());
+
+    // Promote back to Focused: flushes exact 8 KiB + 16 KiB tail with ZERO snapshot round-trip!
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 11,
+            focused: vec!["s1".into()],
+            visible: vec!["s1".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut adapter).await["type"], "result");
+    let flushed = recv_message(&mut adapter).await;
+    assert_eq!(flushed["type"], "output");
+    let flushed_bytes = serde_json::from_value::<TerminalBytes>(flushed["data"].clone())
+        .unwrap()
+        .0;
+    let mut expected_tail = vec![b'p'; 8 * 1024];
+    expected_tail.extend_from_slice(&vec![b'q'; 16 * 1024]);
+    assert_eq!(flushed_bytes, expected_tail);
+    assert_eq!(
+        fake.snapshots.load(Ordering::Relaxed),
+        1,
+        "clean <= 64 KiB hidden tail must promote with zero snapshot round-trip"
+    );
+    assert!(adapter.next_paced(true, false, 0).await.unwrap().is_none());
+
+    // 2. Hidden flood past 64 KiB: zero Output frames, zero resync_fn calls, drops GraphicsSync,
+    //    keeps reader alive, preserves Lease, and promotes cleanly via deferred Resync snapshot.
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 12,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut adapter).await["type"], "result");
+
+    for i in 0..8u64 {
+        push_test_frame(
+            &queue1,
+            TerminalFrame::Output {
+                seq: 10 + i,
+                bytes: vec![b'f'; 16 * 1024].into(),
+            },
+        );
+        push_test_frame(
+            &queue1,
+            TerminalFrame::GraphicsSync {
+                fence_id: i,
+                report_cursor: false,
+            },
+        );
+    }
+    wait_for_stream_queue(&adapter, "s1", |q| q.hidden_tail_dropped).await;
+    {
+        let q = stream_queue(&adapter, "s1");
+        let q = q.lock().unwrap();
+        assert!(q.hidden_tail_dropped);
+        assert!(!q.subscription_lost);
+        assert!(!q.resumable);
+        assert!(q.history.is_empty());
+        assert!(q.frames.is_empty());
+        assert_eq!(q.bytes, 0);
+    }
+    assert!(adapter.next_paced(true, false, 0).await.unwrap().is_none());
+    assert_eq!(
+        fake.snapshots.load(Ordering::Relaxed),
+        1,
+        "hidden flood must trigger zero resync_fn calls while hidden"
+    );
+    assert!(
+        fake.released.lock().unwrap().is_empty(),
+        "Lease must stay preserved while hidden"
+    );
+
+    // Reader thread is STILL alive: a Resized frame arrives and emits immediately while hidden.
+    push_test_frame(
+        &queue1,
+        TerminalFrame::Resized {
+            seq: 100,
+            cols: 110,
+            rows: 36,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        },
+    );
+    let hidden_resize = recv_message(&mut adapter).await;
+    assert_eq!(hidden_resize["type"], "resized");
+    assert_eq!(hidden_resize["cols"], 110);
+    let seq_before_promote = hidden_resize["seq"].as_u64().unwrap();
+
+    // Promote overflowed stream: cancels paused reader without false close, invokes resync,
+    // preserves Lease and monotonic seq.
+    let queue_after = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue_after.clone())));
+    *fake.bytes.lock().unwrap() = b"fresh-after-promote".to_vec();
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 13,
+            focused: vec!["s1".into()],
+            visible: vec!["s1".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut adapter).await["type"], "result");
+    let promoted_snap = recv_message(&mut adapter).await;
+    assert_eq!(promoted_snap["type"], "snapshot");
+    let promoted_seq = promoted_snap["seq"].as_u64().unwrap();
+    assert!(promoted_seq > seq_before_promote);
+    let promoted_resized = recv_message(&mut adapter).await;
+    assert_eq!(promoted_resized["type"], "resized");
+    assert_eq!(promoted_resized["seq"], promoted_seq);
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 2);
+    assert!(
+        fake.released.lock().unwrap().is_empty(),
+        "Lease must stay preserved across promotion resync"
+    );
+
+    // 3. Explicit Hidden exit emits Closed immediately across all 3 buffered states:
+    //    (a) < 64 KiB tail in q.frames, (b) partial stream.output on demotion, (c) > 64 KiB overflow.
+    for case in ["small_tail", "partial_output", "overflow"] {
+        let exit_fake = Arc::new(Fake::default());
+        let exit_queue = Arc::new(TestQueue::default());
+        *exit_fake.frames.lock().unwrap() = Some(Box::new(Frames(exit_queue.clone())));
+        let mut exit_adapter = Adapter::new(exit_fake.clone(), 5, "Mac".into()).unwrap();
+        exit_adapter.initialize().await.unwrap();
+        attach(&mut exit_adapter, case).await;
+        assert_eq!(recv_message(&mut exit_adapter).await["type"], "snapshot");
+        assert_eq!(recv_message(&mut exit_adapter).await["type"], "resized");
+
+        if case == "partial_output" {
+            // Leave an unsent 20 KiB remainder in stream.output BEFORE demotion (<= 64 KiB).
+            push_test_frame(
+                &exit_queue,
+                TerminalFrame::Output {
+                    seq: 1,
+                    bytes: vec![b'r'; TERMINAL_CHUNK_SIZE + 20 * 1024].into(),
+                },
+            );
+            wait_for_stream_queue(&exit_adapter, case, |q| {
+                q.bytes >= TERMINAL_CHUNK_SIZE + 20 * 1024 + 64
+            })
+            .await;
+            assert_eq!(recv_message(&mut exit_adapter).await["type"], "output");
+            assert!(exit_adapter.streams[0].output.is_some());
+        }
+
+        exit_adapter
+            .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+                id: 20,
+                focused: vec!["other".into()],
+                visible: vec!["other".into()],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(recv_message(&mut exit_adapter).await["type"], "result");
+
+        match case {
+            "small_tail" => {
+                push_test_frame(
+                    &exit_queue,
+                    TerminalFrame::Output {
+                        seq: 2,
+                        bytes: vec![b't'; 4 * 1024].into(),
+                    },
+                );
+                wait_for_stream_queue(&exit_adapter, case, |q| {
+                    q.frames.len() == 1 && q.bytes == 4 * 1024 + 64
+                })
+                .await;
+            }
+            "partial_output" => {
+                // Also test unsent remainder + queued bytes > 64 KiB boundary in overflow case below;
+                // here partial remainder sits in q.frames (< 64 KiB).
+                assert!(stream_queue(&exit_adapter, case).lock().unwrap().bytes > 0);
+            }
+            "overflow" => {
+                for i in 0..6u64 {
+                    push_test_frame(
+                        &exit_queue,
+                        TerminalFrame::Output {
+                            seq: 2 + i,
+                            bytes: vec![b'o'; 16 * 1024].into(),
+                        },
+                    );
+                }
+                wait_for_stream_queue(&exit_adapter, case, |q| q.hidden_tail_dropped).await;
+            }
+            _ => unreachable!(),
+        }
+
+        // Close the upstream frame stream -> genuine session exit while hidden!
+        {
+            let mut state = exit_queue.state.lock().unwrap();
+            state.1 = true;
+            exit_queue.ready.notify_one();
+        }
+        let closed = recv_message(&mut exit_adapter).await;
+        assert_eq!(
+            closed["type"], "closed",
+            "hidden exit ({case}) must emit Closed immediately without draining held output"
+        );
+        assert_eq!(closed["session"], case);
+        assert_eq!(closed["reason"], "exited");
+        assert!(exit_adapter.streams.is_empty());
+    }
+
+    // 4. Verify stream.output remainder + queue.bytes > 64 KiB on demotion triggers hidden_tail_dropped.
+    let bound_fake = Arc::new(Fake::default());
+    let bound_queue = Arc::new(TestQueue::default());
+    *bound_fake.frames.lock().unwrap() = Some(Box::new(Frames(bound_queue.clone())));
+    let mut bound_adapter = Adapter::new(bound_fake.clone(), 9, "Mac".into()).unwrap();
+    bound_adapter.initialize().await.unwrap();
+    attach(&mut bound_adapter, "bound").await;
+    assert_eq!(recv_message(&mut bound_adapter).await["type"], "snapshot");
+    assert_eq!(recv_message(&mut bound_adapter).await["type"], "resized");
+    // Emit first 32 KiB of a 48 KiB frame (leaving 16 KiB remainder in stream.output) and queue 50 KiB.
+    push_test_frame(
+        &bound_queue,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: vec![b'a'; TERMINAL_CHUNK_SIZE + 16 * 1024].into(),
+        },
+    );
+    push_test_frame(
+        &bound_queue,
+        TerminalFrame::Output {
+            seq: 2,
+            bytes: vec![b'b'; 50 * 1024].into(),
+        },
+    );
+    wait_for_stream_queue(&bound_adapter, "bound", |q| q.frames.len() >= 2).await;
+    assert_eq!(recv_message(&mut bound_adapter).await["type"], "output");
+    assert!(bound_adapter.streams[0].output.is_some());
+    // Demoting combines 16 KiB remainder + 50 KiB queued > 64 KiB -> hidden_tail_dropped!
+    bound_adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 30,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut bound_adapter).await["type"], "result");
+    let q = stream_queue(&bound_adapter, "bound");
+    let q = q.lock().unwrap();
+    assert!(q.hidden_tail_dropped);
+    assert!(!q.subscription_lost);
+    assert!(!q.resumable);
+    assert!(q.frames.is_empty());
+}
+
+#[tokio::test]
+async fn hidden_upstream_resync_and_pre_demotion_overflow_recover_without_false_close_then_repause()
+{
+    // 1. Upstream FrameQueue TerminalFrame::Resync while Hidden:
+    //    reader thread MUST break immediately (never calling recv() again after Resync),
+    //    Adapter recovers via stream.resync through closing Resized even while Hidden,
+    //    then immediately re-pauses while still surfacing Resized and genuine exit.
+    struct OneShotResyncSub {
+        gate: std::sync::mpsc::Receiver<()>,
+        recv_calls: Arc<AtomicU64>,
+    }
+    impl TerminalSubscription for OneShotResyncSub {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            let call = self.recv_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                let _ = self.gate.recv();
+                return Ok(TerminalFrame::Resync);
+            }
+            panic!("reader thread must never call recv() again after TerminalFrame::Resync");
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+    }
+
+    let fake = Arc::new(Fake::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let recv_calls = Arc::new(AtomicU64::new(0));
+    *fake.frames.lock().unwrap() = Some(Box::new(OneShotResyncSub {
+        gate: rx,
+        recv_calls: recv_calls.clone(),
+    }));
+    let mut adapter = Adapter::new(fake.clone(), 1, "Mac".into()).unwrap();
+    adapter.initialize().await.unwrap();
+    attach(&mut adapter, "hid").await;
+    assert_eq!(recv_message(&mut adapter).await["type"], "snapshot");
+    assert_eq!(recv_message(&mut adapter).await["type"], "resized");
+
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 1,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut adapter).await["type"], "result");
+
+    // Prepare the replacement stream's queue BEFORE releasing upstream Resync.
+    let recovered_queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(recovered_queue.clone())));
+    *fake.bytes.lock().unwrap() = b"recovered-live".to_vec();
+    tx.send(()).unwrap();
+
+    // Must recover via Snapshot + closing Resized even while Hidden (NEVER Closed!).
+    let snap = recv_message(&mut adapter).await;
+    assert_eq!(snap["type"], "snapshot");
+    let resized = recv_message(&mut adapter).await;
+    assert_eq!(resized["type"], "resized");
+    assert_eq!(recv_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 2);
+    assert!(stream_queue(&adapter, "hid").lock().unwrap().hidden);
+
+    // Immediately back in paused Hidden delivery: output is held/dropped with zero Output sent.
+    push_test_frame(
+        &recovered_queue,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: b"stays-paused".to_vec().into(),
+        },
+    );
+    wait_for_stream_queue(&adapter, "hid", |q| {
+        q.frames.len() == 1 && q.bytes == b"stays-paused".len() + 64
+    })
+    .await;
+    assert!(adapter.next_paced(true, false, 0).await.unwrap().is_none());
+
+    // Subsequent Resized and genuine exit still surface immediately while hidden.
+    push_test_frame(
+        &recovered_queue,
+        TerminalFrame::Resized {
+            seq: 2,
+            cols: 95,
+            rows: 32,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        },
+    );
+    let ctrl = recv_message(&mut adapter).await;
+    assert_eq!(ctrl["type"], "resized");
+    assert_eq!(ctrl["cols"], 95);
+    {
+        let mut state = recovered_queue.state.lock().unwrap();
+        state.1 = true;
+        recovered_queue.ready.notify_one();
+    }
+    let closed = recv_message(&mut adapter).await;
+    assert_eq!(closed["type"], "closed");
+    assert_eq!(closed["reason"], "exited");
+
+    // 2. Pre-demotion visible overflow (> 1 MiB while Visible, then demoted to Hidden before next_paced):
+    //    recovers via stream.resync through closing Resized while Hidden, then re-pauses.
+    let pre_fake = Arc::new(Fake::default());
+    let pre_queue = Arc::new(TestQueue::default());
+    *pre_fake.frames.lock().unwrap() = Some(Box::new(Frames(pre_queue.clone())));
+    let mut pre_adapter = Adapter::new(pre_fake.clone(), 2, "Mac".into()).unwrap();
+    pre_adapter.initialize().await.unwrap();
+    attach(&mut pre_adapter, "pre").await;
+    assert_eq!(recv_message(&mut pre_adapter).await["type"], "snapshot");
+    assert_eq!(recv_message(&mut pre_adapter).await["type"], "resized");
+
+    // Overflow MAX_MESSAGE_SIZE while still visible (priority_active == false).
+    push_test_frame(
+        &pre_queue,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: vec![b'x'; MAX_MESSAGE_SIZE + 1].into(),
+        },
+    );
+    wait_for_stream_queue(&pre_adapter, "pre", |q| q.subscription_lost).await;
+
+    // Demote to Hidden BEFORE next_paced runs.
+    let post_queue = Arc::new(TestQueue::default());
+    *pre_fake.frames.lock().unwrap() = Some(Box::new(Frames(post_queue.clone())));
+    pre_adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 2,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut pre_adapter).await["type"], "result");
+
+    let snap2 = recv_message(&mut pre_adapter).await;
+    assert_eq!(snap2["type"], "snapshot");
+    let resized2 = recv_message(&mut pre_adapter).await;
+    assert_eq!(resized2["type"], "resized");
+    push_test_frame(
+        &post_queue,
+        TerminalFrame::Output {
+            seq: 2,
+            bytes: b"repaused-after-pre-overflow".to_vec().into(),
+        },
+    );
+    wait_for_stream_queue(&pre_adapter, "pre", |q| {
+        q.frames.len() == 1 && q.bytes == b"repaused-after-pre-overflow".len() + 64
+    })
+    .await;
+    assert!(pre_adapter
+        .next_paced(true, false, 0)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn hidden_resized_preserves_suppress_none_and_sequence_continuity_through_real_client_decoder(
+) {
+    // 1. Clean hidden Resized (no pending replay, no partial output, no queued output before Resized,
+    //    !hidden_tail_dropped) preserves suppress_none_before_seq and keeps resumable clean history.
+    let fake_clean = Arc::new(Fake::default());
+    let mut clean_adapter = streaming(&fake_clean, &["c"]).await;
+    clean_adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 1,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut clean_adapter).await["type"], "result");
+    let initial_seq = clean_adapter.streams[0].seq;
+    clean_adapter.streams[0].suppress_none_before_seq = Some(50);
+
+    // Push a suppressed None resize behind clean output: suppressed resize must NOT drop clean tail!
+    assert!(push_output(&clean_adapter, "c", b"clean-tail"));
+    stream_queue(&clean_adapter, "c")
+        .lock()
+        .unwrap()
+        .push(TerminalFrame::Resized {
+            seq: 40,
+            cols: 80,
+            rows: 24,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::None,
+        });
+    assert!(clean_adapter
+        .next_paced(true, false, 0)
+        .await
+        .unwrap()
+        .is_none());
+    {
+        let q = stream_queue(&clean_adapter, "c");
+        let q = q.lock().unwrap();
+        assert!(!q.hidden_tail_dropped);
+        assert!(q.resumable);
+        assert_eq!(q.frames.len(), 1, "suppressed None resize was pruned");
+    }
+
+    // Now test two clean hidden geometry changes with NO queued Output:
+    // both Resized frames must be emitted in exact order (never coalesced away) with history intact.
+    let fake_clean2 = Arc::new(Fake::default());
+    let mut clean_adapter2 = streaming(&fake_clean2, &["c2"]).await;
+    clean_adapter2
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 1,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut clean_adapter2).await["type"], "result");
+    let base_clean_seq = clean_adapter2.streams[0].seq;
+    {
+        let q = stream_queue(&clean_adapter2, "c2");
+        let mut q = q.lock().unwrap();
+        q.push(TerminalFrame::Resized {
+            seq: 60,
+            cols: 60,
+            rows: 20,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        });
+        q.push(TerminalFrame::Resized {
+            seq: 61,
+            cols: 100,
+            rows: 30,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        });
+    }
+    let clean_resized1 = recv_message(&mut clean_adapter2).await;
+    assert_eq!(clean_resized1["type"], "resized");
+    assert_eq!(clean_resized1["seq"], base_clean_seq + 1);
+    assert_eq!(clean_resized1["cols"], 60);
+    assert_eq!(clean_resized1["rows"], 20);
+    let clean_resized2 = recv_message(&mut clean_adapter2).await;
+    assert_eq!(clean_resized2["type"], "resized");
+    assert_eq!(clean_resized2["seq"], base_clean_seq + 2);
+    assert_eq!(clean_resized2["cols"], 100);
+    assert_eq!(clean_resized2["rows"], 30);
+    {
+        let q = stream_queue(&clean_adapter2, "c2");
+        let q = q.lock().unwrap();
+        assert!(!q.hidden_tail_dropped);
+        assert!(q.resumable);
+        assert_eq!(q.history.len(), 2);
+    }
+    assert_eq!(initial_seq, base_clean_seq);
+
+    // [Resized, Output] (queued Output anywhere in Queue, even after Resized) must invalidate
+    // the tail per Phase 2 §4, reject LingerStore, and force a snapshot resync on promotion.
+    let fake_ro = Arc::new(Fake::default());
+    let linger_ro = LingerStore::new();
+    let mut ro_adapter = Adapter::with_linger(
+        fake_ro.clone(),
+        7,
+        "Mac".into(),
+        linger_ro.clone(),
+        "fp-ro".into(),
+        linger_ro.token("fp-ro"),
+    )
+    .unwrap();
+    ro_adapter
+        .request(request(serde_json::json!({
+            "type": "attach", "id": 1, "session": "ro", "cols": 80, "rows": 24,
+            "control": "take", "history": 2
+        })))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut ro_adapter).await["type"], "result");
+    assert_eq!(recv_message(&mut ro_adapter).await["type"], "snapshot");
+    let ro_base_seq = recv_message(&mut ro_adapter).await["seq"].as_u64().unwrap();
+    ro_adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 2,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut ro_adapter).await["type"], "result");
+    {
+        let q = stream_queue(&ro_adapter, "ro");
+        let mut q = q.lock().unwrap();
+        q.push(TerminalFrame::Resized {
+            seq: 70,
+            cols: 96,
+            rows: 28,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        });
+        q.push(TerminalFrame::Output {
+            seq: 71,
+            bytes: b"after-resize".to_vec().into(),
+        });
+    }
+    let ro_resized = recv_message(&mut ro_adapter).await;
+    assert_eq!(ro_resized["type"], "resized");
+    assert_eq!(ro_resized["seq"], ro_base_seq + 1);
+    assert_eq!(ro_resized["cols"], 96);
+    assert_eq!(ro_resized["rows"], 28);
+    {
+        let q = stream_queue(&ro_adapter, "ro");
+        let q = q.lock().unwrap();
+        assert!(q.hidden_tail_dropped);
+        assert!(!q.resumable);
+        assert!(q.history.is_empty());
+        assert!(q.frames.is_empty());
+    }
+    // Verify promotion triggers deferred Snapshot resync rather than clean-tail flush.
+    ro_adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 3,
+            focused: vec!["ro".into()],
+            visible: vec!["ro".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut ro_adapter).await["type"], "result");
+    assert_eq!(recv_message(&mut ro_adapter).await["type"], "snapshot");
+    assert_eq!(recv_message(&mut ro_adapter).await["type"], "resized");
+    assert_eq!(fake_ro.snapshots.load(Ordering::Relaxed), 2);
+    // Also verify [Resized, Output] while hidden cannot park in LingerStore.
+    ro_adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 4,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut ro_adapter).await["type"], "result");
+    {
+        let q = stream_queue(&ro_adapter, "ro");
+        let mut q = q.lock().unwrap();
+        q.push(TerminalFrame::Resized {
+            seq: 72,
+            cols: 100,
+            rows: 30,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        });
+        q.push(TerminalFrame::Output {
+            seq: 73,
+            bytes: b"after-resize-2".to_vec().into(),
+        });
+    }
+    assert_eq!(recv_message(&mut ro_adapter).await["type"], "resized");
+    drop(ro_adapter);
+    assert!(
+        !linger_ro.contains("fp-ro", "ro"),
+        "[Resized, Output] while hidden must invalidate tail and refuse LingerStore parking"
+    );
+
+    // 2. Real client decoder sequence continuity:
+    //    resume behind head (seq = 12, replay_next_seq = 11) -> rapid hidden Resized frames
+    //    coalesce and emit seq = 11 (invalidating old history, ZERO client route disconnect) ->
+    //    promotion recovers cleanly via deferred Snapshot + closing Resized!
+    let fake = Arc::new(Fake::default());
+    let queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+    let linger = LingerStore::new();
+    let mut decoder = crate::remote::TestClientDecoder::new().await;
+
+    let mut ch1 = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Mac".into(),
+        linger.clone(),
+        "fp-seq".into(),
+        linger.token("fp-seq"),
+    )
+    .unwrap();
+    let (attach_msg, attach_rx) = decoder.attach("a");
+    ch1.request(attach_msg).await.unwrap();
+    let res1: HostMessage = serde_json::from_value(recv_message(&mut ch1).await).unwrap();
+    decoder.receive(res1).unwrap();
+    let snap1: HostMessage = serde_json::from_value(recv_message(&mut ch1).await).unwrap();
+    decoder.receive(snap1).unwrap();
+    let resized1: HostMessage = serde_json::from_value(recv_message(&mut ch1).await).unwrap();
+    let HostMessage::Resized(ref r1) = resized1 else {
+        panic!("expected initial resized");
+    };
+    assert_eq!(r1.seq, 10);
+    decoder.receive(resized1).unwrap();
+    let mut client_attachment = attach_rx.await.unwrap().unwrap();
+
+    // Host emits Output(11) and Output(12) on ch1, but client never receives them (lost in flight).
+    for (frame_seq, payload) in [(1u64, b"msg-11".as_slice()), (2, b"msg-12")] {
+        push_test_frame(
+            &queue,
+            TerminalFrame::Output {
+                seq: frame_seq,
+                bytes: payload.to_vec().into(),
+            },
+        );
+        wait_for_stream_queue(&ch1, "a", |q| q.bytes >= payload.len() + 64).await;
+        ch1.streams[0].last_output = None;
+        let out = recv_message(&mut ch1).await;
+        assert_eq!(out["type"], "output");
+        assert_eq!(out["seq"], 10 + frame_seq);
+    }
+    assert_eq!(ch1.streams[0].seq, 12);
+
+    // Drop ch1 -> parks in LingerStore with seq = 12 while client is still at seq = 10.
+    drop(ch1);
+    assert!(linger.contains("fp-seq", "a"));
+
+    // Channel 2 marks "a" Hidden and sends real client reattach (carrying resume: 10).
+    let mut ch2 = Adapter::with_linger(
+        fake.clone(),
+        2,
+        "Mac".into(),
+        linger.clone(),
+        "fp-seq".into(),
+        linger.token("fp-seq"),
+    )
+    .unwrap();
+    ch2.request(ClientMessage::StreamPriority(StreamPriorityRequest {
+        id: 1,
+        focused: vec!["other".into()],
+        visible: vec!["other".into()],
+    }))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch2).await["type"], "result");
+
+    let reattach_msg = decoder.disconnect_and_reattach().await;
+    ch2.request(reattach_msg).await.unwrap();
+    let resume_res: HostMessage = serde_json::from_value(recv_message(&mut ch2).await).unwrap();
+    assert_eq!(
+        serde_json::to_value(&resume_res).unwrap()["result"],
+        serde_json::json!({"resumed": true})
+    );
+    decoder.receive(resume_res).unwrap();
+    assert_eq!(ch2.streams[0].seq, 12);
+    assert_eq!(ch2.streams[0].replay_next_seq, 11);
+    assert!(ch2.next_paced(true, false, 0).await.unwrap().is_none());
+
+    // Push two rapid hidden Resized frames while behind head (seq = 12, replay_next_seq = 11).
+    push_test_frame(
+        &queue,
+        TerminalFrame::Resized {
+            seq: 20,
+            cols: 90,
+            rows: 30,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        },
+    );
+    push_test_frame(
+        &queue,
+        TerminalFrame::Resized {
+            seq: 21,
+            cols: 120,
+            rows: 40,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Browser {
+                channel: 99,
+                name: "iPhone".into(),
+            },
+        },
+    );
+    wait_for_stream_queue(&ch2, "a", |q| q.frames.len() >= 2).await;
+
+    let hidden_r: HostMessage = serde_json::from_value(recv_message(&mut ch2).await).unwrap();
+    let HostMessage::Resized(ref hr) = hidden_r else {
+        panic!("expected coalesced hidden Resized, got {hidden_r:?}");
+    };
+    assert_eq!(
+        hr.seq, 11,
+        "abandoned replay must assign next_seq = replay_next_seq (11), not 13"
+    );
+    assert_eq!((hr.cols, hr.rows), (120, 40));
+    assert_eq!(
+        hr.controller,
+        Controller::Browser {
+            name: "iPhone".into()
+        }
+    );
+    assert_eq!(ch2.streams[0].seq, 11);
+    assert_eq!(ch2.streams[0].replay_next_seq, 12);
+    {
+        let q = stream_queue(&ch2, "a");
+        let q = q.lock().unwrap();
+        assert!(q.hidden_tail_dropped);
+        assert!(!q.resumable);
+        assert!(q.history.is_empty());
+    }
+
+    // Real client decoder MUST accept seq = 11 with zero route disconnect!
+    decoder
+        .receive(hidden_r)
+        .expect("real client decoder must accept coalesced hidden Resized at seq = 11");
+    let client_frame = client_attachment.frames.recv().unwrap();
+    assert!(matches!(
+        client_frame,
+        TerminalFrame::Resized {
+            seq: 11,
+            cols: 120,
+            rows: 40,
+            ..
+        }
+    ));
+
+    // A second hidden Resized increments cleanly to seq = 12 and is accepted by real decoder.
+    push_test_frame(
+        &queue,
+        TerminalFrame::Resized {
+            seq: 22,
+            cols: 120,
+            rows: 40,
+            cell_width: 0,
+            cell_height: 0,
+            controller: TerminalController::Desktop,
+        },
+    );
+    let hidden_r2: HostMessage = serde_json::from_value(recv_message(&mut ch2).await).unwrap();
+    let HostMessage::Resized(ref hr2) = hidden_r2 else {
+        panic!("expected second hidden Resized");
+    };
+    assert_eq!(hr2.seq, 12);
+    decoder
+        .receive(hidden_r2)
+        .expect("real client decoder must accept second hidden Resized at seq = 12");
+    assert!(matches!(
+        client_attachment.frames.recv().unwrap(),
+        TerminalFrame::Resized { seq: 12, .. }
+    ));
+
+    // Promote "a" to Focused: deferred Snapshot + closing Resized resets client cleanly!
+    let promoted_queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(promoted_queue.clone())));
+    *fake.bytes.lock().unwrap() = b"promoted-screen".to_vec();
+    ch2.request(ClientMessage::StreamPriority(StreamPriorityRequest {
+        id: 2,
+        focused: vec!["a".into()],
+        visible: vec!["a".into()],
+    }))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch2).await["type"], "result");
+
+    let snap2: HostMessage = serde_json::from_value(recv_message(&mut ch2).await).unwrap();
+    let HostMessage::Snapshot(ref s2) = snap2 else {
+        panic!("expected promotion Snapshot, got {snap2:?}");
+    };
+    assert!(s2.seq > 12);
+    let snap2_seq = s2.seq;
+    decoder
+        .receive(snap2)
+        .expect("real client decoder accepts promotion Snapshot");
+    let closing2: HostMessage = serde_json::from_value(recv_message(&mut ch2).await).unwrap();
+    let HostMessage::Resized(ref c2) = closing2 else {
+        panic!("expected promotion closing Resized");
+    };
+    assert_eq!(c2.seq, snap2_seq);
+    decoder
+        .receive(closing2)
+        .expect("real client decoder accepts promotion closing Resized");
+    assert!(matches!(
+        client_attachment.frames.recv().unwrap(),
+        TerminalFrame::Resync
+    ));
+
+    // Subsequent live output continues monotonically at snap2_seq + 1.
+    push_test_frame(
+        &promoted_queue,
+        TerminalFrame::Output {
+            seq: 30,
+            bytes: b"live-again".to_vec().into(),
+        },
+    );
+    let live: HostMessage = serde_json::from_value(recv_message(&mut ch2).await).unwrap();
+    let HostMessage::Output(ref out) = live else {
+        panic!("expected live Output after promotion");
+    };
+    assert_eq!(out.seq, snap2_seq + 1);
+    decoder
+        .receive(live)
+        .expect("real client decoder accepts post-promotion Output");
+}
+
+#[tokio::test]
+async fn hidden_linger_store_resumes_clean_tail_and_falls_back_to_snapshot_after_overflow_or_subscription_lost(
+) {
+    // 1. Clean-tail Hidden stream (<= 64 KiB, !hidden_tail_dropped && !subscription_lost) parks
+    //    in LingerStore and resumes cleanly with zero snapshot.
+    let fake = Arc::new(Fake::default());
+    let queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+    let linger = LingerStore::new();
+
+    let mut ch1 = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Mac".into(),
+        linger.clone(),
+        "fp-clean".into(),
+        linger.token("fp-clean"),
+    )
+    .unwrap();
+    ch1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "h-clean", "cols": 80, "rows": 24,
+        "control": "take", "history": 2
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch1).await["type"], "result");
+    assert_eq!(recv_message(&mut ch1).await["type"], "snapshot");
+    let base_seq = recv_message(&mut ch1).await["seq"].as_u64().unwrap();
+
+    ch1.request(ClientMessage::StreamPriority(StreamPriorityRequest {
+        id: 2,
+        focused: vec!["other".into()],
+        visible: vec!["other".into()],
+    }))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch1).await["type"], "result");
+
+    push_test_frame(
+        &queue,
+        TerminalFrame::Output {
+            seq: 1,
+            bytes: b"hidden-clean-tail".to_vec().into(),
+        },
+    );
+    wait_for_stream_queue(&ch1, "h-clean", |q| {
+        q.frames.len() == 1 && q.bytes == b"hidden-clean-tail".len() + 64
+    })
+    .await;
+    assert!(ch1.next_paced(true, false, 0).await.unwrap().is_none());
+
+    drop(ch1);
+    assert!(
+        linger.contains("fp-clean", "h-clean"),
+        "clean-tail hidden stream must park in LingerStore"
+    );
+
+    let mut ch2 = Adapter::with_linger(
+        fake.clone(),
+        2,
+        "Mac".into(),
+        linger.clone(),
+        "fp-clean".into(),
+        linger.token("fp-clean"),
+    )
+    .unwrap();
+    ch2.request(request(serde_json::json!({
+        "type": "attach", "id": 3, "session": "h-clean", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": 2, "resume": base_seq
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":3,"result":{"resumed":true}})
+    );
+    let tail = recv_message(&mut ch2).await;
+    assert_eq!(tail["type"], "output");
+    assert_eq!(
+        serde_json::from_value::<TerminalBytes>(tail["data"].clone())
+            .unwrap()
+            .0,
+        b"hidden-clean-tail"
+    );
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 1);
+
+    // 2. Overflowed (hidden_tail_dropped == true) and subscription_lost Hidden streams return
+    //    None from enter_linger and fall back cleanly to a fresh attach snapshot on reconnect.
+    for reason in ["hidden_tail_dropped", "subscription_lost"] {
+        let fake_fb = Arc::new(Fake::default());
+        let queue_fb = Arc::new(TestQueue::default());
+        *fake_fb.frames.lock().unwrap() = Some(Box::new(Frames(queue_fb.clone())));
+        let linger_fb = LingerStore::new();
+
+        let mut c1 = Adapter::with_linger(
+            fake_fb.clone(),
+            10,
+            "Mac".into(),
+            linger_fb.clone(),
+            "fp-fb".into(),
+            linger_fb.token("fp-fb"),
+        )
+        .unwrap();
+        c1.request(request(serde_json::json!({
+            "type": "attach", "id": 1, "session": reason, "cols": 80, "rows": 24,
+            "control": "take", "history": 2
+        })))
+        .await
+        .unwrap();
+        assert_eq!(recv_message(&mut c1).await["type"], "result");
+        assert_eq!(recv_message(&mut c1).await["type"], "snapshot");
+        let seq1 = recv_message(&mut c1).await["seq"].as_u64().unwrap();
+
+        c1.request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 2,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+        assert_eq!(recv_message(&mut c1).await["type"], "result");
+
+        if reason == "hidden_tail_dropped" {
+            for i in 0..6u64 {
+                push_test_frame(
+                    &queue_fb,
+                    TerminalFrame::Output {
+                        seq: 1 + i,
+                        bytes: vec![b'z'; 16 * 1024].into(),
+                    },
+                );
+            }
+            wait_for_stream_queue(&c1, reason, |q| q.hidden_tail_dropped).await;
+        } else {
+            push_test_frame(&queue_fb, TerminalFrame::Resync);
+            wait_for_stream_queue(&c1, reason, |q| q.subscription_lost).await;
+        }
+
+        drop(c1);
+        assert!(
+            !linger_fb.contains("fp-fb", reason),
+            "{reason} hidden stream must return None from enter_linger"
+        );
+
+        let mut c2 = Adapter::with_linger(
+            fake_fb.clone(),
+            11,
+            "Mac".into(),
+            linger_fb.clone(),
+            "fp-fb".into(),
+            linger_fb.token("fp-fb"),
+        )
+        .unwrap();
+        c2.request(request(serde_json::json!({
+            "type": "attach", "id": 3, "session": reason, "cols": 80, "rows": 24,
+            "control": "ifFree", "history": 2, "resume": seq1
+        })))
+        .await
+        .unwrap();
+        assert_eq!(
+            recv_message(&mut c2).await,
+            serde_json::json!({"type":"result","id":3,"result":null})
+        );
+        assert_eq!(recv_message(&mut c2).await["type"], "snapshot");
+        assert_eq!(recv_message(&mut c2).await["type"], "resized");
+        assert_eq!(fake_fb.snapshots.load(Ordering::Relaxed), 2);
+    }
 }

@@ -1,5 +1,7 @@
 mod channels;
 mod client;
+#[cfg(test)]
+pub(crate) use client::TestClientDecoder;
 mod direct_config;
 mod direct_listener;
 mod liveness;

@@ -598,7 +598,9 @@ impl NativeRoot {
                 cx.notify();
             }
         }
-        let outcome = self.remote_client.sync_remote_state(cx);
+        let outcome = self
+            .remote_client
+            .sync_remote_state(&self.route, &self.panes, cx);
         if outcome.disconnected {
             self.clear_remote_transients_inner(true);
         }

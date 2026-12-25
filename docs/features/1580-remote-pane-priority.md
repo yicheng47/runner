@@ -1,6 +1,6 @@
 # 1580 — Prioritize focused remote panes and pause hidden tabs
 
-Draft for review · 2026-12-24 · [#1580](https://github.com/yicheng47/runner/issues/1580) · Desktop, Daemon & Companion Protocol
+Implemented (Phase 1 & Phase 2) · 2026-12-25 · [#1580](https://github.com/yicheng47/runner/issues/1580) · Desktop, Daemon & Companion Protocol
 
 ## Motivation
 

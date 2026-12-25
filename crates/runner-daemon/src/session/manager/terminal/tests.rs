@@ -2846,6 +2846,182 @@ async fn companion_backlog_sends_final_snapshot_after_exit_for_both_queue_limits
 }
 
 #[tokio::test]
+async fn companion_hidden_upstream_frame_queue_overflow_recovers_without_false_close_then_repauses()
+{
+    use crate::companion::{
+        core::DaemonCore,
+        tests::{wait_for_buffered, with_output_held},
+    };
+    use runner_core::companion::*;
+
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(RecordingRuntime::default());
+    let core = Arc::new(test_core_with_runtime(temp.path(), runtime.clone()));
+    let role = {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "probe", "probe", "trae", "probe");
+        crate::ops::role::get(&conn, "probe").unwrap()
+    };
+    let spawned = core
+        .sessions
+        .spawn_direct(
+            &role,
+            DirectLaunch {
+                cwd: Some(temp.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::new(core.session_events()),
+        )
+        .unwrap();
+    let backend = Arc::new(DaemonCore::new(Arc::downgrade(&core)));
+    let mut adapter = crate::companion::Adapter::new(backend, 88, "test".into()).unwrap();
+    adapter
+        .request(ClientMessage::Attach(AttachRequest {
+            id: 1,
+            session: spawned.id.clone(),
+            cols: 80,
+            rows: 24,
+            cell_width: None,
+            cell_height: None,
+            control: ControlMode::Take,
+            history: Some(0),
+            resume: None,
+        }))
+        .await
+        .unwrap();
+    let attach_reply = loop {
+        match companion_next(&mut adapter).await {
+            HostMessage::Overview(_) => continue,
+            message => break message,
+        }
+    };
+    assert!(matches!(attach_reply, HostMessage::Result(ref r) if r.id == 1));
+    let HostMessage::Snapshot(initial) = companion_next(&mut adapter).await else {
+        panic!("expected initial snapshot");
+    };
+    assert!(matches!(
+        companion_next(&mut adapter).await,
+        HostMessage::Resized(_)
+    ));
+
+    // Mark the session Hidden via StreamPriority.
+    adapter
+        .request(ClientMessage::StreamPriority(StreamPriorityRequest {
+            id: 2,
+            focused: vec!["other".into()],
+            visible: vec!["other".into()],
+        }))
+        .await
+        .unwrap();
+    let priority_reply = loop {
+        match companion_next(&mut adapter).await {
+            HostMessage::Overview(_) => continue,
+            message => break message,
+        }
+    };
+    assert!(matches!(priority_reply, HostMessage::Result(ref r) if r.id == 2));
+
+    // Trigger genuine upstream FrameQueue overflow while Hidden (holding adapter Queue lock so
+    // upstream FrameQueue overflows and emits TerminalFrame::Resync, closing the old subscriber).
+    let burst = vec![b'x'; MAX_MESSAGE_SIZE + 1];
+    with_output_held(&adapter, || {
+        for chunk in burst.chunks(8 * 1024) {
+            core.sessions
+                .ingest_output_chunk(&spawned.id, None, chunk, &core.session_events());
+        }
+    });
+    wait_for_buffered(&adapter, usize::MAX).await;
+
+    // Adapter must recover via Snapshot + closing Resized even while Hidden (NOT falsely Closed!).
+    let mut recovered_seq = None;
+    loop {
+        match companion_next(&mut adapter).await {
+            HostMessage::Overview(_) | HostMessage::Status(_) => continue,
+            HostMessage::Snapshot(snapshot) => {
+                assert!(snapshot.seq > initial.seq);
+                assert_eq!(*recovered_seq.get_or_insert(snapshot.seq), snapshot.seq);
+                if !snapshot.more {
+                    break;
+                }
+            }
+            other => panic!("expected recovery snapshot while hidden, got {other:?}"),
+        }
+    }
+    let closing = loop {
+        match companion_next(&mut adapter).await {
+            HostMessage::Overview(_) | HostMessage::Status(_) => continue,
+            message => break message,
+        }
+    };
+    let HostMessage::Resized(resized) = closing else {
+        panic!("expected closing Resized after hidden recovery snapshot, got {closing:?}");
+    };
+    assert_eq!(resized.seq, recovered_seq.unwrap());
+    assert!(
+        core.sessions.session_live(&spawned.id),
+        "session must still be running after upstream FrameQueue overflow recovery"
+    );
+
+    // Immediately back in paused Hidden delivery: further output produces ZERO HostMessage::Output.
+    core.sessions.ingest_output_chunk(
+        &spawned.id,
+        None,
+        b"paused-after-recovery",
+        &core.session_events(),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while adapter.stream_buffered_bytes(&spawned.id) < b"paused-after-recovery".len() + 64 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    while let Some(bytes) = adapter.next(true).await.unwrap() {
+        let msg: HostMessage = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            !matches!(msg, HostMessage::Output(_)),
+            "hidden stream must emit zero Output after upstream recovery, got {msg:?}"
+        );
+    }
+
+    // Subsequent controller change surfaces Resized immediately while still Hidden.
+    core.sessions
+        .take_back_terminal(&spawned.id, 110, 34, 0, 0, &core.db)
+        .unwrap();
+    let ctrl_msg = loop {
+        match companion_next(&mut adapter).await {
+            HostMessage::Overview(_) | HostMessage::Status(_) => continue,
+            message => break message,
+        }
+    };
+    let HostMessage::Resized(ctrl_resized) = ctrl_msg else {
+        panic!("expected controller Resized while hidden, got {ctrl_msg:?}");
+    };
+    assert_eq!((ctrl_resized.cols, ctrl_resized.rows), (110, 34));
+    assert_eq!(ctrl_resized.controller, Controller::Desktop);
+
+    // Genuine session exit surfaces Closed immediately while still Hidden.
+    runtime
+        .stop(&core.sessions.live_runtime_session(&spawned.id).unwrap())
+        .unwrap();
+    let closed_msg = loop {
+        match companion_next(&mut adapter).await {
+            HostMessage::Overview(_) | HostMessage::Status(_) => continue,
+            message => break message,
+        }
+    };
+    let HostMessage::Closed(closed) = closed_msg else {
+        panic!("expected Closed on genuine exit while hidden, got {closed_msg:?}");
+    };
+    assert_eq!(closed.session, spawned.id);
+    assert_eq!(closed.reason, ClosedReason::Exited);
+}
+
+#[tokio::test]
 async fn companion_final_snapshot_outlives_registry_without_retaining_the_terminal() {
     let temp = tempfile::tempdir().unwrap();
     let core = test_core(temp.path());

@@ -42,7 +42,7 @@ Terminal control applies to an entire tab—including all panes in a split tab�
 - When the controlling terminal's grid differs from a passive pane's size, Runner frames the exact active grid cleanly—pinning smaller grids with a subtle inner border and diagonal hatch over unused margin space, and softening wider or taller grids with a smooth edge fade and hidden-column or hidden-row count.
 - When the remote viewer leaves or disconnects, Runner preserves the remote grid briefly so fast reconnects resume seamlessly; switching to the tab, clicking a pane, bringing the host window forward, or clicking **Fit here** automatically reclaims and refits the whole tab or mission on the host desktop.
 - While a remote connection is reconnecting, paused, or offline, cached panes remain visible at full opacity with an **Offline** control bar and **Take control** disabled until the connection recovers.
-- When multiple remote panes or tabs are streaming over a slow link, Runner automatically prioritizes the focused terminal pane ahead of background panes without dropping output from visible splits—no setting is required.
+- When multiple remote panes or tabs are active over a slow link, Runner automatically prioritizes the focused terminal pane ahead of other visible splits and pauses live terminal output on hidden background tabs (while keeping controller leases, exit status, and shell titles up to date), catching up seamlessly when you switch back—no setting is required.
 
 Terminal images stay on the host computer; remote terminals display text only.
 
