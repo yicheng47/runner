@@ -286,6 +286,15 @@ pub(crate) enum SidebarActivationTarget {
         mission_id: String,
         project_id: Option<String>,
     },
+    RemoteTab {
+        computer_id: String,
+        tab_id: String,
+        session_id: String,
+    },
+    RemoteMission {
+        computer_id: String,
+        mission_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

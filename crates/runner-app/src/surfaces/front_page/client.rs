@@ -30,6 +30,7 @@ impl FrontPageTarget {
 struct AccessState {
     valid: bool,
     features: Option<HashSet<String>>,
+    discovery_failed: bool,
 }
 
 pub(crate) struct RemoteAccess {
@@ -44,6 +45,7 @@ impl RemoteAccess {
             state: RwLock::new(AccessState {
                 valid: true,
                 features: None,
+                discovery_failed: false,
             }),
         })
     }
@@ -52,13 +54,27 @@ impl RemoteAccess {
         let mut state = self.state.write().unwrap();
         state.valid = false;
         state.features = None;
+        state.discovery_failed = false;
     }
 
     pub(crate) fn set_features(&self, features: Vec<String>) {
         let mut state = self.state.write().unwrap();
         if state.valid {
             state.features = Some(features.into_iter().collect());
+            state.discovery_failed = false;
         }
+    }
+
+    pub(crate) fn mark_discovery_failed(&self) {
+        let mut state = self.state.write().unwrap();
+        if state.valid && state.features.is_none() {
+            state.discovery_failed = true;
+        }
+    }
+
+    pub(crate) fn discovery_failed(&self) -> bool {
+        let state = self.state.read().unwrap();
+        state.valid && state.features.is_none() && state.discovery_failed
     }
 
     pub(crate) fn supports(&self, features: &[&str]) -> bool {
@@ -210,6 +226,12 @@ impl FrontPageClient {
         self.access
             .as_ref()
             .is_none_or(|access| access.features_discovered())
+    }
+
+    pub(crate) fn discovery_failed(&self) -> bool {
+        self.access
+            .as_ref()
+            .is_some_and(|access| access.discovery_failed())
     }
 
     pub(crate) fn discover(&self) -> ClientResult<()> {

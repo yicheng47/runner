@@ -497,10 +497,14 @@ pub enum PresetKind {
 }
 
 impl PresetKind {
-    pub const PHASE_1A: [Self; 2] = [Self::Projects, Self::Active];
+    pub const ALL: [Self; 3] = [Self::Projects, Self::Active, Self::AllHosts];
 
-    pub fn is_phase_1a(self) -> bool {
+    pub const fn is_single_host(self) -> bool {
         matches!(self, Self::Projects | Self::Active)
+    }
+
+    pub const fn available(self, has_paired_computers: bool) -> bool {
+        self.is_single_host() || has_paired_computers
     }
 
     pub fn key(self) -> &'static str {
@@ -612,6 +616,91 @@ pub enum HostScope {
     Specific(Vec<String>),
 }
 
+impl HostScope {
+    pub fn includes(&self, computer_id: &str) -> bool {
+        match self {
+            Self::AllConnected => true,
+            Self::Specific(ids) => ids.iter().any(|id| id == computer_id),
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        if let Self::Specific(ids) = self {
+            let mut normalized = Vec::with_capacity(ids.len());
+            for id in ids.drain(..) {
+                let trimmed = id.trim();
+                if trimmed.is_empty() || normalized.iter().any(|existing| existing == trimmed) {
+                    continue;
+                }
+                normalized.push(trimmed.to_owned());
+            }
+            *ids = normalized;
+        }
+    }
+
+    pub fn toggle_host(&mut self, computer_id: &str, eligible_ids: &[String]) -> bool {
+        let computer_id = computer_id.trim();
+        if computer_id.is_empty() {
+            return false;
+        }
+        match self {
+            Self::AllConnected => {
+                let remaining = eligible_ids
+                    .iter()
+                    .filter(|id| id.as_str() != computer_id)
+                    .cloned()
+                    .collect();
+                *self = Self::Specific(remaining);
+                true
+            }
+            Self::Specific(ids) => {
+                if let Some(pos) = ids.iter().position(|id| id == computer_id) {
+                    ids.remove(pos);
+                } else {
+                    ids.push(computer_id.to_owned());
+                }
+                true
+            }
+        }
+    }
+
+    pub fn exclude_host(&mut self, computer_id: &str, eligible_ids: &[String]) -> bool {
+        let computer_id = computer_id.trim();
+        if computer_id.is_empty() {
+            return false;
+        }
+        match self {
+            Self::AllConnected => {
+                let remaining = eligible_ids
+                    .iter()
+                    .filter(|id| id.as_str() != computer_id)
+                    .cloned()
+                    .collect();
+                *self = Self::Specific(remaining);
+                true
+            }
+            Self::Specific(ids) => {
+                let before = ids.len();
+                ids.retain(|id| id != computer_id);
+                ids.len() != before
+            }
+        }
+    }
+}
+
+fn deserialize_host_scope<'de, D>(deserializer: D) -> Result<HostScope, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(HostScope::AllConnected);
+    };
+    let mut scope = serde_json::from_value::<HostScope>(value).unwrap_or_default();
+    scope.normalize();
+    Ok(scope)
+}
+
 #[derive(Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct SidebarViewSerde {
@@ -620,6 +709,7 @@ struct SidebarViewSerde {
     pinned_section: Option<bool>,
     roles_section: Option<bool>,
     statuses: Option<StatusFlags>,
+    #[serde(default, deserialize_with = "deserialize_host_scope")]
     hosts: HostScope,
 }
 
@@ -711,6 +801,8 @@ impl SidebarView {
 pub struct SidebarSettings {
     pub current: SidebarSelection,
     pub last_view: PresetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_single_host_view: Option<PresetKind>,
     pub views: Vec<SidebarView>,
 }
 
@@ -719,9 +811,11 @@ impl Default for SidebarSettings {
         Self {
             current: SidebarSelection::View(PresetKind::Projects),
             last_view: PresetKind::Projects,
+            last_single_host_view: Some(PresetKind::Projects),
             views: vec![
                 SidebarView::default_for(PresetKind::Projects),
                 SidebarView::default_for(PresetKind::Active),
+                SidebarView::default_for(PresetKind::AllHosts),
             ],
         }
     }
@@ -736,6 +830,7 @@ impl SidebarSettings {
         };
         self.current = SidebarSelection::View(preset);
         self.last_view = preset;
+        self.last_single_host_view = Some(preset);
         self.normalize();
     }
 
@@ -749,7 +844,7 @@ impl SidebarSettings {
                 true
             }
         });
-        for preset in PresetKind::PHASE_1A {
+        for preset in PresetKind::ALL {
             if !self.views.iter().any(|view| view.preset == preset) {
                 self.views.push(SidebarView::default_for(preset));
             }
@@ -758,49 +853,82 @@ impl SidebarSettings {
             if !view.preset.supports_roles_section() {
                 view.roles_section = false;
             }
+            view.hosts.normalize();
         }
-        if !self
-            .views
-            .iter()
-            .any(|view| view.preset.is_phase_1a() && view.enabled)
-        {
-            if let Some(first) = self.views.iter_mut().find(|view| view.preset.is_phase_1a()) {
+        if !self.views.iter().any(|view| view.enabled) {
+            let fallback_idx = self
+                .views
+                .iter()
+                .position(|view| view.preset.is_single_host())
+                .unwrap_or(0);
+            if let Some(first) = self.views.get_mut(fallback_idx) {
                 first.enabled = true;
             }
         }
+        if let Some(single) = self.last_single_host_view {
+            if !single.is_single_host() {
+                self.last_single_host_view = None;
+            }
+        }
+        if self.last_single_host_view.is_none() && self.last_view.is_single_host() {
+            self.last_single_host_view = Some(self.last_view);
+        }
         let first_enabled = self
-            .enabled_views()
-            .next()
+            .views
+            .iter()
+            .find(|view| view.enabled)
             .map(|view| view.preset)
             .unwrap_or(PresetKind::Projects);
-        if !self.is_preset_enabled(self.last_view) {
+        if !self.is_preset_enabled_for(self.last_view, true) {
             self.last_view = first_enabled;
         }
         if let SidebarSelection::View(preset) = self.current {
-            if !self.is_preset_enabled(preset) {
+            if !self.is_preset_enabled_for(preset, true) {
                 self.current = SidebarSelection::View(self.last_view);
             }
         }
     }
 
-    pub fn phase_1a_views(&self) -> impl Iterator<Item = &SidebarView> {
-        self.views.iter().filter(|view| view.preset.is_phase_1a())
+    pub fn available_views(
+        &self,
+        has_paired_computers: bool,
+    ) -> impl Iterator<Item = &SidebarView> {
+        self.views
+            .iter()
+            .filter(move |view| view.preset.available(has_paired_computers))
+    }
+
+    pub fn enabled_views_for(
+        &self,
+        has_paired_computers: bool,
+    ) -> impl Iterator<Item = &SidebarView> {
+        self.available_views(has_paired_computers)
+            .filter(|view| view.enabled)
     }
 
     pub fn enabled_views(&self) -> impl Iterator<Item = &SidebarView> {
-        self.phase_1a_views().filter(|view| view.enabled)
+        self.enabled_views_for(false)
     }
 
+    pub fn enabled_count_for(&self, has_paired_computers: bool) -> usize {
+        self.enabled_views_for(has_paired_computers).count()
+    }
+
+    #[cfg(test)]
     pub fn enabled_count(&self) -> usize {
-        self.enabled_views().count()
+        self.enabled_count_for(false)
     }
 
-    pub fn is_preset_enabled(&self, preset: PresetKind) -> bool {
-        preset.is_phase_1a()
+    pub fn is_preset_enabled_for(&self, preset: PresetKind, has_paired_computers: bool) -> bool {
+        preset.available(has_paired_computers)
             && self
                 .views
                 .iter()
                 .any(|view| view.preset == preset && view.enabled)
+    }
+
+    pub fn is_preset_enabled(&self, preset: PresetKind) -> bool {
+        self.is_preset_enabled_for(preset, false)
     }
 
     pub fn view(&self, preset: PresetKind) -> SidebarView {
@@ -815,14 +943,50 @@ impl SidebarSettings {
         self.views.iter_mut().find(|view| view.preset == preset)
     }
 
-    pub fn active_session_preset(&self) -> PresetKind {
+    pub fn fallback_single_host_preset(&self) -> PresetKind {
+        if let Some(preset) = self
+            .last_single_host_view
+            .filter(|preset| self.is_preset_enabled_for(*preset, false))
+        {
+            return preset;
+        }
+        if self.is_preset_enabled_for(self.last_view, false) {
+            return self.last_view;
+        }
+        self.enabled_views_for(false)
+            .next()
+            .map(|view| view.preset)
+            .unwrap_or(PresetKind::Projects)
+    }
+
+    pub fn effective_selection(&self, has_paired_computers: bool) -> SidebarSelection {
         match self.current {
-            SidebarSelection::View(preset) if self.is_preset_enabled(preset) => preset,
+            SidebarSelection::View(preset)
+                if self.is_preset_enabled_for(preset, has_paired_computers) =>
+            {
+                SidebarSelection::View(preset)
+            }
+            SidebarSelection::View(_) => {
+                SidebarSelection::View(self.active_session_preset_for(has_paired_computers))
+            }
+            team => team,
+        }
+    }
+
+    pub fn active_session_preset_for(&self, has_paired_computers: bool) -> PresetKind {
+        match self.current {
+            SidebarSelection::View(preset)
+                if self.is_preset_enabled_for(preset, has_paired_computers) =>
+            {
+                preset
+            }
             _ => {
-                if self.is_preset_enabled(self.last_view) {
+                if self.is_preset_enabled_for(self.last_view, has_paired_computers) {
                     self.last_view
+                } else if !has_paired_computers {
+                    self.fallback_single_host_preset()
                 } else {
-                    self.enabled_views()
+                    self.enabled_views_for(true)
                         .next()
                         .map(|view| view.preset)
                         .unwrap_or(PresetKind::Projects)
@@ -831,13 +995,21 @@ impl SidebarSettings {
         }
     }
 
-    pub fn active_session_view(&self) -> SidebarView {
-        self.view(self.active_session_preset())
+    pub fn active_session_preset(&self) -> PresetKind {
+        self.active_session_preset_for(false)
     }
 
-    pub fn select(&mut self, selection: SidebarSelection) -> bool {
+    pub fn active_session_view_for(&self, has_paired_computers: bool) -> SidebarView {
+        self.view(self.active_session_preset_for(has_paired_computers))
+    }
+
+    pub fn active_session_view(&self) -> SidebarView {
+        self.active_session_view_for(false)
+    }
+
+    pub fn select_for(&mut self, selection: SidebarSelection, has_paired_computers: bool) -> bool {
         if let SidebarSelection::View(preset) = selection {
-            if !self.is_preset_enabled(preset) {
+            if !self.is_preset_enabled_for(preset, has_paired_computers) {
                 return false;
             }
         }
@@ -847,13 +1019,67 @@ impl SidebarSettings {
         self.current = selection;
         if let SidebarSelection::View(preset) = selection {
             self.last_view = preset;
+            if preset.is_single_host() {
+                self.last_single_host_view = Some(preset);
+            }
         }
         true
     }
 
-    pub fn cycle_session_view(&mut self) -> bool {
+    /// Exit All Hosts into a valid enabled single-host view (`Projects` or
+    /// `Active`), re-enabling the fallback view if every single-host view was
+    /// previously disabled while All Hosts was the sole enabled view.
+    pub fn select_single_host_fallback(&mut self) -> bool {
+        let mut changed = false;
+        let fallback = self.fallback_single_host_preset();
+        if !self.is_preset_enabled_for(fallback, false) {
+            if let Some(view) = self.views.iter_mut().find(|view| view.preset == fallback) {
+                view.enabled = true;
+                changed = true;
+            }
+        }
+        changed |= self.select_for(SidebarSelection::View(fallback), true);
+        changed
+    }
+
+    #[cfg(test)]
+    pub fn select(&mut self, selection: SidebarSelection) -> bool {
+        self.select_for(selection, false)
+    }
+
+    pub fn reconcile_availability(&mut self, has_paired_computers: bool) -> bool {
+        if has_paired_computers {
+            return false;
+        }
+        let mut changed = false;
+        if self.enabled_count_for(false) == 0 {
+            if let Some(first) = self
+                .views
+                .iter_mut()
+                .find(|view| view.preset.is_single_host())
+            {
+                first.enabled = true;
+                changed = true;
+            }
+        }
+        let fallback = self.fallback_single_host_preset();
+        if !self.is_preset_enabled_for(self.last_view, false) {
+            self.last_view = fallback;
+            changed = true;
+        }
+        if let SidebarSelection::View(preset) = self.current {
+            if !self.is_preset_enabled_for(preset, false) {
+                self.current = SidebarSelection::View(fallback);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub fn cycle_session_view_for(&mut self, has_paired_computers: bool) -> bool {
         let enabled = self
-            .enabled_views()
+            .enabled_views_for(has_paired_computers)
             .map(|view| view.preset)
             .collect::<Vec<_>>();
         if enabled.is_empty() {
@@ -868,6 +1094,9 @@ impl SidebarSettings {
                 };
                 self.current = SidebarSelection::View(target);
                 self.last_view = target;
+                if target.is_single_host() {
+                    self.last_single_host_view = Some(target);
+                }
                 true
             }
             SidebarSelection::View(current) => {
@@ -881,16 +1110,32 @@ impl SidebarSettings {
                 }
                 self.current = SidebarSelection::View(next);
                 self.last_view = next;
+                if next.is_single_host() {
+                    self.last_single_host_view = Some(next);
+                }
                 true
             }
         }
     }
 
-    pub fn set_enabled(&mut self, preset: PresetKind, enabled: bool) -> bool {
-        if !preset.is_phase_1a() {
+    #[cfg(test)]
+    pub fn cycle_session_view(&mut self) -> bool {
+        self.cycle_session_view_for(false)
+    }
+
+    pub fn set_enabled_for(
+        &mut self,
+        preset: PresetKind,
+        enabled: bool,
+        has_paired_computers: bool,
+    ) -> bool {
+        if !preset.available(has_paired_computers) {
             return false;
         }
-        if !enabled && self.is_preset_enabled(preset) && self.enabled_count() <= 1 {
+        if !enabled
+            && self.is_preset_enabled_for(preset, has_paired_computers)
+            && self.enabled_count_for(has_paired_computers) <= 1
+        {
             return false;
         }
         let Some(view) = self.view_mut(preset) else {
@@ -901,39 +1146,57 @@ impl SidebarSettings {
         }
         view.enabled = enabled;
         self.normalize();
+        if !has_paired_computers {
+            self.reconcile_availability(false);
+        }
         true
     }
 
-    pub fn move_view(&mut self, preset: PresetKind, to_index: usize) -> bool {
-        if !preset.is_phase_1a() {
+    #[cfg(test)]
+    pub fn set_enabled(&mut self, preset: PresetKind, enabled: bool) -> bool {
+        self.set_enabled_for(preset, enabled, false)
+    }
+
+    pub fn move_view_for(
+        &mut self,
+        preset: PresetKind,
+        to_index: usize,
+        has_paired_computers: bool,
+    ) -> bool {
+        if !preset.available(has_paired_computers) {
             return false;
         }
-        let phase_1a_positions = self
+        let positions = self
             .views
             .iter()
             .enumerate()
-            .filter_map(|(idx, view)| view.preset.is_phase_1a().then_some(idx))
+            .filter_map(|(idx, view)| view.preset.available(has_paired_computers).then_some(idx))
             .collect::<Vec<_>>();
-        let Some(from_rank) = phase_1a_positions
+        let Some(from_rank) = positions
             .iter()
             .position(|&idx| self.views[idx].preset == preset)
         else {
             return false;
         };
-        let to_rank = to_index.min(phase_1a_positions.len().saturating_sub(1));
+        let to_rank = to_index.min(positions.len().saturating_sub(1));
         if from_rank == to_rank {
             return false;
         }
-        let mut reordered = phase_1a_positions
+        let mut reordered = positions
             .iter()
             .map(|&idx| self.views[idx].clone())
             .collect::<Vec<_>>();
         let moved = reordered.remove(from_rank);
         reordered.insert(to_rank, moved);
-        for (slot, view) in phase_1a_positions.into_iter().zip(reordered) {
+        for (slot, view) in positions.into_iter().zip(reordered) {
             self.views[slot] = view;
         }
         true
+    }
+
+    #[cfg(test)]
+    pub fn move_view(&mut self, preset: PresetKind, to_index: usize) -> bool {
+        self.move_view_for(preset, to_index, false)
     }
 
     pub fn reset_view_defaults(&mut self, preset: PresetKind) -> bool {
@@ -1069,6 +1332,7 @@ impl RemoteSidebarSettings {
         settings.sidebar.current = self.current;
         settings.sidebar.last_view = self.last_view;
         settings.sidebar.normalize();
+        settings.sidebar.reconcile_availability(false);
         settings.sidebar_roles_open = self.roles_open;
         settings.sidebar_projects_open = self.projects_open;
         settings.sidebar_chats_open = self.chats_open;
@@ -1123,6 +1387,9 @@ pub struct AppSettings {
     pub sidebar_collapsed_roles: BTreeSet<String>,
     pub sidebar_collapsed_projects: BTreeSet<String>,
     pub sidebar_collapsed_active_groups: BTreeSet<String>,
+    /// Collapsed host sections in All Hosts (#1665), keyed by computer id or `"__this_computer__"`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sidebar_collapsed_hosts: BTreeSet<String>,
     /// Collapsed linked groups (#748), by the node id of the tab heading them.
     pub sidebar_collapsed_link_groups: BTreeSet<String>,
     pub remote_sidebars: BTreeMap<String, RemoteSidebarSettings>,
@@ -1213,6 +1480,7 @@ impl Default for AppSettings {
             sidebar_collapsed_roles: BTreeSet::new(),
             sidebar_collapsed_projects: BTreeSet::new(),
             sidebar_collapsed_active_groups: BTreeSet::new(),
+            sidebar_collapsed_hosts: BTreeSet::new(),
             sidebar_collapsed_link_groups: BTreeSet::new(),
             remote_sidebars: BTreeMap::new(),
             chat_view_history: Vec::new(),
@@ -1378,6 +1646,8 @@ impl AppSettings {
             normalize_agent_set(std::mem::take(&mut self.sidebar_collapsed_roles));
         self.sidebar_collapsed_projects =
             normalize_agent_set(std::mem::take(&mut self.sidebar_collapsed_projects));
+        self.sidebar_collapsed_hosts =
+            normalize_agent_set(std::mem::take(&mut self.sidebar_collapsed_hosts));
         self.chat_view_history =
             normalize_chat_view_history(std::mem::take(&mut self.chat_view_history));
         self.remote_chat_view_history = std::mem::take(&mut self.remote_chat_view_history)
@@ -1430,7 +1700,34 @@ impl AppSettings {
         let sidebars = migrate(&mut self.remote_sidebars, computers);
         let places = migrate(&mut self.palette_recent_remote_places, computers);
         let history = migrate(&mut self.remote_chat_view_history, computers);
-        sidebars || places || history
+        let mut hosts_migrated = false;
+        for view in &mut self.sidebar.views {
+            if let HostScope::Specific(ids) = &mut view.hosts {
+                for id in ids.iter_mut() {
+                    if id.parse::<u64>().is_ok()
+                        && let Some(host) = computers.iter().find(|c| c.matches_relay_id(id))
+                    {
+                        *id = host.id.clone();
+                        hosts_migrated = true;
+                    }
+                }
+                view.hosts.normalize();
+            }
+        }
+        let pending_collapsed: Vec<_> = self
+            .sidebar_collapsed_hosts
+            .iter()
+            .filter(|id| id.parse::<u64>().is_ok())
+            .cloned()
+            .collect();
+        for host_id in pending_collapsed {
+            self.sidebar_collapsed_hosts.remove(&host_id);
+            if let Some(host) = computers.iter().find(|c| c.matches_relay_id(&host_id)) {
+                self.sidebar_collapsed_hosts.insert(host.id.clone());
+            }
+            hosts_migrated = true;
+        }
+        sidebars || places || history || hosts_migrated
     }
 
     pub fn chat_view_history_for(&self, remote_computer: Option<&str>) -> &[String] {

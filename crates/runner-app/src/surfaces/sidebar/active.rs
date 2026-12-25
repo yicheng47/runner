@@ -1032,7 +1032,7 @@ impl Sidebar {
             .into_any_element()
     }
 
-    fn is_renaming_row(&self, source: &SidebarRow) -> bool {
+    pub(super) fn is_renaming_row(&self, source: &SidebarRow) -> bool {
         self.rename.as_ref().is_some_and(|rename| match source {
             SidebarRow::Tab { node, .. } => rename.target.matches(NodeType::Tab, &node.id),
             SidebarRow::Mission { summary, .. } => rename
@@ -1513,6 +1513,8 @@ impl Sidebar {
             SidebarActivationTarget::Mission { mission_id, .. } => {
                 self.mission_selected(mission_id, cx)
             }
+            SidebarActivationTarget::RemoteTab { .. }
+            | SidebarActivationTarget::RemoteMission { .. } => false,
         };
         let (label, icon) = row.title_and_icon_in(|id| self.live_title(id, cx), in_role_group);
         let location = match &row.source {
@@ -1685,6 +1687,8 @@ impl Sidebar {
                     this.active_project_id = project_id.clone();
                     this.open_mission(mission_id.clone(), window, cx);
                 }
+                SidebarActivationTarget::RemoteTab { .. }
+                | SidebarActivationTarget::RemoteMission { .. } => {}
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1926,6 +1930,9 @@ impl Sidebar {
         live_title: impl Fn(&str) -> Option<String>,
         cx: &App,
     ) -> Option<SidebarPreviewData> {
+        if view.preset == crate::app_settings::PresetKind::AllHosts {
+            return self.preview_all_hosts_for_tabs(tabs, view, live_title, cx);
+        }
         let all = self.resolved_sidebar_rows_for_tabs(tabs, cx);
         if all.is_empty() {
             return None;
@@ -2005,6 +2012,7 @@ impl Sidebar {
                 icon,
                 live: row.is_live(),
                 pinned,
+                host_tag: None,
                 attention: row_attention(row),
                 missions,
             }
@@ -2047,7 +2055,7 @@ impl Sidebar {
                     recents: build_items(&projection.recents, false),
                 })
             }
-            crate::app_settings::PresetKind::Active | crate::app_settings::PresetKind::AllHosts => {
+            crate::app_settings::PresetKind::Active => {
                 let projection = self.resolved_active_projection_from_rows(all, view, &index, cx);
                 let build_list = |items: &[ActiveGroupItem],
                                   mark_pinned: bool,
@@ -2091,6 +2099,7 @@ impl Sidebar {
                     missions: build_list(&projection.missions, false, false),
                 })
             }
+            crate::app_settings::PresetKind::AllHosts => unreachable!("handled above"),
         }
     }
 }
@@ -2112,6 +2121,7 @@ pub(crate) struct SidebarPreviewRow {
     pub(crate) icon: ChatIcon,
     pub(crate) live: bool,
     pub(crate) pinned: bool,
+    pub(crate) host_tag: Option<String>,
     pub(crate) attention: AttentionState,
     pub(crate) missions: Vec<SidebarPreviewMission>,
 }
@@ -2122,6 +2132,17 @@ pub(crate) struct SidebarPreviewRoleGroup {
     pub(crate) handle: String,
     pub(crate) label: String,
     pub(crate) visible_rows: Vec<SidebarPreviewRow>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SidebarPreviewHostSection {
+    pub(crate) key: String,
+    pub(crate) name: String,
+    pub(crate) icon: &'static str,
+    pub(crate) status_label: Option<String>,
+    pub(crate) is_offline: bool,
+    pub(crate) quality: crate::surfaces::remote_client::LinkQuality,
+    pub(crate) rows: Vec<SidebarPreviewRow>,
 }
 
 pub(crate) enum SidebarPreviewData {
@@ -2135,5 +2156,10 @@ pub(crate) enum SidebarPreviewData {
         roles: Vec<SidebarPreviewRoleGroup>,
         sessions: Vec<SidebarPreviewRow>,
         missions: Vec<SidebarPreviewRow>,
+    },
+    AllHosts {
+        pinned: Vec<SidebarPreviewRow>,
+        online_hosts: Vec<SidebarPreviewHostSection>,
+        unavailable_hosts: Vec<SidebarPreviewHostSection>,
     },
 }

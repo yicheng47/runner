@@ -71,7 +71,14 @@ impl MissionWorkspace {
                     .update(cx, |this, cx| this.render_mission_info_popover_card(cx))
                     .unwrap_or_else(|_| div().into_any_element())
             });
-        let title = mission.title;
+        let title = if self.client.is_remote() {
+            self.remote_host_prefix
+                .as_deref()
+                .map(|host| format!("{host} · {}", mission.title))
+                .unwrap_or(mission.title)
+        } else {
+            mission.title
+        };
         self.action_menu.update(cx, |menu, cx| {
             menu.set_header_renderer(Some(header_renderer), cx);
             menu.set_trigger_label(

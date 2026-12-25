@@ -90,6 +90,7 @@ impl NativeRoot {
                     .detach();
                 });
             } else {
+                self.exit_all_hosts_to_local_single_host(window, cx);
                 self.return_to_this_computer(window, cx);
             }
         } else if !computer.paired {
@@ -101,11 +102,47 @@ impl NativeRoot {
             );
         } else {
             if !new_window {
+                self.exit_all_hosts_for_remote_single_host(cx);
                 self.clear_template_import_modal();
             }
             self.remote_client.open_computer(computer, new_window, cx);
         }
         cx.notify();
+    }
+
+    fn exit_all_hosts_to_local_single_host(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.all_hosts_mode
+            && self.settings(cx).sidebar.current
+                != crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::AllHosts,
+                )
+        {
+            return;
+        }
+        self.all_hosts_mode = false;
+        self.all_hosts_follows.clear();
+        self.update_app_settings(cx, true, |settings| {
+            settings.sidebar.select_single_host_fallback()
+        });
+        self.last_local_sidebar_selection = self.settings(cx).sidebar.current;
+        self.sync_remote_all_hosts_chrome(cx);
+        self.sync_sidebar_shortcut_rows(cx);
+    }
+
+    fn exit_all_hosts_for_remote_single_host(&mut self, cx: &mut Context<Self>) {
+        if !self.all_hosts_mode {
+            return;
+        }
+        // Keep the single-host remote choice scoped to this window without
+        // mutating the shared local sidebar selection used by other windows.
+        self.all_hosts_mode = false;
+        self.all_hosts_follows.clear();
+        self.sync_remote_all_hosts_chrome(cx);
+        self.sync_sidebar_shortcut_rows(cx);
     }
 
     pub(crate) fn visit_computer(
@@ -114,10 +151,31 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .remote_client
-            .visit_computer(computer, &self.window_label, window, cx)
-        {
+        self.exit_all_hosts_for_remote_single_host(cx);
+        self.visit_computer_inner(computer, None, false, window, cx);
+    }
+
+    pub(crate) fn visit_computer_inner(
+        &mut self,
+        computer: Computer,
+        initial_item: Option<RemoteItem>,
+        keep_all_hosts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let collapsed = if keep_all_hosts {
+            self.sidebar_collapsed
+        } else {
+            false
+        };
+        if self.remote_client.visit_computer_with_item(
+            computer,
+            initial_item,
+            collapsed,
+            &self.window_label,
+            window,
+            cx,
+        ) {
             self.settings_return_remote_drawer_shell = None;
             self.clear_remote_transients();
             self.dismiss_remote_toasts(cx);
@@ -131,10 +189,23 @@ impl NativeRoot {
             self.report_current_subjects(cx);
             self.sync_remote_state(cx);
             self.sync_remote_visibility(window, cx);
+            self.sync_remote_all_hosts_chrome(cx);
+            if keep_all_hosts {
+                self.sidebar.update(cx, |_, cx| cx.notify());
+            }
         }
     }
 
     pub(crate) fn return_to_this_computer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.return_to_this_computer_inner(false, window, cx);
+    }
+
+    pub(crate) fn return_to_this_computer_inner(
+        &mut self,
+        keep_all_hosts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings_return_remote_drawer_shell = None;
         self.clear_remote_transients();
         self.dismiss_remote_toasts(cx);
@@ -144,16 +215,332 @@ impl NativeRoot {
         let in_settings = self.route == crate::surfaces::AppRoute::Settings;
         self.remote_client
             .return_to_this_computer(!in_settings, window, cx);
-        let local_selection = self.settings(cx).sidebar.current;
-        if local_selection != self.last_local_sidebar_selection {
-            self.last_local_sidebar_selection = local_selection;
-            self.ensure_sidebar_team_loaded(local_selection, cx);
-            self.sync_sidebar_shortcut_rows(cx);
+        if !keep_all_hosts {
+            let local_selection = self.settings(cx).sidebar.current;
+            if local_selection != self.last_local_sidebar_selection {
+                self.last_local_sidebar_selection = local_selection;
+                self.ensure_sidebar_team_loaded(local_selection, cx);
+                self.sync_sidebar_shortcut_rows(cx);
+            }
+        } else {
+            self.sidebar.update(cx, |_, cx| cx.notify());
         }
         if in_settings && window.focused(cx).is_none() {
             self.focus_settings_page(window, cx);
         }
         self.sync_window_activation(window, cx);
+    }
+
+    pub(crate) fn open_local_tab_from_all_hosts(
+        &mut self,
+        tab_id: &str,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_active() {
+            self.return_to_this_computer_inner(true, window, cx);
+        }
+        self.activate_sidebar_session(tab_id, session_id, window, cx);
+        self.sidebar.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    pub(crate) fn open_local_mission_from_all_hosts(
+        &mut self,
+        mission_id: String,
+        project_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_active() {
+            self.return_to_this_computer_inner(true, window, cx);
+        }
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_active_project(project_id, cx);
+        });
+        self.open_mission(mission_id, window, cx);
+        self.sidebar.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    pub(crate) fn open_remote_tab_from_all_hosts(
+        &mut self,
+        computer_id: &str,
+        tab_id: String,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(computer) = self
+            .app_store
+            .read(cx)
+            .remote_clients
+            .read(cx)
+            .computers
+            .iter()
+            .find(|c| c.id == computer_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.window_active = window.is_window_active();
+        if self.remote_client.computer_id() != Some(computer_id) {
+            self.visit_computer_inner(
+                computer,
+                Some(RemoteItem::Tab(tab_id.clone())),
+                true,
+                window,
+                cx,
+            );
+        }
+        self.select_remote_item(RemoteItem::Tab(tab_id), cx);
+        if let Some(layout) = self.front_page_layout_mut() {
+            layout.focus_session(&session_id);
+        }
+        self.sync_remote_all_hosts_chrome(cx);
+        self.record_active_remote_tab_viewed(cx);
+        self.focus_active_terminal(window, cx);
+        self.sidebar.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    pub(crate) fn open_remote_mission_from_all_hosts(
+        &mut self,
+        computer_id: &str,
+        mission_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(computer) = self
+            .app_store
+            .read(cx)
+            .remote_clients
+            .read(cx)
+            .computers
+            .iter()
+            .find(|c| c.id == computer_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.window_active = window.is_window_active();
+        if self.remote_client.computer_id() != Some(computer_id) {
+            self.visit_computer_inner(
+                computer,
+                Some(RemoteItem::Mission(mission_id.clone())),
+                true,
+                window,
+                cx,
+            );
+        }
+        self.select_remote_item(RemoteItem::Mission(mission_id), cx);
+        self.sync_remote_all_hosts_chrome(cx);
+        self.sidebar.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    pub(crate) fn open_new_tab_for_all_hosts(
+        &mut self,
+        host: crate::surfaces::sidebar::AllHostsKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_all_hosts_launcher_host(
+            host,
+            crate::surfaces::start_chat::launcher::Step::Start,
+            String::new(),
+            None,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn switch_local_view_from_all_hosts(
+        &mut self,
+        preset: crate::app_settings::PresetKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_active() {
+            self.return_to_this_computer_inner(false, window, cx);
+        }
+        self.select_sidebar_view(
+            crate::app_settings::SidebarSelection::View(preset),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_pair_again_from_all_hosts(
+        &mut self,
+        computer: Computer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_client
+            .open_computer_pair(computer, pairing::Purpose::PairOnly, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_remote_pin_from_all_hosts(
+        &mut self,
+        computer_id: String,
+        node: crate::surfaces::front_page::model::SidebarNodeDisplay,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let clients = model::state(&self.app_store, cx);
+        let Some(computer) = clients
+            .read(cx)
+            .computers
+            .iter()
+            .find(|c| c.id == computer_id)
+            .cloned()
+        else {
+            return;
+        };
+        let access = clients.update(cx, |state, cx| state.front_page_access(&computer, cx));
+        let client =
+            crate::surfaces::front_page::FrontPageClient::remote(self.core(cx).clone(), access);
+        let task = cx.background_spawn(async move {
+            if !client.features_discovered() {
+                client.discover().map_err(|error| error.to_string())?;
+            }
+            if !client.supports(&["pin"]) {
+                return Err("This action is unavailable on the selected computer.".to_owned());
+            }
+            client
+                .pin(&node, !pinned)
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Err(error) = task.await {
+                let _ = weak.update(cx, |root, cx| {
+                    root.show_remote_action_error(computer_id, "sidebar".into(), error, None, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn reorder_remote_pinned_from_all_hosts(
+        &mut self,
+        computer_id: String,
+        unlink_mission_id: Option<String>,
+        pin_node: Option<crate::surfaces::front_page::model::SidebarNodeDisplay>,
+        order: Vec<crate::surfaces::front_page::model::SidebarNodeDisplay>,
+        cx: &mut Context<Self>,
+    ) {
+        let clients = model::state(&self.app_store, cx);
+        let Some(computer) = clients
+            .read(cx)
+            .computers
+            .iter()
+            .find(|c| c.id == computer_id)
+            .cloned()
+        else {
+            return;
+        };
+        let access = clients.update(cx, |state, cx| state.front_page_access(&computer, cx));
+        let client =
+            crate::surfaces::front_page::FrontPageClient::remote(self.core(cx).clone(), access);
+        let task = cx.background_spawn(async move {
+            let mut required = vec!["reorderPinned"];
+            if unlink_mission_id.is_some() {
+                required.push("unlinkMission");
+            }
+            if pin_node.is_some() {
+                required.push("pin");
+            }
+            if !client.features_discovered() {
+                client.discover().map_err(|error| error.to_string())?;
+            }
+            if !client.supports(&required) {
+                return Err("This action is unavailable on the selected computer.".to_owned());
+            }
+            if let Some(mission_id) = unlink_mission_id {
+                client
+                    .unlink_mission(mission_id)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())?;
+            }
+            if let Some(node) = pin_node {
+                client.pin(&node, true).map_err(|error| error.to_string())?;
+            }
+            client
+                .reorder_pinned(&order)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Err(error) = task.await {
+                let _ = weak.update(cx, |root, cx| {
+                    root.show_remote_action_error(computer_id, "sidebar".into(), error, None, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn link_remote_mission_from_all_hosts(
+        &mut self,
+        computer_id: String,
+        mission_node: crate::surfaces::front_page::model::SidebarNodeDisplay,
+        target_project: Option<crate::surfaces::front_page::model::SidebarNodeDisplay>,
+        move_order: Option<Vec<crate::surfaces::front_page::model::SidebarNodeDisplay>>,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let clients = model::state(&self.app_store, cx);
+        let Some(computer) = clients
+            .read(cx)
+            .computers
+            .iter()
+            .find(|c| c.id == computer_id)
+            .cloned()
+        else {
+            return;
+        };
+        let access = clients.update(cx, |state, cx| state.front_page_access(&computer, cx));
+        let client =
+            crate::surfaces::front_page::FrontPageClient::remote(self.core(cx).clone(), access);
+        let Some(mission_id) = mission_node.ref_id.clone() else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            let required: &[&str] = if move_order.is_some() {
+                &["move", "linkMission"]
+            } else {
+                &["linkMission"]
+            };
+            if !client.features_discovered() {
+                client.discover().map_err(|error| error.to_string())?;
+            }
+            if !client.supports(required) {
+                return Err("This action is unavailable on the selected computer.".to_owned());
+            }
+            if let Some(order) = move_order {
+                client
+                    .move_item(&mission_node, target_project.as_ref(), &order)
+                    .map_err(|error| error.to_string())?;
+            }
+            client
+                .link_mission(mission_id, session_id)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Err(error) = task.await {
+                let _ = weak.update(cx, |root, cx| {
+                    root.show_remote_action_error(computer_id, "sidebar".into(), error, None, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn open_this_computer_settings(

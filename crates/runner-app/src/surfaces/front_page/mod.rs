@@ -67,7 +67,18 @@ impl crate::NativeRoot {
 }
 
 impl crate::NativeRoot {
+    /// The sidebar currently displayed in the window: the window's persistent
+    /// local sidebar while viewing All Hosts, otherwise the active host's sidebar.
     pub(crate) fn front_page_sidebar(&self) -> gpui::Entity<crate::surfaces::Sidebar> {
+        if self.all_hosts_mode {
+            return self.sidebar.clone();
+        }
+        self.active_host_sidebar()
+    }
+
+    /// The sidebar bound to the workspace's currently displayed host (remote
+    /// host when viewing a remote workspace, otherwise the local sidebar).
+    pub(crate) fn active_host_sidebar(&self) -> gpui::Entity<crate::surfaces::Sidebar> {
         self.remote_client
             .sidebar()
             .unwrap_or_else(|| self.sidebar.clone())
@@ -143,11 +154,17 @@ impl crate::NativeRoot {
 
 impl crate::NativeRoot {
     pub(crate) fn front_page_sidebar_collapsed(&self) -> bool {
+        if self.all_hosts_mode {
+            return self.sidebar_collapsed;
+        }
         self.remote_client
             .sidebar_collapsed()
             .unwrap_or(self.sidebar_collapsed)
     }
     pub(crate) fn front_page_sidebar_width(&self, cx: &gpui::App) -> f32 {
+        if self.all_hosts_mode {
+            return self.settings(cx).sidebar_width;
+        }
         self.remote_client
             .sidebar_width()
             .unwrap_or(self.settings(cx).sidebar_width)

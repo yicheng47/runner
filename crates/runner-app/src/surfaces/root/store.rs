@@ -46,9 +46,32 @@ impl NativeRoot {
             {
                 let selection = settings.sidebar.current;
                 self.last_local_sidebar_selection = selection;
+                self.all_hosts_mode = match selection {
+                    crate::app_settings::SidebarSelection::View(
+                        crate::app_settings::PresetKind::AllHosts,
+                    ) => self.has_paired_computers(cx),
+                    crate::app_settings::SidebarSelection::View(_) => false,
+                    crate::app_settings::SidebarSelection::Crews
+                    | crate::app_settings::SidebarSelection::Roles => self.all_hosts_mode,
+                };
                 self.ensure_sidebar_team_loaded(selection, cx);
                 self.sync_sidebar_shortcut_rows(cx);
             }
+            if self.all_hosts_mode
+                && (matches!(
+                    settings.sidebar.current,
+                    crate::app_settings::SidebarSelection::View(preset)
+                        if preset != crate::app_settings::PresetKind::AllHosts
+                ) || !settings.sidebar.is_preset_enabled_for(
+                    crate::app_settings::PresetKind::AllHosts,
+                    self.has_paired_computers(cx),
+                ))
+            {
+                self.all_hosts_mode = false;
+                self.sync_remote_all_hosts_chrome(cx);
+                self.sync_sidebar_shortcut_rows(cx);
+            }
+            self.sync_all_hosts_follows(cx);
             let language = self.settings(cx).language.key();
             self.settings_page
                 .language

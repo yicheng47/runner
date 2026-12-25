@@ -4408,7 +4408,7 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         store
             .settings
             .sidebar
-            .phase_1a_views()
+            .available_views(false)
             .map(|v| v.preset)
             .collect::<Vec<_>>()
     });
@@ -4475,7 +4475,7 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         store
             .settings
             .sidebar
-            .phase_1a_views()
+            .available_views(false)
             .map(|v| v.preset)
             .collect::<Vec<_>>()
     });
@@ -4504,7 +4504,7 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
         store
             .settings
             .sidebar
-            .phase_1a_views()
+            .available_views(false)
             .map(|v| v.preset)
             .collect::<Vec<_>>()
     });

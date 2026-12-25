@@ -521,6 +521,7 @@ pub(crate) struct MissionWorkspace {
     /// linked mission's group is pinned elsewhere or switches pin-blocking views.
     menu_pinned: bool,
     menu_pin_blocked: bool,
+    remote_host_prefix: Option<String>,
     pub(crate) rename_modal: Option<MissionRenameModal>,
     mission_id_copy: Entity<CopyValueButton>,
     mission_worktree_copy: Entity<CopyValueButton>,

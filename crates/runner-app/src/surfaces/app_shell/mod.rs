@@ -372,9 +372,15 @@ impl NativeRoot {
                         this.sidebar_resizing = true;
                         cx.notify();
                     }
-                    if this.route != AppRoute::Settings && this.remote_client.is_active() {
+                    if this.route != AppRoute::Settings
+                        && this.remote_client.is_active()
+                        && !this.all_hosts_mode
+                    {
                         this.remote_client.set_sidebar_width(width, cx);
                         return;
+                    }
+                    if this.remote_client.is_active() && this.all_hosts_mode {
+                        this.remote_client.set_sidebar_width(width, cx);
                     }
                     this.update_app_settings(cx, false, |settings| {
                         if settings.sidebar_width == width {
@@ -387,7 +393,10 @@ impl NativeRoot {
             ))
             .on_drop(cx.listener(|this, _: &SidebarResizeDrag, _, cx| {
                 this.finish_sidebar_resize(cx);
-                if this.route == AppRoute::Settings || this.remote_client.is_local() {
+                if this.route == AppRoute::Settings
+                    || this.remote_client.is_local()
+                    || this.all_hosts_mode
+                {
                     this.save_settings(cx);
                 }
             }))

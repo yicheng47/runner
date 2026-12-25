@@ -422,9 +422,11 @@ impl RemoteClient {
             .map(|pane| pane.attachment.terminal_focus.clone())
     }
 
-    pub(crate) fn visit_computer(
+    pub(crate) fn visit_computer_with_item(
         &mut self,
         computer: Computer,
+        initial_item: Option<Item>,
+        sidebar_collapsed: bool,
         window_label: &str,
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
@@ -524,6 +526,15 @@ impl RemoteClient {
             .remove(&computer.id)
             .filter(|_| clients.read(cx).overviews.contains_key(&computer.id))
             .unwrap_or_default();
+        let initial_activate_tab = match &initial_item {
+            Some(Item::Tab(id)) => Some(id.clone()),
+            _ => None,
+        };
+        let initial_activate_mission = match &initial_item {
+            Some(Item::Mission(id)) => Some(id.clone()),
+            _ => None,
+        };
+        let initial_active = initial_item.or(selection.active);
         let shell = cx.weak_entity();
         let sidebar =
             cx.new(|sidebar_cx| Sidebar::new(shell, self.app_store.clone(), None, sidebar_cx));
@@ -546,13 +557,13 @@ impl RemoteClient {
         self.workspace = Some(RemoteWindow {
             mission_workspace,
             sidebar,
-            sidebar_collapsed: false,
+            sidebar_collapsed,
             sidebar_width: self.settings(cx).sidebar_width,
             front_page,
             computer,
             _follow: follow,
             _usage: usage,
-            active: selection.active,
+            active: initial_active,
             layouts: selection.layouts,
             chat_panel_open_by_tab: HashMap::new(),
             chat_panel_modes: HashMap::new(),
@@ -599,8 +610,8 @@ impl RemoteClient {
             opened_tabs: HashSet::new(),
             opened_missions: HashSet::new(),
             take_sessions: HashSet::new(),
-            activate_tab: None,
-            activate_mission: None,
+            activate_tab: initial_activate_tab,
+            activate_mission: initial_activate_mission,
             viewed_tabs: Vec::new(),
             landed_at: None,
             form_generation: 0,
@@ -677,6 +688,12 @@ impl RemoteClient {
             Some(crate::surfaces::remote_client::RemoteItem::Mission(_))
         )
         .then(|| remote.mission_workspace.clone())
+    }
+
+    pub(crate) fn mission_workspace_entity(&self) -> Option<Entity<MissionWorkspace>> {
+        self.workspace
+            .as_ref()
+            .map(|remote| remote.mission_workspace.clone())
     }
 
     pub(crate) fn computer_id(&self) -> Option<&str> {

@@ -807,6 +807,38 @@ impl RemoteClient {
         changed
     }
 
+    pub(crate) fn fallback_remote_item(&self, cx: &App) -> Option<RemoteItem> {
+        let remote = self.workspace.as_ref()?;
+        let clients = state(&self.app_store, cx);
+        let overview = clients.read(cx).overviews.get(&remote.computer.id)?;
+        remote
+            .viewed_tabs
+            .iter()
+            .rev()
+            .find(|tab| remote.layouts.contains_key(*tab))
+            .map(|tab| RemoteItem::Tab(tab.clone()))
+            .or_else(|| {
+                overview
+                    .tabs
+                    .first()
+                    .map(|tab| RemoteItem::Tab(tab.id.clone()))
+            })
+            .or_else(|| {
+                overview
+                    .missions
+                    .first()
+                    .map(|mission| RemoteItem::Mission(mission.id.clone()))
+            })
+    }
+
+    pub(crate) fn clear_remote_launcher(&mut self) {
+        if let Some(remote) = self.workspace.as_mut()
+            && matches!(remote.active, Some(RemoteItem::Launcher))
+        {
+            remote.active = None;
+        }
+    }
+
     pub(crate) fn mark_remote_sessions_viewed(&mut self, cx: &mut Context<NativeRoot>) {
         self.mark_remote_sessions_viewed_inner(false, cx);
     }

@@ -525,6 +525,8 @@ impl NativeRoot {
             sidebar_switcher: surfaces::app_shell::SidebarSwitcherState::new(cx),
             sidebar_team_add_menu: surfaces::app_shell::SidebarTeamAddMenuState::new(cx),
             last_local_sidebar_selection: settings.sidebar.current,
+            all_hosts_mode: false,
+            all_hosts_follows: HashMap::new(),
             titlebar_drag_armed: false,
             window_state: initial_window_state
                 .unwrap_or_else(|| window_state::snapshot(window, None)),
@@ -712,6 +714,8 @@ impl NativeRoot {
             AppRoute::Launcher => window.focus(&root.root_focus, cx),
             AppRoute::Chat | AppRoute::ArchivedChat => {}
         }
+        root.reconcile_all_hosts_availability(window, cx);
+        root.sync_all_hosts_follows(cx);
         let initial_sidebar = root.front_page_sidebar().read(cx).sidebar_selection(cx);
         root.ensure_sidebar_team_loaded(initial_sidebar, cx);
         root.sync_window_activation(window, cx);

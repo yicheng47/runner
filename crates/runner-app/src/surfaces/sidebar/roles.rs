@@ -253,7 +253,7 @@ impl Sidebar {
     /// (Active with Roles on) because `node_id` is a grouped direct role chat
     /// or a mission linked to one.
     pub(crate) fn pin_blocked_for_node(&self, node_id: &str, cx: &App) -> bool {
-        if !self.active_session_view(cx).shows_roles_section() {
+        if self.all_hosts_override || !self.active_session_view(cx).shows_roles_section() {
             return false;
         }
         if self.role_key_for_node(node_id, cx).is_some() {
@@ -264,7 +264,8 @@ impl Sidebar {
     }
 
     pub(crate) fn pin_blocked_for_tab(&self, tab_id: &str, layout: &PaneLayout, cx: &App) -> bool {
-        self.active_session_view(cx).shows_roles_section()
+        !self.all_hosts_override
+            && self.active_session_view(cx).shows_roles_section()
             && self.role_key_for_tab(tab_id, Some(layout), cx).is_some()
     }
 
@@ -275,7 +276,7 @@ impl Sidebar {
         linked_chat: Option<&runner_core::protocol::LinkedChat>,
         cx: &App,
     ) -> bool {
-        if !self.active_session_view(cx).shows_roles_section() {
+        if self.all_hosts_override || !self.active_session_view(cx).shows_roles_section() {
             return false;
         }
         let Some(chat) = linked_chat.filter(|chat| !chat.archived) else {

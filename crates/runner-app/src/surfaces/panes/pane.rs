@@ -134,6 +134,14 @@ impl NativeRoot {
                 let session_id = entry.session_id.clone();
                 let live = self.attached_title(&session_id, cx);
                 let label = entry.label(live.as_deref());
+                let label = if self.all_hosts_mode {
+                    self.remote_client
+                        .active_host_name()
+                        .map(|host| format!("{host} · {label}"))
+                        .unwrap_or(label)
+                } else {
+                    label
+                };
                 let shell = entry.identity.runtime == "shell";
                 let status = self
                     .front_page_status(&entry.session_id, cx)

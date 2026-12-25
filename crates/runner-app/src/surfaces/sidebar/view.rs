@@ -74,13 +74,16 @@ impl Sidebar {
     }
 
     pub(crate) fn has_launcher_row_for(&self, shell: &NativeRoot, cx: &App) -> bool {
+        let view = self.active_session_view(cx);
+        if view.preset == PresetKind::AllHosts {
+            return self.launcher_target_host_for(shell, cx).is_some();
+        }
         let key = match self.launcher_row_location_for(shell, None, cx) {
             Some(LauncherRow::Role(key)) => key,
             Some(LauncherRow::Scope(_)) => return true,
             None => return false,
         };
         // The current view's status filter may have hidden the role since launch.
-        let view = self.active_session_view(cx);
         match view.preset {
             PresetKind::Active if view.shows_roles_section() => {
                 let projection = self.resolved_active_projection_for_tabs(&shell.tabs, &view, cx);
@@ -175,7 +178,8 @@ impl Sidebar {
             || (!has_active_drag
                 && (self.dragged_id.is_some()
                     || self.link_drop.is_some()
-                    || self.active_drop.is_some()))
+                    || self.active_drop.is_some()
+                    || self.remote_all_hosts_drop.is_some()))
         {
             tracing::debug!(
                 target: "sidebar::drag",
@@ -192,12 +196,14 @@ impl Sidebar {
             );
             self.link_drop = None;
             self.active_drop = None;
+            self.remote_all_hosts_drop = None;
         }
         if self.front_page.is_remote() && !self.has_remote_overview(cx) {
             return sidebar_contents(div().flex_1().into_any_element()).into_any_element();
         }
         let session_view = self.active_session_view(cx);
         let is_projects = session_view.preset == PresetKind::Projects;
+        let is_all_hosts = session_view.preset == PresetKind::AllHosts;
         let index = self.projection_index(cx);
         let launcher_row = self.launcher_row_location_with_index(&index, cx);
         let mut scroll = sidebar_scroll_container("sidebar-node-scroll", &self.scroll).on_drop(
@@ -205,7 +211,10 @@ impl Sidebar {
                 this.commit_sidebar_drop(&drag.node_id, window, cx);
             }),
         );
-        if is_projects {
+        if is_all_hosts {
+            self.hovered_role = None;
+            scroll = scroll.child(self.render_all_hosts_view(tabs, &session_view, cx));
+        } else if is_projects {
             self.hovered_role = None;
             let projection = match tabs {
                 Some(tabs) => self.resolved_workspace_projection_for_tabs_with_index(

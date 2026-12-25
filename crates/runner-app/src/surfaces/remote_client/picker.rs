@@ -789,7 +789,7 @@ fn local_host() -> &'static runner_core::remote::HostInfo {
     HOST.get_or_init(runner_core::remote::HostInfo::current)
 }
 
-pub(super) fn computer_glyph(computer: &Computer) -> &'static str {
+pub(crate) fn computer_glyph(computer: &Computer) -> &'static str {
     let host = computer.info.hostname.to_lowercase();
     if host.contains("macbook") || host.contains("laptop") {
         "laptop.svg"

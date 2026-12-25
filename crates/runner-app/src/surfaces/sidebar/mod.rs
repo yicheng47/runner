@@ -2,6 +2,7 @@
 
 mod activation;
 mod active;
+pub(crate) mod all_hosts;
 mod archive;
 mod drag;
 mod elements;
@@ -33,8 +34,10 @@ mod worktree_archive;
 use elements::sidebar_tab_target;
 
 pub(crate) use active::{
-    SidebarPreviewData, SidebarPreviewMission, SidebarPreviewRoleGroup, SidebarPreviewRow,
+    SidebarPreviewData, SidebarPreviewHostSection, SidebarPreviewMission, SidebarPreviewRoleGroup,
+    SidebarPreviewRow,
 };
+pub(crate) use all_hosts::{AllHostsKey, LOCAL_HOST_COLLAPSE_KEY};
 pub(crate) use archive::{
     archive_all_confirmation_body, archive_confirmation_counts, archive_targets_for_chats,
     LinkedMissionArchiveItem, LinkedMissionIdleState,
@@ -185,6 +188,7 @@ pub(crate) struct SidebarRename {
 #[derive(Clone)]
 struct SidebarNodeDrag {
     node_id: String,
+    host: Option<String>,
     label: String,
     icon: Option<(ChatIcon, bool)>,
     width: std::rc::Rc<std::cell::Cell<Pixels>>,
@@ -194,6 +198,22 @@ impl SidebarNodeDrag {
     fn new(node_id: String, label: String, icon: Option<(ChatIcon, bool)>) -> Self {
         Self {
             node_id,
+            host: None,
+            label,
+            icon,
+            width: Default::default(),
+        }
+    }
+
+    fn for_host(
+        node_id: String,
+        host: Option<String>,
+        label: String,
+        icon: Option<(ChatIcon, bool)>,
+    ) -> Self {
+        Self {
+            node_id,
+            host,
             label,
             icon,
             width: Default::default(),
@@ -267,6 +287,21 @@ enum SidebarMenuAction {
     StopMission(String),
     ResumeMission(String),
     DeleteProject(String),
+    AllHostsNewTab(all_hosts::AllHostsKey),
+    AllHostsSwitchWindow(String),
+    AllHostsOpenNewWindow(String),
+    AllHostsRoutesSettings(String),
+    AllHostsHideHost(String),
+    AllHostsSwitchLocalView(crate::app_settings::PresetKind),
+    AllHostsToggleRemotePin {
+        computer_id: String,
+        node: NodeRow,
+        pinned: bool,
+    },
+    AllHostsOpenRemoteRow {
+        computer_id: String,
+        target: SidebarActivationTarget,
+    },
 }
 
 pub(crate) struct Sidebar {
@@ -300,6 +335,11 @@ pub(crate) struct Sidebar {
     link_drop: Option<link::LinkDrop>,
     /// An Active view section or empty-PINNED drop target (#1588).
     active_drop: Option<active::ActiveDrop>,
+    /// A same-host remote drop target inside All Hosts (#1665).
+    remote_all_hosts_drop: Option<all_hosts::RemoteAllHostsDrop>,
+    /// True when the owning window displays All Hosts while this remote sidebar
+    /// backs the active workspace host (disables Active Roles pin-blocking).
+    all_hosts_override: bool,
     /// How the current reorder drop would change the dragged mission's link.
     drop_hint: Option<link::DropHint>,
     link_picker: Option<Entity<link_picker::LinkPicker>>,

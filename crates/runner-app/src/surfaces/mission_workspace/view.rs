@@ -618,7 +618,16 @@ impl MissionWorkspace {
         });
         let title = mission
             .as_ref()
-            .map(|mission| mission.title.clone())
+            .map(|mission| {
+                if self.client.is_remote() {
+                    self.remote_host_prefix
+                        .as_deref()
+                        .map(|host| format!("{host} · {}", mission.title))
+                        .unwrap_or_else(|| mission.title.clone())
+                } else {
+                    mission.title.clone()
+                }
+            })
             .unwrap_or_else(|| "…".into());
         // The app store's summary follows link changes; a remote window reads its host's.
         let linked = mission.as_ref().and_then(|mission| {

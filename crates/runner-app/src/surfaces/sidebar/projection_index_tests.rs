@@ -839,6 +839,17 @@ fn count_preview_rows(preview: &SidebarPreviewData) -> usize {
                 + count_slice(sessions)
                 + count_slice(missions)
         }
+        SidebarPreviewData::AllHosts {
+            pinned,
+            online_hosts,
+            ..
+        } => {
+            count_slice(pinned)
+                + online_hosts
+                    .iter()
+                    .map(|host| count_slice(&host.rows))
+                    .sum::<usize>()
+        }
     }
 }
 

@@ -925,7 +925,7 @@ impl NativeRoot {
         let session_id = &entry.session_id;
         let is_chat = entry.identity.runtime != "shell";
         let secondary = self.cached_chat_secondary_state(session_id).secondary;
-        let sidebar = self.front_page_sidebar();
+        let sidebar = self.active_host_sidebar();
         let pinned = match self
             .front_page_layout()
             .filter(|layout| layout.id == tab_id)
@@ -1049,7 +1049,7 @@ impl NativeRoot {
         let tab_id = layout.id.clone();
         let secondary = self.cached_chat_secondary_state(session_id).secondary;
         let pinned = self
-            .front_page_sidebar()
+            .active_host_sidebar()
             .read(cx)
             .tab_pinned_for_layout(&layout, cx);
         let client = self.front_page_client(cx);
@@ -1065,7 +1065,7 @@ impl NativeRoot {
             Some(PaneMenuAction::Pin) => {
                 // A remote pin updates this root again, so it runs after this update ends.
                 let pinned = pinned.unwrap_or(false);
-                let sidebar = self.front_page_sidebar();
+                let sidebar = self.active_host_sidebar();
                 window.defer(cx, move |window, cx| {
                     sidebar.update(cx, |sidebar, sidebar_cx| {
                         sidebar.toggle_tab_pin(tab_id, pinned, window, sidebar_cx)
