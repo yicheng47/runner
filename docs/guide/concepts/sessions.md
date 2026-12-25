@@ -16,7 +16,7 @@ From a shell or another agent, use `runner session` (`start`, `list`, `show`, `c
 
 Hover any URL or file path and **⌘-click** / **Ctrl-click** to open it: web URLs open in your browser, and local file paths (including `:line`, `(line,col)`, and `#Lline` suffixes) open in the right sidebar under **Runner preview** (the default) or in your chosen external editor—configurable in [Settings → General → File links](../guides/appearance.md#file-links).
 
-Local terminals display inline images from programs using the Kitty graphics protocol (such as `kitten icat` or `chafa`), including animations, and support pixel-accurate mouse reporting. Hold **Shift** to bypass program mouse capture for local text selection and scrolling. Remote terminals display text only, and inline images do not survive reattaching after closing the app.
+Local terminals display inline images from programs using the Kitty graphics protocol (such as `kitten icat` or `chafa`), including animations, and support pixel-accurate mouse reporting. When a program captures the mouse, hold **Shift** and drag to select text or use **Shift+Wheel** to scroll through the terminal's history. Remote terminals display text only, and inline images do not survive reattaching after closing the app.
 
 ## Lifecycle actions
 
