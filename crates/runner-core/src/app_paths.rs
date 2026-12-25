@@ -113,10 +113,17 @@ pub mod test_hooks {
         static FORBID_FS_SYSCALLS: Cell<bool> = const { Cell::new(false) };
         static FS_SYSCALL_COUNT: Cell<usize> = const { Cell::new(0) };
         static FORBIDDEN_PREFIXES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static FS_SYSCALL_LOG: RefCell<Option<Vec<(String, PathBuf)>>> =
+            const { RefCell::new(None) };
     }
 
     pub fn record_fs_syscall(op: &str, path: &Path) {
         FS_SYSCALL_COUNT.with(|count| count.set(count.get() + 1));
+        FS_SYSCALL_LOG.with(|log| {
+            if let Some(entries) = log.borrow_mut().as_mut() {
+                entries.push((op.to_owned(), path.to_path_buf()));
+            }
+        });
         FORBID_FS_SYSCALLS.with(|forbid| {
             assert!(
                 !forbid.get(),
@@ -139,6 +146,27 @@ pub mod test_hooks {
                 );
             }
         });
+    }
+
+    /// Runs `f` while recording every `runner_core::app_paths` filesystem
+    /// syscall made on the current thread as `(op, path)`.
+    pub fn record_fs_syscalls<R>(f: impl FnOnce() -> R) -> (R, Vec<(String, PathBuf)>) {
+        struct Guard(Option<Vec<(String, PathBuf)>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FS_SYSCALL_LOG.with(|log| {
+                    *log.borrow_mut() = self.0.take();
+                });
+            }
+        }
+        let previous = FS_SYSCALL_LOG.with(|log| log.borrow_mut().replace(Vec::new()));
+        let mut guard = Guard(previous);
+        let result = f();
+        let recorded = FS_SYSCALL_LOG
+            .with(|log| std::mem::replace(&mut *log.borrow_mut(), guard.0.take()))
+            .unwrap_or_default();
+        std::mem::forget(guard);
+        (result, recorded)
     }
 
     /// Runs `f` while asserting that the current thread performs zero blocking

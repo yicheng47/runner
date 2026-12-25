@@ -1939,3 +1939,446 @@ fn watch_events_carry_matching_correlation_tokens_and_initial_flag() {
 
     files.unwatch(1, root);
 }
+
+fn create_fake_git_exe(dir: &Path, name: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(&path, "@echo off\r\nexit /b 0\r\n").unwrap();
+    }
+    path
+}
+
+#[test]
+fn files_service_git_caches_lookup_and_invalidates_on_env_and_binary_changes() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let isolated_env = |path: &Path| LoginShellEnv {
+        path: Some(path.display().to_string()),
+        vars: [(
+            crate::runtime_status::TEST_ISOLATE_PATH_ENV.into(),
+            "1".into(),
+        )]
+        .into(),
+    };
+    let shell_env = Arc::new(RwLock::new(isolated_env(dir1.path())));
+    let files = FilesService::new(Arc::clone(&shell_env), EventChannel::new());
+    // Pin PATHEXT deterministically across platforms so Windows tests match exact
+    // PATHEXT spelling (`.CMD;.BAT`) without depending on ambient PATHEXT order.
+    files.set_test_pathext(Some(Some(".CMD;.BAT".into())));
+
+    // 1. Missing git is not permanently cached; late installation is picked up immediately.
+    assert!(!files
+        .git_missing_logged
+        .load(std::sync::atomic::Ordering::Relaxed));
+    assert!(files.git().is_none());
+    assert!(files
+        .git_missing_logged
+        .load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(files.git_probe_count(), 1);
+    assert!(files.git().is_none());
+    assert_eq!(files.git_probe_count(), 2);
+
+    // 2. WSL2 lookup returns in-distro git without probing host PATH.
+    let wsl_root = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+    let wsl_git = files.git_for(wsl_root).expect("WSL git handle");
+    assert_eq!(wsl_git.wsl_distro(), Some("Ubuntu"));
+    assert_eq!(files.git_probe_count(), 2);
+
+    // 3. Once git appears on PATH, FilesService::git() and GitLookup clones share the cache.
+    #[cfg(windows)]
+    let exe1 = create_fake_git_exe(dir1.path(), "git.CMD");
+    #[cfg(not(windows))]
+    let exe1 = create_fake_git_exe(dir1.path(), "git");
+
+    let git1 = files.git().expect("git discovered after late install");
+    assert_eq!(git1.exe(), Some(exe1.as_path()));
+    assert_eq!(files.git_probe_count(), 3);
+
+    let cloned_lookup = files.git_lookup();
+    assert_eq!(files.git().unwrap().exe(), Some(exe1.as_path()));
+    assert_eq!(cloned_lookup.find().unwrap().exe(), Some(exe1.as_path()));
+    assert_eq!(files.git_probe_count(), 3);
+
+    // 4. Changing PATHEXT invalidates the cache (and changes resolution order on Windows).
+    #[cfg(windows)]
+    let exe1_alt = create_fake_git_exe(dir1.path(), "git.BAT");
+    files.set_test_pathext(Some(Some(".BAT;.CMD".into())));
+    let after_pathext = files.git().expect("git after PATHEXT change");
+    assert_eq!(files.git_probe_count(), 4);
+    #[cfg(windows)]
+    assert_eq!(after_pathext.exe(), Some(exe1_alt.as_path()));
+    #[cfg(not(windows))]
+    assert_eq!(after_pathext.exe(), Some(exe1.as_path()));
+    assert!(files.git().is_some());
+    assert_eq!(files.git_probe_count(), 4);
+
+    // Restore `.CMD;.BAT` and keep it deterministic through the fallback checks below.
+    files.set_test_pathext(Some(Some(".CMD;.BAT".into())));
+    let after_pathext_2 = files.git().expect("git after second PATHEXT change");
+    assert_eq!(files.git_probe_count(), 5);
+    assert_eq!(after_pathext_2.exe(), Some(exe1.as_path()));
+
+    // 5. Changing PATH invalidates the cache and picks the new executable.
+    #[cfg(windows)]
+    let exe2 = create_fake_git_exe(dir2.path(), "git.CMD");
+    #[cfg(not(windows))]
+    let exe2 = create_fake_git_exe(dir2.path(), "git");
+    let joined = std::env::join_paths([dir2.path(), dir1.path()])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    shell_env.write().unwrap().path = Some(joined);
+
+    let git2 = files.git().expect("git after PATH change");
+    assert_eq!(git2.exe(), Some(exe2.as_path()));
+    let probes_after_path = files.git_probe_count();
+    assert_eq!(files.git().unwrap().exe(), Some(exe2.as_path()));
+    assert_eq!(files.git_probe_count(), probes_after_path);
+
+    // 6. Removing the cached executable invalidates the stale entry and falls back to dir1.
+    std::fs::remove_file(&exe2).unwrap();
+    let fallback = files.git().expect("fallback git after exe2 removal");
+    assert_eq!(fallback.exe(), Some(exe1.as_path()));
+    assert_eq!(files.git_probe_count(), probes_after_path + 1);
+    assert_eq!(files.git().unwrap().exe(), Some(exe1.as_path()));
+    assert_eq!(files.git_probe_count(), probes_after_path + 1);
+
+    // 7. Removing the remaining executable returns None, and re-creating it recovers.
+    std::fs::remove_file(&exe1).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_file(&exe1_alt).unwrap();
+    assert!(files.git().is_none());
+    assert_eq!(files.git_probe_count(), probes_after_path + 2);
+
+    #[cfg(windows)]
+    let exe1_recreated = create_fake_git_exe(dir1.path(), "git.CMD");
+    #[cfg(not(windows))]
+    let exe1_recreated = create_fake_git_exe(dir1.path(), "git");
+    let recovered = files.git().expect("git recovered after reinstall");
+    assert_eq!(recovered.exe(), Some(exe1_recreated.as_path()));
+    assert_eq!(files.git_probe_count(), probes_after_path + 3);
+
+    // 8. `hold_next_git_find` still gates calls even when the cache is warm.
+    let (entered, release) = files.hold_next_git_find();
+    let lookup = files.git_lookup();
+    let handle = std::thread::spawn(move || lookup.find());
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("git_find_gate entered on warm cache");
+    release.send(()).unwrap();
+    assert_eq!(
+        handle.join().unwrap().unwrap().exe(),
+        Some(exe1_recreated.as_path())
+    );
+    assert_eq!(files.git_probe_count(), probes_after_path + 3);
+}
+
+#[test]
+fn git_files_filters_via_git_without_stating_clean_tracked_files() {
+    let fixture = repo();
+    let path = fixture.path();
+
+    // Add 30 clean tracked files plus symlinks (including broken and dir symlinks).
+    std::fs::create_dir_all(path.join("tracked")).unwrap();
+    for i in 0..30 {
+        std::fs::write(path.join(format!("tracked/f{i:02}.txt")), format!("v{i}\n")).unwrap();
+    }
+    std::fs::write(path.join("rep_empty_dir"), "was file\n").unwrap();
+    std::fs::write(path.join("rep_nonempty_dir"), "was file\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("a.txt", path.join("link_file")).unwrap();
+        std::os::unix::fs::symlink("src", path.join("link_dir")).unwrap();
+        std::os::unix::fs::symlink("does_not_exist", path.join("broken_link")).unwrap();
+        std::fs::write(path.join("file_to_broken_link"), "was file\n").unwrap();
+    }
+    git(path, &["add", "-A"]);
+    git(path, &["commit", "-q", "-m", "add tracked corpus"]);
+
+    // Deleted tracked file, submodule (`160000`), nested git repo, ignored & untracked files.
+    std::fs::remove_file(path.join("old.txt")).unwrap();
+    std::fs::create_dir_all(path.join("submod")).unwrap();
+    let gitlink = format!("160000,{},submod", "b".repeat(40));
+    git(path, &["update-index", "--add", "--cacheinfo", &gitlink]);
+    let nested = path.join("nested_repo");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q", "-b", "main"]);
+    std::fs::write(nested.join("inner.txt"), "inner\n").unwrap();
+    std::fs::write(path.join("untracked.txt"), "u\n").unwrap();
+    std::fs::write(path.join("ignored.log"), "ignored\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing_u", path.join("u_broken_link")).unwrap();
+        std::os::unix::fs::symlink("src", path.join("u_dir_link")).unwrap();
+    }
+
+    // With no dirty modified entries, `Git::files` performs ZERO `symlink_metadata` stats.
+    let ((files, truncated), stats) = super::git::count_file_on_disk_stats(|| {
+        fixture
+            .git
+            .files(path, &mut IndexBudget::default())
+            .unwrap()
+    });
+    assert!(!truncated);
+    assert_eq!(
+        stats, 0,
+        "clean tracked files, untracked files, deleted files, submodules, and nested repos should require zero file_on_disk stats"
+    );
+    assert!(files.contains(&"tracked/f00.txt".to_owned()));
+    assert!(files.contains(&"tracked/f29.txt".to_owned()));
+    assert!(files.contains(&"untracked.txt".to_owned()));
+    assert!(!files.contains(&"old.txt".to_owned()));
+    assert!(!files.contains(&"submod".to_owned()));
+    assert!(!files.iter().any(|p| p.starts_with("nested_repo")));
+    assert!(!files.contains(&"ignored.log".to_owned()));
+    #[cfg(unix)]
+    {
+        assert!(files.contains(&"link_file".to_owned()));
+        assert!(files.contains(&"link_dir".to_owned()));
+        assert!(files.contains(&"broken_link".to_owned()));
+        assert!(files.contains(&"u_broken_link".to_owned()));
+        assert!(files.contains(&"u_dir_link".to_owned()));
+    }
+
+    // Dirty typechanges: tracked files replaced by empty/non-empty dirs are omitted,
+    // modified tracked files and tracked-file-replaced-by-broken-symlink are kept,
+    // and only those dirty entries are stat'd (not the 30+ clean tracked files).
+    std::fs::remove_file(path.join("rep_empty_dir")).unwrap();
+    std::fs::create_dir(path.join("rep_empty_dir")).unwrap();
+    std::fs::remove_file(path.join("rep_nonempty_dir")).unwrap();
+    std::fs::create_dir(path.join("rep_nonempty_dir")).unwrap();
+    std::fs::write(path.join("rep_nonempty_dir/child.txt"), "child\n").unwrap();
+    std::fs::write(path.join("a.txt"), "modified\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(path.join("file_to_broken_link")).unwrap();
+        std::os::unix::fs::symlink("nowhere", path.join("file_to_broken_link")).unwrap();
+    }
+
+    let ((files, truncated), stats) = super::git::count_file_on_disk_stats(|| {
+        fixture
+            .git
+            .files(path, &mut IndexBudget::default())
+            .unwrap()
+    });
+    assert!(!truncated);
+    assert!(!files.contains(&"rep_empty_dir".to_owned()));
+    assert!(!files.contains(&"rep_nonempty_dir".to_owned()));
+    assert!(files.contains(&"rep_nonempty_dir/child.txt".to_owned()));
+    assert!(files.contains(&"a.txt".to_owned()));
+    #[cfg(unix)]
+    assert!(files.contains(&"file_to_broken_link".to_owned()));
+    let expected_dirty = if cfg!(unix) { 4 } else { 3 };
+    assert_eq!(
+        stats, expected_dirty,
+        "only dirty modified/typechanged entries should be stat'd, not clean tracked files"
+    );
+}
+
+#[test]
+fn git_files_deduplicates_unmerged_stages_and_enforces_exact_index_budget() {
+    let fixture = repo();
+    let path = fixture.path();
+
+    // Create a 3-way merge conflict producing stages 1, 2, and 3 on multiple files.
+    git(path, &["checkout", "-q", "-b", "other"]);
+    std::fs::write(path.join("a.txt"), "other a\n").unwrap();
+    std::fs::write(path.join("old.txt"), "other old\n").unwrap();
+    git(path, &["commit", "-q", "-am", "other changes"]);
+
+    git(path, &["checkout", "-q", "main"]);
+    std::fs::write(path.join("a.txt"), "main a\n").unwrap();
+    std::fs::write(path.join("old.txt"), "main old\n").unwrap();
+    git(path, &["commit", "-q", "-am", "main changes"]);
+
+    let merge = std::process::Command::new("git")
+        .current_dir(path)
+        .args([
+            "-c",
+            "user.name=Runner",
+            "-c",
+            "user.email=runner@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "other",
+        ])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "expected merge conflict");
+
+    // Prove the merge actually left multi-stage unmerged entries (stages 1, 2, 3)
+    // in the index for both `a.txt` and `old.txt` before deleting `old.txt`.
+    let unmerged = git(path, &["ls-files", "-u"]);
+    for target in ["a.txt", "old.txt"] {
+        for stage in ["1", "2", "3"] {
+            assert!(
+                unmerged
+                    .lines()
+                    .any(|line| line.ends_with(&format!(" {stage}\t{target}"))),
+                "expected stage {stage} unmerged entry for {target} in:\n{unmerged}"
+            );
+        }
+    }
+
+    // Delete one conflicted file on disk; keep the other conflicted file present.
+    std::fs::remove_file(path.join("old.txt")).unwrap();
+
+    let (all_files, truncated) = fixture
+        .git
+        .files(path, &mut IndexBudget::default())
+        .unwrap();
+    assert!(!truncated);
+    assert_eq!(
+        all_files,
+        [".gitignore", "a.txt", "bin.dat", "src/deep/x.rs"]
+    );
+
+    // Budget entry count includes deleted `old.txt` (5 distinct index paths total),
+    // and multi-stage `a.txt` + `old.txt` each consume only ONE budget slot.
+    let (exact_count, truncated) = fixture
+        .git
+        .files(path, &mut IndexBudget::new(5, 64 * 1024))
+        .unwrap();
+    assert!(!truncated);
+    assert_eq!(exact_count, all_files);
+
+    let (one_short, truncated) = fixture
+        .git
+        .files(path, &mut IndexBudget::new(4, 64 * 1024))
+        .unwrap();
+    assert!(truncated);
+    assert!(one_short.len() < all_files.len());
+
+    // Exact byte budget matches the JSON-encoded bytes of the 5 distinct paths,
+    // without `--stage` OID metadata reducing the budget.
+    let exact_bytes: usize = [".gitignore", "a.txt", "bin.dat", "old.txt", "src/deep/x.rs"]
+        .iter()
+        .map(|p| p.len() + 3)
+        .sum();
+    let (exact_by_bytes, truncated) = fixture
+        .git
+        .files(path, &mut IndexBudget::new(100, exact_bytes))
+        .unwrap();
+    assert!(!truncated);
+    assert_eq!(exact_by_bytes, all_files);
+
+    let (_, truncated) = fixture
+        .git
+        .files(path, &mut IndexBudget::new(100, exact_bytes - 1))
+        .unwrap();
+    assert!(truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_files_falls_back_on_legacy_git_without_no_deduplicate_and_caches_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+
+    let wrapper_dir = tempfile::tempdir().unwrap();
+    let d = wrapper_dir.path().display();
+    let script = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> \"{d}/runs\"\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"--no-deduplicate\" ]; then\n\
+             echo 'error: unknown option --no-deduplicate' >&2\n\
+             exit 129\n\
+           fi\n\
+         done\n\
+         exec \"{real}\" \"$@\"\n"
+    );
+    let wrapper_git = wrapper_dir.path().join("git");
+    std::fs::write(&wrapper_git, script).unwrap();
+    std::fs::set_permissions(&wrapper_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fixture = repo();
+    let path = fixture.path();
+    // Name deleted and replaced-by-dir entries so they sort BEFORE clean files,
+    // proving a truncated budget cannot miss them even on legacy Git < 2.31.
+    std::fs::write(path.join("00_del.txt"), "del\n").unwrap();
+    std::fs::write(path.join("01_rep_dir"), "dir\n").unwrap();
+    for i in 0..20 {
+        std::fs::write(path.join(format!("tracked_{i:02}.txt")), format!("{i}\n")).unwrap();
+    }
+    git(path, &["add", "-A"]);
+    git(path, &["commit", "-q", "-m", "legacy corpus"]);
+
+    std::fs::remove_file(path.join("00_del.txt")).unwrap();
+    std::fs::remove_file(path.join("01_rep_dir")).unwrap();
+    std::fs::create_dir(path.join("01_rep_dir")).unwrap();
+    std::fs::create_dir_all(path.join("submod")).unwrap();
+    let gitlink = format!("160000,{},submod", "c".repeat(40));
+    git(path, &["update-index", "--add", "--cacheinfo", &gitlink]);
+    std::fs::write(path.join("untracked.txt"), "u\n").unwrap();
+
+    let env = LoginShellEnv {
+        path: Some(wrapper_dir.path().display().to_string()),
+        vars: [(
+            crate::runtime_status::TEST_ISOLATE_PATH_ENV.into(),
+            "1".into(),
+        )]
+        .into(),
+    };
+    let files = FilesService::new(Arc::new(RwLock::new(env)), EventChannel::new());
+
+    // First call probes `--no-deduplicate` (exit 129), falls back to the 2-step legacy
+    // path (3 invocations total), and remembers the fallback on `FilesService`.
+    let ((listed, truncated), stats) = super::git::count_file_on_disk_stats(|| {
+        files
+            .git()
+            .unwrap()
+            .files(path, &mut IndexBudget::default())
+            .unwrap()
+    });
+    assert!(!truncated);
+    assert!(!listed.contains(&"00_del.txt".to_owned()));
+    assert!(!listed.contains(&"01_rep_dir".to_owned()));
+    assert!(!listed.contains(&"submod".to_owned()));
+    assert!(listed.contains(&"untracked.txt".to_owned()));
+    assert!(listed.contains(&"tracked_00.txt".to_owned()));
+    assert!(listed.contains(&"tracked_19.txt".to_owned()));
+    assert_eq!(
+        stats, 1,
+        "legacy path should stat only dirty non-deleted `01_rep_dir`, not 20+ clean tracked files"
+    );
+    assert_eq!(
+        runs(wrapper_dir.path()),
+        3,
+        "first call: 1 refused --no-deduplicate probe + 2 legacy steps"
+    );
+
+    // Second call skips the 129 probe and runs only the 2 legacy steps, and a truncated
+    // budget covering `.gitignore`, `00_del.txt`, `01_rep_dir`, `untracked.txt` still
+    // omits the deleted and directory-replaced entries cleanly.
+    let before = runs(wrapper_dir.path());
+    let (prefix_files, truncated) = files
+        .git()
+        .unwrap()
+        .files(path, &mut IndexBudget::new(4, 1024))
+        .unwrap();
+    assert!(truncated);
+    assert!(!prefix_files.contains(&"00_del.txt".to_owned()));
+    assert!(!prefix_files.contains(&"01_rep_dir".to_owned()));
+    assert_eq!(
+        runs(wrapper_dir.path()) - before,
+        2,
+        "subsequent calls remember the legacy fallback and skip the 129 probe"
+    );
+}

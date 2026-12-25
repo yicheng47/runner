@@ -6,7 +6,7 @@ use runner_core::protocol::files::{
     FilesRoot, FilesRootOutcome, FilesRootSource, GitCheckout, WorktreeEntry,
 };
 
-use super::git::{checkout_top, Git};
+use super::git::{checkout_top, checkout_top_details, Git};
 use crate::error::{Error, Result};
 
 #[derive(Debug, PartialEq)]
@@ -65,14 +65,21 @@ pub fn resolve(git: Option<&Git>, saved: Option<&Path>, own: Option<&Path>) -> R
     })
 }
 
+/// Resolves the checkout top for `own_dir`, reusing `worktrees` whose paths
+/// were already normalized by [`Git::worktrees`] so each worktree is not
+/// re-canonicalized or unnecessarily probed.
 pub(super) fn own_checkout_top(
     worktrees: Option<&[WorktreeEntry]>,
     own_dir: &Path,
 ) -> Option<PathBuf> {
     if let Some(worktrees) = worktrees
-        && let Some(top) = containing_top(worktrees, own_dir)
+        && runner_core::app_paths::is_existing_dir(own_dir)
     {
-        return Some(top);
+        let norm_own = runner_core::app_paths::normalize_checkout_path(own_dir);
+        let mut validated = ValidatedWorktrees::new(worktrees);
+        if let Some(idx) = validated.containing_index(&norm_own) {
+            return Some(worktrees[idx].path.clone());
+        }
     }
     checkout_top(own_dir).map(|(top, _)| top)
 }
@@ -87,26 +94,97 @@ fn describe(
     cwd: Option<&Path>,
     forgotten_saved: Option<&Path>,
 ) -> FilesRoot {
-    let worktrees = git
-        .filter(|_| checkout_top(dir).is_some())
-        .and_then(|git| git.worktrees(dir).ok());
+    let discovery = git.and_then(|_| checkout_top_details(dir));
+    let worktrees = match (git, discovery.as_ref()) {
+        (Some(git), Some(_)) => git.worktrees(dir).ok(),
+        _ => None,
+    };
     let removed_checkout =
         forgotten_saved.map(|saved| removed_checkout_name(saved, worktrees.as_deref()));
-    let checkout = worktrees.and_then(|worktrees| containing(worktrees, dir));
+    let dir_norm = discovery.as_ref().map(|found| found.dir.as_path());
+    let mut validated = worktrees.as_deref().map(ValidatedWorktrees::new);
+    let chosen_idx = match (dir_norm, validated.as_mut()) {
+        (Some(norm_dir), Some(validated)) => validated.containing_index(norm_dir),
+        _ => None,
+    };
+    let same_dir_top = || {
+        if let (Some(idx), Some(entries)) = (chosen_idx, worktrees.as_deref()) {
+            return Some(entries[idx].path.clone());
+        }
+        if let Some(found) = discovery.as_ref() {
+            return Some(found.top.clone());
+        }
+        if git.is_some() {
+            None
+        } else {
+            checkout_top(dir).map(|(top, _)| top)
+        }
+    };
+    let mut own_norm: Option<PathBuf> = None;
     let own_checkout_top = cwd.and_then(|own_dir| {
-        own_checkout_top(checkout.as_ref().map(|g| g.worktrees.as_slice()), own_dir)
+        if own_dir == dir {
+            return same_dir_top();
+        }
+        if runner_core::app_paths::is_existing_dir(own_dir) {
+            let norm_own = runner_core::app_paths::normalize_checkout_path(own_dir);
+            if dir_norm.is_some_and(|norm_dir| {
+                runner_core::app_paths::same_normalized_checkout_path(&norm_own, norm_dir)
+            }) {
+                own_norm = Some(norm_own);
+                return same_dir_top();
+            }
+            if let Some(validated) = validated.as_mut()
+                && let Some(idx) = validated.containing_index(&norm_own)
+            {
+                let top = validated.entries[idx].path.clone();
+                own_norm = Some(norm_own);
+                return Some(top);
+            }
+            own_norm = Some(norm_own);
+        }
+        checkout_top(own_dir).map(|(top, _)| top)
     });
+    let checkout = match (chosen_idx, worktrees) {
+        (Some(idx), Some(worktrees)) => {
+            let chosen = &worktrees[idx];
+            Some(GitCheckout {
+                top: chosen.path.clone(),
+                worktree: chosen.kind,
+                branch: chosen.branch.clone(),
+                commit: chosen.commit.clone(),
+                worktrees,
+            })
+        }
+        _ => None,
+    };
     let path = match (&checkout, source) {
         (Some(checkout), FilesRootSource::Own) => checkout.top.clone(),
         _ => dir.to_path_buf(),
     };
+    let path_norm = match (&checkout, source) {
+        (Some(checkout), FilesRootSource::Own) => Some(checkout.top.as_path()),
+        _ => dir_norm,
+    };
+    let relative_cwd = cwd.and_then(|own_dir| {
+        if own_dir == dir {
+            if let (Some(norm_root), Some(norm_cwd)) = (path_norm, dir_norm) {
+                return relative_below_normalized(norm_root, norm_cwd);
+            }
+            if path == dir {
+                return None;
+            }
+        } else if let (Some(norm_root), Some(norm_cwd)) = (path_norm, own_norm.as_deref()) {
+            return relative_below_normalized(norm_root, norm_cwd);
+        }
+        relative_below(&path, own_dir)
+    });
     let named = checkout.as_ref().map_or(path.as_path(), |git| &git.top);
     FilesRoot {
         name: named
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| named.display().to_string()),
-        cwd: cwd.and_then(|cwd| relative_below(&path, cwd)),
+        cwd: relative_cwd,
         git: checkout,
         path,
         source,
@@ -116,13 +194,17 @@ fn describe(
 }
 
 fn removed_checkout_name(saved: &Path, worktrees: Option<&[WorktreeEntry]>) -> String {
-    if let Some(worktrees) = worktrees
-        && let Some(branch) = worktrees
+    if let Some(worktrees) = worktrees {
+        let saved_norm = runner_core::app_paths::normalize_checkout_path(saved);
+        if let Some(branch) = worktrees
             .iter()
-            .find(|entry| runner_core::app_paths::same_checkout_path(&entry.path, saved))
+            .find(|entry| {
+                runner_core::app_paths::same_normalized_checkout_path(&entry.path, &saved_norm)
+            })
             .and_then(|entry| entry.branch.clone())
-    {
-        return branch;
+        {
+            return branch;
+        }
     }
     saved
         .file_name()
@@ -130,62 +212,81 @@ fn removed_checkout_name(saved: &Path, worktrees: Option<&[WorktreeEntry]>) -> S
         .unwrap_or_else(|| saved.display().to_string())
 }
 
-fn containing_top(worktrees: &[WorktreeEntry], dir: &Path) -> Option<PathBuf> {
-    if !runner_core::app_paths::is_existing_dir(dir) {
-        return None;
-    }
-    let dir = runner_core::app_paths::normalize_checkout_path(dir);
-    worktrees
-        .iter()
-        .filter_map(|worktree| {
-            if !runner_core::app_paths::is_existing_dir(&worktree.path) {
-                return None;
-            }
-            let top = runner_core::app_paths::normalize_checkout_path(&worktree.path);
-            runner_core::app_paths::normalized_checkout_starts_with(&dir, &top)
-                .then(|| (top.components().count(), top))
-        })
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, top)| top)
+/// Caches per-worktree directory existence checks across `dir` and `own_dir`
+/// lookups, reusing worktree paths already normalized by [`Git::worktrees`].
+struct ValidatedWorktrees<'a> {
+    entries: &'a [WorktreeEntry],
+    existing: Vec<Option<bool>>,
 }
 
-/// The worktree whose folder holds `dir` most closely.
-fn containing(worktrees: Vec<WorktreeEntry>, dir: &Path) -> Option<GitCheckout> {
-    if !runner_core::app_paths::is_existing_dir(dir) {
+impl<'a> ValidatedWorktrees<'a> {
+    fn new(entries: &'a [WorktreeEntry]) -> Self {
+        Self {
+            entries,
+            existing: vec![None; entries.len()],
+        }
+    }
+
+    fn is_existing(&mut self, index: usize) -> bool {
+        if let Some(exists) = self.existing[index] {
+            return exists;
+        }
+        let exists = runner_core::app_paths::is_existing_dir(&self.entries[index].path);
+        self.existing[index] = Some(exists);
+        exists
+    }
+
+    /// Deepest existing worktree whose normalized path contains `norm_dir`.
+    /// Caller has already verified the target path is an existing directory and
+    /// normalized it to `norm_dir`.
+    fn containing_index(&mut self, norm_dir: &Path) -> Option<usize> {
+        let mut candidates: Vec<(usize, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, worktree)| {
+                runner_core::app_paths::normalized_checkout_starts_with(norm_dir, &worktree.path)
+            })
+            .map(|(idx, worktree)| (worktree.path.components().count(), idx))
+            .collect();
+        // Deeper prefix wins; equal depth prefers the later entry to match `Iterator::max_by_key`.
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, idx) in candidates {
+            if runner_core::app_paths::same_normalized_checkout_path(
+                norm_dir,
+                &self.entries[idx].path,
+            ) {
+                self.existing[idx] = Some(true);
+                return Some(idx);
+            }
+            if self.is_existing(idx) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+}
+
+fn relative_below_normalized(root: &Path, dir: &Path) -> Option<String> {
+    if runner_core::app_paths::same_normalized_checkout_path(root, dir)
+        || !runner_core::app_paths::normalized_checkout_starts_with(dir, root)
+    {
         return None;
     }
-    let dir = runner_core::app_paths::normalize_checkout_path(dir);
-    let (_, chosen_top, chosen) = worktrees
-        .iter()
-        .filter_map(|worktree| {
-            if !runner_core::app_paths::is_existing_dir(&worktree.path) {
-                return None;
-            }
-            let top = runner_core::app_paths::normalize_checkout_path(&worktree.path);
-            runner_core::app_paths::normalized_checkout_starts_with(&dir, &top).then(|| {
-                (
-                    top.components().count(),
-                    top,
-                    (
-                        worktree.kind,
-                        worktree.branch.clone(),
-                        worktree.commit.clone(),
-                    ),
-                )
-            })
-        })
-        .max_by_key(|(depth, _, _)| *depth)?;
-    Some(GitCheckout {
-        top: chosen_top,
-        worktree: chosen.0,
-        branch: chosen.1,
-        commit: chosen.2,
-        worktrees,
-    })
+    let skip = root.components().count();
+    let parts = dir
+        .components()
+        .skip(skip)
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// `dir` relative to `root` with `/` separators, when strictly below it.
 pub fn relative_below(root: &Path, dir: &Path) -> Option<String> {
+    if root == dir {
+        return None;
+    }
     let root = root.canonicalize().ok()?;
     let dir = dir.canonicalize().ok()?;
     let relative: PathBuf = dir.strip_prefix(&root).ok()?.to_path_buf();
@@ -374,6 +475,246 @@ mod tests {
         assert_eq!(
             resolve(Some(&fixture.git), None, Some(&gone)).outcome,
             FilesRootOutcome::Missing { path: gone }
+        );
+    }
+
+    #[test]
+    fn describe_validates_and_normalizes_multi_worktree_without_repeated_passes() {
+        use runner_core::app_paths::{
+            normalize_checkout_path, same_normalized_checkout_path, test_hooks::record_fs_syscalls,
+        };
+
+        let fixture = repo();
+        let main = fixture.path();
+        for (folder, branch) in [
+            ("wt-a", "feat/a"),
+            ("wt-b", "feat/b"),
+            ("wt-c", "feat/c"),
+            ("wt-gone", "feat/gone"),
+        ] {
+            git(
+                main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    &format!(".worktrees/{folder}"),
+                    "-b",
+                    branch,
+                ],
+            );
+        }
+        let wt_a = main.join(".worktrees/wt-a");
+        let wt_b = main.join(".worktrees/wt-b");
+        let wt_c = main.join(".worktrees/wt-c");
+        let wt_gone = main.join(".worktrees/wt-gone");
+        std::fs::remove_dir_all(&wt_gone).unwrap();
+
+        let norm_main = normalize_checkout_path(main);
+        let norm_wt_a = normalize_checkout_path(&wt_a);
+        let norm_wt_b = normalize_checkout_path(&wt_b);
+        let norm_wt_c = normalize_checkout_path(&wt_c);
+        let norm_wt_gone = normalize_checkout_path(&wt_gone);
+
+        let count_op = |log: &[(String, PathBuf)], op: &str, target: &Path| {
+            log.iter()
+                .filter(|(logged_op, path)| {
+                    logged_op == op
+                        && same_normalized_checkout_path(&normalize_checkout_path(path), target)
+                })
+                .count()
+        };
+
+        let all_worktrees = [
+            &norm_main,
+            &norm_wt_a,
+            &norm_wt_b,
+            &norm_wt_c,
+            &norm_wt_gone,
+        ];
+
+        // 1. Own checkout at linked worktree top itself: EVERY worktree (including
+        //    the selected top `wt_a` as well as siblings) is normalized once, and
+        //    `describe` runs zero extra per-worktree directory probes.
+        let (resolved, log) = record_fs_syscalls(|| resolve(Some(&fixture.git), None, Some(&wt_a)));
+        let described = root(resolved);
+        assert_eq!(described.source, FilesRootSource::Own);
+        assert_eq!(described.path, norm_wt_a);
+        assert_eq!(described.cwd, None);
+        assert_eq!(
+            described.own_checkout_top.as_deref(),
+            Some(norm_wt_a.as_path())
+        );
+        for wt in all_worktrees {
+            assert_eq!(
+                count_op(&log, "normalize_checkout_path", wt),
+                1,
+                "worktree {} normalized more than once at top: {log:?}",
+                wt.display()
+            );
+        }
+        for sibling in [&norm_main, &norm_wt_b, &norm_wt_c, &norm_wt_gone] {
+            assert_eq!(
+                count_op(&log, "is_existing_dir", sibling),
+                0,
+                "unrelated sibling {} should not be directory-probed: {log:?}",
+                sibling.display()
+            );
+        }
+        // Only the initial `resolve` check of `own` probes `wt_a` (0 extra in `describe`).
+        assert_eq!(count_op(&log, "is_existing_dir", &norm_wt_a), 1);
+
+        // 2. Own checkout at linked worktree subfolder: every worktree (selected top
+        //    and siblings) is normalized once, siblings are never directory-probed,
+        //    and the containing worktree is validated once (short-circuited for `own_dir == dir`).
+        let wt_a_sub = wt_a.join("src").join("deep");
+        let (resolved, log) =
+            record_fs_syscalls(|| resolve(Some(&fixture.git), None, Some(&wt_a_sub)));
+        let described = root(resolved);
+        assert_eq!(described.source, FilesRootSource::Own);
+        assert_eq!(described.path, norm_wt_a);
+        assert_eq!(described.cwd.as_deref(), Some("src/deep"));
+        assert_eq!(
+            described.own_checkout_top.as_deref(),
+            Some(norm_wt_a.as_path())
+        );
+        let checkout = described.git.as_ref().unwrap();
+        assert_eq!(checkout.worktree, WorktreeKind::Linked);
+        assert_eq!(checkout.branch.as_deref(), Some("feat/a"));
+        assert_eq!(checkout.worktrees.len(), 5);
+        for wt in all_worktrees {
+            assert_eq!(
+                count_op(&log, "normalize_checkout_path", wt),
+                1,
+                "worktree {} normalized more than once for subfolder: {log:?}",
+                wt.display()
+            );
+        }
+        for sibling in [&norm_main, &norm_wt_b, &norm_wt_c, &norm_wt_gone] {
+            assert_eq!(
+                count_op(&log, "is_existing_dir", sibling),
+                0,
+                "unrelated sibling {} should not be directory-probed: {log:?}",
+                sibling.display()
+            );
+        }
+        assert_eq!(
+            count_op(&log, "is_existing_dir", &norm_wt_a),
+            1,
+            "containing worktree should be validated at most once: {log:?}"
+        );
+
+        // 3. Saved root in `main/src` with own checkout in `wt-b/src/deep`:
+        //    every worktree (selected and sibling) is normalized once, unrelated
+        //    worktrees are not directory-probed, and each matched worktree is probed once.
+        let saved_main_src = main.join("src");
+        let own_wt_b_sub = wt_b.join("src").join("deep");
+        let (resolved, log) = record_fs_syscalls(|| {
+            resolve(
+                Some(&fixture.git),
+                Some(&saved_main_src),
+                Some(&own_wt_b_sub),
+            )
+        });
+        let described = root(resolved);
+        assert_eq!(described.source, FilesRootSource::Saved);
+        assert_eq!(described.path, saved_main_src);
+        assert_eq!(described.cwd, None);
+        assert_eq!(described.git.as_ref().unwrap().top, norm_main);
+        assert_eq!(
+            described.own_checkout_top.as_deref(),
+            Some(norm_wt_b.as_path())
+        );
+        for wt in all_worktrees {
+            assert_eq!(count_op(&log, "normalize_checkout_path", wt), 1);
+        }
+        for sibling in [&norm_wt_a, &norm_wt_c, &norm_wt_gone] {
+            assert_eq!(count_op(&log, "is_existing_dir", sibling), 0);
+        }
+        assert_eq!(count_op(&log, "is_existing_dir", &norm_main), 1);
+        assert_eq!(count_op(&log, "is_existing_dir", &norm_wt_b), 1);
+
+        // 4. Saved root in `main/src` and own checkout in `main/src/deep` (both under `main`):
+        //    every worktree is normalized once and `main` is validated once and reused.
+        let own_main_deep = main.join("src").join("deep");
+        let (resolved, log) = record_fs_syscalls(|| {
+            resolve(
+                Some(&fixture.git),
+                Some(&saved_main_src),
+                Some(&own_main_deep),
+            )
+        });
+        let described = root(resolved);
+        assert_eq!(described.cwd.as_deref(), Some("deep"));
+        assert_eq!(described.git.as_ref().unwrap().top, norm_main);
+        assert_eq!(
+            described.own_checkout_top.as_deref(),
+            Some(norm_main.as_path())
+        );
+        for wt in all_worktrees {
+            assert_eq!(count_op(&log, "normalize_checkout_path", wt), 1);
+        }
+        assert_eq!(
+            count_op(&log, "is_existing_dir", &norm_main),
+            1,
+            "shared containing worktree should be validated once and reused: {log:?}"
+        );
+
+        // 5. Deleted saved worktree (`wt-gone`) falls back to own (`main`), resolves
+        //    `removed_checkout` to `feat/gone`, and still does not re-normalize live worktrees.
+        let (resolved, log) =
+            record_fs_syscalls(|| resolve(Some(&fixture.git), Some(&wt_gone), Some(main)));
+        assert!(resolved.forget_saved);
+        let described = root(resolved);
+        assert_eq!(described.source, FilesRootSource::Own);
+        assert_eq!(described.removed_checkout.as_deref(), Some("feat/gone"));
+        assert_eq!(
+            described.own_checkout_top.as_deref(),
+            Some(norm_main.as_path())
+        );
+        for live in [&norm_main, &norm_wt_a, &norm_wt_b, &norm_wt_c] {
+            assert_eq!(count_op(&log, "normalize_checkout_path", live), 1);
+        }
+        for sibling in [&norm_wt_a, &norm_wt_b, &norm_wt_c] {
+            assert_eq!(count_op(&log, "is_existing_dir", sibling), 0);
+        }
+
+        // 6. Symlink alias pointing to `wt_a` as `own` while `saved` is `wt_a`:
+        //    preserves alias equivalence (`cwd == None`) and resolves `own_checkout_top`.
+        #[cfg(unix)]
+        {
+            let alias_dir = tempfile::tempdir().unwrap();
+            let wt_a_alias = alias_dir.path().join("wt-a-link");
+            std::os::unix::fs::symlink(&wt_a, &wt_a_alias).unwrap();
+            let described = root(resolve(Some(&fixture.git), Some(&wt_a), Some(&wt_a_alias)));
+            assert_eq!(described.cwd, None);
+            assert_eq!(
+                described.own_checkout_top.as_deref(),
+                Some(norm_wt_a.as_path())
+            );
+        }
+
+        // 7. Saved root in `main` with own checkout in a different repo still resolves
+        //    `own_checkout_top` via fallback `checkout_top`.
+        let other = repo();
+        let norm_other = normalize_checkout_path(other.path());
+        let described = root(resolve(
+            Some(&fixture.git),
+            Some(&saved_main_src),
+            Some(other.path()),
+        ));
+        assert_eq!(described.git.as_ref().unwrap().top, norm_main);
+        assert_eq!(
+            described.own_checkout_top.as_deref(),
+            Some(norm_other.as_path())
+        );
+
+        // 8. Without git binary, `own_checkout_top` still resolves via `checkout_top`.
+        let without_git = root(resolve(None, None, Some(&wt_a_sub)));
+        assert_eq!(without_git.git, None);
+        assert_eq!(
+            without_git.own_checkout_top.as_deref(),
+            Some(norm_wt_a.as_path())
         );
     }
 }

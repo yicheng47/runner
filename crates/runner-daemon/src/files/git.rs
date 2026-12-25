@@ -92,6 +92,40 @@ pub(super) fn record_git_commands<T>(run: impl FnOnce() -> T) -> (T, Vec<Recorde
     (value, recorded)
 }
 
+#[cfg(test)]
+type SharedStatCounter = Arc<std::sync::atomic::AtomicUsize>;
+
+#[cfg(test)]
+thread_local! {
+    static FILE_ON_DISK_STAT_COUNTER: std::cell::RefCell<Option<SharedStatCounter>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn current_file_stat_counter() -> Option<SharedStatCounter> {
+    FILE_ON_DISK_STAT_COUNTER.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+pub(super) fn count_file_on_disk_stats<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    struct Reset(Option<SharedStatCounter>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FILE_ON_DISK_STAT_COUNTER.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let previous =
+        FILE_ON_DISK_STAT_COUNTER.with(|slot| slot.borrow_mut().replace(Arc::clone(&counter)));
+    let _reset = Reset(previous);
+    let value = run();
+    let stats = counter.load(Ordering::Relaxed);
+    (value, stats)
+}
+
 #[derive(Debug, Clone)]
 enum GitBackend {
     Host {
@@ -115,6 +149,10 @@ pub struct Git {
     /// Set once this git has refused `git worktree list -z`, as gits before
     /// 2.36 do; shared by every `Git` a [`super::FilesService`] hands out.
     pub(super) worktree_list_without_z: Arc<AtomicBool>,
+    /// Set once this git has refused `git ls-files --no-deduplicate`, as gits
+    /// before 2.31 do (where `--deleted`/`--modified` emit in a separate pass
+    /// after `--cached`); shared by every `Git` a [`super::FilesService`] hands out.
+    pub(super) ls_files_without_no_dedup: Arc<AtomicBool>,
 }
 
 /// Where a folder sits in its git checkout.
@@ -131,36 +169,72 @@ pub struct RepoPaths {
     pub prefix: String,
 }
 
+/// Canonicalized checkout discovery produced by [`checkout_top_details`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CheckoutDiscovery {
+    /// Canonicalized, lexically normalized input directory.
+    pub(super) dir: PathBuf,
+    /// Canonicalized, lexically normalized checkout top (holding `.git`).
+    pub(super) top: PathBuf,
+    /// `dir` relative to `top`, ending in `/` (empty when `dir == top`).
+    pub(super) prefix: String,
+}
+
 /// The checkout holding `dir`, found as git finds it: the nearest folder,
-/// `dir`'s physical path included, with a `.git` folder or file. Returns its
-/// top and `dir`'s prefix below it (relative, ending in `/`, empty at the
-/// top), as git names them through symlinks, without running git.
-pub fn checkout_top(dir: &Path) -> Option<(PathBuf, String)> {
-    let dir = dir.canonicalize().ok()?;
+/// `dir`'s physical path included, with a `.git` folder or file. Returns the
+/// normalized physical `dir`, checkout `top`, and `dir`'s prefix below it
+/// without running git or re-canonicalizing `top`.
+pub(super) fn checkout_top_details(dir: &Path) -> Option<CheckoutDiscovery> {
+    let canon_dir = dir.canonicalize().ok()?;
     let mut parts = Vec::new();
-    let mut folder = dir.as_path();
+    let mut folder = canon_dir.as_path();
     loop {
         if folder.join(".git").exists() {
             parts.reverse();
             let prefix = parts.iter().map(|part| format!("{part}/")).collect();
-            return Some((
-                runner_core::app_paths::normalize_checkout_path(folder),
+            return Some(CheckoutDiscovery {
+                // `canon_dir` and its ancestor `folder` are already canonicalized;
+                // lexical normalization strips Windows verbatim prefixes and unifies
+                // drive casing/separators without extra filesystem syscalls.
+                dir: runner_core::app_paths::normalize_checkout_path_lexical(&canon_dir),
+                top: runner_core::app_paths::normalize_checkout_path_lexical(folder),
                 prefix,
-            ));
+            });
         }
         parts.push(folder.file_name()?.to_string_lossy().into_owned());
         folder = folder.parent()?;
     }
 }
 
+/// The checkout holding `dir`, found as git finds it: the nearest folder,
+/// `dir`'s physical path included, with a `.git` folder or file. Returns its
+/// top and `dir`'s prefix below it (relative, ending in `/`, empty at the
+/// top), as git names them through symlinks, without running git.
+pub fn checkout_top(dir: &Path) -> Option<(PathBuf, String)> {
+    checkout_top_details(dir).map(|found| (found.top, found.prefix))
+}
+
 impl Git {
     pub fn find(path_env: String) -> Option<Self> {
         let exe = runner_core::protocol::runtime_paths::find_executable("git", &path_env)?;
-        Some(Self {
+        Some(Self::from_exe(exe, path_env))
+    }
+
+    pub(crate) fn from_exe(exe: PathBuf, path_env: String) -> Self {
+        Self {
             backend: GitBackend::Host { exe, path_env },
             timeout: GIT_COMMAND_DEADLINE,
             worktree_list_without_z: Default::default(),
-        })
+            ls_files_without_no_dedup: Default::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exe(&self) -> Option<&Path> {
+        match &self.backend {
+            GitBackend::Host { exe, .. } => Some(exe.as_path()),
+            GitBackend::Wsl { .. } => None,
+        }
     }
 
     pub(crate) fn for_wsl(
@@ -169,6 +243,7 @@ impl Git {
         diff_tmp_linux: Option<String>,
         app_dir: &'static str,
         worktree_list_without_z: Arc<AtomicBool>,
+        ls_files_without_no_dedup: Arc<AtomicBool>,
     ) -> Self {
         Self {
             backend: GitBackend::Wsl {
@@ -179,6 +254,7 @@ impl Git {
             },
             timeout: GIT_COMMAND_DEADLINE,
             worktree_list_without_z,
+            ls_files_without_no_dedup,
         }
     }
 
@@ -407,43 +483,139 @@ impl Git {
 
     /// The files under `dir` that git does not ignore, tracked or not,
     /// relative to `dir`, and whether `budget` ran out first, which stops git.
-    /// Tracked files since deleted, submodules and nested repositories are
-    /// not files on disk, so they are left out.
+    /// Tracked files since deleted, submodules (`160000`) and nested
+    /// repositories are filtered out via `git ls-files` tags/modes without
+    /// stat'ing clean tracked files; only dirty/special tracked entries are
+    /// checked on disk to omit directories replacing tracked files.
+    ///
+    /// On Git 2.31+, `--no-deduplicate` guarantees the unified single-pass
+    /// loop where all tags/stages for a path are adjacent. Older gits refuse
+    /// `--no-deduplicate` with exit 129 and fall back to a bounded two-step
+    /// pass (dirty/deleted overlay first, then single-pass `--cached --others
+    /// --stage`) remembered for subsequent calls.
     pub fn files(&self, dir: &Path, budget: &mut IndexBudget) -> Result<(Vec<String>, bool)> {
+        let deadline = std::time::Instant::now() + self.timeout;
+        if self.ls_files_without_no_dedup.load(Ordering::Relaxed) {
+            return self.files_legacy(dir, budget, deadline);
+        }
+
         let mut command = self.command(dir);
         command
             .args([
                 "ls-files",
                 "-z",
+                "-v",
+                "--no-deduplicate",
                 "--cached",
                 "--others",
                 "--exclude-standard",
+                "--deleted",
+                "--modified",
+                "--stage",
+            ])
+            .stderr(Stdio::null());
+        let dir_owned = dir.to_path_buf();
+        let mut attempt_budget = budget.clone();
+        #[cfg(test)]
+        let stat_counter = current_file_stat_counter();
+        #[cfg(test)]
+        record_git_command(&command, None);
+        let streamed = run_streaming_with_timeout(command, self.timeout, None, move |stdout| {
+            let (files, truncated) = read_ls_files(
+                stdout,
+                &dir_owned,
+                &mut attempt_budget,
+                None,
+                #[cfg(test)]
+                stat_counter.as_deref(),
+            )?;
+            Ok(((files, attempt_budget), truncated))
+        })
+        .map_err(|error| match error {
+            BoundedCommandError::Timeout => self.timeout_error(dir, "ls-files"),
+            other => Error::msg(format!("run git: {other}")),
+        })?;
+        let (mut files, returned_budget) = streamed.value;
+        let truncated = streamed.stopped_early;
+        if !truncated && !streamed.status.success() {
+            if streamed.status.code() == Some(129) {
+                let result = self.files_legacy(dir, budget, deadline)?;
+                self.ls_files_without_no_dedup
+                    .store(true, Ordering::Relaxed);
+                return Ok(result);
+            }
+            return Err(Error::msg(format!("git ls-files: {}", streamed.status)));
+        }
+        *budget = returned_budget;
+        files.sort_unstable();
+        files.dedup();
+        Ok((files, truncated))
+    }
+
+    fn files_legacy(
+        &self,
+        dir: &Path,
+        budget: &mut IndexBudget,
+        deadline: std::time::Instant,
+    ) -> Result<(Vec<String>, bool)> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(self.timeout_error(dir, "ls-files"));
+        }
+        let mut dirty_cmd = self.command(dir);
+        dirty_cmd
+            .args(["ls-files", "-z", "-v", "--deleted", "--modified"])
+            .stderr(Stdio::null());
+        #[cfg(test)]
+        record_git_command(&dirty_cmd, None);
+        let dirty_streamed = run_streaming_with_timeout(dirty_cmd, remaining, None, |stdout| {
+            let overlay = read_legacy_dirty_overlay(stdout)?;
+            let stopped = overlay.incomplete;
+            Ok((overlay, stopped))
+        })
+        .map_err(|error| match error {
+            BoundedCommandError::Timeout => self.timeout_error(dir, "ls-files"),
+            other => Error::msg(format!("run git: {other}")),
+        })?;
+        let overlay = dirty_streamed.value;
+        if !dirty_streamed.stopped_early && !dirty_streamed.status.success() {
+            return Err(Error::msg(format!(
+                "git ls-files: {}",
+                dirty_streamed.status
+            )));
+        }
+
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(self.timeout_error(dir, "ls-files"));
+        }
+        let mut list_cmd = self.command(dir);
+        list_cmd
+            .args([
+                "ls-files",
+                "-z",
+                "-v",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--stage",
             ])
             .stderr(Stdio::null());
         let dir_owned = dir.to_path_buf();
         let mut moved_budget = std::mem::take(budget);
         #[cfg(test)]
-        record_git_command(&command, None);
-        let streamed = run_streaming_with_timeout(command, self.timeout, None, move |stdout| {
-            // One more than the budget, so that a record too long to fit ends the
-            // read rather than filling memory.
-            let mut reader = BufReader::new(stdout.take(moved_budget.bytes() as u64 + 1));
-            let mut files = Vec::new();
-            let mut record = Vec::new();
-            let mut truncated = false;
-            loop {
-                record.clear();
-                if reader.read_until(0, &mut record)? == 0 {
-                    break;
-                }
-                if record.pop() != Some(0) || !moved_budget.take(&record) {
-                    truncated = true;
-                    break;
-                }
-                if let Some(path) = file_on_disk(&dir_owned, &record) {
-                    files.push(path);
-                }
-            }
+        let stat_counter = current_file_stat_counter();
+        #[cfg(test)]
+        record_git_command(&list_cmd, None);
+        let streamed = run_streaming_with_timeout(list_cmd, remaining, None, move |stdout| {
+            let (files, truncated) = read_ls_files(
+                stdout,
+                &dir_owned,
+                &mut moved_budget,
+                Some(&overlay),
+                #[cfg(test)]
+                stat_counter.as_deref(),
+            )?;
             Ok(((files, moved_budget), truncated))
         })
         .map_err(|error| match error {
@@ -654,14 +826,355 @@ pub(crate) fn parse_rev_parse_output(
     })
 }
 
-/// A record of `git ls-files` as a path, if it names a file that is there.
-fn file_on_disk(dir: &Path, record: &[u8]) -> Option<String> {
-    let path = std::str::from_utf8(record).ok()?;
-    if path.is_empty() || path.ends_with('/') {
-        return None;
+/// Upper bound on the `<tag> <mode> <oid> <stage>\t` prefix (76 bytes even for
+/// SHA-256 object IDs), leaving headroom without letting an unterminated stream
+/// allocate unbounded memory.
+const MAX_LS_FILES_HEADER_BYTES: usize = 128;
+
+/// Upper bound on contiguous records git can emit for one index path (at most
+/// 3 stages × 3 tags in real git); extra records beyond this still consume
+/// budget so malformed duplicate streams terminate cleanly.
+const MAX_RECORDS_PER_INDEX_PATH: usize = 16;
+
+enum ReadRecord {
+    Eof,
+    Record,
+    LimitExceeded,
+}
+
+fn read_nul_record_bounded(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<ReadRecord> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if buf.is_empty() {
+                ReadRecord::Eof
+            } else {
+                ReadRecord::LimitExceeded
+            });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == 0) {
+            if buf.len().saturating_add(pos) > max_bytes {
+                reader.consume(pos + 1);
+                return Ok(ReadRecord::LimitExceeded);
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            return Ok(ReadRecord::Record);
+        }
+        if buf.len().saturating_add(available.len()) > max_bytes {
+            let take = max_bytes.saturating_sub(buf.len());
+            reader.consume(take);
+            return Ok(ReadRecord::LimitExceeded);
+        }
+        buf.extend_from_slice(available);
+        let n = available.len();
+        reader.consume(n);
     }
-    let kind = dir.join(path).symlink_metadata().ok()?.file_type();
-    (!kind.is_dir()).then(|| path.to_owned())
+}
+
+enum LsFilesRecord<'a> {
+    Untracked(&'a [u8]),
+    Index {
+        tag: u8,
+        is_file_mode: bool,
+        path: &'a [u8],
+    },
+    Malformed,
+}
+
+fn parse_ls_files_record(record: &[u8]) -> LsFilesRecord<'_> {
+    if record.len() < 2 || record[1] != b' ' {
+        return LsFilesRecord::Malformed;
+    }
+    let tag = record[0];
+    let rest = &record[2..];
+    if tag == b'?' {
+        return LsFilesRecord::Untracked(rest);
+    }
+    if !matches!(
+        tag,
+        b'H' | b'h' | b'S' | b's' | b'M' | b'm' | b'R' | b'r' | b'C' | b'c'
+    ) {
+        return LsFilesRecord::Malformed;
+    }
+    let Some(tab) = rest.iter().position(|&b| b == b'\t') else {
+        return LsFilesRecord::Malformed;
+    };
+    let meta = &rest[..tab];
+    let path = &rest[tab + 1..];
+    let mut parts = meta.split(|&b| b == b' ');
+    let (Some(mode), Some(oid), Some(stage), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return LsFilesRecord::Malformed;
+    };
+    if mode.is_empty() || oid.is_empty() || stage.is_empty() {
+        return LsFilesRecord::Malformed;
+    }
+    LsFilesRecord::Index {
+        tag,
+        is_file_mode: !matches!(mode, b"160000" | b"040000"),
+        path,
+    }
+}
+
+struct PendingIndexPath {
+    path: Vec<u8>,
+    has_file_mode: bool,
+    deleted: bool,
+    needs_disk_check: bool,
+    record_count: usize,
+}
+
+impl PendingIndexPath {
+    fn new(path: &[u8], tag: u8, is_file_mode: bool) -> Self {
+        let mut pending = Self {
+            path: path.to_vec(),
+            has_file_mode: false,
+            deleted: false,
+            needs_disk_check: false,
+            record_count: 0,
+        };
+        pending.merge(tag, is_file_mode);
+        pending
+    }
+
+    fn merge(&mut self, tag: u8, is_file_mode: bool) {
+        if is_file_mode {
+            self.has_file_mode = true;
+        }
+        match tag {
+            b'H' => {}
+            b'R' | b'r' => self.deleted = true,
+            b'C' | b'c' | b'M' | b'm' | b'S' | b's' | b'h' => self.needs_disk_check = true,
+            _ => {}
+        }
+        self.record_count += 1;
+    }
+}
+
+/// Upper bound on a single legacy `git ls-files -z -v --deleted --modified`
+/// record (far beyond OS path limits, stopping runaway streams quickly).
+const MAX_LEGACY_DIRTY_RECORD_BYTES: usize = 64 * 1024 + MAX_LS_FILES_HEADER_BYTES;
+
+#[derive(Default)]
+struct LegacyDirtyOverlay {
+    deleted: std::collections::HashSet<Vec<u8>>,
+    modified: std::collections::HashSet<Vec<u8>>,
+    incomplete: bool,
+}
+
+fn read_legacy_dirty_overlay(stdout: impl Read) -> std::io::Result<LegacyDirtyOverlay> {
+    read_legacy_dirty_overlay_bounded(
+        stdout,
+        runner_core::protocol::files::MAX_INDEX_FILES,
+        runner_core::protocol::files::MAX_INDEX_BYTES,
+    )
+}
+
+fn read_legacy_dirty_overlay_bounded(
+    stdout: impl Read,
+    max_entries: usize,
+    max_bytes: usize,
+) -> std::io::Result<LegacyDirtyOverlay> {
+    let mut reader = BufReader::new(stdout);
+    let mut record = Vec::new();
+    let mut overlay = LegacyDirtyOverlay::default();
+    let mut stored_bytes = 0usize;
+
+    loop {
+        match read_nul_record_bounded(&mut reader, &mut record, MAX_LEGACY_DIRTY_RECORD_BYTES)? {
+            ReadRecord::Eof => break,
+            ReadRecord::LimitExceeded => {
+                overlay.incomplete = true;
+                break;
+            }
+            ReadRecord::Record => {}
+        }
+        if record.len() < 2 || record[1] != b' ' {
+            overlay.incomplete = true;
+            break;
+        }
+        let tag = record[0];
+        let path = &record[2..];
+        let (target_deleted, target_modified) = match tag {
+            b'R' | b'r' => (true, false),
+            b'C' | b'c' => (false, true),
+            _ => continue,
+        };
+        if target_deleted {
+            if !overlay.deleted.contains(path) {
+                let removed_mod = overlay.modified.remove(path);
+                if !removed_mod {
+                    if overlay.deleted.len() + overlay.modified.len() >= max_entries
+                        || stored_bytes.saturating_add(path.len()) > max_bytes
+                    {
+                        overlay.incomplete = true;
+                        break;
+                    }
+                    stored_bytes = stored_bytes.saturating_add(path.len());
+                }
+                overlay.deleted.insert(path.to_vec());
+            }
+        } else if target_modified
+            && !overlay.deleted.contains(path)
+            && !overlay.modified.contains(path)
+        {
+            if overlay.deleted.len() + overlay.modified.len() >= max_entries
+                || stored_bytes.saturating_add(path.len()) > max_bytes
+            {
+                overlay.incomplete = true;
+                break;
+            }
+            stored_bytes = stored_bytes.saturating_add(path.len());
+            overlay.modified.insert(path.to_vec());
+        }
+    }
+
+    Ok(overlay)
+}
+
+fn read_ls_files(
+    stdout: impl Read,
+    dir: &Path,
+    budget: &mut IndexBudget,
+    legacy: Option<&LegacyDirtyOverlay>,
+    #[cfg(test)] stat_counter: Option<&std::sync::atomic::AtomicUsize>,
+) -> std::io::Result<(Vec<String>, bool)> {
+    let mut reader = BufReader::new(stdout);
+    let mut files = Vec::new();
+    let mut record = Vec::new();
+    let mut pending: Option<PendingIndexPath> = None;
+    let mut truncated = false;
+
+    let flush_pending = |pending: &mut Option<PendingIndexPath>,
+                         budget: &mut IndexBudget,
+                         files: &mut Vec<String>|
+     -> bool {
+        let Some(entry) = pending.take() else {
+            return true;
+        };
+        if !budget.take(&entry.path) {
+            return false;
+        }
+        let deleted =
+            entry.deleted || legacy.is_some_and(|overlay| overlay.deleted.contains(&entry.path));
+        if deleted || !entry.has_file_mode {
+            return true;
+        }
+        let needs_disk_check = entry.needs_disk_check
+            || legacy.is_some_and(|overlay| {
+                overlay.incomplete || overlay.modified.contains(&entry.path)
+            });
+        let kept = if needs_disk_check {
+            file_on_disk(
+                dir,
+                &entry.path,
+                #[cfg(test)]
+                stat_counter,
+            )
+        } else {
+            valid_index_path(&entry.path)
+        };
+        if let Some(path) = kept {
+            files.push(path);
+        }
+        true
+    };
+
+    loop {
+        let max_bytes = budget.bytes().saturating_add(MAX_LS_FILES_HEADER_BYTES);
+        match read_nul_record_bounded(&mut reader, &mut record, max_bytes)? {
+            ReadRecord::Eof => {
+                if !flush_pending(&mut pending, budget, &mut files) {
+                    truncated = true;
+                }
+                break;
+            }
+            ReadRecord::LimitExceeded => {
+                let _ = flush_pending(&mut pending, budget, &mut files);
+                truncated = true;
+                break;
+            }
+            ReadRecord::Record => {}
+        }
+
+        match parse_ls_files_record(&record) {
+            LsFilesRecord::Untracked(path) => {
+                if !flush_pending(&mut pending, budget, &mut files) {
+                    truncated = true;
+                    break;
+                }
+                if !budget.take(path) {
+                    truncated = true;
+                    break;
+                }
+                if let Some(path) = valid_index_path(path) {
+                    files.push(path);
+                }
+            }
+            LsFilesRecord::Index {
+                tag,
+                is_file_mode,
+                path,
+            } => {
+                let same_path = pending
+                    .as_ref()
+                    .is_some_and(|current| current.path.as_slice() == path);
+                if same_path {
+                    let current = pending.as_mut().unwrap();
+                    if current.record_count >= MAX_RECORDS_PER_INDEX_PATH && !budget.take(path) {
+                        truncated = true;
+                        break;
+                    }
+                    current.merge(tag, is_file_mode);
+                } else {
+                    if !flush_pending(&mut pending, budget, &mut files) {
+                        truncated = true;
+                        break;
+                    }
+                    pending = Some(PendingIndexPath::new(path, tag, is_file_mode));
+                }
+            }
+            LsFilesRecord::Malformed => {
+                if !flush_pending(&mut pending, budget, &mut files) {
+                    truncated = true;
+                    break;
+                }
+                if !budget.take(&record) {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok((files, truncated))
+}
+
+fn valid_index_path(record: &[u8]) -> Option<String> {
+    let path = std::str::from_utf8(record).ok()?;
+    (!path.is_empty() && !path.ends_with('/')).then(|| path.to_owned())
+}
+
+/// A record of `git ls-files` as a path, if it names a non-directory entry on disk.
+fn file_on_disk(
+    dir: &Path,
+    record: &[u8],
+    #[cfg(test)] stat_counter: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<String> {
+    let path = valid_index_path(record)?;
+    #[cfg(test)]
+    if let Some(counter) = stat_counter {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    let kind = dir.join(&path).symlink_metadata().ok()?.file_type();
+    (!kind.is_dir()).then_some(path)
 }
 
 /// Parses `git status` as it comes, up to `limit` bytes of it, and whether
@@ -973,12 +1486,234 @@ mod tests {
 
     #[test]
     fn wsl_git_passes_paths_literally_after_exec() {
-        let git = Git::for_wsl("Ubuntu".into(), None, None, "runner", Default::default());
+        let git = Git::for_wsl(
+            "Ubuntu".into(),
+            None,
+            None,
+            "runner",
+            Default::default(),
+            Default::default(),
+        );
         let mut cmd = git.command(Path::new(r"\\wsl.localhost\Ubuntu\home\alice"));
         cmd.args(["diff", "--", "src/O'Brien $HOME.txt"]);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(&args[4..6], &["--exec", "git"]);
         assert_eq!(&args[8..], &["diff", "--", "src/O'Brien $HOME.txt"]);
+    }
+
+    #[test]
+    fn read_ls_files_handles_tags_modes_non_utf8_sha256_tabs_and_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dirty_file.txt"), "dirty").unwrap();
+        std::fs::create_dir(dir.path().join("dirty_dir")).unwrap();
+        std::fs::write(dir.path().join("assume_file.txt"), "ok").unwrap();
+        std::fs::create_dir(dir.path().join("assume_dir")).unwrap();
+        std::fs::write(dir.path().join("skip_present.txt"), "ok").unwrap();
+        std::fs::write(dir.path().join("conflict.txt"), "merged?").unwrap();
+        std::fs::create_dir(dir.path().join("conflict_dir")).unwrap();
+
+        let sha256 = "a".repeat(64);
+        let mut stream = Vec::new();
+        let mut push = |bytes: &[u8]| {
+            stream.extend_from_slice(bytes);
+            stream.push(0);
+        };
+        // Untracked entries: regular, nested repo with trailing `/`, tab in name, non-UTF-8.
+        push(b"? untracked.txt");
+        push(b"? nested_repo/");
+        push(b"? tab\tuntracked.txt");
+        push(b"? bad_\xff_untracked.txt");
+        // Clean tracked regular, executable, symlink, SHA-256 oid, tab in name, non-UTF-8.
+        push(format!("H 100644 {H} 0\tclean.txt").as_bytes());
+        push(format!("H 100755 {H} 0\tbin/run.sh").as_bytes());
+        push(format!("H 120000 {H} 0\tbroken_link").as_bytes());
+        push(format!("H 100644 {sha256} 0\tsha256.txt").as_bytes());
+        push(format!("H 100644 {H} 0\ttab\ttracked.txt").as_bytes());
+        let mut non_utf8_tracked = format!("H 100644 {H} 0\t").into_bytes();
+        non_utf8_tracked.extend_from_slice(b"bad_\xff_tracked.txt");
+        push(&non_utf8_tracked);
+        // Deleted tracked file (`H` + `R` + `C`): omitted without stating.
+        push(format!("H 100644 {H} 0\tdeleted.txt").as_bytes());
+        push(format!("R 100644 {H} 0\tdeleted.txt").as_bytes());
+        push(format!("C 100644 {H} 0\tdeleted.txt").as_bytes());
+        // Submodule (`160000`) and sparse tree (`040000`): omitted without stating.
+        push(format!("H 160000 {H} 0\tvendor/sub").as_bytes());
+        push(format!("C 160000 {H} 0\tvendor/sub").as_bytes());
+        push(format!("H 040000 {H} 0\tsparse/").as_bytes());
+        // Dirty modified file vs dirty tracked file replaced by directory.
+        push(format!("H 100644 {H} 0\tdirty_file.txt").as_bytes());
+        push(format!("C 100644 {H} 0\tdirty_file.txt").as_bytes());
+        push(format!("H 100644 {H} 0\tdirty_dir").as_bytes());
+        push(format!("C 100644 {H} 0\tdirty_dir").as_bytes());
+        // assume-unchanged (`h`) and skip-worktree (`S`) checked on disk.
+        push(format!("h 100644 {H} 0\tassume_file.txt").as_bytes());
+        push(format!("h 100644 {H} 0\tassume_dir").as_bytes());
+        push(format!("S 100644 {H} 0\tskip_present.txt").as_bytes());
+        push(format!("S 100644 {H} 0\tskip_missing.txt").as_bytes());
+        // Unmerged multi-stage conflicts (git sorts the index by `(path, stage)`):
+        // present file, deleted file, dir replacement, gitlink-only.
+        for stage in 1..=3 {
+            push(format!("M 100644 {H} {stage}\tconflict.txt").as_bytes());
+            push(format!("C 100644 {H} {stage}\tconflict.txt").as_bytes());
+        }
+        for stage in 1..=3 {
+            push(format!("M 100644 {H} {stage}\tconflict_deleted.txt").as_bytes());
+            push(format!("R 100644 {H} {stage}\tconflict_deleted.txt").as_bytes());
+        }
+        for stage in 1..=3 {
+            push(format!("M 100644 {H} {stage}\tconflict_dir").as_bytes());
+        }
+        for stage in 1..=3 {
+            push(format!("M 160000 {H} {stage}\tconflict_submod").as_bytes());
+        }
+
+        let stats = std::sync::atomic::AtomicUsize::new(0);
+        let mut budget = IndexBudget::default();
+        let (mut files, truncated) =
+            read_ls_files(&stream[..], dir.path(), &mut budget, None, Some(&stats)).unwrap();
+        files.sort_unstable();
+        assert!(!truncated);
+        assert_eq!(
+            files,
+            vec![
+                "assume_file.txt",
+                "bin/run.sh",
+                "broken_link",
+                "clean.txt",
+                "conflict.txt",
+                "dirty_file.txt",
+                "sha256.txt",
+                "skip_present.txt",
+                "tab\ttracked.txt",
+                "tab\tuntracked.txt",
+                "untracked.txt",
+            ]
+        );
+        // Only the 8 dirty/special non-deleted entries were stat'd (dirty_file, dirty_dir,
+        // assume_file, assume_dir, skip_present, skip_missing, conflict, conflict_dir).
+        assert_eq!(stats.load(Ordering::Relaxed), 8);
+
+        // Adversarial infinite duplicate stream for one path still truncates at IndexBudget.
+        let mut dup_stream = Vec::new();
+        for _ in 0..100 {
+            dup_stream.extend_from_slice(format!("H 100644 {H} 0\tsame.txt\0").as_bytes());
+        }
+        let mut small_budget = IndexBudget::new(3, 1024);
+        let (_, truncated) =
+            read_ls_files(&dup_stream[..], dir.path(), &mut small_budget, None, None).unwrap();
+        assert!(truncated);
+
+        // Exact JSON byte budget counts path bytes, NOT `--stage` SHA header bytes.
+        // `"a.txt",` = 8 bytes, `"b.txt",` = 8 bytes -> 16 bytes exact fit for 2 files.
+        let two_files =
+            format!("H 100644 {H} 0\ta.txt\0C 100644 {H} 0\ta.txt\0H 100644 {H} 0\tb.txt\0");
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let mut exact = IndexBudget::new(2, 16);
+        let (paths, truncated) =
+            read_ls_files(two_files.as_bytes(), dir.path(), &mut exact, None, None).unwrap();
+        assert!(!truncated);
+        assert_eq!(paths, vec!["a.txt", "b.txt"]);
+        let mut short = IndexBudget::new(2, 15);
+        let (paths, truncated) =
+            read_ls_files(two_files.as_bytes(), dir.path(), &mut short, None, None).unwrap();
+        assert!(truncated);
+        assert_eq!(paths, vec!["a.txt"]);
+    }
+
+    #[test]
+    fn legacy_two_pass_ls_files_overlay_omits_deleted_and_replaced_dirs_under_exact_and_truncated_budgets(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        // `a.txt` is deleted on disk, `b.txt` is replaced by a directory,
+        // `c.txt` is modified on disk, and `d.txt` is a clean tracked file.
+        std::fs::create_dir(dir.path().join("b.txt")).unwrap();
+        std::fs::write(dir.path().join("c.txt"), "modified\n").unwrap();
+        std::fs::write(dir.path().join("d.txt"), "clean\n").unwrap();
+
+        // Git < 2.31 step 1 (`ls-files -z -v --deleted --modified`):
+        // deliberately puts `C` before `R` for `a.txt` to test order independence.
+        let dirty_stream = b"C a.txt\0R a.txt\0C b.txt\0C c.txt\0";
+        let overlay = read_legacy_dirty_overlay(&dirty_stream[..]).unwrap();
+        assert!(!overlay.incomplete);
+        assert!(overlay.deleted.contains(b"a.txt".as_slice()));
+        assert!(!overlay.modified.contains(b"a.txt".as_slice()));
+        assert!(overlay.modified.contains(b"b.txt".as_slice()));
+        assert!(overlay.modified.contains(b"c.txt".as_slice()));
+
+        // Git < 2.31 step 2 (`ls-files -z -v --cached --others --exclude-standard --stage`):
+        // single index pass with no interleaved `R`/`C` records.
+        let list_stream = format!(
+            "H 100644 {H} 0\ta.txt\0\
+             H 100644 {H} 0\tb.txt\0\
+             H 100644 {H} 0\tc.txt\0\
+             H 100644 {H} 0\td.txt\0"
+        );
+
+        // Full read: omits deleted `a.txt` (0 stats), omits dir `b.txt` (1 stat),
+        // keeps modified `c.txt` (1 stat) and clean `d.txt` (0 stats).
+        let stats = std::sync::atomic::AtomicUsize::new(0);
+        let mut exact_budget = IndexBudget::new(4, 32); // 4 × (`"x.txt",` = 8 bytes)
+        let (files, truncated) = read_ls_files(
+            list_stream.as_bytes(),
+            dir.path(),
+            &mut exact_budget,
+            Some(&overlay),
+            Some(&stats),
+        )
+        .unwrap();
+        assert!(!truncated);
+        assert_eq!(files, vec!["c.txt", "d.txt"]);
+        assert_eq!(
+            stats.load(Ordering::Relaxed),
+            2,
+            "only dirty non-deleted paths (`b.txt`, `c.txt`) should be stat'd"
+        );
+
+        // Exact byte boundary minus 1 truncates before `d.txt`.
+        let mut short_bytes = IndexBudget::new(4, 31);
+        let (files, truncated) = read_ls_files(
+            list_stream.as_bytes(),
+            dir.path(),
+            &mut short_bytes,
+            Some(&overlay),
+            None,
+        )
+        .unwrap();
+        assert!(truncated);
+        assert_eq!(files, vec!["c.txt"]);
+
+        // Truncated prefix (`IndexBudget::new(2, 1024)`) stops after `a.txt` and `b.txt`
+        // and leaks NEITHER the deleted file nor the directory replacement.
+        let mut prefix_budget = IndexBudget::new(2, 1024);
+        let (files, truncated) = read_ls_files(
+            list_stream.as_bytes(),
+            dir.path(),
+            &mut prefix_budget,
+            Some(&overlay),
+            None,
+        )
+        .unwrap();
+        assert!(truncated);
+        assert!(
+            files.is_empty(),
+            "truncated prefix leaked entries: {files:?}"
+        );
+
+        // Bounded dirty overlay cap: hitting max entries sets `incomplete = true`,
+        // causing Step 2 to safely fall back to `file_on_disk` without leaking.
+        let capped = read_legacy_dirty_overlay_bounded(&dirty_stream[..], 1, 1024).unwrap();
+        assert!(capped.incomplete);
+        let mut budget = IndexBudget::default();
+        let (files, truncated) = read_ls_files(
+            list_stream.as_bytes(),
+            dir.path(),
+            &mut budget,
+            Some(&capped),
+            None,
+        )
+        .unwrap();
+        assert!(!truncated);
+        assert_eq!(files, vec!["c.txt", "d.txt"]);
     }
 
     fn parse_status(bytes: &[u8], prefix: &str) -> GitStatus {

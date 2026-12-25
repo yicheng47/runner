@@ -313,19 +313,119 @@ struct Watched {
 
 #[cfg(test)]
 type TestGate = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
+#[cfg(test)]
+type TestPathext = Arc<Mutex<Option<Option<String>>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitExeCacheKey {
+    path_env: String,
+    pathext: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedGitExe {
+    key: GitExeCacheKey,
+    exe: PathBuf,
+}
+
+#[derive(Default)]
+struct GitExeCacheState {
+    version: u64,
+    entry: Option<CachedGitExe>,
+}
+
+#[derive(Default)]
+struct GitExeCache {
+    state: Mutex<GitExeCacheState>,
+    #[cfg(test)]
+    probe_count: AtomicU64,
+}
+
+impl GitExeCache {
+    fn resolve(&self, path_env: &str, pathext: Option<String>) -> Option<PathBuf> {
+        let key = GitExeCacheKey {
+            path_env: path_env.to_owned(),
+            pathext,
+        };
+        let (seen_version, cached) = {
+            let state = self.state.lock().unwrap();
+            let cached = state
+                .entry
+                .as_ref()
+                .filter(|entry| entry.key == key)
+                .map(|entry| entry.exe.clone());
+            (state.version, cached)
+        };
+        if let Some(exe) = cached
+            && runner_core::protocol::runtime_paths::validate_executable_path(&exe).is_ok()
+        {
+            return Some(exe);
+        }
+
+        #[cfg(test)]
+        self.probe_count.fetch_add(1, Ordering::Relaxed);
+        let found = Self::probe(&key.path_env, key.pathext.as_deref());
+
+        let mut state = self.state.lock().unwrap();
+        if state.version == seen_version {
+            // Never cache `None` so late `git` installation is picked up immediately.
+            state.entry = found.as_ref().map(|exe| CachedGitExe {
+                key,
+                exe: exe.clone(),
+            });
+            state.version = state.version.wrapping_add(1);
+        }
+        found
+    }
+
+    fn probe(path_env: &str, pathext: Option<&str>) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            let extensions =
+                pathext.unwrap_or(runner_core::protocol::runtime_paths::DEFAULT_PATHEXT);
+            runner_core::protocol::runtime_paths::find_executable_with_pathext(
+                "git", path_env, extensions,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pathext;
+            runner_core::protocol::runtime_paths::find_executable("git", path_env)
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct GitLookup {
     shell_env: SharedShellEnv,
     wsl: Arc<crate::wsl::WslService>,
     app_data_dir: Option<PathBuf>,
+    exe_cache: Arc<GitExeCache>,
     git_missing_logged: Arc<AtomicBool>,
     worktree_list_without_z: Arc<AtomicBool>,
+    ls_files_without_no_dedup: Arc<AtomicBool>,
     #[cfg(test)]
     find_gate: TestGate,
+    #[cfg(test)]
+    test_pathext: TestPathext,
 }
 
 impl GitLookup {
+    fn effective_pathext(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(override_pathext) = self.test_pathext.lock().unwrap().clone() {
+            return override_pathext;
+        }
+        #[cfg(windows)]
+        {
+            Some(runner_core::protocol::runtime_paths::current_pathext())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     pub(crate) fn find(&self) -> Option<Git> {
         #[cfg(test)]
         if let Some((entered, release)) = self.find_gate.lock().unwrap().take() {
@@ -333,8 +433,11 @@ impl GitLookup {
             let _ = release.recv();
         }
         let path = crate::runtime_status::direct_chat_path(&self.shell_env.read().unwrap());
-        let git = Git::find(path).map(|mut git| {
+        let pathext = self.effective_pathext();
+        let git = self.exe_cache.resolve(&path, pathext).map(|exe| {
+            let mut git = Git::from_exe(exe, path);
             git.worktree_list_without_z = self.worktree_list_without_z.clone();
+            git.ls_files_without_no_dedup = self.ls_files_without_no_dedup.clone();
             git
         });
         if git.is_none() && !self.git_missing_logged.swap(true, Ordering::Relaxed) {
@@ -374,6 +477,7 @@ impl GitLookup {
                 diff_tmp_linux,
                 app_dir,
                 self.worktree_list_without_z.clone(),
+                self.ls_files_without_no_dedup.clone(),
             ));
         }
         self.find()
@@ -386,8 +490,10 @@ pub struct FilesService {
     wsl: RwLock<Arc<crate::wsl::WslService>>,
     app_data_dir: RwLock<Option<PathBuf>>,
     wsl_watched_lru: WslWatchedLru,
+    git_exe_cache: Arc<GitExeCache>,
     git_missing_logged: Arc<AtomicBool>,
     worktree_list_without_z: Arc<AtomicBool>,
+    ls_files_without_no_dedup: Arc<AtomicBool>,
     status_runs: Arc<StatusRuns>,
     watch_seq: AtomicU64,
     watches: Mutex<HashMap<PathBuf, Watched>>,
@@ -405,6 +511,8 @@ pub struct FilesService {
     fail_next_watch: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     git_find_gate: TestGate,
+    #[cfg(test)]
+    test_pathext: TestPathext,
     #[cfg(test)]
     missing_worktree_hooks: Mutex<HashMap<PathBuf, Box<dyn FnOnce() + Send>>>,
 }
@@ -425,8 +533,10 @@ impl FilesService {
             wsl: RwLock::new(Arc::new(crate::wsl::WslService::new())),
             app_data_dir: RwLock::new(None),
             wsl_watched_lru: Default::default(),
+            git_exe_cache: Default::default(),
             git_missing_logged: Arc::new(AtomicBool::new(false)),
             worktree_list_without_z: Default::default(),
+            ls_files_without_no_dedup: Default::default(),
             status_runs: Default::default(),
             watch_seq: AtomicU64::new(1),
             watches: Default::default(),
@@ -444,6 +554,8 @@ impl FilesService {
             fail_next_watch: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             git_find_gate: Default::default(),
+            #[cfg(test)]
+            test_pathext: Default::default(),
             #[cfg(test)]
             missing_worktree_hooks: Default::default(),
         }
@@ -487,11 +599,25 @@ impl FilesService {
             shell_env: self.shell_env.clone(),
             wsl: self.wsl(),
             app_data_dir: self.app_data_dir.read().unwrap().clone(),
+            exe_cache: Arc::clone(&self.git_exe_cache),
             git_missing_logged: self.git_missing_logged.clone(),
             worktree_list_without_z: self.worktree_list_without_z.clone(),
+            ls_files_without_no_dedup: self.ls_files_without_no_dedup.clone(),
             #[cfg(test)]
             find_gate: self.git_find_gate.clone(),
+            #[cfg(test)]
+            test_pathext: self.test_pathext.clone(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn git_probe_count(&self) -> u64 {
+        self.git_exe_cache.probe_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_pathext(&self, pathext: Option<Option<String>>) {
+        *self.test_pathext.lock().unwrap() = pathext;
     }
 
     /// `git` from the login-shell PATH. Without it every root is plain.
