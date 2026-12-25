@@ -843,7 +843,12 @@ impl Watch {
     /// directory (`None` when it is in neither): `StatusOnly` for `index`,
     /// `Metadata` for `HEAD`, local/remote refs, `packed-refs`, reftable,
     /// `config` or worktree additions/removals, and `Ignored` otherwise.
-    fn git_file(&mut self, watcher: &mut RecommendedWatcher, path: &Path) -> Option<GitFileChange> {
+    fn git_file(
+        &mut self,
+        watcher: &mut RecommendedWatcher,
+        event: &Event,
+        path: &Path,
+    ) -> Option<GitFileChange> {
         let (own, common) = {
             let repo = self.repo.as_ref()?;
             let inside = |dir: &Path, canonical: &Option<PathBuf>| {
@@ -873,9 +878,30 @@ impl Watch {
             if common == Path::new("packed-refs")
                 || common == Path::new("reftable/tables.list")
                 || common == Path::new("config")
-                || ((common.starts_with("refs/heads") || common.starts_with("refs/remotes"))
-                    && not_lock)
             {
+                return Some(GitFileChange::Metadata);
+            }
+            if (common.starts_with("refs/heads") || common.starts_with("refs/remotes")) && not_lock
+            {
+                // Ignore non-rename Modify events on ref directories (`refs/heads`,
+                // `refs/remotes`, or an existing nested namespace directory): NTFS
+                // defers directory timestamp updates on ref deletes/packs until the
+                // watcher's own `git status` reads refs, causing a duplicate refresh.
+                // Keep `Create` (Linux inotify new-subdir race), `Remove`, renames,
+                // and `need_rescan()` events.
+                let non_rename_modify = !event.need_rescan()
+                    && matches!(
+                        event.kind,
+                        notify::EventKind::Modify(kind)
+                            if !matches!(kind, notify::event::ModifyKind::Name(_))
+                    );
+                if non_rename_modify
+                    && (common == Path::new("refs/heads")
+                        || common == Path::new("refs/remotes")
+                        || std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+                {
+                    return Some(GitFileChange::Ignored);
+                }
                 return Some(GitFileChange::Metadata);
             }
             if common == Path::new("worktrees")
@@ -901,7 +927,7 @@ impl Watch {
         let mut relevant = false;
         let mut dropped = false;
         for path in &event.paths {
-            if let Some(git_change) = self.git_file(watcher, path) {
+            if let Some(git_change) = self.git_file(watcher, &event, path) {
                 match git_change {
                     GitFileChange::Metadata => {
                         self.pending.git = true;
@@ -1466,6 +1492,139 @@ mod tests {
         let solo: FilesStatusChanged = serde_json::from_value(ev3.payload).unwrap();
         assert_eq!(solo.watch_id, 17);
         assert_eq!(solo.flush_seq, None);
+    }
+
+    #[test]
+    fn git_file_ignores_ref_dir_modifies_but_keeps_ref_files_creates_and_rescans() {
+        use notify::event::{
+            CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind, RenameMode,
+        };
+        use notify::EventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git_dir = root.join(".git");
+        let heads = git_dir.join("refs/heads");
+        let feat_dir = heads.join("feat");
+        let remotes = git_dir.join("refs/remotes");
+        let origin_dir = remotes.join("origin");
+        std::fs::create_dir_all(&feat_dir).unwrap();
+        std::fs::create_dir_all(&origin_dir).unwrap();
+        let main_ref = heads.join("main");
+        let feat_ref = feat_dir.join("x");
+        let origin_main = origin_dir.join("main");
+        std::fs::write(&main_ref, "0123456789abcdef\n").unwrap();
+        std::fs::write(&feat_ref, "0123456789abcdef\n").unwrap();
+        std::fs::write(&origin_main, "0123456789abcdef\n").unwrap();
+
+        let mut watch = test_watch(root);
+        watch.repo = Some(RepoPaths {
+            top: root.to_path_buf(),
+            git_dir: git_dir.clone(),
+            common_dir: git_dir.clone(),
+            prefix: String::new(),
+        });
+        watch.git_dir_canonical = git_dir.canonicalize().ok();
+        watch.common_dir_canonical = watch.git_dir_canonical.clone();
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+
+        let classify =
+            |watch: &mut Watch, watcher: &mut RecommendedWatcher, event: Event, path: &Path| {
+                watch.git_file(watcher, &event, path)
+            };
+
+        // Non-rename Modify events on ref container and namespace directories are ignored
+        // (prevents Windows NTFS deferred `MODIFIED .git\refs\heads` duplicate refreshes).
+        for dir_path in [&heads, &remotes, &feat_dir, &origin_dir] {
+            for kind in [
+                EventKind::Modify(ModifyKind::Any),
+                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+                EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                EventKind::Modify(ModifyKind::Other),
+            ] {
+                assert_eq!(
+                    classify(&mut watch, &mut watcher, Event::new(kind), dir_path),
+                    Some(GitFileChange::Ignored),
+                    "dir={} kind={kind:?}",
+                    dir_path.display()
+                );
+            }
+        }
+
+        // Rescan flags on ref directories are never dropped (e.g. macOS FSEvents MUST_SCAN_SUBDIRS).
+        for dir_path in [&heads, &remotes, &feat_dir, &origin_dir] {
+            let rescan = Event::new(EventKind::Modify(ModifyKind::Any)).set_flag(Flag::Rescan);
+            assert_eq!(
+                classify(&mut watch, &mut watcher, rescan, dir_path),
+                Some(GitFileChange::Metadata),
+                "rescan on {}",
+                dir_path.display()
+            );
+        }
+
+        // Create (Linux inotify new-subdir race), Remove, and Name renames on ref dirs stay Metadata.
+        for dir_path in [&remotes, &feat_dir, &origin_dir] {
+            for kind in [
+                EventKind::Create(CreateKind::Folder),
+                EventKind::Remove(RemoveKind::Folder),
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            ] {
+                assert_eq!(
+                    classify(&mut watch, &mut watcher, Event::new(kind), dir_path),
+                    Some(GitFileChange::Metadata),
+                    "dir={} kind={kind:?}",
+                    dir_path.display()
+                );
+            }
+        }
+
+        // Ref files (existing or already-deleted) remain Metadata across all event kinds.
+        let deleted_ref = heads.join("qa-base");
+        for ref_path in [&main_ref, &feat_ref, &origin_main, &deleted_ref] {
+            for kind in [
+                EventKind::Create(CreateKind::File),
+                EventKind::Modify(ModifyKind::Any),
+                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                EventKind::Remove(RemoveKind::Any),
+            ] {
+                assert_eq!(
+                    classify(&mut watch, &mut watcher, Event::new(kind), ref_path),
+                    Some(GitFileChange::Metadata),
+                    "ref={} kind={kind:?}",
+                    ref_path.display()
+                );
+            }
+        }
+
+        // Lock files remain Ignored; HEAD/packed-refs/config remain Metadata; index remains StatusOnly.
+        assert_eq!(
+            classify(
+                &mut watch,
+                &mut watcher,
+                Event::new(EventKind::Create(CreateKind::File)),
+                &heads.join("qa-base.lock"),
+            ),
+            Some(GitFileChange::Ignored)
+        );
+        assert_eq!(
+            classify(
+                &mut watch,
+                &mut watcher,
+                Event::new(EventKind::Modify(ModifyKind::Any)),
+                &git_dir.join("HEAD"),
+            ),
+            Some(GitFileChange::Metadata)
+        );
+        assert_eq!(
+            classify(
+                &mut watch,
+                &mut watcher,
+                Event::new(EventKind::Modify(ModifyKind::Any)),
+                &git_dir.join("index"),
+            ),
+            Some(GitFileChange::StatusOnly)
+        );
     }
 
     #[cfg(target_os = "linux")]

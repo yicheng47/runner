@@ -1940,6 +1940,76 @@ fn watch_events_carry_matching_correlation_tokens_and_initial_flag() {
     files.unwatch(1, root);
 }
 
+#[test]
+fn deleting_a_local_branch_emits_one_metadata_status_without_duplicate_refresh() {
+    use runner_core::protocol::files::FilesStatusChanged;
+
+    let fixture = repo();
+    let root = fixture.path();
+    git(root, &["switch", "-c", "qa-feature"]);
+    std::fs::write(root.join("commit-one.txt"), "one\n").unwrap();
+    git(root, &["add", "commit-one.txt"]);
+    git(root, &["commit", "-q", "-m", "first branch commit"]);
+    git(root, &["branch", "qa-base"]);
+    git(root, &["branch", "qa-base-retry"]);
+    git(root, &["branch", "solo/drop"]);
+    git(root, &["branch", "feat/keep"]);
+    git(root, &["branch", "feat/drop"]);
+    let head_sha = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(root, &["update-ref", "refs/remotes/origin/main", &head_sha]);
+    std::fs::write(root.join("commit-two.txt"), "two\n").unwrap();
+    git(root, &["add", "commit-two.txt"]);
+    git(root, &["commit", "-q", "-m", "second branch commit"]);
+    // Keep dirty working-tree entries matching C3 so metadata-only events carry non-empty status.
+    std::fs::write(root.join("a.txt"), "a\nmodified\n").unwrap();
+    std::fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+
+    let (files, mut rx) = service();
+    let baseline = watch_ready(&files, &mut rx, root);
+    assert_eq!(baseline.changed, 2);
+
+    for (label, args) in [
+        ("branch -d qa-base", &["branch", "-d", "qa-base"][..]),
+        (
+            "branch -d qa-base-retry",
+            &["branch", "-d", "qa-base-retry"][..],
+        ),
+        ("branch -d solo/drop", &["branch", "-d", "solo/drop"][..]),
+        ("branch -d feat/drop", &["branch", "-d", "feat/drop"][..]),
+        (
+            "pack-refs --all --prune",
+            &["pack-refs", "--all", "--prune"][..],
+        ),
+        (
+            "switch -c qa-same-head",
+            &["switch", "-c", "qa-same-head"][..],
+        ),
+    ] {
+        let runs_before = files.status_runs(root);
+        git(root, args);
+        let ev = next_event(&mut rx, root, FILES_STATUS_EVENT);
+        let parsed: FilesStatusChanged = serde_json::from_value(ev.payload).unwrap();
+        assert_eq!(parsed.flush_seq, None, "{label}");
+        assert!(!parsed.initial, "{label}");
+        assert_eq!(sorted(&parsed.status), sorted(&baseline), "{label}");
+
+        // Observe well past DEBOUNCE + git status (the ~306 ms NTFS deferred dir-modify window),
+        // well below the 10 s Windows safety-net poll.
+        let trailing = events_during(&mut rx, root, Duration::from_millis(1200));
+        assert!(
+            trailing.is_empty(),
+            "`{label}` must emit exactly one metadata status, got trailing: {trailing:?}"
+        );
+        assert_eq!(
+            files.status_runs(root),
+            runs_before + 1,
+            "`{label}` must run watcher git status exactly once"
+        );
+    }
+
+    files.unwatch(1, root);
+}
+
 fn create_fake_git_exe(dir: &Path, name: &str) -> std::path::PathBuf {
     let path = dir.join(name);
     #[cfg(unix)]
