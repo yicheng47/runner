@@ -516,7 +516,8 @@ impl NativeRoot {
             .child(
                 sidebar_footer_contents(
                     usage.map(IntoElement::into_any_element),
-                    self.remote_client.render_host_button(cx),
+                    self.remote_client
+                        .render_host_button(self.all_hosts_mode, cx),
                     self.render_settings_button(cx),
                     zoom,
                 )

@@ -247,6 +247,7 @@ pub(crate) enum PaletteDestination {
     OpenScope(PaletteScope),
     KeymapAction(KeymapCommand),
     NewProject,
+    SelectAllHosts,
     SelectComputer(String),
     OpenThisComputerSettings(SettingsPane),
     IncreaseTerminalFontSize,
@@ -313,6 +314,14 @@ pub(crate) struct VisibleGroup {
     pub(crate) items: Vec<PaletteItem>,
 }
 
+impl VisibleGroup {
+    pub(crate) fn has_all_hosts_divider(&self) -> bool {
+        self.group == PaletteGroup::Computers
+            && self.items.len() > 1
+            && self.items[0].destination == PaletteDestination::SelectAllHosts
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct VisiblePalette {
     pub(crate) groups: Vec<VisibleGroup>,
@@ -357,10 +366,11 @@ impl VisiblePalette {
         for group in &self.groups {
             // Each non-empty group emits one heading element before its rows.
             child_index += 1;
+            let has_divider = group.has_all_hosts_divider();
             if remaining < group.items.len() {
-                return child_index + remaining;
+                return child_index + remaining + usize::from(has_divider && remaining > 0);
             }
-            child_index += group.items.len();
+            child_index += group.items.len() + usize::from(has_divider);
             remaining -= group.items.len();
         }
         child_index
@@ -1755,6 +1765,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
 
 pub(crate) fn switch_computer_items(
     signed_in: bool,
+    all_hosts: Option<&crate::surfaces::remote_client::SwitchAllHostsEntry>,
     entries: &[crate::surfaces::remote_client::SwitchComputerEntry],
 ) -> Vec<PaletteItem> {
     let hint = crate::i18n::text(if cfg!(target_os = "macos") {
@@ -1763,17 +1774,59 @@ pub(crate) fn switch_computer_items(
         "palette.hint.new_window_win"
     })
     .to_owned();
-    let mut items = Vec::with_capacity(entries.len() + 1);
-    for (order, entry) in entries.iter().enumerate() {
-        let leading = if entry.computer.is_self {
+    let mut items = Vec::with_capacity(entries.len() + usize::from(all_hosts.is_some()) + 1);
+    let mut order = 0usize;
+    if let Some(all_hosts) = all_hosts {
+        let context = crate::i18n::tf(
+            "client.all_hosts_subtitle",
+            &[("count", all_hosts.online_count.to_string())],
+        );
+        let (label, search_text) = bilingual_search(
+            "ui.all_hosts",
+            Some(&context),
+            "all hosts multi-host sidebar computers",
+        );
+        let leading = if all_hosts.active {
+            PaletteLeading::AccentIcon("layers.svg")
+        } else {
+            PaletteLeading::Icon(ChatIcon::generic("layers.svg"))
+        };
+        items.push(PaletteItem {
+            group: PaletteGroup::Computers,
+            leading,
+            live: false,
+            id: "all-hosts".into(),
+            recent_key: "switch-computer".into(),
+            label,
+            context: Some(context),
+            shortcut: None,
+            is_pill: false,
+            is_checked: all_hosts.active,
+            extras: Default::default(),
+            destination: PaletteDestination::SelectAllHosts,
+            search_text,
+            order,
+        });
+        order += 1;
+    }
+    for entry in entries {
+        let leading = if entry.current {
             PaletteLeading::AccentIcon(entry.glyph)
         } else {
             PaletteLeading::Icon(ChatIcon::generic(entry.glyph))
         };
+        let context = if entry.viewing {
+            crate::i18n::tf(
+                "palette.context.computer_viewing",
+                &[("detail", entry.detail.clone())],
+            )
+        } else {
+            entry.detail.clone()
+        };
         let search_text = format!(
             "{} {} {} {}",
             entry.computer.name,
-            entry.detail,
+            context,
             entry.computer.info.hostname,
             if entry.computer.is_self {
                 "this computer local"
@@ -1789,12 +1842,12 @@ pub(crate) fn switch_computer_items(
             id: format!("computer-{}", entry.computer.id),
             recent_key: "switch-computer".into(),
             label: entry.computer.name.clone(),
-            context: Some(entry.detail.clone()),
+            context: Some(context),
             shortcut: None,
             is_pill: false,
             is_checked: entry.current,
             extras: PaletteRowExtras {
-                active_hint: Some(hint.clone()),
+                active_hint: (!entry.offline).then(|| hint.clone()),
                 is_locked: entry.unpaired,
                 has_attention: entry.attention,
                 dimmed: entry.offline,
@@ -1803,6 +1856,7 @@ pub(crate) fn switch_computer_items(
             search_text,
             order,
         });
+        order += 1;
     }
     let _ = signed_in;
     let (label, search_text) = bilingual_search(

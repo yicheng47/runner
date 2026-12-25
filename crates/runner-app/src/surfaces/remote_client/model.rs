@@ -1052,6 +1052,10 @@ impl ClientState {
         }
     }
 
+    pub(crate) fn is_attention_followed(&self, computer: &str) -> bool {
+        self.attention_follows.contains_key(computer)
+    }
+
     pub(crate) fn needs_attention(&self, computer: &str) -> bool {
         self.attention_follows.contains_key(computer)
             && self.connection(computer) == Connection::Connected

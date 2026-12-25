@@ -390,6 +390,58 @@ impl NativeRoot {
             .has_paired_computers()
     }
 
+    pub(crate) fn is_single_host_remote(&self) -> bool {
+        self.remote_client.is_active() && !self.all_hosts_mode
+    }
+
+    pub(crate) fn all_hosts_available(&self, cx: &App) -> bool {
+        self.has_paired_computers(cx)
+            && self
+                .settings(cx)
+                .sidebar
+                .is_preset_enabled_for(crate::app_settings::PresetKind::AllHosts, true)
+    }
+
+    pub(crate) fn all_hosts_online_count(&self, cx: &App) -> usize {
+        let signed_in = self.remote_signed_in(cx);
+        let scope = &self
+            .settings(cx)
+            .sidebar
+            .view(crate::app_settings::PresetKind::AllHosts)
+            .hosts;
+        let clients = self.app_store.read(cx).remote_clients.read(cx);
+        let remote_online = clients
+            .all_hosts_sidebar_computers()
+            .into_iter()
+            .filter(|computer| {
+                scope.includes(&computer.id)
+                    && crate::surfaces::sidebar::all_hosts::classify_remote_host(
+                        computer, clients, signed_in,
+                    )
+                    .is_online()
+            })
+            .count();
+        1 + remote_online
+    }
+
+    pub(crate) fn all_hosts_picker_state(
+        &self,
+        cx: &App,
+    ) -> crate::surfaces::remote_client::AllHostsPickerState {
+        let available = self.all_hosts_available(cx);
+        let online_count = if available {
+            self.all_hosts_online_count(cx)
+        } else {
+            1
+        };
+        crate::surfaces::remote_client::AllHostsPickerState {
+            active: self.all_hosts_mode,
+            available,
+            online_count,
+            followed: self.all_hosts_follows.keys().cloned().collect(),
+        }
+    }
+
     pub(crate) fn is_all_hosts_sidebar_active(&self, cx: &App) -> bool {
         !self.closing
             && self.all_hosts_mode

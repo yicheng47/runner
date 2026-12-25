@@ -3214,8 +3214,19 @@ fn host_button_sits_in_the_footer_and_the_popup_puts_this_computer_first() {
         crate::theme_snapshot::assert_fill_color(
             &mut visual,
             "COMPUTER_PICKER_SELF_TILE",
-            Some(theme::with_alpha(theme::accent(), 0.14)),
+            Some(if remote {
+                theme::raised()
+            } else {
+                theme::with_alpha(theme::accent(), 0.14)
+            }),
         );
+        if remote {
+            crate::theme_snapshot::assert_fill_color(
+                &mut visual,
+                "COMPUTER_PICKER_ACTIVE_REMOTE_TILE",
+                Some(theme::with_alpha(theme::accent(), 0.14)),
+            );
+        }
         let check = visual.debug_bounds("COMPUTER_PICKER_CHECK").unwrap();
         let checked = if remote { remote_row } else { this_row };
         assert!(checked.contains(&check.center()));

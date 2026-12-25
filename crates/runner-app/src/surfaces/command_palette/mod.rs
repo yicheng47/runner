@@ -31,6 +31,7 @@ pub(crate) struct PaletteShellContext {
     pub(crate) this_computer_glyph: &'static str,
     pub(crate) reconnect_computer: Option<String>,
     pub(crate) signed_in: bool,
+    pub(crate) switch_all_hosts: Option<crate::surfaces::remote_client::SwitchAllHostsEntry>,
     pub(crate) switch_computer_entries: Vec<crate::surfaces::remote_client::SwitchComputerEntry>,
 }
 
@@ -44,6 +45,7 @@ impl Default for PaletteShellContext {
             this_computer_glyph: "laptop.svg",
             reconnect_computer: None,
             signed_in: false,
+            switch_all_hosts: None,
             switch_computer_entries: Vec::new(),
         }
     }
@@ -220,6 +222,10 @@ impl CommandPaletteState {
 
     pub(crate) fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub(crate) fn is_open_in(&self, scope: PaletteScope) -> bool {
+        self.open && self.scope == scope
     }
 
     pub(crate) fn right_sidebar_availability(
@@ -482,6 +488,7 @@ impl CommandPaletteState {
             }
             PaletteScope::SwitchComputer => switch_computer_items(
                 self.shell_context.signed_in,
+                self.shell_context.switch_all_hosts.as_ref(),
                 &self.shell_context.switch_computer_entries,
             ),
             PaletteScope::SwitchTheme => switch_theme_items(
@@ -668,7 +675,9 @@ impl CommandPaletteState {
                 "switch-theme"
             }
             PaletteDestination::SettingsPage(_) => "settings",
-            PaletteDestination::SelectComputer(_) => "switch-computer",
+            PaletteDestination::SelectComputer(_) | PaletteDestination::SelectAllHosts => {
+                "switch-computer"
+            }
             _ => recent_key,
         };
         if key.is_empty() {
@@ -767,6 +776,7 @@ impl CommandPaletteState {
         let host_control = matches!(
             destination,
             PaletteDestination::SelectComputer(_)
+                | PaletteDestination::SelectAllHosts
                 | PaletteDestination::OpenThisComputerSettings(_)
                 | PaletteDestination::KeymapAction(
                     catalog::KeymapCommand::ReturnToThisComputer
@@ -850,8 +860,15 @@ impl CommandPaletteState {
                     shell.open_new_project_inline(true, window, shell_cx);
                     true
                 }
+                PaletteDestination::SelectAllHosts => {
+                    shell.choose_all_hosts(window, shell_cx);
+                    true
+                }
                 PaletteDestination::SelectComputer(computer_id) => {
-                    let (_, entries) = shell.remote_client.switch_computer_entries(shell_cx);
+                    let all_hosts = shell.all_hosts_picker_state(shell_cx);
+                    let (_, entries) = shell
+                        .remote_client
+                        .switch_computer_entries_for(&all_hosts, shell_cx);
                     if let Some(entry) = entries
                         .into_iter()
                         .find(|entry| entry.computer.id == computer_id)

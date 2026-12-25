@@ -260,7 +260,14 @@ impl NativeRoot {
             .map(|dialog| deferred(dialog).with_priority(110));
         let computer_picker = self
             .remote_client
-            .render_computer_picker(window, cx)
+            .ui
+            .picker_open
+            .then(|| {
+                let all_hosts_picker = self.all_hosts_picker_state(cx);
+                self.remote_client
+                    .render_computer_picker(&all_hosts_picker, window, cx)
+            })
+            .flatten()
             .map(|picker| deferred(picker).with_priority(80));
         let command_palette = (self.route != AppRoute::Settings)
             .then(|| deferred(self.command_palette.clone()).with_priority(50));

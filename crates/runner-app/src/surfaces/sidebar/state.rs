@@ -76,6 +76,25 @@ impl Sidebar {
         }
     }
 
+    pub(crate) fn ensure_single_host_view_ready(&mut self, cx: &mut Context<Self>) {
+        if self.remote_settings.is_some() {
+            self.update_app_settings(cx, false, |settings| {
+                let before = settings.sidebar.clone();
+                settings.sidebar.normalize();
+                settings.sidebar.reconcile_availability(false);
+                let mut changed = settings.sidebar != before;
+                if settings.sidebar.current.is_team() {
+                    let target = settings.sidebar.active_session_preset_for(false);
+                    changed |= settings
+                        .sidebar
+                        .select_for(crate::app_settings::SidebarSelection::View(target), false);
+                }
+                changed
+            });
+        }
+        cx.notify();
+    }
+
     pub(crate) fn settings<'a>(&'a self, cx: &'a App) -> &'a AppSettings {
         self.remote_settings
             .as_ref()
@@ -148,9 +167,12 @@ impl Sidebar {
                 && let Some(remote) = self.remote_settings.as_mut()
             {
                 let views = &self.app_store.read(cx).settings.sidebar.views;
-                if remote.sidebar.views != *views {
-                    remote.sidebar.views.clone_from(views);
-                    remote.sidebar.normalize();
+                let mut reconciled = remote.sidebar.clone();
+                reconciled.views.clone_from(views);
+                reconciled.normalize();
+                reconciled.reconcile_availability(false);
+                if remote.sidebar != reconciled {
+                    remote.sidebar = reconciled;
                     redraw = true;
                 }
             }

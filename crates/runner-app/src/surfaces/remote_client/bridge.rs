@@ -69,6 +69,52 @@ impl NativeRoot {
         self.remote_client.set_secondaries(HashSet::new());
     }
 
+    pub(crate) fn choose_all_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker_had_focus = self
+            .remote_client
+            .ui
+            .picker_focus
+            .contains_focused(window, cx);
+        self.remote_client.ui.picker_open = false;
+        if !self.all_hosts_available(cx) {
+            if picker_had_focus {
+                self.remote_client.ui.host_focus.focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let selection =
+            crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::AllHosts);
+        if self.all_hosts_mode && self.sidebar.read(cx).sidebar_selection(cx) == selection {
+            if picker_had_focus {
+                self.remote_client.ui.host_focus.focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.restore_sidebar_focus_for_selection(selection, window, cx);
+        if picker_had_focus || window.focused(cx).is_none() {
+            self.root_focus.focus(window, cx);
+        }
+        self.all_hosts_mode = true;
+        self.last_local_sidebar_selection = selection;
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.clear_sidebar_drag("change-view", cx);
+            sidebar.select_sidebar_view(selection, cx);
+        });
+        self.sync_all_hosts_follows(cx);
+        self.sync_remote_all_hosts_chrome(cx);
+        self.sync_sidebar_shortcut_rows(cx);
+        self.sync_palette_context(cx);
+        if let Some(workspace) = self.active_mission_workspace() {
+            workspace.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(region) = self.render_regions.get("sidebar") {
+            region.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
     pub(crate) fn choose_computer(
         &mut self,
         computer: Computer,
@@ -131,6 +177,7 @@ impl NativeRoot {
         self.last_local_sidebar_selection = self.settings(cx).sidebar.current;
         self.sync_remote_all_hosts_chrome(cx);
         self.sync_sidebar_shortcut_rows(cx);
+        self.sync_palette_context(cx);
     }
 
     fn exit_all_hosts_for_remote_single_host(&mut self, cx: &mut Context<Self>) {
@@ -141,8 +188,16 @@ impl NativeRoot {
         // mutating the shared local sidebar selection used by other windows.
         self.all_hosts_mode = false;
         self.all_hosts_follows.clear();
+        self.sidebar_switcher.close_without_focus();
+        if let Some(sidebar) = self.remote_client.sidebar() {
+            sidebar.update(cx, |sidebar, cx| sidebar.ensure_single_host_view_ready(cx));
+        }
         self.sync_remote_all_hosts_chrome(cx);
         self.sync_sidebar_shortcut_rows(cx);
+        self.sync_palette_context(cx);
+        if let Some(region) = self.render_regions.get("sidebar") {
+            region.update(cx, |_, cx| cx.notify());
+        }
     }
 
     pub(crate) fn visit_computer(
@@ -197,6 +252,14 @@ impl NativeRoot {
     }
 
     pub(crate) fn return_to_this_computer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.all_hosts_mode
+            && self.settings(cx).sidebar.current
+                == crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::AllHosts,
+                )
+        {
+            self.exit_all_hosts_to_local_single_host(window, cx);
+        }
         self.return_to_this_computer_inner(false, window, cx);
     }
 
@@ -228,6 +291,7 @@ impl NativeRoot {
         if in_settings && window.focused(cx).is_none() {
             self.focus_settings_page(window, cx);
         }
+        self.sync_palette_context(cx);
         self.sync_window_activation(window, cx);
     }
 
