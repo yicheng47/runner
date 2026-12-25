@@ -122,6 +122,10 @@ pub(crate) struct FilesView {
     pub(super) shown: bool,
     watched: Option<PathBuf>,
     watched_wsl_stopped: bool,
+    /// Monotonic counter bumped on watch subscription/unwatch and every applied
+    /// status so a late baseline `files_watched_status` reply cannot overwrite a
+    /// newer status event or manual/lag `files_status` reply.
+    watch_status_seq: u64,
     /// The last watch or unwatch sent; each waits for the one before, so an
     /// unwatch never overtakes the watch it undoes.
     watch_chain: Option<Task<()>>,
@@ -134,6 +138,13 @@ pub(crate) struct FilesView {
     /// Holds the initial root resolve until the test lets it go.
     #[cfg(test)]
     pub(super) resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
+    #[cfg(test)]
+    pub(super) hold_watched_status: bool,
+    #[cfg(test)]
+    pub(super) held_watched_status: Vec<(
+        futures::channel::oneshot::Sender<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
     error: Option<SharedString>,
     /// Why the last asked-for status failed, until a status arrives.
     pub(super) status_error: Option<SharedString>,
@@ -273,12 +284,17 @@ impl FilesView {
             shown: false,
             watched: None,
             watched_wsl_stopped: false,
+            watch_status_seq: 0,
             watch_chain: None,
             root_chain: None,
             #[cfg(test)]
             root_gate: None,
             #[cfg(test)]
             resolve_gate,
+            #[cfg(test)]
+            hold_watched_status: false,
+            #[cfg(test)]
+            held_watched_status: Vec::new(),
             error: None,
             status_error: None,
             recent: Vec::new(),
@@ -545,7 +561,7 @@ impl FilesView {
             cx,
             move |client| client.files_status(&root).map(PreparedStatus::new),
             |this, result, cx| match result {
-                Ok(status) => this.apply_status(status, true, cx),
+                Ok(status) => this.apply_status(status, 0, None, false, true, cx),
                 Err(error) => {
                     this.status_error = Some(error.to_string().into());
                     cx.notify();
@@ -593,6 +609,26 @@ impl FilesView {
 
     pub(crate) fn watched(&self) -> Option<&Path> {
         self.watched.as_deref()
+    }
+
+    pub(crate) fn set_hold_watched_status(&mut self, hold: bool) {
+        self.hold_watched_status = hold;
+    }
+
+    pub(crate) fn held_watched_status_ready_len(&self) -> usize {
+        self.held_watched_status
+            .iter()
+            .filter(|(_, ready)| ready.load(std::sync::atomic::Ordering::Acquire))
+            .count()
+    }
+
+    pub(crate) fn release_held_watched_status(&mut self) -> usize {
+        let mut released = 0;
+        for (tx, _) in self.held_watched_status.drain(..) {
+            let _ = tx.send(());
+            released += 1;
+        }
+        released
     }
 
     pub(crate) fn root(&self) -> Option<&FilesRoot> {

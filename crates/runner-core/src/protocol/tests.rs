@@ -1548,6 +1548,16 @@ impl Sample for changes::ChangesFiles {
         }
     }
 }
+impl Sample for changes::ChangesSnapshot {
+    fn sample() -> Self {
+        Self {
+            commits: Sample::sample(),
+            uncommitted: Some(Sample::sample()),
+            branch: Some(Sample::sample()),
+            commit_files: vec![("deadbeef".into(), Sample::sample())],
+        }
+    }
+}
 impl Sample for changes::ModeChange {
     fn sample() -> Self {
         Self {
@@ -1598,6 +1608,11 @@ impl Sample for changes::ChangesDiff {
             new_blob_id: Sample::sample(),
             mode_change: Sample::sample(),
             conflicted: false,
+            viewed: true,
+            changed_since_viewed: false,
+            has_head: true,
+            branch: Some("feat/x".into()),
+            resolved_base: Some("origin/main".into()),
             body: Sample::sample(),
         }
     }
@@ -2408,4 +2423,110 @@ fn session_list_scoped_v2_and_legacy_skew_roundtrip_cleanly() {
         native_show_val["execution_target"],
         serde_json::json!({"type": "native"})
     );
+}
+
+#[test]
+fn side_panel_refresh_protocol_round_trip_and_backward_compat() {
+    use super::changes::{ChangesCommits, ChangesDiff, ChangesSnapshot, DiffBody, DiffCounts};
+    use super::files::{FileStatus, FilesChanged, FilesStatusChanged, GitStatus};
+
+    // Full round-trip + default decoding of ChangesSnapshot (omitting optional fields).
+    let snapshot = ChangesSnapshot::sample();
+    let wire = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ChangesSnapshot>(wire).unwrap(),
+        snapshot
+    );
+    let minimal_snapshot: ChangesSnapshot = serde_json::from_value(serde_json::json!({
+        "commits": serde_json::to_value(ChangesCommits::sample()).unwrap()
+    }))
+    .unwrap();
+    assert_eq!(minimal_snapshot.commits, ChangesCommits::sample());
+    assert_eq!(minimal_snapshot.uncommitted, None);
+    assert_eq!(minimal_snapshot.branch, None);
+    assert!(minimal_snapshot.commit_files.is_empty());
+
+    // Full round-trip + legacy decoding of enriched ChangesDiff (omitting new optional fields).
+    let diff = ChangesDiff::sample();
+    let diff_wire = serde_json::to_value(&diff).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ChangesDiff>(diff_wire).unwrap(),
+        diff
+    );
+    let legacy_diff: ChangesDiff = serde_json::from_value(serde_json::json!({
+        "path": "src/lib.rs",
+        "status": { "kind": "modified" },
+        "counts": { "kind": "lines", "added": 3, "removed": 1 },
+        "old_blob_id": "abc",
+        "new_blob_id": "def",
+        "body": { "kind": "mode_only", "old_mode": "100644", "new_mode": "100755" }
+    }))
+    .unwrap();
+    assert_eq!(legacy_diff.path, "src/lib.rs");
+    assert_eq!(legacy_diff.status, FileStatus::Modified);
+    assert_eq!(
+        legacy_diff.counts,
+        DiffCounts::Lines {
+            added: 3,
+            removed: 1
+        }
+    );
+    assert!(!legacy_diff.conflicted);
+    assert!(!legacy_diff.viewed);
+    assert!(!legacy_diff.changed_since_viewed);
+    assert!(!legacy_diff.has_head);
+    assert_eq!(legacy_diff.branch, None);
+    assert_eq!(legacy_diff.resolved_base, None);
+    assert!(matches!(legacy_diff.body, DiffBody::ModeOnly { .. }));
+
+    // Full round-trip + legacy decoding of FilesChanged (omitting watch_id and flush_seq).
+    let changed = FilesChanged {
+        root: PathBuf::from("/repo"),
+        folders: vec!["".into()],
+        paths: vec!["a.rs".into()],
+        root_missing: false,
+        watch_id: 7,
+        flush_seq: Some(42),
+    };
+    let changed_wire = serde_json::to_value(&changed).unwrap();
+    assert_eq!(
+        serde_json::from_value::<FilesChanged>(changed_wire).unwrap(),
+        changed
+    );
+    let legacy_changed: FilesChanged = serde_json::from_value(serde_json::json!({
+        "root": "/repo",
+        "folders": [""],
+        "paths": ["a.rs"]
+    }))
+    .unwrap();
+    assert_eq!(legacy_changed.watch_id, 0);
+    assert_eq!(legacy_changed.flush_seq, None);
+    assert!(!legacy_changed.root_missing);
+
+    // Full round-trip + legacy decoding of FilesStatusChanged (omitting watch_id, flush_seq, initial).
+    let status = FilesStatusChanged {
+        root: PathBuf::from("/repo"),
+        status: GitStatus::default(),
+        watch_id: 9,
+        flush_seq: Some(12),
+        initial: true,
+    };
+    let status_wire = serde_json::to_value(&status).unwrap();
+    assert_eq!(
+        serde_json::from_value::<FilesStatusChanged>(status_wire).unwrap(),
+        status
+    );
+    let legacy_status: FilesStatusChanged = serde_json::from_value(serde_json::json!({
+        "root": "/repo",
+        "status": {
+            "entries": [],
+            "changed": 0,
+            "ignored": [],
+            "root_ignored": false
+        }
+    }))
+    .unwrap();
+    assert_eq!(legacy_status.watch_id, 0);
+    assert_eq!(legacy_status.flush_seq, None);
+    assert!(!legacy_status.initial);
 }

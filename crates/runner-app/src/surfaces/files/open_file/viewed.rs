@@ -32,6 +32,7 @@ impl UnifiedViewer {
                 loaded.new_blob_id.clone(),
                 next_viewed,
                 next_changed,
+                true,
             ));
             (
                 loaded.old_blob_id.clone(),
@@ -135,6 +136,7 @@ impl UnifiedViewer {
                         new_blob.map(str::to_owned),
                         prev_viewed,
                         prev_changed,
+                        true,
                     ));
                 }
             }
@@ -195,6 +197,7 @@ impl UnifiedViewer {
                 event.new_blob_id.clone(),
                 event.viewed,
                 changed,
+                true,
             ));
             let same_loaded = matches!(
                 &doc.diff,

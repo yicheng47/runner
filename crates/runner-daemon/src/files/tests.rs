@@ -1639,3 +1639,303 @@ fn unwatch_and_client_gone_on_native_roots_perform_zero_fs_syscalls() {
     });
     assert!(core.files.watched_roots().is_empty());
 }
+
+fn recorded_subcommand(cmd: &super::git::RecordedGitCommand) -> Option<&str> {
+    let mut i = 0;
+    while i < cmd.args.len() {
+        let arg = cmd.args[i].as_str();
+        if arg == "-c" || arg == "-C" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+#[test]
+fn files_watch_and_watched_status_dedup_rev_parse_and_initial_status() {
+    let fixture = repo();
+    let root = fixture.path();
+    std::fs::write(root.join("a.txt"), "a\nedited\n").unwrap();
+    let (files, mut rx) = service();
+
+    // First subscriber: prepare_watch + subscribe + wait_watches_installed + watched_status.
+    let (first_status, first_cmds) = super::git::record_git_commands(|| {
+        let prepared = files.prepare_watch(root).unwrap();
+        let readiness = files.subscribe(1, root.to_path_buf(), prepared).unwrap();
+        readiness.wait_watches_installed();
+        let status = files.watched_status(root).unwrap();
+        // Also verify initial FILES_STATUS_EVENT carries initial = true.
+        let initial_ev = next_event(&mut rx, root, FILES_STATUS_EVENT);
+        let parsed: runner_core::protocol::files::FilesStatusChanged =
+            serde_json::from_value(initial_ev.payload).unwrap();
+        assert!(parsed.initial, "initial watch status must set initial=true");
+        assert_ne!(parsed.watch_id, 0);
+        assert_eq!(parsed.flush_seq, None);
+        status
+    });
+    assert_eq!(
+        sorted(&first_status),
+        vec![entry("a.txt", FileStatus::Modified)]
+    );
+
+    let rev_parse_count = first_cmds
+        .iter()
+        .filter(|c| recorded_subcommand(c) == Some("rev-parse"))
+        .count();
+    let status_count = first_cmds
+        .iter()
+        .filter(|c| recorded_subcommand(c) == Some("status"))
+        .count();
+    assert_eq!(
+        rev_parse_count, 1,
+        "prepare_watch RepoPaths must be reused by RootWatch: {first_cmds:#?}"
+    );
+    let expected_initial_status_runs = if cfg!(target_os = "linux") { 2 } else { 1 };
+    assert_eq!(
+        status_count, expected_initial_status_runs,
+        "expected {expected_initial_status_runs} git status runs on initial watch+watched_status: {first_cmds:#?}"
+    );
+
+    // Second subscriber on the already-watched checkout: 0 additional git status calls.
+    let (second_status, second_cmds) = super::git::record_git_commands(|| {
+        let prepared = files.prepare_watch(root).unwrap();
+        let readiness = files.subscribe(2, root.to_path_buf(), prepared).unwrap();
+        readiness.wait_watches_installed();
+        files.watched_status(root).unwrap()
+    });
+    assert_eq!(sorted(&second_status), sorted(&first_status));
+    let second_status_count = second_cmds
+        .iter()
+        .filter(|c| recorded_subcommand(c) == Some("status"))
+        .count();
+    assert_eq!(
+        second_status_count, 0,
+        "second subscriber watched_status must reuse cached watcher status: {second_cmds:#?}"
+    );
+
+    // Explicit `files.status` still executes a fresh `git status`.
+    let (explicit_status, explicit_cmds) =
+        super::git::record_git_commands(|| files.status(root).unwrap());
+    assert_eq!(sorted(&explicit_status), sorted(&first_status));
+    let explicit_status_count = explicit_cmds
+        .iter()
+        .filter(|c| recorded_subcommand(c) == Some("status"))
+        .count();
+    assert_eq!(explicit_status_count, 1, "{explicit_cmds:#?}");
+
+    files.unwatch(1, root);
+    files.unwatch(2, root);
+}
+
+#[test]
+fn broken_git_index_propagates_error_invalidates_cache_and_recovers_cleanly() {
+    // Part A: broken `.git/index` at initial startup propagates Err without emitting
+    // a default success status, then emits an observable recovery event when repaired.
+    {
+        let fixture = repo();
+        let root = fixture.path();
+        let index_path = root.join(".git/index");
+        let saved_index = std::fs::read(&index_path).unwrap();
+        std::fs::write(&index_path, b"CORRUPT_GIT_INDEX").unwrap();
+
+        let (files, mut rx) = service();
+        let prepared = files.prepare_watch(root).unwrap();
+        let readiness = files.subscribe(1, root.to_path_buf(), prepared).unwrap();
+        readiness.wait_watches_installed();
+
+        let err = files
+            .watched_status(root)
+            .expect_err("broken .git/index must fail initial watched_status");
+        assert!(!err.to_string().is_empty());
+
+        // Must NOT emit a default FILES_STATUS_EVENT masking the failure.
+        let spurious = events_during(&mut rx, root, Duration::from_millis(300));
+        assert!(
+            !spurious.iter().any(|ev| ev.name == FILES_STATUS_EVENT),
+            "broken initial status must not emit FILES_STATUS_EVENT: {spurious:?}"
+        );
+
+        // Repair `.git/index`: watcher must recover and emit FILES_STATUS_EVENT even
+        // though the recovered status equals GitStatus::default().
+        std::fs::write(&index_path, &saved_index).unwrap();
+        let recovered_ev = next_event(&mut rx, root, FILES_STATUS_EVENT);
+        let parsed: runner_core::protocol::files::FilesStatusChanged =
+            serde_json::from_value(recovered_ev.payload).unwrap();
+        assert_eq!(parsed.status, GitStatus::default());
+        assert!(!parsed.initial);
+        assert_eq!(files.watched_status(root).unwrap(), GitStatus::default());
+        files.unwatch(1, root);
+    }
+
+    // Part B: healthy watch -> `.git/index` breaks later -> invalidates prior cached Ok
+    // (no default event emitted) -> repairing `.git/index` emits recovery event.
+    {
+        let fixture = repo();
+        let root = fixture.path();
+        let index_path = root.join(".git/index");
+        let saved_index = std::fs::read(&index_path).unwrap();
+
+        let (files, mut rx) = service();
+        assert_eq!(watch_ready(&files, &mut rx, root), GitStatus::default());
+        assert_eq!(files.watched_status(root).unwrap(), GitStatus::default());
+
+        let runs_before = files.status_runs(root);
+        std::fs::write(&index_path, b"CORRUPT_GIT_INDEX_LATER").unwrap();
+
+        // Wait until the watcher actually ran git status and saw the failure.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while files.status_runs(root) <= runs_before {
+            assert!(
+                Instant::now() < deadline,
+                "watcher never ran git status after corrupting .git/index"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // Wait until latest_status is updated to Err so watched_status fails instead
+        // of returning the stale pre-failure Ok(GitStatus::default()).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while files.watched_status(root).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "later git status failure never invalidated cached Ok in WatchReadiness"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let spurious = events_during(&mut rx, root, Duration::from_millis(300));
+        assert!(
+            !spurious.iter().any(|ev| ev.name == FILES_STATUS_EVENT),
+            "failed refresh must not emit FILES_STATUS_EVENT: {spurious:?}"
+        );
+
+        // Repair `.git/index`: watcher must emit FILES_STATUS_EVENT even though
+        // status matches the earlier clean GitStatus::default().
+        std::fs::write(&index_path, &saved_index).unwrap();
+        let recovered_ev = next_event(&mut rx, root, FILES_STATUS_EVENT);
+        let parsed: runner_core::protocol::files::FilesStatusChanged =
+            serde_json::from_value(recovered_ev.payload).unwrap();
+        assert_eq!(parsed.status, GitStatus::default());
+        assert_eq!(parsed.flush_seq, None);
+        assert!(!parsed.initial);
+        assert_eq!(files.watched_status(root).unwrap(), GitStatus::default());
+        files.unwatch(1, root);
+    }
+}
+
+#[test]
+fn missing_or_stopped_wsl_root_settles_readiness_without_stranding_or_waking() {
+    use std::path::PathBuf;
+
+    // 1. Stopped WSL distro settles dormant readiness immediately without waking.
+    let core = crate::test_support::test_core();
+    core.wsl.set_test_running_distros(Some(&[]));
+    let stopped_path = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+    let prepared = core.files.prepare_watch(&stopped_path).unwrap();
+    assert!(prepared.wsl_dormant);
+    let readiness = core
+        .files
+        .subscribe(1, stopped_path.clone(), prepared)
+        .unwrap();
+    readiness.wait_watches_installed();
+    assert_eq!(
+        core.files.watched_status(&stopped_path).unwrap(),
+        GitStatus::default()
+    );
+    core.files.unwatch(1, &stopped_path);
+
+    // 2. Running WSL distro whose watched path is missing settles readiness with
+    //    `latest_status = None` so `watched_status` does not strand and reports the error.
+    let core_missing = crate::test_support::test_core();
+    core_missing.wsl.set_test_running_distros(Some(&["Ubuntu"]));
+    let missing_wsl = tempfile::tempdir().unwrap().path().join("gone-wsl-root");
+    let prepared_missing = super::PreparedWatch {
+        git: None,
+        root_canonical: missing_wsl.clone(),
+        repo: None,
+        checkout_top: None,
+        wsl_distro: Some("Ubuntu".into()),
+        wsl_dormant: false,
+    };
+    let readiness = core_missing
+        .files
+        .subscribe(1, missing_wsl.clone(), prepared_missing)
+        .unwrap();
+    readiness.wait_watches_installed();
+    assert!(
+        core_missing.files.watched_status(&missing_wsl).is_err(),
+        "missing WSL root must settle readiness and report missing-folder error"
+    );
+    core_missing.files.unwatch(1, &missing_wsl);
+}
+
+#[test]
+fn watch_events_carry_matching_correlation_tokens_and_initial_flag() {
+    use runner_core::protocol::files::{FilesChanged, FilesStatusChanged};
+
+    let fixture = repo();
+    let root = fixture.path();
+    std::fs::write(root.join("second.txt"), "second\n").unwrap();
+    git(root, &["add", "second.txt"]);
+    git(root, &["commit", "-q", "-m", "second"]);
+    git(root, &["branch", "temp-meta-branch"]);
+    let (files, mut rx) = service();
+
+    // 1. Initial watch status carries non-zero watch_id, flush_seq: None, initial: true.
+    let prepared = files.prepare_watch(root).unwrap();
+    let readiness = files.subscribe(1, root.to_path_buf(), prepared).unwrap();
+    readiness.wait_watches_installed();
+    let initial_ev = next_event(&mut rx, root, FILES_STATUS_EVENT);
+    let initial_status: FilesStatusChanged = serde_json::from_value(initial_ev.payload).unwrap();
+    assert_ne!(initial_status.watch_id, 0);
+    assert_eq!(initial_status.flush_seq, None);
+    assert!(initial_status.initial);
+    let watch_id = initial_status.watch_id;
+    events_during(&mut rx, root, Duration::from_millis(700));
+
+    // 2. Disk edit flush emits matching (watch_id, Some(flush_seq)) on files/changed and files/status.
+    std::fs::write(root.join("a.txt"), "a\ncorrelated edit\n").unwrap();
+    let events = events_during(
+        &mut rx,
+        root,
+        super::watch::MAX_WAIT + Duration::from_secs(1),
+    );
+    let changed_ev = events
+        .iter()
+        .find(|ev| ev.name == FILES_CHANGED_EVENT)
+        .expect("disk edit must emit files/changed");
+    let status_ev = events
+        .iter()
+        .find(|ev| ev.name == FILES_STATUS_EVENT)
+        .expect("disk edit must emit files/status");
+    let changed: FilesChanged = serde_json::from_value(changed_ev.payload.clone()).unwrap();
+    let status: FilesStatusChanged = serde_json::from_value(status_ev.payload.clone()).unwrap();
+    assert_eq!(changed.watch_id, watch_id);
+    assert_eq!(status.watch_id, watch_id);
+    assert!(changed.flush_seq.is_some(), "changed={changed:?}");
+    assert_eq!(status.flush_seq, changed.flush_seq);
+    assert!(!status.initial);
+
+    // 3. Pure git-metadata flush (branch deletion + soft reset) emits flush_seq: None.
+    git(root, &["branch", "-D", "temp-meta-branch"]);
+    let meta_ev = next_event(&mut rx, root, FILES_STATUS_EVENT);
+    let meta_status: FilesStatusChanged = serde_json::from_value(meta_ev.payload).unwrap();
+    assert_eq!(meta_status.watch_id, watch_id);
+    assert_eq!(meta_status.flush_seq, None);
+    assert!(!meta_status.initial);
+    events_during(&mut rx, root, Duration::from_millis(300));
+
+    git(root, &["reset", "--soft", "HEAD~1"]);
+    let ref_ev = next_event(&mut rx, root, FILES_STATUS_EVENT);
+    let ref_status: FilesStatusChanged = serde_json::from_value(ref_ev.payload).unwrap();
+    assert_eq!(ref_status.watch_id, watch_id);
+    assert_eq!(ref_status.flush_seq, None);
+    assert!(!ref_status.initial);
+
+    files.unwatch(1, root);
+}

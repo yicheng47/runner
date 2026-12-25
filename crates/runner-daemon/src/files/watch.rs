@@ -31,14 +31,104 @@ use runner_core::protocol::files::{
 };
 
 use super::git::{Git, RepoPaths};
-use super::{PreparedWatch, StatusRuns, StatusSince};
+use super::{PreparedWatch, StatusRuns, StatusSince, WatchReadiness};
 use crate::error::{Error, Result};
 use crate::events::EventChannel;
 
 pub const DEBOUNCE: Duration = Duration::from_millis(200);
 pub const MAX_WAIT: Duration = Duration::from_secs(2);
 pub const POLL: Duration = Duration::from_secs(5);
+pub(crate) const WINDOWS_SAFETY_POLL_MIN: Duration = Duration::from_secs(10);
+pub(crate) const WINDOWS_SAFETY_POLL_MAX: Duration = Duration::from_secs(60);
 const IDLE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshOutcome {
+    Changed,
+    Recovered,
+    Unchanged,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushPairing {
+    None,
+    Paired(u64),
+    OnChangedOnly(u64),
+    /// Like `OnChangedOnly`, except `Recovered` defers status emission to the
+    /// caller so WSL polls can pair recovery with file-stamp changes when both
+    /// occur in the same poll tick (or emit `flush_seq: None` on recovery alone).
+    DeferRecovered(u64),
+}
+
+/// Adaptive safety-net poll schedule for native Windows roots where
+/// `ReadDirectoryChangesW` is active: starts at `10 s`, doubles up to `60 s`
+/// across quiet `Unchanged` polls, stays at `10 s` on transient `Failed`
+/// polls, resets to `10 s` on event-driven `flush()` status or `Changed`/
+/// `Recovered` polls, and pulls in to at most `now + 10 s` when ignored-folder
+/// churn is observed (the `ReadDirectoryChangesW` overflow trigger).
+#[derive(Clone, Debug)]
+pub(crate) struct WindowsPollBackoff {
+    interval: Duration,
+    next_poll: Instant,
+    ignored_churn_since_poll: bool,
+}
+
+impl WindowsPollBackoff {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            interval: WINDOWS_SAFETY_POLL_MIN,
+            next_poll: now + WINDOWS_SAFETY_POLL_MIN,
+            ignored_churn_since_poll: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    pub(crate) fn next_poll(&self) -> Instant {
+        self.next_poll
+    }
+
+    pub(crate) fn on_flush_status(&mut self, now: Instant) {
+        self.interval = WINDOWS_SAFETY_POLL_MIN;
+        self.next_poll = now + WINDOWS_SAFETY_POLL_MIN;
+        self.ignored_churn_since_poll = false;
+    }
+
+    pub(crate) fn on_ignored_churn(&mut self, now: Instant) {
+        self.ignored_churn_since_poll = true;
+        self.interval = WINDOWS_SAFETY_POLL_MIN;
+        self.next_poll = self.next_poll.min(now + WINDOWS_SAFETY_POLL_MIN);
+    }
+
+    pub(crate) fn on_poll_outcome(&mut self, outcome: RefreshOutcome, now: Instant) {
+        let had_churn = std::mem::take(&mut self.ignored_churn_since_poll);
+        match outcome {
+            RefreshOutcome::Changed | RefreshOutcome::Recovered | RefreshOutcome::Failed => {
+                self.interval = WINDOWS_SAFETY_POLL_MIN;
+            }
+            RefreshOutcome::Unchanged => {
+                if had_churn {
+                    self.interval = WINDOWS_SAFETY_POLL_MIN;
+                } else {
+                    self.interval = (self.interval * 2).min(WINDOWS_SAFETY_POLL_MAX);
+                }
+            }
+        }
+        self.next_poll = now + self.interval;
+    }
+}
+
+struct SettleReadiness(Arc<WatchReadiness>);
+
+impl Drop for SettleReadiness {
+    fn drop(&mut self) {
+        self.0.settle_on_drop();
+    }
+}
 
 enum Message {
     Fs(notify::Result<Event>),
@@ -53,10 +143,13 @@ pub struct RootWatch {
 }
 
 impl RootWatch {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
+        watch_id: u64,
         root: PathBuf,
         prepared: PreparedWatch,
         checkout_top: Arc<Mutex<Option<PathBuf>>>,
+        readiness: Arc<WatchReadiness>,
         events: EventChannel,
         runs: Arc<StatusRuns>,
         wsl: Arc<crate::wsl::WslService>,
@@ -66,14 +159,18 @@ impl RootWatch {
         let status_runs = Arc::new(AtomicUsize::new(0));
         let is_wsl = prepared.wsl_distro.is_some();
         let watch = Watch {
+            watch_id,
+            next_flush_seq: 0,
             root,
             root_canonical: prepared.root_canonical,
             checkout_top,
+            readiness,
             git: prepared.git,
-            repo: None,
+            repo: prepared.repo,
             git_dir_canonical: None,
             common_dir_canonical: None,
             status: GitStatus::default(),
+            last_status_failed: false,
             events,
             runs,
             status_runs: status_runs.clone(),
@@ -82,7 +179,9 @@ impl RootWatch {
             worktree_dirs: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             watched: BTreeSet::new(),
-            polling: cfg!(windows) || is_wsl,
+            polling: is_wsl,
+            windows_safety_poll: cfg!(windows) && !is_wsl,
+            windows_backoff: WindowsPollBackoff::new(Instant::now()),
             root_missing: false,
             wsl,
             wsl_distro: prepared.wsl_distro,
@@ -92,9 +191,16 @@ impl RootWatch {
             wsl_stamps: BTreeMap::new(),
         };
         let notify_tx = tx.clone();
+        #[cfg(test)]
+        let git_recorder = super::git::current_git_recorder();
         std::thread::Builder::new()
             .name("files-watch".into())
-            .spawn(move || watch.run(notify_tx, rx))
+            .spawn(move || {
+                #[cfg(test)]
+                super::git::with_git_recorder(git_recorder, || watch.run(notify_tx, rx));
+                #[cfg(not(test))]
+                watch.run(notify_tx, rx);
+            })
             .map_err(|error| Error::msg(format!("spawn files watcher: {error}")))?;
         Ok(Self { tx, status_runs })
     }
@@ -164,14 +270,18 @@ fn entry_stamp(path: &Path, include_modified: bool) -> Option<EntryStamp> {
 }
 
 struct Watch {
+    watch_id: u64,
+    next_flush_seq: u64,
     root: PathBuf,
     root_canonical: PathBuf,
     checkout_top: Arc<Mutex<Option<PathBuf>>>,
+    readiness: Arc<WatchReadiness>,
     git: Option<Git>,
     repo: Option<RepoPaths>,
     git_dir_canonical: Option<PathBuf>,
     common_dir_canonical: Option<PathBuf>,
     status: GitStatus,
+    last_status_failed: bool,
     events: EventChannel,
     runs: Arc<StatusRuns>,
     status_runs: Arc<AtomicUsize>,
@@ -180,9 +290,11 @@ struct Watch {
     worktree_dirs: BTreeMap<OsString, (Option<EntryStamp>, Option<EntryStamp>)>,
     #[cfg(target_os = "linux")]
     watched: BTreeSet<PathBuf>,
-    /// Run a status every [`POLL`], reporting it and the root as changed
-    /// when it differs.
+    /// Primary polling every [`POLL`] (WSL2 and Linux inotify watch-limit fallback).
     polling: bool,
+    /// Native Windows safety-net polling with quiet-poll backoff.
+    windows_safety_poll: bool,
+    windows_backoff: WindowsPollBackoff,
     root_missing: bool,
     wsl: Arc<crate::wsl::WslService>,
     wsl_distro: Option<String>,
@@ -204,7 +316,13 @@ fn wsl_head_ref(head: &str) -> Option<&str> {
 }
 
 impl Watch {
+    fn next_flush_seq(&mut self) -> u64 {
+        self.next_flush_seq += 1;
+        self.next_flush_seq
+    }
+
     fn run(mut self, notify_tx: Sender<Message>, rx: Receiver<Message>) {
+        let _settle = SettleReadiness(Arc::clone(&self.readiness));
         if self.wsl_distro.is_some() {
             drop(notify_tx);
             self.run_wsl_poll_loop(rx);
@@ -219,7 +337,6 @@ impl Watch {
                 return;
             }
         };
-        self.repo = self.git.as_ref().and_then(|git| git.rev_parse(&self.root));
         if let Some(repo) = &self.repo {
             self.git_dir_canonical = repo.git_dir.canonicalize().ok();
             self.common_dir_canonical = repo.common_dir.canonicalize().ok();
@@ -252,19 +369,27 @@ impl Watch {
         // reads the ignored folders first, to leave them unwatched; any status
         // serves for that, since the one after the watches corrects it.
         #[cfg(target_os = "linux")]
-        if let Some(status) = self.run_status(StatusSince::Running) {
+        if let Some(Ok(status)) = self.run_status(StatusSince::Running) {
             self.status = status;
         }
         self.watch_root(&mut watcher);
+        self.readiness.mark_watches_installed();
         if self.repo.is_some() {
-            self.refresh_status(&mut watcher, true);
+            self.refresh_status(&mut watcher, true, FlushPairing::None);
+        } else {
+            self.readiness
+                .settle_initial(Some(Ok(Arc::new(GitStatus::default()))));
         }
         let mut next_poll = Instant::now() + POLL;
+        self.windows_backoff = WindowsPollBackoff::new(Instant::now());
         loop {
             let now = Instant::now();
             let mut wake = self.pending.due().unwrap_or(now + IDLE);
             if self.polling {
                 wake = wake.min(next_poll);
+            }
+            if self.windows_safety_poll && self.repo.is_some() {
+                wake = wake.min(self.windows_backoff.next_poll());
             }
             match rx.recv_timeout(wake.saturating_duration_since(now)) {
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
@@ -281,12 +406,38 @@ impl Watch {
             }
             if self.polling && next_poll <= Instant::now() {
                 next_poll = Instant::now() + POLL;
-                if self.repo.is_some()
-                    && !self.root_missing
-                    && self.refresh_status(&mut watcher, false)
-                {
-                    self.emit_changed(vec![String::new()], Vec::new(), false);
+                if self.repo.is_some() && !self.root_missing {
+                    let poll_seq = self.next_flush_seq();
+                    if self.refresh_status(
+                        &mut watcher,
+                        false,
+                        FlushPairing::OnChangedOnly(poll_seq),
+                    ) == RefreshOutcome::Changed
+                    {
+                        self.emit_changed(vec![String::new()], Vec::new(), false, Some(poll_seq));
+                    }
                 }
+            }
+            if self.windows_safety_poll
+                && self.repo.is_some()
+                && self.windows_backoff.next_poll() <= Instant::now()
+            {
+                let outcome = if !self.root_missing {
+                    let poll_seq = self.next_flush_seq();
+                    let outcome = self.refresh_status(
+                        &mut watcher,
+                        false,
+                        FlushPairing::OnChangedOnly(poll_seq),
+                    );
+                    if outcome == RefreshOutcome::Changed {
+                        self.emit_changed(vec![String::new()], Vec::new(), false, Some(poll_seq));
+                    }
+                    outcome
+                } else {
+                    RefreshOutcome::Unchanged
+                };
+                self.windows_backoff
+                    .on_poll_outcome(outcome, Instant::now());
             }
         }
     }
@@ -301,10 +452,19 @@ impl Watch {
             return;
         };
         if !self.wsl_dormant && self.wsl.is_distro_running(&distro) {
-            self.wsl_active_initialized = self.init_wsl_active(true);
+            let initialized = self.init_wsl_active(true);
+            self.wsl_active_initialized = initialized;
+            if !initialized {
+                // Root missing: settle readiness with `latest_status = None` so
+                // `files_watched_status` falls back to `status()` and reports
+                // the missing-folder error instead of stranding waiters.
+                self.readiness.settle_initial(None);
+            }
         } else {
             self.wsl_dormant = true;
             self.wsl_active_initialized = false;
+            self.readiness
+                .settle_initial(Some(Ok(Arc::new(GitStatus::default()))));
         }
         let mut next_poll = Instant::now() + POLL;
         loop {
@@ -322,7 +482,7 @@ impl Watch {
                     self.wsl_dormant = true;
                     self.reset_wsl_active_state();
                     // Notify open views so Files/Changes can re-check root state cleanly.
-                    self.emit_changed(vec![String::new()], Vec::new(), false);
+                    self.emit_changed(vec![String::new()], Vec::new(), false, None);
                 }
                 continue;
             }
@@ -332,7 +492,7 @@ impl Watch {
                 let initialized = self.init_wsl_active(true);
                 self.wsl_active_initialized = initialized;
                 if initialized || was_dormant {
-                    self.emit_changed(vec![String::new()], Vec::new(), false);
+                    self.emit_changed(vec![String::new()], Vec::new(), false, None);
                 }
                 continue;
             }
@@ -340,29 +500,66 @@ impl Watch {
                 if !self.root_missing {
                     self.root_missing = true;
                     self.reset_wsl_active_state();
-                    self.emit_changed(vec![String::new()], Vec::new(), true);
+                    self.emit_changed(vec![String::new()], Vec::new(), true, None);
                 }
                 continue;
             }
             self.root_missing = false;
-            let status_changed = self.repo.is_some() && self.refresh_wsl_status(false);
+            let poll_seq = self.next_flush_seq();
+            let status_outcome = if self.repo.is_some() {
+                self.refresh_wsl_status(false, FlushPairing::DeferRecovered(poll_seq))
+            } else {
+                RefreshOutcome::Unchanged
+            };
             let (changed_folders, changed_paths, git_meta_changed) = self.poll_wsl_stamps();
-            if status_changed {
+            self.emit_wsl_poll_events(
+                poll_seq,
+                status_outcome,
+                changed_folders,
+                changed_paths,
+                git_meta_changed,
+            );
+        }
+    }
+
+    fn emit_wsl_poll_events(
+        &mut self,
+        poll_seq: u64,
+        status_outcome: RefreshOutcome,
+        changed_folders: Vec<String>,
+        changed_paths: Vec<String>,
+        git_meta_changed: bool,
+    ) {
+        match status_outcome {
+            RefreshOutcome::Changed => {
                 // Pass empty `paths` on status changes so `FilesView` rescans
                 // all expanded folders and `UnifiedViewer` reloads open tabs,
-                // matching host polling (`watch.rs:288`).
-                self.emit_changed(vec![String::new()], Vec::new(), false);
-            } else if !changed_folders.is_empty() || !changed_paths.is_empty() {
-                self.emit_changed(changed_folders, changed_paths, false);
+                // matching host polling.
+                self.emit_changed(vec![String::new()], Vec::new(), false, Some(poll_seq));
             }
-            if git_meta_changed && !status_changed && self.repo.is_some() {
-                self.events.emit(
-                    FILES_STATUS_EVENT,
-                    &FilesStatusChanged {
-                        root: self.root.clone(),
-                        status: self.status.clone(),
-                    },
-                );
+            RefreshOutcome::Unchanged => {
+                let has_file_changes = !changed_folders.is_empty() || !changed_paths.is_empty();
+                let emit_git_meta = git_meta_changed && self.repo.is_some();
+                let pair_seq = (has_file_changes && emit_git_meta).then(|| self.next_flush_seq());
+                if has_file_changes {
+                    self.emit_changed(changed_folders, changed_paths, false, pair_seq);
+                }
+                if emit_git_meta {
+                    self.emit_status(pair_seq, false);
+                }
+            }
+            RefreshOutcome::Recovered => {
+                let has_file_changes = !changed_folders.is_empty() || !changed_paths.is_empty();
+                let pair_seq = has_file_changes.then_some(poll_seq);
+                self.emit_status(pair_seq, false);
+                if has_file_changes {
+                    self.emit_changed(changed_folders, changed_paths, false, pair_seq);
+                }
+            }
+            RefreshOutcome::Failed => {
+                if !changed_folders.is_empty() || !changed_paths.is_empty() {
+                    self.emit_changed(changed_folders, changed_paths, false, None);
+                }
             }
         }
     }
@@ -374,6 +571,9 @@ impl Watch {
             *top = None;
         }
         self.status = GitStatus::default();
+        self.last_status_failed = false;
+        self.readiness
+            .update_latest_status(Ok(Arc::new(GitStatus::default())));
         self.wsl_stamps.clear();
     }
 
@@ -386,33 +586,79 @@ impl Watch {
             .root
             .canonicalize()
             .unwrap_or_else(|_| self.root.clone());
-        self.repo = self.git.as_ref().and_then(|git| git.rev_parse(&self.root));
+        if self.repo.is_none() {
+            self.repo = self.git.as_ref().and_then(|git| git.rev_parse(&self.root));
+        }
         if let Ok(mut top) = self.checkout_top.lock() {
             *top = self.repo.as_ref().map(|repo| repo.top.clone());
         }
         if self.repo.is_some() {
-            self.refresh_wsl_status(emit_first_status);
+            self.refresh_wsl_status(emit_first_status, FlushPairing::None);
+        } else if emit_first_status {
+            self.readiness
+                .settle_initial(Some(Ok(Arc::new(GitStatus::default()))));
         }
         self.wsl_stamps = self.snapshot_wsl_stamps().0;
         true
     }
 
-    fn refresh_wsl_status(&mut self, first: bool) -> bool {
-        let Some(status) = self.run_status(StatusSince::Now) else {
-            return false;
+    fn refresh_wsl_status(&mut self, first: bool, pairing: FlushPairing) -> RefreshOutcome {
+        let Some(result) = self.run_status(StatusSince::Now) else {
+            if first {
+                self.readiness
+                    .settle_initial(Some(Ok(Arc::new(GitStatus::default()))));
+            }
+            return RefreshOutcome::Unchanged;
         };
-        let changed = status != self.status;
-        self.status = status;
-        if first || changed {
-            self.events.emit(
-                FILES_STATUS_EVENT,
-                &FilesStatusChanged {
-                    root: self.root.clone(),
-                    status: self.status.clone(),
-                },
-            );
+        match result {
+            Ok(status) => {
+                let changed = status != self.status;
+                let recovered = !first && std::mem::take(&mut self.last_status_failed);
+                let arc_status = Arc::new(status.clone());
+                self.status = status;
+                if first {
+                    self.last_status_failed = false;
+                    self.readiness.settle_initial(Some(Ok(arc_status)));
+                    self.emit_status(None, true);
+                } else {
+                    self.readiness.update_latest_status(Ok(arc_status));
+                    if changed {
+                        let flush_seq = match pairing {
+                            FlushPairing::None => None,
+                            FlushPairing::Paired(seq)
+                            | FlushPairing::OnChangedOnly(seq)
+                            | FlushPairing::DeferRecovered(seq) => Some(seq),
+                        };
+                        self.emit_status(flush_seq, false);
+                    } else if recovered {
+                        match pairing {
+                            FlushPairing::Paired(seq) => self.emit_status(Some(seq), false),
+                            FlushPairing::None | FlushPairing::OnChangedOnly(_) => {
+                                self.emit_status(None, false);
+                            }
+                            FlushPairing::DeferRecovered(_) => {}
+                        }
+                    }
+                }
+                if changed {
+                    RefreshOutcome::Changed
+                } else if recovered {
+                    RefreshOutcome::Recovered
+                } else {
+                    RefreshOutcome::Unchanged
+                }
+            }
+            Err(error) => {
+                self.last_status_failed = true;
+                let message = error.to_string();
+                if first {
+                    self.readiness.settle_initial(Some(Err(message)));
+                } else {
+                    self.readiness.update_latest_status(Err(message));
+                }
+                RefreshOutcome::Failed
+            }
         }
-        changed
     }
 
     fn snapshot_wsl_stamps(
@@ -691,6 +937,9 @@ impl Watch {
             self.pending.paths.insert(relative);
             relevant = true;
         }
+        if dropped && self.windows_safety_poll {
+            self.windows_backoff.on_ignored_churn(Instant::now());
+        }
         if event.need_rescan() && (relevant || !dropped) {
             self.pending.rescan = true;
             relevant = true;
@@ -729,9 +978,10 @@ impl Watch {
             // not linger in Windows STATUS_DELETE_PENDING until unsubscribe.
             self.unwatch_missing_root(watcher);
             self.root_missing = true;
+            self.readiness.clear_latest_status();
         }
         if first_notice || emit {
-            self.emit_changed(vec![String::new()], Vec::new(), true);
+            self.emit_changed(vec![String::new()], Vec::new(), true, None);
         }
     }
 
@@ -743,8 +993,9 @@ impl Watch {
             return;
         }
         self.root_missing = false;
+        let flush_seq = files_changed.then(|| self.next_flush_seq());
         if pending.rescan {
-            self.emit_changed(vec![String::new()], Vec::new(), false);
+            self.emit_changed(vec![String::new()], Vec::new(), false, flush_seq);
         } else if !pending.paths.is_empty() {
             let mut folders = BTreeSet::new();
             for path in &pending.paths {
@@ -761,26 +1012,34 @@ impl Watch {
                 folders.into_iter().collect(),
                 pending.paths.into_iter().collect(),
                 false,
+                flush_seq,
             );
         }
         if self.repo.is_some() && (files_changed || pending.git) {
-            let status_changed = self.refresh_status(watcher, false);
+            let outcome = self.refresh_status(
+                watcher,
+                false,
+                flush_seq.map_or(FlushPairing::None, FlushPairing::Paired),
+            );
+            if self.windows_safety_poll {
+                self.windows_backoff.on_flush_status(Instant::now());
+            }
             if pending.git_meta
-                && !status_changed
+                && outcome == RefreshOutcome::Unchanged
                 && runner_core::app_paths::is_existing_dir(&self.root)
             {
-                self.events.emit(
-                    FILES_STATUS_EVENT,
-                    &FilesStatusChanged {
-                        root: self.root.clone(),
-                        status: self.status.clone(),
-                    },
-                );
+                self.emit_status(flush_seq, false);
             }
         }
     }
 
-    fn emit_changed(&self, folders: Vec<String>, paths: Vec<String>, root_missing: bool) {
+    fn emit_changed(
+        &self,
+        folders: Vec<String>,
+        paths: Vec<String>,
+        root_missing: bool,
+        flush_seq: Option<u64>,
+    ) {
         self.events.emit(
             FILES_CHANGED_EVENT,
             &FilesChanged {
@@ -788,50 +1047,117 @@ impl Watch {
                 folders,
                 paths,
                 root_missing,
+                watch_id: self.watch_id,
+                flush_seq,
             },
         );
     }
 
-    fn run_status(&self, since: StatusSince) -> Option<GitStatus> {
+    fn emit_status(&self, flush_seq: Option<u64>, initial: bool) {
+        self.events.emit(
+            FILES_STATUS_EVENT,
+            &FilesStatusChanged {
+                root: self.root.clone(),
+                status: self.status.clone(),
+                watch_id: self.watch_id,
+                flush_seq,
+                initial,
+            },
+        );
+    }
+
+    fn run_status(&self, since: StatusSince) -> Option<Result<GitStatus>> {
         let (Some(git), Some(repo)) = (&self.git, &self.repo) else {
             return None;
         };
         self.status_runs.fetch_add(1, Ordering::SeqCst);
-        self.runs
-            .run(&self.root, since, || git.status(&self.root, &repo.prefix))
-            .inspect_err(|error| log::warn!("files status of {}: {error}", self.root.display()))
-            .ok()
+        Some(
+            self.runs
+                .run(&self.root, since, || git.status(&self.root, &repo.prefix))
+                .inspect_err(|error| {
+                    log::warn!("files status of {}: {error}", self.root.display())
+                }),
+        )
     }
 
-    /// Runs `git status` and reports it when it changed, or always on the
-    /// first run. Returns whether it changed.
-    fn refresh_status(&mut self, watcher: &mut RecommendedWatcher, first: bool) -> bool {
+    /// Runs `git status` and reports it when it changed, recovered from an
+    /// earlier error, or always on the first successful run.
+    fn refresh_status(
+        &mut self,
+        watcher: &mut RecommendedWatcher,
+        first: bool,
+        pairing: FlushPairing,
+    ) -> RefreshOutcome {
         // An event brought this here, so a run that began before it won't do.
-        let Some(status) = self.run_status(StatusSince::Now) else {
+        let Some(result) = self.run_status(StatusSince::Now) else {
+            if first {
+                self.readiness
+                    .settle_initial(Some(Ok(Arc::new(GitStatus::default()))));
+            }
             if !runner_core::app_paths::is_existing_dir(&self.root) {
                 self.mark_root_missing(watcher, false);
             }
-            return false;
+            return RefreshOutcome::Unchanged;
         };
-        let changed = status != self.status;
-        #[cfg(target_os = "linux")]
-        let ignored_changed = (&status.ignored, status.root_ignored)
-            != (&self.status.ignored, self.status.root_ignored);
-        self.status = status;
-        if first || changed {
-            self.events.emit(
-                FILES_STATUS_EVENT,
-                &FilesStatusChanged {
-                    root: self.root.clone(),
-                    status: self.status.clone(),
-                },
-            );
+        match result {
+            Ok(status) => {
+                let changed = status != self.status;
+                let recovered = !first && std::mem::take(&mut self.last_status_failed);
+                #[cfg(target_os = "linux")]
+                let ignored_changed = (&status.ignored, status.root_ignored)
+                    != (&self.status.ignored, self.status.root_ignored);
+                let arc_status = Arc::new(status.clone());
+                self.status = status;
+                if first {
+                    self.last_status_failed = false;
+                    self.readiness.settle_initial(Some(Ok(arc_status)));
+                    self.emit_status(None, true);
+                } else {
+                    self.readiness.update_latest_status(Ok(arc_status));
+                    if changed {
+                        let flush_seq = match pairing {
+                            FlushPairing::None => None,
+                            FlushPairing::Paired(seq)
+                            | FlushPairing::OnChangedOnly(seq)
+                            | FlushPairing::DeferRecovered(seq) => Some(seq),
+                        };
+                        self.emit_status(flush_seq, false);
+                    } else if recovered {
+                        match pairing {
+                            FlushPairing::Paired(seq) => self.emit_status(Some(seq), false),
+                            FlushPairing::None | FlushPairing::OnChangedOnly(_) => {
+                                self.emit_status(None, false);
+                            }
+                            FlushPairing::DeferRecovered(_) => {}
+                        }
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if ignored_changed {
+                    self.watch_root(watcher);
+                }
+                if changed {
+                    RefreshOutcome::Changed
+                } else if recovered {
+                    RefreshOutcome::Recovered
+                } else {
+                    RefreshOutcome::Unchanged
+                }
+            }
+            Err(error) => {
+                self.last_status_failed = true;
+                let message = error.to_string();
+                if first {
+                    self.readiness.settle_initial(Some(Err(message)));
+                } else {
+                    self.readiness.update_latest_status(Err(message));
+                }
+                if !runner_core::app_paths::is_existing_dir(&self.root) {
+                    self.mark_root_missing(watcher, false);
+                }
+                RefreshOutcome::Failed
+            }
         }
-        #[cfg(target_os = "linux")]
-        if ignored_changed {
-            self.watch_root(watcher);
-        }
-        changed
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -948,14 +1274,18 @@ mod tests {
 
     fn test_watch(root: &Path) -> Watch {
         Watch {
+            watch_id: 1,
+            next_flush_seq: 0,
             root_canonical: root.to_owned(),
             root: root.to_owned(),
             checkout_top: Default::default(),
+            readiness: Default::default(),
             git: None,
             repo: None,
             git_dir_canonical: None,
             common_dir_canonical: None,
             status: GitStatus::default(),
+            last_status_failed: false,
             events: EventChannel::new(),
             runs: Default::default(),
             status_runs: Default::default(),
@@ -965,6 +1295,8 @@ mod tests {
             #[cfg(target_os = "linux")]
             watched: BTreeSet::new(),
             polling: false,
+            windows_safety_poll: false,
+            windows_backoff: WindowsPollBackoff::new(Instant::now()),
             root_missing: false,
             wsl: Default::default(),
             wsl_distro: None,
@@ -1009,6 +1341,131 @@ mod tests {
         assert_eq!(folders, [""]);
         assert_eq!(paths, [name]);
         assert!(!git_changed);
+    }
+
+    #[test]
+    fn windows_poll_backoff_transitions_match_spec() {
+        let t0 = Instant::now();
+        let mut backoff = WindowsPollBackoff::new(t0);
+        assert_eq!(backoff.interval(), Duration::from_secs(10));
+        assert_eq!(backoff.next_poll(), t0 + Duration::from_secs(10));
+
+        // Quiet Unchanged polls double 10 s -> 20 s -> 40 s -> 60 s cap and hold at 60 s.
+        let t1 = t0 + Duration::from_secs(10);
+        backoff.on_poll_outcome(RefreshOutcome::Unchanged, t1);
+        assert_eq!(backoff.interval(), Duration::from_secs(20));
+        assert_eq!(backoff.next_poll(), t1 + Duration::from_secs(20));
+
+        let t2 = t1 + Duration::from_secs(20);
+        backoff.on_poll_outcome(RefreshOutcome::Unchanged, t2);
+        assert_eq!(backoff.interval(), Duration::from_secs(40));
+        assert_eq!(backoff.next_poll(), t2 + Duration::from_secs(40));
+
+        let t3 = t2 + Duration::from_secs(40);
+        backoff.on_poll_outcome(RefreshOutcome::Unchanged, t3);
+        assert_eq!(backoff.interval(), Duration::from_secs(60));
+        assert_eq!(backoff.next_poll(), t3 + Duration::from_secs(60));
+
+        let t4 = t3 + Duration::from_secs(60);
+        backoff.on_poll_outcome(RefreshOutcome::Unchanged, t4);
+        assert_eq!(backoff.interval(), Duration::from_secs(60));
+        assert_eq!(backoff.next_poll(), t4 + Duration::from_secs(60));
+
+        // Ignored-folder churn pulls a distant next_poll in to now + 10 s and
+        // prevents the very next Unchanged poll from doubling back to 20 s.
+        let t_churn = t4 + Duration::from_secs(5);
+        backoff.on_ignored_churn(t_churn);
+        assert_eq!(backoff.interval(), Duration::from_secs(10));
+        assert_eq!(backoff.next_poll(), t_churn + Duration::from_secs(10));
+
+        // A second churn right before the pulled-in deadline does not push it out.
+        let t_churn2 = t_churn + Duration::from_secs(8);
+        backoff.on_ignored_churn(t_churn2);
+        assert_eq!(backoff.next_poll(), t_churn + Duration::from_secs(10));
+
+        let t5 = t_churn + Duration::from_secs(10);
+        backoff.on_poll_outcome(RefreshOutcome::Unchanged, t5);
+        assert_eq!(backoff.interval(), Duration::from_secs(10));
+        assert_eq!(backoff.next_poll(), t5 + Duration::from_secs(10));
+
+        // Subsequent quiet Unchanged resumes doubling.
+        let t6 = t5 + Duration::from_secs(10);
+        backoff.on_poll_outcome(RefreshOutcome::Unchanged, t6);
+        assert_eq!(backoff.interval(), Duration::from_secs(20));
+
+        // Event-driven flush() resets interval and pushes next_poll to now + 10 s.
+        let t_flush = t6 + Duration::from_secs(3);
+        backoff.on_flush_status(t_flush);
+        assert_eq!(backoff.interval(), Duration::from_secs(10));
+        assert_eq!(backoff.next_poll(), t_flush + Duration::from_secs(10));
+
+        // Back off to 20 s, then verify Changed resets to 10 s.
+        let t7 = t_flush + Duration::from_secs(10);
+        backoff.on_poll_outcome(RefreshOutcome::Unchanged, t7);
+        assert_eq!(backoff.interval(), Duration::from_secs(20));
+        let t8 = t7 + Duration::from_secs(20);
+        backoff.on_poll_outcome(RefreshOutcome::Changed, t8);
+        assert_eq!(backoff.interval(), Duration::from_secs(10));
+        assert_eq!(backoff.next_poll(), t8 + Duration::from_secs(10));
+
+        // Failed never backs off (stays at 10 s, and resets from backed-off 20 s to 10 s).
+        let t9 = t8 + Duration::from_secs(10);
+        backoff.on_poll_outcome(RefreshOutcome::Failed, t9);
+        assert_eq!(backoff.interval(), Duration::from_secs(10));
+        assert_eq!(backoff.next_poll(), t9 + Duration::from_secs(10));
+
+        let t10 = t9 + Duration::from_secs(10);
+        backoff.on_poll_outcome(RefreshOutcome::Unchanged, t10);
+        assert_eq!(backoff.interval(), Duration::from_secs(20));
+        let t11 = t10 + Duration::from_secs(20);
+        backoff.on_poll_outcome(RefreshOutcome::Failed, t11);
+        assert_eq!(backoff.interval(), Duration::from_secs(10));
+
+        // Recovered also resets to 10 s.
+        let t12 = t11 + Duration::from_secs(10);
+        backoff.on_poll_outcome(RefreshOutcome::Unchanged, t12);
+        assert_eq!(backoff.interval(), Duration::from_secs(20));
+        let t13 = t12 + Duration::from_secs(20);
+        backoff.on_poll_outcome(RefreshOutcome::Recovered, t13);
+        assert_eq!(backoff.interval(), Duration::from_secs(10));
+        assert_eq!(backoff.next_poll(), t13 + Duration::from_secs(10));
+    }
+
+    #[test]
+    fn wsl_poll_recovery_pairs_with_stamp_changes_and_stays_unpaired_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = test_watch(dir.path());
+        watch.watch_id = 17;
+        let mut rx = watch.events.subscribe();
+
+        // 1. Recovery + file stamp changes share the same (watch_id, Some(poll_seq)).
+        watch.emit_wsl_poll_events(
+            5,
+            RefreshOutcome::Recovered,
+            vec![String::new()],
+            vec!["a.txt".into()],
+            false,
+        );
+        let ev1 = rx.try_recv().expect("status event");
+        let ev2 = rx.try_recv().expect("changed event");
+        assert_eq!(ev1.name, FILES_STATUS_EVENT);
+        assert_eq!(ev2.name, FILES_CHANGED_EVENT);
+        let status: FilesStatusChanged = serde_json::from_value(ev1.payload).unwrap();
+        let changed: FilesChanged = serde_json::from_value(ev2.payload).unwrap();
+        assert_eq!(status.watch_id, 17);
+        assert_eq!(changed.watch_id, 17);
+        assert_eq!(status.flush_seq, Some(5));
+        assert_eq!(changed.flush_seq, Some(5));
+        assert!(!status.initial);
+
+        // 2. Recovery alone (no file stamp changes) emits flush_seq: None and no Changed event.
+        watch.emit_wsl_poll_events(6, RefreshOutcome::Recovered, Vec::new(), Vec::new(), false);
+        let ev3 = rx.try_recv().expect("recovery-only status event");
+        assert!(rx.try_recv().is_err(), "must not emit FilesChanged");
+        assert_eq!(ev3.name, FILES_STATUS_EVENT);
+        let solo: FilesStatusChanged = serde_json::from_value(ev3.payload).unwrap();
+        assert_eq!(solo.watch_id, 17);
+        assert_eq!(solo.flush_seq, None);
     }
 
     #[cfg(target_os = "linux")]

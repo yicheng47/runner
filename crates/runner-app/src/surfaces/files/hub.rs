@@ -34,6 +34,9 @@ pub(crate) fn hub(client: &DaemonClient, cx: &mut App) -> Entity<FilesHub> {
                         |update: FilesStatusChanged| FilesEvent::Status {
                             root: update.root,
                             status: PreparedStatus::new(update.status),
+                            watch_id: update.watch_id,
+                            flush_seq: update.flush_seq,
+                            initial: update.initial,
                         },
                     ),
                     CHANGES_VIEWED_EVENT => serde_json::from_value(event.payload)

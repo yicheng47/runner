@@ -125,6 +125,10 @@ impl UnifiedViewer {
         if req.target == SelectedTarget::Branch {
             self.non_uncommitted_seq += 1;
         }
+        let expected_base = matches!(key.target, SelectedTarget::Branch)
+            .then_some(req.chosen_base.as_deref())
+            .flatten();
+        let entry_key = DiffMetaKey::from_entry(&key.target, expected_base, &req.file);
         let need_diff = match outcome {
             OpenPreviewOutcome::ReplacedPreview { replaced, .. } => {
                 if self.tabs.position_key(&replaced).is_none()
@@ -144,29 +148,24 @@ impl UnifiedViewer {
             OpenPreviewOutcome::FocusedPinned(_) | OpenPreviewOutcome::AlreadyPreview(_) => {
                 if let Some(doc) = self.docs.get_mut(&key) {
                     let prev_base = doc.expected_base(&key).map(str::to_owned);
-                    let prev_old = doc.hint_old_blob_id.clone();
-                    let prev_new = doc.hint_new_blob_id.clone();
-                    let expected_base = matches!(key.target, SelectedTarget::Branch)
-                        .then_some(req.chosen_base.as_deref())
-                        .flatten();
                     let base_changed = matches!(key.target, SelectedTarget::Branch)
-                        && prev_base.as_deref() != expected_base;
-                    let blobs_changed =
-                        prev_old != req.file.old_blob_id || prev_new != req.file.new_blob_id;
-                    let matches_loaded = matches!(
-                        &doc.diff,
-                        FileTabDiff::Loaded(loaded)
-                            if loaded.target == key.target
-                                && loaded.base.as_deref() == expected_base
-                                && loaded.old_blob_id == req.file.old_blob_id
-                                && loaded.new_blob_id == req.file.new_blob_id
-                    );
+                        && (prev_base.as_deref() != expected_base
+                            || (expected_base.is_none()
+                                && req.resolved_base.is_some()
+                                && doc.resolved_base != req.resolved_base));
+                    let matches_loaded = entry_key.has_blobs()
+                        && matches!(
+                            &doc.diff,
+                            FileTabDiff::Loaded(loaded)
+                                if DiffMetaKey::from_loaded(loaded) == entry_key
+                        );
                     doc.apply_changes_hints(&req);
                     doc.mode = DocMode::Diff;
                     if let FileTabDiff::Loaded(loaded) = &mut doc.diff
                         && matches_loaded
                     {
                         loaded.set_viewed_state(req.file.viewed, req.file.changed_since_viewed, cx);
+                        doc.invalidate_conflicting_diff_flight(&entry_key, None);
                         false
                     } else {
                         if base_changed {
@@ -174,9 +173,11 @@ impl UnifiedViewer {
                             doc.hunk_lines.clear();
                             doc.hunk_blobs = None;
                         }
-                        !doc.diff_reading
+                        let same_meta_in_flight = doc.diff_reading
+                            && entry_key.has_blobs()
+                            && doc.diff_reading_meta.as_ref() == Some(&entry_key);
+                        !same_meta_in_flight
                             || base_changed
-                            || blobs_changed
                             || matches!(
                                 doc.diff,
                                 FileTabDiff::Idle | FileTabDiff::NoChanges | FileTabDiff::Failed(_)
@@ -190,7 +191,7 @@ impl UnifiedViewer {
             }
         };
         if need_diff {
-            self.load_tab_diff(key, cx);
+            self.load_tab_diff_with(key, false, None, Some(entry_key), cx);
         }
         if self.shown && self.ignored_refresh.is_none() {
             self.ignored_refresh = Some(self.refresh_ignored_tabs(cx));
@@ -260,8 +261,13 @@ impl UnifiedViewer {
                 doc.viewed_stale = false;
                 doc.hunk_lines.clear();
                 doc.hunk_blobs = None;
+                doc.hunk_reading = false;
+                doc.hunk_reading_blobs = None;
+                doc.hunk_started_flush = None;
                 doc.hunk_read += 1;
                 doc.diff_reading = false;
+                doc.diff_reading_meta = None;
+                doc.diff_started_flush = None;
                 doc.diff_read += 1;
                 if doc.mode == DocMode::Diff {
                     doc.diff = FileTabDiff::Loading;
@@ -307,8 +313,9 @@ impl UnifiedViewer {
         files: &[ChangedFile],
         list_rows: &[ListRow],
         tree_mode: bool,
-        reload_same_diff: bool,
+        _reload_same_diff: bool,
         allow_preview_replace: bool,
+        flush_token: Option<(u64, u64)>,
         cx: &mut Context<Self>,
     ) {
         if self
@@ -322,6 +329,7 @@ impl UnifiedViewer {
             .flatten();
         if *target == SelectedTarget::Uncommitted {
             self.uncommitted_seq += 1;
+            self.uncommitted_applied_seq += 1;
             self.uncommitted_files = Some(
                 files
                     .iter()
@@ -401,9 +409,9 @@ impl UnifiedViewer {
             .filter(|t| !t.key.is_outside() && &t.key.target == target)
             .map(|t| t.key.clone())
             .collect();
-        let mut to_reload = Vec::new();
+        let mut to_reload: Vec<(TabKey, bool, Option<DiffMetaKey>)> = Vec::new();
         let mut to_read = Vec::new();
-        let mut to_load_hunks = Vec::new();
+        let mut to_load_hunks: Vec<(TabKey, bool)> = Vec::new();
         for key in matching_keys {
             if let Some(file) = files.iter().find(|f| f.path == key.path) {
                 if let Some(doc) = self.docs.get_mut(&key) {
@@ -412,9 +420,13 @@ impl UnifiedViewer {
                     let prev_new = doc.hint_new_blob_id.clone();
                     let prev_viewed = doc.hint_viewed;
                     let base_changed = matches!(key.target, SelectedTarget::Branch)
-                        && prev_base.as_deref() != expected_base;
+                        && (prev_base.as_deref() != expected_base
+                            || (expected_base.is_none()
+                                && resolved_base.is_some()
+                                && doc.resolved_base.as_deref() != resolved_base));
                     let blobs_changed =
                         prev_old != file.old_blob_id || prev_new != file.new_blob_id;
+                    let entry_key = DiffMetaKey::from_entry(&key.target, expected_base, file);
                     let next_viewed = (file.viewed, file.changed_since_viewed);
                     doc.diff_base = chosen_base.map(str::to_owned);
                     doc.resolved_base = resolved_base.map(str::to_owned);
@@ -435,52 +447,73 @@ impl UnifiedViewer {
                             file.new_blob_id.clone(),
                             file.viewed,
                             file.changed_since_viewed,
+                            false,
                         ));
                     }
                     if *target == SelectedTarget::Uncommitted {
                         doc.working_tree_missing = Some(file.status == FileStatus::Deleted);
                     }
-                    let matches_loaded = match &mut doc.diff {
-                        FileTabDiff::Loaded(loaded) => {
-                            let same = loaded.target == key.target
-                                && loaded.base.as_deref() == expected_base
-                                && loaded.old_blob_id == file.old_blob_id
-                                && loaded.new_blob_id == file.new_blob_id;
-                            if same {
-                                loaded.set_viewed_state(file.viewed, file.changed_since_viewed, cx);
+                    let matches_loaded = !base_changed
+                        && match &mut doc.diff {
+                            FileTabDiff::Loaded(loaded) => {
+                                let same = entry_key.has_blobs()
+                                    && DiffMetaKey::from_loaded(loaded) == entry_key;
+                                if same {
+                                    loaded.set_viewed_state(
+                                        file.viewed,
+                                        file.changed_since_viewed,
+                                        cx,
+                                    );
+                                }
+                                same
                             }
-                            same
-                        }
-                        _ => false,
-                    };
-                    if !matches_loaded {
+                            _ => false,
+                        };
+                    if matches_loaded {
+                        doc.invalidate_conflicting_diff_flight(&entry_key, flush_token);
+                    } else {
+                        let same_flush_in_flight = !base_changed
+                            && doc.diff_reading
+                            && flush_token.is_some()
+                            && doc.diff_started_flush == flush_token
+                            && doc.diff_reading_meta.as_ref().is_none_or(|m| {
+                                m.status == entry_key.status
+                                    && m.conflicted == entry_key.conflicted
+                                    && m.base == entry_key.base
+                            });
                         if doc.mode == DocMode::Diff {
                             if base_changed {
                                 doc.diff = FileTabDiff::Loading;
                                 doc.hunk_lines.clear();
                                 doc.hunk_blobs = None;
                             }
-                            if !doc.diff_reading
-                                || base_changed
-                                || blobs_changed
-                                || reload_same_diff
-                            {
-                                to_reload.push(key);
+                            let same_meta_in_flight = !base_changed
+                                && doc.diff_reading
+                                && entry_key.has_blobs()
+                                && doc.diff_reading_meta.as_ref() == Some(&entry_key);
+                            if (!same_flush_in_flight && !same_meta_in_flight) || base_changed {
+                                to_reload.push((key, base_changed, Some(entry_key)));
                             }
-                        } else {
+                        } else if !same_flush_in_flight || base_changed {
                             // Invalidate stale loaded/in-flight diff while in Code mode so
                             // switching back to Diff reloads against the new base/blobs.
                             doc.diff = FileTabDiff::Idle;
                             doc.diff_reading = false;
+                            doc.diff_reading_meta = None;
+                            doc.diff_started_flush = None;
                             doc.diff_read += 1;
-                            if base_changed || blobs_changed || doc.hunk_lines.is_empty() {
+                            if base_changed {
                                 doc.hunk_lines.clear();
                                 doc.hunk_blobs = None;
-                                to_load_hunks.push(key);
+                                doc.hunk_reading = false;
+                                doc.hunk_reading_blobs = None;
+                                doc.hunk_started_flush = None;
+                                doc.hunk_read += 1;
+                                to_load_hunks.push((key, true));
+                            } else if blobs_changed || doc.hunk_lines.is_empty() {
+                                to_load_hunks.push((key, false));
                             }
                         }
-                    } else if doc.mode == DocMode::Diff && reload_same_diff {
-                        to_reload.push(key);
                     }
                 }
             } else if *target == SelectedTarget::Uncommitted
@@ -516,6 +549,9 @@ impl UnifiedViewer {
                 doc.viewed_stale = false;
                 doc.hunk_lines.clear();
                 doc.hunk_blobs = None;
+                doc.hunk_reading = false;
+                doc.hunk_reading_blobs = None;
+                doc.hunk_started_flush = None;
                 doc.hunk_read += 1;
                 doc.diff = if doc.mode == DocMode::Diff {
                     FileTabDiff::NoChanges
@@ -523,17 +559,19 @@ impl UnifiedViewer {
                     FileTabDiff::Idle
                 };
                 doc.diff_reading = false;
+                doc.diff_reading_meta = None;
+                doc.diff_started_flush = None;
                 doc.diff_read += 1;
             }
         }
         for key in to_read {
             self.read_file(key, cx);
         }
-        for key in to_reload {
-            self.load_tab_diff(key, cx);
+        for (key, force, meta) in to_reload {
+            self.load_tab_diff_with(key, force, flush_token, meta, cx);
         }
-        for key in to_load_hunks {
-            self.load_code_hunks(key, cx);
+        for (key, force_hunks) in to_load_hunks {
+            self.load_code_hunks_with(key, force_hunks, flush_token, cx);
         }
         cx.notify();
     }
@@ -573,6 +611,7 @@ impl UnifiedViewer {
                     new_blob.map(str::to_owned),
                     viewed,
                     changed_since,
+                    true,
                 ));
             }
             if &key.target == target

@@ -1189,15 +1189,22 @@ impl ConnectionWindows {
             // Before the owners lock, since typing in any window waits on it.
             let prepared = self.core.files.prepare_watch(&root);
             // Under it, so a watch in flight cannot outlive `remove`.
-            let _owners = self.owners.lock().unwrap();
-            if self.closed.is_cancelled() {
-                return None;
-            }
-            return Some(Response::files_watch(
-                prepared
-                    .and_then(|prepared| self.core.files.subscribe(self.id, root, prepared))
-                    .map_err(|error| ClientError::msg(error.to_string())),
-            ));
+            let subscribed = {
+                let _owners = self.owners.lock().unwrap();
+                if self.closed.is_cancelled() {
+                    return None;
+                }
+                prepared.and_then(|prepared| self.core.files.subscribe(self.id, root, prepared))
+            };
+            let result = match subscribed {
+                Ok(readiness) => {
+                    // Wait outside `owners` so OS watch installation never blocks typing.
+                    readiness.wait_watches_installed();
+                    Ok(())
+                }
+                Err(error) => Err(ClientError::msg(error.to_string())),
+            };
+            return Some(Response::files_watch(result));
         }
         if let Request::files_unwatch { root } = request {
             self.core.files.unwatch(self.id, &root);

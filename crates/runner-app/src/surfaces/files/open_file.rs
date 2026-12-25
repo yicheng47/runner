@@ -229,6 +229,57 @@ impl FileTabDiff {
     }
 }
 
+/// Full metadata comparison key for a loaded or in-flight tab diff so
+/// metadata-only transitions (such as staging an untracked file `Untracked -> Added`
+/// with unchanged `(None, sha)`) always invalidate and reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DiffMetaKey {
+    pub(super) target: SelectedTarget,
+    pub(super) base: Option<String>,
+    pub(super) old_blob_id: Option<String>,
+    pub(super) new_blob_id: Option<String>,
+    pub(super) status: FileStatus,
+    pub(super) counts: DiffCounts,
+    pub(super) conflicted: bool,
+}
+
+impl DiffMetaKey {
+    pub(super) fn has_blobs(&self) -> bool {
+        self.old_blob_id.is_some() || self.new_blob_id.is_some()
+    }
+
+    pub(super) fn from_entry(
+        target: &SelectedTarget,
+        base: Option<&str>,
+        entry: &ChangedFile,
+    ) -> Self {
+        Self {
+            target: target.clone(),
+            base: matches!(target, SelectedTarget::Branch)
+                .then_some(base)
+                .flatten()
+                .map(str::to_owned),
+            old_blob_id: entry.old_blob_id.clone(),
+            new_blob_id: entry.new_blob_id.clone(),
+            status: entry.status.clone(),
+            counts: entry.counts,
+            conflicted: entry.status == FileStatus::Unmerged,
+        }
+    }
+
+    pub(super) fn from_loaded(loaded: &LoadedFileDiff) -> Self {
+        Self {
+            target: loaded.target.clone(),
+            base: loaded.base.clone(),
+            old_blob_id: loaded.old_blob_id.clone(),
+            new_blob_id: loaded.new_blob_id.clone(),
+            status: loaded.status.clone(),
+            counts: loaded.counts,
+            conflicted: loaded.conflicted,
+        }
+    }
+}
+
 pub(super) struct OpenDocument {
     pub(super) content: Content,
     read: u64,
@@ -236,6 +287,10 @@ pub(super) struct OpenDocument {
     stamp: Option<Stamp>,
     image_hash: Option<u64>,
     ignored: bool,
+    /// Set on existing tabs when the viewer hides (`set_shown(false)`), so
+    /// re-showing refreshes stale tabs without treating a brand-new first tab
+    /// as stale on `shown: false -> true`.
+    hidden_stale: bool,
     rendered: Option<Entity<MarkdownView>>,
     svg_canvas: Option<Entity<ImageCanvas>>,
     pub(super) svg_too_large: Option<(u32, u32, u64)>,
@@ -254,6 +309,12 @@ pub(super) struct OpenDocument {
     pub(super) diff: FileTabDiff,
     diff_read: u64,
     diff_reading: bool,
+    /// Metadata key of the currently in-flight `load_tab_diff`, if known at launch.
+    diff_reading_meta: Option<DiffMetaKey>,
+    /// Flush token `(watch_id, flush_seq)` that started the in-flight `load_tab_diff`.
+    diff_started_flush: Option<(u64, u64)>,
+    /// Most recent flush token `(watch_id, flush_seq)` that launched a diff read for this tab.
+    diff_last_flush: Option<(u64, u64)>,
     pub(super) diff_base: Option<String>,
     pub(super) resolved_base: Option<String>,
     pub(super) branch_name: Option<String>,
@@ -274,16 +335,23 @@ pub(super) struct OpenDocument {
     /// checkout edits do not re-fetch `changes_diff` for unchanged open Code tabs.
     hunk_blobs: Option<(Option<String>, Option<String>)>,
     hunk_read: u64,
+    hunk_reading: bool,
+    hunk_reading_blobs: Option<(Option<String>, Option<String>)>,
+    hunk_started_flush: Option<(u64, u64)>,
+    hunk_last_flush: Option<(u64, u64)>,
     /// Set across reconnect (`FilesEvent::Resync`) or hidden intervals so stale
     /// pre-disconnect viewed hints are never reused without refreshing from daemon.
     viewed_stale: bool,
     /// `Some(true)` only when the file is absent on disk in the working tree;
     /// distinguishes historical commit deletions from currently missing files.
     working_tree_missing: Option<bool>,
-    /// Newest viewed mutation/event `(rev, old_blob, new_blob, viewed, changed_since)`
-    /// so an in-flight diff load cannot overwrite a newer viewed update for the same blobs.
+    /// Newest viewed mutation/event/list update
+    /// `(rev, old_blob, new_blob, viewed, changed_since, from_mutation)` so an
+    /// in-flight diff load cannot overwrite a newer viewed update for the same
+    /// blobs, while authoritative list updates (`from_mutation == false`) do
+    /// not trigger redundant follow-up `changes_files` refreshes.
     #[allow(clippy::type_complexity)]
-    latest_viewed: Option<(u64, Option<String>, Option<String>, bool, bool)>,
+    latest_viewed: Option<(u64, Option<String>, Option<String>, bool, bool, bool)>,
 }
 
 impl OpenDocument {
@@ -295,6 +363,7 @@ impl OpenDocument {
             stamp: None,
             image_hash: None,
             ignored: false,
+            hidden_stale: false,
             rendered: None,
             svg_canvas: None,
             svg_too_large: None,
@@ -309,6 +378,9 @@ impl OpenDocument {
             diff: FileTabDiff::Idle,
             diff_read: 0,
             diff_reading: false,
+            diff_reading_meta: None,
+            diff_started_flush: None,
+            diff_last_flush: None,
             diff_base: None,
             resolved_base: None,
             branch_name: None,
@@ -323,6 +395,10 @@ impl OpenDocument {
             hunk_lines: Vec::new(),
             hunk_blobs: None,
             hunk_read: 0,
+            hunk_reading: false,
+            hunk_reading_blobs: None,
+            hunk_started_flush: None,
+            hunk_last_flush: None,
             viewed_stale: false,
             working_tree_missing: None,
             latest_viewed: None,
@@ -337,6 +413,7 @@ impl OpenDocument {
             stamp: None,
             image_hash: None,
             ignored: false,
+            hidden_stale: false,
             rendered: None,
             svg_canvas: None,
             svg_too_large: None,
@@ -351,6 +428,9 @@ impl OpenDocument {
             diff: FileTabDiff::Loading,
             diff_read: 0,
             diff_reading: false,
+            diff_reading_meta: None,
+            diff_started_flush: None,
+            diff_last_flush: None,
             diff_base: req.chosen_base.clone(),
             resolved_base: req.resolved_base.clone(),
             branch_name: req.branch_name.clone(),
@@ -365,10 +445,52 @@ impl OpenDocument {
             hunk_lines: Vec::new(),
             hunk_blobs: None,
             hunk_read: 0,
+            hunk_reading: false,
+            hunk_reading_blobs: None,
+            hunk_started_flush: None,
+            hunk_last_flush: None,
             viewed_stale: false,
             working_tree_missing: (req.target == SelectedTarget::Uncommitted)
                 .then_some(req.file.status == FileStatus::Deleted),
             latest_viewed: None,
+        }
+    }
+
+    fn current_hint_meta_key(&self, key: &TabKey) -> Option<DiffMetaKey> {
+        let status = self.hint_status.clone()?;
+        let counts = self.hint_counts?;
+        Some(DiffMetaKey {
+            target: key.target.clone(),
+            base: self.expected_base(key).map(str::to_owned),
+            old_blob_id: self.hint_old_blob_id.clone(),
+            new_blob_id: self.hint_new_blob_id.clone(),
+            conflicted: status == FileStatus::Unmerged,
+            status,
+            counts,
+        })
+    }
+
+    pub(super) fn invalidate_conflicting_diff_flight(
+        &mut self,
+        entry_key: &DiffMetaKey,
+        flush_token: Option<(u64, u64)>,
+    ) {
+        if !self.diff_reading {
+            return;
+        }
+        let same_flush_save = flush_token.is_some()
+            && self.diff_started_flush == flush_token
+            && self.diff_reading_meta.as_ref().is_none_or(|m| {
+                m.status == entry_key.status
+                    && m.conflicted == entry_key.conflicted
+                    && m.base == entry_key.base
+            });
+        let same_meta = entry_key.has_blobs() && self.diff_reading_meta.as_ref() == Some(entry_key);
+        if !same_flush_save && !same_meta {
+            self.diff_reading = false;
+            self.diff_reading_meta = None;
+            self.diff_started_flush = None;
+            self.diff_read += 1;
         }
     }
 
@@ -456,9 +578,16 @@ impl OpenDocument {
         self.working_tree_missing = None;
         self.hunk_lines.clear();
         self.hunk_blobs = None;
+        self.hunk_reading = false;
+        self.hunk_reading_blobs = None;
+        self.hunk_started_flush = None;
+        self.hunk_last_flush = None;
         self.hunk_read += 1;
         self.diff = FileTabDiff::Idle;
         self.diff_reading = false;
+        self.diff_reading_meta = None;
+        self.diff_started_flush = None;
+        self.diff_last_flush = None;
         self.diff_read += 1;
     }
 
@@ -483,7 +612,7 @@ impl OpenDocument {
         self.hint_new_blob_id = entry.new_blob_id.clone();
 
         let newer_for_same_pair = self.latest_viewed.as_ref().and_then(
-            |(rev, old_blob, new_blob, viewed, changed_since)| {
+            |(rev, old_blob, new_blob, viewed, changed_since, _)| {
                 (*rev > started_rev
                     && *old_blob == entry.old_blob_id
                     && *new_blob == entry.new_blob_id)
@@ -532,6 +661,7 @@ impl OpenDocument {
                     entry.new_blob_id.clone(),
                     entry.viewed,
                     entry.changed_since_viewed,
+                    false,
                 ));
                 changed = true;
             }
@@ -616,13 +746,18 @@ pub(crate) struct UnifiedViewer {
     shown: bool,
     rail_watches: bool,
     changes_rail_shown: bool,
+    changes_refresh_interrupted: bool,
     watched: Option<PathBuf>,
     watch_chain: Option<Task<()>>,
+    watch_status_seq: u64,
+    watch_status_in_flight: Option<u64>,
+    last_uncommitted_flush_token: Option<(u64, u64)>,
     ignored_refresh: Option<Task<()>>,
     status: Option<Arc<PreparedStatus>>,
     status_stale: bool,
     uncommitted_files: Option<HashMap<String, ChangedFile>>,
     uncommitted_seq: u64,
+    uncommitted_applied_seq: u64,
     non_uncommitted_seq: u64,
     pub(crate) tabs: FileTabs,
     pub(super) docs: HashMap<TabKey, OpenDocument>,
@@ -660,6 +795,17 @@ pub(crate) struct UnifiedViewer {
     #[cfg(test)]
     pub(super) held_diffs: Vec<futures::channel::oneshot::Sender<()>>,
     #[cfg(test)]
+    pub(super) hold_hunks: bool,
+    #[cfg(test)]
+    pub(super) held_hunks: Vec<futures::channel::oneshot::Sender<()>>,
+    #[cfg(test)]
+    pub(super) hold_watched_status: bool,
+    #[cfg(test)]
+    pub(super) held_watched_status: Vec<(
+        futures::channel::oneshot::Sender<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    #[cfg(test)]
     pub(super) hold_uncommitted_lists: bool,
     #[cfg(test)]
     pub(super) held_uncommitted_lists: Vec<futures::channel::oneshot::Sender<()>>,
@@ -669,6 +815,8 @@ pub(crate) struct UnifiedViewer {
     pub(super) held_non_uncommitted_refreshes: Vec<futures::channel::oneshot::Sender<()>>,
     #[cfg(test)]
     pub(super) fail_next_viewed_write: Option<String>,
+    #[cfg(test)]
+    pub(super) uncommitted_list_launches: usize,
     #[cfg(test)]
     pub(super) launched: Vec<(Option<FileLinkEditor>, PathBuf, Option<u32>)>,
     #[cfg(test)]
@@ -723,13 +871,18 @@ impl UnifiedViewer {
             shown: false,
             rail_watches: false,
             changes_rail_shown: false,
+            changes_refresh_interrupted: false,
             watched: None,
             watch_chain: None,
+            watch_status_seq: 0,
+            watch_status_in_flight: None,
+            last_uncommitted_flush_token: None,
             ignored_refresh: None,
             status: None,
             status_stale: true,
             uncommitted_files: None,
             uncommitted_seq: 0,
+            uncommitted_applied_seq: 0,
             non_uncommitted_seq: 0,
             tabs: FileTabs::default(),
             docs: HashMap::new(),
@@ -768,6 +921,14 @@ impl UnifiedViewer {
             #[cfg(test)]
             held_diffs: Vec::new(),
             #[cfg(test)]
+            hold_hunks: false,
+            #[cfg(test)]
+            held_hunks: Vec::new(),
+            #[cfg(test)]
+            hold_watched_status: false,
+            #[cfg(test)]
+            held_watched_status: Vec::new(),
+            #[cfg(test)]
             hold_uncommitted_lists: false,
             #[cfg(test)]
             held_uncommitted_lists: Vec::new(),
@@ -777,6 +938,8 @@ impl UnifiedViewer {
             held_non_uncommitted_refreshes: Vec::new(),
             #[cfg(test)]
             fail_next_viewed_write: None,
+            #[cfg(test)]
+            uncommitted_list_launches: 0,
             #[cfg(test)]
             launched: Vec::new(),
             #[cfg(test)]

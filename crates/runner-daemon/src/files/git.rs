@@ -36,16 +36,44 @@ pub(super) struct RecordedGitCommand {
 }
 
 #[cfg(test)]
+pub(super) type SharedGitRecorder = Arc<std::sync::Mutex<Vec<RecordedGitCommand>>>;
+
+#[cfg(test)]
 thread_local! {
-    static GIT_COMMAND_RECORDER: std::cell::RefCell<Option<Vec<RecordedGitCommand>>> =
+    static GIT_COMMAND_RECORDER: std::cell::RefCell<Option<SharedGitRecorder>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn current_git_recorder() -> Option<SharedGitRecorder> {
+    GIT_COMMAND_RECORDER.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+pub(super) fn with_git_recorder<T>(
+    recorder: Option<SharedGitRecorder>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<SharedGitRecorder>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GIT_COMMAND_RECORDER.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    let previous =
+        GIT_COMMAND_RECORDER.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), recorder));
+    let _reset = Reset(previous);
+    run()
 }
 
 #[cfg(test)]
 fn record_git_command(command: &Command, stdin: Option<&[u8]>) {
     GIT_COMMAND_RECORDER.with(|slot| {
-        if let Some(entries) = slot.borrow_mut().as_mut() {
-            entries.push(RecordedGitCommand {
+        if let Some(entries) = slot.borrow().as_ref() {
+            entries.lock().unwrap().push(RecordedGitCommand {
                 args: command
                     .get_args()
                     .map(|arg| arg.to_string_lossy().into_owned())
@@ -58,21 +86,9 @@ fn record_git_command(command: &Command, stdin: Option<&[u8]>) {
 
 #[cfg(test)]
 pub(super) fn record_git_commands<T>(run: impl FnOnce() -> T) -> (T, Vec<RecordedGitCommand>) {
-    struct Reset(Option<Vec<RecordedGitCommand>>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            GIT_COMMAND_RECORDER.with(|slot| {
-                *slot.borrow_mut() = self.0.take();
-            });
-        }
-    }
-
-    let previous = GIT_COMMAND_RECORDER.with(|slot| slot.borrow_mut().replace(Vec::new()));
-    let _reset = Reset(previous);
-    let value = run();
-    let recorded = GIT_COMMAND_RECORDER
-        .with(|slot| slot.borrow_mut().take())
-        .unwrap_or_default();
+    let recorder = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let value = with_git_recorder(Some(Arc::clone(&recorder)), run);
+    let recorded = recorder.lock().unwrap().clone();
     (value, recorded)
 }
 
@@ -527,14 +543,25 @@ impl Git {
             .collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let workers = targets.len().min(8);
+        #[cfg(test)]
+        let git_recorder = current_git_recorder();
+        let (next, targets_ref, counts_ref) = (&next, &targets, &counts);
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|| loop {
-                    let slot = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((_, path)) = targets.get(slot) else {
-                        break;
+                #[cfg(test)]
+                let git_recorder = git_recorder.clone();
+                scope.spawn(move || {
+                    let work = || loop {
+                        let slot = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((_, path)) = targets_ref.get(slot) else {
+                            break;
+                        };
+                        *counts_ref[slot].lock().unwrap() = self.worktree_uncommitted_count(path);
                     };
-                    *counts[slot].lock().unwrap() = self.worktree_uncommitted_count(path);
+                    #[cfg(test)]
+                    with_git_recorder(git_recorder, work);
+                    #[cfg(not(test))]
+                    work();
                 });
             }
         });
@@ -1184,6 +1211,9 @@ mod tests {
         let event = runner_core::protocol::files::FilesStatusChanged {
             root: "/repo".into(),
             status,
+            watch_id: 0,
+            flush_seq: None,
+            initial: false,
         };
         let frame =
             runner_core::protocol::wire::Frame::json(runner_core::protocol::wire::EVENT, &event)

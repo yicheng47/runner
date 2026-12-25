@@ -1488,6 +1488,9 @@ fn wait_for_startup_watcher(h: &mut Harness, context: PanelContext) {
         &FilesStatusChanged {
             root,
             status: marker.clone(),
+            watch_id: 0,
+            flush_seq: None,
+            initial: false,
         },
     );
     h.wait("the status sent after it", |h| {
@@ -3315,6 +3318,8 @@ fn an_unchanged_change_event_during_markdown_drag_preserves_selection_and_copy()
                     folders: vec![String::new()],
                     paths: vec!["DRAG.md".into()],
                     root_missing: false,
+                    watch_id: 0,
+                    flush_seq: None,
                 }),
                 cx,
             );
@@ -3398,6 +3403,8 @@ fn a_link_target_or_formatting_edit_updates_page_while_preserving_selection() {
                     folders: vec![String::new()],
                     paths: vec!["EDIT.md".into()],
                     root_missing: false,
+                    watch_id: 0,
+                    flush_seq: None,
                 }),
                 cx,
             );
@@ -4708,6 +4715,8 @@ fn a_rescan_lists_every_loaded_folder_again() {
                 folders: vec![String::new()],
                 paths: vec!["a.txt".into()],
                 root_missing: false,
+                watch_id: 0,
+                flush_seq: None,
             }),
             cx,
         )
@@ -4722,6 +4731,8 @@ fn a_rescan_lists_every_loaded_folder_again() {
                 folders: vec![String::new()],
                 paths: vec![],
                 root_missing: false,
+                watch_id: 0,
+                flush_seq: None,
             }),
             cx,
         )
@@ -4744,6 +4755,9 @@ fn receive_status(h: &mut Harness, status: runner_core::protocol::files::GitStat
         let update = FilesEvent::Status {
             root: root.clone(),
             status: PreparedStatus::new(status.clone()),
+            watch_id: 0,
+            flush_seq: None,
+            initial: false,
         };
         view.update(&mut h.visual, |view, cx| view.receive(update, cx));
         h.settle();
@@ -5069,6 +5083,8 @@ fn a_hidden_view_does_no_work_for_its_root_and_catches_up_when_shown() {
                 folders: vec![String::new()],
                 paths: Vec::new(),
                 root_missing: false,
+                watch_id: 0,
+                flush_seq: None,
             }),
             cx,
         );
@@ -5076,6 +5092,9 @@ fn a_hidden_view_does_no_work_for_its_root_and_catches_up_when_shown() {
             FilesEvent::Status {
                 root: root.clone(),
                 status: PreparedStatus::new(GitStatus::new(Vec::new(), vec!["a.txt".into()])),
+                watch_id: 0,
+                flush_seq: None,
+                initial: false,
             },
             cx,
         );
@@ -5113,6 +5132,9 @@ fn a_status_that_arrives_clears_the_error_of_one_that_failed() {
             FilesEvent::Status {
                 root: root.join("src"),
                 status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 0,
+                flush_seq: None,
+                initial: false,
             },
             cx,
         )
@@ -7192,4 +7214,1049 @@ fn nul_free_and_large_known_binary_files_show_binary_placeholder_from_tree_and_f
                 .is_some_and(|stamp| stamp.0 == pdf_v2.len() as u64 && stamp.1 != initial_stamp.1)
     });
     assert!(h.has("FILE_BINARY"));
+}
+
+#[test]
+fn closing_last_tab_editing_on_disk_and_reopening_from_files_sees_fresh_uncommitted_diff_and_hunks()
+{
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
+    h.visual.simulate_resize(size(px(1000.), px(900.)));
+
+    // 1. Open clean a.txt -> no uncommitted diff.
+    h.open("a.txt");
+    h.wait("clean a.txt opened", |h| {
+        h.has("FILE_CODE") && h.read(|v| v.has_uncommitted_diff("a.txt") == Some(false))
+    });
+
+    // 2. Close the last tab.
+    h.click("FILE_TAB_CLOSE a.txt");
+    h.wait("last tab closed", |h| !h.read(|v| v.has_tabs()));
+
+    // 3. Edit a.txt on disk while no tabs are open, wait for Files status to reflect it.
+    std::fs::write(h.repo.join("a.txt"), "a\nedited while closed\n").unwrap();
+    h.wait("a.txt modified in Files rail", |h| {
+        h.has("FILES_LETTER a.txt")
+    });
+
+    // 4. Reopen a.txt from Files -> fresh uncommitted list, Code | Diff toggle, and hunk badge.
+    h.open("a.txt");
+    let viewer = h.read(|v| v.viewer.clone());
+    h.wait("reopened a.txt has fresh uncommitted diff and hunks", |h| {
+        h.has("FILE_CODE")
+            && h.has("VIEWER_MODE_SWITCH")
+            && h.has("FILE_HUNKS_BADGE")
+            && viewer.read_with(&h.visual, |v, _| {
+                v.has_uncommitted_diff("a.txt") == Some(true) && !v.active_hunk_lines().is_empty()
+            })
+    });
+}
+
+#[test]
+fn opening_modified_file_from_files_runs_one_hunk_load_and_reconciles_intervening_save() {
+    let mut h = harness(None);
+    configure_viewer(&mut h);
+    let base: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(h.repo.join("one.rs"), &base).unwrap();
+    std::fs::write(h.repo.join("two.rs"), &base).unwrap();
+    std::fs::write(h.repo.join("three.rs"), &base).unwrap();
+    git(&h.repo, &["add", "one.rs", "two.rs", "three.rs"]);
+    git(&h.repo, &["commit", "-q", "-m", "hunk dedup fixtures"]);
+
+    let edit_line_2 = |text: &str| text.replacen("line 2\n", "line 2 edited\n", 1);
+    let edit_lines_2_and_28 = |text: &str| {
+        text.replacen("line 2\n", "line 2 edited\n", 1)
+            .replacen("line 28\n", "line 28 edited\n", 1)
+    };
+    std::fs::write(h.repo.join("one.rs"), edit_line_2(&base)).unwrap();
+    std::fs::write(h.repo.join("two.rs"), edit_line_2(&base)).unwrap();
+    std::fs::write(h.repo.join("three.rs"), edit_line_2(&base)).unwrap();
+
+    h.visual.simulate_resize(size(px(1000.), px(900.)));
+    h.show(Some(chat("in-project")));
+    h.wait("modified files shown in Files", |h| {
+        h.has("FILES_LETTER one.rs")
+            && h.has("FILES_LETTER two.rs")
+            && h.has("FILES_LETTER three.rs")
+    });
+    let viewer = h.read(|v| v.viewer.clone());
+    // Stop real OS watches once startup settled so later writes don't race exact counts.
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+
+    // 1. Opening the very first modified file (`uncommitted_files == None`):
+    //    `open_pinned_file` fetches `uncommitted_files` once, then `reconcile_diff_tabs`
+    //    launches exactly 1 `load_code_hunks`.
+    let hunks_before = viewer.read_with(&h.visual, |v, _| v.hunk_read_launches());
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(true);
+        v.set_hold_uncommitted_lists(true);
+    });
+    h.open("one.rs");
+    h.wait("one.rs holds uncommitted list before hunk load", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_uncommitted_lists_len() == 1)
+    });
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()),
+        hunks_before
+    );
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_uncommitted_lists(false);
+        v.release_held_uncommitted_lists();
+    });
+    h.wait("reconcile_diff_tabs launches 1 hunk load for one.rs", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_hunks_len() == 1)
+    });
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()),
+        hunks_before + 1
+    );
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(false);
+        v.release_held_hunks();
+    });
+    h.wait("one.rs hunk loaded", |h| {
+        viewer.read_with(&h.visual, |v, _| v.active_hunk_lines().len() == 1)
+    });
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()),
+        hunks_before + 1
+    );
+
+    // 2. Order 1 (`uncommitted_files` already known, so `open_pinned_file` + `tab_shown` both
+    //    see `has_uncommitted_diff == Some(true)`): uncommitted list finishes FIRST while hunk #1
+    //    is held -> still 1 hunk load (deduped at entry of `load_code_hunks` and `reconcile_diff_tabs`).
+    let hunks_before = viewer.read_with(&h.visual, |v, _| v.hunk_read_launches());
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(true);
+        v.set_hold_uncommitted_lists(true);
+    });
+    h.open("two.rs");
+    viewer.update(&mut h.visual, |v, cx| {
+        v.refresh_uncommitted_paths(false, cx);
+    });
+    h.wait("two.rs holds 1 hunk + 1 uncommitted list", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.held_hunks_len() == 1 && v.held_uncommitted_lists_len() == 1
+        })
+    });
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()),
+        hunks_before + 1,
+        "open_pinned_file -> tab_shown must not double load_code_hunks"
+    );
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_uncommitted_lists(false);
+        v.release_held_uncommitted_lists();
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()),
+        hunks_before + 1,
+        "reconcile_diff_tabs must not double in-flight hunk load"
+    );
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(false);
+        v.release_held_hunks();
+    });
+    h.wait("two.rs hunk loaded", |h| {
+        viewer.read_with(&h.visual, |v, _| v.active_hunk_lines().len() == 1)
+    });
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()),
+        hunks_before + 1
+    );
+
+    // 3. Order 2: hunk load finishes FIRST, then uncommitted list finishes -> still 1 hunk load.
+    let hunks_before = viewer.read_with(&h.visual, |v, _| v.hunk_read_launches());
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(true);
+        v.set_hold_uncommitted_lists(true);
+    });
+    h.open("three.rs");
+    viewer.update(&mut h.visual, |v, cx| {
+        v.refresh_uncommitted_paths(false, cx);
+    });
+    h.wait("three.rs holds 1 hunk + 1 list", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.held_hunks_len() == 1 && v.held_uncommitted_lists_len() == 1
+        })
+    });
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(false);
+        v.release_held_hunks();
+    });
+    h.wait("three.rs hunk completes first", |h| {
+        viewer.read_with(&h.visual, |v, _| v.active_hunk_lines().len() == 1)
+    });
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_uncommitted_lists(false);
+        v.release_held_uncommitted_lists();
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()),
+        hunks_before + 1,
+        "uncommitted list arriving after matching hunk load must not start a 2nd hunk load"
+    );
+
+    // 4. Intervening save: close one.rs (keeping two.rs open so uncommitted_files stays populated),
+    //    hold hunk load while opening one.rs (reading v1: 1 hunk), then save v2 (2 hunks) and
+    //    refresh uncommitted_files BEFORE releasing v1 hunk -> completion reconciles to 2 hunks!
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            viewer.update(cx, |v, cx| v.close_tab(0, window, cx));
+        })
+        .unwrap();
+    h.settle();
+    assert!(
+        !h.read(|v| v.open_tabs().contains(&"one.rs".to_owned())),
+        "one.rs must be closed before reopening for intervening save test"
+    );
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(true);
+    });
+    h.open("one.rs");
+    h.wait("v1 hunk load held for one.rs", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_hunks_len() == 1)
+    });
+    std::fs::write(h.repo.join("one.rs"), edit_lines_2_and_28(&base)).unwrap();
+    viewer.update(&mut h.visual, |v, cx| {
+        v.refresh_uncommitted_paths(false, cx);
+    });
+    // Wait until uncommitted_files has updated with v2's blob, then release held v1 hunk.
+    let v1_blob = String::from_utf8(
+        Command::new("git")
+            .current_dir(&h.repo)
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(edit_line_2(&base).as_bytes())?;
+                child.wait_with_output()
+            })
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    h.wait(
+        "uncommitted list applied v2 while v1 hunk still held",
+        |h| {
+            viewer.read_with(&h.visual, |v, _| {
+                v.uncommitted_files_blob("one.rs").as_deref() != Some(v1_blob.as_str())
+                    && v.uncommitted_files_blob("one.rs").is_some()
+            })
+        },
+    );
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(false);
+        v.release_held_hunks();
+    });
+    h.wait("reconciled hunk load catches up to 2 hunks for v2", |h| {
+        viewer.read_with(&h.visual, |v, _| v.active_hunk_lines().len() == 2)
+    });
+}
+
+#[test]
+fn delayed_watched_status_baseline_never_overwrites_newer_status_in_files_view_and_viewer() {
+    use runner_core::protocol::files::{FileStatus, GitStatus, StatusEntry};
+
+    // Part A: FilesView holds baseline `files_watched_status`; manual `refresh_tree` delivers
+    // newer modified status; releasing the delayed baseline must not overwrite it.
+    let mut h = harness(None);
+    h.show(Some(chat("in-project")));
+    h.wait("FilesView root resolved", |h| {
+        h.read(|v| v.root().is_some())
+    });
+    let view = h.view();
+    let root = h.read(|v| v.root().unwrap().path.clone());
+
+    // Hide, enable hold_watched_status, re-show so sync_watch holds the baseline reply.
+    h.show(None);
+    view.update(&mut h.visual, |v, _| v.set_hold_watched_status(true));
+    h.show(Some(chat("in-project")));
+    h.wait("FilesView baseline watched_status ready and held", |h| {
+        view.read_with(&h.visual, |v, _| v.held_watched_status_ready_len() == 1)
+    });
+
+    // Mutate disk and trigger manual refresh_tree (`files_status`), which applies newer status.
+    std::fs::write(h.repo.join("a.txt"), "a\nnewer manual status\n").unwrap();
+    view.update(&mut h.visual, |v, cx| v.refresh_tree(cx));
+    h.wait("manual refresh_tree applied newer status", |h| {
+        h.read(|v| {
+            v.git_status().is_some_and(|s| {
+                s.entries
+                    .iter()
+                    .any(|e| e.path == "a.txt" && e.status == FileStatus::Modified)
+            })
+        })
+    });
+    // Release the stale baseline reply: must be discarded by watch_status_seq.
+    view.update(&mut h.visual, |v, _| {
+        v.set_hold_watched_status(false);
+        assert_eq!(v.release_held_watched_status(), 1);
+    });
+    h.settle();
+    assert!(
+        h.read(|v| {
+            v.git_status().is_some_and(|s| {
+                s.entries
+                    .iter()
+                    .any(|e| e.path == "a.txt" && e.status == FileStatus::Modified)
+            })
+        }),
+        "delayed files_watched_status baseline must not overwrite newer manual files_status"
+    );
+
+    // Part B: UnifiedViewer owning its own watch (`rail_watches = false`) holds baseline
+    // `files_watched_status`; a newer FilesEvent::Status arrives; releasing baseline keeps newer.
+    // Drop Part A's real watches first so no background FSEvents race Part B's synthetic marker.
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+    let viewer = h.read(|v| v.viewer.clone());
+    h.open("a.txt");
+    h.wait("tab open in viewer", |h| h.has("FILE_CODE"));
+    viewer.update(&mut h.visual, |v, cx| {
+        v.set_shown(false, false, false, cx);
+        v.set_hold_watched_status(true);
+        v.set_shown(true, false, false, cx);
+    });
+    h.wait(
+        "UnifiedViewer baseline watched_status ready and held",
+        |h| viewer.read_with(&h.visual, |v, _| v.held_watched_status_ready_len() == 1),
+    );
+    // Stop the live watch UnifiedViewer just installed before injecting synthetic marker.
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+    let marker = GitStatus::new(
+        vec![StatusEntry {
+            path: "marker_newer.txt".into(),
+            status: FileStatus::Untracked,
+        }],
+        Vec::new(),
+    );
+    viewer.update(&mut h.visual, |v, cx| {
+        v.on_files_event(
+            &FilesEvent::Status {
+                root: root.clone(),
+                status: PreparedStatus::new(marker.clone()),
+                watch_id: 44,
+                flush_seq: None,
+                initial: false,
+            },
+            cx,
+        );
+    });
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.git_status()),
+        Some(marker.clone())
+    );
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_watched_status(false);
+        assert_eq!(v.release_held_watched_status(), 1);
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.git_status()),
+        Some(marker),
+        "delayed UnifiedViewer files_watched_status baseline must not overwrite newer Status event"
+    );
+}
+
+#[test]
+fn files_rail_changed_and_status_coalesce_uncommitted_list_and_diff_in_both_orders() {
+    use runner_core::protocol::files::{FilesChanged, GitStatus};
+
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
+    h.visual.simulate_resize(size(px(1000.), px(900.)));
+    std::fs::write(h.repo.join("a.txt"), "a\nv1\n").unwrap();
+    h.wait("a.txt modified", |h| h.has("FILES_LETTER a.txt"));
+    h.open("a.txt");
+    h.wait("a.txt open with Diff toggle", |h| {
+        h.has("FILE_CODE") && h.has("VIEWER_MODE_SWITCH")
+    });
+    let viewer = h.read(|v| v.viewer.clone());
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.set_active_mode(super::open_file::DocMode::Diff, window, cx);
+            });
+        })
+        .unwrap();
+    h.wait("a.txt diff loaded", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.showing_diff() && !v.is_diff_loading() && v.loaded_diff_meta().is_some()
+        })
+    });
+    let view = h.view();
+    let root = h.read(|v| v.root().unwrap().path.clone());
+    // Drop all real watches held by the in-process client so FSEvents cannot interleave
+    // with our synthetic paired Changed <-> Status assertions.
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    // Order 1: Changed(91, Some(1)) -> delayed Status(91, Some(1)): 1 uncommitted list + 1 diff read.
+    let list_before = viewer.read_with(&h.visual, |v, _| v.uncommitted_list_launches());
+    let diff_before = viewer.read_with(&h.visual, |v, _| v.diff_read_launches());
+    let prev_blob = viewer.read_with(&h.visual, |v, _| {
+        v.loaded_diff_meta()
+            .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))
+    });
+    std::fs::write(h.repo.join("a.txt"), "a\nv2_changed_first\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: root.clone(),
+                folders: vec![String::new()],
+                paths: vec!["a.txt".into()],
+                root_missing: false,
+                watch_id: 91,
+                flush_seq: Some(1),
+            }),
+            cx,
+        );
+    });
+    h.wait("Changed -> Status settles", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            !v.is_diff_loading()
+                && v.loaded_diff_meta()
+                    .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))
+                    != prev_blob
+        })
+    });
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: root.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 91,
+                flush_seq: Some(1),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.uncommitted_list_launches()),
+        list_before + 1
+    );
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()),
+        diff_before + 1
+    );
+
+    // Order 2: Status(91, Some(2)) -> delayed Changed(91, Some(2)): 1 uncommitted list + 1 diff read.
+    let list_before = viewer.read_with(&h.visual, |v, _| v.uncommitted_list_launches());
+    let diff_before = viewer.read_with(&h.visual, |v, _| v.diff_read_launches());
+    let prev_blob = viewer.read_with(&h.visual, |v, _| {
+        v.loaded_diff_meta()
+            .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))
+    });
+    std::fs::write(h.repo.join("a.txt"), "a\nv3_status_first\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: root.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 91,
+                flush_seq: Some(2),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("Status -> Changed settles", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            !v.is_diff_loading()
+                && v.loaded_diff_meta()
+                    .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))
+                    != prev_blob
+        })
+    });
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: root.clone(),
+                folders: vec![String::new()],
+                paths: vec!["a.txt".into()],
+                root_missing: false,
+                watch_id: 91,
+                flush_seq: Some(2),
+            }),
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.uncommitted_list_launches()),
+        list_before + 1
+    );
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()),
+        diff_before + 1
+    );
+
+    // 3. In Code mode (never visited Diff, so `doc.diff == Idle` and `load_code_hunks` runs)
+    //    with an older hunk load held in flight, a genuinely later CRLF-only edit (new flush
+    //    token, unchanged filtered blob) supersedes the older hunk read.
+    git(&h.repo, &["config", "core.autocrlf", "true"]);
+    std::fs::write(h.repo.join("crlf_code.txt"), b"one\ntwo\n").unwrap();
+    git(&h.repo, &["add", "crlf_code.txt"]);
+    git(&h.repo, &["commit", "-q", "-m", "add crlf_code fixture"]);
+    std::fs::write(h.repo.join("crlf_code.txt"), b"one\nchanged\n").unwrap();
+    h.open("crlf_code.txt");
+    viewer.update(&mut h.visual, |v, cx| {
+        v.refresh_uncommitted_paths(false, cx)
+    });
+    h.wait(
+        "crlf_code.txt opened in Code mode with initial hunk loaded",
+        |h| {
+            viewer.read_with(&h.visual, |v, _| {
+                v.active_tab().as_deref() == Some("crlf_code.txt")
+                    && !v.showing_diff()
+                    && v.has_uncommitted_diff("crlf_code.txt") == Some(true)
+                    && !v.active_hunk_lines().is_empty()
+            })
+        },
+    );
+    let hunks_before = viewer.read_with(&h.visual, |v, _| v.hunk_read_launches());
+    viewer.update(&mut h.visual, |v, _| v.set_hold_hunks(true));
+    std::fs::write(h.repo.join("crlf_code.txt"), b"one\nv4_lf\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: root.clone(),
+                folders: vec![String::new()],
+                paths: vec!["crlf_code.txt".into()],
+                root_missing: false,
+                watch_id: 91,
+                flush_seq: Some(3),
+            }),
+            cx,
+        );
+    });
+    h.wait("LF hunk read #1 held", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_hunks_len() == 1)
+    });
+    std::fs::write(h.repo.join("crlf_code.txt"), b"one\r\nv4_lf\r\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: root.clone(),
+                folders: vec![String::new()],
+                paths: vec!["crlf_code.txt".into()],
+                root_missing: false,
+                watch_id: 91,
+                flush_seq: Some(4),
+            }),
+            cx,
+        );
+    });
+    h.wait("later CRLF-only edit supersedes held hunk read #1", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_hunks_len() == 2)
+    });
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()),
+        hunks_before + 2
+    );
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(false);
+        assert_eq!(v.release_held_hunks(), 2);
+    });
+    h.settle();
+}
+
+#[test]
+fn files_rail_paired_changed_and_status_reloads_staged_open_untracked_diff() {
+    use runner_core::protocol::files::{FileStatus, FilesChanged, GitStatus};
+
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
+    h.visual.simulate_resize(size(px(1000.), px(900.)));
+    std::fs::write(h.repo.join("u.rs"), "pub fn untracked() {}\n").unwrap();
+    h.wait("u.rs listed as untracked", |h| h.has("FILES_LETTER u.rs"));
+    h.open("u.rs");
+    h.wait("u.rs open with Diff toggle", |h| {
+        h.has("FILE_CODE") && h.has("VIEWER_MODE_SWITCH")
+    });
+    let viewer = h.read(|v| v.viewer.clone());
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.set_active_mode(super::open_file::DocMode::Diff, window, cx);
+            });
+        })
+        .unwrap();
+    h.wait("u.rs open in Diff mode as Untracked", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.showing_diff()
+                && !v.is_diff_loading()
+                && v.loaded_diff_status() == Some(FileStatus::Untracked)
+        })
+    });
+    let view = h.view();
+    let root = h.read(|v| v.root().unwrap().path.clone());
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    // Stage u.rs (keeps (None, same SHA) while status changes Untracked -> Added) AND edit
+    // unrelated a.txt in the same paired flush (Changed lists only a.txt).
+    git(&h.repo, &["add", "u.rs"]);
+    std::fs::write(h.repo.join("a.txt"), "a\npaired_with_stage\n").unwrap();
+    let list_before = viewer.read_with(&h.visual, |v, _| v.uncommitted_list_launches());
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: root.clone(),
+                folders: vec![String::new()],
+                paths: vec!["a.txt".into()],
+                root_missing: false,
+                watch_id: 95,
+                flush_seq: Some(1),
+            }),
+            cx,
+        );
+    });
+    h.wait("u.rs diff reloads from Untracked to Added", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            !v.is_diff_loading() && v.loaded_diff_status() == Some(FileStatus::Added)
+        })
+    });
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: root.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 95,
+                flush_seq: Some(1),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.uncommitted_list_launches()),
+        list_before + 1,
+        "paired Status must not launch a duplicate uncommitted list"
+    );
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.loaded_diff_status()),
+        Some(FileStatus::Added)
+    );
+}
+
+#[test]
+fn hidden_changes_owned_viewer_invalidates_in_flight_watched_status_baseline() {
+    use runner_core::protocol::files::GitStatus;
+
+    let mut h = harness(None);
+    h.show(Some(chat("in-project")));
+    h.wait("FilesView root resolved", |h| {
+        h.read(|v| v.root().is_some())
+    });
+    let root = h.read(|v| v.root().unwrap().path.clone());
+    let viewer = h.read(|v| v.viewer.clone());
+    h.open("a.txt");
+    h.wait("a.txt opened", |h| h.has("FILE_CODE"));
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    // Put viewer in Changes-owned mode (`watched == None`, `changes_rail_shown == true`),
+    // reserve a baseline seq, then hide the viewer (`watched` and `wanted` both `None`).
+    let seq = viewer.update(&mut h.visual, |v, cx| {
+        v.set_shown(false, false, false, cx);
+        v.set_shown(true, true, true, cx);
+        let seq = v
+            .begin_watch_status_if_needed(&root)
+            .expect("shown Changes-owned viewer must reserve baseline seq");
+        v.set_shown(false, false, false, cx);
+        seq
+    });
+    // Late baseline reply arrives while hidden -> must be ignored and keep `status_stale = true`.
+    viewer.update(&mut h.visual, |v, cx| {
+        v.apply_watched_status_reply(&root, seq, PreparedStatus::new(GitStatus::default()), cx);
+    });
+    assert!(
+        viewer.read_with(&h.visual, |v, _| v.status_stale()),
+        "hidden viewer must stay status_stale after delayed Changes-owned baseline reply"
+    );
+    // Re-showing must reserve a fresh baseline seq > old seq.
+    let next_seq = viewer.update(&mut h.visual, |v, cx| {
+        v.set_shown(true, true, true, cx);
+        v.begin_watch_status_if_needed(&root)
+    });
+    assert!(
+        next_seq.is_some_and(|n| n > seq),
+        "re-shown viewer must request a fresh baseline after hidden invalidation"
+    );
+}
+
+#[test]
+fn files_rail_dedups_rapid_mode_toggles_and_code_tab_with_loaded_diff_in_both_orders() {
+    use runner_core::protocol::files::{FilesChanged, GitStatus};
+
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
+    h.visual.simulate_resize(size(px(1000.), px(900.)));
+    std::fs::write(h.repo.join("a.txt"), "a\nv1\n").unwrap();
+    h.wait("a.txt modified", |h| h.has("FILES_LETTER a.txt"));
+    h.open("a.txt");
+    h.wait("a.txt open in Code mode with Diff toggle", |h| {
+        h.has("FILE_CODE") && h.has("VIEWER_MODE_SWITCH")
+    });
+    let view = h.view();
+    let viewer = h.read(|v| v.viewer.clone());
+    let root = h.read(|v| v.root().unwrap().path.clone());
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    // 1. Rapid Diff -> Code -> Diff while diff load is still in flight launches only 1 diff read.
+    let diff_before = viewer.read_with(&h.visual, |v, _| v.diff_read_launches());
+    viewer.update(&mut h.visual, |v, _| v.set_hold_diffs(true));
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.set_active_mode(super::open_file::DocMode::Diff, window, cx);
+            });
+        })
+        .unwrap();
+    h.wait("initial Diff load held", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_diffs_len() == 1)
+    });
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.set_active_mode(super::open_file::DocMode::Code, window, cx);
+                v.set_active_mode(super::open_file::DocMode::Diff, window, cx);
+            });
+        })
+        .unwrap();
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()),
+        diff_before + 1,
+        "rapid Diff -> Code -> Diff while loading must reuse the in-flight diff read"
+    );
+    assert_eq!(viewer.read_with(&h.visual, |v, _| v.held_diffs_len()), 1);
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_diffs(false);
+        assert_eq!(v.release_held_diffs(), 1);
+    });
+    h.wait("a.txt v1 diff loaded", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.showing_diff() && !v.is_diff_loading() && v.loaded_diff_meta().is_some()
+        })
+    });
+
+    // Switch back to Code mode leaving `doc.diff == Loaded(v1)`.
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.set_active_mode(super::open_file::DocMode::Code, window, cx);
+            });
+        })
+        .unwrap();
+    h.settle();
+    assert!(viewer.read_with(&h.visual, |v, _| !v.showing_diff()
+        && v.loaded_diff_meta().is_some()));
+
+    // 2. Code tab with loaded Diff — Order 1: Changed(96, 10) -> Status(96, 10) while the
+    //    authoritative uncommitted list is still held: delayed paired Status must NOT discard
+    //    cached Diff B against stale uncommitted_files A or start a duplicate hunk read.
+    let reads_before = viewer.read_with(&h.visual, |v, _| {
+        v.diff_read_launches() + v.hunk_read_launches()
+    });
+    let v2_content = "a\nv2_code_loaded\n";
+    std::fs::write(h.repo.join("a.txt"), v2_content).unwrap();
+    let v2_blob = String::from_utf8(
+        Command::new("git")
+            .current_dir(&h.repo)
+            .args(["hash-object", "a.txt"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    viewer.update(&mut h.visual, |v, _| v.set_hold_uncommitted_lists(true));
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: root.clone(),
+                folders: vec![String::new()],
+                paths: vec!["a.txt".into()],
+                root_missing: false,
+                watch_id: 96,
+                flush_seq: Some(10),
+            }),
+            cx,
+        );
+    });
+    h.wait("Code tab Changed finishes diff B while list is held", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.held_uncommitted_lists_len() == 1
+                && v.loaded_diff_meta()
+                    .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))
+                    .as_deref()
+                    == Some(v2_blob.as_str())
+        })
+    });
+    // Deliver paired Status BEFORE releasing the held uncommitted list.
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: root.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 96,
+                flush_seq: Some(10),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v
+            .loaded_diff_meta()
+            .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))),
+        Some(v2_blob.clone()),
+        "delayed paired Status must not discard cached Diff B before the held list arrives"
+    );
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()
+            + v.hunk_read_launches()),
+        reads_before + 1,
+        "delayed paired Status must not start a duplicate read before the held list arrives"
+    );
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_uncommitted_lists(false);
+        assert_eq!(v.release_held_uncommitted_lists(), 1);
+    });
+    h.wait("authoritative uncommitted list applies v2_blob", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.uncommitted_files_blob("a.txt").as_deref() == Some(v2_blob.as_str())
+        })
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v
+            .loaded_diff_meta()
+            .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))),
+        Some(v2_blob),
+        "authoritative list matching B must keep Diff B cached"
+    );
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()
+            + v.hunk_read_launches()),
+        reads_before + 1,
+        "Code tab with loaded Diff must execute only 1 read on Changed -> Status"
+    );
+
+    // 3. Code tab with loaded Diff — Order 2: Status(96, 11) -> Changed(96, 11) = 1 total read,
+    //    and flipping back to Diff loads fresh v3 (not stale v2).
+    let reads_before = viewer.read_with(&h.visual, |v, _| {
+        v.diff_read_launches() + v.hunk_read_launches()
+    });
+    std::fs::write(h.repo.join("a.txt"), "a\nv3_code_status_first\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: root.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 96,
+                flush_seq: Some(11),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("Status invalidates cached diff and fetches v3 hunks", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.loaded_diff_meta().is_none()
+                && v.diff_read_launches() + v.hunk_read_launches() == reads_before + 1
+                && !v.active_hunk_lines().is_empty()
+        })
+    });
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: root.clone(),
+                folders: vec![String::new()],
+                paths: vec!["a.txt".into()],
+                root_missing: false,
+                watch_id: 96,
+                flush_seq: Some(11),
+            }),
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()
+            + v.hunk_read_launches()),
+        reads_before + 1,
+        "Code tab with loaded Diff must execute only 1 read on Status -> Changed"
+    );
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.set_active_mode(super::open_file::DocMode::Diff, window, cx);
+            });
+        })
+        .unwrap();
+    h.wait("switching back to Diff loads fresh v3 content", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.showing_diff()
+                && !v.is_diff_loading()
+                && v.tab_diff_view().is_some_and(|u| {
+                    u.read_with(&h.visual, |u, _| {
+                        u.new_document_text().contains("v3_code_status_first")
+                    })
+                })
+        })
+    });
+
+    // 4. Interleaved Order 2: Status(96, 12) uncommitted list is STILL in flight when
+    //    Changed(96, 12) arrives on Code tab with loaded Diff -> still only 1 total read.
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.set_active_mode(super::open_file::DocMode::Code, window, cx);
+            });
+        })
+        .unwrap();
+    h.settle();
+    let reads_before = viewer.read_with(&h.visual, |v, _| {
+        v.diff_read_launches() + v.hunk_read_launches()
+    });
+    let prev_blob = viewer.read_with(&h.visual, |v, _| {
+        v.loaded_diff_meta()
+            .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))
+    });
+    viewer.update(&mut h.visual, |v, _| v.set_hold_uncommitted_lists(true));
+    std::fs::write(h.repo.join("a.txt"), "a\nv4_interleaved\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: root.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 96,
+                flush_seq: Some(12),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("Status uncommitted list held", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_uncommitted_lists_len() == 1)
+    });
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: root.clone(),
+                folders: vec![String::new()],
+                paths: vec!["a.txt".into()],
+                root_missing: false,
+                watch_id: 96,
+                flush_seq: Some(12),
+            }),
+            cx,
+        );
+    });
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_uncommitted_lists(false);
+        assert_eq!(v.release_held_uncommitted_lists(), 1);
+    });
+    h.wait("interleaved Status + Changed settles with fresh v4", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.loaded_diff_meta()
+                .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))
+                != prev_blob
+        })
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()
+            + v.hunk_read_launches()),
+        reads_before + 1,
+        "interleaved Status (in-flight list) + Changed must execute only 1 diff/hunk read"
+    );
+}
+
+#[test]
+fn same_root_resolve_restarts_orphaned_in_flight_code_hunk_load() {
+    use runner_core::protocol::files::FilesChanged;
+
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
+    let base: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(h.repo.join("multi.rs"), &base).unwrap();
+    git(&h.repo, &["add", "multi.rs"]);
+    git(&h.repo, &["commit", "-q", "-m", "add multi.rs"]);
+    let one_hunk = base.replacen("line 2\n", "line 2 edited\n", 1);
+    let two_hunks = one_hunk.replacen("line 28\n", "line 28 edited\n", 1);
+    std::fs::write(h.repo.join("multi.rs"), &one_hunk).unwrap();
+    h.wait("multi.rs modified", |h| h.has("FILES_LETTER multi.rs"));
+    h.open("multi.rs");
+    let view = h.view();
+    let viewer = h.read(|v| v.viewer.clone());
+    let root = h.read(|v| v.root().unwrap().path.clone());
+    h.wait("initial 1 hunk loaded for multi.rs", |h| {
+        viewer.read_with(&h.visual, |v, _| v.active_hunk_lines().len() == 1)
+    });
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    // Hold hunk read for 2-hunk edit, then call `viewer.resolve(cx)` which bumps `generation`
+    // and drops the held hunk completion. `read_again_after_resolve` must clear `hunk_reading`
+    // and restart the Code hunk load instead of leaving it permanently stuck.
+    let hunks_before = viewer.read_with(&h.visual, |v, _| v.hunk_read_launches());
+    viewer.update(&mut h.visual, |v, _| v.set_hold_hunks(true));
+    std::fs::write(h.repo.join("multi.rs"), &two_hunks).unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: root.clone(),
+                folders: vec![String::new()],
+                paths: vec!["multi.rs".into()],
+                root_missing: false,
+                watch_id: 97,
+                flush_seq: Some(1),
+            }),
+            cx,
+        );
+    });
+    h.wait("2-hunk read #1 held", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_hunks_len() == 1)
+    });
+    viewer.update(&mut h.visual, |v, cx| {
+        v.set_hold_hunks(false);
+        v.resolve(cx);
+    });
+    // Release the orphaned read #1 as well so no dangling task sits around.
+    viewer.update(&mut h.visual, |v, _| {
+        assert_eq!(v.release_held_hunks(), 1);
+    });
+    h.wait(
+        "same-root resolve restarts orphaned hunk load to 2 hunks",
+        |h| viewer.read_with(&h.visual, |v, _| v.active_hunk_lines().len() == 2),
+    );
+    assert!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()) >= hunks_before + 2,
+        "resolve() must restart the orphaned hunk load cleanly"
+    );
 }

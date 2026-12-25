@@ -158,6 +158,7 @@ impl ChangesView {
                         .and_then(|s| s.changes_base(top, branch))
                         .map(str::to_owned);
                     if next != state.chosen_base {
+                        state.snapshot_seq += 1;
                         state.chosen_base = next;
                         state.missing_base_notice = None;
                         true

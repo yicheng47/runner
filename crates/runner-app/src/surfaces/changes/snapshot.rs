@@ -4,13 +4,13 @@ struct SnapshotPayload {
     commits: ChangesCommits,
     wanted_base: Option<String>,
     uncommitted: ChangesFiles,
-    branch: Option<ChangesFiles>,
+    branch: ChangesFiles,
     commit_files: Option<(String, ChangesFiles)>,
 }
 
 impl ChangesView {
     pub(super) fn load_snapshot(&mut self, cx: &mut Context<Self>) {
-        self.load_snapshot_inner(true, true, true, cx);
+        self.load_snapshot_with_flush(true, true, true, None, cx);
     }
 
     pub(super) fn load_snapshot_inner(
@@ -20,14 +20,51 @@ impl ChangesView {
         allow_preview_replace: bool,
         cx: &mut Context<Self>,
     ) {
+        self.load_snapshot_with_flush(
+            reload_same_diff,
+            clear_error,
+            allow_preview_replace,
+            None,
+            cx,
+        );
+    }
+
+    pub(super) fn load_snapshot_with_flush(
+        &mut self,
+        reload_same_diff: bool,
+        clear_error: bool,
+        allow_preview_replace: bool,
+        flush_token: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) {
         let settings_snapshot = files::settings(cx).cloned();
         let Body::Root(state) = &mut self.body else {
             return;
         };
+        if state.in_flight_snapshot_seq.is_some() {
+            match &mut state.pending_snapshot {
+                Some(pending) => {
+                    pending.reload_same_diff |= reload_same_diff;
+                    pending.clear_error |= clear_error;
+                    pending.allow_preview_replace |= allow_preview_replace;
+                    pending.flush_token = flush_token;
+                }
+                None => {
+                    state.pending_snapshot = Some(PendingSnapshot {
+                        reload_same_diff,
+                        clear_error,
+                        allow_preview_replace,
+                        flush_token,
+                    });
+                }
+            }
+            return;
+        }
         state.snapshot_seq += 1;
         state.files_seq += 1;
         let seq = state.snapshot_seq;
         let files_seq = state.files_seq;
+        state.in_flight_snapshot_seq = Some(seq);
         let root_path = state.root.path.clone();
         let known_top_and_branch = state
             .commits
@@ -46,59 +83,75 @@ impl ChangesView {
                 .changes_base(&top, branch.as_deref())
                 .map(str::to_owned)
         });
-        let wanted_commit = match &state.selected_target {
-            SelectedTarget::Commit(id) => Some(id.clone()),
-            _ => None,
+        let commit_ids: Vec<String> = match &state.selected_target {
+            SelectedTarget::Commit(id) => vec![id.clone()],
+            _ => Vec::new(),
         };
         #[cfg(test)]
-        let hold_rx = self.hold_snapshots.then(|| {
-            let (tx, rx) = futures::channel::oneshot::channel();
-            self.held_snapshots.push(tx);
-            rx
-        });
+        let hold_rx = {
+            self.snapshot_launches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.hold_snapshots.then(|| {
+                let (tx, rx) = futures::channel::oneshot::channel();
+                self.held_snapshots.push(tx);
+                rx
+            })
+        };
         let client = self.client.clone();
         let generation = self.generation;
         let task = cx.background_spawn(async move {
-            let mut commits = client.changes_commits(&root_path, initial_base.as_deref())?;
+            let first = client.changes_snapshot(
+                &root_path,
+                initial_base.as_deref(),
+                true,
+                true,
+                &commit_ids,
+            )?;
             let wanted_base = settings_snapshot
                 .as_ref()
-                .and_then(|s| s.changes_base(&commits.checkout_top, commits.branch.as_deref()))
+                .and_then(|s| {
+                    s.changes_base(&first.commits.checkout_top, first.commits.branch.as_deref())
+                })
                 .map(str::to_owned);
-            if wanted_base != initial_base {
-                commits = client.changes_commits(&root_path, wanted_base.as_deref())?;
-            }
-            let effective_base = (!commits.base_missing)
-                .then_some(wanted_base.as_deref())
-                .flatten();
-            let uncommitted = client.changes_files(
-                &root_path,
-                &runner_core::protocol::changes::ChangesTarget::Uncommitted,
-                None,
-            )?;
-            let branch = if has_all_changes(&commits) {
-                Some(client.changes_files(
+            let (commits, uncommitted, branch, commit_files) = if wanted_base != initial_base {
+                let refreshed = client.changes_snapshot(
                     &root_path,
-                    &runner_core::protocol::changes::ChangesTarget::Branch,
-                    effective_base,
-                )?)
+                    wanted_base.as_deref(),
+                    false,
+                    true,
+                    &commit_ids,
+                )?;
+                let uncommitted = first.uncommitted.unwrap_or_else(|| ChangesFiles {
+                    checkout_top: refreshed.commits.checkout_top.clone(),
+                    files: Vec::new(),
+                    totals: ChangesTotals::default(),
+                });
+                let branch = refreshed.branch.unwrap_or_else(|| ChangesFiles {
+                    checkout_top: refreshed.commits.checkout_top.clone(),
+                    files: Vec::new(),
+                    totals: ChangesTotals::default(),
+                });
+                let commit_files = refreshed
+                    .commit_files
+                    .into_iter()
+                    .find(|(id, _)| refreshed.commits.commits.iter().any(|c| &c.id == id));
+                (refreshed.commits, uncommitted, branch, commit_files)
             } else {
-                None
-            };
-            let commit_files = if let Some(id) = wanted_commit {
-                if commits.commits.iter().any(|c| c.id == id) {
-                    client
-                        .changes_files(
-                            &root_path,
-                            &runner_core::protocol::changes::ChangesTarget::Commit(id.clone()),
-                            None,
-                        )
-                        .ok()
-                        .map(|files| (id, files))
-                } else {
-                    None
-                }
-            } else {
-                None
+                let uncommitted = first.uncommitted.unwrap_or_else(|| ChangesFiles {
+                    checkout_top: first.commits.checkout_top.clone(),
+                    files: Vec::new(),
+                    totals: ChangesTotals::default(),
+                });
+                let branch = first.branch.unwrap_or_else(|| ChangesFiles {
+                    checkout_top: first.commits.checkout_top.clone(),
+                    files: Vec::new(),
+                    totals: ChangesTotals::default(),
+                });
+                let commit_files = first
+                    .commit_files
+                    .into_iter()
+                    .find(|(id, _)| first.commits.commits.iter().any(|c| &c.id == id));
+                (first.commits, uncommitted, branch, commit_files)
             };
             Ok(SnapshotPayload {
                 commits,
@@ -122,6 +175,7 @@ impl ChangesView {
                         reload_same_diff,
                         clear_error,
                         allow_preview_replace,
+                        flush_token,
                         result,
                         cx,
                     );
@@ -129,6 +183,27 @@ impl ChangesView {
             });
         })
         .detach();
+    }
+
+    fn launch_pending_snapshot(&mut self, cx: &mut Context<Self>) {
+        if !self.shown {
+            return;
+        }
+        let pending = match &mut self.body {
+            Body::Root(state) if state.in_flight_snapshot_seq.is_none() => {
+                state.pending_snapshot.take()
+            }
+            _ => None,
+        };
+        if let Some(pending) = pending {
+            self.load_snapshot_with_flush(
+                pending.reload_same_diff,
+                pending.clear_error,
+                pending.allow_preview_replace,
+                pending.flush_token,
+                cx,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -139,14 +214,21 @@ impl ChangesView {
         reload_same_diff: bool,
         clear_error: bool,
         allow_preview_replace: bool,
+        flush_token: Option<(u64, u64)>,
         result: Result<SnapshotPayload, ClientError>,
         cx: &mut Context<Self>,
     ) {
-        let is_current = match &self.body {
-            Body::Root(state) => self.shown && seq >= state.snapshot_seq,
+        let is_current = match &mut self.body {
+            Body::Root(state) => {
+                if state.in_flight_snapshot_seq == Some(seq) {
+                    state.in_flight_snapshot_seq = None;
+                }
+                self.shown && seq >= state.snapshot_seq
+            }
             _ => false,
         };
         if !is_current {
+            self.launch_pending_snapshot(cx);
             return;
         }
         let payload = match result {
@@ -158,6 +240,7 @@ impl ChangesView {
                 }
                 self.error = Some(msg.into());
                 cx.notify();
+                self.launch_pending_snapshot(cx);
                 return;
             }
         };
@@ -208,7 +291,11 @@ impl ChangesView {
             state.chosen_base = payload.wanted_base;
         }
         let uncommitted_count = payload.uncommitted.files.len();
-        let branch_count = payload.branch.as_ref().map_or(0, |b| b.files.len());
+        let branch_count = if has_all_changes(&payload.commits) {
+            payload.branch.files.len()
+        } else {
+            0
+        };
         let prev_target = state.selected_target.clone();
         let prev_files_seq = state.files_seq;
         let next_target = if !state.initial_target_chosen {
@@ -218,17 +305,25 @@ impl ChangesView {
             reconcile_target(&state.selected_target, &payload.commits, uncommitted_count)
         };
 
-        let active_files_opt = match &next_target {
-            SelectedTarget::Uncommitted => Some(payload.uncommitted),
-            SelectedTarget::Branch => Some(payload.branch.unwrap_or(ChangesFiles {
-                checkout_top: payload.commits.checkout_top.clone(),
-                files: Vec::new(),
-                totals: ChangesTotals::default(),
-            })),
-            SelectedTarget::Commit(id) => payload
-                .commit_files
-                .filter(|(loaded_id, _)| loaded_id == id)
-                .map(|(_, files)| files),
+        let (active_files_opt, inactive_targets) = match &next_target {
+            SelectedTarget::Uncommitted => (
+                Some(payload.uncommitted),
+                vec![(SelectedTarget::Branch, payload.branch)],
+            ),
+            SelectedTarget::Branch => (
+                Some(payload.branch),
+                vec![(SelectedTarget::Uncommitted, payload.uncommitted)],
+            ),
+            SelectedTarget::Commit(id) => (
+                payload
+                    .commit_files
+                    .filter(|(loaded_id, _)| loaded_id == id)
+                    .map(|(_, files)| files),
+                vec![
+                    (SelectedTarget::Uncommitted, payload.uncommitted),
+                    (SelectedTarget::Branch, payload.branch),
+                ],
+            ),
         };
 
         state.commits = Some(payload.commits);
@@ -251,38 +346,10 @@ impl ChangesView {
         if self.checkout_picker.is_some() {
             self.rebuild_checkout_picker(cx);
         }
-        if next_target != SelectedTarget::Branch
-            && let Body::Root(state) = &self.body
-        {
-            let root_path = state.root.path.clone();
-            let chosen_base = state.chosen_base.clone();
-            let resolved_base = state
-                .commits
-                .as_ref()
-                .and_then(|c| c.base.clone().or_else(|| c.auto_base.clone()));
-            let branch_name = state
-                .commits
-                .as_ref()
-                .and_then(|c| c.branch.clone())
-                .or_else(|| state.root.git.as_ref().and_then(|g| g.branch.clone()));
-            let has_head = state.commits.as_ref().map_or_else(
-                || state.root.git.as_ref().is_some_and(|g| g.commit.is_some()),
-                |c| c.head_commit.is_some(),
-            );
-            self.viewer.update(cx, |viewer, cx| {
-                viewer.sync_branch_base(
-                    &root_path,
-                    chosen_base.as_deref(),
-                    resolved_base.as_deref(),
-                    branch_name.as_deref(),
-                    has_head,
-                    true,
-                    cx,
-                );
-            });
-        }
         if files_seq < prev_files_seq && next_target == prev_target && active_files_opt.is_none() {
+            self.reconcile_inactive_targets(inactive_targets, flush_token, cx);
             cx.notify();
+            self.launch_pending_snapshot(cx);
             return;
         }
         let active_files = active_files_opt.unwrap_or_else(|| {
@@ -305,9 +372,72 @@ impl ChangesView {
         self.apply_files_list(
             active_files,
             reload_same_diff && files_seq >= prev_files_seq,
-            allow_preview_replace,
+            allow_preview_replace && files_seq >= prev_files_seq,
+            flush_token,
             cx,
         );
+        self.reconcile_inactive_targets(inactive_targets, flush_token, cx);
+        self.launch_pending_snapshot(cx);
+    }
+
+    fn reconcile_inactive_targets(
+        &mut self,
+        inactive: Vec<(SelectedTarget, ChangesFiles)>,
+        flush_token: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        if inactive.is_empty() {
+            return;
+        }
+        let tree_mode = files::settings(cx).is_some_and(|s| s.changes_tree_view);
+        let Some((root_path, chosen_base, resolved_base, branch_name, has_head)) = (match &self.body
+        {
+            Body::Root(state) => {
+                let resolved_base = state
+                    .commits
+                    .as_ref()
+                    .and_then(|c| c.base.clone().or_else(|| c.auto_base.clone()));
+                let branch_name = state
+                    .commits
+                    .as_ref()
+                    .and_then(|c| c.branch.clone())
+                    .or_else(|| state.root.git.as_ref().and_then(|g| g.branch.clone()));
+                let has_head = state.commits.as_ref().map_or_else(
+                    || state.root.git.as_ref().is_some_and(|g| g.commit.is_some()),
+                    |c| c.head_commit.is_some(),
+                );
+                Some((
+                    state.root.path.clone(),
+                    state.chosen_base.clone(),
+                    resolved_base,
+                    branch_name,
+                    has_head,
+                ))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        self.viewer.update(cx, |viewer, cx| {
+            for (target, mut changes_files) in inactive {
+                changes_files.files.sort_by(|a, b| a.path.cmp(&b.path));
+                viewer.reconcile_changes_files(
+                    &root_path,
+                    &target,
+                    chosen_base.as_deref(),
+                    resolved_base.as_deref(),
+                    branch_name.as_deref(),
+                    has_head,
+                    &changes_files.files,
+                    &[],
+                    tree_mode,
+                    false,
+                    false,
+                    flush_token,
+                    cx,
+                );
+            }
+        });
     }
 
     pub(super) fn select_target(&mut self, target: SelectedTarget, cx: &mut Context<Self>) {
@@ -351,7 +481,7 @@ impl ChangesView {
                                 SelectedTarget::Commit(_) => {}
                             }
                         }
-                        this.apply_files_list(files, false, false, cx);
+                        this.apply_files_list(files, false, false, None, cx);
                     }
                     Err(error) => {
                         let msg = error.to_string();
@@ -372,6 +502,7 @@ impl ChangesView {
         mut changes_files: ChangesFiles,
         reload_same_diff: bool,
         allow_preview_replace: bool,
+        flush_token: Option<(u64, u64)>,
         cx: &mut Context<Self>,
     ) {
         changes_files.files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -449,6 +580,7 @@ impl ChangesView {
                 tree_mode,
                 reload_same_diff,
                 allow_preview_replace,
+                flush_token,
                 cx,
             );
         });

@@ -1,11 +1,30 @@
 use super::*;
 
 impl UnifiedViewer {
+    fn expected_hunk_blobs(&self, key: &TabKey) -> Option<(Option<String>, Option<String>)> {
+        if key.target == SelectedTarget::Uncommitted
+            && let Some(entry) = self
+                .uncommitted_files
+                .as_ref()
+                .and_then(|files| files.get(&key.path))
+            && (entry.old_blob_id.is_some() || entry.new_blob_id.is_some())
+        {
+            return Some((entry.old_blob_id.clone(), entry.new_blob_id.clone()));
+        }
+        let doc = self.docs.get(key)?;
+        if doc.hint_old_blob_id.is_some() || doc.hint_new_blob_id.is_some() {
+            Some((doc.hint_old_blob_id.clone(), doc.hint_new_blob_id.clone()))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn reconcile_diff_tabs(
         &mut self,
         refresh_active_diffs: bool,
         viewed_snapshot_rev: Option<u64>,
         authoritative_uncommitted: bool,
+        flush_token: Option<(u64, u64)>,
         cx: &mut Context<Self>,
     ) {
         let clean_keys: Vec<TabKey> = self
@@ -57,68 +76,113 @@ impl UnifiedViewer {
             }
         }
         // Only fetch Code-mode hunks for modified files whose blob pair is not yet cached,
-        // so unrelated edits elsewhere in the checkout do not re-run `changes_diff`.
-        let code_hunk_keys: Vec<TabKey> = self
-            .docs
-            .iter()
-            .filter(|(key, doc)| {
-                if key.is_outside()
-                    || doc.mode != DocMode::Code
-                    || key.target != SelectedTarget::Uncommitted
-                    || doc.is_working_tree_deleted(key)
-                {
-                    return false;
-                }
-                let Some(entry) = self
-                    .uncommitted_files
-                    .as_ref()
-                    .and_then(|files| files.get(&key.path))
-                else {
-                    return false;
-                };
-                let blobs_known = entry.old_blob_id.is_some() || entry.new_blob_id.is_some();
-                if !blobs_known {
-                    return refresh_active_diffs || doc.hunk_lines.is_empty();
-                }
+        // and invalidate stale cached diffs while skipping duplicate hunk loads when a
+        // same-flush diff load is already in flight (which will also populate hunks).
+        let mut code_hunk_keys: Vec<TabKey> = Vec::new();
+        for (key, doc) in &mut self.docs {
+            if key.is_outside()
+                || doc.mode != DocMode::Code
+                || key.target != SelectedTarget::Uncommitted
+                || doc.is_working_tree_deleted(key)
+            {
+                continue;
+            }
+            let Some(entry) = self
+                .uncommitted_files
+                .as_ref()
+                .and_then(|files| files.get(&key.path))
+            else {
+                continue;
+            };
+            let entry_key = DiffMetaKey::from_entry(&key.target, None, entry);
+            let matches_loaded = entry_key.has_blobs()
+                && matches!(
+                    &doc.diff,
+                    FileTabDiff::Loaded(loaded)
+                        if DiffMetaKey::from_loaded(loaded) == entry_key
+                );
+            let same_flush_diff_in_flight = doc.diff_reading
+                && flush_token.is_some()
+                && doc.diff_started_flush == flush_token
+                && doc.diff_reading_meta.as_ref().is_none_or(|m| {
+                    m.status == entry_key.status
+                        && m.conflicted == entry_key.conflicted
+                        && m.base == entry_key.base
+                });
+            if matches_loaded {
+                doc.invalidate_conflicting_diff_flight(&entry_key, flush_token);
+            } else if !same_flush_diff_in_flight {
+                doc.diff = FileTabDiff::Idle;
+                doc.diff_reading = false;
+                doc.diff_reading_meta = None;
+                doc.diff_started_flush = None;
+                doc.diff_read += 1;
+            }
+            if same_flush_diff_in_flight {
+                continue;
+            }
+            let blobs_known = entry.old_blob_id.is_some() || entry.new_blob_id.is_some();
+            let needs_hunks = if !blobs_known {
+                refresh_active_diffs || doc.hunk_lines.is_empty()
+            } else {
                 doc.hunk_blobs.as_ref()
                     != Some(&(entry.old_blob_id.clone(), entry.new_blob_id.clone()))
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in code_hunk_keys {
-            self.load_code_hunks(key, cx);
-        }
-        if refresh_active_diffs {
-            let active_diff_keys: Vec<TabKey> = self
-                .docs
-                .iter()
-                .filter(|(key, doc)| {
-                    if key.target != SelectedTarget::Uncommitted || doc.mode != DocMode::Diff {
-                        return false;
-                    }
-                    // If `Loaded` already matches the fresh blob pair from `changes_files`,
-                    // its viewed state was updated above and no diff re-parse is needed.
-                    if let Some(entry) = self
-                        .uncommitted_files
-                        .as_ref()
-                        .and_then(|files| files.get(&key.path))
-                        && (entry.old_blob_id.is_some() || entry.new_blob_id.is_some())
-                        && matches!(
-                            &doc.diff,
-                            FileTabDiff::Loaded(loaded)
-                                if loaded.old_blob_id == entry.old_blob_id
-                                    && loaded.new_blob_id == entry.new_blob_id
-                        )
-                    {
-                        return false;
-                    }
-                    true
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in active_diff_keys {
-                self.load_tab_diff(key, cx);
+            };
+            if needs_hunks {
+                code_hunk_keys.push(key.clone());
             }
+        }
+        for key in code_hunk_keys {
+            self.load_code_hunks_with(key, false, flush_token, cx);
+        }
+
+        let mut active_diff_keys: Vec<(TabKey, Option<DiffMetaKey>)> = Vec::new();
+        for (key, doc) in &mut self.docs {
+            if key.is_outside()
+                || key.target != SelectedTarget::Uncommitted
+                || doc.mode != DocMode::Diff
+            {
+                continue;
+            }
+            if let Some(entry) = self
+                .uncommitted_files
+                .as_ref()
+                .and_then(|files| files.get(&key.path))
+            {
+                let entry_key = DiffMetaKey::from_entry(&key.target, None, entry);
+                let matches_loaded = entry_key.has_blobs()
+                    && matches!(
+                        &doc.diff,
+                        FileTabDiff::Loaded(loaded)
+                            if DiffMetaKey::from_loaded(loaded) == entry_key
+                    );
+                if matches_loaded {
+                    doc.invalidate_conflicting_diff_flight(&entry_key, flush_token);
+                    continue;
+                }
+                let same_flush_in_flight = doc.diff_reading
+                    && flush_token.is_some()
+                    && doc.diff_started_flush == flush_token
+                    && doc.diff_reading_meta.as_ref().is_none_or(|m| {
+                        m.status == entry_key.status
+                            && m.conflicted == entry_key.conflicted
+                            && m.base == entry_key.base
+                    });
+                let same_meta_in_flight = doc.diff_reading
+                    && entry_key.has_blobs()
+                    && doc.diff_reading_meta.as_ref() == Some(&entry_key);
+                if same_flush_in_flight || same_meta_in_flight {
+                    continue;
+                }
+                if refresh_active_diffs || doc.diff_reading {
+                    active_diff_keys.push((key.clone(), Some(entry_key)));
+                }
+            } else if refresh_active_diffs && !doc.diff_reading {
+                active_diff_keys.push((key.clone(), None));
+            }
+        }
+        for (key, meta) in active_diff_keys {
+            self.load_tab_diff_with(key, false, flush_token, meta, cx);
         }
     }
 
@@ -126,102 +190,198 @@ impl UnifiedViewer {
     /// directly from `Files` show the `[ ]` hunk indicator and support `[`/`]`
     /// without waiting for the user to visit Diff mode first.
     pub(super) fn load_code_hunks(&mut self, key: TabKey, cx: &mut Context<Self>) {
+        self.load_code_hunks_with(key, false, None, cx);
+    }
+
+    pub(super) fn load_code_hunks_with(
+        &mut self,
+        key: TabKey,
+        force: bool,
+        flush_token: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) {
         if key.is_outside() {
             return;
         }
         let Some(root) = self.root_path().map(PathBuf::from) else {
             return;
         };
+        let target_blobs = self.expected_hunk_blobs(&key);
+        if !force && let Some(doc) = self.docs.get(&key) {
+            if doc.mode != DocMode::Code {
+                return;
+            }
+            if doc.diff_reading && flush_token.is_some() && doc.diff_started_flush == flush_token {
+                return;
+            }
+            if doc.hunk_reading {
+                let same_flush = flush_token.is_some() && doc.hunk_started_flush == flush_token;
+                let same_blobs = target_blobs.is_none()
+                    || doc.hunk_reading_blobs.is_none()
+                    || doc.hunk_reading_blobs == target_blobs;
+                if same_flush || same_blobs {
+                    return;
+                }
+            } else if let Some(blobs) = target_blobs.as_ref()
+                && doc.hunk_blobs.as_ref() == Some(blobs)
+            {
+                return;
+            }
+        }
         self.next_hunk_read += 1;
         let seq = self.next_hunk_read;
+        let started_uncommitted_applied_seq = self.uncommitted_applied_seq;
         let requested_base = match self.docs.get_mut(&key) {
             Some(doc) if doc.mode == DocMode::Code => {
                 doc.hunk_read = seq;
+                doc.hunk_reading = true;
+                doc.hunk_reading_blobs = target_blobs;
+                doc.hunk_started_flush = flush_token;
+                if flush_token.is_some() {
+                    doc.hunk_last_flush = flush_token;
+                }
                 doc.expected_base(&key).map(str::to_owned)
             }
             _ => return,
         };
+        #[cfg(test)]
+        let hold_rx = self.hold_hunks.then(|| {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            self.held_hunks.push(tx);
+            rx
+        });
         let relative = key.path.clone();
         let proto_target = key.target.to_protocol();
         let req_base = requested_base.clone();
-        self.request(
-            cx,
-            move |client| {
-                let diff = client.changes_diff(
-                    &root,
-                    &proto_target,
-                    &relative,
-                    req_base.as_deref(),
-                    false,
-                )?;
-                let lines = match &diff.body {
-                    runner_core::protocol::changes::DiffBody::Text { hunks, .. } => {
-                        hunks.iter().map(|h| h.new_start.max(1)).collect::<Vec<_>>()
-                    }
-                    _ => Vec::new(),
-                };
-                Ok((lines, diff.old_blob_id, diff.new_blob_id))
-            },
-            move |this, result, cx| {
+        let client = self.client.clone();
+        let generation = self.generation;
+        let task = cx.background_spawn(async move {
+            let diff =
+                client.changes_diff(&root, &proto_target, &relative, req_base.as_deref(), false)?;
+            let lines = match &diff.body {
+                runner_core::protocol::changes::DiffBody::Text { hunks, .. } => {
+                    hunks.iter().map(|h| h.new_start.max(1)).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            };
+            Ok::<_, ClientError>((lines, diff.old_blob_id, diff.new_blob_id))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            #[cfg(test)]
+            if let Some(rx) = hold_rx {
+                let _ = rx.await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 let Some(doc) = this.docs.get_mut(&key) else {
                     return;
                 };
                 if doc.hunk_read != seq || requested_base.as_deref() != doc.expected_base(&key) {
                     return;
                 }
+                doc.hunk_reading = false;
+                doc.hunk_reading_blobs = None;
+                doc.hunk_started_flush = None;
                 if let Ok((lines, old_blob, new_blob)) = result {
+                    let returned_blobs = (old_blob, new_blob);
                     doc.hunk_lines = lines;
-                    doc.hunk_blobs = Some((old_blob, new_blob));
+                    doc.hunk_blobs = Some(returned_blobs.clone());
+                    let needs_reconcile = key.target == SelectedTarget::Uncommitted
+                        && doc.mode == DocMode::Code
+                        && this.uncommitted_applied_seq > started_uncommitted_applied_seq
+                        && this
+                            .uncommitted_files
+                            .as_ref()
+                            .and_then(|files| files.get(&key.path))
+                            .is_some_and(|entry| {
+                                (entry.old_blob_id.is_some() || entry.new_blob_id.is_some())
+                                    && (entry.old_blob_id != returned_blobs.0
+                                        || entry.new_blob_id != returned_blobs.1)
+                            });
                     cx.notify();
+                    if needs_reconcile {
+                        this.load_code_hunks_with(key, true, None, cx);
+                    }
                 }
-            },
-        );
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn load_tab_diff(&mut self, key: TabKey, cx: &mut Context<Self>) {
+        self.load_tab_diff_with(key, false, None, None, cx);
+    }
+
+    pub(super) fn load_tab_diff_with(
+        &mut self,
+        key: TabKey,
+        force: bool,
+        flush_token: Option<(u64, u64)>,
+        expected_meta: Option<DiffMetaKey>,
+        cx: &mut Context<Self>,
+    ) {
         if key.is_outside() {
             return;
         }
         let Some(root) = self.root_path().map(PathBuf::from) else {
             return;
         };
-        let default_has_head = self.root_has_head();
+        let meta = expected_meta.or_else(|| {
+            self.docs
+                .get(&key)
+                .and_then(|doc| doc.current_hint_meta_key(&key))
+        });
+        if !force
+            && let Some(doc) = self.docs.get(&key)
+            && doc.diff_reading
+        {
+            let same_flush = flush_token.is_some()
+                && doc.diff_started_flush == flush_token
+                && meta.as_ref().is_none_or(|ek| {
+                    doc.diff_reading_meta.as_ref().is_none_or(|m| {
+                        m.status == ek.status && m.conflicted == ek.conflicted && m.base == ek.base
+                    })
+                });
+            let same_meta = match (&doc.diff_reading_meta, &meta) {
+                (Some(in_flight), Some(wanted)) => in_flight == wanted,
+                (None, None) => true,
+                _ => false,
+            };
+            if same_flush || same_meta {
+                return;
+            }
+        }
         self.next_diff_read += 1;
         let seq = self.next_diff_read;
         let started_viewed_rev = self.viewed_revision;
-        let (requested_base, need_commits, hint_snapshot, viewed_stale, doc_has_head) =
-            match self.docs.get_mut(&key) {
-                Some(doc) => {
-                    doc.diff_read = seq;
-                    doc.diff_reading = true;
-                    let req_base = doc.expected_base(&key).map(str::to_owned);
-                    let keep_existing = matches!(
-                        &doc.diff,
-                        FileTabDiff::Loaded(loaded)
-                            if loaded.target == key.target
-                                && loaded.base == req_base
-                                && loaded.path == key.path
-                    );
-                    if !keep_existing {
-                        doc.diff = FileTabDiff::Loading;
-                    }
-                    let need_commits = matches!(key.target, SelectedTarget::Branch)
-                        && (!doc.branch_known || doc.resolved_base.is_none());
-                    let hint_snapshot = (
-                        doc.hint_old_blob_id.clone(),
-                        doc.hint_new_blob_id.clone(),
-                        doc.hint_viewed,
-                    );
-                    (
-                        req_base,
-                        need_commits,
-                        hint_snapshot,
-                        doc.viewed_stale,
-                        doc.has_head,
-                    )
+        let started_uncommitted_applied_seq = self.uncommitted_applied_seq;
+        let requested_base = match self.docs.get_mut(&key) {
+            Some(doc) => {
+                doc.diff_read = seq;
+                doc.diff_reading = true;
+                doc.diff_reading_meta = meta;
+                doc.diff_started_flush = flush_token;
+                if flush_token.is_some() {
+                    doc.diff_last_flush = flush_token;
                 }
-                None => return,
-            };
+                let req_base = doc.expected_base(&key).map(str::to_owned);
+                let keep_existing = matches!(
+                    &doc.diff,
+                    FileTabDiff::Loaded(loaded)
+                        if loaded.target == key.target
+                            && loaded.base == req_base
+                            && loaded.path == key.path
+                );
+                if !keep_existing {
+                    doc.diff = FileTabDiff::Loading;
+                }
+                req_base
+            }
+            None => return,
+        };
         #[cfg(test)]
         let hold_rx = self.hold_diffs.then(|| {
             let (tx, rx) = futures::channel::oneshot::channel();
@@ -243,46 +403,6 @@ impl UnifiedViewer {
                 req_base.as_deref(),
                 want_bytes,
             )?;
-            // Only query commits/files when rail metadata or fresh matching version hints are
-            // absent; normal Changes rail previews supply both and issue only `changes_diff`.
-            let (has_head, branch_update, resolved_base) = if need_commits {
-                let commits_opt = client.changes_commits(&root, req_base.as_deref()).ok();
-                (
-                    commits_opt
-                        .as_ref()
-                        .map_or(default_has_head || doc_has_head, |c| {
-                            c.head_commit.is_some()
-                        }),
-                    commits_opt.as_ref().map(|c| c.branch.clone()),
-                    commits_opt
-                        .as_ref()
-                        .and_then(|c| c.base.clone().or_else(|| c.auto_base.clone())),
-                )
-            } else {
-                (default_has_head || doc_has_head, None, None)
-            };
-            let hint_matches = !viewed_stale
-                && hint_snapshot.2.is_some()
-                && hint_snapshot.0 == diff.old_blob_id
-                && hint_snapshot.1 == diff.new_blob_id;
-            let viewed_state = if hint_matches {
-                hint_snapshot.2
-            } else {
-                client
-                    .changes_files(&root, &proto_target, req_base.as_deref())
-                    .ok()
-                    .and_then(|files| {
-                        files
-                            .files
-                            .into_iter()
-                            .find(|f| {
-                                f.path == diff.path
-                                    && f.old_blob_id == diff.old_blob_id
-                                    && f.new_blob_id == diff.new_blob_id
-                            })
-                            .map(|f| (f.viewed, f.changed_since_viewed))
-                    })
-            };
             let working_tree_missing = if target_is_uncommitted {
                 Some(diff.status == FileStatus::Deleted)
             } else if diff.status == FileStatus::Deleted {
@@ -294,15 +414,7 @@ impl UnifiedViewer {
                 None
             };
             let prepared = prepare_diff_body(&diff);
-            Ok((
-                diff,
-                prepared,
-                has_head,
-                branch_update,
-                resolved_base,
-                viewed_state,
-                working_tree_missing,
-            ))
+            Ok((diff, prepared, working_tree_missing))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -312,32 +424,30 @@ impl UnifiedViewer {
             }
             let _ = this.update(cx, |this, cx| {
                 if this.generation == generation {
-                    this.apply_tab_diff(key, seq, started_viewed_rev, requested_base, result, cx);
+                    this.apply_tab_diff(
+                        key,
+                        seq,
+                        started_viewed_rev,
+                        started_uncommitted_applied_seq,
+                        requested_base,
+                        result,
+                        cx,
+                    );
                 }
             });
         })
         .detach();
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn apply_tab_diff(
         &mut self,
         key: TabKey,
         seq: u64,
         started_viewed_rev: u64,
+        started_uncommitted_applied_seq: u64,
         requested_base: Option<String>,
-        result: Result<
-            (
-                ChangesDiff,
-                PreparedDiffBody,
-                bool,
-                Option<Option<String>>,
-                Option<String>,
-                Option<(bool, bool)>,
-                Option<bool>,
-            ),
-            ClientError,
-        >,
+        result: Result<(ChangesDiff, PreparedDiffBody, Option<bool>), ClientError>,
         cx: &mut Context<Self>,
     ) {
         let effective_mode = self.effective_diff_mode(cx);
@@ -349,25 +459,21 @@ impl UnifiedViewer {
             return;
         }
         doc.diff_reading = false;
+        doc.diff_reading_meta = None;
+        doc.diff_started_flush = None;
         let mut became_clean = false;
         let mut refresh_target_viewed = false;
+        let mut reconcile_meta: Option<DiffMetaKey> = None;
         match result {
-            Ok((
-                diff,
-                prepared,
-                has_head,
-                branch_update,
-                resolved_base,
-                viewed_state,
-                working_tree_missing,
-            )) => {
-                if let Some(branch_name) = branch_update {
-                    doc.branch_name = branch_name;
+            Ok((diff, prepared, working_tree_missing)) => {
+                if key.target == SelectedTarget::Branch {
+                    doc.branch_name = diff.branch.clone();
                     doc.branch_known = true;
+                    if diff.resolved_base.is_some() {
+                        doc.resolved_base = diff.resolved_base.clone();
+                    }
                 }
-                if resolved_base.is_some() {
-                    doc.resolved_base = resolved_base;
-                }
+                let has_head = diff.has_head;
                 doc.has_head = has_head;
                 if let Some(missing) = working_tree_missing {
                     doc.working_tree_missing = Some(missing);
@@ -375,36 +481,30 @@ impl UnifiedViewer {
                 // Bind viewed strictly to `(diff.old_blob_id, diff.new_blob_id)` and preserve
                 // any newer viewed toggle/event that landed while this diff was in flight.
                 let newer_event_viewed = doc.latest_viewed.as_ref().and_then(
-                    |(rev, old_blob, new_blob, viewed, changed_since)| {
+                    |(rev, old_blob, new_blob, viewed, changed_since, _)| {
                         (*rev > started_viewed_rev
                             && *old_blob == diff.old_blob_id
                             && *new_blob == diff.new_blob_id)
                             .then_some((*viewed, *changed_since))
                     },
                 );
-                let matching_hint_viewed = (!doc.viewed_stale
-                    && doc.hint_old_blob_id == diff.old_blob_id
-                    && doc.hint_new_blob_id == diff.new_blob_id)
-                    .then_some(doc.hint_viewed)
-                    .flatten();
-                // If a viewed mark changed on another blob pair of the same path — or cleared on
-                // the same pair (where an earlier tracked mark may still keep it amber) — while
+                // If a viewed mutation changed on another blob pair of the same path — or cleared
+                // on the same pair (where an earlier tracked mark may still keep it amber) — while
                 // this diff was in flight, refresh authoritative flags from daemon `changes_files`.
                 refresh_target_viewed = matches!(
                     key.target,
                     SelectedTarget::Uncommitted | SelectedTarget::Branch
                 ) && doc.latest_viewed.as_ref().is_some_and(
-                    |(rev, old_blob, new_blob, viewed, _)| {
-                        *rev > started_viewed_rev
+                    |(rev, old_blob, new_blob, viewed, _, from_mutation)| {
+                        *from_mutation
+                            && *rev > started_viewed_rev
                             && (!*viewed
                                 || *old_blob != diff.old_blob_id
                                 || *new_blob != diff.new_blob_id)
                     },
                 );
-                let (viewed, changed_since_viewed) = newer_event_viewed
-                    .or(viewed_state)
-                    .or(matching_hint_viewed)
-                    .unwrap_or((false, false));
+                let (viewed, changed_since_viewed) =
+                    newer_event_viewed.unwrap_or((diff.viewed, diff.changed_since_viewed));
                 doc.viewed_stale = false;
                 let file_label: SharedString = file_name(&diff.path).to_owned().into();
                 let grammar = super::highlight::grammar_for_path(&diff.path);
@@ -599,7 +699,7 @@ impl UnifiedViewer {
                 doc.hint_viewed = Some((viewed, changed_since_viewed));
                 doc.hint_old_blob_id = diff.old_blob_id.clone();
                 doc.hint_new_blob_id = diff.new_blob_id.clone();
-                doc.diff = FileTabDiff::Loaded(Box::new(LoadedFileDiff {
+                let loaded = LoadedFileDiff {
                     path: diff.path,
                     target: key.target.clone(),
                     base: requested_base,
@@ -614,7 +714,23 @@ impl UnifiedViewer {
                     changed_since_viewed,
                     hunks: hunks_copy,
                     kind,
-                }));
+                };
+                let loaded_key = DiffMetaKey::from_loaded(&loaded);
+                let is_diff_mode = doc.mode == DocMode::Diff;
+                doc.diff = FileTabDiff::Loaded(Box::new(loaded));
+                if key.target == SelectedTarget::Uncommitted
+                    && is_diff_mode
+                    && self.uncommitted_applied_seq > started_uncommitted_applied_seq
+                    && let Some(entry) = self
+                        .uncommitted_files
+                        .as_ref()
+                        .and_then(|files| files.get(&key.path))
+                {
+                    let entry_key = DiffMetaKey::from_entry(&key.target, None, entry);
+                    if entry_key.has_blobs() && entry_key != loaded_key {
+                        reconcile_meta = Some(entry_key);
+                    }
+                }
             }
             Err(error) => {
                 doc.diff.drop_image_textures(None, cx);
@@ -652,6 +768,8 @@ impl UnifiedViewer {
             }
             self.clear_uncommitted_path(&key.path);
             self.refresh_uncommitted_paths(false, cx);
+        } else if let Some(entry_key) = reconcile_meta {
+            self.load_tab_diff_with(key, true, None, Some(entry_key), cx);
         } else if refresh_target_viewed {
             match key.target {
                 SelectedTarget::Uncommitted => self.refresh_uncommitted_paths(false, cx),

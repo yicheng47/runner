@@ -37,6 +37,7 @@ struct Host {
     tree_fits: bool,
     maximized: bool,
     maximize_requests: usize,
+    show_files: bool,
 }
 
 impl Render for Host {
@@ -66,19 +67,33 @@ impl Render for Host {
                             cx.notify();
                         });
                     });
-                if !self.maximized {
-                    let _ = self
-                        .panel
-                        .show_changes_with(context, widened, Some(owner), cx);
+                if self.show_files {
+                    if !self.maximized {
+                        let _ = self.panel.show_with(context, widened, Some(owner), cx);
+                    }
+                    Some(self.panel.show_with_maximize(
+                        context,
+                        widened,
+                        Some(owner),
+                        self.maximized,
+                        Some(on_request_maximize),
+                        cx,
+                    ))
+                } else {
+                    if !self.maximized {
+                        let _ = self
+                            .panel
+                            .show_changes_with(context, widened, Some(owner), cx);
+                    }
+                    Some(self.panel.show_changes_with_maximize(
+                        context,
+                        widened,
+                        Some(owner),
+                        self.maximized,
+                        Some(on_request_maximize),
+                        cx,
+                    ))
                 }
-                Some(self.panel.show_changes_with_maximize(
-                    context,
-                    widened,
-                    Some(owner),
-                    self.maximized,
-                    Some(on_request_maximize),
-                    cx,
-                ))
             }
             None => {
                 self.panel.hide(cx);
@@ -237,6 +252,7 @@ fn harness(context: Option<PanelContext>) -> Harness {
         tree_fits: true,
         maximized: false,
         maximize_requests: 0,
+        show_files: false,
     });
     let visual = VisualTestContext::from_window(host.into(), &cx);
     visual.simulate_resize(size(px(760.), px(900.)));
@@ -409,6 +425,16 @@ impl Harness {
         self.host
             .update(&mut self.visual, |host, _, cx| {
                 host.context = context;
+                cx.notify();
+            })
+            .unwrap();
+        self.settle();
+    }
+
+    fn set_show_files(&mut self, show_files: bool) {
+        self.host
+            .update(&mut self.visual, |host, _, cx| {
+                host.show_files = show_files;
                 cx.notify();
             })
             .unwrap();
@@ -902,6 +928,8 @@ fn viewed_marks_toggle_at_end_of_diff_sync_across_clients_and_turn_amber_on_edit
                     paths: vec!["tracked.rs".into()],
                     folders: vec!["".into()],
                     root_missing: false,
+                    watch_id: 0,
+                    flush_seq: None,
                 },
             ),
             cx,
@@ -1676,6 +1704,8 @@ fn removing_multiple_changed_files_advances_selection_to_surviving_neighbor() {
                     paths: vec!["binary.bin".into(), "long.txt".into()],
                     folders: vec!["".into()],
                     root_missing: false,
+                    watch_id: 0,
+                    flush_seq: None,
                 },
             ),
             cx,
@@ -4144,6 +4174,11 @@ fn prepare_diff_body_detects_text_classified_raster_preserves_lfs_and_rejects_ov
         new_blob_id: Some("222".into()),
         mode_change: None,
         conflicted: false,
+        viewed: false,
+        changed_since_viewed: false,
+        has_head: true,
+        branch: None,
+        resolved_base: None,
         body: DiffBody::Text {
             old: TerminalBytes(old),
             new: TerminalBytes(new),
@@ -4235,4 +4270,1305 @@ fn prepare_diff_body_detects_text_classified_raster_preserves_lfs_and_rejects_ov
         }
         _ => panic!("expected PreparedDiffBody::Svg with TooManyPixels side"),
     }
+}
+
+#[test]
+fn opening_changes_sequences_one_snapshot_across_held_watch_hide_show_resync_and_wsl_wake() {
+    use crate::surfaces::files::tree::PreparedStatus;
+    use crate::surfaces::files::FilesEvent;
+    use runner_core::protocol::files::GitStatus;
+
+    let mut h = harness(None);
+    std::fs::write(h.worktree.join("dirty.txt"), "dirty\n").unwrap();
+    let worktree = h.worktree.clone();
+
+    // 1. Open Changes fresh: exactly one opening snapshot runs, and initial: true status
+    //    from the watcher must NOT launch a second opening snapshot.
+    let ctx = mission_ctx("on-worktree");
+    h.show(Some(ctx.clone()));
+    wait_watcher_ready(&mut h, &worktree);
+    h.wait("opening snapshot loaded after watch ready", |h| {
+        h.has("CHANGES_ROW dirty.txt") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    assert_eq!(
+        h.read(|v| v.snapshot_launches()),
+        1,
+        "opening Changes must launch exactly one snapshot"
+    );
+
+    let view = h.view();
+    let launches_counter = view.read_with(&h.visual, |v, _| v.snapshot_launches_counter());
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 1,
+                flush_seq: None,
+                initial: true,
+            },
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(
+        h.read(|v| v.snapshot_launches()),
+        1,
+        "initial: true files/status must be ignored once opening_snapshot_started is set"
+    );
+
+    // 2. Hide -> hold `prepare_watch` -> show: prove the re-shown opening snapshot waits until
+    //    `files_watch` finishes (0 launches while `prepare_watch` is held, then +1 on release).
+    h.show(None);
+    assert!(
+        !view.read_with(&h.visual, |v, _| v.opening_snapshot_started()),
+        "unwatch on hide must clear opening_snapshot_started"
+    );
+    let (entered, release) = h.store.read_with(&h.visual, |store, _| {
+        store.test_core.files.hold_next_watch()
+    });
+    let counter_on_gate = std::sync::Arc::clone(&launches_counter);
+    let gate_thread = std::thread::spawn(move || {
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("prepare_watch entered");
+        let during_watch = counter_on_gate.load(std::sync::atomic::Ordering::SeqCst);
+        release.send(()).unwrap();
+        during_watch
+    });
+    h.show(Some(ctx));
+    let launches_while_held = gate_thread.join().unwrap();
+    assert_eq!(
+        launches_while_held, 1,
+        "opening snapshot must not launch before files_watch completes"
+    );
+    h.wait("re-shown snapshot completes", |h| {
+        h.read(|v| v.snapshot_launches() == 2 && v.in_flight_snapshot_seq().is_none())
+    });
+
+    // 3. `Resync { rewatch: true }` resets opening_snapshot_started and sequences exactly one snapshot.
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(FilesEvent::Resync { rewatch: true }, cx);
+    });
+    h.wait("resync rewatch snapshot completes", |h| {
+        h.read(|v| v.snapshot_launches() == 3 && v.in_flight_snapshot_seq().is_none())
+    });
+
+    // 4. `WslStopped -> Root` same-path wake: initial: true status still wakes Body::WslStopped
+    //    and sequences exactly one opening snapshot when resolving back to Body::Root.
+    view.update(&mut h.visual, |v, cx| {
+        v.body = super::Body::WslStopped {
+            path: worktree.clone(),
+            distro: "Ubuntu".into(),
+            waking: false,
+            error: None,
+        };
+        v.watched = Some(worktree.clone());
+        v.watched_wsl_stopped = true;
+        v.on_files_event(
+            &FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 2,
+                flush_seq: None,
+                initial: true,
+            },
+            cx,
+        );
+    });
+    h.wait(
+        "WslStopped -> Root same-path wake loads one snapshot",
+        |h| {
+            view.read_with(&h.visual, |v, _| matches!(v.body, super::Body::Root(_)))
+                && h.read(|v| v.snapshot_launches() == 4 && v.in_flight_snapshot_seq().is_none())
+        },
+    );
+
+    // 5. Fallback when `files_watch` setup fails: hiding and re-showing with an injected
+    //    `prepare_watch` failure still runs the opening snapshot cleanly once watch_chain finishes.
+    h.show(None);
+    h.store.read_with(&h.visual, |store, _| {
+        store.test_core.files.fail_next_watch()
+    });
+    h.show(Some(mission_ctx("on-worktree")));
+    h.wait(
+        "opening snapshot falls back cleanly when files_watch fails",
+        |h| {
+            h.has("CHANGES_ROW dirty.txt")
+                && h.read(|v| v.snapshot_launches() == 5 && v.in_flight_snapshot_seq().is_none())
+        },
+    );
+}
+
+#[test]
+fn single_flight_safety_and_burst_coalescing_cover_resolve_hide_base_switch_target_and_bursts() {
+    use crate::surfaces::files::tree::PreparedStatus;
+    use crate::surfaces::files::FilesEvent;
+    use runner_core::protocol::files::{FilesChanged, GitStatus};
+
+    let mut h = harness(None);
+    let worktree = h.worktree.clone();
+    std::fs::write(worktree.join("tracked.txt"), "v1\n").unwrap();
+    git(&worktree, &["branch", "feat/base-a"]);
+    git(&worktree, &["branch", "feat/base-b", "HEAD~1"]);
+    let tip_short = String::from_utf8(
+        Command::new("git")
+            .current_dir(&worktree)
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    h.show(Some(mission_ctx("on-worktree")));
+    wait_watcher_ready(&mut h, &worktree);
+    h.wait("initial snapshot ready", |h| {
+        h.has("CHANGES_ROW tracked.txt") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    let view = h.view();
+
+    // (a) Same-root `resolve()` while a snapshot is held clears `in_flight_snapshot_seq`
+    //     so future snapshots never stick.
+    view.update(&mut h.visual, |v, cx| {
+        v.set_hold_snapshots(true);
+        v.load_snapshot(cx);
+    });
+    h.wait("snapshot held for resolve test", |h| {
+        h.read(|v| v.held_snapshots_len() == 1 && v.in_flight_snapshot_seq().is_some())
+    });
+    view.update(&mut h.visual, |v, cx| v.resolve(cx));
+    h.wait("same-root resolve queues fresh snapshot", |h| {
+        h.read(|v| v.held_snapshots_len() == 2)
+    });
+    view.update(&mut h.visual, |v, _| {
+        v.set_hold_snapshots(false);
+        v.release_held_snapshots();
+    });
+    h.wait("after resolve release in_flight clears", |h| {
+        h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+
+    // (b) `hide -> show` while a snapshot is held with a queued pending preview replacement
+    //     discards the pending refresh and leaves no stuck flight.
+    h.click("CHANGES_ROW tracked.txt");
+    h.wait("preview opened", |h| h.has("CHANGES_DIFF_COLUMN"));
+    view.update(&mut h.visual, |v, cx| {
+        v.set_hold_snapshots(true);
+        v.load_snapshot(cx);
+        // Queue a pending snapshot with allow_preview_replace = true.
+        v.load_snapshot(cx);
+    });
+    h.wait("snapshot held before hide", |h| {
+        h.read(|v| v.held_snapshots_len() == 1)
+    });
+    h.show(None);
+    assert_eq!(
+        view.read_with(&h.visual, |v, _| v.in_flight_snapshot_seq()),
+        None,
+        "hide must clear in_flight_snapshot_seq"
+    );
+    view.update(&mut h.visual, |v, _| {
+        v.set_hold_snapshots(false);
+        v.release_held_snapshots();
+    });
+    h.show(Some(mission_ctx("on-worktree")));
+    h.wait("re-shown cleanly after discarded pending snapshot", |h| {
+        h.read(|v| v.in_flight_snapshot_seq().is_none()) && h.has("CHANGES_ROW tracked.txt")
+    });
+
+    // (c) Missing-base-A snapshot held while user selects valid base B via `pick_base`,
+    //     then release A first: stale missing-base-A must NEVER clear B from settings or UI.
+    h.store.update(&mut h.visual, |store, cx| {
+        store.update_settings(
+            |s| s.set_changes_base(&worktree, Some("feat/x"), Some("refs/heads/feat/base-a")),
+            false,
+            cx,
+        );
+    });
+    git(&worktree, &["branch", "-D", "feat/base-a"]);
+    view.update(&mut h.visual, |v, cx| {
+        v.set_hold_snapshots(true);
+        v.load_snapshot(cx);
+    });
+    h.wait("missing-base-A snapshot held", |h| {
+        h.read(|v| v.held_snapshots_len() == 1)
+    });
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.pick_base(Some("refs/heads/feat/base-b".into()), window, cx);
+            });
+        })
+        .unwrap();
+    h.settle();
+    // Release A first -> stale A is ignored and immediately launches queued B!
+    view.update(&mut h.visual, |v, _| {
+        assert!(v.release_one_held_snapshot());
+    });
+    h.wait("base B snapshot launched after stale A dropped", |h| {
+        h.read(|v| v.held_snapshots_len() == 1)
+    });
+    assert_eq!(
+        h.store.read_with(&h.visual, |store, _| {
+            store
+                .settings
+                .changes_base(&worktree, Some("feat/x"))
+                .map(str::to_owned)
+        }),
+        Some("refs/heads/feat/base-b".into()),
+        "stale missing-base-A must not clear newly picked base B from settings"
+    );
+    view.update(&mut h.visual, |v, _| {
+        v.set_hold_snapshots(false);
+        v.release_held_snapshots();
+    });
+    h.wait("base B displayed with no missing-base notice", |h| {
+        h.has("CHANGES_BASE_CHIP feat/base-b")
+            && !h.has("CHANGES_MISSING_BASE_NOTICE")
+            && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+
+    // (d) `pick_base` + target switch (`files_seq < prev_files_seq`) preserves target
+    //     selection AND reconciles inactive fetched lists in UnifiedViewer on early return.
+    h.click("CHANGES_ROW tracked.txt");
+    h.wait("tracked.txt diff opened", |h| h.has("CHANGES_DIFF_COLUMN"));
+    let viewer = view.read_with(&h.visual, |v, _| v.viewer());
+    // Pin tracked.txt so it stays open while switching to tip commit target.
+    // Drop all real OS watches held by client 0 before Part (d)/(e) so synthetic bursts never race FSEvents.
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    viewer.update(&mut h.visual, |v, cx| v.pin_tab(0, cx));
+    std::fs::write(worktree.join("extra_uncommitted.txt"), "extra\n").unwrap();
+    view.update(&mut h.visual, |v, _| v.set_hold_snapshots(true));
+    h.host
+        .update(&mut h.visual, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.pick_base(None, window, cx);
+            });
+        })
+        .unwrap();
+    h.wait("base Auto snapshot held", |h| {
+        h.read(|v| v.held_snapshots_len() == 1)
+    });
+    h.click(format!("CHANGES_COMMIT {tip_short}"));
+    h.wait("tip commit selected before snapshot release", |h| {
+        h.has("CHANGES_ROW src/sub/added.rs")
+    });
+    view.update(&mut h.visual, |v, _| {
+        v.set_hold_snapshots(false);
+        v.release_held_snapshots();
+    });
+    h.wait(
+        "early return preserves commit target and reconciles inactive uncommitted",
+        |h| {
+            h.has("CHANGES_ROW src/sub/added.rs")
+                && viewer.read_with(&h.visual, |v, _| {
+                    v.has_uncommitted_diff("extra_uncommitted.txt") == Some(true)
+                })
+                && h.read(|v| v.in_flight_snapshot_seq().is_none())
+        },
+    );
+
+    // (e) Rapid burst of 5 distinct events coalesces into at most 1 active + 1 pending snapshot.
+    let launches_before = h.read(|v| v.snapshot_launches());
+    view.update(&mut h.visual, |v, cx| {
+        v.set_hold_snapshots(true);
+        for seq in 10..=14u64 {
+            v.on_files_event(
+                &FilesEvent::Changed(FilesChanged {
+                    root: worktree.clone(),
+                    folders: vec![String::new()],
+                    paths: vec!["tracked.txt".into()],
+                    root_missing: false,
+                    watch_id: 55,
+                    flush_seq: Some(seq),
+                }),
+                cx,
+            );
+            v.on_files_event(
+                &FilesEvent::Status {
+                    root: worktree.clone(),
+                    status: PreparedStatus::new(GitStatus::default()),
+                    watch_id: 55,
+                    flush_seq: Some(seq),
+                    initial: false,
+                },
+                cx,
+            );
+        }
+    });
+    h.wait("burst holds only 1 active snapshot", |h| {
+        h.read(|v| v.held_snapshots_len() == 1)
+    });
+    assert_eq!(
+        h.read(|v| v.snapshot_launches()),
+        launches_before + 1,
+        "burst must launch only 1 active snapshot while in flight"
+    );
+    view.update(&mut h.visual, |v, _| {
+        assert!(v.release_one_held_snapshot());
+    });
+    h.wait("burst launches 1 coalesced follow-up snapshot", |h| {
+        h.read(|v| v.held_snapshots_len() == 1)
+    });
+    assert_eq!(
+        h.read(|v| v.snapshot_launches()),
+        launches_before + 2,
+        "5 rapid paired events must coalesce into 1 active + 1 pending (2 total)"
+    );
+    view.update(&mut h.visual, |v, _| {
+        v.set_hold_snapshots(false);
+        v.release_held_snapshots();
+    });
+    h.wait("coalesced follow-up completes", |h| {
+        h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+}
+
+#[test]
+fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metadata_resync_and_uncorrelated(
+) {
+    use crate::surfaces::files::tree::PreparedStatus;
+    use crate::surfaces::files::FilesEvent;
+    use runner_core::protocol::files::{FilesChanged, GitStatus};
+
+    let mut h = harness(None);
+    let worktree = h.worktree.clone();
+    std::fs::write(worktree.join("src/lib.rs"), "fn v1() {}\n").unwrap();
+
+    h.show(Some(mission_ctx("on-worktree")));
+    wait_watcher_ready(&mut h, &worktree);
+    h.wait("src/lib.rs listed", |h| {
+        h.has("CHANGES_ROW src/lib.rs") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    h.click("CHANGES_ROW src/lib.rs");
+    h.wait("src/lib.rs diff loaded", |h| {
+        h.has("CHANGES_DIFF_COLUMN") && !h.read(|v| v.is_diff_loading())
+    });
+
+    let view = h.view();
+    let viewer = view.read_with(&h.visual, |v, _| v.viewer());
+
+    // Stop all real OS watches held by client 0 before injecting synthetic correlated events.
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+
+    // 1. Order A: Changed(77, Some(1)) -> delayed Status(77, Some(1)): 1 snapshot + 1 diff read.
+    let snap_before = h.read(|v| v.snapshot_launches());
+    let diff_before = viewer.read_with(&h.visual, |v, _| v.diff_read_launches());
+    let old_blob = h.read(|v| v.loaded_diff_new_blob());
+    std::fs::write(worktree.join("src/lib.rs"), "fn v2_changed_first() {}\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: worktree.clone(),
+                folders: vec!["src".into()],
+                paths: vec!["src/lib.rs".into()],
+                root_missing: false,
+                watch_id: 77,
+                flush_seq: Some(1),
+            }),
+            cx,
+        );
+    });
+    h.wait("Changed -> Status: first event settles", |h| {
+        h.read(|v| v.in_flight_snapshot_seq().is_none() && v.loaded_diff_new_blob() != old_blob)
+            && !h.read(|v| v.is_diff_loading())
+    });
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 77,
+                flush_seq: Some(1),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(h.read(|v| v.snapshot_launches()), snap_before + 1);
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()),
+        diff_before + 1
+    );
+
+    // 2. Order B: Status(77, Some(2)) -> delayed Changed(77, Some(2)): 1 snapshot + 1 diff read.
+    let snap_before = h.read(|v| v.snapshot_launches());
+    let diff_before = viewer.read_with(&h.visual, |v, _| v.diff_read_launches());
+    let prev_blob = h.read(|v| v.loaded_diff_new_blob());
+    std::fs::write(worktree.join("src/lib.rs"), "fn v3_status_first() {}\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 77,
+                flush_seq: Some(2),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("Status -> Changed: status snapshot & diff settle", |h| {
+        h.read(|v| v.in_flight_snapshot_seq().is_none() && v.loaded_diff_new_blob() != prev_blob)
+            && !h.read(|v| v.is_diff_loading())
+    });
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: worktree.clone(),
+                folders: vec!["src".into()],
+                paths: vec!["src/lib.rs".into()],
+                root_missing: false,
+                watch_id: 77,
+                flush_seq: Some(2),
+            }),
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(h.read(|v| v.snapshot_launches()), snap_before + 1);
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()),
+        diff_before + 1
+    );
+
+    // 3. Metadata-only Status (watch_id: 77, flush_seq: None) ALWAYS refreshes.
+    let snap_before = h.read(|v| v.snapshot_launches());
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 77,
+                flush_seq: None,
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("metadata-only status refreshes", |h| {
+        h.read(|v| v.snapshot_launches() == snap_before + 1 && v.in_flight_snapshot_seq().is_none())
+    });
+
+    // 4. Uncorrelated synthetic events (watch_id: 0) never coalesce away.
+    let snap_before = h.read(|v| v.snapshot_launches());
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: worktree.clone(),
+                folders: vec![String::new()],
+                paths: vec!["src/lib.rs".into()],
+                root_missing: false,
+                watch_id: 0,
+                flush_seq: Some(99),
+            }),
+            cx,
+        );
+    });
+    h.wait("synthetic Changed refreshes", |h| {
+        h.read(|v| v.snapshot_launches() == snap_before + 1 && v.in_flight_snapshot_seq().is_none())
+    });
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 0,
+                flush_seq: Some(99),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("synthetic Status also refreshes", |h| {
+        h.read(|v| v.snapshot_launches() == snap_before + 2 && v.in_flight_snapshot_seq().is_none())
+    });
+
+    // 5. `Resync { rewatch: true }` resets last_flush_token so reused (77, Some(2)) refreshes.
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(FilesEvent::Resync { rewatch: true }, cx);
+    });
+    h.wait("resync completes", |h| {
+        h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    let snap_before = h.read(|v| v.snapshot_launches());
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 77,
+                flush_seq: Some(2),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("reused flush token after Resync triggers refresh", |h| {
+        h.read(|v| v.snapshot_launches() == snap_before + 1 && v.in_flight_snapshot_seq().is_none())
+    });
+}
+
+#[test]
+fn staging_open_untracked_preview_and_later_crlf_edit_supersede_in_flight_diff_reads() {
+    use crate::surfaces::files::tree::PreparedStatus;
+    use crate::surfaces::files::FilesEvent;
+    use runner_core::protocol::files::{FilesChanged, GitStatus};
+
+    // Part A: Staging an open untracked file (`Untracked -> Added` with identical `(None, same SHA)`)
+    // while an `Untracked` preview read is held in flight invalidates the stale `Untracked` read
+    // so stale `U` can never overwrite `A`.
+    let mut h = harness(None);
+    let worktree = h.worktree.clone();
+    std::fs::write(worktree.join("brand_new.rs"), "pub fn fresh() {}\n").unwrap();
+
+    h.show(Some(mission_ctx("on-worktree")));
+    wait_watcher_ready(&mut h, &worktree);
+    h.wait("untracked file listed", |h| {
+        h.has("CHANGES_ROW brand_new.rs") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    h.click("CHANGES_ROW brand_new.rs");
+    let view = h.view();
+    let viewer = view.read_with(&h.visual, |v, _| v.viewer());
+    h.wait("untracked preview loaded", |h| {
+        viewer.read_with(&h.visual, |v, _| v.loaded_diff_status()) == Some(FileStatus::Untracked)
+    });
+
+    // Hold diffs and launch a reload while still Untracked (read #1 holds Untracked).
+    // Stop all real OS watches held by client 0 so synthetic test events have deterministic counts.
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    viewer.update(&mut h.visual, |v, _| v.set_hold_diffs(true));
+    view.update(&mut h.visual, |v, cx| {
+        v.reload_diff_for_test("brand_new.rs", cx);
+    });
+    h.wait("Untracked diff read #1 held", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_diffs_len() == 1)
+    });
+
+    // Stage the file -> authoritative list now reports FileStatus::Added with identical (None, SHA).
+    git(&worktree, &["add", "brand_new.rs"]);
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 81,
+                flush_seq: None,
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("Added list supersedes held Untracked diff read", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_diffs_len() == 2)
+    });
+
+    // Release read #2 (Added) FIRST, confirm Added applied, THEN release stale read #1
+    // (Untracked): proves stale U cannot overwrite already-applied A.
+    viewer.update(&mut h.visual, |v, _| {
+        assert!(v.release_last_held_diff());
+    });
+    h.wait("newer Added diff applied first", |h| {
+        viewer.read_with(&h.visual, |v, _| v.loaded_diff_status()) == Some(FileStatus::Added)
+            && !h.read(|v| v.is_diff_loading())
+    });
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_diffs(false);
+        assert!(v.release_one_held_diff());
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.loaded_diff_status()),
+        Some(FileStatus::Added),
+        "stale Untracked read arriving after Added must not overwrite Added"
+    );
+
+    // Part B: Genuinely later CRLF-only edit on an open diff supersedes an older in-flight read
+    // even when filtered blob IDs stay identical.
+    git(&worktree, &["config", "core.autocrlf", "true"]);
+    std::fs::write(worktree.join("crlf.txt"), b"one\ntwo\n").unwrap();
+    git(&worktree, &["add", "crlf.txt"]);
+    git(&worktree, &["commit", "-q", "-m", "add crlf fixture"]);
+    std::fs::write(worktree.join("crlf.txt"), b"one\nchanged\n").unwrap();
+    view.update(&mut h.visual, |v, cx| v.load_snapshot(cx));
+    h.wait("crlf.txt listed", |h| {
+        h.has("CHANGES_ROW crlf.txt") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    h.click("CHANGES_ROW crlf.txt");
+    h.wait("crlf.txt initial diff loaded", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            v.loaded_diff_meta()
+                .is_some_and(|(_, _, path, _, _)| path == "crlf.txt")
+        }) && !h.read(|v| v.is_diff_loading())
+    });
+
+    // Hold diffs, emit edit #1 (LF), then save CRLF-only edit #2 (identical filtered blob) with new flush token.
+    viewer.update(&mut h.visual, |v, _| v.set_hold_diffs(true));
+    std::fs::write(worktree.join("crlf.txt"), b"one\nchanged_v2\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: worktree.clone(),
+                folders: vec![String::new()],
+                paths: vec!["crlf.txt".into()],
+                root_missing: false,
+                watch_id: 88,
+                flush_seq: Some(1),
+            }),
+            cx,
+        );
+    });
+    h.wait("LF edit #1 diff read held", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_diffs_len() == 1)
+    });
+
+    std::fs::write(worktree.join("crlf.txt"), b"one\r\nchanged_v2\r\n").unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: worktree.clone(),
+                folders: vec![String::new()],
+                paths: vec!["crlf.txt".into()],
+                root_missing: false,
+                watch_id: 88,
+                flush_seq: Some(2),
+            }),
+            cx,
+        );
+    });
+    h.wait("later CRLF-only edit #2 supersedes held read #1", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_diffs_len() == 2)
+    });
+
+    // Release read #2 (newer CRLF) FIRST, confirm CRLF applied, THEN release stale read #1
+    // (older LF): proves stale LF read cannot overwrite CRLF-only edit #2.
+    viewer.update(&mut h.visual, |v, _| {
+        assert!(v.release_last_held_diff());
+    });
+    h.wait("CRLF-only superseding diff applies first", |h| {
+        !h.read(|v| v.is_diff_loading())
+            && h.read(|v| v.unified_diff_view()).is_some_and(|u| {
+                u.read_with(&h.visual, |u, _| {
+                    u.new_document_text().contains("changed_v2\r\n")
+                })
+            })
+    });
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_diffs(false);
+        assert!(v.release_one_held_diff());
+    });
+    h.settle();
+    assert!(
+        h.read(|v| v.unified_diff_view()).is_some_and(|u| {
+            u.read_with(&h.visual, |u, _| {
+                u.new_document_text().contains("changed_v2\r\n")
+            })
+        }),
+        "stale LF read arriving after CRLF-only edit must not overwrite CRLF text"
+    );
+}
+
+#[test]
+fn changes_to_files_handoff_catches_up_interrupted_snapshot_when_status_already_matches() {
+    use crate::surfaces::files::tree::PreparedStatus;
+    use crate::surfaces::files::FilesEvent;
+    use runner_core::protocol::files::{GitStatus, StatusEntry};
+
+    let mut h = harness(None);
+    let worktree = h.worktree.clone();
+    h.show(Some(mission_ctx("on-worktree")));
+    wait_watcher_ready(&mut h, &worktree);
+    h.wait("Changes opening snapshot ready", |h| {
+        h.has("CHANGES_ROW src/lib.rs") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+
+    let view = h.view();
+    let viewer = view.read_with(&h.visual, |v, _| v.viewer());
+
+    // Open clean src/sub/util.rs in Code mode while Changes is active.
+    viewer.update(&mut h.visual, |v, cx| {
+        v.open_pinned_file("src/sub/util.rs".into(), None, cx);
+    });
+    h.wait(
+        "src/sub/util.rs open in Code mode without uncommitted diff",
+        |h| {
+            h.has("FILE_CODE")
+                && viewer.read_with(&h.visual, |v, _| {
+                    v.has_uncommitted_diff("src/sub/util.rs") == Some(false)
+                })
+        },
+    );
+
+    // Drop real watches so we can precisely stage an in-flight Changes snapshot alongside an
+    // already-updated UnifiedViewer status.
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    std::fs::write(
+        worktree.join("src/sub/util.rs"),
+        "pub fn util() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let mod_status = GitStatus::new(
+        vec![StatusEntry {
+            path: "src/sub/util.rs".into(),
+            status: FileStatus::Modified,
+        }],
+        Vec::new(),
+    );
+    view.update(&mut h.visual, |v, cx| {
+        v.set_hold_snapshots(true);
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(mod_status.clone()),
+                watch_id: 90,
+                flush_seq: None,
+                initial: false,
+            },
+            cx,
+        );
+    });
+    viewer.update(&mut h.visual, |v, cx| {
+        v.on_files_event(
+            &FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(mod_status),
+                watch_id: 90,
+                flush_seq: None,
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait(
+        "Changes snapshot held while viewer status already updated",
+        |h| {
+            h.read(|v| v.held_snapshots_len() == 1)
+                && viewer.read_with(&h.visual, |v, _| {
+                    v.has_uncommitted_diff("src/sub/util.rs") == Some(false)
+                })
+        },
+    );
+
+    // Switch Changes -> Files while Changes's snapshot is still held:
+    // ChangesView cancels its snapshot and marks `changes_refresh_interrupted`; even though
+    // FilesView's baseline status matches `viewer.status`, UnifiedViewer catches up
+    // `uncommitted_files` so src/sub/util.rs gets its Diff toggle and Code hunks.
+    h.set_show_files(true);
+    h.wait(
+        "Files handoff catches up interrupted Changes uncommitted refresh",
+        |h| {
+            viewer.read_with(&h.visual, |v, _| {
+                v.has_uncommitted_diff("src/sub/util.rs") == Some(true)
+                    && !v.active_hunk_lines().is_empty()
+            }) && h.has("VIEWER_MODE_SWITCH")
+        },
+    );
+
+    view.update(&mut h.visual, |v, _| {
+        v.set_hold_snapshots(false);
+        v.release_held_snapshots();
+    });
+}
+
+#[test]
+fn branch_diff_reverted_before_held_read_completes_keeps_loaded_version_and_changes_code_tab_dedups(
+) {
+    use crate::surfaces::files::tree::PreparedStatus;
+    use crate::surfaces::files::FilesEvent;
+    use runner_core::protocol::files::{FilesChanged, GitStatus};
+
+    let mut h = harness(None);
+    let worktree = h.worktree.clone();
+    h.show(Some(mission_ctx("on-worktree")));
+    wait_watcher_ready(&mut h, &worktree);
+    h.wait("Branch target ready", |h| {
+        h.has("CHANGES_ROW src/lib.rs") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+
+    let view = h.view();
+    let viewer = view.read_with(&h.visual, |v, _| v.viewer());
+    h.click("CHANGES_ROW src/lib.rs");
+    h.wait("Branch version A diff loaded", |h| {
+        h.has("CHANGES_DIFF_COLUMN")
+            && !h.read(|v| v.is_diff_loading())
+            && h.read(|v| v.loaded_diff_new_blob().is_some())
+    });
+    let blob_a = h.read(|v| v.loaded_diff_new_blob()).expect("blob A");
+    let head_a = String::from_utf8(
+        Command::new("git")
+            .current_dir(&worktree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    // Part A: Branch diff A -> B (held in flight while Loaded(A) stays displayed) -> A:
+    // the second snapshot matches Loaded(A) and must invalidate the held B read so releasing B
+    // cannot overwrite Loaded(A).
+    viewer.update(&mut h.visual, |v, _| v.set_hold_diffs(true));
+    std::fs::write(worktree.join("src/lib.rs"), "fn version_b() {}\n").unwrap();
+    git(&worktree, &["commit", "-q", "-am", "version B"]);
+    view.update(&mut h.visual, |v, cx| v.load_snapshot(cx));
+    h.wait("version B Branch diff read held", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_diffs_len() == 1)
+            && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    // Reset HEAD back to version A and refresh snapshot.
+    git(&worktree, &["reset", "--hard", "-q", &head_a]);
+    view.update(&mut h.visual, |v, cx| v.load_snapshot(cx));
+    h.wait("reverted version A snapshot settles", |h| {
+        h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    // Release held B diff: must be discarded by invalidated `diff_read` sequence.
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_diffs(false);
+        assert_eq!(v.release_held_diffs(), 1);
+    });
+    h.settle();
+    assert_eq!(
+        h.read(|v| v.loaded_diff_new_blob()),
+        Some(blob_a),
+        "reverted Branch diff must keep Loaded(A) and drop superseded held B read"
+    );
+    assert!(!h.read(|v| v.is_diff_loading()));
+
+    // Part B: Changes rail Code tab that previously visited Diff (`doc.mode == Code`,
+    // `doc.diff == Loaded`) executes at most 1 total diff/hunk read in both paired orders.
+    std::fs::write(worktree.join("src/lib.rs"), "fn v1_uncomm() {}\n").unwrap();
+    view.update(&mut h.visual, |v, cx| v.load_snapshot(cx));
+    h.wait("Uncommitted target available", |h| {
+        h.has("CHANGES_COMMIT_UNCOMMITTED") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    h.click("CHANGES_COMMIT_UNCOMMITTED");
+    h.wait("src/lib.rs listed under Uncommitted", |h| {
+        h.has("CHANGES_ROW src/lib.rs")
+    });
+    h.click("CHANGES_ROW src/lib.rs");
+    h.wait("Uncommitted src/lib.rs diff loaded", |h| {
+        h.has("CHANGES_DIFF_COLUMN")
+            && !h.read(|v| v.is_diff_loading())
+            && viewer.read_with(&h.visual, |v, _| {
+                v.loaded_diff_meta().is_some_and(|(t, _, p, _, _)| {
+                    *t == SelectedTarget::Uncommitted && p == "src/lib.rs"
+                })
+            })
+    });
+    h.click("VIEWER_MODE_CODE");
+    h.wait("src/lib.rs in Code mode with cached Diff", |h| {
+        h.has("FILE_CODE")
+            && viewer.read_with(&h.visual, |v, _| {
+                !v.showing_diff() && v.loaded_diff_meta().is_some()
+            })
+    });
+
+    // Order 1: Changed(79, 21) -> Status(79, 21) = 1 total diff/hunk read.
+    let reads_before = viewer.read_with(&h.visual, |v, _| {
+        v.diff_read_launches() + v.hunk_read_launches()
+    });
+    let prev_blob = h.read(|v| v.loaded_diff_new_blob());
+    std::fs::write(
+        worktree.join("src/lib.rs"),
+        "fn v2_changes_changed_first() {}\n",
+    )
+    .unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: worktree.clone(),
+                folders: vec!["src".into()],
+                paths: vec!["src/lib.rs".into()],
+                root_missing: false,
+                watch_id: 79,
+                flush_seq: Some(21),
+            }),
+            cx,
+        );
+    });
+    h.wait("Changes Code tab Changed -> Status settles", |h| {
+        h.read(|v| v.in_flight_snapshot_seq().is_none() && v.loaded_diff_new_blob() != prev_blob)
+    });
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 79,
+                flush_seq: Some(21),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()
+            + v.hunk_read_launches()),
+        reads_before + 1,
+        "Changes Code tab with loaded Diff must execute only 1 read on Changed -> Status"
+    );
+
+    // Order 2: Status(79, 22) -> Changed(79, 22) = 1 total diff/hunk read, and flipping back to
+    // Diff loads fresh v3 (never stale v2).
+    let reads_before = viewer.read_with(&h.visual, |v, _| {
+        v.diff_read_launches() + v.hunk_read_launches()
+    });
+    std::fs::write(
+        worktree.join("src/lib.rs"),
+        "fn v3_changes_status_first() {}\n",
+    )
+    .unwrap();
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 79,
+                flush_seq: Some(22),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait(
+        "Changes Status invalidates cached diff and fetches v3 hunks",
+        |h| {
+            h.read(|v| v.in_flight_snapshot_seq().is_none())
+                && viewer.read_with(&h.visual, |v, _| {
+                    v.loaded_diff_meta().is_none()
+                        && v.diff_read_launches() + v.hunk_read_launches() == reads_before + 1
+                        && !v.active_hunk_lines().is_empty()
+                })
+        },
+    );
+    view.update(&mut h.visual, |v, cx| {
+        v.receive(
+            FilesEvent::Changed(FilesChanged {
+                root: worktree.clone(),
+                folders: vec!["src".into()],
+                paths: vec!["src/lib.rs".into()],
+                root_missing: false,
+                watch_id: 79,
+                flush_seq: Some(22),
+            }),
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()
+            + v.hunk_read_launches()),
+        reads_before + 1,
+        "Changes Code tab with loaded Diff must execute only 1 read on Status -> Changed"
+    );
+    h.click("VIEWER_MODE_DIFF");
+    h.wait("switching back to Diff loads fresh v3 content", |h| {
+        !h.read(|v| v.is_diff_loading())
+            && h.read(|v| v.unified_diff_view()).is_some_and(|u| {
+                u.read_with(&h.visual, |u, _| {
+                    u.new_document_text().contains("v3_changes_status_first")
+                })
+            })
+    });
+}
+
+#[test]
+fn files_rail_pinned_branch_diff_coalesces_paired_events_and_base_change_supersedes_held_code_hunks(
+) {
+    use crate::surfaces::files::tree::PreparedStatus;
+    use crate::surfaces::files::FilesEvent;
+    use runner_core::protocol::files::{FilesChanged, GitStatus};
+
+    let mut h = harness(None);
+    let worktree = h.worktree.clone();
+    // Create an explicit base `alt-base` pointing at the exact same commit as `main`,
+    // plus two commits on separate refs (`other-b`, `other-c`) touching `src/lib.rs`
+    // while keeping the same comparison base (`main`).
+    git(&worktree, &["branch", "alt-base", "main"]);
+    let orig_head = String::from_utf8(
+        Command::new("git")
+            .current_dir(&worktree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    git(&worktree, &["checkout", "-q", "-b", "other-b"]);
+    std::fs::write(worktree.join("src/lib.rs"), "fn branch_status_first() {}\n").unwrap();
+    git(&worktree, &["commit", "-q", "-am", "other-b"]);
+    git(&worktree, &["checkout", "-q", "-b", "other-c"]);
+    std::fs::write(
+        worktree.join("src/lib.rs"),
+        "fn branch_changed_first() {}\n",
+    )
+    .unwrap();
+    git(&worktree, &["commit", "-q", "-am", "other-c"]);
+    git(&worktree, &["checkout", "-q", "feat/x"]);
+    assert_eq!(
+        String::from_utf8(
+            Command::new("git")
+                .current_dir(&worktree)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim(),
+        orig_head
+    );
+
+    h.show(Some(mission_ctx("on-worktree")));
+    wait_watcher_ready(&mut h, &worktree);
+    h.wait("Changes Branch target ready", |h| {
+        h.has("CHANGES_ROW src/lib.rs") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+
+    let view = h.view();
+    let viewer = view.read_with(&h.visual, |v, _| v.viewer());
+    h.click("CHANGES_ROW src/lib.rs");
+    h.wait("Branch src/lib.rs diff loaded", |h| {
+        h.has("CHANGES_DIFF_COLUMN")
+            && !h.read(|v| v.is_diff_loading())
+            && h.read(|v| v.loaded_diff_new_blob().is_some())
+    });
+    viewer.update(&mut h.visual, |v, cx| v.pin_tab(0, cx));
+
+    // Switch Changes -> Files while keeping the pinned Branch diff tab open.
+    h.set_show_files(true);
+    h.wait("Files rail active with pinned Branch diff", |h| {
+        h.has("CHANGES_DIFF_COLUMN") && viewer.read_with(&h.visual, |v, _| !v.is_diff_loading())
+    });
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    // Part A (Order 1): Status(82, Some(1)) -> Changed(82, Some(1)) on pinned Branch diff
+    // in Files rail executes only 1 total diff read.
+    let diff_before = viewer.read_with(&h.visual, |v, _| v.diff_read_launches());
+    let prev_blob = viewer.read_with(&h.visual, |v, _| {
+        v.loaded_diff_meta()
+            .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))
+    });
+    git(&worktree, &["checkout", "-q", "other-b"]);
+    viewer.update(&mut h.visual, |v, cx| {
+        v.on_files_event(
+            &FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 82,
+                flush_seq: Some(1),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("Status updates pinned Branch diff to other-b", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            !v.is_diff_loading()
+                && v.loaded_diff_meta()
+                    .and_then(|(_, _, _, _, nb)| nb.map(str::to_owned))
+                    != prev_blob
+                && v.tab_diff_view().is_some_and(|u| {
+                    u.read_with(&h.visual, |u, _| {
+                        u.new_document_text().contains("branch_status_first")
+                    })
+                })
+        })
+    });
+    viewer.update(&mut h.visual, |v, cx| {
+        v.on_files_event(
+            &FilesEvent::Changed(FilesChanged {
+                root: worktree.clone(),
+                folders: vec!["src".into()],
+                paths: vec!["src/lib.rs".into()],
+                root_missing: false,
+                watch_id: 82,
+                flush_seq: Some(1),
+            }),
+            cx,
+        );
+    });
+    h.settle();
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()),
+        diff_before + 1,
+        "Files rail pinned Branch diff must dedup Status -> Changed to 1 read"
+    );
+
+    // Part B (Order 2): Changed(82, Some(2)) -> Status(82, Some(2)) while Changed's diff read
+    // is still held in flight executes only 1 total diff read.
+    let diff_before = viewer.read_with(&h.visual, |v, _| v.diff_read_launches());
+    git(&worktree, &["checkout", "-q", "other-c"]);
+    viewer.update(&mut h.visual, |v, _| v.set_hold_diffs(true));
+    viewer.update(&mut h.visual, |v, cx| {
+        v.on_files_event(
+            &FilesEvent::Changed(FilesChanged {
+                root: worktree.clone(),
+                folders: vec!["src".into()],
+                paths: vec!["src/lib.rs".into()],
+                root_missing: false,
+                watch_id: 82,
+                flush_seq: Some(2),
+            }),
+            cx,
+        );
+    });
+    h.wait("Changed starts held Branch diff read", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_diffs_len() == 1)
+    });
+    viewer.update(&mut h.visual, |v, cx| {
+        v.on_files_event(
+            &FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 82,
+                flush_seq: Some(2),
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait(
+        "Status Branch snapshot applies other-c while Changed diff is still held",
+        |h| {
+            viewer.read_with(&h.visual, |v, _| {
+                v.active_diff_scope_label()
+                    .is_some_and(|label| label.contains("other-c"))
+            })
+        },
+    );
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()),
+        diff_before + 1,
+        "paired Status arriving during held Changed Branch diff must not start a 2nd read"
+    );
+    assert_eq!(viewer.read_with(&h.visual, |v, _| v.held_diffs_len()), 1);
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_diffs(false);
+        assert_eq!(v.release_held_diffs(), 1);
+    });
+    h.wait("held Changed Branch diff applies other-c", |h| {
+        viewer.read_with(&h.visual, |v, _| {
+            !v.is_diff_loading()
+                && v.tab_diff_view().is_some_and(|u| {
+                    u.read_with(&h.visual, |u, _| {
+                        u.new_document_text().contains("branch_changed_first")
+                    })
+                })
+        })
+    });
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.diff_read_launches()),
+        diff_before + 1
+    );
+
+    // Part C: Branch Code hunk load held on explicit `alt-base` is superseded (not stuck)
+    // when `alt-base` is deleted and Auto falls back to `main` with the exact same blob pair.
+    git(&worktree, &["checkout", "-q", "feat/x"]);
+    h.set_show_files(false);
+    h.wait("Changes rail restored", |h| {
+        h.has("CHANGES_BASE_CHIP Auto · main") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    h.click("CHANGES_BASE_CHIP Auto · main");
+    h.wait("base picker lists alt-base", |h| {
+        h.has("CHANGES_BASE_PICKER_ITEM 1 alt-base")
+    });
+    h.click("CHANGES_BASE_PICKER_ITEM 1 alt-base");
+    h.wait("base switched to alt-base", |h| {
+        h.has("CHANGES_BASE_CHIP alt-base") && h.read(|v| v.in_flight_snapshot_seq().is_none())
+    });
+    h.click("VIEWER_MODE_CODE");
+    h.wait(
+        "pinned Branch tab flipped to Code mode under alt-base",
+        |h| h.has("FILE_CODE") && viewer.read_with(&h.visual, |v, _| !v.showing_diff()),
+    );
+
+    h.set_show_files(true);
+    h.wait("Files rail active with Branch Code tab", |h| {
+        h.has("FILE_CODE")
+    });
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    // Commit a 2-hunk change to `src/lib.rs` while holding hunk loads so read #1 runs with
+    // `requested_base = Some("refs/heads/alt-base")` and stays held in flight.
+    let two_hunk_lib = "fn alpha_v3() {\n    let a = 100;\n}\n\n\n\n\n\n\n\n\n\nfn beta_v3() {\n    let b = 200;\n}\n";
+    std::fs::write(worktree.join("src/lib.rs"), two_hunk_lib).unwrap();
+    git(&worktree, &["commit", "-q", "-am", "two-hunk lib"]);
+    let hunks_before = viewer.read_with(&h.visual, |v, _| v.hunk_read_launches());
+    viewer.update(&mut h.visual, |v, _| v.set_hold_hunks(true));
+    viewer.update(&mut h.visual, |v, cx| {
+        v.on_files_event(
+            &FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 82,
+                flush_seq: None,
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait("alt-base Branch Code hunk read #1 held", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_hunks_len() == 1)
+    });
+
+    // Delete `alt-base`: Auto falls back to `main` (same commit SHA -> identical blob pair!)
+    // while `expected_base` changes `Some("refs/heads/alt-base") -> None`.
+    git(&worktree, &["branch", "-D", "alt-base"]);
+    viewer.update(&mut h.visual, |v, cx| {
+        v.on_files_event(
+            &FilesEvent::Status {
+                root: worktree.clone(),
+                status: PreparedStatus::new(GitStatus::default()),
+                watch_id: 82,
+                flush_seq: None,
+                initial: false,
+            },
+            cx,
+        );
+    });
+    h.wait(
+        "base change to Auto (same blobs) supersedes held alt-base hunk read",
+        |h| viewer.read_with(&h.visual, |v, _| v.held_hunks_len() == 2),
+    );
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()),
+        hunks_before + 2
+    );
+
+    // Release stale read #1 first (dropped by seq/base mismatch), then read #2 (applies cleanly).
+    viewer.update(&mut h.visual, |v, _| {
+        assert!(v.release_one_held_hunk());
+    });
+    h.settle();
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_hunks(false);
+        assert!(v.release_one_held_hunk());
+    });
+    h.wait("replacement Auto-base hunk read populates hunks", |h| {
+        viewer.read_with(&h.visual, |v, _| !v.active_hunk_lines().is_empty())
+    });
 }

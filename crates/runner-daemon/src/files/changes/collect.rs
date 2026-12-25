@@ -5,6 +5,13 @@ pub(super) enum DiffContext {
         base_tree: String,
         unborn: bool,
     },
+    Branch {
+        parent_sha: String,
+        commit_sha: String,
+        has_head: bool,
+        branch: Option<String>,
+        resolved_base: Option<String>,
+    },
     Commit {
         parent_sha: String,
         commit_sha: String,
@@ -14,6 +21,19 @@ pub(super) enum DiffContext {
 impl DiffContext {
     pub(super) fn is_unborn(&self) -> bool {
         matches!(self, Self::Uncommitted { unborn: true, .. })
+    }
+
+    pub(super) fn metadata(&self) -> (bool, Option<String>, Option<String>) {
+        match self {
+            Self::Uncommitted { unborn, .. } => (!unborn, None, None),
+            Self::Branch {
+                has_head,
+                branch,
+                resolved_base,
+                ..
+            } => (*has_head, branch.clone(), resolved_base.clone()),
+            Self::Commit { .. } => (true, None, None),
+        }
     }
 }
 
@@ -45,7 +65,9 @@ pub(super) fn collect_changed_entries(
     single_root_rel: Option<&str>,
 ) -> Result<(DiffContext, Vec<InternalDiffEntry>)> {
     match target {
-        ChangesTarget::Uncommitted => collect_uncommitted_entries(git, repo, root, single_root_rel),
+        ChangesTarget::Uncommitted => {
+            collect_uncommitted_entries_with_head(git, repo, root, None, single_root_rel)
+        }
         ChangesTarget::Branch => collect_branch_entries(git, repo, root, base),
         ChangesTarget::Commit(id) => collect_commit_entries(git, repo, root, id),
     }
@@ -57,27 +79,67 @@ fn collect_branch_entries(
     root: &Path,
     base: Option<&str>,
 ) -> Result<(DiffContext, Vec<InternalDiffEntry>)> {
-    let Some(head_sha) = try_run_git(
-        git,
-        &repo.top,
-        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-    )?
-    .map(trimmed_utf8)
-    .filter(|s| !s.is_empty()) else {
+    let (head_res, branch_res, probed_res) = run_parallel_3(
+        || {
+            try_run_git(
+                git,
+                &repo.top,
+                &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            )
+        },
+        || {
+            try_run_git(
+                git,
+                &repo.top,
+                &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            )
+        },
+        || probe_base_refs(git, &repo.top, base),
+    );
+    let head_sha = head_res?.map(trimmed_utf8).filter(|s| !s.is_empty());
+    let branch = branch_res?.map(trimmed_utf8).filter(|s| !s.is_empty());
+    let probed = probed_res?;
+
+    let Some(head_sha) = head_sha else {
         return Ok((
-            DiffContext::Commit {
+            DiffContext::Branch {
                 parent_sha: EMPTY_TREE_SHA.to_owned(),
                 commit_sha: EMPTY_TREE_SHA.to_owned(),
+                has_head: false,
+                branch,
+                resolved_base: None,
             },
             Vec::new(),
         ));
     };
 
-    let Some(merge_base) = resolve_branch_merge_base(git, &repo.top, base)? else {
+    let (target_ref, is_requested) = match probed.requested {
+        Some(requested) => (Some(requested), true),
+        None => (probed.auto, false),
+    };
+    let Some(target_ref) = target_ref else {
         return Ok((
-            DiffContext::Commit {
+            DiffContext::Branch {
                 parent_sha: head_sha.clone(),
                 commit_sha: head_sha,
+                has_head: true,
+                branch,
+                resolved_base: None,
+            },
+            Vec::new(),
+        ));
+    };
+
+    let merge_base = resolve_merge_base(git, &repo.top, &head_sha, &target_ref.commit_sha)?;
+    let resolved_base = (is_requested || merge_base.is_some()).then_some(target_ref.name);
+    let Some(merge_base) = merge_base else {
+        return Ok((
+            DiffContext::Branch {
+                parent_sha: head_sha.clone(),
+                commit_sha: head_sha,
+                has_head: true,
+                branch,
+                resolved_base,
             },
             Vec::new(),
         ));
@@ -85,18 +147,31 @@ fn collect_branch_entries(
 
     if merge_base == head_sha {
         return Ok((
-            DiffContext::Commit {
+            DiffContext::Branch {
                 parent_sha: merge_base,
                 commit_sha: head_sha,
+                has_head: true,
+                branch,
+                resolved_base,
             },
             Vec::new(),
         ));
     }
 
-    diff_tree_entries(git, repo, root, merge_base, head_sha)
+    let (_, entries) = diff_tree_entries(git, repo, root, merge_base.clone(), head_sha.clone())?;
+    Ok((
+        DiffContext::Branch {
+            parent_sha: merge_base,
+            commit_sha: head_sha,
+            has_head: true,
+            branch,
+            resolved_base,
+        },
+        entries,
+    ))
 }
 
-fn collect_commit_entries(
+pub(super) fn collect_commit_entries(
     git: &Git,
     repo: &RepoPaths,
     root: &Path,
@@ -129,7 +204,7 @@ fn collect_commit_entries(
     diff_tree_entries(git, repo, root, parent_sha, commit_sha)
 }
 
-fn diff_tree_entries(
+pub(super) fn diff_tree_entries(
     git: &Git,
     repo: &RepoPaths,
     root: &Path,
@@ -199,19 +274,23 @@ struct PendingUntracked {
     replaces_deleted_idx: Option<usize>,
 }
 
-fn collect_uncommitted_entries(
+pub(super) fn collect_uncommitted_entries_with_head(
     git: &Git,
     repo: &RepoPaths,
     root: &Path,
+    known_head: Option<Option<&str>>,
     target_root_rel: Option<&str>,
 ) -> Result<(DiffContext, Vec<InternalDiffEntry>)> {
-    let head_sha = try_run_git(
-        git,
-        &repo.top,
-        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-    )?
-    .map(trimmed_utf8)
-    .filter(|s| !s.is_empty());
+    let head_sha = match known_head {
+        Some(head) => head.map(str::to_owned),
+        None => try_run_git(
+            git,
+            &repo.top,
+            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        )?
+        .map(trimmed_utf8)
+        .filter(|s| !s.is_empty()),
+    };
     let unborn = head_sha.is_none();
     let base_tree = head_sha.unwrap_or_else(|| EMPTY_TREE_SHA.to_owned());
     let pathspec = target_root_rel.unwrap_or(".");
@@ -225,40 +304,47 @@ fn collect_uncommitted_entries(
         "-M"
     };
 
-    let diff_raw = run_git(
-        git,
-        root,
-        &[
-            "diff",
-            "--raw",
-            "--numstat",
-            rename_flag,
-            "--no-abbrev",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-relative",
-            "--ignore-submodules=dirty",
-            "-z",
-            &base_tree,
-            "--",
-            pathspec,
-        ],
-    )?;
-
-    let status_raw = run_git(
-        git,
-        root,
-        &[
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--untracked-files=all",
-            "--ignored=no",
-            "--",
-            pathspec,
-        ],
-    )?;
+    let (diff_res, status_res) = run_parallel_2(
+        || {
+            run_git(
+                git,
+                root,
+                &[
+                    "diff",
+                    "--raw",
+                    "--numstat",
+                    rename_flag,
+                    "--no-abbrev",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-relative",
+                    "--ignore-submodules=dirty",
+                    "-z",
+                    &base_tree,
+                    "--",
+                    pathspec,
+                ],
+            )
+        },
+        || {
+            run_git(
+                git,
+                root,
+                &[
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignored=no",
+                    "--",
+                    pathspec,
+                ],
+            )
+        },
+    );
+    let diff_raw = diff_res?;
+    let status_raw = status_res?;
     let (mut unmerged_paths, mut untracked_paths) =
         parse_unmerged_and_untracked(&status_raw, &repo.prefix);
 
@@ -486,8 +572,19 @@ fn collect_uncommitted_entries(
         });
     }
 
-    let git_hashes = hash_working_files_with_git(git, &repo.top, &git_paths_to_hash, false)?;
-    let raw_hashes = hash_working_files_with_git(git, &repo.top, &raw_paths_to_hash, true)?;
+    let (git_hashes, raw_hashes) = if !git_paths_to_hash.is_empty() && !raw_paths_to_hash.is_empty()
+    {
+        let (git_res, raw_res) = run_parallel_2(
+            || hash_working_files_with_git(git, &repo.top, &git_paths_to_hash, false),
+            || hash_working_files_with_git(git, &repo.top, &raw_paths_to_hash, true),
+        );
+        (git_res?, raw_res?)
+    } else {
+        (
+            hash_working_files_with_git(git, &repo.top, &git_paths_to_hash, false)?,
+            hash_working_files_with_git(git, &repo.top, &raw_paths_to_hash, true)?,
+        )
+    };
 
     for entry in &mut entries {
         if entry.new_blob_id.is_none() && entry.new_mode != "000000" && entry.new_mode != "160000" {

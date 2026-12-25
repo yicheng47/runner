@@ -25,6 +25,8 @@ impl UnifiedViewer {
 
     pub(crate) fn resolve(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.watch_status_seq += 1;
+        self.watch_status_in_flight = None;
         if self.context.remote {
             self.root = None;
             self.reset_tabs(None, cx);
@@ -91,6 +93,22 @@ impl UnifiedViewer {
         self.apply_root_outcome(outcome, cx);
     }
 
+    pub(super) fn invalidate_uncommitted_state(&mut self) {
+        self.uncommitted_files = None;
+        self.uncommitted_seq += 1;
+        self.non_uncommitted_seq += 1;
+    }
+
+    pub(super) fn clear_flush_tokens(&mut self) {
+        self.last_uncommitted_flush_token = None;
+        for doc in self.docs.values_mut() {
+            doc.diff_started_flush = None;
+            doc.diff_last_flush = None;
+            doc.hunk_started_flush = None;
+            doc.hunk_last_flush = None;
+        }
+    }
+
     pub(super) fn apply_root_outcome(&mut self, outcome: FilesRootOutcome, cx: &mut Context<Self>) {
         let same = match (&outcome, &self.root) {
             (FilesRootOutcome::Root(next), Some(current)) => {
@@ -106,6 +124,10 @@ impl UnifiedViewer {
         };
         if !same {
             self.generation += 1;
+            self.watch_status_seq += 1;
+            self.watch_status_in_flight = None;
+            self.changes_refresh_interrupted = false;
+            self.clear_flush_tokens();
         }
         match outcome {
             FilesRootOutcome::Root(next_root) => {
@@ -119,7 +141,7 @@ impl UnifiedViewer {
                     self.reset_root_tabs(None, cx);
                     self.status = None;
                     self.status_stale = true;
-                    self.uncommitted_files = None;
+                    self.invalidate_uncommitted_state();
                     self.root = Some(next_root);
                     if let Some(saved) = self.pending_restore.take() {
                         self.apply_saved_state(saved, cx);
@@ -134,7 +156,7 @@ impl UnifiedViewer {
             | FilesRootOutcome::WslStopped { .. } => {
                 self.root = None;
                 self.status = None;
-                self.uncommitted_files = None;
+                self.invalidate_uncommitted_state();
                 self.reset_root_tabs(None, cx);
                 if let Some(saved) = self.pending_restore.take() {
                     self.apply_saved_state(saved, cx);
@@ -256,13 +278,68 @@ impl UnifiedViewer {
         &mut self,
         root: &Path,
         status: Arc<PreparedStatus>,
+        watch_id: u64,
+        flush_seq: Option<u64>,
+        initial: bool,
         cx: &mut Context<Self>,
     ) {
         if self
             .root_path()
             .is_some_and(|r| runner_core::app_paths::same_checkout_path(r, root))
         {
-            self.apply_status(status, cx);
+            self.apply_status(status, watch_id, flush_seq, initial, cx);
+        }
+    }
+
+    pub(crate) fn mark_changes_refresh_interrupted(&mut self) {
+        self.changes_refresh_interrupted = true;
+    }
+
+    /// Reserves a watch-status request sequence when `ChangesView` owns the
+    /// watch and this viewer has stale status for `root`.
+    pub(crate) fn begin_watch_status_if_needed(&mut self, root: &Path) -> Option<u64> {
+        if !self.shown || !self.has_tabs() || !self.status_stale {
+            return None;
+        }
+        if self
+            .root_path()
+            .is_none_or(|r| !runner_core::app_paths::same_checkout_path(r, root))
+        {
+            return None;
+        }
+        if self.watch_status_in_flight == Some(self.watch_status_seq) {
+            return None;
+        }
+        self.watch_status_seq += 1;
+        let seq = self.watch_status_seq;
+        self.watch_status_in_flight = Some(seq);
+        Some(seq)
+    }
+
+    pub(crate) fn finish_watch_status_request(&mut self, seq: u64) {
+        if self.watch_status_in_flight == Some(seq) {
+            self.watch_status_in_flight = None;
+        }
+    }
+
+    pub(crate) fn apply_watched_status_reply(
+        &mut self,
+        root: &Path,
+        seq: u64,
+        status: Arc<PreparedStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.watch_status_in_flight == Some(seq) {
+            self.watch_status_in_flight = None;
+        }
+        if !self.shown || self.watch_status_seq != seq {
+            return;
+        }
+        if self
+            .root_path()
+            .is_some_and(|r| runner_core::app_paths::same_checkout_path(r, root))
+        {
+            self.apply_status(status, 0, None, true, cx);
         }
     }
 
@@ -274,6 +351,7 @@ impl UnifiedViewer {
         cx: &mut Context<Self>,
     ) {
         let was_shown = self.shown;
+        let was_changes_rail_shown = self.changes_rail_shown;
         if self.shown == shown
             && self.rail_watches == rail_watches
             && self.changes_rail_shown == changes_rail_shown
@@ -287,8 +365,15 @@ impl UnifiedViewer {
             self.list_open = false;
             self.open_in_open = false;
             self.status_stale = true;
+            // Invalidate any in-flight baseline (including a Changes-owned viewer
+            // baseline where `self.watched` and `wanted` are both `None`).
+            self.watch_status_seq += 1;
+            self.watch_status_in_flight = None;
+            self.changes_refresh_interrupted = false;
+            self.clear_flush_tokens();
             self.ignored_refresh = None;
-            for doc in self.docs.values() {
+            for doc in self.docs.values_mut() {
+                doc.hidden_stale = true;
                 doc.drop_image_textures(None, cx);
             }
         } else {
@@ -296,27 +381,33 @@ impl UnifiedViewer {
                 self.ignored_refresh = Some(self.refresh_ignored_tabs(cx));
             }
             if !was_shown && self.has_tabs() {
-                for doc in self.docs.values_mut() {
-                    doc.viewed_stale = true;
+                let any_hidden_stale = self.docs.values().any(|doc| doc.hidden_stale);
+                if any_hidden_stale {
+                    for doc in self.docs.values_mut() {
+                        doc.hidden_stale = false;
+                        doc.viewed_stale = true;
+                    }
+                    self.reload_changed(None, cx);
+                    self.refresh_uncommitted_paths(true, cx);
+                    self.refresh_non_uncommitted_targets(false, cx);
                 }
-                if rail_watches
-                    && changes_rail_shown
-                    && self.status_stale
-                    && let Some(root) = self.root_path().map(PathBuf::from)
-                {
-                    self.request(
-                        cx,
-                        move |client| client.files_status(&root).map(PreparedStatus::new),
-                        |this, result, cx| {
-                            if let Ok(status) = result {
-                                this.apply_status(status, cx);
-                            }
-                        },
-                    );
+            } else if was_changes_rail_shown && !changes_rail_shown {
+                // Invalidate any Changes-owned baseline still in flight now that
+                // another rail (or viewer self-watch) owns watch status.
+                self.watch_status_seq += 1;
+                self.watch_status_in_flight = None;
+                let interrupted = std::mem::take(&mut self.changes_refresh_interrupted);
+                if self.has_tabs() {
+                    if interrupted {
+                        // ChangesView cancelled an in-flight/pending snapshot on hide;
+                        // catch up both uncommitted and Branch state once.
+                        self.refresh_uncommitted_paths(true, cx);
+                        self.refresh_non_uncommitted_targets(true, cx);
+                    } else if !self.status_stale && self.status.is_some() {
+                        // Refresh open Branch tabs once (no-op when no Branch tabs exist).
+                        self.refresh_non_uncommitted_targets(true, cx);
+                    }
                 }
-                self.reload_changed(None, cx);
-                self.refresh_uncommitted_paths(true, cx);
-                self.refresh_non_uncommitted_targets(false, cx);
             }
         }
         self.sync_watch(cx);
@@ -350,6 +441,9 @@ impl UnifiedViewer {
     }
 
     fn unwatch(&mut self, cx: &mut Context<Self>) {
+        self.watch_status_seq += 1;
+        self.watch_status_in_flight = None;
+        self.clear_flush_tokens();
         if let Some(root) = self.watched.take() {
             self.chain_watch(cx, move |client| {
                 let _ = client.files_unwatch(&root);
@@ -374,23 +468,46 @@ impl UnifiedViewer {
             return;
         };
         self.watched = Some(root.clone());
+        self.watch_status_seq += 1;
+        let status_seq = self.watch_status_seq;
+        self.watch_status_in_flight = Some(status_seq);
+        #[cfg(test)]
+        let hold_gate = self.hold_watched_status.then(|| {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.held_watched_status
+                .push((tx, std::sync::Arc::clone(&ready)));
+            (rx, ready)
+        });
         let (status_tx, status_rx) = futures::channel::oneshot::channel();
         self.chain_watch(cx, move |client| {
             let _ = status_tx.send(
                 client
                     .files_watch(&root)
-                    .and_then(|()| client.files_status(&root))
+                    .and_then(|()| client.files_watched_status(&root))
                     .map(PreparedStatus::new),
             );
         });
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let Ok(Ok(status)) = status_rx.await else {
+                let _ = this.update(cx, |this, _| {
+                    this.finish_watch_status_request(status_seq);
+                });
                 return;
             };
+            #[cfg(test)]
+            if let Some((rx, ready)) = hold_gate {
+                ready.store(true, std::sync::atomic::Ordering::Release);
+                let _ = rx.await;
+            }
             let _ = this.update(cx, |this, cx| {
-                if this.generation == generation && this.watched.is_some() {
-                    this.apply_status(status, cx);
+                this.finish_watch_status_request(status_seq);
+                if this.generation == generation
+                    && this.watched.is_some()
+                    && this.watch_status_seq == status_seq
+                {
+                    this.apply_status(status, 0, None, true, cx);
                     this.notify_owner(cx);
                 }
             });
@@ -398,7 +515,14 @@ impl UnifiedViewer {
         .detach();
     }
 
-    fn apply_status(&mut self, status: Arc<PreparedStatus>, cx: &mut Context<Self>) {
+    fn apply_status(
+        &mut self,
+        status: Arc<PreparedStatus>,
+        watch_id: u64,
+        flush_seq: Option<u64>,
+        initial: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .status
             .as_ref()
@@ -407,13 +531,49 @@ impl UnifiedViewer {
             self.status_stale = false;
             return;
         }
+        if initial
+            && !self.status_stale
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|cur| cur.status == status.status)
+        {
+            self.watch_status_seq += 1;
+            self.watch_status_in_flight = None;
+            return;
+        }
         self.status = Some(status);
         self.status_stale = false;
-        if self.has_tabs() {
-            self.note_ignored_tabs();
-            self.reconcile_diff_tabs(false, None, false, cx);
-            self.refresh_uncommitted_paths(true, cx);
-            self.refresh_non_uncommitted_targets(true, cx);
+        self.watch_status_seq += 1;
+        self.watch_status_in_flight = None;
+        if !self.has_tabs() {
+            self.invalidate_uncommitted_state();
+            cx.notify();
+            return;
+        }
+        self.note_ignored_tabs();
+        let changes_owns_git =
+            self.changes_rail_shown && self.root.as_ref().is_some_and(|root| root.git.is_some());
+        if !changes_owns_git {
+            let flush_token = (watch_id != 0)
+                .then_some(flush_seq)
+                .flatten()
+                .map(|seq| (watch_id, seq));
+            self.refresh_non_uncommitted_targets_with(true, flush_token, cx);
+            let should_refresh_uncommitted = match flush_token {
+                Some(token) => {
+                    if self.last_uncommitted_flush_token == Some(token) {
+                        false
+                    } else {
+                        self.last_uncommitted_flush_token = Some(token);
+                        true
+                    }
+                }
+                None => true,
+            };
+            if should_refresh_uncommitted {
+                self.refresh_uncommitted_paths_with(true, flush_token, cx);
+            }
         }
         cx.notify();
     }
@@ -421,28 +581,60 @@ impl UnifiedViewer {
     pub(crate) fn on_files_event(&mut self, event: &FilesEvent, cx: &mut Context<Self>) {
         match event {
             FilesEvent::Changed(changed) => {
-                if !self.shown || !self.has_tabs() {
-                    return;
-                }
-                if self
+                let matches_root = self
                     .root_path()
-                    .is_none_or(|r| !runner_core::app_paths::same_checkout_path(r, &changed.root))
-                {
+                    .is_some_and(|r| runner_core::app_paths::same_checkout_path(r, &changed.root));
+                if !matches_root {
                     return;
                 }
+                if !self.shown || !self.has_tabs() {
+                    self.invalidate_uncommitted_state();
+                    return;
+                }
+                let flush_token = (changed.watch_id != 0)
+                    .then_some(changed.flush_seq)
+                    .flatten()
+                    .map(|seq| (changed.watch_id, seq));
                 self.reload_changed(Some(changed), cx);
-                self.refresh_uncommitted_paths(false, cx);
-            }
-            FilesEvent::Status { root, status } => {
-                if self.shown
-                    && self
-                        .root_path()
-                        .is_some_and(|r| runner_core::app_paths::same_checkout_path(r, root))
-                {
-                    self.apply_status(status.clone(), cx);
-                    if self.watched.is_some() {
-                        self.notify_owner(cx);
+                let changes_owns_git = self.changes_rail_shown
+                    && self.root.as_ref().is_some_and(|root| root.git.is_some());
+                if !changes_owns_git {
+                    let should_refresh_uncommitted = match flush_token {
+                        Some(token) => {
+                            if self.last_uncommitted_flush_token == Some(token) {
+                                false
+                            } else {
+                                self.last_uncommitted_flush_token = Some(token);
+                                true
+                            }
+                        }
+                        None => true,
+                    };
+                    if should_refresh_uncommitted {
+                        self.refresh_uncommitted_paths_with(true, flush_token, cx);
                     }
+                }
+            }
+            FilesEvent::Status {
+                root,
+                status,
+                watch_id,
+                flush_seq,
+                initial,
+            } => {
+                let matches_root = self
+                    .root_path()
+                    .is_some_and(|r| runner_core::app_paths::same_checkout_path(r, root));
+                if !matches_root {
+                    return;
+                }
+                if !self.shown {
+                    self.invalidate_uncommitted_state();
+                    return;
+                }
+                self.apply_status(status.clone(), *watch_id, *flush_seq, *initial, cx);
+                if self.watched.is_some() {
+                    self.notify_owner(cx);
                 }
             }
             FilesEvent::Viewed(viewed) => {
@@ -459,6 +651,10 @@ impl UnifiedViewer {
                 if self.context.remote {
                     return;
                 }
+                self.invalidate_uncommitted_state();
+                if *rewatch {
+                    self.clear_flush_tokens();
+                }
                 if self.root.is_none() {
                     self.resolve(cx);
                     if self.shown && self.has_tabs() {
@@ -474,6 +670,8 @@ impl UnifiedViewer {
                 }
                 if *rewatch {
                     self.watched = None;
+                    self.watch_status_seq += 1;
+                    self.watch_status_in_flight = None;
                     self.sync_watch(cx);
                 } else if let Some(root) = self.watched.clone() {
                     self.request(
@@ -481,7 +679,7 @@ impl UnifiedViewer {
                         move |client| client.files_status(&root).map(PreparedStatus::new),
                         |this, result, cx| {
                             if let Ok(status) = result {
-                                this.apply_status(status, cx);
+                                this.apply_status(status, 0, None, false, cx);
                             }
                         },
                     );

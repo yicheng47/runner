@@ -417,6 +417,12 @@ pub struct FilesChanged {
     /// `true` when the watched root directory itself is no longer an existing directory.
     #[serde(default)]
     pub root_missing: bool,
+    /// Monotonic watcher instance identifier (`0` for synthetic/legacy payloads).
+    #[serde(default)]
+    pub watch_id: u64,
+    /// Per-flush sequence shared with a paired `files/status` event from the same flush/poll.
+    #[serde(default)]
+    pub flush_seq: Option<u64>,
 }
 
 /// `files/status`: a watched root's git status changed.
@@ -424,6 +430,15 @@ pub struct FilesChanged {
 pub struct FilesStatusChanged {
     pub root: PathBuf,
     pub status: GitStatus,
+    /// Monotonic watcher instance identifier (`0` for synthetic/legacy payloads).
+    #[serde(default)]
+    pub watch_id: u64,
+    /// Per-flush sequence shared with a paired `files/changed` event from the same flush/poll.
+    #[serde(default)]
+    pub flush_seq: Option<u64>,
+    /// `true` for the watcher's initial baseline status emit after watch installation.
+    #[serde(default)]
+    pub initial: bool,
 }
 
 #[cfg(test)]
@@ -627,17 +642,48 @@ mod tests {
         }))
         .unwrap();
         assert!(!legacy.root_missing);
+        assert_eq!(legacy.watch_id, 0);
+        assert_eq!(legacy.flush_seq, None);
 
         let missing = FilesChanged {
             root: PathBuf::from("/repo"),
             folders: vec![String::new()],
             paths: Vec::new(),
             root_missing: true,
+            watch_id: 7,
+            flush_seq: Some(42),
         };
         let wire = serde_json::to_value(&missing).unwrap();
         assert_eq!(wire["root_missing"], serde_json::json!(true));
+        assert_eq!(wire["watch_id"], serde_json::json!(7));
+        assert_eq!(wire["flush_seq"], serde_json::json!(42));
         let roundtrip: FilesChanged = serde_json::from_value(wire).unwrap();
         assert_eq!(roundtrip, missing);
+
+        let legacy_status: FilesStatusChanged = serde_json::from_value(serde_json::json!({
+            "root": "/repo",
+            "status": {
+                "entries": [],
+                "changed": 0,
+                "ignored": [],
+                "root_ignored": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy_status.watch_id, 0);
+        assert_eq!(legacy_status.flush_seq, None);
+        assert!(!legacy_status.initial);
+
+        let correlated_status = FilesStatusChanged {
+            root: PathBuf::from("/repo"),
+            status: GitStatus::default(),
+            watch_id: 7,
+            flush_seq: Some(42),
+            initial: true,
+        };
+        let status_wire = serde_json::to_value(&correlated_status).unwrap();
+        let status_roundtrip: FilesStatusChanged = serde_json::from_value(status_wire).unwrap();
+        assert_eq!(status_roundtrip, correlated_status);
     }
 
     #[test]

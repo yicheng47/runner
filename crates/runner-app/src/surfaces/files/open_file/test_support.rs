@@ -139,6 +139,109 @@ impl UnifiedViewer {
         self.held_diffs.len()
     }
 
+    pub(crate) fn release_one_held_diff(&mut self) -> bool {
+        if !self.held_diffs.is_empty() {
+            let tx = self.held_diffs.remove(0);
+            let _ = tx.send(());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn release_last_held_diff(&mut self) -> bool {
+        if let Some(tx) = self.held_diffs.pop() {
+            let _ = tx.send(());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn force_reload_tab_diff(&mut self, key: TabKey, cx: &mut Context<Self>) {
+        self.load_tab_diff_with(key, true, None, None, cx);
+    }
+
+    pub(crate) fn set_hold_hunks(&mut self, hold: bool) {
+        self.hold_hunks = hold;
+    }
+
+    pub(crate) fn release_held_hunks(&mut self) -> usize {
+        let mut released = 0;
+        for tx in self.held_hunks.drain(..) {
+            let _ = tx.send(());
+            released += 1;
+        }
+        released
+    }
+
+    pub(crate) fn held_hunks_len(&self) -> usize {
+        self.held_hunks.len()
+    }
+
+    pub(crate) fn release_one_held_hunk(&mut self) -> bool {
+        if !self.held_hunks.is_empty() {
+            let tx = self.held_hunks.remove(0);
+            let _ = tx.send(());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn set_hold_watched_status(&mut self, hold: bool) {
+        self.hold_watched_status = hold;
+    }
+
+    pub(crate) fn release_held_watched_status(&mut self) -> usize {
+        let mut released = 0;
+        for (tx, _) in self.held_watched_status.drain(..) {
+            let _ = tx.send(());
+            released += 1;
+        }
+        released
+    }
+
+    pub(crate) fn held_watched_status_ready_len(&self) -> usize {
+        self.held_watched_status
+            .iter()
+            .filter(|(_, ready)| ready.load(std::sync::atomic::Ordering::Acquire))
+            .count()
+    }
+
+    pub(crate) fn diff_read_launches(&self) -> u64 {
+        self.next_diff_read
+    }
+
+    pub(crate) fn hunk_read_launches(&self) -> u64 {
+        self.next_hunk_read
+    }
+
+    pub(crate) fn uncommitted_list_launches(&self) -> usize {
+        self.uncommitted_list_launches
+    }
+
+    pub(crate) fn loaded_diff_status(&self) -> Option<FileStatus> {
+        let tab = self.tabs.active()?;
+        let doc = self.docs.get(&tab.key)?;
+        match &doc.diff {
+            FileTabDiff::Loaded(loaded) => Some(loaded.status.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn git_status(&self) -> Option<runner_core::protocol::files::GitStatus> {
+        self.status.as_ref().map(|s| s.status.clone())
+    }
+
+    pub(crate) fn uncommitted_files_blob(&self, path: &str) -> Option<String> {
+        self.uncommitted_files
+            .as_ref()?
+            .get(path)?
+            .new_blob_id
+            .clone()
+    }
+
     pub(crate) fn set_hold_uncommitted_lists(&mut self, hold: bool) {
         self.hold_uncommitted_lists = hold;
     }

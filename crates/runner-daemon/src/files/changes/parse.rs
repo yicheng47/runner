@@ -1,7 +1,20 @@
 use super::*;
 
 /// Parses `git log -z --format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1f%P` output.
+#[cfg(test)]
 pub(crate) fn parse_commits_z(bytes: &[u8]) -> Result<Vec<CommitSummary>> {
+    Ok(parse_commits_with_first_parents_z(bytes)?
+        .into_iter()
+        .map(|(summary, _)| summary)
+        .collect())
+}
+
+/// Parses `git log -z --format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1f%P` output along
+/// with each commit's first parent SHA (if any), so `changes_snapshot` can diff
+/// commits in the log without spawning `rev-parse` or `rev-list --parents`.
+pub(super) fn parse_commits_with_first_parents_z(
+    bytes: &[u8],
+) -> Result<Vec<(CommitSummary, Option<String>)>> {
     let mut commits = Vec::new();
     for record in bytes.split(|&b| b == 0).filter(|rec| !rec.is_empty()) {
         let text = String::from_utf8_lossy(record);
@@ -12,14 +25,20 @@ pub(crate) fn parse_commits_z(bytes: &[u8]) -> Result<Vec<CommitSummary>> {
         let date: DateTime<Utc> = DateTime::parse_from_rfc3339(date_str)
             .map_err(|error| Error::msg(format!("parse commit date {date_str:?}: {error}")))?
             .with_timezone(&Utc);
-        commits.push(CommitSummary {
-            id: (*id).to_owned(),
-            short_id: (*short_id).to_owned(),
-            subject: (*subject).to_owned(),
-            author: (*author).to_owned(),
-            date,
-            parent_count: parents.split_whitespace().count(),
-        });
+        let mut parent_iter = parents.split_whitespace();
+        let first_parent = parent_iter.next().map(str::to_owned);
+        let parent_count = usize::from(first_parent.is_some()) + parent_iter.count();
+        commits.push((
+            CommitSummary {
+                id: (*id).to_owned(),
+                short_id: (*short_id).to_owned(),
+                subject: (*subject).to_owned(),
+                author: (*author).to_owned(),
+                date,
+                parent_count,
+            },
+            first_parent,
+        ));
     }
     Ok(commits)
 }

@@ -41,6 +41,10 @@ impl UnifiedViewer {
             }
             return;
         }
+        if !self.tabs.tabs().iter().any(|tab| !tab.key.is_outside()) {
+            self.changes_refresh_interrupted = false;
+            self.invalidate_uncommitted_state();
+        }
         self.tab_shown(cx);
         self.focus_active(window, cx);
     }
@@ -100,6 +104,8 @@ impl UnifiedViewer {
         self.list_open = false;
         self.open_in_open = false;
         self.ignored_refresh = None;
+        self.changes_refresh_interrupted = false;
+        self.invalidate_uncommitted_state();
     }
 
     pub(super) fn reset_root_tabs(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
@@ -113,6 +119,10 @@ impl UnifiedViewer {
             self.find = None;
             self.list_open = false;
             self.open_in_open = false;
+        }
+        if !self.tabs.tabs().iter().any(|tab| !tab.key.is_outside()) {
+            self.changes_refresh_interrupted = false;
+            self.invalidate_uncommitted_state();
         }
         if self.tabs.is_empty() {
             self.ignored_refresh = None;
@@ -333,7 +343,7 @@ impl UnifiedViewer {
         }
     }
 
-    pub(super) fn active_hunk_lines(&self) -> Vec<u32> {
+    pub(crate) fn active_hunk_lines(&self) -> Vec<u32> {
         let Some(tab) = self.tabs.active() else {
             return Vec::new();
         };
@@ -411,6 +421,8 @@ impl UnifiedViewer {
                                 FileTabDiff::Loaded(loaded)
                                     if loaded.target == key.target
                                         && loaded.base == expected_base
+                                        && doc.hint_status.as_ref().is_none_or(|s| s == &loaded.status)
+                                        && doc.hint_counts.is_none_or(|c| c == loaded.counts)
                                         && (!has_blob_hints
                                             || (loaded.old_blob_id == doc.hint_old_blob_id
                                                 && loaded.new_blob_id == doc.hint_new_blob_id))
