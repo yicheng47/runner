@@ -451,6 +451,8 @@ pub(crate) struct MissionWorkspace {
     feed_rows: Vec<FeedRow>,
     feed_block_starts: Vec<usize>,
     feed_markdown: RefCell<HashMap<String, Rc<FeedMarkdown>>>,
+    feed_markdown_image_mode: Cell<crate::ui::markdown::CompactImageMode>,
+    feed_local_images: Rc<RefCell<attachment_view::FeedLocalImages>>,
     #[cfg(test)]
     feed_block_builds: std::cell::Cell<usize>,
     feed_selection: Option<FeedSelection>,

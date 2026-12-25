@@ -354,6 +354,7 @@ impl MissionWorkspace {
                         );
                         let rebuild = this.mission.as_ref().map(|m| &m.goal_override)
                             != Some(&mission.goal_override)
+                            || this.mission.as_ref().map(|m| &m.cwd) != Some(&mission.cwd)
                             || this
                                 .roster
                                 .iter()

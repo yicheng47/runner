@@ -553,6 +553,11 @@ impl OpenDocument {
             }
             _ => {}
         }
+        if let Some(rendered) = &self.rendered {
+            rendered.update(cx, |view, cx| {
+                view.drop_atlas_textures(window.as_deref_mut(), cx)
+            });
+        }
         if let Some(canvas) = &self.svg_canvas {
             canvas.update(cx, |canvas, cx| {
                 canvas.drop_atlas_textures(window.as_deref_mut(), cx)
@@ -677,8 +682,8 @@ impl OpenDocument {
     }
 }
 
-/// A Markdown file's page and the local images it shows.
-type Rendered = (Arc<Page>, HashMap<String, Arc<gpui::Image>>);
+/// A Markdown file's page and the decoded local images it shows.
+type Rendered = (Arc<Page>, HashMap<String, markdown::MarkdownImageEntry>);
 
 type Stamp = (u64, Option<chrono::DateTime<chrono::Utc>>);
 

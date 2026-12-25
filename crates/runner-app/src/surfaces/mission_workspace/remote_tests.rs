@@ -4886,3 +4886,55 @@ fn remote_question_actions_require_host_support_and_exclude_concurrent_answers()
         .update(&mut cx, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn remote_mission_feed_never_reads_local_disk_or_fetches_remote_images() {
+    use crate::ui::markdown::RemoteImageCache;
+
+    let (_temp, cx, window, _store, fake) = setup();
+    let ws = workspace(window, &cx);
+    let msg = entry(
+        "img-msg",
+        serde_json::json!({
+            "kind": "message",
+            "text": "![HostShot](assets/shot.png)\n\n[![Remote](https://cdn.example/pic.png)](https://example.com/pic)\n"
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer": "host",
+            "feed": { "mission": "remote-mission", "entries": [msg] }
+        }),
+    );
+    cx.run_until_parked();
+
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.run_until_parked();
+
+    assert!(
+        visual.debug_bounds("COMPACT_MD_IMAGE_CHIP").is_some(),
+        "remote mission renders kFV8z chips for local and remote Markdown images"
+    );
+    assert!(
+        visual.debug_bounds("COMPACT_MD_IMAGE").is_none(),
+        "remote mission must never load local host images inline from disk"
+    );
+    ws.read_with(&visual, |ws, _| {
+        assert_eq!(
+            ws.feed_local_images.borrow().read_count,
+            0,
+            "remote mission must perform zero files_read disk reads"
+        );
+    });
+    assert_eq!(
+        visual.read(|cx| cx
+            .try_global::<RemoteImageCache>()
+            .map_or(0, |cache| cache.fetch_attempts())),
+        0,
+        "remote mission must perform zero remote HTTPS fetches"
+    );
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

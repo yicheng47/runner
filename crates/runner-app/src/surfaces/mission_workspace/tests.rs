@@ -12335,3 +12335,532 @@ fn mission_terminal_and_drawer_ctrl_insert_copy_scrollback_selection_without_scr
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn local_mission_feed_lazily_loads_workspace_images_opens_lightbox_and_blocks_remote_auto_fetch() {
+    use crate::ui::markdown::{ImageFailureReason, MarkdownImageEntry, RemoteImageCache};
+    use gpui::{Modifiers, VisualTestContext};
+
+    let (temp, mut cx, host, workspace) = mission_workspace_test();
+    let cwd = temp.path().join("workspace");
+    std::fs::create_dir_all(cwd.join("assets")).unwrap();
+    // Tall 600x1200 PNG to verify the 320px height cap and aspect-ratio preservation.
+    let tall_img = image::RgbaImage::from_pixel(600, 1200, image::Rgba([0x22, 0xc5, 0x5e, 0xff]));
+    let mut tall_png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(tall_img)
+        .write_to(&mut tall_png, image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(cwd.join("assets/tall.png"), tall_png.into_inner()).unwrap();
+    let svg_badge = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20"><rect width="80" height="20" fill="#3b82f6"/><text x="6" y="14" font-size="11" fill="#fff">ok</text></svg>"##;
+    std::fs::write(cwd.join("assets/badge.svg"), svg_badge).unwrap();
+    std::fs::write(cwd.join("assets/ask-badge.svg"), svg_badge).unwrap();
+    // File outside cwd to verify escaping `../secret.png` never loads.
+    std::fs::write(
+        temp.path().join("secret.png"),
+        runner_core::attachments::test_png(),
+    )
+    .unwrap();
+
+    let mut mission = attachment_mission();
+    mission.cwd = Some(cwd.to_string_lossy().into_owned());
+
+    // 1. Bulk 2,000-message feed projection must perform ZERO disk reads.
+    let mut bulk_events: Vec<Event> = (0..1_999)
+        .map(|i| Event {
+            id: format!("bulk-{i:04}"),
+            ts: Utc::now(),
+            crew_id: None,
+            mission_id: mission.id.clone(),
+            kind: EventKind::Message,
+            from: "coder".into(),
+            to: Default::default(),
+            signal_type: None,
+            payload: serde_json::json!({ "text": format!("Message {i}\n\n![Tall](assets/tall.png)") }),
+        })
+        .collect();
+    // Visible ask card + final message exercise both Question card and Feed message rendering
+    // inside MissionComposerInputTest's 700px height viewport.
+    bulk_events.push(signal(
+        "ask",
+        serde_json::json!({
+            "question_id": "q-img",
+            "prompt": "Check this badge:\n\n![AskBadge](assets/ask-badge.svg) ![AskRemote](https://cdn.example/r.png)",
+            "choices": ["Looks good", "Fix it"]
+        }),
+    ));
+    bulk_events.push(Event {
+        id: "msg-visible".into(),
+        ts: Utc::now(),
+        crew_id: None,
+        mission_id: mission.id.clone(),
+        kind: EventKind::Message,
+        from: "coder".into(),
+        to: Default::default(),
+        signal_type: None,
+        payload: serde_json::json!({
+            "text": concat!(
+                "![Tall](assets/tall.png)\n\n",
+                "[![Badge](assets/badge.svg)](https://example.com/badge) ",
+                "![Missing](assets/missing.png) ",
+                "![Escape](../secret.png) ",
+                "![Remote](https://img.shields.io/badge/ci-passing-green)\n",
+            )
+        }),
+    });
+
+    workspace.update(&mut cx, |this, _| {
+        this.mission_id = Some(mission.id.clone());
+        this.mission = Some(mission);
+        this.events = bulk_events;
+        this.rebuild_event_projection();
+    });
+
+    // Zero disk reads during bulk projection of 2,000 messages.
+    workspace.read_with(&cx, |this, _| {
+        assert_eq!(
+            this.feed_local_images.borrow().read_count,
+            0,
+            "bulk feed projection must perform zero files_read disk I/O"
+        );
+    });
+
+    host.update(&mut cx, |host, _, cx| {
+        host.show_feed = true;
+        cx.notify();
+    })
+    .unwrap();
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(720.), px(900.)));
+    // Deterministic state-based pump on TestAppContext::single() (zero fixed sleeps).
+    for _ in 0..16 {
+        visual.run_until_parked();
+        let settled = workspace.read_with(&visual, |this, _| {
+            let cache = this.feed_local_images.borrow();
+            cache.in_flight_is_empty()
+                && matches!(
+                    cache.entry_state("assets/tall.png"),
+                    Some(MarkdownImageEntry::Ready(_))
+                )
+                && matches!(
+                    cache.entry_state("assets/badge.svg"),
+                    Some(MarkdownImageEntry::Ready(_))
+                )
+                && matches!(
+                    cache.entry_state("assets/ask-badge.svg"),
+                    Some(MarkdownImageEntry::Ready(_))
+                )
+                && matches!(
+                    cache.entry_state("assets/missing.png"),
+                    Some(MarkdownImageEntry::Failed(ImageFailureReason::Missing))
+                )
+        });
+        if settled {
+            break;
+        }
+    }
+    visual.run_until_parked();
+
+    // Every visible local image settled to its exact expected Ready/Missing state (deduplicated reads only).
+    workspace.read_with(&visual, |this, _| {
+        let cache = this.feed_local_images.borrow();
+        assert!(cache.in_flight_is_empty());
+        assert!(matches!(
+            cache.entry_state("assets/tall.png"),
+            Some(MarkdownImageEntry::Ready(_))
+        ));
+        assert!(matches!(
+            cache.entry_state("assets/badge.svg"),
+            Some(MarkdownImageEntry::Ready(_))
+        ));
+        assert!(matches!(
+            cache.entry_state("assets/ask-badge.svg"),
+            Some(MarkdownImageEntry::Ready(_))
+        ));
+        assert!(matches!(
+            cache.entry_state("assets/missing.png"),
+            Some(MarkdownImageEntry::Failed(ImageFailureReason::Missing))
+        ));
+        assert_eq!(
+            cache.read_count, 4,
+            "expected deduplicated lazy reads for the 4 visible unique local paths only"
+        );
+    });
+    assert!(
+        visual
+            .debug_bounds("COMPACT_MD_LOCAL_IMAGE assets/ask-badge.svg")
+            .is_some(),
+        "Question card local workspace image must render inline"
+    );
+
+    // Remote HTTPS URLs in Feed must trigger ZERO network fetches.
+    assert_eq!(
+        visual.read(|cx| cx
+            .try_global::<RemoteImageCache>()
+            .map_or(0, |cache| cache.fetch_attempts())),
+        0,
+        "Mission Feed must never auto-fetch remote HTTPS images"
+    );
+
+    // Tall 600x1200 image is capped to 320px height and preserves 1:2 aspect ratio (~160x320).
+    let tall_bounds = visual
+        .debug_bounds("COMPACT_MD_LOCAL_IMAGE assets/tall.png")
+        .expect("rendered tall image");
+    assert!(
+        f32::from(tall_bounds.size.height) <= 322.5,
+        "Feed image height must cap at 320px (+border), got {:?}",
+        tall_bounds.size
+    );
+    assert!(
+        (f32::from(tall_bounds.size.width) - 160.).abs() < 4.0,
+        "600x1200 image capped at 320px height should be ~160px wide, got {:?}",
+        tall_bounds.size
+    );
+
+    // Missing, escaping, and remote URLs render fallback/kFV8z chips.
+    assert!(visual.debug_bounds("COMPACT_MD_IMAGE_CHIP").is_some());
+
+    // Drag across linked local image does not open URL; click opens allowed web URL (not lightbox).
+    let linked = visual
+        .debug_bounds("COMPACT_MD_IMAGE_LINK https://example.com/badge")
+        .expect("linked badge");
+    visual.simulate_mouse_down(
+        linked.center(),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_move(
+        linked.center() + gpui::point(px(14.), px(0.)),
+        Some(gpui::MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        linked.center() + gpui::point(px(14.), px(0.)),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.run_until_parked();
+    assert_eq!(visual.cx.opened_url(), None);
+    assert!(visual.debug_bounds("MISSION_ATTACHMENT_VIEWER 0").is_none());
+
+    visual.simulate_click(linked.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        visual.cx.opened_url().as_deref(),
+        Some("https://example.com/badge")
+    );
+    assert!(
+        visual.debug_bounds("MISSION_ATTACHMENT_VIEWER 0").is_none(),
+        "linked image opens its URL, not the lightbox"
+    );
+
+    // Dragging across the unlinked local image must not open the lightbox (ClickGuard).
+    let tall_bounds = visual
+        .debug_bounds("COMPACT_MD_LOCAL_IMAGE assets/tall.png")
+        .unwrap();
+    visual.simulate_mouse_down(
+        tall_bounds.center(),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_move(
+        tall_bounds.center() + gpui::point(px(16.), px(0.)),
+        Some(gpui::MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        tall_bounds.center() + gpui::point(px(16.), px(0.)),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("MISSION_ATTACHMENT_VIEWER 0").is_none(),
+        "dragging across an unlinked Feed image must not open the lightbox"
+    );
+
+    // Clicking the unlinked local workspace image opens the #987 lightbox.
+    visual.simulate_click(tall_bounds.center(), Modifiers::default());
+    for _ in 0..16 {
+        visual.run_until_parked();
+        let ready = workspace.read_with(&visual, |w, _| {
+            w.feed_attachments.viewer_canvas_for_test().is_some()
+        });
+        if ready && visual.debug_bounds("IMAGE_ZOOM_IN").is_some() {
+            break;
+        }
+    }
+    assert!(visual.debug_bounds("MISSION_ATTACHMENT_VIEWER 0").is_some());
+    assert!(visual.debug_bounds("IMAGE_ZOOM_IN").is_some());
+
+    // Fit / 100% zoom controls and Escape-to-close work just like attachment previews.
+    assert!(
+        visual.debug_bounds("IMAGE_ZOOM_FIT 100%").is_none(),
+        "tall 600x1200 image opens fitted below 100%"
+    );
+    let canvas = workspace.read_with(&visual, |w, _| {
+        w.feed_attachments.viewer_canvas_for_test().unwrap()
+    });
+    assert_eq!(
+        canvas.read_with(&visual, |c, _| c.image_dimensions()),
+        (600, 1200)
+    );
+    canvas.update(&mut visual, |c, cx| c.actual_size(cx));
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("IMAGE_ZOOM_FIT 100%").is_some(),
+        "100% button zooms workspace image to actual size"
+    );
+    canvas.update(&mut visual, |c, cx| c.reset_fit(cx));
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("IMAGE_ZOOM_FIT 100%").is_none(),
+        "Fit button returns tall workspace image to fitted scale"
+    );
+
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("MISSION_ATTACHMENT_VIEWER 0").is_none(),
+        "Escape closes the workspace image lightbox"
+    );
+}
+
+#[test]
+fn local_mission_feed_image_cache_settles_under_tight_budget_and_oversize_entries() {
+    use crate::ui::markdown::{ImageFailureReason, MarkdownImageEntry};
+    use gpui::{Modifiers, VisualTestContext};
+
+    let (temp, mut cx, host, workspace) = mission_workspace_test();
+    let cwd = temp.path().join("workspace");
+    std::fs::create_dir_all(cwd.join("assets")).unwrap();
+
+    // Two 2560x1800 PNGs (~18.4 MiB each raw, ~36.8 MiB raw together > 32 MiB cache cap).
+    // Inline Feed decoding selects the <=1280 mip (~4.6 MiB each, ~9.2 MiB total), while
+    // the lightbox keeps full 2560x1800 resolution.
+    let write_solid_png = |name: &str, width: u32, height: u32, rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(cwd.join("assets").join(name), buf.into_inner()).unwrap();
+    };
+    write_solid_png("screen-a.png", 2560, 1800, [0x25, 0x63, 0xeb, 0xff]);
+    write_solid_png("screen-b.png", 2560, 1800, [0x16, 0xa3, 0x4a, 0xff]);
+
+    let mut mission = attachment_mission();
+    mission.cwd = Some(cwd.to_string_lossy().into_owned());
+    let two_large = vec![Event {
+        id: "msg-two-large".into(),
+        ts: Utc::now(),
+        crew_id: None,
+        mission_id: mission.id.clone(),
+        kind: EventKind::Message,
+        from: "coder".into(),
+        to: Default::default(),
+        signal_type: None,
+        payload: serde_json::json!({
+            "text": "![A](assets/screen-a.png) ![B](assets/screen-b.png)\n"
+        }),
+    }];
+
+    workspace.update(&mut cx, |this, _| {
+        this.mission_id = Some(mission.id.clone());
+        this.mission = Some(mission.clone());
+        this.events = two_large.clone();
+        this.rebuild_event_projection();
+    });
+    host.update(&mut cx, |host, _, cx| {
+        host.show_feed = true;
+        cx.notify();
+    })
+    .unwrap();
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(720.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Default 32 MiB budget holds BOTH 2560x1800 images via bounded inline mips (~9.2 MiB total).
+    workspace.read_with(&visual, |this, _| {
+        let cache = this.feed_local_images.borrow();
+        assert!(cache.in_flight_is_empty());
+        assert_eq!(cache.read_count, 2);
+        assert_eq!(cache.entry_count(), 2);
+        assert!(
+            cache.total_pixel_bytes() <= 12 * 1024 * 1024,
+            "inline Feed mips should stay far below 32 MiB, got {}",
+            cache.total_pixel_bytes()
+        );
+    });
+    for _ in 0..5 {
+        workspace.update(&mut visual, |_, cx| cx.notify());
+        visual.run_until_parked();
+    }
+    workspace.read_with(&visual, |this, _| {
+        assert_eq!(this.feed_local_images.borrow().read_count, 2);
+    });
+
+    // Clicking a bounded inline preview still opens the #987 lightbox at full 2560x1800 resolution.
+    let screen_a = visual
+        .debug_bounds("COMPACT_MD_LOCAL_IMAGE assets/screen-a.png")
+        .expect("screen-a rendered inline");
+    visual.simulate_click(screen_a.center(), Modifiers::default());
+    visual.run_until_parked();
+    let canvas = workspace.read_with(&visual, |w, _| {
+        w.feed_attachments.viewer_canvas_for_test().unwrap()
+    });
+    assert_eq!(
+        canvas.read_with(&visual, |c, _| c.image_dimensions()),
+        (2560, 1800),
+        "lightbox must keep full 2560x1800 image resolution"
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // 2. Under a tight budget where only one image fits, eviction settles cleanly with zero thrash loop.
+    workspace.update(&mut visual, |this, cx| {
+        let mut cache = this.feed_local_images.borrow_mut();
+        cache.clear_deferring_drops();
+        cache.read_count = 0;
+        cache.set_budget(1, 6 * 1024 * 1024);
+        drop(cache);
+        this.flush_feed_image_texture_drops(cx);
+        cx.notify();
+    });
+    for _ in 0..10 {
+        workspace.update(&mut visual, |_, cx| cx.notify());
+        visual.run_until_parked();
+    }
+    workspace.read_with(&visual, |this, _| {
+        let cache = this.feed_local_images.borrow();
+        assert!(cache.in_flight_is_empty());
+        assert_eq!(
+            cache.read_count, 2,
+            "eviction on an idle Feed must settle with bounded reads instead of looping"
+        );
+        assert_eq!(cache.entry_count(), 1);
+        assert!(cache.total_pixel_bytes() <= 6 * 1024 * 1024);
+        assert!(cache.is_evicted("assets/screen-a.png") || cache.is_evicted("assets/screen-b.png"));
+    });
+    assert!(visual.debug_bounds("COMPACT_MD_IMAGE").is_some());
+    assert!(
+        visual.debug_bounds("COMPACT_MD_IMAGE_CHIP").is_some(),
+        "evicted Feed image settles to a stable fallback chip"
+    );
+
+    // 3. A alone -> B alone -> A alone under the 1-image budget recovers cleanly, prunes
+    //    evicted/path_docs retention, keeps lightbox full-res, and never loops on idle redraws.
+    let single_msg = |id: &str, text: &str| {
+        vec![Event {
+            id: id.into(),
+            ts: Utc::now(),
+            crew_id: None,
+            mission_id: mission.id.clone(),
+            kind: EventKind::Message,
+            from: "coder".into(),
+            to: Default::default(),
+            signal_type: None,
+            payload: serde_json::json!({ "text": text }),
+        }]
+    };
+    workspace.update(&mut visual, |this, cx| {
+        let mut cache = this.feed_local_images.borrow_mut();
+        cache.clear_deferring_drops();
+        cache.read_count = 0;
+        cache.set_budget(1, 6 * 1024 * 1024);
+        drop(cache);
+        this.flush_feed_image_texture_drops(cx);
+        this.events = single_msg("msg-a-1", "![A](assets/screen-a.png)\n");
+        this.rebuild_event_projection();
+        cx.notify();
+    });
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("COMPACT_MD_LOCAL_IMAGE assets/screen-a.png")
+        .is_some());
+    workspace.read_with(&visual, |this, _| {
+        assert_eq!(this.feed_local_images.borrow().read_count, 1);
+    });
+
+    // Switch to B alone -> evicts A, and A is pruned from evicted_paths & path_docs once not drawn.
+    workspace.update(&mut visual, |this, cx| {
+        this.events = single_msg("msg-b-1", "![B](assets/screen-b.png)\n");
+        this.rebuild_event_projection();
+        cx.notify();
+    });
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("COMPACT_MD_LOCAL_IMAGE assets/screen-b.png")
+        .is_some());
+    workspace.read_with(&visual, |this, _| {
+        let cache = this.feed_local_images.borrow();
+        assert_eq!(cache.read_count, 2);
+        assert!(!cache.is_evicted("assets/screen-a.png"));
+        assert!(
+            cache.path_docs_len() <= 1,
+            "path_docs should prune off-screen evicted paths, got {}",
+            cache.path_docs_len()
+        );
+    });
+
+    // Return to A alone -> recovers inline image + full-res lightbox, with zero idle loop.
+    workspace.update(&mut visual, |this, cx| {
+        this.events = single_msg("msg-a-2", "![A](assets/screen-a.png)\n");
+        this.rebuild_event_projection();
+        cx.notify();
+    });
+    visual.run_until_parked();
+    let recovered_a = visual
+        .debug_bounds("COMPACT_MD_LOCAL_IMAGE assets/screen-a.png")
+        .expect("previously evicted Feed image must recover when revisited alone");
+    for _ in 0..5 {
+        workspace.update(&mut visual, |_, cx| cx.notify());
+        visual.run_until_parked();
+    }
+    workspace.read_with(&visual, |this, _| {
+        assert_eq!(
+            this.feed_local_images.borrow().read_count,
+            3,
+            "revisited Feed image must stay stable with zero idle refetch loop"
+        );
+    });
+    visual.simulate_click(recovered_a.center(), Modifiers::default());
+    visual.run_until_parked();
+    let canvas = workspace.read_with(&visual, |w, _| {
+        w.feed_attachments.viewer_canvas_for_test().unwrap()
+    });
+    assert_eq!(
+        canvas.read_with(&visual, |c, _| c.image_dimensions()),
+        (2560, 1800)
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // 4. Single oversize entry exceeding max_pixel_bytes stays strictly within budget with zero loop.
+    workspace.update(&mut visual, |this, cx| {
+        let mut cache = this.feed_local_images.borrow_mut();
+        cache.clear_deferring_drops();
+        cache.read_count = 0;
+        cache.set_budget(4, 1024);
+        drop(cache);
+        this.flush_feed_image_texture_drops(cx);
+        this.events = single_msg("msg-oversize", "![A](assets/screen-a.png)\n");
+        this.rebuild_event_projection();
+        cx.notify();
+    });
+    for _ in 0..6 {
+        workspace.update(&mut visual, |_, cx| cx.notify());
+        visual.run_until_parked();
+    }
+    workspace.read_with(&visual, |this, _| {
+        let cache = this.feed_local_images.borrow();
+        assert!(cache.in_flight_is_empty());
+        assert_eq!(cache.read_count, 1);
+        assert_eq!(cache.total_pixel_bytes(), 0);
+        assert!(matches!(
+            cache.entry_state("assets/screen-a.png"),
+            Some(MarkdownImageEntry::Failed(ImageFailureReason::TooLarge))
+        ));
+    });
+    assert!(visual.debug_bounds("COMPACT_MD_IMAGE").is_none());
+    assert!(visual.debug_bounds("COMPACT_MD_IMAGE_CHIP").is_some());
+}

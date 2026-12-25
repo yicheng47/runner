@@ -152,6 +152,9 @@ impl UnifiedViewer {
         {
             doc.source = !source;
         }
+        if source && let Some(rendered) = self.active_rendered().cloned() {
+            rendered.update(cx, |view, _| view.request_remote_resync());
+        }
         self.search(cx);
         self.focus_active(window, cx);
         cx.notify();

@@ -16,6 +16,8 @@ use super::draw::{
     note_compact_exit, note_compact_move, note_compact_press, note_compact_release, Draw, Surface,
 };
 use super::layout::{selected_range, Row, RowKind};
+use super::links::CompactImageMode;
+use super::remote_images::MarkdownImageEntry;
 use super::view::Position;
 use super::Page;
 use crate::surfaces::files::syntax::SyntaxTheme;
@@ -30,9 +32,23 @@ thread_local! {
 }
 
 /// Callback invoked when a Compact code block's height changes (toggling Wrap
-/// or gaining/losing its horizontal scrollbar), used by virtualized hosts to
-/// remeasure their list items without retaining global state.
+/// or gaining/losing its horizontal scrollbar) or a lazy local feed image
+/// resolves, used by virtualized hosts to remeasure their list items without
+/// retaining global state.
 pub(crate) type CompactHeightHandler = Rc<dyn Fn(&mut App)>;
+
+pub(crate) type CompactImageResolver = Rc<dyn Fn(&str) -> MarkdownImageEntry>;
+pub(crate) type CompactLightboxOpener = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Host-provided lazy local image lookup and lightbox opener for a local
+/// Mission Feed or Question card. `None` on every other Compact surface so
+/// remote missions, Role/Crew prompts, Skills, Chat Info, and Template Import
+/// perform zero disk reads and zero network fetches.
+#[derive(Clone)]
+pub(crate) struct CompactLocalImages {
+    pub(crate) resolve: CompactImageResolver,
+    pub(crate) open_lightbox: CompactLightboxOpener,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FeedSelection {
@@ -81,9 +97,14 @@ pub(crate) struct FeedMarkdown {
 impl FeedMarkdown {
     const ROWS_PER_ENTRY: usize = 4;
 
+    #[cfg(test)]
     pub(crate) fn new(text: &str) -> Self {
+        Self::new_with_images(text, CompactImageMode::NoRoot)
+    }
+
+    pub(crate) fn new_with_images(text: &str, mode: CompactImageMode) -> Self {
         Self {
-            page: Page::parse_compact(text),
+            page: Page::parse_compact_with_images(text, mode),
         }
     }
 
@@ -116,6 +137,7 @@ impl FeedMarkdown {
         selection_color: Hsla,
         selection_handler: &FeedSelectionHandler,
         on_height_change: Option<CompactHeightHandler>,
+        local_images: Option<&CompactLocalImages>,
         cx: &App,
     ) -> AnyElement {
         let start = chunk * Self::ROWS_PER_ENTRY;
@@ -129,6 +151,7 @@ impl FeedMarkdown {
             selection_color,
             Some(selection_handler),
             on_height_change.as_ref(),
+            local_images,
             cx,
         )
     }
@@ -141,6 +164,8 @@ impl FeedMarkdown {
         selection: Option<&FeedSelection>,
         selection_color: Hsla,
         selection_handler: Option<&FeedSelectionHandler>,
+        on_height_change: Option<&CompactHeightHandler>,
+        local_images: Option<&CompactLocalImages>,
         cx: &App,
     ) -> AnyElement {
         render_compact_rows(
@@ -151,7 +176,8 @@ impl FeedMarkdown {
             selection,
             selection_color,
             selection_handler,
-            None,
+            on_height_change,
+            local_images,
             cx,
         )
     }
@@ -290,6 +316,7 @@ impl Element for CompactPreviewElement {
             crate::theme::accent(),
             None,
             None,
+            None,
             cx,
         );
         let layout_id = child.request_layout(window, cx);
@@ -377,6 +404,7 @@ fn render_compact_rows(
     selection_color: Hsla,
     selection_handler: Option<&FeedSelectionHandler>,
     on_height_change: Option<&CompactHeightHandler>,
+    local_images: Option<&CompactLocalImages>,
     cx: &App,
 ) -> AnyElement {
     let is_end = range.end == page.rows.len();
@@ -430,6 +458,7 @@ fn render_compact_rows(
                     selection_color,
                     selection_handler,
                     on_height_change,
+                    local_images,
                     cx,
                 },
                 index,

@@ -269,6 +269,10 @@ impl MissionWorkspace {
         })
         .detach();
         let store_revisions = app_store.read(cx).revisions;
+        cx.on_release(|this: &mut Self, cx| {
+            this.drop_feed_image_textures(cx);
+        })
+        .detach();
         Self {
             client: super::super::front_page::FrontPageClient::local(
                 app_store.read(cx).client.clone(),
@@ -319,6 +323,8 @@ impl MissionWorkspace {
             feed_rows: Vec::new(),
             feed_block_starts: Vec::new(),
             feed_markdown: RefCell::new(HashMap::new()),
+            feed_markdown_image_mode: Cell::new(crate::ui::markdown::CompactImageMode::NoRoot),
+            feed_local_images: Rc::new(RefCell::new(Default::default())),
             #[cfg(test)]
             feed_block_builds: std::cell::Cell::new(0),
             feed_selection: None,
@@ -474,6 +480,7 @@ impl MissionWorkspace {
         self.rail_return_focus = None;
         self.rail_pending_show_changes = self.rail_pending_show_changes.wrapping_add(1);
         self.switch_draft(Some(&mission_id));
+        self.feed_local_images.borrow_mut().clear_deferring_drops();
         self.feed_attachments = Default::default();
         self.mission_id = Some(mission_id);
         self.pending_mark_viewed_session = None;
@@ -549,6 +556,7 @@ impl MissionWorkspace {
         self.pending_mark_viewed_session = None;
         self.mark_viewed_task = None;
         self.rail_files.release(cx);
+        self.drop_feed_image_textures(cx);
         if self.presentation.release_feed() {
             self.generation += 1;
         }
@@ -673,6 +681,10 @@ impl MissionWorkspace {
             .feed_row_key(top.item_ix)
             .map(|(id, part)| (id.to_owned(), part));
         self.event_ids = self.events.iter().map(|event| event.id.clone()).collect();
+        let image_mode = self.feed_image_mode();
+        if self.feed_markdown_image_mode.replace(image_mode) != image_mode {
+            self.feed_markdown.borrow_mut().clear();
+        }
         let goal = self.goal();
         for block in &self.feed_blocks {
             if let FeedBlock::Goal { id, text, .. } = block {

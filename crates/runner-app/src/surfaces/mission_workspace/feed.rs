@@ -221,6 +221,7 @@ impl MissionWorkspace {
     }
 
     pub(super) fn render_mission_feed(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.begin_feed_image_render_pass();
         self.feed_vertical_padding = px(48. * self.settings(cx).app_zoom);
         self.feed_was_near_bottom = self.feed_is_near_bottom();
         if self.feed_was_near_bottom {
@@ -238,8 +239,11 @@ impl MissionWorkspace {
             window.defer(cx, move |_, cx| {
                 let _ = root.update(cx, |this, cx| {
                     this.feed_was_near_bottom = this.feed_is_near_bottom();
-                    if this.feed_was_near_bottom && this.feed_has_new_messages {
+                    let cleared_unread = this.feed_was_near_bottom && this.feed_has_new_messages;
+                    if cleared_unread {
                         this.feed_has_new_messages = false;
+                    }
+                    if cleared_unread || this.feed_local_images.borrow().has_prunable_evictions() {
                         cx.notify();
                     }
                 });
@@ -729,10 +733,14 @@ impl MissionWorkspace {
     }
 
     pub(super) fn cached_feed_markdown(&self, event_id: &str, text: &str) -> Rc<FeedMarkdown> {
+        let mode = self.feed_image_mode();
+        if self.feed_markdown_image_mode.replace(mode) != mode {
+            self.feed_markdown.borrow_mut().clear();
+        }
         self.feed_markdown
             .borrow_mut()
             .entry(event_id.to_owned())
-            .or_insert_with(|| Rc::new(FeedMarkdown::new(text)))
+            .or_insert_with(|| Rc::new(FeedMarkdown::new_with_images(text, mode)))
             .clone()
     }
 
@@ -740,9 +748,12 @@ impl MissionWorkspace {
         &self,
         event_id: &str,
         text: &str,
+        lightbox_header: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let handler = self.feed_selection_handler(cx);
+        let height_handler = self.feed_height_handler(event_id, cx);
+        let local_images = self.feed_local_images_context(event_id, lightbox_header, cx);
         let selection_color = crate::terminal::element::to_hsla(
             app_settings::terminal_palette(self.settings(cx), theme::active_variant()).selection,
             1.,
@@ -754,6 +765,8 @@ impl MissionWorkspace {
             self.feed_selection.as_ref(),
             selection_color,
             Some(&handler),
+            Some(&height_handler),
+            local_images.as_ref(),
             cx,
         )
     }
@@ -866,44 +879,47 @@ impl MissionWorkspace {
             FeedBlock::AskCard {
                 event, question_id, ..
             } => self.render_mission_ask_card(event, question_id, cx),
-            FeedBlock::Goal { id, ts, text } => div()
-                .id(SharedString::from(format!("mission-goal-{id}")))
-                .px_4()
-                .flex()
-                .items_start()
-                .gap_3()
-                .child(RoleAvatar::new("human".to_owned(), 35.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(theme::text_meta())
-                                .text_color(theme::faint())
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::muted())
-                                        .child(crate::i18n::text("heading.goal")),
-                                )
-                                .child(
-                                    ts.with_timezone(&chrono::Local)
-                                        .format(crate::i18n::text("date.time"))
-                                        .to_string(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .mt_1()
-                                .text_size(theme::text_body())
-                                .child(self.render_feed_markdown(&id, &text, cx)),
-                        ),
-                )
-                .into_any_element(),
+            FeedBlock::Goal { id, ts, text } => {
+                let time_label = ts
+                    .with_timezone(&chrono::Local)
+                    .format(crate::i18n::text("date.time"))
+                    .to_string();
+                let header_label = format!("{} · {time_label}", crate::i18n::text("heading.goal"));
+                div()
+                    .id(SharedString::from(format!("mission-goal-{id}")))
+                    .px_4()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(RoleAvatar::new("human".to_owned(), 35.))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(theme::text_meta())
+                                    .text_color(theme::faint())
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::muted())
+                                            .child(crate::i18n::text("heading.goal")),
+                                    )
+                                    .child(time_label),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(theme::text_body())
+                                    .child(self.render_feed_markdown(&id, &text, header_label, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            }
         }
     }
 
@@ -1010,6 +1026,18 @@ impl MissionWorkspace {
                                         .selection,
                                         1.,
                                     );
+                                    let lightbox_author = match event.from.as_str() {
+                                        "human" => crate::i18n::text("word.you").to_owned(),
+                                        "runner" => crate::i18n::text("word.system").to_owned(),
+                                        handle => format!("@{handle}"),
+                                    };
+                                    let lightbox_header =
+                                        format!("{lightbox_author} · {}", format_event_time(event));
+                                    let local_images = self.feed_local_images_context(
+                                        &event.id,
+                                        lightbox_header,
+                                        cx,
+                                    );
                                     Some(markdown.render_row(
                                         part,
                                         &event.id,
@@ -1018,6 +1046,7 @@ impl MissionWorkspace {
                                         selection_color,
                                         &self.feed_selection_handler(cx),
                                         Some(self.feed_height_handler(&event.id, cx)),
+                                        local_images.as_ref(),
                                         cx,
                                     ))
                                 }
@@ -1373,13 +1402,17 @@ impl MissionWorkspace {
                     .child(choice),
             );
         }
+        let lightbox_header = match &time {
+            Some(t) => format!("@{asker} · {t}"),
+            None => format!("@{asker}"),
+        };
         let prompt = if prompt.is_empty() {
             div()
                 .text_color(theme::faint())
                 .child(crate::i18n::text("ui.no_prompt"))
                 .into_any_element()
         } else {
-            self.render_feed_markdown(&markdown_id, &prompt, cx)
+            self.render_feed_markdown(&markdown_id, &prompt, lightbox_header, cx)
         };
         let mut header = div()
             .flex()

@@ -89,6 +89,9 @@ impl UnifiedViewer {
             }
             self.refresh_ignored(key, cx);
         }
+        if let Some(rendered) = self.active_rendered().cloned() {
+            rendered.update(cx, |view, _| view.request_remote_resync());
+        }
         self.search(cx);
         self.notify_owner(cx);
         cx.notify();
@@ -396,6 +399,9 @@ impl UnifiedViewer {
                     self.read_file(key, cx);
                 } else if let (Some(view), Some(line)) = (existing_view, target_line) {
                     view.update(cx, |v, cx| v.scroll_to_line(line, cx));
+                }
+                if let Some(rendered) = self.active_rendered().cloned() {
+                    rendered.update(cx, |view, _| view.request_remote_resync());
                 }
                 self.search(cx);
                 self.focus_active(window, cx);

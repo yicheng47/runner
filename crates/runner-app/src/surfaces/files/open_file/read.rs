@@ -187,11 +187,11 @@ pub(super) fn read_text_or_svg_file(
                 let rendered = markdown.then(|| {
                     let page = Page::parse(document.text(), relative);
                     let images = page
-                        .images()
+                        .local_images()
                         .into_iter()
-                        .filter_map(|image| {
-                            let decoded = read_image(client, root, &image)?;
-                            Some((image, decoded))
+                        .map(|image| {
+                            let decoded = read_local_markdown_image(client, root, &image);
+                            (image, decoded)
                         })
                         .collect();
                     (Arc::new(page), images)
@@ -205,16 +205,18 @@ pub(super) fn read_text_or_svg_file(
     )
 }
 
-fn read_image(client: &DaemonClient, root: &Path, path: &str) -> Option<Arc<gpui::Image>> {
-    let format = markdown::image_format(path)?;
-    let bytes = match client.files_read(root, path, true, None).ok()? {
-        FileContent::Text { bytes, .. } => bytes.0,
-        FileContent::Binary {
-            bytes: Some(bytes), ..
-        } => bytes.0,
-        _ => return None,
+fn read_local_markdown_image(
+    client: &DaemonClient,
+    root: &Path,
+    path: &str,
+) -> markdown::MarkdownImageEntry {
+    let Some(format) = markdown::image_format(path) else {
+        return markdown::MarkdownImageEntry::Failed(markdown::ImageFailureReason::Failed);
     };
-    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+    match client.files_read(root, path, true, None) {
+        Ok(content) => markdown::decode_local_markdown_image(format, content),
+        Err(_) => markdown::MarkdownImageEntry::Failed(markdown::ImageFailureReason::Failed),
+    }
 }
 
 impl UnifiedViewer {

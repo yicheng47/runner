@@ -55,7 +55,7 @@ pub(crate) enum RowKind {
     },
     Heading(u8, Inline),
     Paragraph(Inline),
-    Image(ImageRef),
+    Images(Vec<ImageRef>),
     /// The header bar above a code block's first line.
     CodeHeader {
         code: Arc<CodeBlock>,
@@ -108,7 +108,7 @@ impl Row {
                 .collect::<Vec<_>>()
                 .join("\t"),
             RowKind::Html(line) => line.clone(),
-            RowKind::CodeHeader { .. } | RowKind::Image(_) | RowKind::Rule => String::new(),
+            RowKind::CodeHeader { .. } | RowKind::Images(_) | RowKind::Rule => String::new(),
         }
     }
 
@@ -215,7 +215,7 @@ fn compact_margins(block: &Block) -> (CompactKind, f32, f32) {
         Block::Heading(_, _) => (CompactKind::Other, 8., 4.),
         Block::Quote(_) | Block::Code(_) | Block::Table { .. } => (CompactKind::Other, 8., 8.),
         Block::Rule => (CompactKind::Other, 12., 12.),
-        Block::Html(_) | Block::Image(_) => (CompactKind::Other, 6., 6.),
+        Block::Html(_) | Block::Images(_) => (CompactKind::Other, 6., 6.),
     }
 }
 
@@ -234,7 +234,7 @@ fn document_top(block: &Block) -> f32 {
         Block::Heading(1 | 2, _) => 24.,
         Block::Heading(3, _) => 20.,
         Block::Heading(_, _) => 16.,
-        Block::Paragraph(_) | Block::Image(_) | Block::Html(_) => 10.,
+        Block::Paragraph(_) | Block::Images(_) | Block::Html(_) => 10.,
         Block::Code(_) | Block::Table { .. } => 12.,
         Block::Rule => 16.,
         Block::Quote(_) | Block::List { .. } => 0.,
@@ -335,7 +335,7 @@ fn flatten_blocks(
                     push(rows, RowKind::Paragraph(text.clone()), gap);
                 }
             }
-            Block::Image(image) => push(rows, RowKind::Image(image.clone()), gap),
+            Block::Images(images) => push(rows, RowKind::Images(images.clone()), gap),
             Block::Code(code) => {
                 push(rows, RowKind::CodeHeader { code: code.clone() }, gap);
                 for line in 0..code.document.line_count() {

@@ -10,7 +10,7 @@ All members inside one mission share the chosen directory. Inside a Git reposito
 
 ## Feed, attachments, and inbox push
 
-The **Feed** records messages, structured questions, answers, and lifecycle events in one persistent log. Use the composer at the bottom to steer the team—start with `@` to pick recipient chips (only addressed members wake), or send with no recipients to broadcast. In local missions you can paste screenshots, drag files, or click **Attach files** (up to 8 items, 10 MiB per image).
+The **Feed** records messages, structured questions, answers, and lifecycle events in one persistent log. Use the composer at the bottom to steer the team—start with `@` to pick recipient chips (only addressed members wake), or send with no recipients to broadcast. In local missions you can paste screenshots, drag files, or click **Attach files** (up to 8 items, 10 MiB per image); Markdown image references to workspace files also render inline in messages and question cards (click an unlinked image to inspect it full size), while remote image URLs stay as alt-text chips without auto-fetching.
 
 When a member asks a question with `runner ask`, pick an option on its feed card (or click **Dismiss** to clear attention without replying, and **Reopen** if you still need to answer). Runner pushes `[inbox]` notices straight into recipients' terminals when new messages arrive; if an unsent draft in an agent's terminal holds delivery, the pane displays **Inbox waiting** so you can send or clear the draft, or click **Deliver now** (any unsent draft may be sent with the inbox notice).
 

@@ -344,6 +344,30 @@ impl DecodedImage {
         }
     }
 
+    /// Extracts the largest mip level whose dimensions fit within
+    /// `max_texture_side` (preserving the image's logical `(width, height)`)
+    /// so inline Markdown previews stay bounded in memory.
+    pub(crate) fn into_inline_render_image(
+        self,
+        max_texture_side: u32,
+    ) -> (Arc<RenderImage>, u32, u32) {
+        let cap = max_texture_side.clamp(1, MAX_TEXTURE_SIDE) as i32;
+        let render = match self.kind {
+            DecodedImageKind::Raster(mut levels) => {
+                if let Some(pos) = levels.iter().position(|level| {
+                    let sz = level.size(0);
+                    sz.width.0 <= cap && sz.height.0 <= cap
+                }) {
+                    levels.swap_remove(pos)
+                } else {
+                    levels.pop().expect("decoded raster has at least one level")
+                }
+            }
+            DecodedImageKind::Svg { raster, .. } => raster,
+        };
+        (render, self.width, self.height)
+    }
+
     #[cfg(test)]
     pub(crate) fn levels(&self) -> &[Arc<RenderImage>] {
         match &self.kind {
@@ -632,8 +656,20 @@ pub(crate) fn svg_target_device_size(
 
 /// Parses an SVG off the UI thread with host filesystem references disabled,
 /// checks resolved intrinsic dimensions before allocating any pixels, and
-/// produces an initial bounded raster texture.
+/// produces an initial bounded raster texture at `1×` logical size.
 pub(crate) fn decode_svg_image(bytes: &[u8], file_size: u64) -> DecodeOutcome {
+    decode_svg_image_at_scale(bytes, file_size, 1.0, MAX_TEXTURE_SIDE)
+}
+
+/// Like [`decode_svg_image`], rasterizing the initial texture at `scale×`
+/// logical size (clamped to `max_texture_side` and [`MAX_TEXTURE_SIDE`]) while
+/// preserving the SVG's logical `(width, height)`.
+pub(crate) fn decode_svg_image_at_scale(
+    bytes: &[u8],
+    file_size: u64,
+    scale: f32,
+    max_texture_side: u32,
+) -> DecodeOutcome {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return DecodeOutcome::Failed;
     };
@@ -651,7 +687,15 @@ pub(crate) fn decode_svg_image(bytes: &[u8], file_size: u64) -> DecodeOutcome {
         }
         Err(None) => return DecodeOutcome::Failed,
     };
-    let (tex_w, tex_h) = svg_target_device_size(width, height, width as f32, height as f32);
+    let cap = max_texture_side.clamp(1, MAX_TEXTURE_SIDE) as f32;
+    let iw = width.max(1) as f32;
+    let ih = height.max(1) as f32;
+    let mut eff_scale = scale.max(1.0);
+    if iw * eff_scale > cap || ih * eff_scale > cap {
+        eff_scale = (cap / iw).min(cap / ih);
+    }
+    let tex_w = (iw * eff_scale).round().clamp(1.0, cap) as u32;
+    let tex_h = (ih * eff_scale).round().clamp(1.0, cap) as u32;
     let Some(raster) = rasterize_svg_tree(&tree, tex_w, tex_h) else {
         return DecodeOutcome::Failed;
     };
@@ -665,6 +709,25 @@ pub(crate) fn decode_svg_image(bytes: &[u8], file_size: u64) -> DecodeOutcome {
             raster_size: (tex_w, tex_h),
         },
     })
+}
+
+/// Rasterizes an SVG safely with [`safe_svg_options`] and encodes it as PNG
+/// bytes for clipboard copy in the lightbox viewer.
+pub(crate) fn rasterize_svg_to_png(bytes: &[u8], scale: f32) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let tree = usvg::Tree::from_str(text, safe_svg_options()).ok()?;
+    let (width, height) = svg_resolved_dimensions(&tree).ok()?;
+    let scale = scale.max(1.0);
+    let (tex_w, tex_h) =
+        svg_target_device_size(width, height, width as f32 * scale, height as f32 * scale);
+    let svg_size = tree.size();
+    let mut pixmap = tiny_skia::Pixmap::new(tex_w, tex_h)?;
+    let transform = tiny_skia::Transform::from_scale(
+        tex_w as f32 / svg_size.width(),
+        tex_h as f32 / svg_size.height(),
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    pixmap.encode_png().ok()
 }
 
 pub(crate) enum DecodeOutcome {

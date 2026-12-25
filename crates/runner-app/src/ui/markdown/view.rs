@@ -15,7 +15,9 @@ use super::code::{CodeBlockId, CodeBlockStates, COPIED_DURATION};
 use super::draw::{ClickGuard, Draw, Look, Surface, MARGIN};
 use super::layout::{selected_range, RowKind};
 use super::links::LinkTarget;
+use super::remote_images::{MarkdownImageEntry, RemoteImageCache};
 use super::{CodeBlock, Page};
+use crate::surfaces::files::image::release_render_images;
 use crate::ui::Scrollbar;
 
 /// Opens a link's target: a URL in the browser, a file in a new tab.
@@ -39,7 +41,7 @@ pub(crate) struct MarkdownView {
     /// The Markdown file's path from the root, for its links.
     path: String,
     /// Decoded local images, by their path from the root.
-    images: HashMap<String, Arc<gpui::Image>>,
+    images: HashMap<String, MarkdownImageEntry>,
     list: ListState,
     scrollbar: Entity<Scrollbar>,
     /// The width and line height the rows not yet drawn were last given a height for.
@@ -53,17 +55,27 @@ pub(crate) struct MarkdownView {
     code_states: CodeBlockStates,
     /// The file was deleted: the page is dimmed and its links do nothing.
     deleted: bool,
+    /// Incremented whenever `self.page` changes; remote HTTPS fetches are gated
+    /// on first `render()` for each generation so Source-only and inactive tabs
+    /// never trigger network requests.
+    page_generation: u64,
+    synced_generation: Option<u64>,
 }
 
 impl MarkdownView {
     pub(crate) fn new(
         page: Arc<Page>,
         path: String,
-        images: HashMap<String, Arc<gpui::Image>>,
+        images: HashMap<String, MarkdownImageEntry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let list = ListState::new(page.rows.len(), ListAlignment::Top, px(400.));
         let owner = cx.entity_id();
+        cx.on_release(move |this: &mut Self, cx| {
+            this.drop_atlas_textures(None, cx);
+            RemoteImageCache::unregister_view(owner, cx);
+        })
+        .detach();
+        let list = ListState::new(page.rows.len(), ListAlignment::Top, px(400.));
         let scrollbar = cx.new(|_| Scrollbar::list(list.clone(), owner).fixed_width());
         Self {
             page,
@@ -79,7 +91,49 @@ impl MarkdownView {
             click_guard: ClickGuard::default(),
             code_states: CodeBlockStates::default(),
             deleted: false,
+            page_generation: 0,
+            synced_generation: None,
         }
+    }
+
+    pub(crate) fn drop_atlas_textures(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        let textures: Vec<_> = self
+            .images
+            .drain()
+            .filter_map(|(_, entry)| match entry {
+                MarkdownImageEntry::Ready(img) => Some(img.render),
+                _ => None,
+            })
+            .collect();
+        if !textures.is_empty() {
+            release_render_images(textures, window, cx);
+        }
+    }
+
+    fn request_remote_images(&mut self, cx: &mut Context<Self>) {
+        let urls = self.page.remote_images();
+        if urls.is_empty() && !cx.has_global::<RemoteImageCache>() {
+            return;
+        }
+        RemoteImageCache::sync_view_urls(cx.weak_entity(), &urls, cx);
+    }
+
+    /// Marks this view to resync its remote URLs on its next `render()`, so an
+    /// inactive tab whose cached image was evicted reloads on activation while
+    /// cache hits remain free and Source-only views never fetch.
+    pub(crate) fn request_remote_resync(&mut self) {
+        self.synced_generation = None;
+    }
+
+    pub(super) fn on_remote_image_resolved(&mut self, url: &str, cx: &mut Context<Self>) {
+        let rows = self.page.rows_with_remote_image(url);
+        if rows.is_empty() {
+            return;
+        }
+        for row in rows {
+            self.list.remeasure_items(row..row + 1);
+        }
+        cx.notify();
     }
 
     pub(crate) fn focus_handle(&self) -> &FocusHandle {
@@ -91,7 +145,7 @@ impl MarkdownView {
     }
 
     #[cfg(test)]
-    pub(crate) fn images(&self) -> &HashMap<String, Arc<gpui::Image>> {
+    pub(crate) fn images(&self) -> &HashMap<String, MarkdownImageEntry> {
         &self.images
     }
 
@@ -101,7 +155,7 @@ impl MarkdownView {
     pub(crate) fn set_page(
         &mut self,
         page: Arc<Page>,
-        images: HashMap<String, Arc<gpui::Image>>,
+        mut images: HashMap<String, MarkdownImageEntry>,
         cx: &mut Context<Self>,
     ) {
         let same_text = self.page.matches_text(&page);
@@ -110,8 +164,27 @@ impl MarkdownView {
         }
         let old = self.page.rows.len();
         let top = self.list.logical_scroll_top();
+        let mut stale_textures = Vec::new();
+        for (key, old_entry) in self.images.drain() {
+            if let MarkdownImageEntry::Ready(old_img) = old_entry {
+                let keep = images.get(&key).is_some_and(|next| {
+                    matches!(next, MarkdownImageEntry::Ready(next_img) if next_img.same_content(&old_img))
+                });
+                if keep {
+                    images.insert(key, MarkdownImageEntry::Ready(old_img));
+                } else {
+                    stale_textures.push(old_img.render);
+                }
+            }
+        }
+        if !stale_textures.is_empty() {
+            release_render_images(stale_textures, None, cx);
+        }
         self.page = page;
         self.images = images;
+        self.page_generation = self.page_generation.wrapping_add(1);
+        self.synced_generation = None;
+        RemoteImageCache::unregister_view(cx.entity_id(), cx);
         self.code_states.prune();
         if !same_text {
             self.selection = None;
@@ -386,15 +459,14 @@ impl MarkdownView {
 }
 
 fn same_images(
-    left: &HashMap<String, Arc<gpui::Image>>,
-    right: &HashMap<String, Arc<gpui::Image>>,
+    left: &HashMap<String, MarkdownImageEntry>,
+    right: &HashMap<String, MarkdownImageEntry>,
 ) -> bool {
     left.len() == right.len()
         && left.iter().all(|(key, left_img)| {
-            right.get(key).is_some_and(|right_img| {
-                Arc::ptr_eq(left_img, right_img)
-                    || (left_img.format == right_img.format && left_img.bytes == right_img.bytes)
-            })
+            right
+                .get(key)
+                .is_some_and(|right_img| left_img.same_content(right_img))
         })
 }
 
@@ -407,9 +479,12 @@ pub(super) fn document_allows_click(view: &gpui::WeakEntity<MarkdownView>, cx: &
 
 impl Render for MarkdownView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.synced_generation != Some(self.page_generation) {
+            self.synced_generation = Some(self.page_generation);
+            self.request_remote_images(cx);
+        }
         let look = Rc::new(Look::current(window, cx));
         let page = self.page.clone();
-        let images = Rc::new(self.images.clone());
         let path: SharedString = self.path.clone().into();
         let open_link = self.open_link.clone().filter(|_| !self.deleted);
         let selection = self.selection;
@@ -520,15 +595,19 @@ impl Render for MarkdownView {
                         None => 0..0,
                     };
                     let top = if index == 0 { 0. } else { row.top };
-                    let code_states = &entity.read(cx).code_states;
+                    let state = entity.read(cx);
+                    let remote_cache = cx.try_global::<RemoteImageCache>();
+                    let reduce_motion = crate::platform_ui::reduce_motion(cx);
                     let draw = Draw {
                         surface: Surface::Document {
                             look: &look,
-                            images: &images,
+                            images: &state.images,
+                            remote_cache,
+                            reduce_motion,
                             from: &path,
                             open_link: open_link.clone(),
                             view: view.clone(),
-                            code_states,
+                            code_states: &state.code_states,
                             top,
                         },
                         index,
