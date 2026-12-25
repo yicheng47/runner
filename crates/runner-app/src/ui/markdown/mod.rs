@@ -11,6 +11,7 @@ mod front_matter;
 mod layout;
 mod links;
 mod parse;
+mod remote_images;
 mod view;
 
 #[cfg(test)]
@@ -31,17 +32,25 @@ use crate::surfaces::files::highlight::{self, Grammar, Highlights};
 
 pub(crate) use draw::reset_compact_press;
 pub(crate) use feed::{
-    render_compact, render_compact_clamped, CompactHeightHandler, FeedMarkdown, FeedSelection,
-    FeedSelectionHandler, FeedSelectionPhase,
+    render_compact, render_compact_clamped, CompactHeightHandler, CompactLightboxOpener,
+    CompactLocalImages, FeedMarkdown, FeedSelection, FeedSelectionHandler, FeedSelectionPhase,
 };
 #[cfg(test)]
 pub(crate) use feed::{HIGHLIGHT_COUNT, LINE_COUNT, PARSE_COUNT, RENDER_COUNT};
 #[cfg(test)]
 pub(crate) use layout::Marker;
 pub(crate) use layout::{Row, RowKind};
-pub(crate) use links::{image_format, LinkTarget};
+pub(crate) use links::{image_format, CompactImageMode, LinkTarget, MarkdownImageSource};
 #[cfg(test)]
-pub(crate) use links::{route, route_web};
+pub(crate) use links::{route, route_web, BlockedImageReason};
+pub(crate) use remote_images::{
+    decode_local_markdown_image, decode_local_markdown_image_with_max_side, ImageFailureReason,
+    MarkdownImageEntry, MAX_FEED_INLINE_TEXTURE_SIDE,
+};
+#[cfg(test)]
+pub(crate) use remote_images::{
+    fetch_remote_image_with, FetchRequest, RemoteImageCache, RemoteImageTransport, TransportStep,
+};
 #[cfg(test)]
 pub(crate) use view::DRAWN_CODE_BYTES;
 pub(crate) use view::{MarkdownView, OpenLink, Position};
@@ -93,15 +102,15 @@ impl Inline {
     }
 }
 
-/// A local image, by its path from the root, and the link it sits in.
+/// An image referenced in Markdown, its typed source, alt text, and outer link.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ImageRef {
-    pub(crate) path: String,
+    pub(crate) source: MarkdownImageSource,
     pub(crate) alt: String,
     pub(crate) link: Option<Arc<str>>,
 }
 
-/// Inline content: text, or a local image drawn as itself.
+/// Inline content: text, or an image drawn inline / as a fallback chip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Piece {
     Text(Inline),
@@ -492,8 +501,8 @@ pub(crate) enum Block {
     FrontMatter(FrontMatter),
     Heading(u8, Inline),
     Paragraph(Inline),
-    /// A local image on a line of its own.
-    Image(ImageRef),
+    /// One or more consecutive images flowing horizontally in a wrapping row.
+    Images(Vec<ImageRef>),
     Code(Arc<CodeBlock>),
     Quote(Vec<Block>),
     List {
@@ -538,12 +547,18 @@ impl Page {
         }
     }
 
-    /// Parses `text` for the Compact look (feed, question cards, prompts,
-    /// Skills preview and Info popover).
+    /// Parses `text` for the Compact look without a workspace root (prompts,
+    /// Skills preview, Chat Info popover, Template Import).
+    #[cfg(test)]
     pub(crate) fn parse_compact(text: &str) -> Self {
+        Self::parse_compact_with_images(text, CompactImageMode::NoRoot)
+    }
+
+    /// Parses `text` for the Compact look under the given image policy.
+    pub(crate) fn parse_compact_with_images(text: &str, mode: CompactImageMode) -> Self {
         #[cfg(test)]
         feed::PARSE_COUNT.set(feed::PARSE_COUNT.get() + 1);
-        let blocks = parse::parse_compact_blocks(text);
+        let blocks = parse::parse_compact_blocks(text, mode);
         let mut rows = Vec::new();
         let bottom = layout::flatten(&blocks, layout::LayoutLook::Compact, &mut rows);
         Self {
@@ -560,7 +575,7 @@ impl Page {
     pub(super) fn parse_compact_with_tokens(text: &str, code_tokens: &mut Vec<Arc<()>>) -> Self {
         #[cfg(test)]
         feed::PARSE_COUNT.set(feed::PARSE_COUNT.get() + 1);
-        let mut blocks = parse::parse_compact_blocks(text);
+        let mut blocks = parse::parse_compact_blocks(text, CompactImageMode::NoRoot);
         let mut index = 0;
         assign_state_tokens(&mut blocks, code_tokens, &mut index);
         let mut rows = Vec::new();
@@ -586,9 +601,9 @@ impl Page {
         #[cfg(test)]
         feed::PARSE_COUNT.set(feed::PARSE_COUNT.get() + 1);
         let prefix = &full_text[..prefix_len.min(full_text.len())];
-        let mut blocks = parse::parse_compact_blocks(prefix);
+        let mut blocks = parse::parse_compact_blocks(prefix, CompactImageMode::NoRoot);
         if has_code_block(&blocks) {
-            let full_blocks = parse::parse_compact_blocks(full_text);
+            let full_blocks = parse::parse_compact_blocks(full_text, CompactImageMode::NoRoot);
             let mut full_codes = Vec::new();
             collect_code_blocks(&full_blocks, &mut full_codes);
             let mut index = 0;
@@ -703,7 +718,7 @@ impl Page {
                 ) => la == lb && ba == bb && same_code(a, b),
                 (RowKind::Heading(la, ia), RowKind::Heading(lb, ib)) => la == lb && ia == ib,
                 (RowKind::Paragraph(ia), RowKind::Paragraph(ib)) => ia == ib,
-                (RowKind::Image(ia), RowKind::Image(ib)) => ia == ib,
+                (RowKind::Images(ia), RowKind::Images(ib)) => ia == ib,
                 (RowKind::CodeHeader { code: a }, RowKind::CodeHeader { code: b }) => {
                     same_code(a, b)
                 }
@@ -741,16 +756,22 @@ impl Page {
     }
 
     /// Every local image the page shows, by its path from the root.
-    pub(crate) fn images(&self) -> Vec<String> {
+    pub(crate) fn local_images(&self) -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
         let mut add = |image: &ImageRef| {
-            if !found.contains(&image.path) {
-                found.push(image.path.clone());
+            if let Some(path) = image.source.as_local()
+                && !found.iter().any(|existing| existing == path)
+            {
+                found.push(path.to_owned());
             }
         };
         for row in &self.rows {
             match &row.kind {
-                RowKind::Image(image) => add(image),
+                RowKind::Images(images) => {
+                    for image in images {
+                        add(image);
+                    }
+                }
                 RowKind::TableRow { cells, .. } => {
                     for piece in cells.iter().flatten() {
                         if let Piece::Image(image) = piece {
@@ -762,5 +783,56 @@ impl Page {
             }
         }
         found
+    }
+
+    /// Every unique remote `https://` image URL referenced in the page.
+    pub(crate) fn remote_images(&self) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut add = |image: &ImageRef| {
+            if let Some(url) = image.source.as_remote()
+                && !found.iter().any(|existing| existing == url)
+            {
+                found.push(url.to_owned());
+            }
+        };
+        for row in &self.rows {
+            match &row.kind {
+                RowKind::Images(images) => {
+                    for image in images {
+                        add(image);
+                    }
+                }
+                RowKind::TableRow { cells, .. } => {
+                    for piece in cells.iter().flatten() {
+                        if let Piece::Image(image) = piece {
+                            add(image);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// Indices of rows referencing `url` as a remote image (either in an image
+    /// row or inside a table cell), for targeted remeasurement when a fetch settles.
+    pub(super) fn rows_with_remote_image(&self, url: &str) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let matches = match &row.kind {
+                    RowKind::Images(images) => images
+                        .iter()
+                        .any(|img| img.source.as_remote() == Some(url)),
+                    RowKind::TableRow { cells, .. } => cells.iter().flatten().any(|piece| {
+                        matches!(piece, Piece::Image(img) if img.source.as_remote() == Some(url))
+                    }),
+                    _ => false,
+                };
+                matches.then_some(index)
+            })
+            .collect()
     }
 }

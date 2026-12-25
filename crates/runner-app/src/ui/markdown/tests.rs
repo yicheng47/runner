@@ -315,7 +315,19 @@ fn local_images_stand_alone_and_remote_ones_show_their_alt_text() {
         .iter()
         .map(|block| match block {
             Block::Paragraph(text) => format!("p:{}", text.text),
-            Block::Image(image) => format!("img:{}:{}", image.path, image.alt),
+            Block::Images(images) => {
+                let items: Vec<_> = images
+                    .iter()
+                    .map(|image| match &image.source {
+                        MarkdownImageSource::Local(path) => format!("local:{path}:{}", image.alt),
+                        MarkdownImageSource::Remote(url) => format!("remote:{url}:{}", image.alt),
+                        MarkdownImageSource::Blocked { raw, reason } => {
+                            format!("blocked:{reason:?}:{raw}:{}", image.alt)
+                        }
+                    })
+                    .collect();
+                format!("imgs:[{}]", items.join(","))
+            }
             other => format!("{other:?}"),
         })
         .collect();
@@ -323,13 +335,17 @@ fn local_images_stand_alone_and_remote_ones_show_their_alt_text() {
         kinds,
         [
             "p:Intro ",
-            "img:assets/shot.png:Shot",
+            "imgs:[local:assets/shot.png:Shot]",
             "p: after",
-            "p:badge ci",
-            "p:up",
+            "imgs:[remote:https://img.shields.io/x.svg:badge,remote:https://x/ci.svg:ci]",
+            "imgs:[blocked:EscapesRoot:../../escape.png:up]",
         ]
     );
-    assert_eq!(page.images(), ["assets/shot.png"]);
+    assert_eq!(page.local_images(), ["assets/shot.png"]);
+    assert_eq!(
+        page.remote_images(),
+        ["https://img.shields.io/x.svg", "https://x/ci.svg"]
+    );
 }
 
 #[test]
@@ -371,23 +387,26 @@ fn linked_and_table_images_stay_images() {
     let page = page(
         "[![Shot](shot.png)](guide.md) after\n\n| Logo | Name |\n| --- | --- |\n| ![Logo](logo.svg) | Runner |\n",
     );
-    let Block::Image(image) = &page.blocks[0] else {
+    let Block::Images(images) = &page.blocks[0] else {
         panic!("{:?}", page.blocks);
     };
     assert_eq!(
-        image,
-        &ImageRef {
-            path: "docs/shot.png".into(),
+        images,
+        &[ImageRef {
+            source: MarkdownImageSource::Local("docs/shot.png".into()),
             alt: "Shot".into(),
             link: Some(Arc::from("guide.md")),
-        }
+        }]
     );
     assert!(matches!(&page.blocks[1], Block::Paragraph(text) if text.text == " after"));
     let Block::Table { rows, .. } = &page.blocks[2] else {
         panic!("{:?}", page.blocks);
     };
-    assert!(matches!(&rows[0][0][..], [Piece::Image(image)] if image.path == "docs/logo.svg"));
-    assert_eq!(page.images(), ["docs/shot.png", "docs/logo.svg"]);
+    assert!(matches!(
+        &rows[0][0][..],
+        [Piece::Image(image)] if image.source == MarkdownImageSource::Local("docs/logo.svg".into())
+    ));
+    assert_eq!(page.local_images(), ["docs/shot.png", "docs/logo.svg"]);
 }
 
 #[test]
@@ -501,14 +520,15 @@ fn link_text_on_both_sides_of_a_linked_image_stays_linked() {
     let page = page(
         "[before ![image](image.png) after](guide.md)\n\n| x |\n| - |\n| [a ![i](i.png) b](t.md) |\n",
     );
-    let [Block::Paragraph(before), Block::Image(image), Block::Paragraph(after), Block::Table { rows, .. }] =
+    let [Block::Paragraph(before), Block::Images(images), Block::Paragraph(after), Block::Table { rows, .. }] =
         &page.blocks[..]
     else {
         panic!("{:?}", page.blocks);
     };
     assert_eq!(before.text, "before ");
     assert_eq!(before.links, [(0..7, Arc::from("guide.md"))]);
-    assert_eq!(image.link.as_deref(), Some("guide.md"));
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].link.as_deref(), Some("guide.md"));
     assert_eq!(after.text, " after");
     assert_eq!(after.links, [(0..6, Arc::from("guide.md"))]);
     let [Piece::Text(a), Piece::Image(i), Piece::Text(b)] = &rows[0][0][..] else {
@@ -723,18 +743,24 @@ fn compact_images_render_as_alt_text_without_disk_access() {
         "| Icon | Label |\n| --- | --- |\n| ![CellImg](icon.png) | Runner |\n",
     );
     let compact = Page::parse_compact(source);
-    assert!(compact.images().is_empty());
-    assert!(compact
-        .rows
-        .iter()
-        .all(|row| !matches!(row.kind, RowKind::Image(_))));
+    // Without a workspace root, relative local paths never enter local_images
+    // (zero disk access), while https:// becomes a non-fetching Remote chip.
+    assert!(compact.local_images().is_empty());
+    assert_eq!(compact.remote_images(), ["https://img.example/x.png"]);
     assert_eq!(compact.rows[0].text(), "Shot");
-    assert_eq!(compact.rows[1].text(), "Linked and Remote");
+    assert_eq!(compact.rows[1].text(), "Linked and ");
     let RowKind::Paragraph(linked) = &compact.rows[1].kind else {
         panic!("{:?}", compact.rows[1]);
     };
     assert_eq!(linked.links, [(0..6, Arc::from("https://example.com"))]);
-    assert_eq!(compact.rows[3].text(), "CellImg\tRunner");
+    assert!(matches!(
+        &compact.rows[2].kind,
+        RowKind::Images(images) if images.len() == 1
+            && images[0].source == MarkdownImageSource::Remote("https://img.example/x.png".into())
+            && images[0].alt == "Remote"
+    ));
+    assert_eq!(compact.rows[2].text(), "");
+    assert_eq!(compact.rows[4].text(), "CellImg\tRunner");
 }
 
 #[test]
@@ -1018,6 +1044,8 @@ impl Render for MarkdownDragTest {
             None,
             theme::raised(),
             Some(&self.handler),
+            None,
+            None,
             cx,
         ))
     }
@@ -1031,6 +1059,8 @@ impl Render for MarkdownLinkDragTest {
             None,
             theme::raised(),
             Some(&self.handler),
+            None,
+            None,
             cx,
         ))
     }
@@ -1553,6 +1583,8 @@ impl Render for CompactAsyncHighlightTest {
             None,
             theme::raised(),
             None,
+            None,
+            None,
             cx,
         ))
     }
@@ -1696,6 +1728,8 @@ impl Render for CompactCodeInteractiveTest {
                 None,
                 theme::raised(),
                 Some(&self.handler),
+                None,
+                None,
                 cx,
             ))
             .child(render_compact(
@@ -2145,6 +2179,8 @@ impl Render for CompactSyntaxThemeReuseTest {
                 None,
                 theme::raised(),
                 None,
+                None,
+                None,
                 cx,
             ))
             .when(self.show_code, |el| {
@@ -2154,6 +2190,8 @@ impl Render for CompactSyntaxThemeReuseTest {
                     None,
                     theme::raised(),
                     None,
+                    None,
+                    None,
                     cx,
                 ))
                 .child(self.code_b.render_all(
@@ -2161,6 +2199,8 @@ impl Render for CompactSyntaxThemeReuseTest {
                     cx.entity_id(),
                     None,
                     theme::raised(),
+                    None,
+                    None,
                     None,
                     cx,
                 ))
@@ -2864,7 +2904,7 @@ fn front_matter_recognizes_only_one_header_preserves_body_blocks_and_suppresses_
     assert_eq!(front_matter_count, 1, "only one leading header recognized");
 
     // Metadata image syntax must never produce image requests; body images still load.
-    assert_eq!(parsed.images(), ["assets/real.png"]);
+    assert_eq!(parsed.local_images(), ["assets/real.png"]);
 
     assert!(matches!(
         &parsed.blocks[0],
@@ -2875,7 +2915,11 @@ fn front_matter_recognizes_only_one_header_preserves_body_blocks_and_suppresses_
     ));
     assert!(matches!(&parsed.blocks[1], Block::Heading(2, h) if h.text == "Real Heading"));
     assert!(matches!(&parsed.blocks[2], Block::Paragraph(p) if p.links.len() == 1));
-    assert!(matches!(&parsed.blocks[3], Block::Image(img) if img.path == "assets/real.png"));
+    assert!(matches!(
+        &parsed.blocks[3],
+        Block::Images(imgs) if imgs.len() == 1
+            && imgs[0].source == MarkdownImageSource::Local("assets/real.png".into())
+    ));
     assert!(matches!(&parsed.blocks[4], Block::List { .. }));
     assert!(matches!(&parsed.blocks[5], Block::Quote(_)));
     assert!(matches!(&parsed.blocks[6], Block::Code(_)));
@@ -2893,14 +2937,14 @@ fn front_matter_recognizes_only_one_header_preserves_body_blocks_and_suppresses_
         meta_only.blocks.first(),
         Some(Block::FrontMatter(FrontMatter::Fields { .. }))
     ));
-    assert!(meta_only.images().is_empty());
+    assert!(meta_only.local_images().is_empty());
 
     let nested_meta = page("---\nmedia:\n  cover: \"![nested](nested.png)\"\n---\nPlain body.\n");
     assert!(matches!(
         nested_meta.blocks.first(),
         Some(Block::FrontMatter(FrontMatter::Yaml(_)))
     ));
-    assert!(nested_meta.images().is_empty());
+    assert!(nested_meta.local_images().is_empty());
 
     // Plain scalar continuation line starting with `!` is valid YAML and must
     // fold into the field with zero image requests.
@@ -2930,7 +2974,7 @@ fn front_matter_recognizes_only_one_header_preserves_body_blocks_and_suppresses_
         ]
     );
     assert_eq!(body.text, "Body");
-    assert!(parsed.images().is_empty());
+    assert!(parsed.local_images().is_empty());
 }
 
 #[test]
@@ -3514,5 +3558,1076 @@ fn front_matter_visual_layout_wrapping_selection_and_reload() {
             .unwrap()
             .as_deref(),
         Some("  name: Alice\n  role: Editor\nNotes")
+    );
+}
+
+// ── Inline Markdown images (#1786) ─────────────────────────────────────
+
+fn encode_test_png(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([0x3b, 0x82, 0xf6, 0xff]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png");
+    out.into_inner()
+}
+
+fn encode_test_webp(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([0x10, 0xb9, 0x81, 0xff]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::WebP)
+        .expect("encode webp");
+    out.into_inner()
+}
+
+fn test_badge_svg(width: u32, height: u32, label: &str) -> Vec<u8> {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><rect width="{width}" height="{height}" rx="3" fill="#2ea44f"/><text x="8" y="14" font-size="11" fill="#ffffff">{label}</text></svg>"##
+    )
+    .into_bytes()
+}
+
+#[test]
+fn consecutive_inline_images_group_into_one_wrapping_row_while_text_splits() {
+    let source = concat!(
+        "## ![HeadIcon](icon.svg) Heading\n\n",
+        "[![Stars](https://img.shields.io/github/stars/yicheng47/runner)](https://github.com/yicheng47/runner) ",
+        "[![License](https://img.shields.io/badge/license-MIT-blue)](https://example.com/license)\n\n",
+        "![Solo](solo.png)\n\n",
+        "Before ![Mid](mid.png) after\n\n",
+        "| Badges |\n| --- |\n| ![A](a.svg) ![B](https://img.shields.io/badge/b-ok-green) |\n",
+    );
+    let parsed = page(source);
+
+    // Heading flattens images to alt text.
+    assert!(matches!(&parsed.blocks[0], Block::Heading(2, h) if h.text == "HeadIcon Heading"));
+    // Consecutive linked badges separated only by whitespace group into one horizontal row.
+    let Block::Images(badges) = &parsed.blocks[1] else {
+        panic!("expected badge row, got {:?}", parsed.blocks[1]);
+    };
+    assert_eq!(badges.len(), 2);
+    assert_eq!(
+        badges[0].source,
+        MarkdownImageSource::Remote("https://img.shields.io/github/stars/yicheng47/runner".into())
+    );
+    assert_eq!(
+        badges[0].link.as_deref(),
+        Some("https://github.com/yicheng47/runner")
+    );
+    assert_eq!(
+        badges[1].source,
+        MarkdownImageSource::Remote("https://img.shields.io/badge/license-MIT-blue".into())
+    );
+    assert_eq!(
+        badges[1].link.as_deref(),
+        Some("https://example.com/license")
+    );
+    // Blank line starts a separate standalone image row.
+    assert!(matches!(&parsed.blocks[2], Block::Images(imgs) if imgs.len() == 1));
+    // Mixed text + image splits cleanly into neighboring paragraphs.
+    assert!(matches!(&parsed.blocks[3], Block::Paragraph(p) if p.text == "Before "));
+    assert!(matches!(&parsed.blocks[4], Block::Images(imgs) if imgs.len() == 1));
+    assert!(matches!(&parsed.blocks[5], Block::Paragraph(p) if p.text == " after"));
+    // Table cells keep both local and remote Piece::Image inline.
+    let Block::Table { rows, .. } = &parsed.blocks[6] else {
+        panic!("{:?}", parsed.blocks[6]);
+    };
+    assert_eq!(rows[0][0].len(), 2);
+    assert!(matches!(&rows[0][0][0], Piece::Image(i) if i.source.as_local() == Some("docs/a.svg")));
+    assert!(matches!(
+        &rows[0][0][1],
+        Piece::Image(i) if i.source.as_remote() == Some("https://img.shields.io/badge/b-ok-green")
+    ));
+    // Row::text() for image rows is empty and deterministic; table row text uses alt text.
+    assert_eq!(parsed.rows[1].text(), "");
+    assert_eq!(parsed.rows[7].text(), "AB");
+}
+
+#[test]
+fn image_source_routing_enforces_root_and_https_across_modes() {
+    let sample = concat!(
+        "![Local](assets/shot.png)\n\n",
+        "![RootRel](/images/logo.svg)\n\n",
+        "![Https](https://cdn.example.com/pic?v=1)\n\n",
+        "![Http](http://insecure.example.com/pic.png)\n\n",
+        "![File](file:///etc/passwd)\n\n",
+        "![Data](data:image/png;base64,AAAA)\n\n",
+        "![Js](javascript:alert(1))\n\n",
+        "![Escape](../../secret.png)\n\n",
+        "![Backslash](assets\\shot.png)\n\n",
+        "![EncBackslash](assets%5Cshot.png)\n\n",
+        "![Creds](https://user:pass@example.com/pic.png)\n\n",
+        "![ProtoRel](//example.com/pic.png)\n",
+    );
+
+    // Document mode (Files): local relative + root-relative -> Local; https -> Remote;
+    // all unsafe schemes / escaping / backslashes / creds -> Blocked (never local or remote).
+    let doc = Page::parse(sample, "docs/README.md");
+    assert_eq!(
+        doc.local_images(),
+        ["docs/assets/shot.png", "images/logo.svg"]
+    );
+    assert_eq!(doc.remote_images(), ["https://cdn.example.com/pic?v=1"]);
+    assert!(matches!(
+        &doc.blocks[3],
+        Block::Images(imgs) if matches!(imgs[0].source, MarkdownImageSource::Blocked { reason: BlockedImageReason::HttpsOnly, .. })
+    ));
+    assert!(matches!(
+        &doc.blocks[4],
+        Block::Images(imgs) if matches!(imgs[0].source, MarkdownImageSource::Blocked { reason: BlockedImageReason::UnsupportedScheme, .. })
+    ));
+    assert!(matches!(
+        &doc.blocks[7],
+        Block::Images(imgs) if matches!(imgs[0].source, MarkdownImageSource::Blocked { reason: BlockedImageReason::EscapesRoot, .. })
+    ));
+    assert!(matches!(
+        &doc.blocks[8],
+        Block::Images(imgs) if matches!(imgs[0].source, MarkdownImageSource::Blocked { reason: BlockedImageReason::EscapesRoot, .. })
+    ));
+    assert!(matches!(
+        &doc.blocks[9],
+        Block::Images(imgs) if matches!(imgs[0].source, MarkdownImageSource::Blocked { reason: BlockedImageReason::EscapesRoot, .. })
+    ));
+    assert!(matches!(
+        &doc.blocks[10],
+        Block::Images(imgs) if matches!(imgs[0].source, MarkdownImageSource::Blocked { reason: BlockedImageReason::UnsupportedScheme, .. })
+    ));
+
+    // Compact LocalWorkspace (local mission with mission.cwd): resolves relative against "".
+    let local_feed = Page::parse_compact_with_images(sample, CompactImageMode::LocalWorkspace);
+    assert_eq!(
+        local_feed.local_images(),
+        ["assets/shot.png", "images/logo.svg"]
+    );
+    assert_eq!(
+        local_feed.remote_images(),
+        ["https://cdn.example.com/pic?v=1"]
+    );
+
+    // Compact RemoteMission: zero local_images, local relative becomes RemoteHostLocal chip.
+    let remote_feed = Page::parse_compact_with_images(sample, CompactImageMode::RemoteMission);
+    assert!(remote_feed.local_images().is_empty());
+    assert_eq!(
+        remote_feed.remote_images(),
+        ["https://cdn.example.com/pic?v=1"]
+    );
+    assert!(matches!(
+        &remote_feed.blocks[0],
+        Block::Images(imgs) if matches!(
+            &imgs[0].source,
+            MarkdownImageSource::Blocked { raw, reason: BlockedImageReason::RemoteHostLocal }
+                if raw == "assets/shot.png"
+        )
+    ));
+
+    // Compact NoRoot (Role/Crew prompts, Skills, Chat Info, Template Import): zero local_images;
+    // relative paths and blocked schemes stay inline alt text; only https:// is a Remote chip.
+    let no_root = Page::parse_compact_with_images(sample, CompactImageMode::NoRoot);
+    assert!(no_root.local_images().is_empty());
+    assert_eq!(no_root.remote_images(), ["https://cdn.example.com/pic?v=1"]);
+    assert!(matches!(&no_root.blocks[0], Block::Paragraph(p) if p.text == "Local"));
+    assert!(matches!(&no_root.blocks[3], Block::Paragraph(p) if p.text == "Http"));
+    assert!(matches!(&no_root.blocks[7], Block::Paragraph(p) if p.text == "Escape"));
+
+    // Fallback labels when alt text is empty.
+    assert_eq!(
+        MarkdownImageSource::Local("assets/screens/shot.png".into()).fallback_label(),
+        "shot.png"
+    );
+    assert_eq!(
+        MarkdownImageSource::Remote(
+            "https://img.shields.io/github/stars/yicheng47/runner?style=flat".into()
+        )
+        .fallback_label(),
+        "img.shields.io/runner"
+    );
+    assert_eq!(
+        MarkdownImageSource::Remote("https://example.com/".into()).fallback_label(),
+        "example.com"
+    );
+}
+
+#[test]
+fn remote_image_fetcher_enforces_https_redirects_size_timeout_and_sniffing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct ScriptedTransport {
+        calls: Mutex<Vec<(String, &'static str, &'static str)>>,
+        handler: Box<dyn Fn(&FetchRequest) -> TransportStep + Send + Sync>,
+    }
+
+    impl RemoteImageTransport for ScriptedTransport {
+        fn get(&self, req: &FetchRequest) -> TransportStep {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((req.url.to_string(), req.accept, req.user_agent));
+            (self.handler)(req)
+        }
+    }
+
+    // 1. Plain http:// and credentialed URLs are rejected before calling transport.
+    let never_called = ScriptedTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_| panic!("transport must not be called")),
+    };
+    assert_eq!(
+        fetch_remote_image_with(&never_called, "http://example.com/a.png").err(),
+        Some(ImageFailureReason::HttpsOnly)
+    );
+    assert_eq!(
+        fetch_remote_image_with(&never_called, "https://user:pass@example.com/a.png").err(),
+        Some(ImageFailureReason::UnsupportedScheme)
+    );
+    assert_eq!(
+        fetch_remote_image_with(&never_called, "file:///etc/passwd").err(),
+        Some(ImageFailureReason::UnsupportedScheme)
+    );
+    assert!(never_called.calls.lock().unwrap().is_empty());
+
+    // Production ReqwestTransport client builds cleanly and rejects plain HTTP locally before dialing.
+    let reqwest_transport = super::remote_images::ReqwestTransport::new();
+    assert!(super::remote_images::ReqwestTransport::build_client().is_ok());
+    assert_eq!(
+        fetch_remote_image_with(&reqwest_transport, "http://127.0.0.1:1/nope.png").err(),
+        Some(ImageFailureReason::HttpsOnly)
+    );
+
+    // 2. HTTPS-to-HTTP redirect downgrade is rejected.
+    let downgrade = ScriptedTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_| TransportStep::Redirect {
+            location: Some("http://downgrade.example/img.png".into()),
+        }),
+    };
+    assert_eq!(
+        fetch_remote_image_with(&downgrade, "https://safe.example/start").err(),
+        Some(ImageFailureReason::HttpsOnly)
+    );
+    assert_eq!(downgrade.calls.lock().unwrap().len(), 1);
+
+    // 3. Redirect hop cap: 5 hops succeed; 6th redirect is rejected.
+    let png_bytes = encode_test_png(12, 8);
+    let png_for_5 = png_bytes.clone();
+    let five_hops = ScriptedTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(move |req| {
+            let path = req.url.path();
+            if let Some(n) = path
+                .strip_prefix("/hop/")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if n < 5 {
+                    return TransportStep::Redirect {
+                        location: Some(format!("/hop/{}", n + 1)),
+                    };
+                }
+            }
+            TransportStep::Ok {
+                content_type: Some("application/octet-stream".into()),
+                content_length: Some(png_for_5.len() as u64),
+                body: Box::new(std::io::Cursor::new(png_for_5.clone())),
+            }
+        }),
+    };
+    let decoded = fetch_remote_image_with(&five_hops, "https://cdn.example/hop/0")
+        .expect("5 redirects should succeed");
+    assert_eq!((decoded.width, decoded.height), (12, 8));
+    let recorded = five_hops.calls.lock().unwrap();
+    assert_eq!(recorded.len(), 6);
+    assert_eq!(recorded[0].1, super::remote_images::IMAGE_ACCEPT_HEADER);
+    assert!(recorded[0].2.starts_with("Runner/"));
+    drop(recorded);
+
+    let six_hops = ScriptedTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|req| {
+            let n = req
+                .url
+                .path()
+                .strip_prefix("/hop/")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            TransportStep::Redirect {
+                location: Some(format!("/hop/{}", n + 1)),
+            }
+        }),
+    };
+    assert_eq!(
+        fetch_remote_image_with(&six_hops, "https://cdn.example/hop/0").err(),
+        Some(ImageFailureReason::Failed)
+    );
+    assert_eq!(six_hops.calls.lock().unwrap().len(), 6);
+
+    // 4. Streaming 10 MiB cap: Content-Length > 10 MiB aborts before reading any body bytes.
+    struct PanicReader;
+    impl std::io::Read for PanicReader {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("must not read body when Content-Length exceeds cap");
+        }
+    }
+    let header_oversized = ScriptedTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_| TransportStep::Ok {
+            content_type: Some("image/png".into()),
+            content_length: Some(super::remote_images::MAX_REMOTE_IMAGE_BYTES + 1),
+            body: Box::new(PanicReader),
+        }),
+    };
+    assert_eq!(
+        fetch_remote_image_with(&header_oversized, "https://cdn.example/huge").err(),
+        Some(ImageFailureReason::TooLarge)
+    );
+
+    // Streaming > 10 MiB without Content-Length aborts immediately on crossing 10 MiB.
+    struct InfiniteZeroReader {
+        reads: Arc<AtomicUsize>,
+    }
+    impl std::io::Read for InfiniteZeroReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            buf.fill(0);
+            Ok(buf.len())
+        }
+    }
+    let chunk_reads = Arc::new(AtomicUsize::new(0));
+    let reads_clone = Arc::clone(&chunk_reads);
+    let stream_oversized = ScriptedTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(move |_| TransportStep::Ok {
+            content_type: Some("image/png".into()),
+            content_length: None,
+            body: Box::new(InfiniteZeroReader {
+                reads: Arc::clone(&reads_clone),
+            }),
+        }),
+    };
+    assert_eq!(
+        fetch_remote_image_with(&stream_oversized, "https://cdn.example/stream-huge").err(),
+        Some(ImageFailureReason::TooLarge)
+    );
+    assert!(
+        chunk_reads.load(Ordering::Relaxed) <= 700,
+        "must stop streaming promptly past 10 MiB"
+    );
+
+    // 5. Timeout fallback.
+    let timeout_transport = ScriptedTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_| TransportStep::TimedOut),
+    };
+    assert_eq!(
+        fetch_remote_image_with(&timeout_transport, "https://cdn.example/slow").err(),
+        Some(ImageFailureReason::TimedOut)
+    );
+
+    // 6. HTTP 200 HTML (even containing inline <svg>), JSON, and plain text are rejected.
+    for (ct, body) in [
+        (
+            Some("text/html; charset=utf-8"),
+            b"<!DOCTYPE html><html><body><svg><rect width=\"10\" height=\"10\"/></svg>404</body></html>".as_slice(),
+        ),
+        (
+            None,
+            b"<html><body><svg xmlns=\"http://www.w3.org/2000/svg\"></svg></body></html>".as_slice(),
+        ),
+        (
+            Some("application/json"),
+            br#"{"error":"<svg></svg>"}"#.as_slice(),
+        ),
+        (Some("text/plain"), b"Not found".as_slice()),
+        (
+            Some("text/plain; charset=utf-8"),
+            "Error: 图片不可用".as_bytes(),
+        ),
+    ] {
+        let body = body.to_vec();
+        let ct = ct.map(str::to_owned);
+        let err_page = ScriptedTransport {
+            calls: Mutex::new(Vec::new()),
+            handler: Box::new(move |_| TransportStep::Ok {
+                content_type: ct.clone(),
+                content_length: Some(body.len() as u64),
+                body: Box::new(std::io::Cursor::new(body.clone())),
+            }),
+        };
+        assert_eq!(
+            fetch_remote_image_with(&err_page, "https://cdn.example/error-200").err(),
+            Some(ImageFailureReason::Failed)
+        );
+    }
+
+    // 7. Extensionless shields.io-style SVG (2x rasterized, logical size preserved) + extensionless WebP.
+    let badge_svg = test_badge_svg(96, 20, "passing");
+    let badge_transport = ScriptedTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(move |_| TransportStep::Ok {
+            content_type: Some("image/svg+xml;charset=utf-8".into()),
+            content_length: Some(badge_svg.len() as u64),
+            body: Box::new(std::io::Cursor::new(badge_svg.clone())),
+        }),
+    };
+    let badge = fetch_remote_image_with(
+        &badge_transport,
+        "https://img.shields.io/github/stars/yicheng47/runner?style=flat-square",
+    )
+    .expect("extensionless shields.io SVG should decode");
+    assert_eq!((badge.width, badge.height), (96, 20));
+    let tex_size = badge.render.size(0);
+    assert_eq!(
+        (tex_size.width.0, tex_size.height.0),
+        (192, 40),
+        "SVG should rasterize at 2x logical size for HiDPI crispness"
+    );
+
+    let webp_bytes = encode_test_webp(24, 16);
+    let webp_transport = ScriptedTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(move |_| TransportStep::Ok {
+            content_type: None,
+            content_length: Some(webp_bytes.len() as u64),
+            body: Box::new(std::io::Cursor::new(webp_bytes.clone())),
+        }),
+    };
+    let webp = fetch_remote_image_with(
+        &webp_transport,
+        "https://github.com/user-attachments/assets/550e8400-e29b-41d4-a716-446655440000",
+    )
+    .expect("extensionless WebP should sniff via magic bytes");
+    assert_eq!((webp.width, webp.height), (24, 16));
+}
+
+#[test]
+fn safe_markdown_image_decoding_handles_raster_svg_sandbox_limits_and_corrupt_bytes() {
+    use super::remote_images::decode_markdown_bytes;
+
+    // SVG with <text> and blocked external file/https <image> hrefs decodes safely at 2x.
+    let sandboxed_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20"><rect width="80" height="20" fill="#111"/><image href="file:///etc/passwd" width="20" height="20"/><image href="https://evil.example/track.png" width="20" height="20"/><text x="4" y="14" font-size="12" fill="#fff">build</text></svg>"##;
+    let decoded = decode_markdown_bytes(
+        sandboxed_svg,
+        sandboxed_svg.len() as u64,
+        Some(gpui::ImageFormat::Svg),
+        None,
+    )
+    .expect("sandboxed SVG decodes cleanly");
+    assert_eq!((decoded.width, decoded.height), (80, 20));
+    assert_eq!(
+        (
+            decoded.render.size(0).width.0,
+            decoded.render.size(0).height.0
+        ),
+        (160, 40)
+    );
+
+    // Oversized SVG dimensions rejected before allocating pixels.
+    let huge_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="20000"><rect width="20000" height="20000"/></svg>"#;
+    assert_eq!(
+        decode_markdown_bytes(
+            huge_svg,
+            huge_svg.len() as u64,
+            Some(gpui::ImageFormat::Svg),
+            None
+        )
+        .err(),
+        Some(ImageFailureReason::TooLarge)
+    );
+
+    // Oversized PNG header (> MAX_IMAGE_SIDE) rejected cleanly with TooLarge.
+    let mut oversized_png = encode_test_png(1, 1);
+    // Patch IHDR width to 20_000 (bytes 16..20) and recompute IHDR CRC (bytes 29..33).
+    oversized_png[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+    let ihdr_crc = crc32_ieee(&oversized_png[12..29]);
+    oversized_png[29..33].copy_from_slice(&ihdr_crc.to_be_bytes());
+    assert_eq!(
+        decode_markdown_bytes(
+            &oversized_png,
+            oversized_png.len() as u64,
+            Some(gpui::ImageFormat::Png),
+            None
+        )
+        .err(),
+        Some(ImageFailureReason::TooLarge)
+    );
+
+    // Corrupt bytes fall back cleanly without panic.
+    assert_eq!(
+        decode_markdown_bytes(
+            b"\x89PNG\r\n\x1a\ncorrupt",
+            15,
+            Some(gpui::ImageFormat::Png),
+            None
+        )
+        .err(),
+        Some(ImageFailureReason::Failed)
+    );
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[test]
+fn remote_image_cache_deduplicates_bounds_concurrency_evicts_lru_and_cancels_queued() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingPngTransport {
+        png: Vec<u8>,
+        total_calls: AtomicUsize,
+    }
+
+    impl RemoteImageTransport for CountingPngTransport {
+        fn get(&self, _req: &FetchRequest) -> TransportStep {
+            self.total_calls.fetch_add(1, Ordering::SeqCst);
+            TransportStep::Ok {
+                content_type: Some("image/png".into()),
+                content_length: Some(self.png.len() as u64),
+                body: Box::new(std::io::Cursor::new(self.png.clone())),
+            }
+        }
+    }
+
+    struct TwoViewsHost {
+        view_a: gpui::Entity<MarkdownView>,
+        view_b: Option<gpui::Entity<MarkdownView>>,
+    }
+
+    impl gpui::Render for TwoViewsHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h(px(0.)).child(self.view_a.clone()))
+                .children(
+                    self.view_b
+                        .clone()
+                        .map(|view| div().flex_1().min_h(px(0.)).child(view)),
+                )
+        }
+    }
+
+    // 32x32 RGBA = 4,096 decoded pixel bytes per image.
+    let png = encode_test_png(32, 32);
+    let transport = Arc::new(CountingPngTransport {
+        png,
+        total_calls: AtomicUsize::new(0),
+    });
+
+    let mut cx = TestAppContext::single();
+    // Bounded to 3 entries and 12 KiB decoded pixel budget (3 * 4 KiB) so 6 URLs force LRU eviction.
+    cx.update(|cx| {
+        let mut cache =
+            RemoteImageCache::with_transport_and_budget(transport.clone(), 3, 12 * 1024, 4);
+        cache.set_hold_fetches(true);
+        cx.set_global(cache);
+    });
+
+    // Two views sharing URLs 0..6 (plus duplicates inside one page): 6 unique URLs total.
+    let md = (0..6)
+        .map(|i| format!("![img{i}](https://cdn.example/{i})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let md_with_dup = format!("{md} ![dup](https://cdn.example/0)\n");
+    let page_a = Arc::new(Page::parse(&md_with_dup, "README.md"));
+    let page_b = Arc::new(Page::parse(&md_with_dup, "OTHER.md"));
+
+    // Constructing MarkdownView without rendering it must trigger zero remote fetches.
+    let view_a =
+        cx.new(|cx| MarkdownView::new(page_a.clone(), "README.md".into(), Default::default(), cx));
+    let view_b = cx.new(|cx| MarkdownView::new(page_b, "OTHER.md".into(), Default::default(), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| cx.global::<RemoteImageCache>().fetch_attempts()),
+        0,
+        "unrendered MarkdownView must never start remote fetches"
+    );
+
+    let host = cx.add_window(|_, _| TwoViewsHost {
+        view_a: view_a.clone(),
+        view_b: Some(view_b.clone()),
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(480.), px(480.)));
+    visual.run_until_parked();
+
+    // Concurrency cap holds at most 4 in-flight fetches while the remaining 2 wait in queue.
+    visual.read(|cx| {
+        let cache = cx.global::<RemoteImageCache>();
+        assert_eq!(cache.held_fetches_len(), 4);
+        assert_eq!(cache.in_flight_count(), 6);
+        assert_eq!(cache.max_concurrent_observed(), 4);
+    });
+
+    // Release gate so all 6 complete in order.
+    visual.update(|_, cx| {
+        let cache = cx.global_mut::<RemoteImageCache>();
+        cache.set_hold_fetches(false);
+        assert_eq!(cache.release_held_fetches(), 4);
+    });
+    visual.run_until_parked();
+
+    visual.read(|cx| {
+        let cache = cx.global::<RemoteImageCache>();
+        assert_eq!(cache.in_flight_count(), 0);
+        assert_eq!(
+            cache.fetch_attempts(),
+            6,
+            "deduplication must fetch each unique URL exactly once across both views"
+        );
+        assert!(cache.max_concurrent_observed() <= 4);
+        assert_eq!(cache.entry_count(), 3, "LRU cap retains at most 3 entries");
+        assert!(
+            cache.total_pixel_bytes() <= 12 * 1024,
+            "decoded pixel budget must stay bounded"
+        );
+        assert_eq!(
+            cache.dropped_textures(),
+            3,
+            "evicted LRU entries must drop their GPU atlas textures"
+        );
+    });
+    assert_eq!(transport.total_calls.load(Ordering::SeqCst), 6);
+
+    // Navigating a view away cancels queued (not-yet-started) fetches.
+    host.update(&mut visual, |h, _, cx| {
+        h.view_b = None;
+        cx.notify();
+    })
+    .unwrap();
+    visual.update(|_, cx| cx.global_mut::<RemoteImageCache>().set_hold_fetches(true));
+    let cancel_md = (10..18)
+        .map(|i| format!("![q{i}](https://cdn.example/{i})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cancel_page = Arc::new(Page::parse(&cancel_md, "README.md"));
+    view_a.update(&mut visual, |view, cx| {
+        view.set_page(cancel_page, Default::default(), cx);
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        visual.read(|cx| cx.global::<RemoteImageCache>().held_fetches_len()),
+        4
+    );
+
+    // Navigate view_a to a text-only page before releasing the 4 active slots;
+    // the 4 still-queued URLs must be cancelled and never hit the transport.
+    let plain_page = Arc::new(Page::parse("Just text.\n", "README.md"));
+    view_a.update(&mut visual, |view, cx| {
+        view.set_page(plain_page, Default::default(), cx);
+    });
+    visual.update(|_, cx| {
+        let cache = cx.global_mut::<RemoteImageCache>();
+        cache.set_hold_fetches(false);
+        cache.release_held_fetches();
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        visual.read(|cx| cx.global::<RemoteImageCache>().in_flight_count()),
+        0
+    );
+    assert_eq!(
+        transport.total_calls.load(Ordering::SeqCst),
+        6 + 4,
+        "the 4 queued fetches after navigating away must never start"
+    );
+
+    // Pixel-budget eviction independently evicts entries even when entry count <= max_entries,
+    // settles evicted rows to explicit unavailable chips (never stuck Loading…), and never loops.
+    let big_png = encode_test_png(64, 64); // 16 KiB decoded RGBA (> half of 20 KiB budget)
+    let big_transport = Arc::new(CountingPngTransport {
+        png: big_png.clone(),
+        total_calls: AtomicUsize::new(0),
+    });
+    visual.update(|_, cx| {
+        RemoteImageCache::clear(cx);
+        cx.set_global(RemoteImageCache::with_transport_and_budget(
+            big_transport.clone(),
+            10,
+            20 * 1024,
+            4,
+        ));
+    });
+    let two_big = Arc::new(Page::parse(
+        "![a](https://cdn.example/big1) ![b](https://cdn.example/big2)\n",
+        "README.md",
+    ));
+    view_a.update(&mut visual, |view, cx| {
+        view.set_page(two_big, Default::default(), cx);
+    });
+    visual.run_until_parked();
+    visual.read(|cx| {
+        let cache = cx.global::<RemoteImageCache>();
+        assert_eq!(cache.in_flight_count(), 0);
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "pixel budget evicts older big image"
+        );
+        assert!(cache.total_pixel_bytes() <= 20 * 1024);
+        assert_eq!(cache.dropped_textures(), 1);
+    });
+    // Actual post-eviction display state: surviving image renders, evicted image shows unavailable chip (not Loading…).
+    assert!(visual.debug_bounds("FILE_MD_IMAGE").is_some());
+    assert!(visual.debug_bounds("FILE_MD_IMAGE_UNAVAILABLE").is_some());
+    assert!(
+        visual.debug_bounds("FILE_MD_IMAGE_LOADING").is_none(),
+        "evicted remote image must not stay stuck on Loading…"
+    );
+    for _ in 0..4 {
+        view_a.update(&mut visual, |_, cx| cx.notify());
+        visual.run_until_parked();
+    }
+    assert_eq!(
+        big_transport.total_calls.load(Ordering::SeqCst),
+        2,
+        "redrawing after eviction must not trigger a refetch loop"
+    );
+
+    // Single oversize entry exceeding max_pixel_bytes stays strictly within budget and settles to unavailable chip.
+    let oversize_transport = Arc::new(CountingPngTransport {
+        png: big_png,
+        total_calls: AtomicUsize::new(0),
+    });
+    visual.update(|_, cx| {
+        RemoteImageCache::clear(cx);
+        cx.set_global(RemoteImageCache::with_transport_and_budget(
+            oversize_transport.clone(),
+            10,
+            1024,
+            4,
+        ));
+    });
+    let one_oversize = Arc::new(Page::parse(
+        "![huge](https://cdn.example/oversize)\n",
+        "README.md",
+    ));
+    view_a.update(&mut visual, |view, cx| {
+        view.set_page(one_oversize, Default::default(), cx);
+    });
+    visual.run_until_parked();
+    visual.read(|cx| {
+        let cache = cx.global::<RemoteImageCache>();
+        assert_eq!(cache.in_flight_count(), 0);
+        assert_eq!(
+            cache.total_pixel_bytes(),
+            0,
+            "single oversize entry must never exceed max_pixel_bytes"
+        );
+        assert!(matches!(
+            cache.peek("https://cdn.example/oversize"),
+            Some(MarkdownImageEntry::Failed(ImageFailureReason::TooLarge))
+        ));
+        assert_eq!(cache.dropped_textures(), 1);
+    });
+    assert!(visual.debug_bounds("FILE_MD_IMAGE").is_none());
+    assert!(visual.debug_bounds("FILE_MD_IMAGE_UNAVAILABLE").is_some());
+    assert!(visual.debug_bounds("FILE_MD_IMAGE_LOADING").is_none());
+    for _ in 0..3 {
+        view_a.update(&mut visual, |_, cx| cx.notify());
+        visual.run_until_parked();
+    }
+    assert_eq!(oversize_transport.total_calls.load(Ordering::SeqCst), 1);
+
+    visual.update(|_, cx| RemoteImageCache::clear(cx));
+}
+
+#[test]
+fn markdown_view_async_remote_images_preserve_selection_aspect_ratio_badge_row_and_click_guard() {
+    struct BadgeAndWideTransport {
+        badge_svg: Vec<u8>,
+        wide_png: Vec<u8>,
+    }
+
+    impl RemoteImageTransport for BadgeAndWideTransport {
+        fn get(&self, req: &FetchRequest) -> TransportStep {
+            if req.url.path().contains("wide") {
+                TransportStep::Ok {
+                    content_type: Some("image/png".into()),
+                    content_length: Some(self.wide_png.len() as u64),
+                    body: Box::new(std::io::Cursor::new(self.wide_png.clone())),
+                }
+            } else {
+                TransportStep::Ok {
+                    content_type: Some("image/svg+xml".into()),
+                    content_length: Some(self.badge_svg.len() as u64),
+                    body: Box::new(std::io::Cursor::new(self.badge_svg.clone())),
+                }
+            }
+        }
+    }
+
+    let transport = Arc::new(BadgeAndWideTransport {
+        badge_svg: test_badge_svg(80, 20, "passing"),
+        wide_png: encode_test_png(1200, 600),
+    });
+
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        let mut cache = RemoteImageCache::with_transport(transport.clone());
+        cache.set_hold_fetches(true);
+        cx.set_global(cache);
+    });
+
+    // Leading paragraphs let us scroll to a nonzero scroll anchor before remote images arrive.
+    let mut source = String::new();
+    let lead_rows = 16usize;
+    for i in 0..lead_rows {
+        source.push_str(&format!("Lead paragraph {i} before the images.\n\n"));
+    }
+    source.push_str(concat!(
+        "Intro paragraph above.\n\n",
+        "[![Build](https://img.shields.io/badge/build)](https://example.com/build) ",
+        "[![Docs](https://img.shields.io/badge/docs)](https://example.com/docs)\n\n",
+        "![Wide](https://cdn.example/wide)\n\n",
+        "Outro paragraph below.\n\n",
+    ));
+    for i in 0..16 {
+        source.push_str(&format!("Tail paragraph {i} after the images.\n\n"));
+    }
+    let parsed = Arc::new(Page::parse(&source, "README.md"));
+    let opened: Rc<std::cell::RefCell<Vec<LinkTarget>>> = Default::default();
+    let opened_cb = Rc::clone(&opened);
+    let window = cx.add_window(|_, cx| {
+        let mut view = MarkdownView::new(parsed, "README.md".into(), Default::default(), cx);
+        view.set_open_link(Rc::new(move |target, _, _| {
+            opened_cb.borrow_mut().push(target);
+        }));
+        view
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(440.), px(520.)));
+    visual.run_until_parked();
+
+    // Scroll to a nonzero row anchor so Intro, badges, Wide image, and Outro are visible.
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.scroll_to_row(lead_rows);
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let scroll_before = window
+        .read_with(&visual, |view, _| view.scroll_top())
+        .unwrap();
+    assert!(
+        scroll_before.item_ix >= lead_rows,
+        "expected nonzero scroll anchor at >= {lead_rows}, got {scroll_before:?}"
+    );
+
+    // While fetches are held, quiet loading chips render (no blank collapse) and an active mouse drag starts.
+    assert!(visual.debug_bounds("FILE_MD_IMAGE_LOADING").is_some());
+    assert!(visual.debug_bounds("FILE_MD_IMAGE").is_none());
+    let intro = visual.debug_bounds("FILE_MD_TEXT 16").unwrap();
+    let drag_from = point(intro.left() + px(1.), intro.center().y);
+    let drag_mid = point(intro.left() + px(48.), intro.center().y);
+    visual.simulate_mouse_down(drag_from, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(drag_mid, Some(MouseButton::Left), Modifiers::default());
+    visual.run_until_parked();
+    let mid_selection = window
+        .read_with(&visual, |view, _| view.selected_text())
+        .unwrap()
+        .expect("active selection mid-drag before remote arrival");
+    assert!(mid_selection.starts_with("Intro"));
+
+    // Release held remote fetches WHILE the mouse button is still held down mid-drag.
+    visual.update(|_, cx| {
+        let cache = cx.global_mut::<RemoteImageCache>();
+        cache.set_hold_fetches(false);
+        assert_eq!(cache.release_held_fetches(), 3);
+    });
+    visual.run_until_parked();
+
+    assert!(visual.debug_bounds("FILE_MD_IMAGE").is_some());
+    assert!(visual.debug_bounds("FILE_MD_IMAGE_ALT").is_none());
+    let scroll_after = window
+        .read_with(&visual, |view, _| view.scroll_top())
+        .unwrap();
+    assert_eq!(
+        scroll_after.item_ix, scroll_before.item_ix,
+        "nonzero scroll anchor must stay intact across async remote image remeasure"
+    );
+    assert_eq!(
+        window
+            .read_with(&visual, |view, _| view.selected_text())
+            .unwrap()
+            .as_deref(),
+        Some(mid_selection.as_str()),
+        "active mid-drag selection must survive async remote image arrival"
+    );
+
+    // Extend the still-active drag across the newly rendered images down to Outro and release.
+    let outro = visual.debug_bounds("FILE_MD_TEXT 19").unwrap();
+    let drag_to = point(outro.right() - px(2.), outro.center().y);
+    visual.simulate_mouse_move(drag_to, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(drag_to, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    let final_selection = window
+        .read_with(&visual, |view, _| view.selected_text())
+        .unwrap()
+        .expect("completed selection after async arrival");
+    assert!(final_selection.contains("Intro paragraph above."));
+    assert!(final_selection.contains("Outro paragraph below."));
+
+    // Consecutive 80x20 SVG badges flow horizontally on one line at logical 80x20 (no 2x upscaling!).
+    let badge1 = visual
+        .debug_bounds("FILE_MD_IMAGE_LINK https://example.com/build")
+        .unwrap();
+    let badge2 = visual
+        .debug_bounds("FILE_MD_IMAGE_LINK https://example.com/docs")
+        .unwrap();
+    assert!(
+        (f32::from(badge1.top()) - f32::from(badge2.top())).abs() < 1.0,
+        "consecutive badges should sit on one horizontal line: {badge1:?} vs {badge2:?}"
+    );
+    assert!(
+        badge2.left() > badge1.right(),
+        "second badge should appear to the right of the first"
+    );
+    assert!(
+        (f32::from(badge1.size.width) - 80.).abs() < 1.5
+            && (f32::from(badge1.size.height) - 20.).abs() < 1.5,
+        "2x rasterized SVG badge must keep logical 80x20 layout size, got {:?}",
+        badge1.size
+    );
+
+    // Wide 1200x600 image fits inside the 440px viewport (400px content column) with 2:1 aspect ratio.
+    let wide_row = visual.debug_bounds("FILE_MD_IMAGE_ROW 18").unwrap();
+    assert!(
+        f32::from(wide_row.size.width) <= 401.0,
+        "wide image must fit content column, got {:?}",
+        wide_row.size
+    );
+    let aspect = f32::from(wide_row.size.width) / f32::from(wide_row.size.height).max(1.0);
+    assert!(
+        (aspect - 2.0).abs() < 0.08,
+        "wide 1200x600 image must preserve 2:1 aspect ratio without vertical letterboxing: {:?} (aspect={aspect})",
+        wide_row.size
+    );
+
+    // Drag across a linked remote image does not open it; plain click opens its target.
+    visual.simulate_mouse_down(badge1.center(), MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(
+        badge1.center() + point(px(16.), px(0.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        badge1.center() + point(px(16.), px(0.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.run_until_parked();
+    assert!(opened.borrow().is_empty(), "drag must not activate link");
+
+    visual.simulate_click(badge1.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        *opened.borrow(),
+        [LinkTarget::Url("https://example.com/build".into())]
+    );
+}
+
+#[test]
+fn compact_surfaces_never_fetch_remote_images_and_keep_linked_chips_clickable() {
+    struct CompactZeroFetchHost {
+        feed_local: FeedMarkdown,
+        feed_remote: FeedMarkdown,
+    }
+
+    impl Render for CompactZeroFetchHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(360.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(render_compact(
+                    "prompt-preview",
+                    "![Local](assets/shot.png)\n\n[![Remote](https://img.shields.io/badge/a-b-green)](https://example.com/chip)\n",
+                    cx.entity_id(),
+                    cx,
+                ))
+                .child(self.feed_local.render_all(
+                    "feed-local",
+                    cx.entity_id(),
+                    None,
+                    theme::raised(),
+                    None,
+                    None,
+                    None,
+                    cx,
+                ))
+                .child(self.feed_remote.render_all(
+                    "feed-remote",
+                    cx.entity_id(),
+                    None,
+                    theme::raised(),
+                    None,
+                    None,
+                    None,
+                    cx,
+                ))
+        }
+    }
+
+    let mut cx = TestAppContext::single();
+    let window = cx.add_window(|_, _| CompactZeroFetchHost {
+        feed_local: FeedMarkdown::new_with_images(
+            "![RemoteOnly](https://cdn.example/pic.png)",
+            CompactImageMode::LocalWorkspace,
+        ),
+        feed_remote: FeedMarkdown::new_with_images(
+            "![RemoteHost](assets/local.png)",
+            CompactImageMode::RemoteMission,
+        ),
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.run_until_parked();
+
+    assert!(visual.debug_bounds("COMPACT_MD_IMAGE_CHIP").is_some());
+    assert!(visual.debug_bounds("COMPACT_MD_IMAGE").is_none());
+    let fetch_attempts = visual.read(|cx| {
+        cx.try_global::<RemoteImageCache>()
+            .map_or(0, |cache| cache.fetch_attempts())
+    });
+    assert_eq!(
+        fetch_attempts, 0,
+        "Compact surfaces must never fetch remote URLs"
+    );
+
+    let chip = visual
+        .debug_bounds("COMPACT_MD_IMAGE_LINK https://example.com/chip")
+        .expect("linked kFV8z chip");
+    // Drag over linked chip does not open URL.
+    visual.simulate_mouse_down(chip.center(), MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(
+        chip.center() + point(px(14.), px(0.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        chip.center() + point(px(14.), px(0.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.run_until_parked();
+    assert_eq!(visual.cx.opened_url(), None);
+
+    // Plain click opens allowed HTTPS URL.
+    visual.simulate_click(chip.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        visual.cx.opened_url().as_deref(),
+        Some("https://example.com/chip")
     );
 }

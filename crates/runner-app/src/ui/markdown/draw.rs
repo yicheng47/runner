@@ -8,7 +8,7 @@ use gpui::prelude::*;
 use gpui::{
     canvas, div, img, px, relative, rems, svg, AnyElement, App, Bounds, ClipboardItem, CursorStyle,
     EntityId, Font, FontStyle, FontWeight, Global, HighlightStyle, Hsla, ImageSource,
-    InteractiveText, MouseButton, Pixels, ScrollEvent, SharedString, StrikethroughStyle,
+    InteractiveText, MouseButton, ObjectFit, Pixels, ScrollEvent, SharedString, StrikethroughStyle,
     StyledText, TextLayout, TextRun, UnderlineStyle, Window,
 };
 use pulldown_cmark::Alignment;
@@ -16,13 +16,17 @@ use pulldown_cmark::Alignment;
 use super::code::{
     CodeBlockId, CodeBlockStates, CompactCodeStates, COPIED_DURATION, MIN_SCROLLBAR_THUMB,
 };
-use super::feed::{CompactHeightHandler, FeedSelectionHandler, FeedSelectionPhase};
+use super::feed::{
+    CompactHeightHandler, CompactLocalImages, FeedSelectionHandler, FeedSelectionPhase,
+};
 use super::layout::{Marker, Row, RowKind};
-use super::links::{is_web_url, route};
+use super::links::{is_web_url, route, BlockedImageReason, LinkTarget, MarkdownImageSource};
+use super::remote_images::{MarkdownDecodedImage, MarkdownImageEntry, RemoteImageCache};
 use super::view::{document_allows_click, MarkdownView, OpenLink, Position};
 use super::{cell_text, Cell, CodeBlock, ImageRef, Inline, Piece};
 use crate::surfaces::files::syntax::SyntaxTheme;
 use crate::theme;
+use crate::ui::tooltip::tooltip_view;
 use crate::ui::Tooltip;
 
 /// The rendered page's side margins and the gap above its first block.
@@ -492,7 +496,9 @@ fn text_position(layout: &TextLayout, row: usize, position: gpui::Point<Pixels>)
 pub(super) enum Surface<'a> {
     Document {
         look: &'a Look,
-        images: &'a HashMap<String, Arc<gpui::Image>>,
+        images: &'a HashMap<String, MarkdownImageEntry>,
+        remote_cache: Option<&'a RemoteImageCache>,
+        reduce_motion: bool,
         from: &'a str,
         open_link: Option<OpenLink>,
         view: gpui::WeakEntity<MarkdownView>,
@@ -506,8 +512,35 @@ pub(super) enum Surface<'a> {
         selection_color: Hsla,
         selection_handler: Option<&'a FeedSelectionHandler>,
         on_height_change: Option<&'a CompactHeightHandler>,
+        local_images: Option<&'a CompactLocalImages>,
         cx: &'a App,
     },
+}
+
+/// Maximum rendered height for inline local images in Mission Feed and Question
+/// cards so tall screenshots stay scannable without taking over the feed.
+const MAX_FEED_IMAGE_HEIGHT: f32 = 320.;
+
+fn fitted_markdown_image_box(width: u32, height: u32, max_height: Option<f32>) -> (f32, f32) {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    if let Some(cap) = max_height
+        && h > cap
+    {
+        let scale = cap / h;
+        ((w * scale).max(1.), cap)
+    } else {
+        (w, h)
+    }
+}
+
+fn blocked_reason_i18n(reason: BlockedImageReason) -> &'static str {
+    match reason {
+        BlockedImageReason::HttpsOnly => "markdown.image_https_only",
+        BlockedImageReason::UnsupportedScheme => "markdown.image_unsupported_scheme",
+        BlockedImageReason::EscapesRoot => "markdown.image_escapes_root",
+        BlockedImageReason::RemoteHostLocal => "markdown.image_remote_host_local",
+    }
 }
 
 /// Shared row renderer for both Document (Files) and Compact (feed, question
@@ -664,7 +697,7 @@ impl Draw<'_> {
             }
             RowKind::Heading(level, text) => self.heading(*level, text),
             RowKind::Paragraph(text) => self.paragraph(text),
-            RowKind::Image(image) => self.image(image, format!("md-{}-image", self.index)),
+            RowKind::Images(images) => self.image_row(images),
             RowKind::CodeHeader { code } => self.code_header(code),
             RowKind::Code { code, line, bytes } => self.code_line(code, *line, bytes.clone()),
             RowKind::TableRow {
@@ -1973,10 +2006,20 @@ impl Draw<'_> {
                 column_el.children(cell.iter().enumerate().map(|(piece_index, piece)| {
                     let body = match piece {
                         Piece::Text(text) => self.inline_cell(text, head, column, piece_index),
-                        Piece::Image(image) => self.image(
-                            image,
-                            format!("md-{}-{column}-{piece_index}-image", self.index),
-                        ),
+                        Piece::Image(image) => {
+                            let id = match &self.surface {
+                                Surface::Document { .. } => {
+                                    format!("md-{}-{column}-{piece_index}-image", self.index)
+                                }
+                                Surface::Compact { doc_id, .. } => {
+                                    format!(
+                                        "{doc_id}-md-{}-{column}-{piece_index}-image",
+                                        self.index
+                                    )
+                                }
+                            };
+                            self.image(image, id)
+                        }
                     };
                     div()
                         .when(cfg!(test), move |el| {
@@ -1999,66 +2042,424 @@ impl Draw<'_> {
         self.whole_row(row, len).into_any_element()
     }
 
-    /// An image, clickable when it sits in a link; `id` is unique in the
-    /// row, so two linked images in one table row each take their own click.
-    fn image(&self, image: &ImageRef, id: String) -> AnyElement {
-        let Surface::Document {
-            look,
-            images,
-            from,
-            open_link,
-            view,
-            ..
-        } = &self.surface
-        else {
-            // Compact parsing turns images into alt text, so this arm is a fallback only.
-            let alt = if image.alt.is_empty() {
-                image.path.clone()
-            } else {
-                image.alt.clone()
-            };
-            return div()
-                .line_height(rems(20. / 16.))
-                .text_color(theme::faint())
-                .child(alt)
-                .into_any_element();
+    /// One or more consecutive images flowing horizontally in a wrapping row
+    /// (for example a README shields.io badge bar).
+    fn image_row(&self, images: &[ImageRef]) -> AnyElement {
+        let row_index = self.index;
+        let is_document = matches!(self.surface, Surface::Document { .. });
+        let doc_id = match &self.surface {
+            Surface::Compact { doc_id, .. } => Some((*doc_id).to_owned()),
+            Surface::Document { .. } => None,
         };
-        let body = match images.get(&image.path) {
-            Some(decoded) => img(ImageSource::Image(decoded.clone()))
-                .max_w(relative(1.))
-                .when(cfg!(test), |el| {
-                    el.debug_selector(|| "FILE_MD_IMAGE".into())
-                })
-                .into_any_element(),
-            None => div()
-                .when(cfg!(test), |el| {
-                    el.debug_selector(|| "FILE_MD_IMAGE_ALT".into())
-                })
-                .text_size(px(look.base))
-                .text_color(theme::faint())
-                .child(if image.alt.is_empty() {
-                    image.path.clone()
-                } else {
-                    image.alt.clone()
-                })
-                .into_any_element(),
-        };
-        let target = image.link.as_deref().map(|href| route(href, from));
         div()
-            .id(SharedString::from(id))
-            .when_some(image.link.clone().filter(|_| cfg!(test)), |el, link| {
-                el.debug_selector(move || format!("FILE_MD_IMAGE_LINK {link}"))
-            })
-            .child(body)
-            .when_some(target.zip(open_link.clone()), |el, (target, open)| {
-                let view = view.clone();
-                el.cursor_pointer().on_click(move |_, window, cx| {
-                    if document_allows_click(&view, cx) {
-                        open(target.clone(), window, cx)
+            .when(cfg!(test), move |el| {
+                let doc_id = doc_id.clone();
+                el.debug_selector(move || {
+                    if is_document {
+                        format!("FILE_MD_IMAGE_ROW {row_index}")
+                    } else {
+                        format!(
+                            "COMPACT_MD_IMAGE_ROW {} {row_index}",
+                            doc_id.as_deref().unwrap_or_default()
+                        )
                     }
                 })
             })
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .children(images.iter().enumerate().map(|(img_index, image)| {
+                let id = match &self.surface {
+                    Surface::Document { .. } => format!("md-{row_index}-{img_index}-image"),
+                    Surface::Compact { doc_id, .. } => {
+                        format!("{doc_id}-md-{row_index}-{img_index}-image")
+                    }
+                };
+                self.image(image, id)
+            }))
             .into_any_element()
+    }
+
+    /// An image (or its loading / unavailable / remote `kFV8z` chip), clickable
+    /// when linked (under `ClickGuard`) or when an unlinked local image sits in
+    /// a local Mission Feed (opening the `#987` lightbox).
+    fn image(&self, image: &ImageRef, id: String) -> AnyElement {
+        let label = if !image.alt.trim().is_empty() {
+            image.alt.clone()
+        } else {
+            image.source.fallback_label()
+        };
+        match &self.surface {
+            Surface::Document {
+                look,
+                images,
+                remote_cache,
+                reduce_motion,
+                from,
+                open_link,
+                view,
+                ..
+            } => {
+                let target = image
+                    .link
+                    .as_deref()
+                    .map(|href| route(href, from))
+                    .filter(|t| !matches!(t, LinkTarget::None));
+                let clickable = target.is_some() && open_link.is_some();
+
+                let resolved: Result<MarkdownDecodedImage, (&'static str, String)> = match &image
+                    .source
+                {
+                    MarkdownImageSource::Local(path) => match images.get(path) {
+                        Some(MarkdownImageEntry::Ready(decoded)) => Ok(decoded.clone()),
+                        Some(MarkdownImageEntry::Loading) => Err((
+                            "image.svg",
+                            format!("{path}\n{}", crate::i18n::text("markdown.image_loading")),
+                        )),
+                        Some(MarkdownImageEntry::Failed(reason)) => Err((
+                            "image-off.svg",
+                            format!("{path}\n{}", crate::i18n::text(reason.i18n_key())),
+                        )),
+                        None => Err((
+                            "image-off.svg",
+                            format!("{path}\n{}", crate::i18n::text("markdown.image_missing")),
+                        )),
+                    },
+                    MarkdownImageSource::Remote(url) => {
+                        match remote_cache.and_then(|cache| cache.peek(url)) {
+                            Some(MarkdownImageEntry::Ready(decoded)) => Ok(decoded),
+                            Some(MarkdownImageEntry::Failed(reason)) => Err((
+                                "image-off.svg",
+                                format!("{url}\n{}", crate::i18n::text(reason.i18n_key())),
+                            )),
+                            Some(MarkdownImageEntry::Loading) => Err((
+                                "image.svg",
+                                format!("{url}\n{}", crate::i18n::text("markdown.image_loading")),
+                            )),
+                            None => Err((
+                                "image-off.svg",
+                                format!(
+                                    "{url}\n{}",
+                                    crate::i18n::text("markdown.image_unavailable")
+                                ),
+                            )),
+                        }
+                    }
+                    MarkdownImageSource::Blocked { raw, reason } => Err((
+                        "image-off.svg",
+                        format!("{raw}\n{}", crate::i18n::text(blocked_reason_i18n(*reason))),
+                    )),
+                };
+
+                match resolved {
+                    Ok(decoded) => {
+                        let (fit_w, fit_h) =
+                            fitted_markdown_image_box(decoded.width, decoded.height, None);
+                        let animated = decoded.render.frame_count() > 1 && !*reduce_motion;
+                        let img_el = img(ImageSource::Render(decoded.render))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .when(cfg!(test), |el| {
+                                el.debug_selector(|| "FILE_MD_IMAGE".into())
+                            });
+                        let img_el = if animated {
+                            img_el
+                                .id(SharedString::from(format!("{id}-anim")))
+                                .into_any_element()
+                        } else {
+                            img_el.into_any_element()
+                        };
+                        div()
+                            .id(SharedString::from(id))
+                            .when_some(image.link.clone().filter(|_| cfg!(test)), |el, link| {
+                                el.debug_selector(move || format!("FILE_MD_IMAGE_LINK {link}"))
+                            })
+                            .min_w(px(0.))
+                            .w(px(fit_w))
+                            .max_w_full()
+                            .aspect_ratio(fit_w / fit_h)
+                            .when_some(image.link.clone().filter(|_| clickable), |el, link| {
+                                let tip = link.to_string();
+                                el.tooltip(move |_, cx| tooltip_view(tip.clone(), cx))
+                            })
+                            .when_some(target.zip(open_link.clone()), |el, (target, open)| {
+                                let view = view.clone();
+                                el.cursor_pointer().on_click(move |_, window, cx| {
+                                    if document_allows_click(&view, cx) {
+                                        open(target.clone(), window, cx)
+                                    }
+                                })
+                            })
+                            .child(img_el)
+                            .into_any_element()
+                    }
+                    Err((icon, tooltip)) => {
+                        let chip_text_size = px((look.base * 0.92).round().max(11.));
+                        let chip_line_height = px((f32::from(chip_text_size) * 1.4).round());
+                        let icon_size = px((12. * (look.base / 13.)).round().max(11.));
+                        let icon_color = if clickable && icon == "image.svg" {
+                            theme::accent()
+                        } else {
+                            theme::faint()
+                        };
+                        div()
+                            .id(SharedString::from(id))
+                            .when_some(image.link.clone().filter(|_| cfg!(test)), |el, link| {
+                                el.debug_selector(move || format!("FILE_MD_IMAGE_LINK {link}"))
+                            })
+                            .min_w(px(0.))
+                            .max_w_full()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::panel())
+                            .text_size(chip_text_size)
+                            .line_height(chip_line_height)
+                            .text_color(if clickable {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            })
+                            .tooltip(move |_, cx| tooltip_view(tooltip.clone(), cx))
+                            .when_some(target.zip(open_link.clone()), |el, (target, open)| {
+                                let view = view.clone();
+                                el.cursor_pointer()
+                                    .hover(|el| {
+                                        el.bg(theme::raised()).border_color(theme::border_strong())
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        if document_allows_click(&view, cx) {
+                                            open(target.clone(), window, cx)
+                                        }
+                                    })
+                            })
+                            .child(
+                                div()
+                                    .when(cfg!(test), |el| {
+                                        el.debug_selector(|| "FILE_MD_IMAGE_ALT".into())
+                                    })
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        svg()
+                                            .flex_none()
+                                            .path(icon)
+                                            .size(icon_size)
+                                            .text_color(icon_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .when(cfg!(test), move |el| {
+                                                el.debug_selector(move || {
+                                                    if icon == "image.svg" {
+                                                        "FILE_MD_IMAGE_LOADING".into()
+                                                    } else {
+                                                        "FILE_MD_IMAGE_UNAVAILABLE".into()
+                                                    }
+                                                })
+                                            })
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .child(label),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                }
+            }
+            Surface::Compact {
+                local_images, cx, ..
+            } => {
+                let allowed_url = image
+                    .link
+                    .as_deref()
+                    .filter(|href| is_web_url(href))
+                    .map(|href| href.trim().to_owned());
+                let clickable_link = allowed_url.is_some();
+
+                let resolved: Result<(MarkdownDecodedImage, String), (&'static str, String)> =
+                    match &image.source {
+                        MarkdownImageSource::Local(path) => match local_images
+                            .map(|loader| (loader.resolve)(path))
+                        {
+                            Some(MarkdownImageEntry::Ready(decoded)) => Ok((decoded, path.clone())),
+                            Some(MarkdownImageEntry::Loading) => Err((
+                                "image.svg",
+                                format!("{path}\n{}", crate::i18n::text("markdown.image_loading")),
+                            )),
+                            Some(MarkdownImageEntry::Failed(reason)) => Err((
+                                "image-off.svg",
+                                format!("{path}\n{}", crate::i18n::text(reason.i18n_key())),
+                            )),
+                            None => Err(("image.svg", path.clone())),
+                        },
+                        MarkdownImageSource::Remote(url) => Err((
+                            "image.svg",
+                            format!(
+                                "{url}\n{}",
+                                crate::i18n::text("markdown.image_remote_not_loaded")
+                            ),
+                        )),
+                        MarkdownImageSource::Blocked { raw, reason } => {
+                            let icon = if *reason == BlockedImageReason::RemoteHostLocal {
+                                "image.svg"
+                            } else {
+                                "image-off.svg"
+                            };
+                            Err((
+                                icon,
+                                format!(
+                                    "{raw}\n{}",
+                                    crate::i18n::text(blocked_reason_i18n(*reason))
+                                ),
+                            ))
+                        }
+                    };
+
+                match resolved {
+                    Ok((decoded, rel_path)) => {
+                        let (fit_w, fit_h) = fitted_markdown_image_box(
+                            decoded.width,
+                            decoded.height,
+                            Some(MAX_FEED_IMAGE_HEIGHT),
+                        );
+                        let animated = decoded.render.frame_count() > 1
+                            && !crate::platform_ui::reduce_motion(cx);
+                        let img_el = img(ImageSource::Render(decoded.render))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .when(cfg!(test), |el| {
+                                el.debug_selector(|| "COMPACT_MD_IMAGE".into())
+                            });
+                        let img_el = if animated {
+                            img_el
+                                .id(SharedString::from(format!("{id}-anim")))
+                                .into_any_element()
+                        } else {
+                            img_el.into_any_element()
+                        };
+                        let lightbox = if image.link.is_none() {
+                            local_images.map(|loader| Rc::clone(&loader.open_lightbox))
+                        } else {
+                            None
+                        };
+                        let tooltip_text = allowed_url.clone().unwrap_or_else(|| rel_path.clone());
+                        let selector_link = image.link.clone();
+                        let selector_path = rel_path.clone();
+                        div()
+                            .id(SharedString::from(id))
+                            .when(cfg!(test), move |el| {
+                                if let Some(link) = selector_link.clone() {
+                                    el.debug_selector(move || {
+                                        format!("COMPACT_MD_IMAGE_LINK {link}")
+                                    })
+                                } else {
+                                    let p = selector_path.clone();
+                                    el.debug_selector(move || format!("COMPACT_MD_LOCAL_IMAGE {p}"))
+                                }
+                            })
+                            .min_w(px(0.))
+                            .w(px(fit_w))
+                            .max_w_full()
+                            .aspect_ratio(fit_w / fit_h)
+                            .rounded_md()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::panel())
+                            .tooltip(move |_, cx| tooltip_view(tooltip_text.clone(), cx))
+                            .when_some(allowed_url, |el, url| {
+                                el.cursor_pointer().on_click(move |_, _, cx| {
+                                    if compact_allows_click(cx) {
+                                        cx.open_url(&url);
+                                    }
+                                })
+                            })
+                            .when_some(lightbox, |el, open| {
+                                let rel = rel_path.clone();
+                                el.cursor_pointer()
+                                    // Keep the Feed's root mouse-down handler from stealing
+                                    // return focus before the lightbox records `window.focused`.
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        if compact_allows_click(cx) {
+                                            open(rel.clone(), window, cx);
+                                        }
+                                    })
+                            })
+                            .child(img_el)
+                            .into_any_element()
+                    }
+                    Err((icon, tooltip)) => {
+                        let icon_color = if clickable_link && icon == "image.svg" {
+                            theme::accent()
+                        } else {
+                            theme::faint()
+                        };
+                        div()
+                            .id(SharedString::from(id))
+                            .when_some(image.link.clone().filter(|_| cfg!(test)), |el, link| {
+                                el.debug_selector(move || format!("COMPACT_MD_IMAGE_LINK {link}"))
+                            })
+                            .min_w(px(0.))
+                            .max_w_full()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::panel())
+                            .text_size(theme::text_meta())
+                            .line_height(rems(18. / 16.))
+                            .text_color(if clickable_link {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            })
+                            .tooltip(move |_, cx| tooltip_view(tooltip.clone(), cx))
+                            .when_some(allowed_url, |el, url| {
+                                el.cursor_pointer()
+                                    .hover(|el| {
+                                        el.bg(theme::raised()).border_color(theme::border_strong())
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        if compact_allows_click(cx) {
+                                            cx.open_url(&url);
+                                        }
+                                    })
+                            })
+                            .child(
+                                div()
+                                    .when(cfg!(test), |el| {
+                                        el.debug_selector(|| "COMPACT_MD_IMAGE_CHIP".into())
+                                    })
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        svg()
+                                            .flex_none()
+                                            .path(icon)
+                                            .size(px(12.))
+                                            .text_color(icon_color),
+                                    )
+                                    .child(div().min_w(px(0.)).truncate().child(label)),
+                            )
+                            .into_any_element()
+                    }
+                }
+            }
+        }
     }
 
     /// A row that selects whole, as a table row does.

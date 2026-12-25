@@ -2672,8 +2672,8 @@ fn main() {}\n\
 \n\
 See [Zed](https://zed.dev) and [outside](../../outside.md).\n";
 
-/// A PNG's first bytes: it has NULs, so runnerd sees a binary file.
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\x0f\0\0\x01\x01\0\x05\x18\xd8N\0\0\0\0IEND\xaeB`\x82";
+/// A valid 1×1 RGBA PNG: it has NULs, so runnerd sees a binary file.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99\x3d\x1d\x00\x00\x00\x00IEND\xaeB`\x82";
 
 #[test]
 fn markdown_opens_rendered_in_both_themes_with_its_blocks_and_local_images() {
@@ -2882,7 +2882,7 @@ fn linked_and_table_images_load_and_a_linked_image_opens_its_link() {
         h.read(|view| view.active_tab()) == Some("PICS.md".into()) && h.has("FILE_MD_IMAGE")
     });
     let page = h.read(|view| view.rendered_view()).unwrap();
-    let images = page.read_with(&h.visual, |page, _| page.page().images());
+    let images = page.read_with(&h.visual, |page, _| page.page().local_images());
     assert_eq!(images, ["assets/logo.svg"]);
     h.click("FILE_MD_IMAGE");
     h.wait("the linked file", |h| {
@@ -8258,5 +8258,293 @@ fn same_root_resolve_restarts_orphaned_in_flight_code_hunk_load() {
     assert!(
         viewer.read_with(&h.visual, |v, _| v.hunk_read_launches()) >= hunks_before + 2,
         "resolve() must restart the orphaned hunk load cleanly"
+    );
+}
+
+#[test]
+fn rendered_markdown_loads_remote_https_badges_reuses_cache_and_falls_back_on_http_and_errors() {
+    use crate::ui::markdown::{
+        FetchRequest, RemoteImageCache, RemoteImageTransport, TransportStep,
+    };
+
+    struct BadgeTransport {
+        svg: Vec<u8>,
+    }
+
+    impl RemoteImageTransport for BadgeTransport {
+        fn get(&self, req: &FetchRequest) -> TransportStep {
+            if req.url.path().contains("broken") {
+                return TransportStep::HttpError;
+            }
+            TransportStep::Ok {
+                content_type: Some("image/svg+xml;charset=utf-8".into()),
+                content_length: Some(self.svg.len() as u64),
+                body: Box::new(std::io::Cursor::new(self.svg.clone())),
+            }
+        }
+    }
+
+    let mut h = viewer(chat("in-project"));
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="84" height="20"><rect width="84" height="20" fill="#2ea44f"/><text x="6" y="14" font-size="11" fill="#fff">passing</text></svg>"##
+        .to_vec();
+    h.visual.update(|_, cx| {
+        cx.set_global(RemoteImageCache::with_transport(Arc::new(BadgeTransport {
+            svg,
+        })));
+    });
+
+    std::fs::create_dir_all(h.repo.join("assets")).unwrap();
+    std::fs::write(h.repo.join("assets/local.png"), PNG).unwrap();
+    let md_path = h.repo.join("BADGES.md");
+    let source = concat!(
+        "# Project\n\n",
+        "[![Build](https://img.shields.io/github/actions/workflow/status/a/b)](https://example.com/build) ",
+        "[![Stars](https://img.shields.io/github/stars/a/b?style=flat)](https://example.com/stars)\n\n",
+        "![Local](assets/local.png)\n\n",
+        "![Broken](https://cdn.example/broken)\n\n",
+        "![Insecure](http://insecure.example/a.png)\n",
+    );
+    std::fs::write(&md_path, source).unwrap();
+
+    h.open("BADGES.md");
+    h.wait("remote badges resolve in Files", |h| {
+        h.has("FILE_MARKDOWN")
+            && h.visual.read(|cx| {
+                cx.global::<RemoteImageCache>().in_flight_count() == 0
+                    && cx.global::<RemoteImageCache>().fetch_attempts() == 3
+            })
+    });
+    h.redraw();
+
+    // Local PNG and remote HTTPS badges render; broken HTTPS and plain http:// render fallback chips.
+    assert!(h.has("FILE_MD_IMAGE"));
+    assert!(h.has("FILE_MD_IMAGE_ALT"));
+
+    let b1 = h
+        .visual
+        .debug_bounds("FILE_MD_IMAGE_LINK https://example.com/build")
+        .expect("first badge");
+    let b2 = h
+        .visual
+        .debug_bounds("FILE_MD_IMAGE_LINK https://example.com/stars")
+        .expect("second badge");
+    assert!(
+        (f32::from(b1.top()) - f32::from(b2.top())).abs() < 1.0 && b2.left() > b1.right(),
+        "linked HTTPS badges flow horizontally on one line: {b1:?} vs {b2:?}"
+    );
+
+    // Drag across a linked HTTPS badge does not open it; plain click opens it.
+    h.visual
+        .simulate_mouse_down(b1.center(), gpui::MouseButton::Left, Modifiers::default());
+    h.visual.simulate_mouse_move(
+        b1.center() + gpui::point(px(14.), px(0.)),
+        Some(gpui::MouseButton::Left),
+        Modifiers::default(),
+    );
+    h.settle();
+    h.visual.simulate_mouse_up(
+        b1.center() + gpui::point(px(14.), px(0.)),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    h.settle();
+    assert!(h.read(|view| view.opened_urls()).is_empty());
+
+    h.click("FILE_MD_IMAGE_LINK https://example.com/build");
+    assert_eq!(
+        h.read(|view| view.opened_urls()),
+        ["https://example.com/build"]
+    );
+
+    // Live-reloading the Markdown file reuses the session cache with zero extra fetches.
+    let page = h.read(|view| view.rendered_view()).unwrap();
+    let edited = Arc::new(crate::ui::markdown::Page::parse(
+        &format!("{source}\nExtra line.\n"),
+        "BADGES.md",
+    ));
+    let local_imgs = page.read_with(&h.visual, |p, _| p.images().clone());
+    page.update(&mut h.visual, |p, cx| p.set_page(edited, local_imgs, cx));
+    h.settle();
+    assert_eq!(
+        h.visual
+            .read(|cx| cx.global::<RemoteImageCache>().fetch_attempts()),
+        3,
+        "unchanged remote URLs must come from the in-memory session cache"
+    );
+}
+
+#[test]
+fn source_mode_markdown_never_fetches_remote_images_until_rendered() {
+    use crate::ui::markdown::{
+        FetchRequest, RemoteImageCache, RemoteImageTransport, TransportStep,
+    };
+
+    struct BadgeTransport {
+        svg: Vec<u8>,
+    }
+
+    impl RemoteImageTransport for BadgeTransport {
+        fn get(&self, _req: &FetchRequest) -> TransportStep {
+            TransportStep::Ok {
+                content_type: Some("image/svg+xml".into()),
+                content_length: Some(self.svg.len() as u64),
+                body: Box::new(std::io::Cursor::new(self.svg.clone())),
+            }
+        }
+    }
+
+    let mut h = viewer(chat("in-project"));
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="84" height="20"><rect width="84" height="20" fill="#2ea44f"/></svg>"##
+        .to_vec();
+    h.visual.update(|_, cx| {
+        cx.set_global(RemoteImageCache::with_transport(Arc::new(BadgeTransport {
+            svg,
+        })));
+    });
+    h.set(|settings| settings.markdown_open_as = crate::app_settings::MarkdownOpenAs::Source);
+
+    let md_path = h.repo.join("SOURCE_ONLY.md");
+    std::fs::write(
+        &md_path,
+        "![Badge](https://img.shields.io/badge/a-b-green)\n",
+    )
+    .unwrap();
+
+    h.open("SOURCE_ONLY.md");
+    h.wait("Markdown opens in Source", |h| h.has("FILE_CODE"));
+    assert!(!h.has("FILE_MARKDOWN"));
+    assert_eq!(
+        h.visual
+            .read(|cx| cx.global::<RemoteImageCache>().fetch_attempts()),
+        0,
+        "opening Markdown in Source mode must perform zero HTTPS image fetches"
+    );
+
+    // Stop the real in-process watcher before modifying disk and injecting a synthetic
+    // Changed event so FSEvents cannot interleave a duplicate delivery (AGENTS.md).
+    h.store
+        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.settle();
+
+    // Live-reloading while still in Source mode must also trigger zero fetches.
+    std::fs::write(
+        &md_path,
+        "Updated line.\n\n![Badge](https://img.shields.io/badge/a-b-green)\n",
+    )
+    .unwrap();
+    let root = h.read(|view| view.root().unwrap().path.clone());
+    let view = h.view();
+    view.update(&mut h.visual, |view, cx| {
+        view.receive(
+            FilesEvent::Changed(runner_core::protocol::files::FilesChanged {
+                root,
+                folders: vec![String::new()],
+                paths: vec!["SOURCE_ONLY.md".into()],
+                root_missing: false,
+                watch_id: 0,
+                flush_seq: None,
+            }),
+            cx,
+        );
+    });
+    h.wait("reloaded source text", |h| h.line(0) == "Updated line.");
+    assert_eq!(
+        h.visual
+            .read(|cx| cx.global::<RemoteImageCache>().fetch_attempts()),
+        0,
+        "live-reloading Markdown in Source mode must perform zero HTTPS image fetches"
+    );
+
+    // Switching Source -> Rendered triggers the fetch once and renders the badge.
+    h.wait("Rendered toggle", |h| h.has("FILE_MD_RENDERED"));
+    h.click("FILE_MD_RENDERED");
+    h.wait("remote badge renders after switching to Rendered", |h| {
+        h.has("FILE_MARKDOWN")
+            && h.has("FILE_MD_IMAGE")
+            && h.visual.read(|cx| {
+                cx.global::<RemoteImageCache>().in_flight_count() == 0
+                    && cx.global::<RemoteImageCache>().fetch_attempts() == 1
+            })
+    });
+}
+
+#[test]
+fn tab_reactivation_reloads_evicted_remote_image_without_idle_loop() {
+    use crate::ui::markdown::{
+        FetchRequest, RemoteImageCache, RemoteImageTransport, TransportStep,
+    };
+
+    struct PngTransport {
+        png: Vec<u8>,
+    }
+
+    impl RemoteImageTransport for PngTransport {
+        fn get(&self, _req: &FetchRequest) -> TransportStep {
+            TransportStep::Ok {
+                content_type: Some("image/png".into()),
+                content_length: Some(self.png.len() as u64),
+                body: Box::new(std::io::Cursor::new(self.png.clone())),
+            }
+        }
+    }
+
+    let mut h = viewer(chat("in-project"));
+    // 1-entry cache so opening tab B evicts tab A's remote image.
+    h.visual.update(|_, cx| {
+        cx.set_global(RemoteImageCache::with_transport_and_budget(
+            Arc::new(PngTransport { png: PNG.to_vec() }),
+            1,
+            64 * 1024,
+            4,
+        ));
+    });
+
+    std::fs::write(h.repo.join("A.md"), "![A](https://cdn.example/tab-a)\n").unwrap();
+    std::fs::write(h.repo.join("B.md"), "![B](https://cdn.example/tab-b)\n").unwrap();
+
+    // 1. Open tab A -> loads tab-a.
+    h.open("A.md");
+    h.wait("tab A remote image loads", |h| {
+        h.has("FILE_TAB A.md")
+            && h.has("FILE_MD_IMAGE")
+            && h.visual.read(|cx| {
+                cx.global::<RemoteImageCache>().in_flight_count() == 0
+                    && cx.global::<RemoteImageCache>().fetch_attempts() == 1
+            })
+    });
+
+    // 2. Open tab B -> loads tab-b and evicts tab-a from the 1-entry cache.
+    h.open("B.md");
+    h.wait("tab B remote image loads and evicts tab A", |h| {
+        h.read(|view| view.active_tab()) == Some("B.md".into())
+            && h.has("FILE_TAB B.md")
+            && h.has("FILE_MD_IMAGE")
+            && h.visual.read(|cx| {
+                cx.global::<RemoteImageCache>().in_flight_count() == 0
+                    && cx.global::<RemoteImageCache>().fetch_attempts() == 2
+            })
+    });
+
+    // 3. Reactivate tab A -> reloads evicted tab-a cleanly (never stuck unavailable) with zero idle loop.
+    h.click("FILE_TAB A.md");
+    h.wait("reactivated tab A reloads evicted remote image", |h| {
+        h.read(|view| view.active_tab()) == Some("A.md".into())
+            && h.has("FILE_MD_IMAGE")
+            && !h.has("FILE_MD_IMAGE_UNAVAILABLE")
+            && !h.has("FILE_MD_IMAGE_LOADING")
+            && h.visual.read(|cx| {
+                cx.global::<RemoteImageCache>().in_flight_count() == 0
+                    && cx.global::<RemoteImageCache>().fetch_attempts() == 3
+            })
+    });
+
+    for _ in 0..5 {
+        h.redraw();
+    }
+    assert_eq!(
+        h.visual
+            .read(|cx| cx.global::<RemoteImageCache>().fetch_attempts()),
+        3,
+        "idle redraws on reactivated tab must not loop"
     );
 }

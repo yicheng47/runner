@@ -23,6 +23,7 @@ impl MissionWorkspace {
         }
         self.active = true;
         let generation = self.prepare_mission(mission_id.clone());
+        self.flush_feed_image_texture_drops(cx);
         self.restore_draft_input(cx);
         self.mission_id_copy.update(cx, |copy, copy_cx| {
             copy.set_value(Some(mission_id.clone()), copy_cx)

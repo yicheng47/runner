@@ -541,6 +541,17 @@ fn prompt_reader_defaults_to_source_shows_hidden_chars_and_esc_returns() {
         .visual
         .debug_bounds("TEMPLATE_IMPORT_READER_RENDERED_BODY")
         .is_some());
+    assert!(
+        h.visual.debug_bounds("COMPACT_MD_IMAGE_CHIP").is_some(),
+        "remote HTTPS image renders as kFV8z alt-text chip in Template Import"
+    );
+    assert_eq!(
+        h.visual.read(|cx| cx
+            .try_global::<crate::ui::markdown::RemoteImageCache>()
+            .map_or(0, |cache| cache.fetch_attempts())),
+        0,
+        "Template Import reader must never fetch remote images"
+    );
     h.read(|root| {
         assert!(matches!(
             root.template_import_modal.as_ref().map(|m| &m.step),

@@ -2,15 +2,14 @@ use std::sync::Arc;
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Tag, TagEnd};
 
-use super::links::{route, LinkTarget};
+use super::links::{classify_image_source, CompactImageMode, ImageParseMode};
 use super::{Block, Cell, CodeBlock, ImageRef, Inline, InlineStyle, ListItem, Piece, MAX_NESTING};
 use crate::surfaces::files::document::Document;
 use crate::surfaces::files::highlight;
 
 struct ParseConfig<'p> {
-    /// The Markdown file's path from the workspace root, for local images.
-    /// `None` in Compact mode, where images render as alt text without disk access.
-    path: Option<&'p str>,
+    /// Surface image classification policy for `![alt](dest_url)`.
+    images: ImageParseMode<'p>,
     /// Whether to run tree-sitter highlighting during parsing. Document mode
     /// parses off the UI thread and highlights here; Compact mode defers
     /// highlighting until a code block is drawn so feed projection does zero
@@ -42,7 +41,7 @@ pub(super) fn parse_document_blocks(text: &str, path: &str) -> Vec<Block> {
     blocks.extend(parse_blocks(
         body,
         ParseConfig {
-            path: Some(path),
+            images: ImageParseMode::Document(path),
             highlight_code: true,
             soft_break_as_newline: false,
         },
@@ -50,11 +49,11 @@ pub(super) fn parse_document_blocks(text: &str, path: &str) -> Vec<Block> {
     blocks
 }
 
-pub(super) fn parse_compact_blocks(text: &str) -> Vec<Block> {
+pub(super) fn parse_compact_blocks(text: &str, mode: CompactImageMode) -> Vec<Block> {
     parse_blocks(
         text,
         ParseConfig {
-            path: None,
+            images: ImageParseMode::Compact(mode),
             highlight_code: false,
             soft_break_as_newline: true,
         },
@@ -127,7 +126,6 @@ impl<'a> Parser<'a, '_> {
     /// Blocks until `end`, or to the end of the document.
     fn blocks(&mut self, end: Option<TagEnd>) -> Vec<Block> {
         let mut blocks = Vec::new();
-        let allow_images = self.config.path.is_some();
         let soft_break_newline = self.config.soft_break_as_newline;
         while let Some(event) = self.peek() {
             match event {
@@ -137,8 +135,7 @@ impl<'a> Parser<'a, '_> {
                 }
                 Event::Start(Tag::Paragraph) => {
                     self.at += 1;
-                    let pieces =
-                        self.inline(Some(TagEnd::Paragraph), allow_images, soft_break_newline);
+                    let pieces = self.inline(Some(TagEnd::Paragraph), true, soft_break_newline);
                     push_pieces(&mut blocks, pieces);
                 }
                 Event::Start(Tag::Heading { .. }) => {
@@ -228,8 +225,7 @@ impl<'a> Parser<'a, '_> {
                     while let Some(event) = self.next() {
                         match event {
                             Event::Start(Tag::TableCell) => {
-                                let mut cell =
-                                    self.inline(Some(TagEnd::TableCell), allow_images, false);
+                                let mut cell = self.inline(Some(TagEnd::TableCell), true, false);
                                 cell.retain(
                                     |piece| !matches!(piece, Piece::Text(text) if text.is_blank()),
                                 );
@@ -269,7 +265,7 @@ impl<'a> Parser<'a, '_> {
                 }
                 _ => {
                     // Text straight inside a tight list's item.
-                    let pieces = self.inline(None, allow_images, soft_break_newline);
+                    let pieces = self.inline(None, true, soft_break_newline);
                     push_pieces(&mut blocks, pieces);
                 }
             }
@@ -380,8 +376,11 @@ impl<'a> Parser<'a, '_> {
                             _ => {}
                         }
                     }
-                    match self.config.path.map(|from| route(&dest_url, from)) {
-                        Some(LinkTarget::File(path)) if images => {
+                    match images
+                        .then(|| classify_image_source(&dest_url, self.config.images))
+                        .flatten()
+                    {
+                        Some(source) => {
                             // The text so far keeps its part of the open links,
                             // whose text resumes after the image.
                             for (start, url) in &mut links {
@@ -397,12 +396,12 @@ impl<'a> Parser<'a, '_> {
                             }
                             current = Inline::default();
                             pieces.push(Piece::Image(ImageRef {
-                                path,
+                                source,
                                 alt,
                                 link: links.last().map(|(_, url)| Arc::clone(url)),
                             }));
                         }
-                        _ => current.push(&alt, style),
+                        None => current.push(&alt, style),
                     }
                 }
                 Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
@@ -446,12 +445,21 @@ fn is_inline(event: &Event) -> bool {
 }
 
 fn push_pieces(blocks: &mut Vec<Block>, pieces: Vec<Piece>) {
+    let mut pending_images = Vec::new();
     for piece in pieces {
         match piece {
             Piece::Text(inline) if inline.is_blank() => {}
-            Piece::Text(inline) => blocks.push(Block::Paragraph(inline)),
-            Piece::Image(image) => blocks.push(Block::Image(image)),
+            Piece::Text(inline) => {
+                if !pending_images.is_empty() {
+                    blocks.push(Block::Images(std::mem::take(&mut pending_images)));
+                }
+                blocks.push(Block::Paragraph(inline));
+            }
+            Piece::Image(image) => pending_images.push(image),
         }
+    }
+    if !pending_images.is_empty() {
+        blocks.push(Block::Images(pending_images));
     }
 }
 

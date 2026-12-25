@@ -173,6 +173,7 @@ impl MissionWorkspace {
             );
             if let Some(id) = mission_id.clone() {
                 self.prepare_mission(id.clone());
+                self.flush_feed_image_texture_drops(cx);
                 if let Some(saved) = saved {
                     self.layout = saved.layout;
                     self.active_tab = saved.active;
