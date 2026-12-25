@@ -5553,6 +5553,12 @@ impl TerminalMirror {
         }
     }
 
+    pub fn clear_live_title(&self) {
+        if self.shared.is_remote {
+            *self.shared.remote_vt_title.lock().unwrap() = None;
+        }
+    }
+
     pub fn set_palette(&self, palette: palette::TerminalPalette) {
         let next = PaletteState::new(palette);
         // Hold the leaf `palette` lock across the non-blocking unbounded enqueue so

@@ -78,6 +78,7 @@ pub(crate) struct RemoteWindow {
     panel_chat_by_tab: HashMap<String, String>,
     pub(crate) overview_revision: u64,
     pub(super) last_overview: Option<runner_core::companion::Overview>,
+    pub(super) cached_visible_sessions: HashSet<String>,
     pub(crate) resize_draft: Option<PaneLayout>,
     pub(crate) resizing_split: Option<String>,
     pub(crate) drawer_resizing: bool,
@@ -195,6 +196,90 @@ impl RemoteWindow {
         };
         self.opened_missions
             .retain(|mission_id| active_mission == Some(mission_id.as_str()));
+    }
+
+    pub(super) fn visible_session_ids(
+        &self,
+        route: &AppRoute,
+        panes: &crate::surfaces::panes::PaneState,
+        cx: &App,
+    ) -> Vec<String> {
+        if *route == AppRoute::Settings {
+            return Vec::new();
+        }
+        let mut visible = Vec::new();
+        match self.active.as_ref() {
+            Some(Item::Tab(tab_id)) => {
+                let layout = self
+                    .resize_draft
+                    .as_ref()
+                    .filter(|layout| &layout.id == tab_id)
+                    .or_else(|| self.layouts.get(tab_id));
+                if let Some(layout) = layout {
+                    if let Some(leaf) = panes.maximized_leaf(layout) {
+                        if let Some(id) = leaf.session_id.as_ref() {
+                            visible.push(id.clone());
+                        }
+                    } else {
+                        for id in layout.session_ids() {
+                            if !visible.contains(&id) {
+                                visible.push(id);
+                            }
+                        }
+                    }
+                    if layout.drawer_open() {
+                        if let Some(id) = layout.active_drawer_shell() {
+                            if !visible.iter().any(|existing| existing == id) {
+                                visible.push(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Item::Mission(_)) => {
+                let ws = self.mission_workspace.read(cx);
+                if !ws.rail_effectively_maximized(cx) {
+                    for id in ws.remote_visible_sessions() {
+                        if !visible.contains(&id) {
+                            visible.push(id);
+                        }
+                    }
+                }
+            }
+            None | Some(Item::Launcher | Item::RoleDetail(_) | Item::CrewDetail(_)) => {}
+        }
+        visible
+    }
+
+    pub(super) fn clear_hidden_live_titles(
+        &mut self,
+        visible: &[String],
+        overview: Option<&Overview>,
+    ) -> HashSet<String> {
+        self.cached_visible_sessions = visible.iter().cloned().collect();
+        let mut cleared_shells = HashSet::new();
+        for (id, pane) in &mut self.terminals {
+            if visible.iter().any(|shown| shown == id) {
+                continue;
+            }
+            if pane.attachment.terminal.live_title().is_some() {
+                pane.attachment.terminal.clear_live_title();
+                pane.last_label.3 = None;
+                let unpinned_shell =
+                    overview
+                        .and_then(|o| o.sessions.get(id))
+                        .is_some_and(|session| {
+                            session.kind == runner_core::companion::SessionKind::Shell
+                                && !session
+                                    .title_pinned
+                                    .unwrap_or(session.default_title.is_none())
+                        });
+                if unpinned_shell {
+                    cleared_shells.insert(id.clone());
+                }
+            }
+        }
+        cleared_shells
     }
 
     fn visible_sessions(&self, _overview: &Overview, cx: &App) -> Vec<String> {
@@ -570,6 +655,7 @@ impl RemoteClient {
             panel_chat_by_tab: HashMap::new(),
             overview_revision: 0,
             last_overview: None,
+            cached_visible_sessions: HashSet::new(),
             resize_draft: None,
             resizing_split: None,
             drawer_resizing: false,
@@ -835,49 +921,7 @@ impl RemoteClient {
             };
         };
         let computer = Some(remote.computer.id.clone());
-        if *route == AppRoute::Settings {
-            return crate::app_store::RemoteVisibilityUpdate {
-                computer,
-                focused: None,
-                visible: Vec::new(),
-            };
-        }
-        let mut visible = Vec::new();
-        match remote.active.as_ref() {
-            Some(Item::Tab(tab_id)) => {
-                if let Some(layout) = self.layout().or_else(|| remote.layouts.get(tab_id)) {
-                    if let Some(leaf) = panes.maximized_leaf(layout) {
-                        if let Some(id) = leaf.session_id.as_ref() {
-                            visible.push(id.clone());
-                        }
-                    } else {
-                        for id in layout.session_ids() {
-                            if !visible.contains(&id) {
-                                visible.push(id);
-                            }
-                        }
-                    }
-                    if layout.drawer_open() {
-                        if let Some(id) = layout.active_drawer_shell() {
-                            if !visible.iter().any(|existing| existing == id) {
-                                visible.push(id.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            Some(Item::Mission(_)) => {
-                let ws = remote.mission_workspace.read(cx);
-                if !ws.rail_effectively_maximized(cx) {
-                    for id in ws.remote_visible_sessions() {
-                        if !visible.contains(&id) {
-                            visible.push(id);
-                        }
-                    }
-                }
-            }
-            None | Some(Item::Launcher | Item::RoleDetail(_) | Item::CrewDetail(_)) => {}
-        }
+        let visible = remote.visible_session_ids(route, panes, cx);
         let focused = if window.is_window_active() {
             visible
                 .iter()
@@ -896,6 +940,25 @@ impl RemoteClient {
             focused,
             visible,
         }
+    }
+
+    pub(crate) fn clear_hidden_live_titles(
+        &mut self,
+        visible: &[String],
+        cx: &App,
+    ) -> HashSet<String> {
+        let Some(computer_id) = self.workspace.as_ref().map(|r| r.computer.id.clone()) else {
+            return HashSet::new();
+        };
+        let overview = state(&self.app_store, cx)
+            .read(cx)
+            .overviews
+            .get(&computer_id)
+            .cloned();
+        self.workspace
+            .as_mut()
+            .map(|remote| remote.clear_hidden_live_titles(visible, overview.as_ref()))
+            .unwrap_or_default()
     }
 
     pub(crate) fn active_remote_mission_subject(
@@ -1218,8 +1281,11 @@ impl RemoteClient {
     }
 
     pub(crate) fn attached_title(&self, session_id: &str) -> Option<String> {
-        self.workspace
-            .as_ref()?
+        let remote = self.workspace.as_ref()?;
+        if !remote.cached_visible_sessions.contains(session_id) {
+            return None;
+        }
+        remote
             .terminals
             .get(session_id)?
             .attachment
@@ -1234,6 +1300,7 @@ impl RemoteClient {
                 remote
                     .terminals
                     .iter()
+                    .filter(|(id, _)| remote.cached_visible_sessions.contains(*id))
                     .filter_map(|(id, pane)| {
                         pane.attachment
                             .terminal
@@ -1265,7 +1332,7 @@ impl RemoteClient {
 }
 
 impl NativeRoot {
-    pub(super) fn notify_remote_title_regions(
+    pub(crate) fn notify_remote_title_regions(
         &mut self,
         changed_shells: &HashSet<String>,
         notify_sidebar: bool,
@@ -1398,15 +1465,28 @@ impl NativeRoot {
         changed: std::collections::BTreeSet<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(computer_id) = self
+        let Some((computer_id, visible_sessions)) = self
             .remote_client
             .workspace
             .as_ref()
             .filter(|remote| remote.epoch == epoch)
-            .map(|remote| remote.computer.id.clone())
+            .map(|remote| {
+                (
+                    remote.computer.id.clone(),
+                    remote.visible_session_ids(&self.route, &self.panes, cx),
+                )
+            })
         else {
             return;
         };
+        if let Some(remote) = self
+            .remote_client
+            .workspace
+            .as_mut()
+            .filter(|remote| remote.epoch == epoch)
+        {
+            remote.cached_visible_sessions = visible_sessions.iter().cloned().collect();
+        }
         let mut structural_changed = false;
         let mut metadata_title_changed = false;
         let mut shell_titles_changed = std::collections::BTreeSet::new();
@@ -1414,6 +1494,7 @@ impl NativeRoot {
         for address in changed {
             if let Some((computer, session)) = runner_core::remote::terminal_target(&address) {
                 if computer == computer_id {
+                    let is_visible = visible_sessions.iter().any(|shown| shown == session);
                     let unpinned_shell = self.remote_client.is_unpinned_shell(session, cx);
                     if let Some(pane) = self
                         .remote_client
@@ -1422,6 +1503,11 @@ impl NativeRoot {
                         .filter(|remote| remote.epoch == epoch)
                         .and_then(|remote| remote.terminals.get_mut(session))
                     {
+                        if !is_visible {
+                            // Clear any delayed pre-pause OSC 2 title arriving while hidden so
+                            // fresh host Overview titles stay authoritative without a new push.
+                            pane.attachment.terminal.clear_live_title();
+                        }
                         let label = terminal_label(&pane.attachment.terminal);
                         let structural = pane.last_label.0 != label.0
                             || pane.last_label.1 != label.1

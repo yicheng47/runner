@@ -183,6 +183,7 @@ async fn blocking<T: Send + 'static>(
 const OUTPUT_WINDOW: Duration = Duration::from_millis(5);
 const BACKGROUND_OUTPUT_WINDOW: Duration = Duration::from_millis(50);
 const BACKGROUND_IN_FLIGHT_CAP: usize = 64 * 1024;
+const HIDDEN_BUFFER_LIMIT: usize = 64 * 1024;
 const FOCUSED_BURST_LIMIT: u8 = 4;
 const CLIPBOARD_ENCODED_LIMIT: usize = TERMINAL_CHUNK_SIZE;
 
@@ -190,6 +191,20 @@ const CLIPBOARD_ENCODED_LIMIT: usize = TERMINAL_CHUNK_SIZE;
 enum StreamTier {
     Focused,
     Visible,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamPass {
+    Legacy,
+    Focused,
+    Background { allow_output_and_snapshot: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PushOutcome {
+    keep_reading: bool,
+    notify_ready: bool,
 }
 
 fn json_escaped_char_len(ch: char) -> usize {
@@ -264,7 +279,9 @@ impl BufferedMessage {
 struct Queue {
     frames: VecDeque<TerminalFrame>,
     bytes: usize,
-    resync: bool,
+    hidden: bool,
+    hidden_tail_dropped: bool,
+    subscription_lost: bool,
     ended: bool,
     ready: Option<Arc<Notify>>,
     lingering: bool,
@@ -298,30 +315,108 @@ impl Queue {
         self.history.push_back(message);
         self.trim_history(RESUME_BUFFER_SIZE);
     }
-    fn push(&mut self, frame: TerminalFrame) -> bool {
+    fn drop_hidden_output_frames(&mut self) {
+        self.frames
+            .retain(|frame| matches!(frame, TerminalFrame::Resized { .. }));
+        self.bytes = self.frames.iter().map(Self::cost).sum();
+        self.hidden_tail_dropped = true;
+        self.history.clear();
+        self.history_bytes = 0;
+        self.resumable = false;
+    }
+    fn push_frame(&mut self, frame: TerminalFrame) -> PushOutcome {
+        if matches!(frame, TerminalFrame::Resync) {
+            self.frames.clear();
+            self.bytes = 0;
+            self.subscription_lost = true;
+            self.hidden_tail_dropped = false;
+            self.history.clear();
+            self.history_bytes = 0;
+            self.resumable = false;
+            return PushOutcome {
+                keep_reading: false,
+                notify_ready: true,
+            };
+        }
+        if self.hidden && !self.lingering {
+            return match frame {
+                TerminalFrame::GraphicsSync { .. } => PushOutcome {
+                    keep_reading: true,
+                    notify_ready: false,
+                },
+                TerminalFrame::Output { .. } => {
+                    if self.hidden_tail_dropped {
+                        return PushOutcome {
+                            keep_reading: true,
+                            notify_ready: false,
+                        };
+                    }
+                    let bytes = Self::cost(&frame);
+                    if self.bytes + bytes > HIDDEN_BUFFER_LIMIT {
+                        self.drop_hidden_output_frames();
+                    } else {
+                        self.bytes += bytes;
+                        self.frames.push_back(frame);
+                    }
+                    PushOutcome {
+                        keep_reading: true,
+                        notify_ready: false,
+                    }
+                }
+                TerminalFrame::Resized { .. } => {
+                    let bytes = Self::cost(&frame);
+                    if self.bytes + bytes > HIDDEN_BUFFER_LIMIT {
+                        self.drop_hidden_output_frames();
+                        while self.bytes + bytes > HIDDEN_BUFFER_LIMIT {
+                            let Some(evicted) = self.frames.pop_front() else {
+                                break;
+                            };
+                            self.bytes -= Self::cost(&evicted);
+                        }
+                    }
+                    self.bytes += bytes;
+                    self.frames.push_back(frame);
+                    PushOutcome {
+                        keep_reading: true,
+                        notify_ready: true,
+                    }
+                }
+                TerminalFrame::Resync => unreachable!(),
+            };
+        }
         let bytes = Self::cost(&frame);
         let limit = if self.lingering {
             RESUME_BUFFER_SIZE
         } else {
             MAX_MESSAGE_SIZE
         };
-        if matches!(frame, TerminalFrame::Resync) || self.bytes + bytes > limit {
+        if self.bytes + bytes > limit {
             self.frames.clear();
             self.bytes = 0;
-            self.resync = true;
-            if self.lingering {
-                self.history.clear();
-                self.history_bytes = 0;
+            self.subscription_lost = true;
+            self.hidden_tail_dropped = false;
+            self.history.clear();
+            self.history_bytes = 0;
+            self.resumable = false;
+            PushOutcome {
+                keep_reading: false,
+                notify_ready: true,
             }
-            false
         } else {
             self.bytes += bytes;
             self.frames.push_back(frame);
             if self.lingering {
                 self.trim_history(RESUME_BUFFER_SIZE.saturating_sub(self.bytes));
             }
-            true
+            PushOutcome {
+                keep_reading: true,
+                notify_ready: true,
+            }
         }
+    }
+    #[cfg(test)]
+    fn push(&mut self, frame: TerminalFrame) -> bool {
+        self.push_frame(frame).keep_reading
     }
     fn pop(&mut self) -> Option<TerminalFrame> {
         let frame = self.frames.pop_front()?;
@@ -440,11 +535,23 @@ impl Stream {
         attachment: core::Attachment,
         ready: Arc<Notify>,
     ) -> Self {
+        Self::new_with_hidden(core, lease, channel, session, attachment, ready, false)
+    }
+    fn new_with_hidden(
+        core: Arc<dyn Core>,
+        lease: Arc<Lease>,
+        channel: u64,
+        session: String,
+        attachment: core::Attachment,
+        ready: Arc<Notify>,
+        hidden: bool,
+    ) -> Self {
         let core::Attachment {
             mut terminal,
             resync,
         } = attachment;
         let queue = Arc::new(Mutex::new(Queue {
+            hidden,
             ready: Some(ready),
             ..Queue::default()
         }));
@@ -454,17 +561,29 @@ impl Stream {
             let received = terminal.frames.recv();
             let (keep, ready, linger_wake) = {
                 let mut q = producer.lock().unwrap();
-                let keep = match received {
-                    Ok(frame) => q.push(frame),
+                let outcome = match received {
+                    Ok(frame) => q.push_frame(frame),
                     Err(_) => {
-                        q.ended = true;
-                        false
+                        // Cancelling a paused reader during promotion resync marks
+                        // `subscription_lost` before cancelling so the teardown never
+                        // looks like a genuine session exit.
+                        if !q.subscription_lost {
+                            q.ended = true;
+                        }
+                        PushOutcome {
+                            keep_reading: false,
+                            notify_ready: true,
+                        }
                     }
                 };
-                let linger_wake = (!keep && q.lingering)
+                let linger_wake = (!outcome.keep_reading && q.lingering)
                     .then(|| q.linger_wake.clone())
                     .flatten();
-                (keep, q.ready.clone(), linger_wake)
+                (
+                    outcome.keep_reading,
+                    outcome.notify_ready.then(|| q.ready.clone()).flatten(),
+                    linger_wake,
+                )
             };
             if let Some(ready) = ready {
                 ready.notify_one();
@@ -513,6 +632,253 @@ impl Stream {
             detached: false,
         }
     }
+    fn snapshot_in_progress(&self) -> bool {
+        self.awaiting_snapshot || self.snapshot.is_some() || self.initial_size.is_some()
+    }
+    fn sync_hidden(&mut self, hidden: bool, ready: &Arc<Notify>) {
+        if hidden {
+            self.clipboard.clear();
+            let remainder = self.output.take().and_then(|(bytes, offset)| {
+                (offset < bytes.len()).then(|| TerminalFrame::Output {
+                    seq: 0,
+                    bytes: bytes[offset..].to_vec().into(),
+                })
+            });
+            let should_wake = {
+                let mut q = self.queue.lock().unwrap();
+                q.hidden = true;
+                if !q.subscription_lost {
+                    if let Some(frame) = remainder {
+                        let cost = Queue::cost(&frame);
+                        if q.hidden_tail_dropped || q.bytes + cost > HIDDEN_BUFFER_LIMIT {
+                            q.drop_hidden_output_frames();
+                        } else {
+                            q.bytes += cost;
+                            q.frames.push_front(frame);
+                        }
+                    } else if q.bytes > HIDDEN_BUFFER_LIMIT {
+                        q.drop_hidden_output_frames();
+                    }
+                    while q.bytes > HIDDEN_BUFFER_LIMIT {
+                        let Some(evicted) = q.frames.pop_front() else {
+                            break;
+                        };
+                        q.bytes -= Queue::cost(&evicted);
+                    }
+                }
+                q.subscription_lost
+                    || q.ended
+                    || q.frames
+                        .iter()
+                        .any(|frame| matches!(frame, TerminalFrame::Resized { .. }))
+            };
+            if should_wake {
+                ready.notify_one();
+            }
+            return;
+        }
+
+        let (cancel_reader, should_wake) = {
+            let mut q = self.queue.lock().unwrap();
+            if !q.hidden {
+                return;
+            }
+            q.hidden = false;
+            if self.awaiting_snapshot {
+                q.hidden_tail_dropped = false;
+                (
+                    false,
+                    self.retry_at.is_some() || q.subscription_lost || q.ended,
+                )
+            } else if q.hidden_tail_dropped {
+                q.hidden_tail_dropped = false;
+                if !q.subscription_lost {
+                    q.subscription_lost = true;
+                    q.frames.clear();
+                    q.bytes = 0;
+                    q.history.clear();
+                    q.history_bytes = 0;
+                    q.resumable = false;
+                    (true, true)
+                } else {
+                    (false, true)
+                }
+            } else {
+                let has_work = q.subscription_lost
+                    || q.ended
+                    || !q.frames.is_empty()
+                    || self.output.is_some()
+                    || self.replay_next_seq <= self.seq;
+                (false, has_work)
+            }
+        };
+        if cancel_reader {
+            self.output = None;
+            (self.cancel)();
+        } else {
+            self.last_output = None;
+        }
+        if should_wake {
+            ready.notify_one();
+        }
+    }
+    fn discard_for_hidden_close(&mut self) {
+        self.output = None;
+        self.clipboard.clear();
+        let mut q = self.queue.lock().unwrap();
+        q.frames.clear();
+        q.bytes = 0;
+        q.hidden_tail_dropped = false;
+        q.history.clear();
+        q.history_bytes = 0;
+        q.resumable = false;
+    }
+    fn hidden_resized(&mut self) -> Option<HostMessage> {
+        let mut q = self.queue.lock().unwrap();
+        if !q
+            .frames
+            .iter()
+            .any(|frame| matches!(frame, TerminalFrame::Resized { .. }))
+        {
+            return None;
+        }
+        struct HiddenResized {
+            idx: usize,
+            cols: u16,
+            rows: u16,
+            cell_width: u16,
+            cell_height: u16,
+            controller: TerminalController,
+            cutoff: Option<u64>,
+        }
+        let mut effective_geometry = self.last_geometry;
+        let mut effective_cutoff = self.suppress_none_before_seq;
+        let mut has_queued_output = false;
+        let mut first_resized: Option<HiddenResized> = None;
+        let mut latest_resized: Option<HiddenResized> = None;
+        let mut suppressed_indices = Vec::new();
+        for (idx, frame) in q.frames.iter().enumerate() {
+            match frame {
+                TerminalFrame::Output { .. } => {
+                    has_queued_output = true;
+                }
+                TerminalFrame::Resized {
+                    seq: frame_seq,
+                    cols,
+                    rows,
+                    cell_width,
+                    cell_height,
+                    controller,
+                } => {
+                    if *controller == TerminalController::None
+                        && effective_cutoff.is_some_and(|cutoff| *frame_seq < cutoff)
+                        && effective_geometry == Some((*cols, *rows, *cell_width, *cell_height))
+                    {
+                        suppressed_indices.push(idx);
+                        continue;
+                    }
+                    if effective_cutoff.is_some_and(|cutoff| *frame_seq >= cutoff) {
+                        effective_cutoff = None;
+                    }
+                    effective_geometry = Some((*cols, *rows, *cell_width, *cell_height));
+                    let entry = HiddenResized {
+                        idx,
+                        cols: *cols,
+                        rows: *rows,
+                        cell_width: *cell_width,
+                        cell_height: *cell_height,
+                        controller: controller.clone(),
+                        cutoff: effective_cutoff,
+                    };
+                    if first_resized.is_none() {
+                        first_resized = Some(HiddenResized {
+                            controller: entry.controller.clone(),
+                            ..entry
+                        });
+                    }
+                    latest_resized = Some(entry);
+                }
+                TerminalFrame::GraphicsSync { .. } => {
+                    suppressed_indices.push(idx);
+                }
+                TerminalFrame::Resync => unreachable!(),
+            }
+        }
+        let Some(latest) = latest_resized else {
+            for idx in suppressed_indices.into_iter().rev() {
+                if let Some(removed) = q.frames.remove(idx) {
+                    q.bytes -= Queue::cost(&removed);
+                }
+            }
+            self.suppress_none_before_seq = effective_cutoff;
+            return None;
+        };
+        let clean = self.replay_next_seq > self.seq
+            && self.output.is_none()
+            && !has_queued_output
+            && !q.hidden_tail_dropped;
+        if clean {
+            let first = first_resized.unwrap();
+            for _ in 0..=first.idx {
+                let removed = q.frames.pop_front().unwrap();
+                q.bytes -= Queue::cost(&removed);
+            }
+            self.suppress_none_before_seq = first.cutoff;
+            self.seq += 1;
+            self.replay_next_seq = self.seq.saturating_add(1);
+            self.last_geometry =
+                Some((first.cols, first.rows, first.cell_width, first.cell_height));
+            let controller = self.controller(first.controller);
+            q.record_sent(BufferedMessage::Resized {
+                seq: self.seq,
+                cols: first.cols,
+                rows: first.rows,
+                cell_width: first.cell_width,
+                cell_height: first.cell_height,
+                controller: controller.clone(),
+            });
+            return Some(HostMessage::Resized(Resized {
+                session: self.session.clone(),
+                seq: self.seq,
+                cols: first.cols,
+                rows: first.rows,
+                cell_width: first.cell_width,
+                cell_height: first.cell_height,
+                controller,
+            }));
+        }
+        self.suppress_none_before_seq = effective_cutoff;
+        q.frames.clear();
+        q.bytes = 0;
+        self.output = None;
+        q.hidden_tail_dropped = true;
+        q.history.clear();
+        q.history_bytes = 0;
+        q.resumable = false;
+        let next_seq = if self.replay_next_seq <= self.seq {
+            self.replay_next_seq
+        } else {
+            self.seq + 1
+        };
+        self.seq = next_seq;
+        self.replay_next_seq = self.seq.saturating_add(1);
+        self.last_geometry = Some((
+            latest.cols,
+            latest.rows,
+            latest.cell_width,
+            latest.cell_height,
+        ));
+        let controller = self.controller(latest.controller);
+        Some(HostMessage::Resized(Resized {
+            session: self.session.clone(),
+            seq: self.seq,
+            cols: latest.cols,
+            rows: latest.rows,
+            cell_width: latest.cell_width,
+            cell_height: latest.cell_height,
+            controller,
+        }))
+    }
     fn enter_linger(&mut self, linger_wake: Arc<Notify>) -> Option<Arc<Lease>> {
         if self.detached
             || self.awaiting_snapshot
@@ -528,7 +894,7 @@ impl Stream {
             })
         });
         let mut q = self.queue.lock().unwrap();
-        if !q.resumable || q.resync || q.ended {
+        if !q.resumable || q.subscription_lost || q.hidden_tail_dropped || q.ended {
             return None;
         }
         if let Some(frame) = remainder {
@@ -536,9 +902,10 @@ impl Stream {
             if q.bytes + cost > RESUME_BUFFER_SIZE {
                 q.frames.clear();
                 q.bytes = 0;
-                q.resync = true;
+                q.subscription_lost = true;
                 q.history.clear();
                 q.history_bytes = 0;
+                q.resumable = false;
                 return None;
             }
             q.bytes += cost;
@@ -546,14 +913,16 @@ impl Stream {
         } else if q.bytes > RESUME_BUFFER_SIZE {
             q.frames.clear();
             q.bytes = 0;
-            q.resync = true;
+            q.subscription_lost = true;
             q.history.clear();
             q.history_bytes = 0;
+            q.resumable = false;
             return None;
         }
         let budget = RESUME_BUFFER_SIZE.saturating_sub(q.bytes);
         q.trim_history(budget);
         q.ready = None;
+        q.hidden = false;
         q.lingering = true;
         q.linger_wake = Some(linger_wake);
         drop(q);
@@ -565,12 +934,13 @@ impl Stream {
     }
     fn is_linger_dead(&self) -> bool {
         let q = self.queue.lock().unwrap();
-        q.resync || q.ended
+        q.subscription_lost || q.hidden_tail_dropped || q.ended
     }
     fn can_resume(&self, resume_seq: u64) -> bool {
         let q = self.queue.lock().unwrap();
         q.resumable
-            && !q.resync
+            && !q.subscription_lost
+            && !q.hidden_tail_dropped
             && !q.ended
             && q.history_base_seq <= resume_seq
             && resume_seq <= self.seq
@@ -585,7 +955,8 @@ impl Stream {
     ) -> bool {
         let mut q = self.queue.lock().unwrap();
         if !(q.resumable
-            && !q.resync
+            && !q.subscription_lost
+            && !q.hidden_tail_dropped
             && !q.ended
             && q.history_base_seq <= resume_seq
             && resume_seq <= self.seq)
@@ -661,7 +1032,7 @@ impl Stream {
             self.replay_next_seq = self.seq.saturating_add(1);
             {
                 let mut q = self.queue.lock().unwrap();
-                q.resumable = true;
+                q.resumable = !q.hidden_tail_dropped && !q.subscription_lost;
                 q.history_base_seq = self.seq;
                 q.history.clear();
                 q.history_bytes = 0;
@@ -1007,8 +1378,6 @@ pub struct Adapter {
     feed_turn: bool,
     priority_active: bool,
     focused_sessions: BTreeSet<String>,
-    // Retained across attaches per spec; Phase 2 reads this set to distinguish Visible from Hidden.
-    #[allow(dead_code)]
     visible_sessions: BTreeSet<String>,
     focused_burst: u8,
     output_due: Option<Instant>,
@@ -1251,6 +1620,9 @@ impl Adapter {
         else {
             return;
         };
+        if self.priority_active && self.stream_tier(session) == StreamTier::Hidden {
+            return;
+        }
         if let Some(stream) = self
             .streams
             .iter_mut()
@@ -2252,8 +2624,10 @@ impl Adapter {
     fn stream_tier(&self, session: &str) -> StreamTier {
         if !self.priority_active || self.focused_sessions.contains(session) {
             StreamTier::Focused
-        } else {
+        } else if self.visible_sessions.contains(session) {
             StreamTier::Visible
+        } else {
+            StreamTier::Hidden
         }
     }
     #[cfg(test)]
@@ -2286,44 +2660,70 @@ impl Adapter {
         // Recompute coalescing deadlines on the next scheduler pass so a promoted
         // stream with held output wakes immediately against the 5 ms window.
         self.output_due = None;
+        for stream in &mut self.streams {
+            let hidden = !self.focused_sessions.contains(&stream.session)
+                && !self.visible_sessions.contains(&stream.session);
+            stream.sync_hidden(hidden, &self.ready);
+        }
     }
-    async fn next_stream_for_tier(
+    async fn next_stream_for_pass(
         &mut self,
-        target_tier: Option<StreamTier>,
-        window: Duration,
+        pass: StreamPass,
     ) -> Result<Option<Vec<u8>>, &'static str> {
+        let (window, allow_output_and_snapshot) = match pass {
+            StreamPass::Legacy | StreamPass::Focused => (OUTPUT_WINDOW, true),
+            StreamPass::Background {
+                allow_output_and_snapshot,
+            } => (BACKGROUND_OUTPUT_WINDOW, allow_output_and_snapshot),
+        };
         // Group the requested tier synchronously at the front and rejoin the other tier BEFORE any
         // `.await` so every unrelated stream stays inside `self.streams` if this future is dropped.
-        let limit = if let Some(target) = target_tier {
-            let mut matching = VecDeque::new();
-            let mut other = VecDeque::new();
-            while let Some(stream) = self.streams.pop_front() {
-                if self.stream_tier(&stream.session) == target {
-                    matching.push_back(stream);
-                } else {
-                    other.push_back(stream);
+        let limit = match pass {
+            StreamPass::Legacy => self.streams.len(),
+            StreamPass::Focused | StreamPass::Background { .. } => {
+                let mut matching = VecDeque::new();
+                let mut other = VecDeque::new();
+                while let Some(stream) = self.streams.pop_front() {
+                    let tier = self.stream_tier(&stream.session);
+                    let matched = match pass {
+                        StreamPass::Focused => tier == StreamTier::Focused,
+                        StreamPass::Background { .. } => {
+                            matches!(tier, StreamTier::Visible | StreamTier::Hidden)
+                        }
+                        StreamPass::Legacy => unreachable!(),
+                    };
+                    if matched {
+                        matching.push_back(stream);
+                    } else {
+                        other.push_back(stream);
+                    }
                 }
+                let count = matching.len();
+                matching.extend(other);
+                self.streams = matching;
+                count
             }
-            let count = matching.len();
-            matching.extend(other);
-            self.streams = matching;
-            count
-        } else {
-            self.streams.len()
         };
         for _ in 0..limit {
             let mut stream = self.streams.pop_front().unwrap();
-            let (resync, ended) = {
-                let q = stream.queue.lock().unwrap();
-                (q.resync, q.ended && q.frames.is_empty())
-            };
+            let is_hidden =
+                self.priority_active && self.stream_tier(&stream.session) == StreamTier::Hidden;
+            if !is_hidden && !allow_output_and_snapshot {
+                self.streams.push_back(stream);
+                continue;
+            }
+            let subscription_lost = stream.queue.lock().unwrap().subscription_lost;
             let retry_due = stream
                 .awaiting_snapshot
                 .then_some(stream.retry_at)
                 .flatten()
                 .is_some_and(|due| due <= Instant::now());
-            if (resync || retry_due) && stream.snapshot.is_none() && stream.initial_size.is_none() {
-                if self.has_pending_attach_or_detach(&stream.session) {
+            if (subscription_lost || retry_due)
+                && stream.snapshot.is_none()
+                && stream.initial_size.is_none()
+            {
+                if !allow_output_and_snapshot || self.has_pending_attach_or_detach(&stream.session)
+                {
                     self.streams.push_back(stream);
                     continue;
                 }
@@ -2333,14 +2733,20 @@ impl Adapter {
                 match attachment {
                     Ok(attachment) => {
                         let unavailable = attachment.snapshot.unavailable;
-                        let prior_attempts = if resync { 0 } else { stream.retry_attempts };
+                        let prior_attempts = if subscription_lost {
+                            0
+                        } else {
+                            stream.retry_attempts
+                        };
                         let seq = if unavailable {
                             stream.seq
                         } else {
                             stream.seq.max(attachment.snapshot.seq) + 1
                         };
                         stream.release = false;
-                        let mut fresh = Stream::new(
+                        let fresh_hidden = self.priority_active
+                            && self.stream_tier(&stream.session) == StreamTier::Hidden;
+                        let mut fresh = Stream::new_with_hidden(
                             self.core.clone(),
                             self.lease.clone(),
                             self.channel,
@@ -2350,10 +2756,14 @@ impl Adapter {
                                 resync: stream.resync.clone(),
                             },
                             self.ready.clone(),
+                            fresh_hidden,
                         );
                         fresh.seq = seq;
+                        fresh.replay_next_seq = seq.saturating_add(1);
                         fresh.claim = stream.claim.take();
-                        fresh.clipboard = std::mem::take(&mut stream.clipboard);
+                        if !fresh_hidden {
+                            fresh.clipboard = std::mem::take(&mut stream.clipboard);
+                        }
                         if unavailable {
                             let next_attempts = prior_attempts.saturating_add(1);
                             fresh.retry_attempts = next_attempts;
@@ -2382,13 +2792,81 @@ impl Adapter {
                     }
                 }
             }
+            if is_hidden {
+                if stream.snapshot_in_progress() {
+                    if stream.snapshot.is_some() && !allow_output_and_snapshot {
+                        self.streams.push_back(stream);
+                        continue;
+                    }
+                    if let Some(message) = stream.chunk(window) {
+                        self.streams.push_back(stream);
+                        return serde_json::to_vec(&message)
+                            .map(Some)
+                            .map_err(|_| "companion encoding failed");
+                    }
+                    let (still_lost, still_ended) = {
+                        let q = stream.queue.lock().unwrap();
+                        (q.subscription_lost, q.ended)
+                    };
+                    if still_ended && !still_lost {
+                        stream.discard_for_hidden_close();
+                        let session = stream.session.clone();
+                        let reason = blocking(self.core.clone(), move |core| {
+                            Ok(core.closed_reason(&session))
+                        })
+                        .await
+                        .unwrap_or(ClosedReason::Unknown);
+                        return serde_json::to_vec(&HostMessage::Closed(Closed {
+                            session: stream.session.clone(),
+                            reason,
+                        }))
+                        .map(Some)
+                        .map_err(|_| "companion encoding failed");
+                    }
+                    self.streams.push_back(stream);
+                    continue;
+                }
+                let (still_lost, still_ended) = {
+                    let q = stream.queue.lock().unwrap();
+                    (q.subscription_lost, q.ended)
+                };
+                if still_ended && !still_lost {
+                    stream.discard_for_hidden_close();
+                    let session = stream.session.clone();
+                    let reason = blocking(self.core.clone(), move |core| {
+                        Ok(core.closed_reason(&session))
+                    })
+                    .await
+                    .unwrap_or(ClosedReason::Unknown);
+                    return serde_json::to_vec(&HostMessage::Closed(Closed {
+                        session: stream.session.clone(),
+                        reason,
+                    }))
+                    .map(Some)
+                    .map_err(|_| "companion encoding failed");
+                }
+                if !still_lost {
+                    if let Some(message) = stream.hidden_resized() {
+                        self.streams.push_back(stream);
+                        return serde_json::to_vec(&message)
+                            .map(Some)
+                            .map_err(|_| "companion encoding failed");
+                    }
+                }
+                self.streams.push_back(stream);
+                continue;
+            }
             if let Some(message) = stream.chunk(window) {
                 self.streams.push_back(stream);
                 return serde_json::to_vec(&message)
                     .map(Some)
                     .map_err(|_| "companion encoding failed");
             }
-            if ended && !resync {
+            let (still_lost, still_ended_empty) = {
+                let q = stream.queue.lock().unwrap();
+                (q.subscription_lost, q.ended && q.frames.is_empty())
+            };
+            if still_ended_empty && !still_lost {
                 let session = stream.session.clone();
                 let reason = blocking(self.core.clone(), move |core| {
                     Ok(core.closed_reason(&session))
@@ -2413,6 +2891,13 @@ impl Adapter {
     #[cfg(test)]
     pub(crate) fn output_due_deadline(&self) -> Option<Instant> {
         self.output_due
+    }
+    #[cfg(test)]
+    pub(crate) fn stream_buffered_bytes(&self, session: &str) -> usize {
+        self.streams
+            .iter()
+            .find(|stream| stream.session == session)
+            .map_or(0, |stream| stream.queue.lock().unwrap().bytes)
     }
     #[cfg(test)]
     pub async fn next(&mut self, terminal_credit: bool) -> Result<Option<Vec<u8>>, &'static str> {
@@ -2454,40 +2939,34 @@ impl Adapter {
             return Ok(None);
         }
         let emitted = if !self.priority_active {
-            self.next_stream_for_tier(None, OUTPUT_WINDOW).await?
+            self.next_stream_for_pass(StreamPass::Legacy).await?
         } else {
             let soft_gate_open = in_flight_cost < BACKGROUND_IN_FLIGHT_CAP;
             let visible_turn_owed = self.focused_burst >= FOCUSED_BURST_LIMIT;
             if visible_turn_owed {
                 if let Some(bytes) = self
-                    .next_stream_for_tier(Some(StreamTier::Visible), BACKGROUND_OUTPUT_WINDOW)
+                    .next_stream_for_pass(StreamPass::Background {
+                        allow_output_and_snapshot: true,
+                    })
                     .await?
                 {
                     self.focused_burst = 0;
                     Some(bytes)
-                } else if let Some(bytes) = self
-                    .next_stream_for_tier(Some(StreamTier::Focused), OUTPUT_WINDOW)
-                    .await?
-                {
+                } else if let Some(bytes) = self.next_stream_for_pass(StreamPass::Focused).await? {
                     Some(bytes)
                 } else {
                     self.focused_burst = 0;
                     None
                 }
-            } else if let Some(bytes) = self
-                .next_stream_for_tier(Some(StreamTier::Focused), OUTPUT_WINDOW)
-                .await?
-            {
+            } else if let Some(bytes) = self.next_stream_for_pass(StreamPass::Focused).await? {
                 self.focused_burst = (self.focused_burst + 1).min(FOCUSED_BURST_LIMIT);
                 Some(bytes)
             } else {
                 self.focused_burst = 0;
-                if soft_gate_open {
-                    self.next_stream_for_tier(Some(StreamTier::Visible), BACKGROUND_OUTPUT_WINDOW)
-                        .await?
-                } else {
-                    None
-                }
+                self.next_stream_for_pass(StreamPass::Background {
+                    allow_output_and_snapshot: soft_gate_open,
+                })
+                .await?
             }
         };
         if let Some(bytes) = emitted {
@@ -2501,15 +2980,17 @@ impl Adapter {
             .iter()
             .filter_map(|stream| {
                 let tier = self.stream_tier(&stream.session);
-                if self.priority_active && tier == StreamTier::Visible && !visible_eligible {
-                    return None;
-                }
-                let window = if self.priority_active && tier == StreamTier::Visible {
-                    BACKGROUND_OUTPUT_WINDOW
+                if self.priority_active {
+                    match tier {
+                        StreamTier::Focused => stream.output_due(OUTPUT_WINDOW),
+                        StreamTier::Visible => visible_eligible
+                            .then(|| stream.output_due(BACKGROUND_OUTPUT_WINDOW))
+                            .flatten(),
+                        StreamTier::Hidden => visible_eligible.then_some(stream.retry_at).flatten(),
+                    }
                 } else {
-                    OUTPUT_WINDOW
-                };
-                stream.output_due(window)
+                    stream.output_due(OUTPUT_WINDOW)
+                }
             })
             .min();
         self.feed_turn = true;
@@ -2744,8 +3225,11 @@ impl Adapter {
                 self.terminal_pending -= 1;
                 match completion.outcome {
                     TerminalOutcome::Attach(result) => match result {
-                        Ok((stream, resumed)) => {
+                        Ok((mut stream, resumed)) => {
                             self.remove(&completion.session, false);
+                            let hidden = self.priority_active
+                                && self.stream_tier(&stream.session) == StreamTier::Hidden;
+                            stream.sync_hidden(hidden, &self.ready);
                             self.streams.push_back(*stream);
                             self.drain_events()?;
                             let reply = if resumed {
