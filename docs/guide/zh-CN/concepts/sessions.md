@@ -10,7 +10,7 @@
 
 点击聊天窗格的 **标题 ▾**——或按 **⌘I** / **Ctrl+Shift+I**——可打开信息弹层，查看运行时、模型、思考强度、工作树或工作目录、当前 Claude 账号（如适用）、`session_key` 以及角色系统提示词。在 Windows WSL2 会话中，还会显示 Linux 发行版、宿主机路径与 Linux 工作目录。
 
-在 Shell 或其他智能体中，可使用 `runner session`（`start`、`list`、`show`、`capture`、`send`、`send-key`、`stop`、`resume`、`restart`、`archive`、`unarchive`、`rename`、`pin`、`unpin`、`fork`）。详见[查找并抓取活动会话](../guides/drive-runner-from-agents.md#查找并抓取活动会话)。
+在 Shell 或其他智能体中，可使用 `runner session`（`start`、`list`、`show`、`capture`、`send`、`send-key`、`stop`、`resume`、`restart`、`archive`、`unarchive`、`rename`、`pin`、`unpin`、`fork`）。在任务外，可配合 `--node <node>` 对已配对远程电脑执行 `start`、`list`、`show`、`stop`、`resume`、`restart`、`archive`、`rename`、`pin`、`unpin` 与 `fork`（已归档查询、`unarchive` 与终端读写保留在本机）。详见[查找并抓取活动会话](../guides/drive-runner-from-agents.md#查找并抓取活动会话)与[操作已配对的远程节点](../guides/drive-runner-from-agents.md#操作已配对的远程节点)。
 
 ## 终端链接与图片
 

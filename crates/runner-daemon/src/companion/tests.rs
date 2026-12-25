@@ -4506,6 +4506,8 @@ async fn stalled_folders_and_start_chat_actions_fail_at_lookup_deadline_and_next
             project: Some(stalled_project_id),
             cwd: None,
             worktree: None,
+            initial_prompt: None,
+            create_tab: false,
             cols: 80,
             rows: 24,
         })))

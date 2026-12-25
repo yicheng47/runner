@@ -636,7 +636,7 @@ pub(super) enum SessionCommand {
         /// Project ID or exact name to file the session under.
         #[arg(long)]
         project: Option<String>,
-        /// Working directory; defaults to --project's directory or the current directory.
+        /// Working directory; defaults to --project's directory or the current directory locally (remote requires --project or --cwd).
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Create or reuse a linked git worktree for the session.
@@ -645,7 +645,7 @@ pub(super) enum SessionCommand {
         /// Base ref for a new worktree branch; requires --worktree.
         #[arg(long, requires = "worktree")]
         base: Option<String>,
-        /// Execution environment override on Windows: native or wsl (agent chats only).
+        /// Execution environment override on Windows: native or wsl (local agent chats only).
         #[arg(long)]
         target: Option<TargetArg>,
         /// First user turn sent once the direct chat starts (agent chats only).
@@ -669,19 +669,19 @@ pub(super) enum SessionCommand {
         /// Filter by mission ID or unique nonempty prefix.
         #[arg(long, value_name = "ID_OR_PREFIX")]
         mission: Option<String>,
-        /// Filter by saved tab ID, or `here` for the calling chat's tab.
+        /// Filter by saved tab ID, or `here` for the calling local chat's tab.
         #[arg(long, value_name = "TAB_ID")]
         tab: Option<String>,
         /// Case-insensitive literal match on session title, member handle or runtime.
         #[arg(long, value_name = "TEXT")]
         search: Option<String>,
-        /// List archived direct chats instead of unarchived sessions (outside a mission only).
+        /// List archived direct chats instead of unarchived sessions (local, outside a mission only).
         #[arg(long, conflicts_with_all = ["live", "mission", "tab"])]
         archived: bool,
     },
     /// Show one session with its live status and details.
     Show {
-        /// Session ID or unique prefix; defaults to this session.
+        /// Session ID or unique prefix; defaults to this session locally (required for remote targets).
         session: Option<String>,
     },
     /// Capture the active screen and optional history of a live local session.
@@ -747,7 +747,7 @@ pub(super) enum SessionCommand {
         #[arg(long)]
         with_missions: bool,
     },
-    /// Restore an archived direct chat to active lists.
+    /// Restore an archived local direct chat to active lists.
     Unarchive { session: String },
     /// Rename an unarchived direct chat.
     Rename { session: String, title: String },

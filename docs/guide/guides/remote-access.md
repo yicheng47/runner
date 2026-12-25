@@ -62,9 +62,9 @@ From a remote desktop window you can start, split, stop, resume, fork, rename, a
 
 On a capable host, the launcher also exposes **Checkout** inside Git repositories so you can pick an existing worktree or create **New worktree…** remotely, and archiving offers clean worktree removal while keeping the branch. Creating or editing roles and crews, **Settings**, **Archived**, **Files**, and **Changes** stay on the host computer.
 
-## Operate remote missions from the CLI
+## Operate remote missions and sessions from the CLI
 
-Once computers are paired, scripts and agents outside a mission can discover accessible nodes with `runner node list` (alias `runner nodes`) and inspect a remote computer's projects, crews, roles, and runtimes with `runner node show <node>`. Pass the global `--node <node>` flag (by name, fingerprint, unique hex prefix, or `local`) to `runner mission list`, `show`, `start` (including `--worktree [--base]`), `add-role`, `remove-role`, `stop`, `resume`, `archive`, `link --chat <session>` (requiring a known direct chat ID in the same project on that host, since `runner node show` does not list remote chats), and `unlink`—see [Drive Runner from agents](drive-runner-from-agents.md#operate-paired-remote-nodes).
+Once computers are paired, scripts and agents outside a mission can discover accessible nodes with `runner node list` (alias `runner nodes`) and inspect a remote computer's projects, crews, roles, and runtimes with `runner node show <node>`. Pass the global `--node <node>` flag (by name, fingerprint, unique hex prefix, or `local`) to `runner session start` (direct chats with optional `--prompt` / `--prompt-file`, `--worktree [--base]`, or standalone `--shell` terminals), `list`, `show`, `stop`, `resume`, `restart`, `archive [--with-missions]`, `rename`, `pin`, `unpin`, and `fork`, as well as `runner mission list`, `show`, `start`, `add-role`, `remove-role`, `stop`, `resume`, `archive`, `link --chat <session>`, and `unlink`. Find an existing host chat with `runner --node <node> session list --kind chat --project <project> --json` (or start one) before passing its ID to `mission link`. Archived discovery, `unarchive`, and terminal I/O (`capture`, `send`, `send-key`) remain local—see [Drive Runner from agents](drive-runner-from-agents.md#operate-paired-remote-nodes).
 
 ## Pause, revoke, or reset
 

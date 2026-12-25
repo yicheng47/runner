@@ -9,13 +9,13 @@ use runner_core::protocol::WorktreeSpec;
 
 use super::*;
 
-const DEFAULT_REMOTE_COLS: u16 = 120;
-const DEFAULT_REMOTE_ROWS: u16 = 40;
-const WORKTREE_START_FEATURE: &str = "worktreeStart";
+pub(super) const DEFAULT_REMOTE_COLS: u16 = 120;
+pub(super) const DEFAULT_REMOTE_ROWS: u16 = 40;
+pub(super) const WORKTREE_START_FEATURE: &str = "worktreeStart";
 const LINK_MISSION_FEATURE: &str = "linkMission";
 const UNLINK_MISSION_FEATURE: &str = "unlinkMission";
-const HOST_REFUSED_ERROR: &str = "The remote computer refused the request.";
-const HOST_UNSERVED_ERROR: &str = "The host does not serve that request.";
+pub(super) const HOST_REFUSED_ERROR: &str = "The remote computer refused the request.";
+pub(super) const HOST_UNSERVED_ERROR: &str = "The host does not serve that request.";
 
 fn validate_remote_mission_ref<'a>(command: &str, target: &'a str) -> Result<&'a str, CliError> {
     let trimmed = target.trim();
@@ -106,7 +106,7 @@ pub(super) fn validate_remote_mission_command(command: &MissionCommand) -> Resul
     }
 }
 
-fn resolve_remote_mission<'a>(
+pub(super) fn resolve_remote_mission<'a>(
     overview: &'a Overview,
     target: &str,
 ) -> Result<&'a companion::Mission, CliError> {
@@ -135,7 +135,7 @@ fn resolve_remote_mission<'a>(
     }
 }
 
-fn resolve_remote_session<'a>(
+pub(super) fn resolve_remote_session<'a>(
     overview: &'a Overview,
     target: &str,
 ) -> Result<(&'a str, &'a companion::Session), CliError> {
@@ -203,7 +203,7 @@ fn find_chat_tab<'a>(overview: &'a Overview, session_id: &str) -> Option<&'a com
         .find(|tab| pane_contains_session(&tab.panes, session_id))
 }
 
-async fn fetch_remote_overview_with_features(
+pub(super) async fn fetch_remote_overview_with_features(
     client: &impl Caller,
     node: &NodeSummary,
 ) -> Result<(Overview, Vec<String>), CliError> {
@@ -217,7 +217,7 @@ async fn fetch_remote_overview_with_features(
     Ok((overview, remote.features))
 }
 
-fn format_cli_arg(value: &str) -> String {
+pub(super) fn format_cli_arg(value: &str) -> String {
     if !value.is_empty()
         && value
             .bytes()
@@ -245,7 +245,7 @@ fn is_exact_host_refusal(error: &CliError) -> bool {
         )
 }
 
-fn sanitize_post_submit_reason(error: &CliError) -> &'static str {
+pub(super) fn sanitize_post_submit_reason(error: &CliError) -> &'static str {
     if error.code == 3
         || error.message == runner_cli::client::NOT_RUNNING_MESSAGE
         || error.message.contains("Open Runner")
@@ -335,7 +335,7 @@ fn resolve_remote_crew<'a>(
     }
 }
 
-fn resolve_remote_project<'a>(
+pub(super) fn resolve_remote_project<'a>(
     catalog: &'a Catalog,
     target: &str,
 ) -> Result<&'a CatalogProject, CliError> {
@@ -364,7 +364,7 @@ fn resolve_remote_project<'a>(
     }
 }
 
-fn resolve_remote_role<'a>(
+pub(super) fn resolve_remote_role<'a>(
     catalog: &'a Catalog,
     target: &str,
 ) -> Result<&'a CatalogRole, CliError> {
@@ -373,6 +373,14 @@ fn resolve_remote_role<'a>(
         return Err(CliError::usage("role reference must not be empty"));
     }
     let clean = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if clean.is_empty() {
+        return Err(CliError::usage("role reference must not be empty"));
+    }
+    if !trimmed.starts_with('@') {
+        if let Some(role) = catalog.roles.iter().find(|r| r.id == trimmed) {
+            return Ok(role);
+        }
+    }
     let handle_matches: Vec<&CatalogRole> =
         catalog.roles.iter().filter(|r| r.handle == clean).collect();
     match handle_matches.as_slice() {
@@ -1460,6 +1468,7 @@ mod tests {
             Ok(RemoteResult {
                 result,
                 features: self.features.clone(),
+                supports_remote_session_launch: true,
             })
         }
     }
@@ -2107,11 +2116,13 @@ mod tests {
             let lookup = lookup.map(|(ov, features)| RemoteResult {
                 result: serde_json::to_value(ov).unwrap(),
                 features: features.into_iter().map(str::to_owned).collect(),
+                supports_remote_session_launch: true,
             });
             let write = write.map(|res| {
                 res.map(|result| RemoteResult {
                     result,
                     features: vec![],
+                    supports_remote_session_launch: true,
                 })
             });
             Self {

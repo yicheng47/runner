@@ -2513,7 +2513,7 @@ pub fn session_list_with_activity(state: &AppCore) -> Result<Vec<serde_json::Val
         .collect())
 }
 
-mod pane_io;
+pub(crate) mod pane_io;
 pub use pane_io::{
     mission_link_scoped, session_archive_scoped, session_capture, session_fork_scoped,
     session_list_scoped, session_pin_scoped, session_rename_scoped, session_resolve_live,

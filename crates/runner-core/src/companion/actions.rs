@@ -118,6 +118,10 @@ pub enum ActionRequest {
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<crate::protocol::worktree::WorktreeSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        create_tab: bool,
         cols: u16,
         rows: u16,
     },
@@ -127,6 +131,8 @@ pub enum ActionRequest {
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<crate::protocol::worktree::WorktreeSpec>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        create_tab: bool,
         cols: u16,
         rows: u16,
     },
@@ -156,6 +162,8 @@ pub enum ActionRequest {
         id: u64,
         session: String,
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        create_tab: bool,
         cols: u16,
         rows: u16,
     },
@@ -382,6 +390,32 @@ impl ActionRequest {
                             })
                             .flatten()
                     })
+                    .or_else(|| {
+                        value
+                            .get("initialPrompt")
+                            .is_some()
+                            .then(|| {
+                                super::messages::field_problem::<Option<String>>(
+                                    value,
+                                    "initialPrompt",
+                                    "a string or null",
+                                )
+                            })
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        value
+                            .get("createTab")
+                            .is_some()
+                            .then(|| {
+                                super::messages::field_problem::<bool>(
+                                    value,
+                                    "createTab",
+                                    "a boolean",
+                                )
+                            })
+                            .flatten()
+                    })
             }
             "startShell" => {
                 fields!(project: Option<String> => "a string or null", cwd: Option<String> => "a string or null", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
@@ -394,6 +428,19 @@ impl ActionRequest {
                                     Option<crate::protocol::worktree::WorktreeSpec>,
                                 >(
                                     value, "worktree", "a worktree specification or null"
+                                )
+                            })
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        value
+                            .get("createTab")
+                            .is_some()
+                            .then(|| {
+                                super::messages::field_problem::<bool>(
+                                    value,
+                                    "createTab",
+                                    "a boolean",
                                 )
                             })
                             .flatten()
@@ -421,6 +468,19 @@ impl ActionRequest {
             }
             "fork" => {
                 fields!(session: String => "a string", title: Option<String> => "a string or null", cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer")
+                    .or_else(|| {
+                        value
+                            .get("createTab")
+                            .is_some()
+                            .then(|| {
+                                super::messages::field_problem::<bool>(
+                                    value,
+                                    "createTab",
+                                    "a boolean",
+                                )
+                            })
+                            .flatten()
+                    })
             }
             "rename" => {
                 fields!(target: ActionTarget => "an item target", name: String => "a string")

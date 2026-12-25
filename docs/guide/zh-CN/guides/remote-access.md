@@ -62,9 +62,9 @@
 
 在支持该功能的主机上，启动器也会在 Git 仓库中显示 **检出（Checkout）** 控件，支持选择已有工作树或远程创建 **新建工作树…**；归档时同样提供清理干净工作树并保留分支的选项。创建或编辑角色与小队、**设置**、**已归档**、**文件** 与 **更改** 仍留在主机电脑上操作。
 
-## 通过 CLI 操作远程任务
+## 通过 CLI 操作远程任务与会话
 
-完成电脑配对后，任务外的脚本与智能体可以使用 `runner node list`（别名 `runner nodes`）列出可访问节点，并用 `runner node show <node>` 查看远程电脑的项目、小队、角色与运行时。通过全局 `--node <node>` 标志（支持名称、指纹、唯一十六进制前缀或 `local`）可直接操作远程 `runner mission list`、`show`、`start`（含 `--worktree [--base]`）、`add-role`、`remove-role`、`stop`、`resume`、`archive`、`link --chat <session>`（需要提供目标主机同一项目中已知的直接聊天 ID，因为 `runner node show` 不会列出远程聊天）与 `unlink`，详见[操作已配对的远程节点](drive-runner-from-agents.md#操作已配对的远程节点)。
+完成电脑配对后，任务外的脚本与智能体可以使用 `runner node list`（别名 `runner nodes`）列出可访问节点，并用 `runner node show <node>` 查看远程电脑的项目、小队、角色与运行时。通过全局 `--node <node>` 标志（支持名称、指纹、唯一十六进制前缀或 `local`）可直接操作远程 `runner session start`（支持可选 `--prompt` / `--prompt-file`、`--worktree [--base]` 的直接聊天，或独立 `--shell` 终端）、`list`、`show`、`stop`、`resume`、`restart`、`archive [--with-missions]`、`rename`、`pin`、`unpin` 与 `fork`，以及远程 `runner mission list`、`show`、`start`、`add-role`、`remove-role`、`stop`、`resume`、`archive`、`link --chat <session>` 与 `unlink`。先用 `runner --node <node> session list --kind chat --project <project> --json` 发现主机上的已有聊天（或启动新聊天），再将其 ID 传给 `mission link`。已归档会话查询、`unarchive` 以及终端读写（`capture`、`send`、`send-key`）仅支持本机——详见[操作已配对的远程节点](drive-runner-from-agents.md#操作已配对的远程节点)。
 
 ## 暂停、撤销或重置
 

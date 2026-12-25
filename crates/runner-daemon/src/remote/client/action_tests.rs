@@ -3248,3 +3248,180 @@ async fn two_client_handoff_through_server_socket_and_mirror_recovers_size_witho
     drop(mirror_b);
     crate::ops::session::session_stop(&host.core, &session).unwrap();
 }
+
+#[tokio::test]
+async fn remote_session_launch_capabilities_downgrade_refuses_before_host_without_dropping_fields_1807(
+) {
+    let host = Host::new().await;
+    let dir = host._root.path().join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Capable host advertises all three new features and supports createTab + initialPrompt.
+    let overview_reply = host
+        .fixture
+        .client
+        .request(
+            "2".into(),
+            c::ClientMessage::Overview(c::OverviewRequest { id: 0 }),
+        )
+        .await
+        .unwrap();
+    for feature in [
+        c::START_CHAT_PROMPT_FEATURE,
+        c::CREATE_TAB_FEATURE,
+        c::ARCHIVE_WITH_MISSIONS_FEATURE,
+    ] {
+        assert!(
+            overview_reply.features.iter().any(|f| f == feature),
+            "host must advertise {feature}"
+        );
+    }
+
+    let started = host
+        .ok(json!({
+            "type": "startChat",
+            "role": "role",
+            "runtime": null,
+            "model": null,
+            "effort": null,
+            "speed": null,
+            "project": null,
+            "cwd": dir.to_string_lossy(),
+            "initialPrompt": "ONE-TURN-REMOTE-1807",
+            "createTab": true,
+            "cols": 120,
+            "rows": 40
+        }))
+        .await;
+    let session_id = started["session"].as_str().unwrap().to_owned();
+    let tab_id = started["tabId"].as_str().unwrap().to_owned();
+    assert!(started["paneId"].as_str().is_some());
+    assert!(!tab_id.is_empty());
+    assert_eq!(host.runtime.spawns.lock().unwrap().len(), 1);
+
+    // 2. Host downgrades across a route reconnect to omit startChatPrompt, createTab,
+    //    and archiveWithMissions.
+    let downgraded_features: Vec<&'static str> = crate::companion::FEATURES
+        .iter()
+        .copied()
+        .filter(|f| {
+            *f != c::START_CHAT_PROMPT_FEATURE
+                && *f != c::CREATE_TAB_FEATURE
+                && *f != c::ARCHIVE_WITH_MISSIONS_FEATURE
+        })
+        .collect();
+    let mut events = host.fixture.client.0.events.subscribe();
+    host.fixture.set_features(downgraded_features).await;
+    host.fixture.drop_route().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.name == "remote/connection" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client must observe dropped route");
+    host.fixture.client.overview("2".into()).await.unwrap();
+
+    // StartChat with initialPrompt or createTab, StartShell with createTab, and Fork with createTab
+    // are refused at the sending route BEFORE reaching the downgraded host.
+    let err_prompt = host
+        .request_raw(json!({
+            "type": "startChat",
+            "role": "role",
+            "runtime": null,
+            "model": null,
+            "effort": null,
+            "speed": null,
+            "project": null,
+            "cwd": dir.to_string_lossy(),
+            "initialPrompt": "MUST-NOT-DROP",
+            "createTab": false,
+            "cols": 120,
+            "rows": 40
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_prompt.message,
+        super::route::START_CHAT_PROMPT_UNSUPPORTED_ERROR
+    );
+
+    let err_chat_tab = host
+        .request_raw(json!({
+            "type": "startChat",
+            "role": "role",
+            "runtime": null,
+            "model": null,
+            "effort": null,
+            "speed": null,
+            "project": null,
+            "cwd": dir.to_string_lossy(),
+            "createTab": true,
+            "cols": 120,
+            "rows": 40
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_chat_tab.message,
+        super::route::CREATE_TAB_UNSUPPORTED_ERROR
+    );
+
+    let err_shell_tab = host
+        .request_raw(json!({
+            "type": "startShell",
+            "project": null,
+            "cwd": dir.to_string_lossy(),
+            "createTab": true,
+            "cols": 120,
+            "rows": 40
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_shell_tab.message,
+        super::route::CREATE_TAB_UNSUPPORTED_ERROR
+    );
+
+    let err_fork_tab = host
+        .request_raw(json!({
+            "type": "fork",
+            "session": session_id,
+            "title": null,
+            "createTab": true,
+            "cols": 120,
+            "rows": 40
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_fork_tab.message,
+        super::route::CREATE_TAB_UNSUPPORTED_ERROR
+    );
+
+    assert_eq!(
+        host.runtime.spawns.lock().unwrap().len(),
+        1,
+        "downgraded route must refuse new launch fields with zero host spawns"
+    );
+
+    // Desktop's legacy `archive` with `withMissions: true` must still pass through
+    // the route when `archiveWithMissions` is not advertised so desktop fallback keeps working.
+    host.ok(json!({
+        "type": "archive",
+        "target": {"kind": "session", "id": session_id},
+        "withMissions": true
+    }))
+    .await;
+    assert!(
+        repo::session::get_row(&host.core.db.get().unwrap(), &session_id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some(),
+        "legacy desktop archive withMissions must still reach the host"
+    );
+}

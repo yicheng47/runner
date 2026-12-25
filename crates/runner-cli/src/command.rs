@@ -24,6 +24,7 @@ mod msg;
 mod node;
 mod project;
 mod remote_mission;
+mod remote_session;
 mod role;
 mod session;
 mod shared;
@@ -42,6 +43,7 @@ use msg::*;
 use node::*;
 use project::*;
 use remote_mission::*;
+use remote_session::*;
 use role::*;
 use session::*;
 use shared::*;
@@ -50,7 +52,11 @@ use wait::*;
 use worktree::*;
 
 enum CommandOutcome {
-    Output { response: ToolResponse, code: i32 },
+    Output {
+        response: ToolResponse,
+        code: i32,
+        remote_host: Option<String>,
+    },
     Done,
 }
 
@@ -60,12 +66,22 @@ pub fn parse_cli_from(args: &[std::ffi::OsString]) -> Result<Cli, i32> {
     parse_cli_with_writers(args, &mut stdout, &mut stderr)
 }
 
-fn write_subcommand_invocation(args: &[std::ffi::OsString]) -> Option<&'static str> {
+enum SensitiveSessionCommand {
+    Send,
+    SendKey,
+    StartPrompt,
+}
+
+fn sensitive_parse_command(args: &[std::ffi::OsString]) -> Option<SensitiveSessionCommand> {
     let mut positionals = [None, None];
     let mut count = 0usize;
     let mut skip_next = false;
+    let mut saw_prompt = false;
     for arg in args.iter().skip(1) {
-        let token = arg.to_str()?;
+        let Some(token) = arg.to_str() else {
+            skip_next = false;
+            continue;
+        };
         if skip_next {
             skip_next = false;
             continue;
@@ -73,25 +89,46 @@ fn write_subcommand_invocation(args: &[std::ffi::OsString]) -> Option<&'static s
         if token == "--" {
             break;
         }
-        if token == "--node" {
+        if token == "--prompt" {
+            saw_prompt = true;
             skip_next = true;
             continue;
         }
-        if token.starts_with("--node=") || matches!(token, "--json" | "-q") {
+        if token.starts_with("--prompt=") {
+            saw_prompt = true;
+            continue;
+        }
+        if matches!(
+            token,
+            "--node"
+                | "--runtime"
+                | "--model"
+                | "--effort"
+                | "--speed"
+                | "--project"
+                | "--cwd"
+                | "--worktree"
+                | "--base"
+                | "--target"
+                | "--prompt-file"
+        ) {
+            skip_next = true;
             continue;
         }
         if token.starts_with('-') {
             continue;
         }
-        positionals[count] = Some(token);
-        count += 1;
-        if count == 2 {
-            break;
+        if count < 2 {
+            positionals[count] = Some(token);
+            count += 1;
         }
     }
     match positionals {
-        [Some("session"), Some("send")] => Some("send"),
-        [Some("session"), Some("send-key")] => Some("send-key"),
+        [Some("session"), Some("send")] => Some(SensitiveSessionCommand::Send),
+        [Some("session"), Some("send-key")] => Some(SensitiveSessionCommand::SendKey),
+        [Some("session"), Some("start")] if saw_prompt => {
+            Some(SensitiveSessionCommand::StartPrompt)
+        }
         _ => None,
     }
 }
@@ -110,6 +147,18 @@ fn supports_node_flag(command: &Command) -> bool {
                 | MissionCommand::Archive { .. }
                 | MissionCommand::Link { .. }
                 | MissionCommand::Unlink { .. }
+        } | Command::Session {
+            command: SessionCommand::Start { .. }
+                | SessionCommand::List { .. }
+                | SessionCommand::Show { .. }
+                | SessionCommand::Stop { .. }
+                | SessionCommand::Resume { .. }
+                | SessionCommand::Restart { .. }
+                | SessionCommand::Archive { .. }
+                | SessionCommand::Rename { .. }
+                | SessionCommand::Pin { .. }
+                | SessionCommand::Unpin { .. }
+                | SessionCommand::Fork { .. }
         }
     )
 }
@@ -147,7 +196,23 @@ fn command_label(command: &Command) -> &'static str {
             MissionCommand::ReopenQuestion { .. } => "mission reopen-question",
             MissionCommand::Answer { .. } => "mission answer",
         },
-        Command::Session { .. } => "session",
+        Command::Session { command } => match command {
+            SessionCommand::Start { .. } => "session start",
+            SessionCommand::List { .. } => "session list",
+            SessionCommand::Show { .. } => "session show",
+            SessionCommand::Capture { .. } => "session capture",
+            SessionCommand::Send { .. } => "session send",
+            SessionCommand::SendKey { .. } => "session send-key",
+            SessionCommand::Stop { .. } => "session stop",
+            SessionCommand::Resume { .. } => "session resume",
+            SessionCommand::Restart { .. } => "session restart",
+            SessionCommand::Archive { .. } => "session archive",
+            SessionCommand::Unarchive { .. } => "session unarchive",
+            SessionCommand::Rename { .. } => "session rename",
+            SessionCommand::Pin { .. } => "session pin",
+            SessionCommand::Unpin { .. } => "session unpin",
+            SessionCommand::Fork { .. } => "session fork",
+        },
         Command::Msg { .. } => "msg",
         Command::Ask(_) => "ask",
         Command::Call { .. } => "call",
@@ -170,7 +235,7 @@ fn validate_node_flag(cli: &Cli, context: Option<&BusContext>) -> Result<(), Cli
     }
     if !supports_node_flag(&cli.command) {
         return Err(CliError::usage(format!(
-            "runner {}: --node currently supports only `mission list|show|start|add-role|remove-role|stop|resume|archive|link|unlink` (run `runner node list` to inspect nodes)",
+            "runner {}: --node currently supports only `mission list|show|start|add-role|remove-role|stop|resume|archive|link|unlink` and `session start|list|show|stop|resume|restart|archive|rename|pin|unpin|fork` (run `runner node list` to inspect nodes)",
             command_label(&cli.command)
         )));
     }
@@ -198,13 +263,14 @@ fn parse_cli_with_writers(
                 let _ = stdout.flush();
                 return Err(0);
             }
-            if let Some(sub) = write_subcommand_invocation(args) {
-                // Sanitize malformed `session send` / `session send-key` invocations so clap
-                // diagnostics never echo positional input or `--<secret>` arguments.
-                let message = if sub == "send" {
-                    "runner session send: invalid arguments; pass <SESSION> <TEXT> (use `--` before text starting with `-`) or <SESSION> --stdin [--raw]. Run `runner session send --help` for usage."
-                } else {
-                    "runner session send-key: invalid arguments; pass <SESSION> <KEY>. Run `runner session send-key --help` for usage."
+            if let Some(sensitive) = sensitive_parse_command(args) {
+                // Sanitize malformed `session send` / `session send-key` / prompt-bearing
+                // `session start` invocations so clap diagnostics never echo positional input,
+                // `--prompt` values, or `--<secret>` arguments.
+                let message = match sensitive {
+                    SensitiveSessionCommand::Send => "runner session send: invalid arguments; pass <SESSION> <TEXT> (use `--` before text starting with `-`) or <SESSION> --stdin [--raw]. Run `runner session send --help` for usage.",
+                    SensitiveSessionCommand::SendKey => "runner session send-key: invalid arguments; pass <SESSION> <KEY>. Run `runner session send-key --help` for usage.",
+                    SensitiveSessionCommand::StartPrompt => "runner session start: invalid arguments; pass (<ROLE> | --runtime <RUNTIME> | --shell) with valid options (for prompt text starting with `-`, use `--prompt=<TEXT>` or `--prompt-file <PATH|->`). Run `runner session start --help` for usage.",
                 };
                 let _ = writeln!(stderr, "{message}");
                 let _ = stderr.flush();
@@ -300,11 +366,22 @@ pub fn run(cli: Cli) -> i32 {
         }
     };
     let code = match runtime.block_on(run_remote(&cli, &context, session.as_deref())) {
-        Ok(CommandOutcome::Output { response, code }) => {
+        Ok(CommandOutcome::Output {
+            response,
+            code,
+            remote_host,
+        }) => {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
             let mut err = std::io::stderr();
-            emit_output(&cli, response, code, &mut out, &mut err)
+            emit_output_for_host(
+                &cli,
+                response,
+                code,
+                remote_host.as_deref(),
+                &mut out,
+                &mut err,
+            )
         }
         Ok(CommandOutcome::Done) => 0,
         Err(error) => {
@@ -323,13 +400,25 @@ fn emit_output(
     stdout: &mut impl std::io::Write,
     stderr: &mut impl std::io::Write,
 ) -> i32 {
+    emit_output_for_host(cli, response, code, None, stdout, stderr)
+}
+
+fn emit_output_for_host(
+    cli: &Cli,
+    response: ToolResponse,
+    code: i32,
+    remote_host: Option<&str>,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+) -> i32 {
     let response = postprocess_response(cli, response);
-    match output::write_output(
+    match output::write_output_for_host(
         stdout,
         &response,
         cli.json,
         cli.quiet,
         output_view(&cli.command),
+        remote_host,
     ) {
         Ok(()) => code,
         Err(error) => {
@@ -689,9 +778,15 @@ fn validate_remote_with(
                 "runner: a mission reference is required outside a mission",
             ))
         }
-        Command::Session { command } => {
-            validate_session_command(command, cli.quiet, context, session)
-        }
+        Command::Session { command } => validate_session_command_for_node(
+            command,
+            cli.quiet,
+            context,
+            session,
+            cli.node
+                .as_deref()
+                .is_none_or(|n| n.trim().eq_ignore_ascii_case("local")),
+        ),
         _ => Ok(()),
     }
 }
@@ -702,8 +797,11 @@ async fn run_remote(
     session: Option<&str>,
 ) -> Result<CommandOutcome, CliError> {
     if let Command::Daemon { command } = &cli.command {
-        return daemon_command(command)
-            .map(|response| CommandOutcome::Output { response, code: 0 });
+        return daemon_command(command).map(|response| CommandOutcome::Output {
+            response,
+            code: 0,
+            remote_host: None,
+        });
     }
     if let Command::Mission {
         command: MissionCommand::Wait { mission, timeout },
@@ -716,8 +814,11 @@ async fn run_remote(
         .await
         .map_err(|error| map_connect_error(&cli.command, error))?;
     if matches!(cli.command, Command::Status) {
-        return status_response(&client, context)
-            .map(|response| CommandOutcome::Output { response, code: 0 });
+        return status_response(&client, context).map(|response| CommandOutcome::Output {
+            response,
+            code: 0,
+            remote_host: None,
+        });
     }
     if let Command::Mission {
         command:
@@ -752,44 +853,90 @@ async fn run_remote(
         .await?;
         return Ok(CommandOutcome::Done);
     }
-    run_connected(&client, cli, context, session)
+    run_connected_with_host(&client, cli, context, session)
         .await
-        .map(|response| CommandOutcome::Output { response, code: 0 })
+        .map(|(response, remote_host)| CommandOutcome::Output {
+            response,
+            code: 0,
+            remote_host,
+        })
 }
 
 /// `session` is the caller's `RUNNER_SESSION_ID`, when it runs in an agent session.
+#[cfg(test)]
 async fn run_connected(
     client: &impl Caller,
     cli: &Cli,
     context: &BusContext,
     session: Option<&str>,
 ) -> Result<ToolResponse, CliError> {
+    run_connected_with_host(client, cli, context, session)
+        .await
+        .map(|(response, _)| response)
+}
+
+async fn run_connected_with_host(
+    client: &impl Caller,
+    cli: &Cli,
+    context: &BusContext,
+    session: Option<&str>,
+) -> Result<(ToolResponse, Option<String>), CliError> {
+    run_connected_with_stdin_and_host(client, cli, context, session, std::io::stdin()).await
+}
+
+async fn run_connected_with_stdin_and_host(
+    client: &impl Caller,
+    cli: &Cli,
+    context: &BusContext,
+    session: Option<&str>,
+    stdin: impl std::io::Read,
+) -> Result<(ToolResponse, Option<String>), CliError> {
     match &cli.command {
         Command::Remote { .. } | Command::Daemon { .. } | Command::Hook { .. } => unreachable!(),
         Command::Status => unreachable!(),
-        Command::Node { command } => run_node(client, command.as_ref(), context).await,
-        Command::Project { command } => run_project(client, command).await,
-        Command::Worktree { command } => run_worktree(client, command).await,
-        Command::Role { command } => run_role(client, command).await,
-        Command::Crew { command } => run_crew(client, command).await,
+        Command::Node { command } => Ok((run_node(client, command.as_ref(), context).await?, None)),
+        Command::Project { command } => Ok((run_project(client, command).await?, None)),
+        Command::Worktree { command } => Ok((run_worktree(client, command).await?, None)),
+        Command::Role { command } => Ok((run_role(client, command).await?, None)),
+        Command::Crew { command } => Ok((run_crew(client, command).await?, None)),
         Command::Mission { command } => {
             if let Some(raw_node) = cli.node.as_deref() {
                 match resolve_target_node(client, raw_node, context).await? {
-                    ResolvedTarget::Local => run_mission(client, command, context, session).await,
+                    ResolvedTarget::Local => {
+                        Ok((run_mission(client, command, context, session).await?, None))
+                    }
                     ResolvedTarget::Remote(node) => {
-                        run_remote_mission(client, &node, command).await
+                        Ok((run_remote_mission(client, &node, command).await?, None))
                     }
                 }
             } else {
-                run_mission(client, command, context, session).await
+                Ok((run_mission(client, command, context, session).await?, None))
             }
         }
-        Command::Session { command } => run_session(client, command, context, session).await,
-        Command::Msg { command } => run_msg(client, command, context).await,
-        Command::Ask(args) => run_ask(client, args, context).await,
+        Command::Session { command } => {
+            if let Some(raw_node) = cli.node.as_deref() {
+                match resolve_target_node(client, raw_node, context).await? {
+                    ResolvedTarget::Local => Ok((
+                        run_session_with_stdin(client, command, context, session, stdin).await?,
+                        None,
+                    )),
+                    ResolvedTarget::Remote(node) => Ok((
+                        run_remote_session_with_stdin(client, &node, command, stdin).await?,
+                        Some(node.name),
+                    )),
+                }
+            } else {
+                Ok((
+                    run_session_with_stdin(client, command, context, session, stdin).await?,
+                    None,
+                ))
+            }
+        }
+        Command::Msg { command } => Ok((run_msg(client, command, context).await?, None)),
+        Command::Ask(args) => Ok((run_ask(client, args, context).await?, None)),
         Command::Call { tool, arguments } => {
             let parsed = validate_call_command(tool, arguments.as_deref(), context)?;
-            call(client, tool, parsed).await
+            Ok((call(client, tool, parsed).await?, None))
         }
         Command::Help { .. } => unreachable!(),
     }

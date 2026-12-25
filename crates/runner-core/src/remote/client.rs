@@ -557,6 +557,10 @@ fn relay_list_strips_client_local_fields_and_route_policy_defaults_to_use_defaul
 pub struct RemoteResult {
     pub result: serde_json::Value,
     pub features: Vec<String>,
+    /// Set by local daemons whose `ActionRequest` decoder forwards `#1807`
+    /// remote session launch options (`initialPrompt` and `createTab`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_remote_session_launch: bool,
 }
 impl std::fmt::Debug for RemoteResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -10,7 +10,7 @@ Agent sessions report **Working**, **Idle**, **Needs you** (approval or question
 
 Click a chat pane's **Title ▾**—or press **⌘I** / **Ctrl+Shift+I**—to open its Info popover: runtime, model, effort, worktree or working directory, active Claude account (when applicable), `session_key`, and (for role chats) the role's system prompt. On Windows WSL2 sessions, Info also shows the Linux distribution, host path, and Linux working directory.
 
-From a shell or another agent, use `runner session` (`start`, `list`, `show`, `capture`, `send`, `send-key`, `stop`, `resume`, `restart`, `archive`, `unarchive`, `rename`, `pin`, `unpin`, `fork`). See [Find and capture a live session](../guides/drive-runner-from-agents.md#find-and-capture-a-live-session).
+From a shell or another agent, use `runner session` (`start`, `list`, `show`, `capture`, `send`, `send-key`, `stop`, `resume`, `restart`, `archive`, `unarchive`, `rename`, `pin`, `unpin`, `fork`). Outside a mission, add `--node <node>` to target a paired remote computer for `start`, `list`, `show`, `stop`, `resume`, `restart`, `archive`, `rename`, `pin`, `unpin`, and `fork` (archived discovery, `unarchive`, and terminal I/O remain local). See [Find and capture a live session](../guides/drive-runner-from-agents.md#find-and-capture-a-live-session) and [Operate paired remote nodes](../guides/drive-runner-from-agents.md#operate-paired-remote-nodes).
 
 ## Terminal links and images
 

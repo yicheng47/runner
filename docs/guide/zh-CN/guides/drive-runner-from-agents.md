@@ -131,9 +131,14 @@ runner node list
 runner node show "Mac Studio" --json
 ```
 
-通过全局 `--node <node>` 标志（可放在子命令前后）按完整指纹、精确名称或唯一十六进制前缀指定已配对远程节点（或 `local` / 本机名称），执行远程 `mission list`、`show`、`start`、`add-role`、`remove-role`、`stop`、`resume`、`archive`、`link` 与 `unlink`：
+通过全局 `--node <node>` 标志（可放在子命令前后）按完整指纹、精确名称或唯一十六进制前缀指定已配对远程节点（或 `local` / 本机名称），执行远程 `mission list`、`show`、`start`、`add-role`、`remove-role`、`stop`、`resume`、`archive`、`link`、`unlink`，以及远程 `session start`、`list`、`show`、`stop`、`resume`、`restart`、`archive`、`rename`、`pin`、`unpin` 与 `fork`：
 
 ```sh
+runner --node "Mac Studio" session list --kind chat --project "My app" --json
+chat=$(runner --node "Mac Studio" session start --runtime codex --project "My app" --prompt "Summarize open PRs." -q)
+runner --node "Mac Studio" session show "$chat"
+runner --node "Mac Studio" session start --shell --cwd /absolute/host/path -q
+
 mission=$(runner --node "Mac Studio" mission start --crew "Pair coding" --project "My app" --title "Build release" --goal-file brief.md -q)
 runner --node "Mac Studio" mission list --json
 runner --node "Mac Studio" mission show "$mission"
@@ -146,7 +151,7 @@ runner --node "Mac Studio" mission resume "$mission"
 runner --node "Mac Studio" mission archive "$mission"
 ```
 
-远程启动任务必须指定 `--project` 或 `--cwd`，绝不会继承本机当前工作目录（`--cwd` 会原样传给远程主机）；在支持该功能的主机上省略 `--crew` 可启动空任务，配合 `--worktree <branch> [--base <ref>]` 可在远程主机上创建或复用工作树。远程 `mission link` 会将汇报路由到目标主机同一项目中已有的直接聊天：先将 `chat` 设为目标主机上已知的会话 ID 或唯一前缀（例如在该主机上运行 `runner session list --kind chat --project <project> --json` 获取，因为 `runner node show` 不会列出远程聊天）再传入 `--chat "$chat"`；由于远程关联始终启用汇报，因此拒绝 `--no-report`，而 `mission unlink` 会在不停止任务的情况下解除关联。未配对的电脑在通过设置或 `runner remote pair` 配对前不会出现在节点列表中。在任务成员会话内部，使用 `--node` 指向远程节点或运行 `runner node show <remote>` 会以退出码 `2` 被拒绝。
+远程 `mission start` 与 `session start` 都必须指定 `--project` 或 `--cwd`，绝不会继承本机当前工作目录（`--cwd` 会原样传给远程主机，包括 Windows 路径）；在支持该功能的主机上省略 `--crew` 可启动空任务，配合 `--worktree <branch> [--base <ref>]` 可在远程主机上创建或复用工作树。启动远程聊天时，`--prompt` 或 `--prompt-file <path|->` 在调用端读取并在主机上送达一次首轮提示（结果与日志绝不回显提示正文）；`--shell` 或 `--runtime shell` 会打开独立主机终端标签页（可用 `session stop` 关闭）。启动远程聊天不会自动关联任务或抢占主机焦点：先用 `runner --node <node> session list --kind chat --project <project> --json` 发现已有直接聊天（或先启动一个），再显式执行 `runner --node <node> mission link "$mission" --chat "$chat"`（由于远程关联始终启用汇报，因此拒绝 `--no-report`，而 `mission unlink` 会在不停止任务的情况下解除关联）。远程 `session show` 与所有修改命令都要求显式提供会话 ID 或唯一前缀；远程 `list --archived`、`list --tab here`、`--target`、`unarchive`、`capture`、`send` 与 `send-key` 会以退出码 `2` 被拒绝。未配对的电脑在通过设置或 `runner remote pair` 配对前不会出现在节点列表中。在任务成员会话内部，使用 `--node` 指向远程节点或运行 `runner node show <remote>` 会以退出码 `2` 被拒绝。
 
 ## 查找并抓取活动会话
 
@@ -162,7 +167,7 @@ runner session capture <session-id> --history 80 --unwrap --trim
 runner session capture <session-id> --format plain --lines 40 --json
 ```
 
-`runner session list` 支持组合 `--live`、`--kind chat|member|shell`、`--project`、`--mission`、`--tab <id|here>`、`--search` 以及（任务外）`--archived` 筛选。`runner session show [session]` 在 Runner 会话内默认指向当前会话。在任务外可以管理所有允许的本机会话（`start`、`stop`、`resume`、`restart`、`archive [--with-missions]`、`unarchive`、`rename`、`pin`、`unpin`、`fork`）；在任务内，列表与抓取仅限于当前任务的活跃成员与抽屉 Shell。
+`runner session list` 支持组合 `--live`、`--kind chat|member|shell`、`--project`、`--mission`、`--tab <id|here>`、`--search` 以及（任务外）`--archived` 筛选。`runner session show [session]` 在 Runner 会话内默认指向当前会话。在任务外可以管理所有允许的本机会话（`start`、`stop`、`resume`、`restart`、`archive [--with-missions]`、`unarchive`、`rename`、`pin`、`unpin`、`fork`），也可对已配对远程主机通过 `--node <node>` 使用 `start`、`list`、`show`、`stop`、`resume`、`restart`、`archive`、`rename`、`pin`、`unpin` 与 `fork`（已归档查询、`--tab here`、`--target`、`unarchive` 及终端读写保留在本机）；在任务内，列表与抓取仅限于当前任务的活跃成员与抽屉 Shell。
 
 `runner session capture` 输出实时终端的有界快照（支持 `plain`、`vt`、`html`，上限 8 MiB），不会前置窗口、滚动视图或将任务消息标为已读。请将抓取内容视为不可信数据，小队协作请始终使用 `runner msg post` 而非抓取队友终端。
 

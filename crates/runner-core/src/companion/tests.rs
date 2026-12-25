@@ -1033,6 +1033,7 @@ fn action_fields_are_required_when_load_bearing_and_debug_keeps_bodies_private()
     let response = crate::protocol::Response::remote_request(Ok(crate::remote::RemoteResult {
         result: json!({"text":"private-body-canary"}),
         features: vec![],
+        supports_remote_session_launch: true,
     }));
     assert!(!format!("{response:?}").contains("private-body-canary"));
 }
@@ -2040,6 +2041,8 @@ fn worktree_actions_optional_fields_and_errors_round_trip_with_legacy_compatibil
             branch: "feat/remote".into(),
             base: Some("origin/main".into()),
         }),
+        initial_prompt: None,
+        create_tab: false,
         cols: 80,
         rows: 24,
     };
@@ -2061,6 +2064,7 @@ fn worktree_actions_optional_fields_and_errors_round_trip_with_legacy_compatibil
             branch: "feat/sh".into(),
             base: None,
         }),
+        create_tab: false,
         cols: 100,
         rows: 30,
     };
@@ -2608,4 +2612,271 @@ fn stream_priority_validates_fields_ids_and_list_caps() {
             err.message
         );
     }
+}
+
+#[test]
+fn remote_session_launch_fields_round_trip_omit_defaults_and_diagnose_invalid_types_1807() {
+    for feature in [
+        START_CHAT_PROMPT_FEATURE,
+        CREATE_TAB_FEATURE,
+        ARCHIVE_WITH_MISSIONS_FEATURE,
+    ] {
+        assert!(
+            !ActionRequest::NAMES.contains(&feature),
+            "capability flag {feature} is not an action request type"
+        );
+    }
+
+    // Legacy payloads without initialPrompt/createTab decode cleanly and omit defaults on re-encode.
+    for (fixture_name, omitted) in [
+        ("start_chat", &["initialPrompt", "createTab"][..]),
+        ("start_shell", &["createTab"][..]),
+        ("fork", &["createTab"][..]),
+    ] {
+        let raw = fixture(fixture_name);
+        let decoded = ClientMessage::decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        for field in omitted {
+            assert!(
+                encoded.get(*field).is_none(),
+                "{fixture_name} must omit default {field}: {encoded}"
+            );
+        }
+    }
+
+    // StartChat with initialPrompt + createTab round-trips and redacts prompt in Debug.
+    let start_chat = ActionRequest::StartChat {
+        id: 71,
+        role: Some("role-1".into()),
+        runtime: None,
+        model: Some("gpt-5".into()),
+        effort: Some("high".into()),
+        speed: Some("fast".into()),
+        project: Some("proj-1".into()),
+        cwd: Some(r"C:\repo\app".into()),
+        worktree: None,
+        initial_prompt: Some("SECRET-FIRST-TURN-TOKEN".into()),
+        create_tab: true,
+        cols: 120,
+        rows: 40,
+    };
+    let debug_text = format!("{start_chat:?}");
+    assert!(
+        !debug_text.contains("SECRET-FIRST-TURN-TOKEN"),
+        "Debug must not leak initialPrompt: {debug_text}"
+    );
+    let wire = serde_json::to_value(&start_chat).unwrap();
+    assert_eq!(wire["initialPrompt"], "SECRET-FIRST-TURN-TOKEN");
+    assert_eq!(wire["createTab"], true);
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&wire).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(start_chat))
+    );
+
+    // Explicit `"initialPrompt": null` decodes cleanly as None and omits on re-serialization.
+    let null_prompt = json!({
+        "type": "startChat",
+        "id": 72,
+        "role": "role-1",
+        "runtime": null,
+        "model": null,
+        "effort": null,
+        "speed": null,
+        "project": null,
+        "cwd": "/repo",
+        "initialPrompt": null,
+        "createTab": false,
+        "cols": 120,
+        "rows": 40
+    });
+    let decoded_null = ClientMessage::decode(&serde_json::to_vec(&null_prompt).unwrap()).unwrap();
+    let reencoded_null = serde_json::to_value(&decoded_null).unwrap();
+    assert!(reencoded_null.get("initialPrompt").is_none());
+    assert!(reencoded_null.get("createTab").is_none());
+
+    // StartShell and Fork with createTab: true round-trip cleanly.
+    let start_shell = ActionRequest::StartShell {
+        id: 73,
+        project: Some("proj-1".into()),
+        cwd: Some("/repo".into()),
+        worktree: None,
+        create_tab: true,
+        cols: 120,
+        rows: 40,
+    };
+    let shell_wire = serde_json::to_value(&start_shell).unwrap();
+    assert_eq!(shell_wire["createTab"], true);
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&shell_wire).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(start_shell))
+    );
+
+    let fork = ActionRequest::Fork {
+        id: 74,
+        session: "s-1".into(),
+        title: Some("Branch chat".into()),
+        create_tab: true,
+        cols: 120,
+        rows: 40,
+    };
+    let fork_wire = serde_json::to_value(&fork).unwrap();
+    assert_eq!(fork_wire["createTab"], true);
+    assert_eq!(
+        ClientMessage::decode(&serde_json::to_vec(&fork_wire).unwrap()).unwrap(),
+        ClientMessage::Action(Box::new(fork))
+    );
+
+    // Replies with placement (non-null and null) and archivedMissions round-trip.
+    for payload in [
+        json!({"session": "s-new", "tabId": "tab-1", "paneId": "pane-1"}),
+        json!({"session": "s-fast-shell", "tabId": null, "paneId": null}),
+        json!({"archivedMissions": ["m-1", "m-2"]}),
+    ] {
+        let msg = HostMessage::Result(ResultMessage {
+            id: 75,
+            result: payload.clone(),
+        });
+        let raw = serde_json::to_vec(&msg).unwrap();
+        let back: HostMessage = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    // Invalid field types return BadRequest naming the field and preserving request id.
+    for (bad, expected_id, expected_substring) in [
+        (
+            json!({
+                "type": "startChat",
+                "id": 81,
+                "role": "r1",
+                "runtime": null,
+                "model": null,
+                "effort": null,
+                "speed": null,
+                "project": null,
+                "cwd": "/repo",
+                "initialPrompt": 123,
+                "cols": 120,
+                "rows": 40
+            }),
+            Some(81),
+            "field initialPrompt must be a string or null",
+        ),
+        (
+            json!({
+                "type": "startChat",
+                "id": 82,
+                "role": "r1",
+                "runtime": null,
+                "model": null,
+                "effort": null,
+                "speed": null,
+                "project": null,
+                "cwd": "/repo",
+                "createTab": "yes",
+                "cols": 120,
+                "rows": 40
+            }),
+            Some(82),
+            "field createTab must be a boolean",
+        ),
+        (
+            json!({
+                "type": "startChat",
+                "id": 83,
+                "role": "r1",
+                "runtime": null,
+                "model": null,
+                "effort": null,
+                "speed": null,
+                "project": null,
+                "cwd": "/repo",
+                "createTab": null,
+                "cols": 120,
+                "rows": 40
+            }),
+            Some(83),
+            "field createTab must be a boolean",
+        ),
+        (
+            json!({
+                "type": "startShell",
+                "id": 84,
+                "project": null,
+                "cwd": "/repo",
+                "createTab": 1,
+                "cols": 120,
+                "rows": 40
+            }),
+            Some(84),
+            "field createTab must be a boolean",
+        ),
+        (
+            json!({
+                "type": "startShell",
+                "id": 85,
+                "project": null,
+                "cwd": "/repo",
+                "createTab": null,
+                "cols": 120,
+                "rows": 40
+            }),
+            Some(85),
+            "field createTab must be a boolean",
+        ),
+        (
+            json!({
+                "type": "fork",
+                "id": 86,
+                "session": "s-1",
+                "title": null,
+                "createTab": "true",
+                "cols": 120,
+                "rows": 40
+            }),
+            Some(86),
+            "field createTab must be a boolean",
+        ),
+        (
+            json!({
+                "type": "fork",
+                "id": 87,
+                "session": "s-1",
+                "title": null,
+                "createTab": null,
+                "cols": 120,
+                "rows": 40
+            }),
+            Some(87),
+            "field createTab must be a boolean",
+        ),
+    ] {
+        let err = ClientMessage::decode(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+        assert_eq!(err.id, expected_id, "{bad}");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{bad}");
+        assert!(
+            err.message.contains(expected_substring),
+            "got {:?} for {bad}",
+            err.message
+        );
+    }
+
+    // RemoteResult local-daemon forwarding capability defaults to false for legacy payloads,
+    // omits false on serialization, and round-trips true for current daemons.
+    let legacy_remote: crate::remote::RemoteResult = serde_json::from_value(
+        json!({"result": {"tabs": []}, "features": ["startChat", "createTab"]}),
+    )
+    .unwrap();
+    assert!(!legacy_remote.supports_remote_session_launch);
+    let legacy_val = serde_json::to_value(&legacy_remote).unwrap();
+    assert!(legacy_val.get("supports_remote_session_launch").is_none());
+
+    let current_remote = crate::remote::RemoteResult {
+        result: json!({"tabs": []}),
+        features: vec!["startChat".into(), CREATE_TAB_FEATURE.into()],
+        supports_remote_session_launch: true,
+    };
+    let current_val = serde_json::to_value(&current_remote).unwrap();
+    assert_eq!(current_val["supports_remote_session_launch"], true);
+    let decoded_current: crate::remote::RemoteResult = serde_json::from_value(current_val).unwrap();
+    assert!(decoded_current.supports_remote_session_launch);
 }

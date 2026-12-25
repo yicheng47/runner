@@ -4194,7 +4194,11 @@ impl Client {
             })
             .await?;
         let features = route.features.lock().unwrap().clone();
-        Ok(remote::RemoteResult { result, features })
+        Ok(remote::RemoteResult {
+            result,
+            features,
+            supports_remote_session_launch: true,
+        })
     }
     pub async fn remote_terminal_paste_files(
         &self,
