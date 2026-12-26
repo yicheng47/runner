@@ -1,8 +1,8 @@
 use super::*;
 use crate::model::CodexSpeed;
 
-/// Options for spawning a direct session (role-backed chat, runtime-direct
-/// chat, or terminal shell) through [`SessionManager::spawn_direct`].
+/// Options for spawning a direct session (role-backed or runtime-direct
+/// chat) through [`SessionManager::spawn_direct`].
 #[derive(Debug, Default, Clone)]
 pub struct DirectLaunch {
     /// Chat-level engine override (feature 41): `None` uses the role's own
@@ -22,7 +22,7 @@ pub struct DirectLaunch {
     pub first_turn: Option<String>,
     /// Optional first user turn sent once the direct session starts.
     pub initial_prompt: Option<String>,
-    /// True for role-free runtime-direct or terminal shell launches: leaves
+    /// True for role-free runtime-direct chat launches: leaves
     /// `sessions.role_id` null, skips role-activity emission, and uses the
     /// synthetic `Role` as-is.
     pub runtime_direct: bool,
@@ -168,16 +168,7 @@ impl SessionManager {
             role.working_dir.as_deref(),
             wsl_env.as_ref().map(|e| e.linux_home.as_str()),
         );
-        let Some(chat_cwd) = resolved_cwd.as_deref() else {
-            return Err(Error::msg(
-                "home directory is unavailable; select a working directory before starting a chat",
-            ));
-        };
-        if !self.check_working_dir(std::path::Path::new(chat_cwd))? {
-            return Err(Error::msg(format!(
-                "working directory does not exist: {chat_cwd}"
-            )));
-        }
+        let chat_cwd = self.check_direct_cwd(resolved_cwd.as_deref())?;
         // Verify interop, sidecar, and cwd translation once BEFORE inserting the
         // session row or seeding project trust (#988 SF-2).
         let wsl_verified = match wsl_deadline {
@@ -206,7 +197,7 @@ impl SessionManager {
             prior_key: None,
         });
         let wsl_generation = ulid::Ulid::new().to_string();
-        let mut wsl_staging_guard = Self::wsl_staging_guard(
+        let wsl_staging_guard = Self::wsl_staging_guard(
             &execution_target,
             wsl_env.as_ref(),
             app_data_dir,
@@ -372,16 +363,7 @@ impl SessionManager {
         // `enter_launch_gate` + issue #171.
         self.enter_launch_gate(&session_id, &role.runtime);
 
-        // Post-gate row check: `role_delete` can remove the role's
-        // sessions while we were asleep in the gate. The
-        // session row is gone; spawning a PTY now would attach to
-        // nothing.
-        if !Self::session_row_exists(&pool, &session_id) {
-            return Err(Error::msg(format!(
-                "direct-chat session {session_id} row vanished before spawn — role deleted?"
-            )));
-        }
-
+        Self::check_direct_row(&pool, &session_id)?;
         let spawn_started_at_dt = Utc::now();
         let first_turn_deadline = self.pending_first_turn_deadline();
         let starts_trusted = match self.seed_runtime_project_trust_for_target(
@@ -408,7 +390,6 @@ impl SessionManager {
             _ => None,
         };
         let status_hooks_enabled = crate::runtimes::status_hooks_enabled(&spec.env);
-        let initial_cell_size = spec.initial_cell_size;
         // Stage WSL2 shim/bootstrap/interop BEFORE taking `shutdown.read()` so
         // `wsl.exe` / 9P I/O never blocks daemon shutdown (#988).
         if let Some(wsl_env) = wsl_env.as_ref() {
@@ -427,75 +408,17 @@ impl SessionManager {
                 return Err(e);
             }
         }
-        if self.wsl_deadline_expired(wsl_deadline) {
-            let _ = delete_session_row(&pool, &session_id);
-            return Err(Error::wsl(
-                "WSL2 direct chat launch timed out before spawning.",
-            ));
-        }
-        let spawning = self.shutdown.read().unwrap();
-        if *spawning {
-            drop(spawning);
-            let _ = delete_session_row(&pool, &session_id);
-            return Err(Error::msg("runnerd is stopping"));
-        }
-        let (rt_session, output) = match self.spawn_runtime(spec) {
-            Ok(p) => {
-                if let Some(guard) = wsl_staging_guard.as_mut() {
-                    guard.disarm();
-                }
-                p
-            }
-            Err(e) => {
-                let _ = delete_session_row(&pool, &session_id);
-                return Err(Error::msg(format!("spawn {}: {e}", role.command)));
-            }
-        };
-
-        // Post-spawn row check: `role_delete` can also fire while
-        // `runtime.spawn` was mid-fork. The PTY is alive; tear it
-        // down before we install a `SessionHandle` that points at a
-        // row that no longer exists.
-        if !Self::session_row_exists(&pool, &session_id) {
-            drop(spawning);
-            self.reject_late_spawn(
-                &session_id,
-                None,
-                persisted_role_id.map(str::to_string),
-                rt_session,
-                output,
-                None,
-                prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
-                "vanished-direct",
-            );
-            return Err(Error::msg(format!(
-                "direct-chat session {session_id} row vanished mid-spawn — role deleted?"
-            )));
-        }
-        if self.wsl_deadline_expired(wsl_deadline) {
-            drop(spawning);
-            self.reject_late_spawn(
-                &session_id,
-                None,
-                persisted_role_id.map(str::to_string),
-                rt_session,
-                output,
-                None,
-                prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
-                "wsl-deadline",
-            );
-            let _ = delete_session_row(&pool, &session_id);
-            return Err(Error::wsl(
-                "WSL2 direct chat launch timed out while spawning.",
-            ));
-        }
-
-        let spawn_pid = self.runtime_pid(&rt_session);
-
-        if let Ok(conn) = pool.get() {
-            let _ =
-                crate::repo::session::record_process(&conn, &session_id, spawn_pid, &role.command);
-        }
+        let (started, _spawning) = self.spawn_direct_process(
+            PreparedProcess {
+                spec,
+                command: role.command.clone(),
+                prompt_file,
+                wsl_deadline,
+                wsl_staging_guard,
+            },
+            persisted_role_id,
+            &pool,
+        )?;
 
         let rollout_capture = if plan.assigned_key.is_none() {
             capture_root.and_then(|sessions_root| {
@@ -513,7 +436,7 @@ impl SessionManager {
                         rollout_cwd,
                         started_at: spawn_started_at_dt,
                         row_started_at: started_at.clone(),
-                        spawn_pid,
+                        spawn_pid: started.spawn_pid,
                         prompt_marker: capture_prompt_marker.clone(),
                         pool: Arc::clone(&pool),
                         events: Arc::clone(&events),
@@ -530,7 +453,7 @@ impl SessionManager {
             None,
             app_data_dir,
             &started_at,
-            output.stop_flag(),
+            started.output.stop_flag(),
             &pool,
             &events,
         );
@@ -543,9 +466,13 @@ impl SessionManager {
             apply_args.windows_batch_fallback,
             first_turn_deadline,
         );
-        self.install_handle(
-            &session_id,
-            SessionHandle {
+        self.publish_process(
+            started,
+            started_at,
+            StatusSource::Spawn,
+            None,
+            Some(AgentAttachment {
+                role: role.clone(),
                 // A report to the chat waits until the agent is ready (#748).
                 startup: (!Runtime::parse(&role.runtime).is_some_and(Runtime::is_shell)).then(
                     || {
@@ -570,48 +497,16 @@ impl SessionManager {
                     },
                 ),
                 pending_first_turn,
-                id: session_id.clone(),
                 mission_id: None,
                 role_id: persisted_role_id.map(str::to_string),
-                runtime_session: rt_session.clone(),
+                emit_ctx: None,
+                resume_check: None,
                 rollout_capture: rollout_capture.clone(),
-                forwarder: None,
-                input: Default::default(),
-                stop: output.stop_flag(),
-                system_prompt_path: prompt_file
-                    .and_then(crate::session::system_prompt::PromptFile::into_path),
-                started_at: None,
-            },
-            None,
-            initial_size,
-            initial_cell_size,
+                arm_completion: first_turn_delivered_via_argv,
+            }),
             &pool,
             &events,
         );
-        if first_turn_delivered_via_argv {
-            self.arm_completion(&session_id);
-        }
-        self.publish_direct_activity(
-            &session_id,
-            SessionActivityState::Busy,
-            StatusSource::Spawn,
-            events.as_ref(),
-        );
-
-        let forwarder = self.start_forwarder_thread(
-            session_id.clone(),
-            started_at,
-            None,
-            rt_session,
-            output,
-            Arc::clone(&pool),
-            Arc::clone(&events),
-            role.clone(),
-            None,
-            emit_activity,
-            None, // direct chats are off-bus — no log to append session_status to
-        );
-        self.install_forwarder(&session_id, forwarder);
 
         if let Some(ctx) = rollout_capture.as_ref() {
             self.spawn_rollout_capture_if_unkeyed(&session_id, ctx);
@@ -642,5 +537,132 @@ impl SessionManager {
             handle: role.handle.clone(),
             pid: None,
         })
+    }
+
+    pub(super) fn check_direct_cwd<'a>(&self, cwd: Option<&'a str>) -> Result<&'a str> {
+        let Some(chat_cwd) = cwd else {
+            return Err(Error::msg(
+                "home directory is unavailable; select a working directory before starting a chat",
+            ));
+        };
+        if !self.check_working_dir(std::path::Path::new(chat_cwd))? {
+            return Err(Error::msg(format!(
+                "working directory does not exist: {chat_cwd}"
+            )));
+        }
+        Ok(chat_cwd)
+    }
+
+    pub(super) fn check_direct_row(pool: &DbPool, session_id: &str) -> Result<()> {
+        // Post-gate row check: `role_delete` can remove the role's
+        // sessions while we were asleep in the gate. The
+        // session row is gone; spawning a PTY now would attach to
+        // nothing.
+        if !Self::session_row_exists(pool, session_id) {
+            return Err(Error::msg(format!(
+                "direct-chat session {session_id} row vanished before spawn — role deleted?"
+            )));
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn spawn_direct_process(
+        &self,
+        process: PreparedProcess,
+        persisted_role_id: Option<&str>,
+        pool: &DbPool,
+    ) -> Result<(StartedProcess, std::sync::RwLockReadGuard<'_, bool>)> {
+        let PreparedProcess {
+            spec,
+            command,
+            prompt_file,
+            wsl_deadline,
+            mut wsl_staging_guard,
+        } = process;
+        let session_id = spec.session_id.clone();
+        let initial_size = spec.initial_size.expect("direct spawn size is resolved");
+        let initial_cell_size = spec.initial_cell_size;
+        if self.wsl_deadline_expired(wsl_deadline) {
+            let _ = delete_session_row(pool, &session_id);
+            return Err(Error::wsl(
+                "WSL2 direct chat launch timed out before spawning.",
+            ));
+        }
+        let spawning = self.shutdown.read().unwrap();
+        if *spawning {
+            drop(spawning);
+            let _ = delete_session_row(pool, &session_id);
+            return Err(Error::msg("runnerd is stopping"));
+        }
+        let (rt_session, output) = match self.spawn_runtime(spec) {
+            Ok(p) => {
+                if let Some(guard) = wsl_staging_guard.as_mut() {
+                    guard.disarm();
+                }
+                p
+            }
+            Err(e) => {
+                let _ = delete_session_row(pool, &session_id);
+                return Err(Error::msg(format!("spawn {}: {e}", command)));
+            }
+        };
+
+        // Post-spawn row check: `role_delete` can also fire while
+        // `runtime.spawn` was mid-fork. The PTY is alive; tear it
+        // down before we install a `SessionHandle` that points at a
+        // row that no longer exists.
+        if !Self::session_row_exists(pool, &session_id) {
+            drop(spawning);
+            self.reject_late_spawn(
+                &session_id,
+                None,
+                persisted_role_id.map(str::to_string),
+                rt_session,
+                output,
+                None,
+                prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
+                "vanished-direct",
+            );
+            return Err(Error::msg(format!(
+                "direct-chat session {session_id} row vanished mid-spawn — role deleted?"
+            )));
+        }
+        if self.wsl_deadline_expired(wsl_deadline) {
+            drop(spawning);
+            self.reject_late_spawn(
+                &session_id,
+                None,
+                persisted_role_id.map(str::to_string),
+                rt_session,
+                output,
+                None,
+                prompt_file.and_then(crate::session::system_prompt::PromptFile::into_path),
+                "wsl-deadline",
+            );
+            let _ = delete_session_row(pool, &session_id);
+            return Err(Error::wsl(
+                "WSL2 direct chat launch timed out while spawning.",
+            ));
+        }
+
+        let spawn_pid = self.runtime_pid(&rt_session);
+
+        if let Ok(conn) = pool.get() {
+            let _ = crate::repo::session::record_process(&conn, &session_id, spawn_pid, &command);
+        }
+
+        Ok((
+            StartedProcess {
+                session_id,
+                initial_size,
+                rt_session,
+                output,
+                spawn_pid,
+                initial_cell_size,
+                prompt_file,
+            },
+            spawning,
+        ))
     }
 }

@@ -2,6 +2,22 @@ use super::manager::{resolve_runtime_override, runtime_direct_role};
 use crate::error::{Error, Result};
 use crate::model::{CodexSpeed, LaunchDefinition, PromptDelivery, Role, Runtime};
 
+pub(crate) fn login_shell(command: String) -> LaunchDefinition {
+    LaunchDefinition {
+        args: crate::shell_path::shell_login_args(&command),
+        command,
+        env: Default::default(),
+        claude_account: None,
+        model: None,
+        effort: None,
+        codex_speed: None,
+        system_prompt: None,
+        prompt_delivery: PromptDelivery::Legacy,
+        native_member_instructions: None,
+        execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
+    }
+}
+
 pub(crate) fn from_effective(role: &Role) -> LaunchDefinition {
     LaunchDefinition {
         claude_account: None,

@@ -80,6 +80,22 @@ pub(crate) fn agent_env_with_case(
     runtime_key: &str,
     fold_case: bool,
 ) -> BTreeMap<String, String> {
+    process_env(
+        shell_vars,
+        role_env,
+        extra_env,
+        crate::runtimes::for_key(runtime_key).launch_env(),
+        fold_case,
+    )
+}
+
+pub(super) fn process_env<'a>(
+    shell_vars: BTreeMap<String, String>,
+    overrides: impl IntoIterator<Item = (&'a String, &'a String)>,
+    extra_env: BTreeMap<String, String>,
+    launch_env: &[(&str, &str)],
+    fold_case: bool,
+) -> BTreeMap<String, String> {
     let mut env = shell_vars;
     #[cfg(test)]
     {
@@ -88,7 +104,7 @@ pub(crate) fn agent_env_with_case(
     }
     if fold_case {
         let mut winning_opencode_config: Option<(&String, &String)> = None;
-        for (k, v) in role_env {
+        for (k, v) in overrides {
             if k.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT") {
                 // Preserve prior Windows BTreeMap iteration precedence where the
                 // lexicographically last matching spelling reaches the child.
@@ -104,7 +120,7 @@ pub(crate) fn agent_env_with_case(
             env.insert(k.clone(), v.clone());
         }
     } else {
-        env.extend(role_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        env.extend(overrides.into_iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     env.insert("TERM".into(), "xterm-256color".into());
     env.insert("COLORTERM".into(), "truecolor".into());
@@ -112,11 +128,7 @@ pub(crate) fn agent_env_with_case(
         env.remove("RUNNER_CREW_ID");
     }
     env.extend(extra_env);
-    apply_launch_env(
-        &mut env,
-        crate::runtimes::for_key(runtime_key).launch_env(),
-        fold_case,
-    );
+    apply_launch_env(&mut env, launch_env, fold_case);
     #[cfg(target_os = "macos")]
     {
         let process_has_locale = LOCALE_VARS
@@ -973,40 +985,40 @@ impl SessionManager {
         if !Runtime::parse(&role.runtime).is_some_and(Runtime::is_shell) {
             env.insert(SESSION_ID_ENV.into(), session_id.clone());
         }
+        let mut spec = self.native_process(SpawnSpec {
+            agent_runtime: Runtime::parse(&role.runtime),
+            session_id,
+            cwd: cwd.map(PathBuf::from),
+            command: role.command.clone(),
+            args: role.args.clone(),
+            env,
+            mission,
+            shim_dir,
+            bundled_bin_dir,
+            shell_path: shell_env.path,
+            initial_size,
+            ..Default::default()
+        });
+        for &name in crate::runtimes::for_key(&role.runtime).launch_env_remove() {
+            if !role.env.contains_key(name) {
+                spec.remove_env(name, cfg!(windows));
+            }
+        }
+        spec
+    }
+
+    pub(super) fn native_process(&self, mut spec: SpawnSpec) -> SpawnSpec {
         // Login shells may put another build's `runner` ahead of these
         // directories; that `runner` hands the invocation back to this one (#1149).
-        if let Some(cli) = shim_dir.as_ref().or(bundled_bin_dir.as_ref()) {
-            env.insert(
+        if let Some(cli) = spec.shim_dir.as_ref().or(spec.bundled_bin_dir.as_ref()) {
+            spec.env.insert(
                 SESSION_CLI_ENV.into(),
                 cli.join(runner_core::cli_install::AGENT_DEST_BIN_NAME)
                     .to_string_lossy()
                     .into_owned(),
             );
         }
-        let mut spec = SpawnSpec {
-            agent_runtime: Runtime::parse(&role.runtime),
-            pending_turn: None,
-            session_id,
-            cwd: cwd.map(PathBuf::from),
-            command: role.command.clone(),
-            args: role.args.clone(),
-            env,
-            env_remove: Vec::new(),
-            mission,
-            shim_dir,
-            bundled_bin_dir,
-            shell_path: shell_env.path,
-            initial_size,
-            initial_cell_size: self.last_desktop_cell_size(),
-            execution_target: runner_core::wsl_paths::ExecutionTarget::Native,
-            wsl_stop_meta: None,
-            wsl_target: None,
-        };
-        for &name in crate::runtimes::for_key(&role.runtime).launch_env_remove() {
-            if !role.env.contains_key(name) {
-                spec.remove_env(name, cfg!(windows));
-            }
-        }
+        spec.initial_cell_size = self.last_desktop_cell_size();
         spec
     }
 
@@ -1444,9 +1456,6 @@ impl SessionManager {
             )));
         }
         spec.args = args;
-        if is_terminal_shell(role) && !spec.mission {
-            crate::shell_integration::inject(spec, app_data_dir, |name| std::env::var(name).ok());
-        }
         let paste_first_turn = if delivered_via_argv || plan.resuming {
             None
         } else if inline_fell_back {

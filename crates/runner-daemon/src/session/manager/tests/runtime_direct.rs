@@ -26,8 +26,7 @@ fn shell_runtime_spawns_and_resumes_as_plain_login_shell() {
         Some("/usr/local/bin:/usr/bin:/bin".into()),
         Arc::clone(&fake),
     );
-    let shell = runtime_direct_role("shell", Some("/bin/zsh"), None, None).unwrap();
-
+    let shell = crate::session::launch_definition::login_shell("/bin/zsh".into());
     assert_eq!(shell.args, ["-l"]);
     assert!(shell.system_prompt.is_none());
     assert!(shell.env.is_empty());
@@ -35,19 +34,17 @@ fn shell_runtime_spawns_and_resumes_as_plain_login_shell() {
     assert!(shell.effort.is_none());
 
     let spawned = mgr
-        .spawn_direct(
-            &shell,
-            DirectLaunch {
+        .spawn_terminal(
+            TerminalLaunch {
+                command: shell.command.clone(),
                 project_id: Some(project.id.clone()),
                 cwd: Some("/tmp".into()),
-                cols: Some(132),
-                rows: Some(41),
-                runtime_direct: true,
-                ..Default::default()
+                size: Some((132, 41)),
             },
             data.path(),
             Arc::clone(&pool),
             capture(),
+            || {},
         )
         .unwrap();
     let spec = fake.last_spawn_spec().expect("shell should spawn");
@@ -85,6 +82,12 @@ fn shell_runtime_spawns_and_resumes_as_plain_login_shell() {
     let stored = crate::repo::session::get_row(&pool.get().unwrap(), &spawned.id)
         .unwrap()
         .unwrap();
+    assert!(stored.is_terminal_shell());
+    assert_eq!(
+        stored.launch_definition,
+        Some(crate::test_support::session_definition("shell", "/bin/zsh"))
+    );
+    assert_eq!(stored.launch_definition.as_ref(), Some(&shell));
     assert_eq!(stored.project_id.as_deref(), Some(project.id.as_str()));
     assert_eq!(stored.cwd.as_deref(), Some("/tmp"));
     assert_eq!(stored.agent_runtime.as_deref(), Some("shell"));
@@ -103,6 +106,7 @@ fn shell_runtime_spawns_and_resumes_as_plain_login_shell() {
     )
     .unwrap();
     let resumed = fake.last_spawn_spec().expect("shell should resume");
+    assert_eq!(resumed.initial_size, Some((132, 41)));
     assert_eq!(resumed.command, "/bin/zsh");
     assert_eq!(resumed.args, ["-l"]);
     assert_eq!(resumed.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
@@ -119,9 +123,6 @@ fn shell_runtime_spawns_and_resumes_as_plain_login_shell() {
     mgr.kill(&spawned.id).unwrap();
 }
 
-/// Only Runner's terminal shells get the OSC 7 integration (#575): the
-/// `runtime:shell` role outside a mission. A role-backed shell, a mission
-/// slot and an agent keep their spawn environment and argv as they were.
 #[cfg(unix)]
 #[test]
 fn only_terminal_shells_get_the_osc7_integration() {
@@ -159,17 +160,19 @@ fn only_terminal_shells_get_the_osc7_integration() {
     };
 
     for shell in ["/bin/zsh", "/bin/bash"] {
-        let terminal = runtime_direct_role("shell", Some(shell), None, None).unwrap();
-        let spec = compose(&terminal, false);
+        let terminal = crate::session::launch_definition::login_shell(shell.into());
+        let spec = mgr_with_fake(None, fake_runtime())
+            .terminal_process("osc7-gate", &terminal, "/tmp", (80, 24), data.path())
+            .unwrap()
+            .spec;
         assert!(integrated(&spec), "{shell}: {:?}", spec.env);
         assert_eq!(spec.args, ["-l"]);
+        let mut role_backed = role(shell, &["-l"]);
+        role_backed.id = "runtime:shell".into();
         assert!(
-            !integrated(&compose(&terminal, true)),
+            !integrated(&compose(&role_backed, true)),
             "{shell} in a mission"
         );
-
-        let mut role_backed = role(shell, &["-l"]);
-        role_backed.runtime = "shell".into();
         let spec = compose(&role_backed, false);
         assert!(!integrated(&spec), "role-backed {shell}: {:?}", spec.env);
         assert_eq!(spec.args, ["-l"]);
@@ -857,19 +860,19 @@ fn terminal_shell_exit_removes_its_pane_for_any_exit_code() {
         fake.set_status_exit_code(exit_code);
         let mgr = mgr_with_fake(None, fake.clone());
         let cap = capture();
-        let shell = runtime_direct_role("shell", Some("sh"), None, None).unwrap();
         let data = tempfile::tempdir().unwrap();
         let session = mgr
-            .spawn_direct(
-                &shell,
-                DirectLaunch {
+            .spawn_terminal(
+                TerminalLaunch {
+                    command: "sh".into(),
+                    project_id: None,
                     cwd: Some(data.path().to_str().unwrap().into()),
-                    runtime_direct: true,
-                    ..Default::default()
+                    size: None,
                 },
                 data.path(),
                 pool.clone(),
                 cap.clone(),
+                || {},
             )
             .unwrap();
         let mut layout = runner_core::pane_layout::PaneLayout::single(Some(&session.id), &[]);
@@ -918,4 +921,246 @@ fn terminal_shell_exit_removes_its_pane_for_any_exit_code() {
             assert!(tabs.is_empty());
         }
     }
+}
+
+#[test]
+fn terminal_start_and_restore_skip_agent_conversation_and_prompt_policy() {
+    use crate::runtimes::generic::GenericAdapter;
+    use runner_core::protocol::runtime_declarative::DeclarativeRuntimeSpec;
+
+    static ADAPTER: GenericAdapter = GenericAdapter(&DeclarativeRuntimeSpec {
+        runtime: Runtime::Shell,
+        ..super::pty_paste::FILE_FLAG_SPEC
+    });
+    let data = tempfile::tempdir().unwrap();
+    let pool = pool_with_schema();
+    let fake = fake_runtime();
+    let mgr = mgr_with_fake(None, fake.clone());
+    mgr.set_test_generic_adapter(&ADAPTER);
+    mgr.shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("HTTPS_PROXY".into(), "http://login-shell:7890".into());
+    let cwd = data.path().to_str().unwrap();
+    let read = |id: &str| {
+        crate::repo::session::get_row(&pool.get().unwrap(), id)
+            .unwrap()
+            .unwrap()
+    };
+    let terminal = mgr
+        .spawn_terminal(
+            TerminalLaunch {
+                command: "custom-shell".into(),
+                project_id: None,
+                cwd: Some(cwd.into()),
+                size: None,
+            },
+            data.path(),
+            pool.clone(),
+            capture(),
+            || {},
+        )
+        .unwrap();
+    let spec = fake.last_spawn_spec().unwrap();
+    assert!(spec.args.is_empty());
+    assert!(spec.pending_turn.is_none());
+    assert_eq!(spec.env["HTTPS_PROXY"], "http://login-shell:7890");
+    assert_eq!(spec.env["TERM"], "xterm-256color");
+    assert_eq!(spec.env["COLORTERM"], "truecolor");
+    assert!(!spec.env.contains_key(runner_core::protocol::SESSION_ID_ENV));
+    assert!(!spec
+        .env
+        .contains_key(runner_core::protocol::hook::GENERATION_ENV));
+    assert!(read(&terminal.id).agent_session_key.is_none());
+    assert_eq!(terminal.handle, "shell");
+    assert!(terminal.role_id.is_none());
+    assert!(terminal.mission_id.is_none());
+    mgr.kill(&terminal.id).unwrap();
+
+    // A v1 row still owns its exact process inputs, even with stale agent fields.
+    let definition = r#"{"version":1,"command":"saved-shell","args":["-l","--custom"],"env":{"SAVED_KEY":"present"},"model":"stale","effort":"high","runtime_options":{},"system_prompt":"inactive","prompt_delivery":"native_file"}"#;
+    pool.get().unwrap().execute(
+        "INSERT INTO sessions (id, status, cwd, agent_runtime, agent_command, launch_definition_json, agent_session_key)
+         VALUES ('saved-shell', 'stopped', ?1, 'shell', 'old-path', ?2, ?3)",
+        params![cwd, definition, uuid::Uuid::new_v4().to_string()],
+    ).unwrap();
+    mgr.set_resume_trust_hook("saved-shell", || {
+        panic!("terminal reached agent trust preparation")
+    });
+    let saved = read("saved-shell");
+    mgr.resume_on_launch(
+        "saved-shell",
+        Some(96),
+        Some(32),
+        data.path(),
+        pool.clone(),
+        capture(),
+    )
+    .unwrap();
+    let resumed = fake.last_spawn_spec().unwrap();
+    assert_eq!(resumed.command, "saved-shell");
+    assert_eq!(resumed.args, ["-l", "--custom"]);
+    assert_eq!(resumed.env["SAVED_KEY"], "present");
+    assert_eq!(resumed.env["HTTPS_PROXY"], "http://login-shell:7890");
+    assert!(!resumed
+        .env
+        .contains_key(runner_core::protocol::SESSION_ID_ENV));
+    assert!(!resumed
+        .env
+        .contains_key(runner_core::protocol::hook::GENERATION_ENV));
+    assert_eq!(resumed.initial_size, Some((96, 32)));
+    let row = read("saved-shell");
+    assert_eq!(row.launch_definition, saved.launch_definition);
+    assert_eq!(row.agent_command.as_deref(), Some("saved-shell"));
+    assert!(row.agent_session_key.is_none());
+    assert!(!data.path().join("session-prompts").exists());
+    mgr.kill("saved-shell").unwrap();
+
+    // The same adapter must still prepare a role-backed shell.
+    let mut chat = role("custom-shell", &[]);
+    chat.system_prompt = Some("active".into());
+    insert_role_row(&pool.get().unwrap(), &chat);
+    let spawned = mgr
+        .spawn_direct(
+            &chat,
+            DirectLaunch {
+                cwd: Some(cwd.into()),
+                first_turn: chat.system_prompt.clone(),
+                ..Default::default()
+            },
+            data.path(),
+            pool.clone(),
+            capture(),
+        )
+        .unwrap();
+    let chat_row = read(&spawned.id);
+    assert!(!chat_row.is_terminal_shell());
+    assert_eq!(chat_row.role_id.as_deref(), Some(chat.id.as_str()));
+    assert!(chat_row.agent_session_key.is_some());
+    let args = fake.last_spawn_spec().unwrap().args;
+    assert!(args.iter().any(|arg| arg == "--session-id"));
+    assert!(args.iter().any(|arg| arg == "--append-system-prompt"));
+    crate::repo::session::mark_running_for_resume_on_launch(&mut pool.get().unwrap()).unwrap();
+    mgr.kill(&spawned.id).unwrap();
+    mgr.resume_on_launch(
+        &spawned.id,
+        None,
+        None,
+        data.path(),
+        pool.clone(),
+        capture(),
+    )
+    .unwrap();
+    let args = fake.last_spawn_spec().unwrap().args;
+    assert!(args.iter().any(|arg| arg == "--resume"));
+    assert!(args.iter().any(|arg| arg == "--append-system-prompt"));
+    mgr.kill(&spawned.id).unwrap();
+}
+
+#[test]
+fn terminal_resume_rejects_a_late_process_without_publishing_or_losing_the_claim() {
+    let pool = pool_with_schema();
+    let data = tempfile::tempdir().unwrap();
+    let fake = fake_runtime();
+    let mgr = mgr_with_fake(None, fake.clone());
+    let mut row =
+        crate::test_support::test_session_row("terminal", crate::model::SessionStatus::Stopped);
+    row.cwd = Some(data.path().to_string_lossy().into_owned());
+    row.agent_runtime = Some("shell".into());
+    row.agent_command = Some("custom-shell".into());
+    row.launch_definition = Some(crate::session::launch_definition::login_shell(
+        "custom-shell".into(),
+    ));
+    row.resume_on_launch = true;
+    crate::repo::session::insert(&pool.get().unwrap(), &row).unwrap();
+
+    let permit = LaunchResumePermit::new();
+    let revoke = permit.clone();
+    let manager = Arc::downgrade(&mgr);
+    *fake.spawn_hook.lock().unwrap() = Some(Box::new(move || {
+        assert!(manager
+            .upgrade()
+            .unwrap()
+            .try_claim_resume("terminal")
+            .is_none());
+        assert!(revoke.try_revoke());
+    }));
+    let error = mgr
+        .resume_on_launch_with_permit(
+            &row.id,
+            None,
+            None,
+            data.path(),
+            pool.clone(),
+            capture(),
+            Some(&permit),
+            None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("launch resume timed out"));
+    assert!(!mgr.session_live(&row.id));
+    assert_eq!(*fake.stops.lock().unwrap(), ["terminal"]);
+    assert_eq!(
+        crate::repo::session::get_row(&pool.get().unwrap(), &row.id).unwrap(),
+        Some(row.clone())
+    );
+
+    *fake.spawn_hook.lock().unwrap() = None;
+    let retry = LaunchResumePermit::new();
+    mgr.resume_on_launch_with_permit(
+        &row.id,
+        None,
+        None,
+        data.path(),
+        pool.clone(),
+        capture(),
+        Some(&retry),
+        None,
+    )
+    .unwrap();
+    assert!(retry.is_published());
+    mgr.kill(&row.id).unwrap();
+}
+
+#[test]
+fn unknown_runtime_keeps_the_fallback_adapter_without_becoming_a_terminal() {
+    let data = tempfile::tempdir().unwrap();
+    let pool = pool_with_schema();
+    let fake = fake_runtime();
+    let mgr = mgr_with_fake(None, fake.clone());
+    let mut row =
+        crate::test_support::test_session_row("unknown", crate::model::SessionStatus::Stopped);
+    row.cwd = Some(data.path().to_string_lossy().into_owned());
+    row.agent_runtime = Some("legacy-agent".into());
+    row.agent_command = Some("/bin/zsh".into());
+    row.launch_definition = Some(crate::test_support::session_definition(
+        "legacy-agent",
+        "/bin/zsh",
+    ));
+    assert!(!row.is_terminal_shell());
+    crate::repo::session::insert(&pool.get().unwrap(), &row).unwrap();
+    let error = mgr
+        .resume_on_launch(&row.id, None, None, data.path(), pool.clone(), capture())
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("cannot resume its prior conversation"));
+    assert_eq!(fake.spawn_count(), 0);
+
+    mgr.resume(&row.id, None, None, data.path(), pool.clone(), capture())
+        .unwrap();
+    let spec = fake.last_spawn_spec().unwrap();
+    assert!(spec.agent_runtime.is_none());
+    assert_eq!(spec.env["RUNNER_HANDLE"], "legacy-agent");
+    assert!(!spec.env.contains_key("ZDOTDIR"));
+    assert!(!mgr
+        .session_state(&row.id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .model
+        .is_shell());
+    mgr.kill(&row.id).unwrap();
+    assert!(crate::repo::session::exists(&pool.get().unwrap(), &row.id).unwrap());
 }

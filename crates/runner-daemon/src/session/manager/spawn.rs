@@ -5,6 +5,37 @@ pub(super) use super::spawn_spec::ensure_utf8_locale;
 #[cfg(test)]
 pub(super) use super::spawn_spec::{agent_env, apply_launch_env};
 
+pub(super) struct PreparedProcess {
+    pub spec: SpawnSpec,
+    // WSL staging may replace the executable in the spec with wsl.exe.
+    pub command: String,
+    pub prompt_file: Option<crate::session::system_prompt::PromptFile>,
+    pub wsl_deadline: Option<Instant>,
+    pub wsl_staging_guard: Option<spawn_spec::WslStagingGuard>,
+}
+
+pub(super) struct AgentAttachment {
+    pub role: Role,
+    pub role_id: Option<String>,
+    pub mission_id: Option<String>,
+    pub startup: Option<startup::StartupDelivery>,
+    pub pending_first_turn: Option<PendingFirstTurn>,
+    pub rollout_capture: Option<RolloutCaptureContext>,
+    pub arm_completion: bool,
+    pub resume_check: Option<output::ConversationCheck>,
+    pub emit_ctx: Option<ForwarderEmitCtx>,
+}
+
+pub(super) struct StartedProcess {
+    pub session_id: String,
+    pub initial_size: (u16, u16),
+    pub rt_session: RuntimeSession,
+    pub output: OutputStream,
+    pub spawn_pid: Option<i32>,
+    pub initial_cell_size: Option<(u16, u16)>,
+    pub prompt_file: Option<crate::session::system_prompt::PromptFile>,
+}
+
 pub(super) fn delete_session_row(pool: &DbPool, session_id: &str) -> Result<()> {
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -14,6 +45,84 @@ pub(super) fn delete_session_row(pool: &DbPool, session_id: &str) -> Result<()> 
 }
 
 impl SessionManager {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_process(
+        self: &Arc<Self>,
+        process: StartedProcess,
+        started_at: String,
+        source: StatusSource,
+        notice: Option<&[u8]>,
+        mut agent: Option<AgentAttachment>,
+        pool: &Arc<DbPool>,
+        events: &Arc<dyn SessionEvents>,
+    ) {
+        let StartedProcess {
+            session_id,
+            rt_session,
+            output,
+            initial_size,
+            initial_cell_size,
+            prompt_file,
+            ..
+        } = process;
+        let mission_id = agent.as_mut().and_then(|a| a.mission_id.take());
+        let role_id = agent.as_mut().and_then(|a| a.role_id.take());
+        let emit_activity = role_id.is_some();
+        let emit_ctx = agent.as_mut().and_then(|a| a.emit_ctx.take());
+        self.install_handle(
+            &session_id,
+            SessionHandle {
+                startup: agent.as_mut().and_then(|a| a.startup.take()),
+                pending_first_turn: agent.as_mut().and_then(|a| a.pending_first_turn.take()),
+                id: session_id.clone(),
+                mission_id: mission_id.clone(),
+                role_id,
+                runtime_session: rt_session.clone(),
+                rollout_capture: agent.as_mut().and_then(|a| a.rollout_capture.take()),
+                forwarder: None,
+                input: Default::default(),
+                stop: output.stop_flag(),
+                system_prompt_path: prompt_file
+                    .and_then(crate::session::system_prompt::PromptFile::into_path),
+                started_at: None,
+            },
+            emit_ctx.clone(),
+            Some(initial_size),
+            initial_cell_size,
+            pool,
+            events,
+        );
+        if agent.as_ref().is_some_and(|a| a.arm_completion) {
+            self.arm_completion(&session_id);
+        }
+        if let Some(notice) = notice {
+            self.ingest_output_chunk(&session_id, mission_id.as_deref(), notice, events.as_ref());
+        }
+        if mission_id.is_none() {
+            self.publish_direct_activity(
+                &session_id,
+                SessionActivityState::Busy,
+                source,
+                events.as_ref(),
+            );
+        }
+        let resume_check = agent.as_mut().and_then(|a| a.resume_check.take());
+        let forwarder = self.start_forwarder_thread(
+            session_id.clone(),
+            started_at,
+            mission_id,
+            rt_session,
+            output,
+            Arc::clone(pool),
+            Arc::clone(events),
+            agent.map(|a| a.role),
+            resume_check,
+            emit_activity,
+            emit_ctx,
+        );
+        self.install_forwarder(&session_id, forwarder);
+    }
+
     /// Runs a PTY that is not a session: no `sessions` row, no mission or
     /// role, no busy/idle inference. Clients attach to its terminal by id;
     /// it never reaches the chat surface, the sidebar, the archive,

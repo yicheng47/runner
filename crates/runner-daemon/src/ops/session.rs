@@ -2344,7 +2344,6 @@ pub(crate) fn session_start_shell_in_output(
     worktree: Option<runner_core::protocol::WorktreeSpec>,
 ) -> Result<StartDirectSessionOutput> {
     let command = resolve_shell_command(std::env::var("SHELL").ok())?;
-    let role = runtime_direct_role(Runtime::Shell.key(), Some(&command), None, None)?;
     preflight_scope_cwd_with_deadline(
         state,
         &runner_core::wsl_paths::ExecutionTarget::Native,
@@ -2360,15 +2359,12 @@ pub(crate) fn session_start_shell_in_output(
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
     let spawned = state
         .sessions
-        .spawn_direct_after_insert(
-            &role,
-            crate::session::manager::DirectLaunch {
+        .spawn_terminal(
+            crate::session::manager::TerminalLaunch {
+                command,
                 project_id: project_id.clone(),
                 cwd: cwd.clone(),
-                cols,
-                rows,
-                runtime_direct: true,
-                ..Default::default()
+                size: cols.zip(rows),
             },
             &state.app_data_dir,
             state.db.clone(),

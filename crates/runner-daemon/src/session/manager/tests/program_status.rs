@@ -945,21 +945,19 @@ fn hooks_off_chats_promote_osc7501_across_start_resume_and_fork_while_shells_and
     let fake = fake_runtime();
     let core = crate::test_support::test_core_with_runtime(fake);
     let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
-    let mut shell_role = role("shell", &[]);
-    shell_role.runtime = Runtime::Shell.key().into();
-    shell_role.command = "fake".into();
     let shell = core
         .sessions
-        .spawn_direct(
-            &shell_role,
-            DirectLaunch {
+        .spawn_terminal(
+            TerminalLaunch {
+                command: "fake".into(),
+                project_id: None,
                 cwd: Some(dir.path().to_str().unwrap().into()),
-                runtime_direct: true,
-                ..Default::default()
+                size: None,
             },
             dir.path(),
             Arc::clone(&core.db),
             Arc::clone(&events),
+            || {},
         )
         .unwrap();
     assert!(!core

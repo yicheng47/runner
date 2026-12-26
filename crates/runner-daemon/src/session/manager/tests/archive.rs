@@ -464,7 +464,22 @@ fn explicit_and_natural_shell_close_release_terminal_resources() {
         let data = tempfile::tempdir().unwrap();
         let fake = fake_runtime();
         let core = core_with_fake(data.path(), fake.clone());
-        let id = spawn(&core, "shell");
+        let id = core
+            .sessions
+            .spawn_terminal(
+                TerminalLaunch {
+                    command: "fake-agent".into(),
+                    project_id: None,
+                    cwd: Some(fixture_tmp_dir().to_str().unwrap().into()),
+                    size: Some((80, 24)),
+                },
+                &core.app_data_dir,
+                core.db.clone(),
+                Arc::new(core.session_events()),
+                || {},
+            )
+            .unwrap()
+            .id;
         let model = Arc::downgrade(&core.sessions.terminal_model(&id).unwrap());
         let mut attachment = core.sessions.attach_terminal(&id).unwrap();
         output(&core, &fake, &id, &mut attachment, 1, b"history");
